@@ -245,7 +245,7 @@ private:
     void register_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
     void unlink_and_join(retirement mode) noexcept;
     [[nodiscard]] reset_claim claim_reset() noexcept;
-    [[nodiscard]] bool retire_callback(retirement mode) noexcept;
+    [[nodiscard]] bool retire_callback(retirement mode, bool already_unlinked = false) noexcept;
     [[nodiscard]] callback_type take_callback(pending_callback& pending) noexcept;
     void invoke_claimed() noexcept;
 

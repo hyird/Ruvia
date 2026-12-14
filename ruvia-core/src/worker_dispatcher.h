@@ -148,38 +148,52 @@ public:
         return count_ == 0;
     }
 
-    [[nodiscard]] bool try_push_back(std::coroutine_handle<> continuation, std::vector<std::coroutine_handle<>>& retired_storage) noexcept {
-        std::size_t capacity = ring_.size();
-        if (count_ == capacity) {
-            const std::size_t max_size = ring_.max_size();
-            if (capacity >= max_size) {
-                return false;
-            }
-            const std::size_t next_capacity = capacity > max_size / 2 ? max_size : (capacity == 0 ? std::size_t{1} : capacity * 2);
-            if (next_capacity <= capacity) {
-                return false;
-            }
-            std::vector<std::coroutine_handle<>> next;
-            try {
-                next.resize(next_capacity);
-            } catch (const std::bad_alloc&) {
-                return false;
-            } catch (const std::length_error&) {
-                return false;
-            }
-            for (std::size_t i = 0; i < count_; ++i) {
-                const std::size_t source = head_ + i;
-                next[i] = ring_[source >= capacity ? source - capacity : source];
-            }
-            retired_storage = std::move(ring_);
-            ring_ = std::move(next);
-            head_ = 0;
-            capacity = next_capacity;
+    [[nodiscard]] std::size_t size() const noexcept {
+        return count_;
+    }
+
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        return ring_.size();
+    }
+
+    [[nodiscard]] bool has_space() const noexcept {
+        return count_ + in_flight_ < ring_.size();
+    }
+
+    [[nodiscard]] std::size_t next_growth_capacity(std::size_t minimum_initial = 16) const noexcept {
+        const std::size_t current = ring_.size();
+        const std::size_t max_size = ring_.max_size();
+        if (current >= max_size) {
+            return 0;
         }
+        if (current == 0) {
+            return (std::min)(max_size, (std::max)(std::size_t{1}, minimum_initial));
+        }
+        return current > max_size / 2 ? max_size : current * 2;
+    }
+
+    void adopt_grown_storage(std::vector<std::coroutine_handle<>>&& next, std::vector<std::coroutine_handle<>>& retired_storage) noexcept {
+        const std::size_t current = ring_.size();
+        for (std::size_t i = 0; i < count_; ++i) {
+            const std::size_t source = head_ + i;
+            next[i] = ring_[source >= current ? source - current : source];
+        }
+        retired_storage = std::move(ring_);
+        ring_ = std::move(next);
+        head_ = 0;
+    }
+
+    void push_back_unchecked(std::coroutine_handle<> continuation) noexcept {
+        const std::size_t cap = ring_.size();
         const std::size_t tail = head_ + count_;
-        ring_[tail >= capacity ? tail - capacity : tail] = continuation;
+        ring_[tail >= cap ? tail - cap : tail] = continuation;
         ++count_;
-        return true;
+    }
+
+    void push_front_unchecked(std::coroutine_handle<> continuation) noexcept {
+        head_ = (head_ == 0 ? ring_.size() : head_) - 1;
+        ring_[head_] = continuation;
+        ++count_;
     }
 
     [[nodiscard]] std::coroutine_handle<> pop_front() noexcept {
@@ -192,10 +206,30 @@ public:
         return continuation;
     }
 
+    void add_in_flight(std::size_t count) noexcept {
+        in_flight_ += count;
+    }
+
+    void finish_in_flight(std::size_t count) noexcept {
+        in_flight_ -= count;
+    }
+
+    [[nodiscard]] bool idle_for_reclaim() const noexcept {
+        return count_ == 0 && in_flight_ == 0;
+    }
+
+    [[nodiscard]] std::vector<std::coroutine_handle<>> release_storage() noexcept {
+        head_ = 0;
+        count_ = 0;
+        in_flight_ = 0;
+        return std::move(ring_);
+    }
+
 private:
     std::vector<std::coroutine_handle<>> ring_;
     std::size_t head_{0};
     std::size_t count_{0};
+    std::size_t in_flight_{0};
 };
 
 #ifdef _MSC_VER
@@ -252,8 +286,13 @@ public:
     void keep_io_timers_until_finalize() noexcept {
         keep_io_timers_ = true;
     }
+    [[nodiscard]] bool acquire_retained_io();
+    void release_retained_io() noexcept;
+    [[nodiscard]] bool has_retained_io() const noexcept {
+        return keep_io_timers_ || retained_io_leases_ != 0;
+    }
     [[nodiscard]] bool retained_io_available() const noexcept {
-        return keep_io_timers_ && !timers_stopping_.load(std::memory_order_acquire);
+        return has_retained_io() && !timers_stopping_.load(std::memory_order_acquire);
     }
     void stop_admission_timers() noexcept;
     // Foreign callers record cancellation before posting a wakeup. The worker
@@ -299,6 +338,8 @@ private:
     friend class ::ruvia::worker_timer_registration;
 
     static constexpr std::size_t no_node = no_dispatcher_node;
+    static constexpr std::size_t initial_resume_capacity_cap = 64;
+    static constexpr std::size_t initial_timer_capacity_cap = 64;
     using waiter_node_type = dispatcher_waiter_node;
     using waiter_list_type = intrusive_fifo<waiter_node_type>;
     using node_type = dispatcher_node;
@@ -342,6 +383,7 @@ private:
     void publish(std::size_t index);
     void release_abandoned_node(std::size_t index) noexcept;
     void release_abandoned_chain(std::size_t index) noexcept;
+    [[nodiscard]] std::vector<node_type> try_reclaim_detached_nodes_locked() noexcept;
     void finish_defer() noexcept;
     void finish_callable_completion(bool on_context) noexcept;
     enum class retirement_check : std::uint8_t {
@@ -409,6 +451,7 @@ private:
     // Both FIFOs serialize publication under mutex_, regardless of runner identity.
     worker_completion_node* completion_head_{nullptr};
     worker_completion_node* completion_tail_{nullptr};
+    std::size_t completion_count_{0};
     resume_ring resumes_;
     bool prefer_resume_{false};
     bool completion_wakeup_scheduled_{false};
@@ -444,6 +487,7 @@ private:
     bool dispatching_timers_{false};
     std::chrono::steady_clock::time_point timer_round_deadline_{};
     std::uint64_t timer_round_sequence_limit_{0};
+    std::size_t retained_io_leases_{0};
     bool keep_io_timers_{false};
     bool regular_timers_stopping_{false};
     std::atomic_bool timers_stopping_{false};

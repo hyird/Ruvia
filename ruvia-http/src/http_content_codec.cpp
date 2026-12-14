@@ -364,6 +364,103 @@ namespace {
     }
 }
 
+struct multi_layer_decode_edge final {
+    std::array<char, 4096> scratch_;
+    std::string_view pending_{};
+};
+
+// Streams bounded chunks across non-identity content-coding layers so multi-layer
+// buffered decoding never pins two full-body intermediate strings in memory,
+// and retires each upstream native decoder as soon as its stream completes.
+[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_content_pipeline(std::span<const http_content_coding> active_codings, std::string_view input, http_content_decode_options options) {
+    const auto stage_count = active_codings.size();
+    std::array<std::optional<detail::http_content_decoder_stream>, max_content_codings> stages{};
+    std::array<bool, max_content_codings> stage_eof{};
+    auto edges = std::make_unique_for_overwrite<multi_layer_decode_edge[]>(stage_count - 1);
+    std::array<char, 16384> final_scratch;
+    std::string output;
+    std::size_t wire_consumed = 0;
+
+    for (;;) {
+        bool progressed = false;
+        bool all_finished = wire_consumed == input.size();
+        for (std::size_t index = 0; index < stage_count; ++index) {
+            auto* const previous = index == 0 ? nullptr : &edges[index - 1];
+            auto* const next = index + 1 < stage_count ? &edges[index] : nullptr;
+            const auto layer_input = previous == nullptr ? input.substr(wire_consumed) : previous->pending_;
+            if (stage_eof[index]) {
+                if (!layer_input.empty()) {
+                    return tl::unexpected(http_content_decode_error::invalid_content);
+                }
+                continue;
+            }
+            all_finished = false;
+            if (next != nullptr && !next->pending_.empty()) {
+                continue;
+            }
+            const bool upstream_done = index == 0 ? wire_consumed == input.size() : (stage_eof[index - 1] && previous->pending_.empty());
+            if (layer_input.empty() && !upstream_done) {
+                continue;
+            }
+            if (!stages[index]) {
+                if (layer_input.empty()) {
+                    // Only a genuinely empty wire representation may omit coding frames.
+                    return tl::unexpected(http_content_decode_error::invalid_content);
+                }
+                stages[index].emplace(active_codings[index], options);
+            }
+            const auto target = next == nullptr ? std::span<char>(final_scratch) : std::span<char>(next->scratch_);
+            const auto step = stages[index]->decode(layer_input, target);
+            const auto consumed = step.consumed_bytes();
+            if (previous == nullptr) {
+                wire_consumed += consumed;
+            } else {
+                previous->pending_.remove_prefix(consumed);
+            }
+            progressed = progressed || consumed != 0;
+            if (const auto* failure = step.get_if<http_content_decode_failure>()) {
+                return tl::unexpected(failure->error());
+            }
+            if (const auto* chunk = step.get_if<decode_output>()) {
+                if (stages[index]->state() == codec_state::failed) {
+                    const auto failed_end = stages[index]->finish_input(detail::empty_coded_input::reject);
+                    return tl::unexpected(failed_end.get_if<http_content_decode_failure>()->error());
+                }
+                progressed = true;
+                if (next == nullptr) {
+                    detail::reserve_geometric(output, output.size() + chunk->text().size());
+                    output.append(chunk->text());
+                } else {
+                    next->pending_ = chunk->text();
+                }
+                continue;
+            }
+            if (step.holds<decode_complete>()) {
+                stage_eof[index] = true;
+                stages[index].reset();
+                progressed = true;
+                continue;
+            }
+            const bool input_drained = index == 0 ? wire_consumed == input.size() : (stage_eof[index - 1] && previous->pending_.empty());
+            if (input_drained) {
+                const auto end = stages[index]->finish_input(detail::empty_coded_input::reject);
+                if (const auto* failure = end.get_if<http_content_decode_failure>()) {
+                    return tl::unexpected(failure->error());
+                }
+                stage_eof[index] = true;
+                stages[index].reset();
+                progressed = true;
+            }
+        }
+        if (all_finished) {
+            return output;
+        }
+        if (!progressed) {
+            return tl::unexpected(http_content_decode_error::invalid_content);
+        }
+    }
+}
+
 }  // namespace
 
 tl::expected<std::string, http_content_encode_error> encode_http_content(http_content_coding coding, std::string_view input, http_content_encode_options options, http_content_encoder_options encoder_options) {
@@ -393,23 +490,20 @@ tl::expected<std::string, http_content_decode_error> decode_http_content(std::sp
     if (input.empty()) {
         return std::string{};
     }
-    std::optional<std::string> current;
+    std::array<http_content_coding, max_content_codings> active_codings{};
+    std::size_t stage_count = 0;
     for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
-        if (*coding == http_content_coding::identity) {
-            continue;
+        if (*coding != http_content_coding::identity) {
+            active_codings[stage_count++] = *coding;
         }
-        if (input.empty()) {
-            // Only a genuinely empty wire representation may omit coding frames.
-            return tl::unexpected(http_content_decode_error::invalid_content);
-        }
-        auto stage = decode_content_stage(*coding, input, options);
-        if (!stage) {
-            return tl::unexpected(stage.error());
-        }
-        current = std::move(*stage);
-        input = *current;
     }
-    return current ? std::move(*current) : std::string(input);
+    if (stage_count == 0) {
+        return std::string(input);
+    }
+    if (stage_count == 1) {
+        return decode_content_stage(active_codings[0], input, options);
+    }
+    return decode_content_pipeline(std::span<const http_content_coding>(active_codings.data(), stage_count), input, options);
 }
 
 }  // namespace ruvia

@@ -26,7 +26,6 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http_content_length.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
@@ -160,6 +159,22 @@ private:
     std::optional<std::size_t> limit_;
     std::size_t consumed_{0};
     std::exception_ptr failure_;
+};
+
+struct scoped_response_output final {
+    context_response_output& slot_;
+    context_response_output previous_;
+
+    explicit scoped_response_output(context_response_output& slot, context_response_output replacement = {}) noexcept :
+        slot_(slot),
+        previous_(std::exchange(slot, replacement)) {}
+
+    scoped_response_output(const scoped_response_output&) = delete;
+    scoped_response_output& operator=(const scoped_response_output&) = delete;
+
+    ~scoped_response_output() {
+        slot_ = previous_;
+    }
 };
 
 // A router's resolution of the request it dispatches. HTTP/2 and HTTP/3 name
@@ -341,7 +356,7 @@ public:
                 .states_ = states,
             };
         }
-        services = services.with_request_stream({});
+        services.clear_request_stream();
         services.bind_routes(table);
         if (self->limiter_) {
             services.bind_route_rate_limiter(*self->limiter_);
@@ -360,12 +375,13 @@ public:
             co_return;
         }
         if (resolved == nullptr) {
-            auto buffered_services = services;
-            buffered_services.response_output() = {};
             http_response response;
-            const auto static_mode = buffered_services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only;
-            auto pending_response = table.dispatch_buffered_response(request, resolution, self->bind_document_root(), buffered_services, static_mode, response);
-            co_await std::move(pending_response);
+            const auto static_mode = services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only;
+            {
+                const scoped_response_output buffered_output(services.response_output());
+                auto pending_response = table.dispatch_buffered_response(request, resolution, self->bind_document_root(), services, static_mode, response);
+                co_await std::move(pending_response);
+            }
             stream.respond(std::move(response));
             co_return;
         }
@@ -380,19 +396,17 @@ public:
         const auto limit = route.max_request_body_bytes() != 0
             ? std::optional<std::size_t>(route.max_request_body_bytes())
             : std::nullopt;
-        const auto request_services = services;
-        auto* const body_source = stream.tunnel_requested() ? nullptr : services.wire_request_body();
-        auto* const read_all_target = stream.tunnel_requested() ? nullptr : request_services.wire_read_all_target();
-        const auto read_all_fn = stream.tunnel_requested() ? nullptr : request_services.wire_read_all_fn();
+        const auto saved_body = services.save_request_body();
+        auto* const body_source = stream.tunnel_requested() ? nullptr : saved_body.wire_body_reader_;
+        auto* const read_all_target = stream.tunnel_requested() ? nullptr : saved_body.wire_read_all_target_;
+        const auto read_all_fn = stream.tunnel_requested() ? nullptr : saved_body.wire_read_all_fn_;
         std::exception_ptr failure;
         try {
-            // The transport already validated and normalized this field. Do not
-            // send 100 Continue or run application code for an oversized body.
+            // The transport already validated and published the declared length
+            // in body_state(). Reject oversized bodies before sending 100 Continue.
             if (limit) {
-                if (const auto length = request.header("Content-Length")) {
-                    if (const auto declared = parse_http_content_length(*length); declared.has_value() && *declared > *limit) {
-                        throw make_http_protocol_error(http_request_body_failure::too_large);
-                    }
+                if (const auto declared = services.body_state().content_length_; declared.has_value() && *declared > static_cast<std::uint64_t>(*limit)) {
+                    throw make_http_protocol_error(http_request_body_failure::too_large);
                 }
             }
             if (limit && body_source == nullptr && !stream.tunnel_requested() && request.body_bytes().size() > *limit) {
@@ -402,21 +416,22 @@ public:
             auto reader = make_body_reader_facade(services.worker(), body);
             // Retire the borrowed body and output bindings before their owners,
             // even when dispatch throws or this coroutine frame is destroyed.
-            struct restore_services final {
+            struct restore_body_binding final {
                 context_services& current_;
-                const context_services& previous_;
-                ~restore_services() {
-                    current_ = previous_;
+                context_request_body_binding previous_;
+                ~restore_body_binding() {
+                    current_.restore_request_body(previous_);
                 }
-            } restore{services, request_services};
+            } restore_body{services, saved_body};
             if (body_source != nullptr || stream.tunnel_requested()) {
                 services.bind_request_body(reader, &body, &routed_body::read_all_body);
             }
             if (buffered != nullptr) {
-                const auto output = services.response_output();
-                services.response_output() = {};
-                auto response = co_await table.dispatch_bound_buffered(*resolved, context_value);
-                services.response_output() = output;
+                http_response response;
+                {
+                    const scoped_response_output buffered_output(services.response_output());
+                    response = co_await table.dispatch_bound_buffered(*resolved, context_value);
+                }
                 context_access::set_response(context_value, std::move(response));
             } else {
                 auto response = co_await table.dispatch_bound_stream(*resolved, context_value, resolved->stream_handler());

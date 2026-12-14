@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -8,9 +9,11 @@
 
 namespace ruvia::detail {
 
-// One batch may still be executing while the next one fills the admission queue.
+// At most one spliced batch executes while the admission queue fills to capacity.
 class worker_queue_capacity final {
 public:
+    static constexpr std::size_t max_batch = 128;
+
     explicit constexpr worker_queue_capacity(std::size_t value) :
         value_(value) {
         if (value == 0 || value > (std::numeric_limits<std::size_t>::max)() / 2) {
@@ -23,7 +26,7 @@ public:
     }
 
     [[nodiscard]] constexpr std::size_t storage_size() const noexcept {
-        return value_ * 2;
+        return value_ + (std::min)(value_, max_batch);
     }
 
 private:

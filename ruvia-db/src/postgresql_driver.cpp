@@ -962,8 +962,7 @@ void append_pg_text_field(db_rows_storage& storage, unsigned int oid, std::strin
     switch (oid) {
         case pg_bytea_oid:
             try {
-                auto decoded = unescape_postgresql_bytea(raw);
-                db_result_access::append_bytes(storage, decoded);
+                append_unescaped_postgresql_bytea(storage, raw);
             } catch (const conversion_error& err) {
                 throw postgresql_protocol_failure(err.what());
             }
@@ -1438,14 +1437,80 @@ void remember_sql_error(pg_conn& connection, const PGresult& result_value, std::
     throw postgresql_protocol_failure("PostgreSQL pipeline ended without its Sync");
 }
 
-[[nodiscard]] std::vector<unsigned int> extract_column_oids(const PGresult& result_value) {
+[[nodiscard]] bool postgresql_column_oids_match(const PGresult& result_value, std::span<const unsigned int> expected) {
     const auto field_count = postgresql_field_count(result_value);
-    std::vector<unsigned int> oids;
-    oids.reserve(field_count);
-    for (std::size_t i = 0; i < field_count; ++i) {
-        oids.push_back(PQftype(&result_value, static_cast<int>(i)));
+    if (field_count != expected.size()) {
+        return false;
     }
-    return oids;
+    for (std::size_t i = 0; i < field_count; ++i) {
+        if (static_cast<unsigned int>(PQftype(&result_value, static_cast<int>(i))) != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void store_postgresql_column_oids(std::vector<unsigned int>& target, const PGresult& result_value) {
+    const auto field_count = postgresql_field_count(result_value);
+    target.resize(field_count);
+    for (std::size_t i = 0; i < field_count; ++i) {
+        target[i] = static_cast<unsigned int>(PQftype(&result_value, static_cast<int>(i)));
+    }
+}
+
+void apply_postgresql_describe_result(
+    postgresql_cached_statement& payload,
+    const PGresult& result_value,
+    std::uint64_t describe_ddl_epoch,
+    bool check_existing_drift,
+    bool& column_drift) {
+    if (check_existing_drift && payload.has_describe_ && !postgresql_column_oids_match(result_value, payload.column_oids_)) {
+        column_drift = true;
+        return;
+    }
+    store_postgresql_column_oids(payload.column_oids_, result_value);
+    payload.has_describe_ = true;
+    payload.verified_ddl_epoch_ = describe_ddl_epoch;
+}
+
+void consume_postgresql_setup_step(
+    postgresql_statement_cache& statements,
+    const postgresql_flight& flight,
+    std::size_t sub_command_index,
+    const PGresult& result_value,
+    ExecStatusType status,
+    std::string_view protocol_error_message,
+    bool& parsed,
+    bool& column_drift) {
+    if (status != PGRES_COMMAND_OK) {
+        throw postgresql_protocol_failure(protocol_error_message);
+    }
+    const std::size_t sentinel = flight.setup_commands_ + 1U;
+    const std::size_t describe_cmd_idx = flight.describe_cmds_ > 0 ? (flight.setup_commands_ - 1U) : sentinel;
+    const std::size_t prepare_cmd_idx = flight.prepare_cmds_ > 0 ? (flight.setup_commands_ - 1U - flight.describe_cmds_) : sentinel;
+    if (flight.prepare_cmds_ > 0 && sub_command_index == prepare_cmd_idx) {
+        parsed = true;
+    }
+    if (flight.describe_cmds_ > 0 && sub_command_index == describe_cmd_idx && flight.statement_.has_value()) {
+        if (auto* payload = statements.payload(*flight.statement_)) {
+            apply_postgresql_describe_result(*payload, result_value, flight.describe_ddl_epoch_, !flight.parses_, column_drift);
+        }
+    }
+}
+
+void verify_postgresql_tuple_oids(
+    postgresql_statement_cache& statements,
+    const postgresql_flight& flight,
+    const PGresult& result_value,
+    bool& column_drift) {
+    if (!flight.statement_.has_value()) {
+        return;
+    }
+    if (const auto* payload = statements.payload(*flight.statement_); payload != nullptr && payload->has_describe_) {
+        if (!postgresql_column_oids_match(result_value, payload->column_oids_)) {
+            column_drift = true;
+        }
+    }
 }
 
 [[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params) {
@@ -1585,14 +1650,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
             continue;
         }
         if (status == PGRES_COMMAND_OK) {
-            auto oids = extract_column_oids(*res);
-            if (payload->has_describe_ && oids != payload->column_oids_) {
-                drift = true;
-            } else {
-                payload->column_oids_ = std::move(oids);
-                payload->has_describe_ = true;
-                payload->verified_ddl_epoch_ = send_epoch;
-            }
+            apply_postgresql_describe_result(*payload, *res, send_epoch, true, drift);
         }
     }
     if (PQexitPipelineMode(connection) == 0) {
@@ -1727,26 +1785,15 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
         return false;
     }
     if (results.command_ < flight.setup_commands_) {
-        if (status != PGRES_COMMAND_OK) {
-            throw postgresql_protocol_failure("PostgreSQL statement setup returned an unexpected result");
-        }
-        const std::size_t describe_cmd_idx = flight.describe_cmds_ > 0 ? (flight.setup_commands_ - 1U) : (flight.setup_commands_ + 1U);
-        const std::size_t prepare_cmd_idx = flight.prepare_cmds_ > 0 ? (flight.setup_commands_ - 1U - flight.describe_cmds_) : (flight.setup_commands_ + 1U);
-        if (flight.prepare_cmds_ > 0 && results.command_ == prepare_cmd_idx) {
-            results.parsed_ = true;
-        }
-        if (flight.describe_cmds_ > 0 && results.command_ == describe_cmd_idx && flight.statement_.has_value()) {
-            if (auto* payload = statements.payload(*flight.statement_)) {
-                auto oids = extract_column_oids(*result_value);
-                if (!flight.parses_ && payload->has_describe_ && oids != payload->column_oids_) {
-                    results.column_drift_ = true;
-                } else {
-                    payload->column_oids_ = std::move(oids);
-                    payload->has_describe_ = true;
-                    payload->verified_ddl_epoch_ = flight.describe_ddl_epoch_;
-                }
-            }
-        }
+        consume_postgresql_setup_step(
+            statements,
+            flight,
+            results.command_,
+            *result_value,
+            status,
+            "PostgreSQL statement setup returned an unexpected result",
+            results.parsed_,
+            results.column_drift_);
         return false;
     }
     if (results.command_ != flight.setup_commands_ || (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK && status != PGRES_EMPTY_QUERY)) {
@@ -1764,13 +1811,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
         throw postgresql_protocol_failure("PostgreSQL returned multiple tuple results");
     }
     results.returned_rows_ = true;
-    if (flight.statement_.has_value()) {
-        if (auto* payload = statements.payload(*flight.statement_); payload != nullptr && payload->has_describe_) {
-            if (extract_column_oids(*result_value) != payload->column_oids_) {
-                results.column_drift_ = true;
-            }
-        }
-    }
+    verify_postgresql_tuple_oids(statements, flight, *result_value, results.column_drift_);
     if (shape == postgresql_result_shape::rows && output != nullptr && results.output_failure_ == nullptr) {
         try {
             materialize_result_storage(*output, *result_value);
@@ -2048,70 +2089,164 @@ db_error postgresql_error(const pg_conn& connection, std::string_view operation,
         });
 }
 
-postgresql_params::postgresql_params(std::span<const db_value> params) :
-    count_(params.size()) {
+namespace {
+
+constexpr char pg_binary_false_byte = '\x00';
+constexpr char pg_binary_true_byte = '\x01';
+constexpr std::size_t pg_integer_text_scratch_bytes = 24;
+constexpr std::size_t pg_decimal_binary_scratch_bytes = 40;
+
+[[nodiscard]] std::int32_t encode_pg_binary_date_days(civil_date ymd) {
+    const auto days_unix = std::chrono::sys_days{ymd}.time_since_epoch().count();
+    const std::int64_t pg_days = static_cast<std::int64_t>(days_unix) - pg_epoch_days_offset;
+    if (pg_days <= (std::numeric_limits<std::int32_t>::min)() || pg_days >= (std::numeric_limits<std::int32_t>::max)()) {
+        throw std::out_of_range("PostgreSQL binary date parameter out of int32 range");
+    }
+    return static_cast<std::int32_t>(pg_days);
+}
+
+struct postgresql_param_layout final {
+    unsigned int oid_{0U};
+    std::size_t scratch_bytes_{0U};
+};
+
+[[nodiscard]] postgresql_param_layout classify_and_validate_postgresql_param(const db_value& param) {
+    switch (param.type()) {
+        case db_value_type::null:
+            return {};
+        case db_value_type::string:
+            validate_postgresql_string_param(db_value_access::owned_text(param));
+            return {};
+        case db_value_type::bytes:
+            validate_postgresql_bytes_param(db_value_access::owned_byte_span(param));
+            return {pg_bytea_oid, 0U};
+        case db_value_type::bool_:
+            return {db_value_access::pg_contextual(param) ? 0U : pg_bool_oid, 0U};
+        case db_value_type::signed_value:
+            return db_value_access::pg_contextual(param)
+                ? postgresql_param_layout{0U, pg_integer_text_scratch_bytes}
+                : postgresql_param_layout{pg_int8_oid, 8U};
+        case db_value_type::unsigned_value: {
+            const std::uint64_t v = param.unsigned_value();
+            if (!db_value_access::pg_contextual(param) && v <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+                return {pg_int8_oid, 8U};
+            }
+            return {0U, pg_integer_text_scratch_bytes};
+        }
+        case db_value_type::double_:
+            validate_postgresql_double_param(param.double_value());
+            return {pg_float8_oid, 8U};
+        case db_value_type::civil_date:
+            (void)encode_pg_binary_date_days(param.civil_date_value());
+            return {pg_date_oid, 4U};
+        case db_value_type::utc_microseconds:
+            return {0U, postgresql_params::value_slot_size};
+        case db_value_type::uuid:
+            return {pg_uuid_oid, 16U};
+        case db_value_type::decimal:
+            return {pg_numeric_oid, pg_decimal_binary_scratch_bytes};
+    }
+    return {};
+}
+
+}  // namespace
+
+postgresql_params::postgresql_params(std::span<const db_value> params) {
+    encode(params);
+}
+
+void postgresql_params::encode_types(std::span<const db_value> params) {
     if (!std::in_range<int>(params.size())) {
         throw std::invalid_argument("too many PostgreSQL query parameters");
     }
+    count_ = params.size();
+    inline_scratch_mask_ = 0;
     if (params.empty()) {
         return;
     }
-    const bool inline_params = params.size() <= inline_capacity;
-    if (!inline_params) {
-        heap_values_.reserve(params.size());
-        heap_types_.reserve(params.size());
-        heap_lengths_.reserve(params.size());
-        heap_formats_.reserve(params.size());
+    if (params.size() <= inline_capacity) {
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            inline_types_[i] = classify_and_validate_postgresql_param(params[i]).oid_;
+        }
+    } else {
+        heap_types_.resize(params.size());
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            heap_types_[i] = classify_and_validate_postgresql_param(params[i]).oid_;
+        }
+    }
+}
+
+void postgresql_params::encode(std::span<const db_value> params) {
+    if (!std::in_range<int>(params.size())) {
+        throw std::invalid_argument("too many PostgreSQL query parameters");
+    }
+    count_ = params.size();
+    inline_scratch_mask_ = 0;
+    if (params.empty()) {
+        return;
     }
 
-    std::size_t slot_index = 0;
+    const bool inline_params = params.size() <= inline_capacity;
+    if (!inline_params) {
+        heap_values_.resize(params.size());
+        heap_types_.resize(params.size());
+        heap_lengths_.resize(params.size());
+        heap_formats_.resize(params.size());
+    }
+
+    std::size_t total_scratch = 0;
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        const auto layout = classify_and_validate_postgresql_param(params[i]);
+        total_scratch += layout.scratch_bytes_;
+        if (inline_params) {
+            inline_types_[i] = layout.oid_;
+        } else {
+            heap_types_[i] = layout.oid_;
+        }
+    }
+
+    const bool use_inline_scratch = inline_params && total_scratch <= inline_scratch_size;
+    if (!use_inline_scratch && total_scratch != 0) {
+        heap_scratch_.resize(total_scratch);
+    }
+
+    std::size_t scratch_offset = 0;
+    const auto alloc_scratch = [&](std::size_t index, std::size_t bytes_needed) noexcept -> char* {
+        if (use_inline_scratch) {
+            inline_scratch_offsets_[index] = static_cast<std::uint8_t>(scratch_offset);
+            inline_scratch_mask_ = static_cast<std::uint8_t>(inline_scratch_mask_ | (1U << index));
+            char* dst = inline_scratch_.data() + scratch_offset;
+            scratch_offset += bytes_needed;
+            return dst;
+        }
+        char* dst = heap_scratch_.data() + scratch_offset;
+        scratch_offset += bytes_needed;
+        return dst;
+    };
+
     for (std::size_t i = 0; i < params.size(); ++i) {
         const auto& param = params[i];
-        const auto type = param.type();
-        unsigned int oid = 0U;
         const char* data_ptr = nullptr;
         int length = 0;
         int format = 0;
 
-        auto alloc_slot = [&]() -> char* {
-            if (slot_index < inline_capacity) {
-                inline_slot_owner_[slot_index] = i;
-                const std::size_t idx = slot_index++;
-                inline_slots_used_ = slot_index;
-                return inline_encoded_.data() + idx * value_slot_size;
-            }
-            if (slot_index == inline_capacity) {
-                const auto remaining = static_cast<std::size_t>(std::ranges::count_if(params.subspan(i), [](const db_value& v) noexcept {
-                    const auto kind = v.type();
-                    return kind != db_value_type::null && kind != db_value_type::string && kind != db_value_type::bytes &&
-                        (kind != db_value_type::bool_ || !db_value_access::pg_contextual(v));
-                }));
-                heap_encoded_.resize(remaining);
-            }
-            return heap_encoded_[slot_index++ - inline_capacity].data();
-        };
-
-        const auto encode_integer_text = [&](auto value) {
-            char* slot = alloc_slot();
-            const auto formatted = std::to_chars(slot, slot + value_slot_size - 1U, value);
-            static_assert(value_slot_size > std::numeric_limits<decltype(value)>::digits10 + 2U);
+        const auto encode_integer_text = [&](auto value) noexcept {
+            char* slot = alloc_scratch(i, pg_integer_text_scratch_bytes);
+            const auto formatted = std::to_chars(slot, slot + pg_integer_text_scratch_bytes - 1U, value);
+            static_assert(pg_integer_text_scratch_bytes > std::numeric_limits<decltype(value)>::digits10 + 2U);
             *formatted.ptr = '\0';
             data_ptr = slot;
         };
 
-        switch (type) {
+        switch (param.type()) {
             case db_value_type::null:
                 break;
             case db_value_type::string: {
-                const auto& value = db_value_access::owned_text(param);
-                validate_postgresql_string_param(value);
-                data_ptr = value.c_str();
+                data_ptr = db_value_access::owned_text(param).c_str();
                 break;
             }
             case db_value_type::bytes: {
                 const auto raw = db_value_access::owned_byte_span(param);
-                validate_postgresql_bytes_param(raw);
-                oid = pg_bytea_oid;
                 data_ptr = raw.empty() ? "" : reinterpret_cast<const char*>(raw.data());
                 length = static_cast<int>(raw.size());
                 format = 1;
@@ -2120,35 +2255,30 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
             case db_value_type::bool_: {
                 if (db_value_access::pg_contextual(param)) {
                     data_ptr = param.bool_value() ? "true" : "false";
-                    break;
+                } else {
+                    data_ptr = param.bool_value() ? &pg_binary_true_byte : &pg_binary_false_byte;
+                    length = 1;
+                    format = 1;
                 }
-                char* slot = alloc_slot();
-                slot[0] = param.bool_value() ? '\x01' : '\x00';
-                oid = pg_bool_oid;
-                data_ptr = slot;
-                length = 1;
-                format = 1;
                 break;
             }
             case db_value_type::signed_value: {
                 if (db_value_access::pg_contextual(param)) {
                     encode_integer_text(param.signed_value());
-                    break;
+                } else {
+                    char* slot = alloc_scratch(i, 8U);
+                    write_be_u64(slot, static_cast<std::uint64_t>(param.signed_value()));
+                    data_ptr = slot;
+                    length = 8;
+                    format = 1;
                 }
-                char* slot = alloc_slot();
-                write_be_u64(slot, static_cast<std::uint64_t>(param.signed_value()));
-                oid = pg_int8_oid;
-                data_ptr = slot;
-                length = 8;
-                format = 1;
                 break;
             }
             case db_value_type::unsigned_value: {
                 const std::uint64_t v = param.unsigned_value();
                 if (!db_value_access::pg_contextual(param) && v <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
-                    char* slot = alloc_slot();
+                    char* slot = alloc_scratch(i, 8U);
                     write_be_u64(slot, v);
-                    oid = pg_int8_oid;
                     data_ptr = slot;
                     length = 8;
                     format = 1;
@@ -2158,26 +2288,17 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
                 break;
             }
             case db_value_type::double_: {
-                const double v = param.double_value();
-                validate_postgresql_double_param(v);
-                char* slot = alloc_slot();
-                write_be_u64(slot, std::bit_cast<std::uint64_t>(v));
-                oid = pg_float8_oid;
+                char* slot = alloc_scratch(i, 8U);
+                write_be_u64(slot, std::bit_cast<std::uint64_t>(param.double_value()));
                 data_ptr = slot;
                 length = 8;
                 format = 1;
                 break;
             }
             case db_value_type::civil_date: {
-                const auto ymd = param.civil_date_value();
-                const auto days_unix = std::chrono::sys_days{ymd}.time_since_epoch().count();
-                const std::int64_t pg_days = static_cast<std::int64_t>(days_unix) - pg_epoch_days_offset;
-                if (pg_days <= (std::numeric_limits<std::int32_t>::min)() || pg_days >= (std::numeric_limits<std::int32_t>::max)()) {
-                    throw std::out_of_range("PostgreSQL binary date parameter out of int32 range");
-                }
-                char* slot = alloc_slot();
-                write_be_u32(slot, static_cast<std::uint32_t>(static_cast<std::int32_t>(pg_days)));
-                oid = pg_date_oid;
+                const auto pg_days = encode_pg_binary_date_days(param.civil_date_value());
+                char* slot = alloc_scratch(i, 4U);
+                write_be_u32(slot, static_cast<std::uint32_t>(pg_days));
                 data_ptr = slot;
                 length = 4;
                 format = 1;
@@ -2187,26 +2308,24 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
                 // timestamptz 转 timestamp 会应用会话时区。让服务器直接按目标类型
                 // 解析同一个带 Z 的 UTC 值，而不是预先把所有参数定型为 timestamptz。
                 static_assert(value_slot_size >= rfc3339_utc_max_size + 6);
-                char* slot = alloc_slot();
+                char* slot = alloc_scratch(i, value_slot_size);
                 encode_pg_timestamp(slot, param.utc_microseconds_value());
                 data_ptr = slot;
                 break;
             }
             case db_value_type::uuid: {
-                char* slot = alloc_slot();
+                char* slot = alloc_scratch(i, 16U);
                 const auto id = param.uuid_value();
                 const auto octets = id.bytes();
                 std::memcpy(slot, octets.data(), 16U);
-                oid = pg_uuid_oid;
                 data_ptr = slot;
                 length = 16;
                 format = 1;
                 break;
             }
             case db_value_type::decimal: {
-                char* slot = alloc_slot();
+                char* slot = alloc_scratch(i, pg_decimal_binary_scratch_bytes);
                 length = encode_pg_binary_numeric(param.decimal_value(), slot);
-                oid = pg_numeric_oid;
                 data_ptr = slot;
                 format = 1;
                 break;
@@ -2214,40 +2333,36 @@ postgresql_params::postgresql_params(std::span<const db_value> params) :
         }
 
         if (inline_params) {
-            inline_types_[i] = oid;
             inline_values_[i] = data_ptr;
             inline_lengths_[i] = length;
             inline_formats_[i] = format;
         } else {
-            heap_types_.push_back(oid);
-            heap_values_.push_back(data_ptr);
-            heap_lengths_.push_back(length);
-            heap_formats_.push_back(format);
+            heap_values_[i] = data_ptr;
+            heap_lengths_[i] = length;
+            heap_formats_[i] = format;
         }
     }
 }
 
 postgresql_params::postgresql_params(postgresql_params&& other) noexcept :
     count_(std::exchange(other.count_, 0)),
-    inline_encoded_(other.inline_encoded_),
+    inline_scratch_(other.inline_scratch_),
     inline_values_(other.inline_values_),
     inline_types_(other.inline_types_),
     inline_lengths_(other.inline_lengths_),
     inline_formats_(other.inline_formats_),
-    inline_slot_owner_(other.inline_slot_owner_),
-    inline_slots_used_(std::exchange(other.inline_slots_used_, 0)),
-    heap_encoded_(std::move(other.heap_encoded_)),
+    inline_scratch_offsets_(other.inline_scratch_offsets_),
+    inline_scratch_mask_(std::exchange(other.inline_scratch_mask_, 0)),
+    heap_scratch_(std::move(other.heap_scratch_)),
     heap_values_(std::move(other.heap_values_)),
     heap_types_(std::move(other.heap_types_)),
     heap_lengths_(std::move(other.heap_lengths_)),
     heap_formats_(std::move(other.heap_formats_)) {
-    for (std::size_t idx = 0; idx < inline_slots_used_; ++idx) {
-        const std::size_t owner = inline_slot_owner_[idx];
-        const char* rebound = inline_encoded_.data() + idx * value_slot_size;
-        if (count_ <= inline_capacity) {
-            inline_values_[owner] = rebound;
-        } else {
-            heap_values_[owner] = rebound;
+    if (inline_scratch_mask_ != 0) {
+        for (std::size_t idx = 0; idx < count_ && idx < inline_capacity; ++idx) {
+            if ((inline_scratch_mask_ & (1U << idx)) != 0U) {
+                inline_values_[idx] = inline_scratch_.data() + inline_scratch_offsets_[idx];
+            }
         }
     }
 }
@@ -2537,24 +2652,25 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
 
     auto* connection = pool.slot(index).connection_;
     auto& statements = pool.slot(index).session_.statements_;
-    std::vector<postgresql_params> encoded_params;
-    encoded_params.reserve(commands.size());
-    for (const auto& cmd : commands) {
-        encoded_params.emplace_back(cmd.params_);
-    }
+    postgresql_params encoder;
 
-    // Revalidate any cached statements whose pool DDL epoch drifted before entering batch pipeline.
-    std::vector<bool> force_prepare(commands.size(), false);
+    // Validate all command parameters upfront and revalidate any cached statements
+    // whose pool DDL epoch drifted before entering batch pipeline mode.
+    std::vector<std::uint8_t> force_prepare;
     for (std::size_t i = 0; i < commands.size(); ++i) {
+        encoder.encode_types(commands[i].params_);
         if (commands[i].policy_ != db_statement_policy::cached) {
             continue;
         }
-        const auto probe = statements.peek(commands[i].sql_, encoded_params[i].type_span());
+        const auto probe = statements.peek(commands[i].sql_, encoder.type_span());
         if (probe.has_value()) {
             auto* payload = statements.payload(*probe);
             if (payload != nullptr && payload->verified_ddl_epoch_ != pool.ddl_epoch()) {
                 if (!co_await verify_described_shape(pool, index, *probe, deadline_value)) {
-                    force_prepare[i] = true;
+                    if (force_prepare.empty()) {
+                        force_prepare.assign(commands.size(), 0U);
+                    }
+                    force_prepare[i] = 1U;
                 }
             }
         }
@@ -2566,17 +2682,17 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
 
     struct batch_entry final {
         postgresql_flight flight_{};
+        postgresql_transaction_control control_{};
         bool returns_rows_{false};
         bool tuple_seen_{false};
         bool parsed_{false};
         bool drift_{false};
-        std::uint64_t affected_{0};
-        postgresql_transaction_control control_{};
-        db_rows rows_{db_result_access::make_result()};
     };
 
     std::vector<batch_entry> entries;
     entries.reserve(commands.size());
+    std::vector<db_pipeline_result> out;
+    out.reserve(commands.size());
     std::optional<db_error> first_error;
     std::exception_ptr first_non_db_error;
 
@@ -2668,21 +2784,15 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
                 return;
             }
             if (recv_sub_cmd < ent.flight_.setup_commands_) {
-                if (status != PGRES_COMMAND_OK) {
-                    throw postgresql_protocol_failure("PostgreSQL pipeline setup returned an unexpected result");
-                }
-                const std::size_t describe_sub = ent.flight_.describe_cmds_ > 0 ? (ent.flight_.setup_commands_ - 1U) : total_sub;
-                const std::size_t prepare_sub = ent.flight_.prepare_cmds_ > 0 ? (ent.flight_.setup_commands_ - 1U - ent.flight_.describe_cmds_) : total_sub;
-                if (ent.flight_.prepare_cmds_ > 0 && recv_sub_cmd == prepare_sub) {
-                    ent.parsed_ = true;
-                }
-                if (ent.flight_.describe_cmds_ > 0 && recv_sub_cmd == describe_sub && ent.flight_.statement_.has_value()) {
-                    if (auto* payload = statements.payload(*ent.flight_.statement_)) {
-                        payload->column_oids_ = extract_column_oids(*res);
-                        payload->has_describe_ = true;
-                        payload->verified_ddl_epoch_ = ent.flight_.describe_ddl_epoch_;
-                    }
-                }
+                consume_postgresql_setup_step(
+                    statements,
+                    ent.flight_,
+                    recv_sub_cmd,
+                    *res,
+                    status,
+                    "PostgreSQL pipeline setup returned an unexpected result",
+                    ent.parsed_,
+                    ent.drift_);
                 return;
             }
             if (status == PGRES_TUPLES_OK) {
@@ -2690,18 +2800,14 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
                     throw postgresql_protocol_failure("PostgreSQL returned multiple tuple results in pipeline");
                 }
                 ent.tuple_seen_ = true;
-                if (ent.flight_.statement_.has_value()) {
-                    if (auto* payload = statements.payload(*ent.flight_.statement_); payload != nullptr && payload->has_describe_) {
-                        if (extract_column_oids(*res) != payload->column_oids_) {
-                            ent.drift_ = true;
-                        }
-                    }
-                }
+                verify_postgresql_tuple_oids(statements, ent.flight_, *res, ent.drift_);
                 if (ent.returns_rows_) {
-                    try {
-                        materialize_result_storage(ent.rows_, *res);
-                    } catch (...) {
-                        if (first_non_db_error == nullptr && !first_error.has_value()) {
+                    if (!first_error.has_value() && first_non_db_error == nullptr) {
+                        try {
+                            auto rows = db_result_access::make_result();
+                            materialize_result_storage(rows, *res);
+                            out.emplace_back(std::move(rows));
+                        } catch (...) {
                             first_non_db_error = std::current_exception();
                         }
                     }
@@ -2720,9 +2826,12 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
                     explicit_transaction = true;
                     update_commit_progress();
                 }
-                ent.affected_ = postgresql_affected_rows(*res);
-                if (ent.returns_rows_ && first_non_db_error == nullptr && !first_error.has_value()) {
-                    first_non_db_error = std::make_exception_ptr(std::invalid_argument("pipeline query() requires row-producing SQL"));
+                if (ent.returns_rows_) {
+                    if (first_non_db_error == nullptr && !first_error.has_value()) {
+                        first_non_db_error = std::make_exception_ptr(std::invalid_argument("pipeline query() requires row-producing SQL"));
+                    }
+                } else if (!first_error.has_value() && first_non_db_error == nullptr) {
+                    out.emplace_back(db_result_access::make_exec_result(postgresql_affected_rows(*res)));
                 }
                 return;
             }
@@ -2756,7 +2865,9 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
         if (ent.control_.boundary_ != postgresql_boundary::none && !ent.control_.chains_) {
             queued_transaction_exit = i + 1U;
         }
-        ent.flight_ = queue_statement(pool, index, commands[i].sql_, encoded_params[i], commands[i].policy_, force_prepare[i]);
+        encoder.encode(commands[i].params_);
+        const bool forced = !force_prepare.empty() && force_prepare[i] != 0U;
+        ent.flight_ = queue_statement(pool, index, commands[i].sql_, encoder, commands[i].policy_, forced);
         entries.push_back(std::move(ent));
         while (flush_postgresql(*connection)) {
             co_await wait_for_postgresql(pool, index, db_socket_readiness::read | db_socket_readiness::write, deadline_value);
@@ -2808,16 +2919,6 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
     }
     if (first_non_db_error != nullptr) {
         std::rethrow_exception(first_non_db_error);
-    }
-
-    std::vector<db_pipeline_result> out;
-    out.reserve(entries.size());
-    for (auto& ent : entries) {
-        if (ent.returns_rows_) {
-            out.emplace_back(std::move(ent.rows_));
-        } else {
-            out.emplace_back(db_result_access::make_exec_result(ent.affected_));
-        }
     }
     co_return out;
 }

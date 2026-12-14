@@ -316,7 +316,9 @@ public:
     [[nodiscard]] bool consume_owned_text(std::size_t bytes, std::size_t copies = 1) noexcept;
     [[nodiscard]] bool consume_owned_text_chunk(std::size_t bytes, std::size_t copies, bool first_chunk) noexcept;
     [[nodiscard]] bool consume_element() noexcept;
+    [[nodiscard]] bool consume_elements(std::size_t count) noexcept;
     [[nodiscard]] bool consume_scanned_token() noexcept;
+    [[nodiscard]] bool consume_scanned_tokens(std::size_t count) noexcept;
 
     [[nodiscard]] bool exhausted() const noexcept {
         return exhausted_;
@@ -440,6 +442,14 @@ public:
 
     void append_binary(byte_view value, bytes_encoding encoding);
 
+    [[nodiscard]] std::size_t size() const noexcept {
+        return overflow_ ? overflow_->size() : inline_size_;
+    }
+
+    [[nodiscard]] const char* data() const noexcept {
+        return overflow_ ? overflow_->data() : inline_.data();
+    }
+
     [[nodiscard]] std::string finish() &&;
 
 private:
@@ -452,72 +462,6 @@ private:
     std::optional<std::string> overflow_;
 };
 
-template <bool stringify_i64 = false, bool decimal_num = false, typename output_type, typename value_type>
-void append_json_scalar(output_type& output, const value_type& value) {
-    using t_type = std::remove_cvref_t<value_type>;
-    if constexpr (std::same_as<t_type, bool>) {
-        output.append(value ? std::string_view("true") : std::string_view("false"));
-    } else if constexpr (is_model_integer<t_type>) {
-        if constexpr (stringify_i64) {
-            output.push_back('"');
-        }
-        if constexpr (requires { output.append_integer(value); }) {
-            output.append_integer(value);
-        } else {
-            append_decimal(output, value);
-        }
-        if constexpr (stringify_i64) {
-            output.push_back('"');
-        }
-    } else if constexpr (is_model_floating<t_type>) {
-        if (!std::isfinite(value)) {
-            output.append(std::string_view("null"));
-            return;
-        }
-        constexpr const char* error = "JSON number cannot be formatted";
-        if constexpr (requires { output.append_floating(value, error); }) {
-            output.append_floating(value, error);
-        } else {
-            append_number(output, value, error);
-        }
-    } else if constexpr (is_ruvia_uuid<t_type>) {
-        std::array<char, uuid::text_size + 2> token;
-        token.front() = '"';
-        (void)value.format_to(std::span<char, uuid::text_size>(token.data() + 1, uuid::text_size));
-        token.back() = '"';
-        output.append(token.data(), token.size());
-    } else if constexpr (is_ruvia_decimal<t_type>) {
-        constexpr std::size_t quote_width = decimal_num ? 0 : 1;
-        std::array<char, decimal::max_text_size + 2 * quote_width> token;
-        const auto formatted = value.format_to(std::span<char, decimal::max_text_size>(token.data() + quote_width, decimal::max_text_size));
-        if constexpr (decimal_num) {
-            output.append(formatted);
-        } else {
-            token.front() = '"';
-            token[formatted.size() + 1] = '"';
-            output.append(token.data(), formatted.size() + 2);
-        }
-    } else if constexpr (is_chrono_timestamp<t_type>) {
-        std::array<char, rfc3339_utc_max_size + 2> token;
-        const auto formatted = format_model_timestamp(value, std::span<char, rfc3339_utc_max_size>(token.data() + 1, rfc3339_utc_max_size));
-        token.front() = '"';
-        token[formatted.size() + 1] = '"';
-        output.append(token.data(), formatted.size() + 2);
-    } else if constexpr (is_civil_date<t_type>) {
-        std::array<char, civil_date_wire_size + 2> token;
-        token.front() = '"';
-        format_model_civil_date(value, std::span<char, civil_date_wire_size>(token.data() + 1, civil_date_wire_size));
-        token.back() = '"';
-        output.append(token.data(), token.size());
-    } else if constexpr (is_ruvia_enum<t_type>) {
-        append_json_string(output, require_enum_name(value));
-    } else if constexpr (is_ruvia_string<t_type>) {
-        append_json_string(output, value.view());
-    } else {
-        static_assert(always_false<t_type>, "unsupported JSON scalar type");
-    }
-}
-
 struct json_index_node final {
     std::uint32_t offset_{0};
     std::uint32_t length_{0};
@@ -525,6 +469,8 @@ struct json_index_node final {
     std::uint32_t child_count_{0};
     std::uint32_t sorted_begin_{0};
     json_node_kind kind_{json_node_kind::null};
+    bool escaped_{false};
+    bool nonzero_significand_{false};
 };
 
 struct json_index_member final {
@@ -560,11 +506,240 @@ struct json_document final {
     }
 };
 
+struct indexed_json_cursor final {
+    const std::shared_ptr<json_document>* doc_owner_{nullptr};
+    const json_document* doc_{nullptr};
+    std::uint32_t node_index_{0};
+    json_node_kind empty_kind_{json_node_kind::null};
+
+    [[nodiscard]] static indexed_json_cursor from_doc(const std::shared_ptr<json_document>& doc, std::uint32_t node_index, json_node_kind default_kind = json_node_kind::null) noexcept {
+        if (!doc) {
+            return {.empty_kind_ = default_kind};
+        }
+        return {.doc_owner_ = std::addressof(doc), .doc_ = doc.get(), .node_index_ = node_index, .empty_kind_ = default_kind};
+    }
+
+    [[nodiscard]] indexed_json_cursor child(std::uint32_t child_node_index) const noexcept {
+        return {.doc_owner_ = doc_owner_, .doc_ = doc_, .node_index_ = child_node_index, .empty_kind_ = json_node_kind::null};
+    }
+
+    [[nodiscard]] json_node_kind kind() const noexcept {
+        return doc_ != nullptr ? doc_->nodes_[node_index_].kind_ : empty_kind_;
+    }
+
+    [[nodiscard]] const json_index_node& node() const noexcept {
+        return doc_->nodes_[node_index_];
+    }
+
+    [[nodiscard]] std::string_view literal_string() const noexcept {
+        const auto& n = node();
+        return {doc_->base_ptr_ + n.offset_ + 1, n.length_ - 2};
+    }
+};
+
+class json_indexing_wire_sink final {
+public:
+    json_indexing_wire_sink();
+    json_indexing_wire_sink(const json_indexing_wire_sink&) = delete;
+    json_indexing_wire_sink& operator=(const json_indexing_wire_sink&) = delete;
+    ~json_indexing_wire_sink();
+
+    void begin_object();
+    void end_object();
+    void begin_array();
+    void end_array();
+
+    void append_compiled_member_key(std::string_view encoded_member_key, std::string_view unescaped_name);
+    void append_dynamic_member_key(bool comma, std::string_view name);
+
+    void append_null();
+    void append_boolean(bool value);
+    void append_string_value(std::string_view value);
+    void append_literal_quoted_token(const char* data, std::size_t size);
+    void append_literal_number_token(std::string_view formatted, bool nonzero_significand);
+    void append_binary(byte_view value, bytes_encoding encoding);
+    void append_indexed_token(std::string_view raw_view, const json_document* source_doc, std::uint32_t source_node_index, json_node_kind empty_kind);
+
+    template <bool stringify_i64, std::integral integer_type>
+    void append_integer_value(integer_type value) {
+        const std::size_t offset = prepare_value_slot();
+        if constexpr (stringify_i64) {
+            wire_.push_back('"');
+            wire_.append_integer(value);
+            wire_.push_back('"');
+            record_leaf_node(offset, wire_.size() - offset, json_node_kind::string, false, false);
+        } else {
+            wire_.append_integer(value);
+            record_leaf_node(offset, wire_.size() - offset, json_node_kind::number, false, value != 0);
+        }
+    }
+
+    template <std::floating_point float_type>
+    void append_floating_value(float_type value, const char* error_message) {
+        if (!std::isfinite(value)) {
+            append_null();
+            return;
+        }
+        const std::size_t offset = prepare_value_slot();
+        wire_.append_floating(value, error_message);
+        record_leaf_node(offset, wire_.size() - offset, json_node_kind::number, false, value != float_type{0});
+    }
+
+    [[nodiscard]] std::shared_ptr<json_document> finish(std::string_view& out_slice) &&;
+
+private:
+    struct pending_member final {
+        std::uint32_t key_offset_{0};
+        std::uint32_t key_length_{0};
+        bool key_escaped_{false};
+        bool active_{false};
+    };
+
+    struct container_frame final {
+        std::uint32_t node_index_{0};
+        std::uint32_t offset_{0};
+        std::size_t stack_first_{0};
+    };
+
+    [[nodiscard]] std::size_t prepare_value_slot();
+    [[nodiscard]] std::size_t members_stack_size() const noexcept {
+        return inline_members_size_ + overflow_members_.size();
+    }
+    [[nodiscard]] std::size_t children_stack_size() const noexcept {
+        return inline_children_size_ + overflow_children_.size();
+    }
+    void push_member(json_index_member member);
+    void push_child(std::uint32_t child_node);
+    [[nodiscard]] std::uint32_t allocate_node(std::size_t offset, json_node_kind kind);
+    void link_child_node(std::uint32_t node_index);
+    void record_leaf_node(std::size_t offset, std::size_t length, json_node_kind kind, bool escaped, bool nonzero_significand);
+
+    json_wire_sink wire_;
+    std::shared_ptr<json_document> doc_;
+    std::size_t depth_{0};
+    pending_member pending_member_{};
+    std::array<container_frame, max_json_depth + 1> frames_{};
+    std::array<json_index_member, json_document::small_object_limit> inline_members_{};
+    std::size_t inline_members_size_{0};
+    std::vector<json_index_member> overflow_members_;
+    std::array<std::uint32_t, json_document::small_object_limit> inline_children_{};
+    std::size_t inline_children_size_{0};
+    std::vector<std::uint32_t> overflow_children_;
+};
+
+template <bool stringify_i64 = false, bool decimal_num = false, typename output_type, typename value_type>
+void append_json_scalar(output_type& output, const value_type& value) {
+    using t_type = std::remove_cvref_t<value_type>;
+    constexpr bool indexing = std::same_as<output_type, json_indexing_wire_sink>;
+    if constexpr (std::same_as<t_type, bool>) {
+        if constexpr (indexing) {
+            output.append_boolean(value);
+        } else {
+            output.append(value ? std::string_view("true") : std::string_view("false"));
+        }
+    } else if constexpr (is_model_integer<t_type>) {
+        if constexpr (indexing) {
+            output.template append_integer_value<stringify_i64>(value);
+        } else {
+            if constexpr (stringify_i64) {
+                output.push_back('"');
+            }
+            if constexpr (requires { output.append_integer(value); }) {
+                output.append_integer(value);
+            } else {
+                append_decimal(output, value);
+            }
+            if constexpr (stringify_i64) {
+                output.push_back('"');
+            }
+        }
+    } else if constexpr (is_model_floating<t_type>) {
+        constexpr const char* error = "JSON number cannot be formatted";
+        if constexpr (indexing) {
+            output.append_floating_value(value, error);
+        } else {
+            if (!std::isfinite(value)) {
+                output.append(std::string_view("null"));
+                return;
+            }
+            if constexpr (requires { output.append_floating(value, error); }) {
+                output.append_floating(value, error);
+            } else {
+                append_number(output, value, error);
+            }
+        }
+    } else if constexpr (is_ruvia_uuid<t_type>) {
+        std::array<char, uuid::text_size + 2> token;
+        token.front() = '"';
+        (void)value.format_to(std::span<char, uuid::text_size>(token.data() + 1, uuid::text_size));
+        token.back() = '"';
+        if constexpr (indexing) {
+            output.append_literal_quoted_token(token.data(), token.size());
+        } else {
+            output.append(token.data(), token.size());
+        }
+    } else if constexpr (is_ruvia_decimal<t_type>) {
+        constexpr std::size_t quote_width = decimal_num ? 0 : 1;
+        std::array<char, decimal::max_text_size + 2 * quote_width> token;
+        const auto formatted = value.format_to(std::span<char, decimal::max_text_size>(token.data() + quote_width, decimal::max_text_size));
+        if constexpr (decimal_num) {
+            if constexpr (indexing) {
+                output.append_literal_number_token(formatted, !value.is_zero());
+            } else {
+                output.append(formatted);
+            }
+        } else {
+            token.front() = '"';
+            token[formatted.size() + 1] = '"';
+            if constexpr (indexing) {
+                output.append_literal_quoted_token(token.data(), formatted.size() + 2);
+            } else {
+                output.append(token.data(), formatted.size() + 2);
+            }
+        }
+    } else if constexpr (is_chrono_timestamp<t_type>) {
+        std::array<char, rfc3339_utc_max_size + 2> token;
+        const auto formatted = format_model_timestamp(value, std::span<char, rfc3339_utc_max_size>(token.data() + 1, rfc3339_utc_max_size));
+        token.front() = '"';
+        token[formatted.size() + 1] = '"';
+        if constexpr (indexing) {
+            output.append_literal_quoted_token(token.data(), formatted.size() + 2);
+        } else {
+            output.append(token.data(), formatted.size() + 2);
+        }
+    } else if constexpr (is_civil_date<t_type>) {
+        std::array<char, civil_date_wire_size + 2> token;
+        token.front() = '"';
+        format_model_civil_date(value, std::span<char, civil_date_wire_size>(token.data() + 1, civil_date_wire_size));
+        token.back() = '"';
+        if constexpr (indexing) {
+            output.append_literal_quoted_token(token.data(), token.size());
+        } else {
+            output.append(token.data(), token.size());
+        }
+    } else if constexpr (is_ruvia_enum<t_type>) {
+        if constexpr (indexing) {
+            output.append_string_value(require_enum_name(value));
+        } else {
+            append_json_string(output, require_enum_name(value));
+        }
+    } else if constexpr (is_ruvia_string<t_type>) {
+        if constexpr (indexing) {
+            output.append_string_value(value.view());
+        } else {
+            append_json_string(output, value.view());
+        }
+    } else {
+        static_assert(always_false<t_type>, "unsupported JSON scalar type");
+    }
+}
+
 [[nodiscard]] std::shared_ptr<json_document> parse_borrowed_json_document(std::string_view body, std::size_t token_struct_size, model_parse_options options, bool require_object, bool strip_whitespace, std::string_view& out_slice);
 [[nodiscard]] std::shared_ptr<json_document> parse_owned_json_document(std::string& body, std::size_t token_struct_size, model_parse_options options, bool require_object, bool strip_whitespace, std::string_view& out_slice);
 [[nodiscard]] std::shared_ptr<json_document> parse_owning_field_json_document(std::string_view& input, std::size_t depth, std::size_t token_struct_size, bool require_object, json_parse_budget& budget, std::string_view& out_slice);
 [[nodiscard]] std::shared_ptr<json_document> clone_json_document_subtree(const json_document& source, std::uint32_t node_index, std::string_view slice, std::string_view& out_slice);
-[[nodiscard]] std::shared_ptr<json_document> build_serialized_json_document(std::string&& body, std::string_view& out_slice);
+[[nodiscard]] std::shared_ptr<json_document> extract_indexed_json_subtree_with_budget(const indexed_json_cursor& cursor, std::size_t token_struct_size, bool require_object, json_parse_budget& budget, std::string_view& out_slice);
+[[nodiscard]] bool skip_indexed_json_subtree_with_budget(const indexed_json_cursor& cursor, json_parse_budget& budget) noexcept;
 [[nodiscard]] unique_lookup<std::uint32_t> find_json_document_member(const json_document& doc, std::uint32_t object_node, std::string_view field) noexcept;
 [[nodiscard]] std::optional<std::uint32_t> find_json_document_pointer(const json_document& doc, std::uint32_t root_node, std::string_view pointer) noexcept;
 
@@ -575,6 +750,9 @@ class json_parse_budget;
 
 template <typename view_type>
 [[nodiscard]] std::optional<view_type> parse_json_view_value(std::string_view& input, std::size_t depth, bool require_object, json_parse_budget& budget);
+
+template <typename view_type>
+[[nodiscard]] std::optional<view_type> decode_indexed_json_view_value(const indexed_json_cursor& cursor, bool require_object, json_parse_budget& budget);
 
 }  // namespace detail
 
@@ -736,9 +914,9 @@ protected:
 
     template <json_object_model model_type>
     explicit json_token_base(const model_type& value) {
-        detail::json_wire_sink sink;
+        detail::json_indexing_wire_sink sink;
         detail::append_json_value(sink, value);
-        doc_ = detail::build_serialized_json_document(std::move(sink).finish(), slice_);
+        doc_ = std::move(sink).finish(slice_);
     }
 
     template <typename body_type>
@@ -771,6 +949,22 @@ struct json_token_options_access final {
     template <typename derived_type, fixed_string default_token>
     [[nodiscard]] static model_parse_options effective_options(const json_token_base<derived_type, default_token>& token) noexcept {
         return token.effective_options();
+    }
+
+    template <typename derived_type, fixed_string default_token>
+    [[nodiscard]] static const std::shared_ptr<json_document>& document(const json_token_base<derived_type, default_token>& token) noexcept {
+        return token.doc_;
+    }
+
+    template <typename derived_type, fixed_string default_token>
+    [[nodiscard]] static std::uint32_t node_index(const json_token_base<derived_type, default_token>& token) noexcept {
+        return token.node_index_;
+    }
+
+    template <typename derived_type, fixed_string default_token>
+    [[nodiscard]] static indexed_json_cursor cursor(const json_token_base<derived_type, default_token>& token) noexcept {
+        constexpr auto default_kind = std::same_as<derived_type, json_object> ? json_node_kind::object : json_node_kind::null;
+        return indexed_json_cursor::from_doc(token.doc_, token.node_index_, default_kind);
     }
 
     [[nodiscard]] static model_parse_options tighten(model_parse_options requested, model_parse_options bound) noexcept {
@@ -874,6 +1068,8 @@ private:
     friend struct detail::model_value_factory;
     template <typename view_type>
     friend std::optional<view_type> detail::parse_json_view_value(std::string_view&, std::size_t, bool, detail::json_parse_budget&);
+    template <typename view_type>
+    friend std::optional<view_type> detail::decode_indexed_json_view_value(const detail::indexed_json_cursor&, bool, detail::json_parse_budget&);
 
     using base_type::base_type;
 };
@@ -911,6 +1107,8 @@ private:
     friend struct detail::model_value_factory;
     template <typename view_type>
     friend std::optional<view_type> detail::parse_json_view_value(std::string_view&, std::size_t, bool, detail::json_parse_budget&);
+    template <typename view_type>
+    friend std::optional<view_type> detail::decode_indexed_json_view_value(const detail::indexed_json_cursor&, bool, detail::json_parse_budget&);
 
     using base_type::base_type;
 };
@@ -1410,11 +1608,291 @@ template <typename t_type>
     return value;
 }
 
+template <typename view_type>
+[[nodiscard]] inline std::optional<view_type> decode_indexed_json_view_value(const indexed_json_cursor& cursor, bool require_object, json_parse_budget& budget) {
+    std::string_view slice;
+    auto doc = extract_indexed_json_subtree_with_budget(cursor, sizeof(view_type), require_object, budget, slice);
+    if (!doc) {
+        return std::nullopt;
+    }
+    return view_type(std::move(doc), 0, slice);
+}
+
+template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool allow_stringified_int64 = false>
+[[nodiscard]] std::optional<t_type> decode_indexed_json_value(const indexed_json_cursor& cursor, std::size_t depth, json_parse_budget& budget, bool* element_had_issue = nullptr);
+
+[[nodiscard]] inline bool recover_invalid_indexed_json_element(json_parse_budget& budget, const indexed_json_cursor& cursor, std::size_t checkpoint, bool inner_issue, const model::model_path& path, std::string_view expected) {
+    if (budget.exhausted()) {
+        return false;
+    }
+    if (inner_issue) {
+        return true;
+    }
+    if (!budget.has_issue_sink()) {
+        return false;
+    }
+    budget.restore_elements(checkpoint);
+    if (!skip_indexed_json_subtree_with_budget(cursor, budget)) {
+        return false;
+    }
+    budget.add_issue(path, "invalid_type", expected);
+    return true;
+}
+
+template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64>
+[[nodiscard]] std::optional<sequence_type> decode_indexed_json_sequence_value(const indexed_json_cursor& cursor, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
+    if (cursor.kind() != json_node_kind::array) {
+        return std::nullopt;
+    }
+    using traits_type = json_sequence_value_traits<std::remove_cvref_t<sequence_type>>;
+    using element_type = typename traits_type::value_type;
+
+    sequence_type value;
+    if (!cursor.doc_) {
+        return value;
+    }
+    const auto& doc = *cursor.doc_;
+    const auto& node = cursor.node();
+    bool any_elem_issue = false;
+    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
+        if (!budget.consume_element()) {
+            return std::nullopt;
+        }
+        constexpr auto element_bytes = 4 * (sizeof(element_type) + sizeof(element_type*));
+        if (!budget.consume_bytes(element_bytes)) {
+            return std::nullopt;
+        }
+        const std::uint32_t child_idx = doc.array_children_[node.child_begin_ + i];
+        const auto child_cursor = cursor.child(child_idx);
+        const model::model_path item_path(budget.path(), static_cast<std::size_t>(i));
+        const json_parse_budget::path_scope scope(budget, item_path);
+        const auto elem_checkpoint = budget.element_checkpoint();
+        bool inner_issue = false;
+        auto element = decode_indexed_json_value<element_type, bin_encoding>(child_cursor, depth + 1, budget, &inner_issue);
+        if (element.has_value()) {
+            if (inner_issue) {
+                any_elem_issue = true;
+            }
+            traits_type::emplace(value, std::move(*element));
+            continue;
+        }
+        any_elem_issue = true;
+        if (!recover_invalid_indexed_json_element(budget, child_cursor, elem_checkpoint, inner_issue, item_path, model::expected_type_name<element_type, bin_encoding>())) {
+            return std::nullopt;
+        }
+    }
+    if (any_elem_issue && element_had_issue == nullptr) {
+        return std::nullopt;
+    }
+    if (any_elem_issue) {
+        *element_had_issue = true;
+    }
+    return value;
+}
+
+template <typename map_type>
+[[nodiscard]] std::optional<map_type> decode_indexed_json_map_value(const indexed_json_cursor& cursor, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
+    if (cursor.kind() != json_node_kind::object) {
+        return std::nullopt;
+    }
+    using v_type = typename std::remove_cvref_t<map_type>::mapped_type;
+
+    map_type value;
+    if (!cursor.doc_) {
+        return value;
+    }
+    const auto& doc = *cursor.doc_;
+    const auto& node = cursor.node();
+    bool any_elem_issue = false;
+    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
+        if (!budget.consume_scanned_token() || !budget.consume_element()) {
+            return std::nullopt;
+        }
+        constexpr auto entry_bytes = 2 * sizeof(typename map_type::entry_type);
+        if (!budget.consume_bytes(entry_bytes)) {
+            return std::nullopt;
+        }
+        const auto& member = doc.members_[node.child_begin_ + i];
+        const std::string_view key = doc.member_key(member);
+        const auto child_cursor = cursor.child(member.value_node_);
+        const model::model_path entry_path(budget.path(), key);
+        const json_parse_budget::path_scope scope(budget, entry_path);
+        const auto prepared_key = model_value_factory::prepare_map_key(value, key);
+        if (prepared_key.index_ != value.size()) {
+            if (!budget.has_issue_sink() || !skip_indexed_json_subtree_with_budget(child_cursor, budget)) {
+                return std::nullopt;
+            }
+            budget.add_issue(entry_path, "duplicate", "is duplicated");
+            any_elem_issue = true;
+            continue;
+        }
+        const auto elem_checkpoint = budget.element_checkpoint();
+        bool inner_issue = false;
+        auto parsed_val = decode_indexed_json_value<v_type>(child_cursor, depth + 1, budget, &inner_issue);
+        if (!parsed_val.has_value()) {
+            any_elem_issue = true;
+            if (!recover_invalid_indexed_json_element(budget, child_cursor, elem_checkpoint, inner_issue, entry_path, model::expected_type_name<v_type>())) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        if (inner_issue) {
+            any_elem_issue = true;
+        }
+        if (!budget.consume_owned_text(key.size(), 1)) {
+            return std::nullopt;
+        }
+        model_value_factory::emplace_parsed_map_new(value, string(key), std::move(*parsed_val), prepared_key.hash_);
+    }
+    if (any_elem_issue && element_had_issue == nullptr) {
+        return std::nullopt;
+    }
+    if (any_elem_issue) {
+        *element_had_issue = true;
+    }
+    return value;
+}
+
+template <typename parse_type>
+[[nodiscard]] auto decode_indexed_json_string_as(const indexed_json_cursor& cursor, json_parse_budget& budget, std::size_t copies, parse_type&& parse) -> decltype(parse(std::string_view{})) {
+    if (cursor.kind() != json_node_kind::string || cursor.doc_ == nullptr) {
+        return std::nullopt;
+    }
+    if (!cursor.node().escaped_) {
+        return parse(cursor.literal_string());
+    }
+    auto slice = cursor.doc_->node_slice(cursor.node());
+    return parse_json_string_as(slice, budget, copies, std::forward<parse_type>(parse));
+}
+
+template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_int64>
+[[nodiscard]] std::optional<t_type> decode_indexed_json_value(const indexed_json_cursor& cursor, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
+    using field_type = std::remove_cvref_t<t_type>;
+    if (depth > max_json_depth || budget.exhausted()) {
+        return std::nullopt;
+    }
+    if constexpr (is_ruvia_json_value<field_type> || is_ruvia_json_object<field_type>) {
+        return decode_indexed_json_view_value<field_type>(cursor, is_ruvia_json_object<field_type>, budget);
+    } else {
+        if (!budget.consume_scanned_token()) {
+            return std::nullopt;
+        }
+        const auto kind = cursor.kind();
+        if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
+            if (kind != json_node_kind::string || cursor.doc_ == nullptr) {
+                return std::nullopt;
+            }
+            const auto& node = cursor.node();
+            if (!node.escaped_) {
+                const auto raw = cursor.literal_string();
+                if (!budget.consume_owned_text(raw.size())) {
+                    return std::nullopt;
+                }
+                if constexpr (is_ruvia_string<field_type>) {
+                    return std::make_optional<field_type>(raw);
+                } else {
+                    return decode_model_binary(raw, bin_encoding);
+                }
+            }
+            auto slice = cursor.doc_->node_slice(node);
+            std::optional<std::string> decoded;
+            const auto token = parse_json_string_with_budget(slice, nullptr, [&](std::size_t chunk_bytes) noexcept {
+                return budget.consume_owned_text_chunk(chunk_bytes, 2, !decoded);
+            }, &decoded);
+            if (!token || !decoded) {
+                return std::nullopt;
+            }
+            if constexpr (is_ruvia_string<field_type>) {
+                return std::make_optional<field_type>(std::move(*decoded));
+            } else {
+                return decode_model_binary(std::string_view(*decoded), bin_encoding);
+            }
+        } else if constexpr (is_ruvia_uuid<field_type>) {
+            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+                return uuid::try_parse(text);
+            });
+        } else if constexpr (is_ruvia_decimal<field_type>) {
+            if (kind == json_node_kind::string) {
+                return decode_indexed_json_string_as(cursor, budget, 1, [](std::string_view text) noexcept {
+                    return decimal::try_parse(text);
+                });
+            }
+            if (kind != json_node_kind::number || cursor.doc_ == nullptr) {
+                return std::nullopt;
+            }
+            const auto& node = cursor.node();
+            return parse_json_fixed_decimal(cursor.doc_->node_slice(node), node.nonzero_significand_);
+        } else if constexpr (is_chrono_timestamp<field_type>) {
+            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+                return try_parse_rfc3339<typename field_type::duration>(text);
+            });
+        } else if constexpr (is_civil_date<field_type>) {
+            return decode_indexed_json_string_as(cursor, budget, 2, [](std::string_view text) noexcept {
+                return try_parse_civil_date(text);
+            });
+        } else if constexpr (is_ruvia_array<field_type> || is_ruvia_boxed_array<field_type>) {
+            return decode_indexed_json_sequence_value<field_type, bin_encoding>(cursor, depth, budget, element_had_issue);
+        } else if constexpr (is_ruvia_map<field_type>) {
+            return decode_indexed_json_map_value<field_type>(cursor, depth, budget, element_had_issue);
+        } else if constexpr (std::is_same_v<field_type, bool>) {
+            if (kind != json_node_kind::boolean || cursor.doc_ == nullptr) {
+                return std::nullopt;
+            }
+            return cursor.doc_->base_ptr_[cursor.node().offset_] == 't';
+        } else if constexpr (is_model_scalar<field_type>) {
+            if constexpr (allow_stringified_int64) {
+                if (kind == json_node_kind::string) {
+                    return decode_indexed_json_string_as(cursor, budget, 1, [](std::string_view text) noexcept {
+                        return parse_integer<field_type>(text);
+                    });
+                }
+            }
+            if (kind != json_node_kind::number || cursor.doc_ == nullptr) {
+                return std::nullopt;
+            }
+            const auto& node = cursor.node();
+            const auto slice = cursor.doc_->node_slice(node);
+            if constexpr (std::is_floating_point_v<field_type>) {
+                return convert_decimal_number<field_type>(slice, node.nonzero_significand_);
+            } else {
+                field_type parsed{};
+                const auto* const first = slice.data();
+                const auto* const last = first + slice.size();
+                const auto [end, error] = std::from_chars(first, last, parsed);
+                if (error != std::errc{} || end != last) {
+                    return std::nullopt;
+                }
+                return parsed;
+            }
+        } else if constexpr (is_schema_json_leaf<field_type>) {
+            return json_schema_field_codec<field_type>::decode_indexed(cursor, depth, budget, element_had_issue);
+        } else {
+            static_assert(always_false<field_type>, "RUVIA_MODEL JSON field type is not supported");
+        }
+    }
+}
+
 template <typename t_type>
-[[nodiscard]] std::optional<t_type> parse_json_document_from_remaining(std::string_view input, model_parse_options options) {
+[[nodiscard]] std::optional<t_type> decode_complete_indexed_json_value(const indexed_json_cursor& cursor, json_parse_budget& budget, bool& had_recorded_issues) {
+    if constexpr (!is_ruvia_json_value<t_type> && !is_ruvia_json_object<t_type>) {
+        if (!budget.consume_bytes(sizeof(t_type))) {
+            return std::nullopt;
+        }
+    }
+    bool element_had_issue = false;
+    auto value = decode_indexed_json_value<t_type>(cursor, 0, budget, budget.has_issue_sink() ? &element_had_issue : nullptr);
+    if (budget.exhausted()) {
+        return std::nullopt;
+    }
+    had_recorded_issues = budget.has_recorded_issues() || element_had_issue;
+    return value;
+}
+
+template <typename t_type>
+[[nodiscard]] std::optional<t_type> decode_indexed_json_from_remaining(const indexed_json_cursor& cursor, model_parse_options options) {
     bool had_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options);
-    auto value = parse_complete_json_value<t_type>(input, budget, had_issues);
+    auto value = decode_complete_indexed_json_value<t_type>(cursor, budget, had_issues);
     if (!value || had_issues) {
         return std::nullopt;
     }
@@ -1424,12 +1902,6 @@ template <typename t_type>
         }
     }
     return value;
-}
-
-template <typename t_type>
-[[nodiscard]] std::optional<t_type> parse_json_document(std::string_view input, model_parse_options options = {}) {
-    validate_model_parse_options(options);
-    return parse_json_document_from_remaining<t_type>(input, options);
 }
 
 template <typename t_type>
@@ -1450,7 +1922,7 @@ template <typename t_type>
         }
         return json_field_lookup<t_type>(std::optional<json_object>(json_object(doc, match.value_, doc->node_slice(child_node))));
     } else {
-        auto parsed_value = parse_json_document_from_remaining<t_type>(doc->node_slice(child_node), options);
+        auto parsed_value = decode_indexed_json_from_remaining<t_type>(indexed_json_cursor::from_doc(doc, match.value_), options);
         if (parsed_value) {
             if constexpr (contains_schema_json_type<t_type>) {
                 if (!json_schema_validation_codec<std::remove_cvref_t<t_type>>::rules_valid(*parsed_value)) {
@@ -1477,7 +1949,7 @@ template <model_field_type t_type>
         }
         return json_object(doc_, node_index_, doc_->node_slice(doc_->nodes_[node_index_]));
     } else {
-        auto parsed_value = detail::parse_json_document_from_remaining<t_type>(view(), effective_options());
+        auto parsed_value = detail::decode_indexed_json_from_remaining<t_type>(detail::indexed_json_cursor::from_doc(doc_, node_index_, kind_type::null), effective_options());
         if (!parsed_value) {
             return std::nullopt;
         }

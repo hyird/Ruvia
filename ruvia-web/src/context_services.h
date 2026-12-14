@@ -406,6 +406,23 @@ struct context_request_services final {
     request_stream_control* stream_control_{};
 };
 
+// Narrow routing overlay swapped when a standalone router dispatches over a
+// borrowed request-stream context, avoiding copies of the full context_services.
+struct context_routing_overlay final {
+    const route_table* routes_{nullptr};
+    rate_limiter* route_rate_limiter_{nullptr};
+    request_stream_callback_ref request_stream_{};
+    const borrowed_clients* router_clients_{nullptr};
+    const worker_state_registry* router_states_{nullptr};
+    std::size_t route_body_limit_{0};
+};
+
+struct context_request_body_binding final {
+    body_reader* wire_body_reader_{nullptr};
+    void* wire_read_all_target_{nullptr};
+    context_request_services::wire_read_all_fn_type wire_read_all_fn_{nullptr};
+};
+
 class context_services final {
 public:
     context_services() = delete;
@@ -581,6 +598,44 @@ public:
     void bind_routes(route_table&&) = delete;
     void bind_route_rate_limiter(detail::rate_limiter& limiter) noexcept {
         connection_services_.route_rate_limiter_ = &limiter;
+    }
+
+    void clear_request_stream() noexcept {
+        connection_services_.request_stream_ = {};
+    }
+
+    [[nodiscard]] context_routing_overlay save_routing_overlay() const noexcept {
+        return {
+            .routes_ = connection_services_.routes_,
+            .route_rate_limiter_ = connection_services_.route_rate_limiter_,
+            .request_stream_ = connection_services_.request_stream_,
+            .router_clients_ = connection_services_.router_clients_,
+            .router_states_ = connection_services_.router_states_,
+            .route_body_limit_ = request_services_.route_body_limit_,
+        };
+    }
+
+    void restore_routing_overlay(const context_routing_overlay& overlay) noexcept {
+        connection_services_.routes_ = overlay.routes_;
+        connection_services_.route_rate_limiter_ = overlay.route_rate_limiter_;
+        connection_services_.request_stream_ = overlay.request_stream_;
+        connection_services_.router_clients_ = overlay.router_clients_;
+        connection_services_.router_states_ = overlay.router_states_;
+        request_services_.route_body_limit_ = overlay.route_body_limit_;
+    }
+
+    [[nodiscard]] constexpr context_request_body_binding save_request_body() const noexcept {
+        return {
+            .wire_body_reader_ = request_services_.wire_body_reader_,
+            .wire_read_all_target_ = request_services_.wire_read_all_target_,
+            .wire_read_all_fn_ = request_services_.wire_read_all_fn_,
+        };
+    }
+
+    void restore_request_body(const context_request_body_binding& binding) noexcept {
+        request_services_.wire_body_reader_ = binding.wire_body_reader_;
+        request_services_.wire_read_all_target_ = binding.wire_read_all_target_;
+        request_services_.wire_read_all_fn_ = binding.wire_read_all_fn_;
     }
 
     [[nodiscard]] constexpr body_reader* wire_request_body() const noexcept {

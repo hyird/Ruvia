@@ -4,8 +4,10 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -43,30 +45,71 @@ task<db_rows> db_cache_query::operator()(operation_options options) && {
 
 namespace {
 
-constexpr std::string_view db_cache_entry_magic = "RUVIAQC\x03";
+constexpr std::string_view db_cache_entry_magic = "RUVIAQC\x04";
 constexpr std::string_view cache_prefix = "ruvia:qc:";
 constexpr std::string_view global_generation_tag = "__global__";
+constexpr std::string_view id_generation_tag_prefix = "id:";
 // Keep generation counters shared across deployments, but never read an
 // entry written by a deployment with different wire/dependency semantics.
-constexpr std::string_view id_entry_prefix = "v3:id:";
-constexpr std::string_view sql_entry_prefix = "v3:sql:";
+constexpr std::string_view id_entry_prefix = "v4:id:";
+constexpr std::string_view sql_entry_prefix = "v4:sql:";
 constexpr std::size_t digest_text_bytes = 2 * sha256_digest_size;
 constexpr char db_cache_row_marker = '\2';
+constexpr std::size_t cache_decimal_wire_bytes = 2U * sizeof(std::uint64_t) + 2U;
+constexpr std::size_t cache_cell_wire_bytes = 1U + sizeof(std::uint64_t) + sizeof(std::uint32_t);
 
-enum class cache_cell_tag : char {
-    null_value = 0,
-    wire_text = 1,
-    signed_int = 2,
-    unsigned_int = 3,
-    float64 = 4,
-    float32 = 5,
-    boolean = 6,
-    wire_bytes = 7,
-    date = 8,
-    timestamp = 9,
-    uuid = 10,
-    decimal = 11,
+static_assert(static_cast<std::uint8_t>(db_cell_kind::null_value) == 0U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::wire_text) == 1U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::wire_bytes) == 2U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::boolean) == 3U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::signed_int) == 4U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::unsigned_int) == 5U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::float32) == 6U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::float64) == 7U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::date) == 8U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::timestamp) == 9U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::uuid) == 10U);
+static_assert(static_cast<std::uint8_t>(db_cell_kind::decimal) == 11U);
+
+struct raw_decimal_limbs final {
+    std::uint64_t hi_;
+    std::uint64_t lo_;
 };
+static_assert(std::is_trivially_copyable_v<decimal>);
+static_assert(std::is_standard_layout_v<decimal>);
+static_assert(sizeof(decimal) == 3U * sizeof(std::uint64_t));
+static_assert(alignof(decimal) == alignof(std::uint64_t));
+
+[[nodiscard]] raw_decimal_limbs unpack_decimal_limbs(const decimal& value) noexcept {
+    raw_decimal_limbs limbs{};
+    std::memcpy(&limbs, &value, sizeof(limbs));
+    return limbs;
+}
+
+consteval raw_decimal_limbs compute_max_decimal_exclusive() noexcept {
+    std::uint64_t hi = 0;
+    std::uint64_t lo = 1;
+    for (std::uint8_t index = 0; index < decimal::max_digits; ++index) {
+        decimal_parse_access::multiply_add_10(hi, lo, 0);
+    }
+    return {hi, lo};
+}
+
+inline constexpr raw_decimal_limbs max_decimal_limbs_exclusive = compute_max_decimal_exclusive();
+
+[[nodiscard]] constexpr bool valid_decimal_parts(std::uint64_t hi, std::uint64_t lo, std::uint8_t scale, std::uint8_t negative) noexcept {
+    if (scale > decimal::max_digits || negative > 1U) {
+        return false;
+    }
+    if (negative == 1U && hi == 0 && lo == 0) {
+        return false;
+    }
+    if (hi > max_decimal_limbs_exclusive.hi_ ||
+        (hi == max_decimal_limbs_exclusive.hi_ && lo >= max_decimal_limbs_exclusive.lo_)) {
+        return false;
+    }
+    return true;
+}
 
 struct cache_entry_size final {
     void add(std::size_t bytes) {
@@ -76,67 +119,53 @@ struct cache_entry_size final {
         size_ += bytes;
     }
 
-    void append(std::string_view bytes) {
-        add(bytes.size());
-    }
-
-    void push_back(char) {
-        add(1);
-    }
-
     std::size_t size_{0};
 };
 
-template <typename output_type, typename read_type>
-void cache_integer(output_type& out, read_type read) {
-    using integer_type = std::invoke_result_t<read_type>;
-    if constexpr (std::is_same_v<output_type, cache_entry_size>) {
-        out.add(sizeof(integer_type));
-    } else {
-        const auto value = read();
-        std::array<char, sizeof(integer_type)> encoded;
-        for (std::size_t index = 0; index < encoded.size(); ++index) {
-            encoded[index] = static_cast<char>((value >> (index * 8)) & 255);
-        }
-        out.append(encoded.data(), encoded.size());
+template <std::unsigned_integral integer_type>
+void write_le(char*& cursor, integer_type value) noexcept {
+    for (std::size_t index = 0; index < sizeof(integer_type); ++index) {
+        cursor[index] = static_cast<char>((value >> (index * 8U)) & 0xFFU);
+    }
+    cursor += sizeof(integer_type);
+}
+
+template <std::unsigned_integral integer_type>
+[[nodiscard]] integer_type read_le_unchecked(const char* src) noexcept {
+    integer_type value = 0;
+    for (std::size_t index = 0; index < sizeof(integer_type); ++index) {
+        value |= static_cast<integer_type>(static_cast<unsigned char>(src[index])) << (index * 8U);
+    }
+    return value;
+}
+
+void write_bytes_slice(char*& cursor, std::string_view bytes) noexcept {
+    if (!bytes.empty()) {
+        std::memcpy(cursor, bytes.data(), bytes.size());
+        cursor += bytes.size();
     }
 }
 
-template <typename output_type>
-void cache_text(output_type& out, std::string_view value) {
-    cache_integer(out, [value] {
-        return static_cast<std::uint64_t>(value.size());
-    });
-    out.append(value);
+void write_u32_text(char*& cursor, std::string_view value) noexcept {
+    write_le(cursor, static_cast<std::uint32_t>(value.size()));
+    write_bytes_slice(cursor, value);
 }
 
 struct reader final {
     std::string_view bytes_;
 
-    template <typename integer_type>
-    std::optional<integer_type> number() noexcept {
+    template <std::unsigned_integral integer_type>
+    [[nodiscard]] std::optional<integer_type> number() noexcept {
         if (bytes_.size() < sizeof(integer_type)) {
             return std::nullopt;
         }
-        integer_type value = 0;
-        for (unsigned index = 0; index < sizeof(integer_type); ++index) {
-            value |= integer_type(static_cast<unsigned char>(bytes_[index])) << (index * 8);
-        }
+        const auto value = read_le_unchecked<integer_type>(bytes_.data());
         bytes_.remove_prefix(sizeof(integer_type));
         return value;
     }
 
-    std::optional<char> byte() noexcept {
-        if (bytes_.empty()) {
-            return std::nullopt;
-        }
-        const char value = bytes_.front();
-        bytes_.remove_prefix(1);
-        return value;
-    }
-
-    std::optional<std::string_view> text() noexcept {
-        const auto size = number<std::uint64_t>();
+    [[nodiscard]] std::optional<std::string_view> text_u32() noexcept {
+        const auto size = number<std::uint32_t>();
         if (!size.has_value() || *size > bytes_.size()) {
             return std::nullopt;
         }
@@ -164,6 +193,31 @@ struct reader final {
     return make_id_key_from_hex(prefix, shape, std::string_view(hex.data(), hex.size()));
 }
 
+[[nodiscard]] std::string make_id_generation_key_from_hex(std::string_view prefix, std::string_view digest_hex) {
+    std::string result;
+    result.reserve(prefix.size() + 4U + id_generation_tag_prefix.size() + digest_hex.size());
+    result.append(prefix).append("gen:").append(id_generation_tag_prefix).append(digest_hex);
+    return result;
+}
+
+[[nodiscard]] std::optional<std::string> try_extract_id_generation_tag(std::string_view prefix, std::string_view cache_key) {
+    if (!cache_key.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    const auto suffix = cache_key.substr(prefix.size());
+    if (!suffix.starts_with(id_entry_prefix)) {
+        return std::nullopt;
+    }
+    const auto colon = suffix.rfind(':');
+    if (colon == std::string_view::npos || colon + 1U + digest_text_bytes != suffix.size()) {
+        return std::nullopt;
+    }
+    std::string tag;
+    tag.reserve(id_generation_tag_prefix.size() + digest_text_bytes);
+    tag.append(id_generation_tag_prefix).append(suffix.substr(colon + 1U));
+    return tag;
+}
+
 void digest_text(sha256& digest, std::string_view value) {
     digest.update_u64_le(value.size());
     digest.update(value);
@@ -174,291 +228,356 @@ void digest_bytes(sha256& digest, byte_view value) {
     digest.update(value);
 }
 
-template <typename output_type>
-void encode_cell(const db_field& field, output_type& out) {
-    const auto kind = db_result_access::cell_kind(field);
-    switch (kind) {
-        case db_cell_kind::null_value:
-            out.push_back(static_cast<char>(cache_cell_tag::null_value));
-            return;
-        case db_cell_kind::wire_text:
-            out.push_back(static_cast<char>(cache_cell_tag::wire_text));
-            cache_text(out, *field.raw_text());
-            return;
-        case db_cell_kind::wire_bytes:
-            out.push_back(static_cast<char>(cache_cell_tag::wire_bytes));
-            cache_text(out, as_chars(*field.raw_bytes()));
-            return;
-        case db_cell_kind::boolean: {
-            out.push_back(static_cast<char>(cache_cell_tag::boolean));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return static_cast<std::uint8_t>(slot.primary_ != 0 ? 1U : 0U);
-            });
-            return;
-        }
-        case db_cell_kind::signed_int: {
-            out.push_back(static_cast<char>(cache_cell_tag::signed_int));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return slot.primary_;
-            });
-            return;
-        }
-        case db_cell_kind::unsigned_int: {
-            out.push_back(static_cast<char>(cache_cell_tag::unsigned_int));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return slot.primary_;
-            });
-            return;
-        }
-        case db_cell_kind::float32: {
-            out.push_back(static_cast<char>(cache_cell_tag::float32));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return static_cast<std::uint32_t>(slot.primary_);
-            });
-            return;
-        }
-        case db_cell_kind::float64: {
-            out.push_back(static_cast<char>(cache_cell_tag::float64));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return slot.primary_;
-            });
-            return;
-        }
-        case db_cell_kind::date: {
-            out.push_back(static_cast<char>(cache_cell_tag::date));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return static_cast<std::uint32_t>(slot.primary_);
-            });
-            cache_integer(out, [&slot] {
-                return slot.secondary_;
-            });
-            return;
-        }
-        case db_cell_kind::timestamp: {
-            out.push_back(static_cast<char>(cache_cell_tag::timestamp));
-            const auto& slot = db_result_access::cell_slot(field);
-            cache_integer(out, [&slot] {
-                return slot.primary_;
-            });
-            out.push_back(static_cast<char>(slot.secondary_));
-            return;
-        }
-        case db_cell_kind::uuid:
-            out.push_back(static_cast<char>(cache_cell_tag::uuid));
-            cache_text(out, as_chars(*field.raw_bytes()));
-            return;
-        case db_cell_kind::decimal: {
-            out.push_back(static_cast<char>(cache_cell_tag::decimal));
-            const auto& slot = db_result_access::cell_slot(field);
-            const auto& dec = db_result_access::cell_storage(field).decimals_.at(static_cast<std::size_t>(slot.primary_));
-            std::array<char, decimal::max_text_size> text_buf{};
-            cache_text(out, dec.format_to(text_buf));
-            return;
-        }
-    }
+[[nodiscard]] db_rows clone_db_rows(const db_rows& source) {
+    auto copy = db_result_access::make_result();
+    db_result_access::storage(copy) = db_result_access::storage(source);
+    return copy;
 }
 
-template <typename output_type>
-void encode_db_cache_entry(
-    std::span<const std::string> generation_keys,
+[[nodiscard]] std::size_t compute_db_cache_entry_size(
+    std::span<const std::string> entry_tags,
+    const db_rows& rows) {
+    if (!std::in_range<std::uint32_t>(entry_tags.size())) {
+        throw std::length_error("database query cache entry is too large");
+    }
+    const auto& storage = db_result_access::storage(rows);
+    const std::size_t col_count = storage.column_names_.size();
+    const std::size_t row_count = storage.row_count_;
+    if (!std::in_range<std::uint32_t>(row_count) || !std::in_range<std::uint32_t>(col_count)) {
+        throw std::length_error("database query cache entry is too large");
+    }
+    if (col_count == 0) {
+        if (!storage.cells_.empty() || !storage.text_arena_.empty() || !storage.byte_arena_.empty() || !storage.decimals_.empty()) {
+            throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
+        }
+    } else if (row_count > (std::numeric_limits<std::size_t>::max)() / col_count ||
+        storage.cells_.size() != row_count * col_count) {
+        throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
+    }
+
+    cache_entry_size total;
+    total.add(db_cache_entry_magic.size());
+    total.add(sizeof(std::uint32_t));
+    for (const auto& tag : entry_tags) {
+        if (!std::in_range<std::uint32_t>(tag.size())) {
+            throw std::length_error("database query cache entry is too large");
+        }
+        total.add(sizeof(std::uint32_t));
+        total.add(tag.size());
+        total.add(sizeof(std::uint64_t));
+    }
+    total.add(5U * sizeof(std::uint64_t));
+    for (const auto& name : storage.column_names_) {
+        if (!std::in_range<std::uint32_t>(name.size())) {
+            throw std::length_error("database query cache entry is too large");
+        }
+        total.add(sizeof(std::uint32_t));
+        total.add(name.size());
+    }
+    if (col_count == 0) {
+        total.add(row_count);
+    } else {
+        total.add(storage.text_arena_.size());
+        total.add(storage.byte_arena_.size());
+        if (storage.decimals_.size() > (std::numeric_limits<std::size_t>::max)() / cache_decimal_wire_bytes) {
+            throw std::length_error("database query cache entry is too large");
+        }
+        total.add(storage.decimals_.size() * cache_decimal_wire_bytes);
+        if (storage.cells_.size() > (std::numeric_limits<std::size_t>::max)() / cache_cell_wire_bytes) {
+            throw std::length_error("database query cache entry is too large");
+        }
+        total.add(storage.cells_.size() * cache_cell_wire_bytes);
+    }
+    return total.size_;
+}
+
+[[nodiscard]] std::string encode_db_cache_entry(
+    std::span<const std::string> entry_tags,
     std::span<const std::uint64_t> generations,
     const db_rows& rows,
-    output_type& out) {
-    const auto names = rows.column_names();
-    out.append(db_cache_entry_magic);
-    cache_integer(out, [&generation_keys] {
-        return static_cast<std::uint32_t>(generation_keys.size());
-    });
-    for (std::size_t i = 0; i < generation_keys.size(); ++i) {
-        cache_text(out, generation_keys[i]);
-        cache_integer(out, [&generations, i] {
-            return generations[i];
-        });
+    std::size_t exact_size) {
+    const auto& storage = db_result_access::storage(rows);
+    std::string encoded;
+    encoded.resize(exact_size);
+    char* cursor = encoded.data();
+
+    write_bytes_slice(cursor, db_cache_entry_magic);
+    write_le(cursor, static_cast<std::uint32_t>(entry_tags.size()));
+    for (std::size_t index = 0; index < entry_tags.size(); ++index) {
+        write_u32_text(cursor, entry_tags[index]);
+        write_le(cursor, generations[index]);
     }
-    cache_integer(out, [&rows] {
-        return static_cast<std::uint64_t>(rows.size());
-    });
-    cache_integer(out, [names] {
-        return static_cast<std::uint64_t>(names.size());
-    });
-    for (const auto& name : names) {
-        cache_text(out, name);
+    write_le(cursor, static_cast<std::uint64_t>(storage.row_count_));
+    write_le(cursor, static_cast<std::uint64_t>(storage.column_names_.size()));
+    write_le(cursor, static_cast<std::uint64_t>(storage.text_arena_.size()));
+    write_le(cursor, static_cast<std::uint64_t>(storage.byte_arena_.size()));
+    write_le(cursor, static_cast<std::uint64_t>(storage.decimals_.size()));
+    for (const auto& name : storage.column_names_) {
+        write_u32_text(cursor, name);
     }
-    for (const auto row : rows) {
-        if constexpr (std::is_same_v<output_type, cache_entry_size>) {
-            if (row.size() != names.size()) {
-                throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
-            }
+    if (storage.column_names_.empty()) {
+        if (storage.row_count_ != 0) {
+            std::memset(cursor, static_cast<unsigned char>(db_cache_row_marker), storage.row_count_);
+            cursor += storage.row_count_;
         }
-        out.push_back(db_cache_row_marker);
-        for (std::size_t index = 0; index < row.size(); ++index) {
-            encode_cell(row[index], out);
+    } else {
+        write_bytes_slice(cursor, storage.text_arena_);
+        if (!storage.byte_arena_.empty()) {
+            std::memcpy(cursor, storage.byte_arena_.data(), storage.byte_arena_.size());
+            cursor += storage.byte_arena_.size();
+        }
+        for (const auto& dec : storage.decimals_) {
+            const auto limbs = unpack_decimal_limbs(dec);
+            write_le(cursor, limbs.hi_);
+            write_le(cursor, limbs.lo_);
+            *cursor++ = static_cast<char>(dec.scale());
+            *cursor++ = static_cast<char>(dec.is_negative() ? 1U : 0U);
+        }
+        for (const auto& slot : storage.cells_) {
+            *cursor++ = static_cast<char>(static_cast<std::uint8_t>(slot.kind_));
+            write_le(cursor, slot.primary_);
+            write_le(cursor, slot.secondary_);
         }
     }
+    if (static_cast<std::size_t>(cursor - encoded.data()) != exact_size) {
+        std::terminate();
+    }
+    return encoded;
 }
 
-[[nodiscard]] bool read_cached_cell(reader& reader_value, db_rows_storage& storage) {
-    const auto tag_byte = reader_value.byte();
-    if (!tag_byte.has_value()) {
+[[nodiscard]] bool valid_cached_cell_slot(
+    std::uint8_t kind_byte,
+    std::uint64_t primary,
+    std::uint32_t secondary,
+    std::size_t text_arena_size,
+    std::size_t byte_arena_size,
+    std::size_t decimal_count) noexcept {
+    if (kind_byte > static_cast<std::uint8_t>(db_cell_kind::decimal)) {
         return false;
     }
-    switch (static_cast<cache_cell_tag>(*tag_byte)) {
-        case cache_cell_tag::null_value:
-            db_result_access::append_null(storage);
-            return true;
-        case cache_cell_tag::wire_text:
-            if (const auto value = reader_value.text()) {
-                db_result_access::append_text(storage, *value);
-                return true;
-            }
-            return false;
-        case cache_cell_tag::signed_int:
-            if (const auto value = reader_value.number<std::uint64_t>()) {
-                db_result_access::append_signed(storage, static_cast<std::int64_t>(*value));
-                return true;
-            }
-            return false;
-        case cache_cell_tag::unsigned_int:
-            if (const auto value = reader_value.number<std::uint64_t>()) {
-                db_result_access::append_unsigned(storage, *value);
-                return true;
-            }
-            return false;
-        case cache_cell_tag::float64:
-            if (const auto value = reader_value.number<std::uint64_t>()) {
-                db_result_access::append_double(storage, std::bit_cast<double>(*value));
-                return true;
-            }
-            return false;
-        case cache_cell_tag::float32:
-            if (const auto value = reader_value.number<std::uint32_t>()) {
-                db_result_access::append_float(storage, std::bit_cast<float>(*value));
-                return true;
-            }
-            return false;
-        case cache_cell_tag::boolean:
-            if (const auto flag = reader_value.byte(); flag == '\0' || flag == '\1') {
-                db_result_access::append_bool(storage, *flag == '\1');
-                return true;
-            }
-            return false;
-        case cache_cell_tag::wire_bytes:
-            if (const auto value = reader_value.text()) {
-                db_result_access::append_bytes(storage, as_bytes(*value));
-                return true;
-            }
-            return false;
-        case cache_cell_tag::date: {
-            const auto year = reader_value.number<std::uint32_t>();
-            const auto md = reader_value.number<std::uint32_t>();
-            if (!year.has_value() || !md.has_value()) {
+    switch (static_cast<db_cell_kind>(kind_byte)) {
+        case db_cell_kind::null_value:
+            return primary == 0 && secondary == 0;
+        case db_cell_kind::wire_text:
+            return primary <= text_arena_size && secondary <= text_arena_size - static_cast<std::size_t>(primary);
+        case db_cell_kind::wire_bytes:
+            return primary <= byte_arena_size && secondary <= byte_arena_size - static_cast<std::size_t>(primary);
+        case db_cell_kind::boolean:
+            return primary <= 1U && secondary == 0;
+        case db_cell_kind::signed_int:
+        case db_cell_kind::unsigned_int:
+        case db_cell_kind::float64:
+            return secondary == 0;
+        case db_cell_kind::float32:
+            return (primary >> 32U) == 0 && secondary == 0;
+        case db_cell_kind::date: {
+            if ((primary >> 32U) != 0 || (secondary >> 16U) != 0) {
                 return false;
             }
-            const auto month = static_cast<unsigned>((*md >> 8) & 0xFFU);
-            const auto day = static_cast<unsigned>(*md & 0xFFU);
-            const civil_date ymd{std::chrono::year{static_cast<int>(static_cast<std::int32_t>(*year))}, std::chrono::month{month}, std::chrono::day{day}};
-            if (!ymd.ok()) {
-                return false;
-            }
-            db_result_access::append_date(storage, ymd);
-            return true;
+            const auto year = static_cast<int>(static_cast<std::int32_t>(static_cast<std::uint32_t>(primary)));
+            const auto month = static_cast<unsigned>((secondary >> 8U) & 0xFFU);
+            const auto day = static_cast<unsigned>(secondary & 0xFFU);
+            return civil_date{std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}}.ok();
         }
-        case cache_cell_tag::timestamp: {
-            const auto value = reader_value.number<std::uint64_t>();
-            const auto digits = reader_value.byte();
-            if (value && digits && static_cast<unsigned char>(*digits) <= 6) {
-                db_result_access::append_timestamp(storage, utc_microseconds(std::chrono::microseconds(static_cast<std::int64_t>(*value))), static_cast<unsigned char>(*digits));
-                return true;
-            }
-            return false;
-        }
-        case cache_cell_tag::uuid:
-            if (const auto value = reader_value.text(); value && value->size() == 16) {
-                db_result_access::append_uuid(storage, as_bytes(*value));
-                return true;
-            }
-            return false;
-        case cache_cell_tag::decimal:
-            if (const auto value = reader_value.text()) {
-                if (const auto parsed = decimal::try_parse(*value)) {
-                    db_result_access::append_decimal(storage, *parsed);
-                    return true;
-                }
-            }
-            return false;
+        case db_cell_kind::timestamp:
+            return secondary <= 6U;
+        case db_cell_kind::uuid:
+            return secondary == 16U && primary <= byte_arena_size && 16U <= byte_arena_size - static_cast<std::size_t>(primary);
+        case db_cell_kind::decimal:
+            return primary < decimal_count && secondary == 0;
     }
     return false;
 }
 
-struct decoded_cache_entry final {
-    bool tags_match_;
-    std::vector<std::uint64_t> generations_;
-    db_rows rows_;
+struct validated_cache_frame final {
+    bool tags_match_{false};
+    std::vector<std::uint64_t> generations_{};
+    std::size_t row_count_{0};
+    std::size_t col_count_{0};
+    std::string_view columns_bytes_{};
+    std::string_view text_arena_{};
+    std::string_view byte_arena_{};
+    std::string_view decimals_bytes_{};
+    std::string_view cells_bytes_{};
 };
 
-[[nodiscard]] std::optional<decoded_cache_entry> decode_db_cache_entry(std::string_view raw_bytes, std::span<const std::string> expected_tags) {
+[[nodiscard]] std::optional<validated_cache_frame> validate_db_cache_frame(
+    std::string_view raw_bytes,
+    std::span<const std::string> expected_tags) {
     if (!raw_bytes.starts_with(db_cache_entry_magic)) {
         return std::nullopt;
     }
     reader reader_value{raw_bytes.substr(db_cache_entry_magic.size())};
     const auto gen_count = reader_value.number<std::uint32_t>();
-    if (!gen_count.has_value() || *gen_count > reader_value.bytes_.size() / 16) {
+    if (!gen_count.has_value() || *gen_count > reader_value.bytes_.size() / 13U) {
         return std::nullopt;
     }
-    bool tags_match = *gen_count == expected_tags.size();
+    bool tags_match = std::cmp_equal(*gen_count, expected_tags.size());
     std::vector<std::uint64_t> gens;
-    gens.reserve(*gen_count);
-    for (std::uint32_t i = 0; i < *gen_count; ++i) {
-        const auto gk = reader_value.text();
+    if (tags_match) {
+        gens.reserve(*gen_count);
+    }
+    for (std::uint32_t index = 0; index < *gen_count; ++index) {
+        const auto gk = reader_value.text_u32();
         const auto gv = reader_value.number<std::uint64_t>();
         if (!gk.has_value() || gk->empty() || !gv.has_value()) {
             return std::nullopt;
         }
-        tags_match = tags_match && *gk == expected_tags[i];
-        gens.push_back(*gv);
+        if (tags_match) {
+            if (*gk == expected_tags[index]) {
+                gens.push_back(*gv);
+            } else {
+                tags_match = false;
+                gens.clear();
+            }
+        }
     }
 
-    const auto count = reader_value.number<std::uint64_t>();
-    const auto columns = reader_value.number<std::uint64_t>();
-    if (!count.has_value() || !columns.has_value() || !std::in_range<std::size_t>(*columns) || !std::in_range<std::size_t>(*count) || *columns > reader_value.bytes_.size() / 8) {
+    const auto row_count = reader_value.number<std::uint64_t>();
+    const auto col_count = reader_value.number<std::uint64_t>();
+    const auto text_arena_bytes = reader_value.number<std::uint64_t>();
+    const auto byte_arena_bytes = reader_value.number<std::uint64_t>();
+    const auto decimal_count = reader_value.number<std::uint64_t>();
+    if (!row_count.has_value() || !col_count.has_value() || !text_arena_bytes.has_value() ||
+        !byte_arena_bytes.has_value() || !decimal_count.has_value() ||
+        !std::in_range<std::uint32_t>(*row_count) || !std::in_range<std::size_t>(*row_count) ||
+        !std::in_range<std::uint32_t>(*col_count) || !std::in_range<std::size_t>(*col_count) ||
+        *col_count > reader_value.bytes_.size() / sizeof(std::uint32_t)) {
         return std::nullopt;
     }
-    auto result_value = db_result_access::make_result();
-    auto& storage = db_result_access::storage(result_value);
-    storage.column_names_.reserve(static_cast<std::size_t>(*columns));
-    for (std::uint64_t index = 0; index < *columns; ++index) {
-        const auto name = reader_value.text();
-        if (!name.has_value()) {
+
+    const char* const cols_begin = reader_value.bytes_.data();
+    for (std::uint64_t index = 0; index < *col_count; ++index) {
+        if (!reader_value.text_u32().has_value()) {
             return std::nullopt;
         }
-        storage.column_names_.emplace_back(*name);
     }
-    if (*count > reader_value.bytes_.size() / (*columns + 1)) {
-        return std::nullopt;
-    }
-    db_result_access::reserve_result(storage, static_cast<std::size_t>(*count), static_cast<std::size_t>(*columns));
-    for (std::uint64_t row_index = 0; row_index < *count; ++row_index) {
-        if (reader_value.byte() != db_cache_row_marker) {
+    const std::string_view columns_bytes(cols_begin, static_cast<std::size_t>(reader_value.bytes_.data() - cols_begin));
+
+    const auto rows_sz = static_cast<std::size_t>(*row_count);
+    const auto cols_sz = static_cast<std::size_t>(*col_count);
+    if (cols_sz == 0) {
+        if (*text_arena_bytes != 0 || *byte_arena_bytes != 0 || *decimal_count != 0 ||
+            reader_value.bytes_.size() != rows_sz) {
             return std::nullopt;
         }
-        for (std::uint64_t index = 0; index < *columns; ++index) {
-            if (!read_cached_cell(reader_value, storage)) {
+        for (const char marker : reader_value.bytes_) {
+            if (marker != db_cache_row_marker) {
                 return std::nullopt;
             }
         }
-        db_result_access::finish_row(storage);
+        return validated_cache_frame{
+            .tags_match_ = tags_match,
+            .generations_ = std::move(gens),
+            .row_count_ = rows_sz,
+            .col_count_ = 0U,
+            .columns_bytes_ = columns_bytes,
+        };
     }
-    if (!reader_value.bytes_.empty()) {
+
+    if (rows_sz > (std::numeric_limits<std::size_t>::max)() / cols_sz) {
         return std::nullopt;
     }
+    const std::size_t cell_count = rows_sz * cols_sz;
+    std::size_t rem = reader_value.bytes_.size();
+    if (*text_arena_bytes > rem) {
+        return std::nullopt;
+    }
+    const auto text_sz = static_cast<std::size_t>(*text_arena_bytes);
+    rem -= text_sz;
+    if (*byte_arena_bytes > rem) {
+        return std::nullopt;
+    }
+    const auto byte_sz = static_cast<std::size_t>(*byte_arena_bytes);
+    rem -= byte_sz;
+    if (*decimal_count > rem / cache_decimal_wire_bytes) {
+        return std::nullopt;
+    }
+    const auto dec_count = static_cast<std::size_t>(*decimal_count);
+    const std::size_t dec_bytes_sz = dec_count * cache_decimal_wire_bytes;
+    rem -= dec_bytes_sz;
+    if (cell_count > rem / cache_cell_wire_bytes || rem != cell_count * cache_cell_wire_bytes) {
+        return std::nullopt;
+    }
+    const std::size_t cells_bytes_sz = cell_count * cache_cell_wire_bytes;
+
+    const auto text_slice = reader_value.bytes_.substr(0, text_sz);
+    const auto byte_slice = reader_value.bytes_.substr(text_sz, byte_sz);
+    const auto dec_slice = reader_value.bytes_.substr(text_sz + byte_sz, dec_bytes_sz);
+    const auto cells_slice = reader_value.bytes_.substr(text_sz + byte_sz + dec_bytes_sz, cells_bytes_sz);
+
+    for (std::size_t index = 0; index < dec_count; ++index) {
+        const char* const ptr = dec_slice.data() + index * cache_decimal_wire_bytes;
+        const auto hi = read_le_unchecked<std::uint64_t>(ptr);
+        const auto lo = read_le_unchecked<std::uint64_t>(ptr + sizeof(std::uint64_t));
+        const auto scale = static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[2U * sizeof(std::uint64_t)]));
+        const auto neg = static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[2U * sizeof(std::uint64_t) + 1U]));
+        if (!valid_decimal_parts(hi, lo, scale, neg)) {
+            return std::nullopt;
+        }
+    }
+
+    for (std::size_t index = 0; index < cell_count; ++index) {
+        const char* const ptr = cells_slice.data() + index * cache_cell_wire_bytes;
+        const auto kind_byte = static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[0]));
+        const auto primary = read_le_unchecked<std::uint64_t>(ptr + 1U);
+        const auto secondary = read_le_unchecked<std::uint32_t>(ptr + 1U + sizeof(std::uint64_t));
+        if (!valid_cached_cell_slot(kind_byte, primary, secondary, text_sz, byte_sz, dec_count)) {
+            return std::nullopt;
+        }
+    }
+
+    return validated_cache_frame{
+        .tags_match_ = tags_match,
+        .generations_ = std::move(gens),
+        .row_count_ = rows_sz,
+        .col_count_ = cols_sz,
+        .columns_bytes_ = columns_bytes,
+        .text_arena_ = text_slice,
+        .byte_arena_ = byte_slice,
+        .decimals_bytes_ = dec_slice,
+        .cells_bytes_ = cells_slice,
+    };
+}
+
+[[nodiscard]] db_rows materialize_cached_rows(const validated_cache_frame& frame) {
+    auto result_value = db_result_access::make_result();
+    auto& storage = db_result_access::storage(result_value);
+    storage.column_names_.reserve(frame.col_count_);
+    reader col_reader{frame.columns_bytes_};
+    for (std::size_t index = 0; index < frame.col_count_; ++index) {
+        storage.column_names_.emplace_back(*col_reader.text_u32());
+    }
+    if (frame.col_count_ > 0) {
+        storage.text_arena_.assign(frame.text_arena_.data(), frame.text_arena_.size());
+        if (!frame.byte_arena_.empty()) {
+            const auto* const bytes_begin = reinterpret_cast<const std::byte*>(frame.byte_arena_.data());
+            storage.byte_arena_.assign(bytes_begin, bytes_begin + frame.byte_arena_.size());
+        }
+        const std::size_t dec_count = frame.decimals_bytes_.size() / cache_decimal_wire_bytes;
+        storage.decimals_.reserve(dec_count);
+        for (std::size_t index = 0; index < dec_count; ++index) {
+            const char* const ptr = frame.decimals_bytes_.data() + index * cache_decimal_wire_bytes;
+            const auto hi = read_le_unchecked<std::uint64_t>(ptr);
+            const auto lo = read_le_unchecked<std::uint64_t>(ptr + sizeof(std::uint64_t));
+            const auto scale = static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[2U * sizeof(std::uint64_t)]));
+            const auto neg = static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[2U * sizeof(std::uint64_t) + 1U]));
+            storage.decimals_.push_back(decimal_parse_access::from_parts(hi, lo, scale, neg == 1U));
+        }
+        const std::size_t cell_count = frame.row_count_ * frame.col_count_;
+        storage.cells_.resize(cell_count);
+        for (std::size_t index = 0; index < cell_count; ++index) {
+            const char* const ptr = frame.cells_bytes_.data() + index * cache_cell_wire_bytes;
+            storage.cells_[index] = db_cell_slot{
+                .primary_ = read_le_unchecked<std::uint64_t>(ptr + 1U),
+                .secondary_ = read_le_unchecked<std::uint32_t>(ptr + 1U + sizeof(std::uint64_t)),
+                .kind_ = static_cast<db_cell_kind>(static_cast<std::uint8_t>(static_cast<unsigned char>(ptr[0]))),
+            };
+        }
+    }
+    db_result_access::set_row_count(storage, frame.row_count_);
     db_result_access::finalize_columns(storage);
-    return decoded_cache_entry{tags_match, std::move(gens), std::move(result_value)};
+    return result_value;
 }
 
 // --- Lightweight SQL Lexical Scanner for Read/Write Table Tags ---
@@ -1018,25 +1137,25 @@ void rethrow_unless_ignorable_cache_store_error(const std::exception_ptr& failur
     }
 }
 
-[[nodiscard]] std::optional<decoded_cache_entry> validate_and_decode_cached_entry(
+[[nodiscard]] std::optional<validated_cache_frame> validate_cached_frame(
     std::string_view bytes_value,
     std::span<const std::string> expected_tags,
     const operation_deadline& deadline,
     bool ignore_errors) {
-    auto decoded = decode_db_cache_entry(bytes_value, expected_tags);
+    auto validated = validate_db_cache_frame(bytes_value, expected_tags);
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
-    if (!decoded.has_value()) {
+    if (!validated.has_value()) {
         if (!ignore_errors) {
             throw conversion_error(conversion_error::code_type::invalid_format, "invalid database query cache entry");
         }
         return std::nullopt;
     }
-    if (!decoded->tags_match_) {
+    if (!validated->tags_match_) {
         return std::nullopt;
     }
-    return decoded;
+    return validated;
 }
 
 #ifdef RUVIA_ENABLE_REDIS
@@ -1107,6 +1226,8 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
     return pattern;
 }
 
+}  // namespace
+
 class redis_query_cache_store final : public db_query_cache_store {
 public:
     explicit redis_query_cache_store(const redis_executor& redis) :
@@ -1138,6 +1259,13 @@ public:
     task<void> remove(std::string_view key, operation_options options) override {
         const std::string_view keys[]{key};
         return discard_redis_result(redis_.with_options(std::move(options)).del(std::span<const std::string_view>(keys)));
+    }
+
+    [[nodiscard]] task<void> remove_batch(std::span<const std::string> keys, const operation_options& options, const operation_deadline& deadline_value) {
+        if (keys.empty()) {
+            return completed_void_task();
+        }
+        return discard_redis_result(start_redis_delete_batch(redis_, keys, options, deadline_value));
     }
 
     task<void> clear_prefix(std::string_view prefix, operation_options options) override {
@@ -1250,9 +1378,9 @@ private:
     const redis_script cas_script_;
     const redis_script advance_script_;
 };
-#endif
-
+#else
 }  // namespace
+#endif
 
 std::string db_cache_generation_key(std::string_view prefix, std::string_view normalized_tag) {
     std::string key;
@@ -1725,8 +1853,15 @@ std::string db_cache_key(std::string_view prefix, std::string_view id, db_cache_
                 break;
             }
             case db_value_type::decimal: {
-                std::array<char, decimal::max_text_size> text_buf{};
-                digest_text(input, value.decimal_value().format_to(text_buf));
+                const auto dec = value.decimal_value();
+                const auto limbs = unpack_decimal_limbs(dec);
+                input.update_u64_le(limbs.hi_);
+                input.update_u64_le(limbs.lo_);
+                const std::array<char, 2> meta{
+                    static_cast<char>(dec.scale()),
+                    static_cast<char>(dec.is_negative() ? 1U : 0U),
+                };
+                input.update(std::string_view(meta.data(), meta.size()));
                 break;
             }
         }
@@ -1744,23 +1879,53 @@ db_query_cache_state::db_query_cache_state(const worker_ref& worker_value, std::
     prefix_(std::move(prefix)),
     store_(std::move(store)),
     fills_(),
+    fills_by_tag_(),
     maintenance_scope_(worker_value) {
     if (!store_) {
         throw std::invalid_argument("database query cache store must not be null");
     }
 }
 
+#ifdef RUVIA_ENABLE_REDIS
+db_query_cache_state::db_query_cache_state(const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& config, std::string prefix) :
+    worker_(worker_value),
+    duration_(config.duration_),
+    ignore_errors_(config.ignore_errors_),
+    tracks_redis_io_metrics_(true),
+    prefix_(std::move(prefix)),
+    store_(),
+    builtin_redis_store_(nullptr),
+    fills_(),
+    fills_by_tag_(),
+    maintenance_scope_(worker_value) {
+    if (!redis.worker().is_current()) {
+        throw std::logic_error("Redis query cache store must be created on its bound worker");
+    }
+    auto redis_store = std::make_shared<redis_query_cache_store>(redis);
+    builtin_redis_store_ = redis_store.get();
+    store_ = std::move(redis_store);
+}
+#endif
+
 db_query_cache_state::~db_query_cache_state() = default;
 
 class db_query_cache_state::fill_lead final {
 public:
-    fill_lead(db_query_cache_state& state, fill_pointer listed) noexcept :
+    fill_lead(db_query_cache_state& state, fill_pointer listed) :
         state_(state),
-        fill_(std::move(listed)) {}
+        fill_(std::move(listed)) {
+        state_.fills_.emplace(std::string_view(fill_->key_), fill_);
+        try {
+            state_.index_fill_dependencies(*fill_);
+        } catch (...) {
+            state_.fills_.erase(std::string_view(fill_->key_));
+            throw;
+        }
+    }
     fill_lead(const fill_lead&) = delete;
     fill_lead& operator=(const fill_lead&) = delete;
     ~fill_lead() {
-        state_.unlist_fill(*fill_);
+        release_from_tables();
         fill_->done_.request_stop();
     }
 
@@ -1768,9 +1933,24 @@ public:
         return *fill_;
     }
 
+    void publish_result(const db_rows& rows) {
+        release_from_tables();
+        if (fill_->awaited_ && !fill_->invalidated_ && fill_.use_count() > 1) {
+            fill_->shared_rows_.emplace(clone_db_rows(rows));
+        }
+    }
+
 private:
+    void release_from_tables() noexcept {
+        if (!unlisted_) {
+            unlisted_ = true;
+            state_.unlist_fill(*fill_);
+        }
+    }
+
     db_query_cache_state& state_;
     fill_pointer fill_;
+    bool unlisted_{false};
 };
 
 void db_query_cache_state::close_now() noexcept {
@@ -1825,10 +2005,97 @@ void db_query_cache_state::check_wait(sleep_status status, const stop_source& si
     }
 }
 
+void db_query_cache_state::index_fill_dependencies(fill& listed) {
+    const std::size_t tag_offset = prefix_.size() + 4U;
+    std::size_t indexed_count = 0;
+    try {
+        for (const auto& gk : listed.gen_keys_) {
+            const auto tag = std::string_view(gk).substr(tag_offset);
+            if (tag == global_generation_tag) {
+                ++indexed_count;
+                continue;
+            }
+            auto it = fills_by_tag_.find(tag);
+            if (it == fills_by_tag_.end()) {
+                it = fills_by_tag_.emplace(std::string(tag), std::vector<fill*>{}).first;
+            }
+            it->second.push_back(&listed);
+            ++indexed_count;
+        }
+    } catch (...) {
+        for (std::size_t index = 0; index < indexed_count; ++index) {
+            const auto tag = std::string_view(listed.gen_keys_[index]).substr(tag_offset);
+            if (tag == global_generation_tag) {
+                continue;
+            }
+            if (const auto it = fills_by_tag_.find(tag); it != fills_by_tag_.end()) {
+                std::erase(it->second, &listed);
+                if (it->second.empty()) {
+                    fills_by_tag_.erase(it);
+                }
+            }
+        }
+        throw;
+    }
+}
+
+void db_query_cache_state::unindex_fill_dependencies(const fill& ended) noexcept {
+    const std::size_t tag_offset = prefix_.size() + 4U;
+    for (const auto& gk : ended.gen_keys_) {
+        const auto tag = std::string_view(gk).substr(tag_offset);
+        if (tag == global_generation_tag) {
+            continue;
+        }
+        const auto it = fills_by_tag_.find(tag);
+        if (it == fills_by_tag_.end()) {
+            continue;
+        }
+        auto& bucket = it->second;
+        for (std::size_t index = 0; index < bucket.size(); ++index) {
+            if (bucket[index] == &ended) {
+                bucket[index] = bucket.back();
+                bucket.pop_back();
+                break;
+            }
+        }
+        if (bucket.empty()) {
+            fills_by_tag_.erase(it);
+        }
+    }
+}
+
 void db_query_cache_state::unlist_fill(const fill& ended) noexcept {
+    unindex_fill_dependencies(ended);
     const auto it = fills_.find(ended.key_);
     if (it != fills_.end() && it->second.get() == &ended) {
         fills_.erase(it);
+    }
+}
+
+void db_query_cache_state::invalidate_fills_by_generation_keys(std::span<const std::string> gen_keys) noexcept {
+    if (fills_.empty()) {
+        return;
+    }
+    const std::size_t tag_offset = prefix_.size() + 4U;
+    for (const auto& gk : gen_keys) {
+        if (gk.size() >= tag_offset && std::string_view(gk).substr(tag_offset) == global_generation_tag) {
+            for (auto& [key_view, listed] : fills_) {
+                (void)key_view;
+                listed->invalidated_ = true;
+            }
+            return;
+        }
+    }
+    for (const auto& gk : gen_keys) {
+        if (gk.size() < tag_offset) {
+            continue;
+        }
+        const auto tag = std::string_view(gk).substr(tag_offset);
+        if (const auto it = fills_by_tag_.find(tag); it != fills_by_tag_.end()) {
+            for (fill* const listed : it->second) {
+                listed->invalidated_ = true;
+            }
+        }
     }
 }
 
@@ -1839,12 +2106,26 @@ std::optional<std::string> db_query_cache_state::key(const db_query& query, cons
     return db_cache_key(prefix_, query.cache_id(), query.cache_shape(), statement.sql(), statement.params(), driver);
 }
 
-task<db_rows> db_query_cache_state::wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline) {
+task<db_rows> db_query_cache_state::wrap(
+    std::optional<std::chrono::milliseconds> duration,
+    std::string key,
+    std::vector<std::string> tags,
+    db_cache_query database,
+    operation_options options,
+    operation_deadline deadline,
+    std::optional<std::vector<std::string>> precomputed_read_tags) {
     require_open();
-    return query(std::move(key), duration.value_or(duration_), std::move(tags), std::move(database), std::move(options), deadline);
+    return query(std::move(key), duration.value_or(duration_), std::move(tags), std::move(precomputed_read_tags), std::move(database), std::move(options), deadline);
 }
 
-task<db_rows> db_query_cache_state::query(std::string key, std::chrono::milliseconds duration, std::vector<std::string> entry_tags, db_cache_query database, operation_options caller_options, operation_deadline deadline) {
+task<db_rows> db_query_cache_state::query(
+    std::string key,
+    std::chrono::milliseconds duration,
+    std::vector<std::string> entry_tags,
+    std::optional<std::vector<std::string>> precomputed_read_tags,
+    db_cache_query database,
+    operation_options caller_options,
+    operation_deadline deadline) {
     const linked_operation_options linked(caller_options, stop_.token());
     const operation_options& options = linked.options();
     require_running(options.stop_token_);
@@ -1857,14 +2138,26 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         std::ranges::transform(tag, tag.begin(), ascii_lower);
     }
     entry_tags.emplace_back(global_generation_tag);
-    bool read_tags_ambiguous = false;
-    extract_sql_read_tags_checked(database.sql(), entry_tags, &read_tags_ambiguous);
-    // Explicit tags are additional invalidation dependencies, not a
-    // replacement for the tables inferred from SQL. If the scanner cannot
-    // establish the complete read set, caching would permit a stale result.
-    if (read_tags_ambiguous) {
-        co_return co_await std::move(database)(options);
+    if (auto id_tag = try_extract_id_generation_tag(prefix_, key); id_tag.has_value()) {
+        entry_tags.push_back(std::move(*id_tag));
     }
+    if (precomputed_read_tags.has_value()) {
+        entry_tags.insert(
+            entry_tags.end(),
+            std::make_move_iterator(precomputed_read_tags->begin()),
+            std::make_move_iterator(precomputed_read_tags->end()));
+        dedup_sorted(entry_tags);
+    } else {
+        bool read_tags_ambiguous = false;
+        extract_sql_read_tags_checked(database.sql(), entry_tags, &read_tags_ambiguous);
+        // Explicit tags are additional invalidation dependencies, not a
+        // replacement for the tables inferred from SQL. If the scanner cannot
+        // establish the complete read set, caching would permit a stale result.
+        if (read_tags_ambiguous) {
+            co_return co_await std::move(database)(options);
+        }
+    }
+
     std::vector<std::string> gen_keys;
     gen_keys.reserve(entry_tags.size());
     for (const auto& tag : entry_tags) {
@@ -1887,16 +2180,16 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         }
         require_running(options.stop_token_);
         if (store_read_ok && bytes_value.has_value()) {
-            if (auto entry = validate_and_decode_cached_entry(*bytes_value, entry_tags, deadline, ignore_errors_)) {
+            if (const auto frame = validate_cached_frame(*bytes_value, entry_tags, deadline, ignore_errors_)) {
                 bool gen_match = false;
                 try {
-                    gen_match = (co_await store_->get_generations(gen_key_views, remaining_cache_options(options, deadline))) == entry->generations_;
+                    gen_match = (co_await store_->get_generations(gen_key_views, remaining_cache_options(options, deadline))) == frame->generations_;
                 } catch (...) {
                     rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
                 }
                 require_running(options.stop_token_);
                 if (gen_match) {
-                    co_return std::move(entry->rows_);
+                    co_return materialize_cached_rows(*frame);
                 }
             }
         }
@@ -1915,15 +2208,20 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         const stop_group wake{options.stop_token_, signal.token()};
         const auto woken = co_await sleep_until(worker_, deadline.deadline().value_or((std::chrono::steady_clock::time_point::max)()), wake.token());
         check_wait(woken, signal, options.stop_token_, deadline);
-        if (may_share && !joined->invalidated_ && !joined->encoded_bytes_.empty()) {
-            if (auto entry = validate_and_decode_cached_entry(joined->encoded_bytes_, entry_tags, deadline, ignore_errors_)) {
-                co_return std::move(entry->rows_);
+        if (may_share && !joined->invalidated_ && joined->shared_rows_.has_value() && joined->gen_keys_ == gen_keys) {
+            if (joined.use_count() == 1) {
+                co_return std::move(*joined->shared_rows_);
             }
+            co_return clone_db_rows(*joined->shared_rows_);
         }
     }
 
-    auto listed = std::make_shared<fill>(std::move(key));
-    fills_.emplace(std::string_view(listed->key_), listed);
+    auto listed = std::make_shared<fill>(std::move(key), std::move(gen_keys));
+    gen_key_views.clear();
+    gen_key_views.reserve(listed->gen_keys_.size());
+    for (const auto& gk : listed->gen_keys_) {
+        gen_key_views.emplace_back(gk);
+    }
     fill_lead lead(*this, std::move(listed));
     if (deadline.expired()) {
         throw_db_cache_timeout();
@@ -1946,13 +2244,12 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
 
     const auto elapsed = std::chrono::floor<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     auto& filled = lead.get();
-    if (filled.invalidated_ || read_gens.size() != gen_keys.size() || (elapsed >= duration && !filled.awaited_)) {
+    if (filled.invalidated_ || read_gens.size() != filled.gen_keys_.size() || (elapsed >= duration && !filled.awaited_)) {
         co_return rows;
     }
 
-    cache_entry_size entry_size;
-    encode_db_cache_entry(entry_tags, read_gens, rows, entry_size);
-    const bool write_to_store = elapsed < duration && store_->accepts_entry_size(entry_size.size_);
+    const std::size_t exact_entry_size = compute_db_cache_entry_size(entry_tags, rows);
+    const bool write_to_store = elapsed < duration && store_->accepts_entry_size(exact_entry_size);
     if (!write_to_store) {
         if (!filled.awaited_) {
             co_return rows;
@@ -1973,40 +2270,39 @@ task<db_rows> db_query_cache_state::query(std::string key, std::chrono::millisec
         if (!current || filled.invalidated_) {
             co_return rows;
         }
+        lead.publish_result(rows);
+        co_return rows;
     }
 
-    std::string encoded_bytes;
-    encoded_bytes.reserve(entry_size.size_);
-    encode_db_cache_entry(entry_tags, read_gens, rows, encoded_bytes);
-
-    if (write_to_store) {
-        std::vector<db_cache_generation_expectation> expectations;
-        expectations.reserve(gen_keys.size());
-        for (std::size_t i = 0; i < gen_keys.size(); ++i) {
-            expectations.push_back({gen_keys[i], read_gens[i]});
-        }
-        filled.phase_ = fill::phase::writing;
-        bool stored = false;
-        try {
-            stored = co_await store_->compare_and_set(filled.key_, encoded_bytes, duration - elapsed, expectations, remaining_cache_options(options, deadline));
-        } catch (...) {
-            rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
-        }
-        require_running(options.stop_token_);
-        if (deadline.expired()) {
-            throw_db_cache_timeout();
-        }
-        if (!stored) {
-            co_return rows;
-        }
+    const auto encoded_bytes = encode_db_cache_entry(entry_tags, read_gens, rows, exact_entry_size);
+    std::vector<db_cache_generation_expectation> expectations;
+    expectations.reserve(filled.gen_keys_.size());
+    for (std::size_t index = 0; index < filled.gen_keys_.size(); ++index) {
+        expectations.push_back({filled.gen_keys_[index], read_gens[index]});
     }
-    if (filled.awaited_ && !filled.invalidated_) {
-        filled.encoded_bytes_ = std::move(encoded_bytes);
+    filled.phase_ = fill::phase::writing;
+    bool stored = false;
+    try {
+        stored = co_await store_->compare_and_set(filled.key_, encoded_bytes, duration - elapsed, expectations, remaining_cache_options(options, deadline));
+    } catch (...) {
+        rethrow_unless_ignorable_cache_store_error(std::current_exception(), deadline, ignore_errors_);
+    }
+    require_running(options.stop_token_);
+    if (deadline.expired()) {
+        throw_db_cache_timeout();
+    }
+    if (stored) {
+        lead.publish_result(rows);
     }
     co_return rows;
 }
 
-task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::string>> keys, request_io_metrics* io_metrics, operation_options caller_options, stop_token request_stop) {
+task<void> db_query_cache_state::invalidate(
+    std::optional<std::vector<std::string>> keys,
+    std::vector<std::string> id_gen_keys,
+    request_io_metrics* io_metrics,
+    operation_options caller_options,
+    stop_token request_stop) {
     const linked_operation_options linked(caller_options, stop_.token(), request_stop);
     const operation_options& options = linked.options();
     scoped_request_io_timer timer(tracks_redis_io_metrics_ ? io_metrics : nullptr, "redis");
@@ -2020,12 +2316,16 @@ task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::strin
     }
     {
         std::vector<fill_pointer> writes;
-        const auto invalidate_fill = [&writes](const fill_pointer& listed) {
+        const auto invalidate_fill = [this, &writes](const fill_pointer& listed) {
             if (listed->phase_ == fill::phase::writing) {
                 writes.push_back(listed);
             }
             listed->invalidated_ = true;
-            return listed->phase_ != fill::phase::writing;
+            if (listed->phase_ != fill::phase::writing) {
+                unindex_fill_dependencies(*listed);
+                return true;
+            }
+            return false;
         };
         if (keys) {
             for (const auto& key : *keys) {
@@ -2050,15 +2350,29 @@ task<void> db_query_cache_state::invalidate(std::optional<std::vector<std::strin
     }
     require_running(options.stop_token_);
     try {
-        auto remaining = remaining_cache_options(options, deadline);
         if (keys) {
-            for (const auto& key : *keys) {
-                co_await store_->remove(key, remaining);
+            std::vector<std::string_view> id_gen_views;
+            id_gen_views.reserve(id_gen_keys.size());
+            for (const auto& gk : id_gen_keys) {
+                id_gen_views.emplace_back(gk);
+            }
+            co_await store_->advance_generations(id_gen_views, remaining_cache_options(options, deadline));
+            require_running(options.stop_token_);
+#ifdef RUVIA_ENABLE_REDIS
+            if (builtin_redis_store_ != nullptr) {
+                co_await builtin_redis_store_->remove_batch(*keys, options, deadline);
+            } else
+#endif
+            {
+                auto remaining = remaining_cache_options(options, deadline);
+                for (const auto& key : *keys) {
+                    co_await store_->remove(key, remaining);
+                }
             }
         } else {
             const auto global_key = db_cache_generation_key(prefix_, global_generation_tag);
             const std::string_view global_view[]{global_key};
-            co_await store_->advance_generations(std::span<const std::string_view>(global_view), remaining);
+            co_await store_->advance_generations(std::span<const std::string_view>(global_view), remaining_cache_options(options, deadline));
             // Generation keys are permanent: deleting even the global counter
             // would let a remote fill that observed zero pass its CAS again.
             std::string entry_prefix;
@@ -2100,10 +2414,7 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
         throw_db_cache_timeout();
     }
 
-    for (auto& [key_view, listed] : fills_) {
-        (void)key_view;
-        listed->invalidated_ = true;
-    }
+    invalidate_fills_by_generation_keys(gen_keys);
 
     std::vector<std::string_view> key_views;
     key_views.reserve(gen_keys.size());
@@ -2135,17 +2446,34 @@ task<void> db_query_cache_state::remove(std::span<const std::string_view> ids, r
             throw std::invalid_argument("cache identifier must not be empty");
         }
     }
-    std::vector<std::string> keys;
-    keys.reserve(ids.size() * db_cache_shapes.size());
+    std::vector<std::array<char, digest_text_bytes>> unique_hashes;
+    unique_hashes.reserve(ids.size());
     for (const auto id : ids) {
-        append_db_cache_id_keys(keys, prefix_, id);
+        std::array<char, digest_text_bytes> hex{};
+        (void)encode_lower_hex(hex, sha256_of(id));
+        unique_hashes.push_back(hex);
     }
-    return invalidate(std::move(keys), io_metrics, std::move(options), std::move(request_stop));
+    std::ranges::sort(unique_hashes);
+    const auto [dup_first, dup_last] = std::ranges::unique(unique_hashes);
+    unique_hashes.erase(dup_first, dup_last);
+
+    std::vector<std::string> shape_keys;
+    shape_keys.reserve(unique_hashes.size() * db_cache_shapes.size());
+    std::vector<std::string> id_gen_keys;
+    id_gen_keys.reserve(unique_hashes.size());
+    for (const auto& hex : unique_hashes) {
+        const std::string_view hex_view(hex.data(), hex.size());
+        for (const auto shape : db_cache_shapes) {
+            shape_keys.push_back(make_id_key_from_hex(prefix_, shape, hex_view));
+        }
+        id_gen_keys.push_back(make_id_generation_key_from_hex(prefix_, hex_view));
+    }
+    return invalidate(std::move(shape_keys), std::move(id_gen_keys), io_metrics, std::move(options), std::move(request_stop));
 }
 
 task<void> db_query_cache_state::clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     require_open();
-    return invalidate(std::nullopt, io_metrics, std::move(options), std::move(request_stop));
+    return invalidate(std::nullopt, {}, io_metrics, std::move(options), std::move(request_stop));
 }
 
 }  // namespace ruvia::detail

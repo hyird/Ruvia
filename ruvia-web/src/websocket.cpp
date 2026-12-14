@@ -22,8 +22,8 @@
 #include "websocket_session.h"
 namespace {
 // The final fragment releases the data lane of its fragmented message.
-ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_session_core& core, ruvia::websocket_opcode opcode, ruvia::outbound_bytes payload_value, bool& write_active, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, bool& fragmented_message_active) {
-    auto lease = ruvia::acquire_operation_lane(write_active, "concurrent websocket output operations are not supported");
+ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_session_core& core, ruvia::websocket_opcode opcode, ruvia::outbound_bytes payload_value, ruvia::detail::duplex_byte_lane& lane, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, bool& fragmented_message_active) {
+    auto lease = lane.claim_write("concurrent websocket output operations are not supported");
     co_await core.write(opcode, payload_value.text(), compress, extent, std::move(operation));
     if (extent == ruvia::detail::websocket_write_extent::final_fragment) {
         fragmented_message_active = false;
@@ -33,22 +33,22 @@ ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_session_core&
 // The read leases are claimed by the caller before this task exists: the
 // payload borrows the connection's read storage, and no read may run, even one
 // started while this operation is still unstarted, until the frame has been written.
-ruvia::task<void> write_websocket_message(ruvia::detail::websocket_session_core& core, ruvia::websocket_message message, ruvia::operation_lane_lease read_lease, ruvia::operation_lane_lease message_lease, bool& write_active, bool compress, ruvia::operation_options operation) {
+ruvia::task<void> write_websocket_message(ruvia::detail::websocket_session_core& core, ruvia::websocket_message message, ruvia::operation_lane_lease read_lease, ruvia::operation_lane_lease message_lease, ruvia::detail::duplex_byte_lane& lane, bool compress, ruvia::operation_options operation) {
     auto held_read = std::move(read_lease);
     auto held_message = std::move(message_lease);
-    auto lease = ruvia::acquire_operation_lane(write_active, "concurrent websocket output operations are not supported");
+    auto lease = lane.claim_write("concurrent websocket output operations are not supported");
     co_await core.write(message.opcode(), message.text(), compress, ruvia::detail::websocket_write_extent::message, std::move(operation));
 }
 
-ruvia::task<void> close_websocket_with_reason(ruvia::detail::websocket_session_core& core, ruvia::websocket_close_code code, std::string reason, ruvia::operation_options operation, bool& read_active, bool& write_active, const bool& message_send_active) {
+ruvia::task<void> close_websocket_with_reason(ruvia::detail::websocket_session_core& core, ruvia::websocket_close_code code, std::string reason, ruvia::operation_options operation, ruvia::detail::duplex_byte_lane& lane, const bool& message_send_active) {
     // The write lane also excludes another close.
-    auto write_lease = ruvia::acquire_operation_lane(write_active, "websocket close cannot overlap an output operation");
+    auto write_lease = lane.claim_write("websocket close cannot overlap an output operation");
     if (message_send_active) {
         throw std::logic_error("websocket close cannot overlap a message send");
     }
     // A pending read observes the peer Close itself; otherwise close reads,
     // and holds the read lane while it does.
-    const ruvia::operation_lane_lease read_lease(read_active);
+    const auto read_lease = lane.try_claim_read();
     static_cast<void>(read_lease);
     co_await core.close(code, std::move(reason), std::move(operation));
 }
@@ -70,7 +70,7 @@ void retire_websocket(std::shared_ptr<detail::websocket_state> state) noexcept {
     if (state->owner_) {
         state->abort();
     }
-    state->operation_scope_.seal();
+    state->lane_.scope().seal();
     if (auto owner = std::exchange(state->owner_, nullptr)) {
         if (state->retire_) {
             state->retire_(owner.get());
@@ -129,7 +129,7 @@ bool websocket::connected() const noexcept {
     if (!state_) {
         return false;
     }
-    if (!state_->operation_scope_.active()) {
+    if (!state_->lane_.active()) {
         return false;
     }
     state_->require_active();
@@ -161,7 +161,7 @@ task<std::optional<websocket_message>> detail::websocket_state::read(operation_o
     if (read_timeout_) {
         operation = override_operation_options({.timeout_ = read_timeout_->value()}, std::move(operation));
     }
-    return operation_scope_.attach(core_.read(std::move(operation), &read_active_));
+    return lane_.attach(core_.read(std::move(operation), &lane_));
 }
 task<void> detail::websocket_state::send(websocket_message&& message, websocket_send_options options, operation_options operation) & {
     require_active();
@@ -169,79 +169,65 @@ task<void> detail::websocket_state::send(websocket_message&& message, websocket_
     if (fragmented_message_active_) {
         throw std::logic_error("a fragmented websocket message is in progress");
     }
-    auto read_lease = ruvia::acquire_operation_lane(read_active_, "websocket message send cannot overlap a read");
+    auto read_lease = lane_.claim_read("websocket message send cannot overlap a read");
     auto message_lease = ruvia::acquire_operation_lane(message_send_active_, "websocket message send is already pending");
-    return operation_scope_.attach(write_websocket_message(core_, message, std::move(read_lease), std::move(message_lease), write_active_, options.compress_, std::move(operation)));
+    return lane_.attach(write_websocket_message(core_, message, std::move(read_lease), std::move(message_lease), lane_, options.compress_, std::move(operation)));
 }
 
 task<void> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
     require_active();
     operation = override_operation_options(defaults_, std::move(operation));
-    return operation_scope_.attach(close_websocket_with_reason(core_, options.code_, std::string(options.reason_.view()), std::move(operation), read_active_, write_active_, message_send_active_));
+    return lane_.attach(close_websocket_with_reason(core_, options.code_, std::string(options.reason_.view()), std::move(operation), lane_, message_send_active_));
 }
 
 void detail::websocket_state::abort() & noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operation_scope_.active()) {
+    lane_.require_current_worker();
+    if (!lane_.active()) {
         return;
     }
     core_.abort();
 }
 
 std::string_view detail::websocket_state::subprotocol() const noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    return operation_scope_.active() ? core_.subprotocol() : std::string_view{};
+    lane_.require_current_worker();
+    return lane_.active() ? core_.subprotocol() : std::string_view{};
 }
 
 std::optional<websocket_close_code> detail::websocket_state::peer_close_code() const noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operation_scope_.active()) {
+    lane_.require_current_worker();
+    if (!lane_.active()) {
         return std::nullopt;
     }
     return core_.peer_close_code();
 }
 
 std::string_view detail::websocket_state::peer_close_reason() const& noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operation_scope_.active()) {
+    lane_.require_current_worker();
+    if (!lane_.active()) {
         return {};
     }
     return core_.peer_close_reason();
 }
 
 websocket_termination detail::websocket_state::termination() const noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operation_scope_.active()) {
+    lane_.require_current_worker();
+    if (!lane_.active()) {
         return websocket_termination::none;
     }
     return core_.protocol().termination();
 }
 
 std::uint64_t detail::websocket_state::bytes_received() const noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operation_scope_.active()) {
+    lane_.require_current_worker();
+    if (!lane_.active()) {
         return 0;
     }
     return core_.protocol().bytes_received();
 }
 
 std::uint64_t detail::websocket_state::bytes_sent() const noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operation_scope_.active()) {
+    lane_.require_current_worker();
+    if (!lane_.active()) {
         return 0;
     }
     return core_.protocol().bytes_sent();
@@ -253,7 +239,7 @@ task<void> detail::websocket_state::write(websocket_opcode opcode, outbound_byte
         throw std::logic_error("a fragmented websocket message is in progress");
     }
     operation = override_operation_options(defaults_, std::move(operation));
-    return operation_scope_.attach(write_websocket_payload(core_, opcode, std::move(payload_value), write_active_, compress, extent, std::move(operation), fragmented_message_active_));
+    return lane_.attach(write_websocket_payload(core_, opcode, std::move(payload_value), lane_, compress, extent, std::move(operation), fragmented_message_active_));
 }
 
 websocket_message_writer detail::websocket_state::begin_text(websocket_send_options options) & {
@@ -279,7 +265,7 @@ websocket_message_writer::websocket_message_writer(detail::websocket_state& owne
     message_id_(owner.fragmented_message_sequence_),
     opcode_(opcode),
     compress_(compress),
-    registration_(owner.operation_scope_, *this) {}
+    registration_(owner.lane_.scope(), *this) {}
 
 websocket_message_writer::websocket_message_writer(websocket_message_writer&& other) noexcept :
     owner_(std::exchange(other.owner_, nullptr)),

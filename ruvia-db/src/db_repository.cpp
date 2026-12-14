@@ -152,31 +152,45 @@ void db_relation_plan::append_preload_filter(db_query& query, std::string_view a
     const auto width = columns.size();
     const auto count = values.size() / width;
     const auto tuples = width == 1 ? 0 : count + 1;
-    auto& nodes = query.storage().nodes_;
-    nodes.reserve(nodes.size() + width + values.size() + tuples + 2 + static_cast<std::size_t>(query.has_where()));
-    const auto operand = [&query](auto fields, auto bind) {
+    auto& s = query.storage();
+    s.nodes_.reserve(s.nodes_.size() + width + values.size() + tuples + 2 + static_cast<std::size_t>(query.has_where()));
+    s.values_.reserve(s.values_.size() + values.size());
+    s.node_lists_.reserve(s.node_lists_.size() + count + (width == 1 ? 0 : (count + 1) * width));
+    const auto operand = [&query, &s](auto fields, auto bind) {
         if (fields.size() == 1) {
             return bind(fields.front());
         }
+        std::array<std::size_t, 8> inline_fields{};
         auto tuple = query.make_node(db_node_kind::tuple);
-        tuple.args_.reserve(fields.size());
-        for (const auto& field : fields) {
-            tuple.args_.push_back(query.require_expression(bind(field)));
+        if (fields.size() <= inline_fields.size()) {
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                inline_fields[i] = query.require_expression(bind(fields[i]));
+            }
+            tuple.args_ = push_arena_node_list(s, std::span<const std::size_t>(inline_fields.data(), fields.size()));
+        } else {
+            std::vector<std::size_t> heap_fields;
+            heap_fields.reserve(fields.size());
+            for (const auto& field : fields) {
+                heap_fields.push_back(query.require_expression(bind(field)));
+            }
+            tuple.args_ = push_arena_node_list(s, heap_fields);
         }
         return query.push_node(std::move(tuple));
     };
     const auto left = operand(columns, [&](std::string_view name) {
         return query.column(name, alias);
     });
-    auto list = query.make_node(db_node_kind::list);
-    list.args_.reserve(count);
+    std::vector<std::size_t> items;
+    items.reserve(count);
     while (!values.empty()) {
         const auto item = operand(values.first(width), [&](const db_value& value) {
             return query.value(value);
         });
-        list.args_.push_back(query.require_expression(item));
+        items.push_back(query.require_expression(item));
         values = values.subspan(width);
     }
+    auto list = query.make_node(db_node_kind::list);
+    list.args_ = push_arena_node_list(s, items);
     query.and_where(query.binary(left, db_binary_op::in, query.push_node(std::move(list))));
 }
 
@@ -218,7 +232,7 @@ bool db_relation_plan::uses_projection_name(const db_query& query, std::string_v
     const auto& s = query.storage();
     return std::ranges::any_of(s.projections_, [&](auto index) {
         const auto& node_value = s.nodes_[index];
-        return (node_value.kind_ == db_node_kind::column || node_value.kind_ == db_node_kind::alias) && node_value.text_ == name;
+        return (node_value.kind_ == db_node_kind::column || node_value.kind_ == db_node_kind::alias) && arena_text(s, node_value.text_) == name;
     });
 }
 
@@ -240,47 +254,57 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
             throw std::invalid_argument("paged relation loading cannot combine SKIP LOCKED with collection expansion");
         }
     }
-    auto result_value = query.clone();
-    if (scope_lock) {
-        result_value.storage().lock_->tables_.emplace_back(root_alias);
-    }
     if (!paginated) {
+        auto result_value = query.clone();
+        if (scope_lock) {
+            result_value.storage().lock_->tables_.emplace_back(root_alias);
+        }
         return result_value;
     }
 
-    // Select a page of root identities before filtering the expanded result.
-    // Ranking makes joined ordering deterministic for each root, and avoids
-    // applying LIMIT to child rows or truncating a loaded collection.
-    auto ranked = query.clone();
-    auto& rank_storage = ranked.storage();
-    // Refer to the outer WITH bindings. Copying their declarations into the
-    // page would evaluate volatile CTEs twice and relocate DML CTEs illegally.
-    rank_storage.ctes_.clear();
-    auto orders = std::move(rank_storage.orders_);
-    rank_storage.limit_.reset();
-    rank_storage.offset_.reset();
-    rank_storage.lock_.reset();
-    rank_storage.distinct_ = false;
-    // A bare ORDER BY name can refer to an output column. Resolve it before
-    // using it in the window or in MariaDB's IS NULL ordering expression.
-    for (std::size_t i = 0; i < orders.size(); ++i) {
-        auto& order = orders[i];
-        const auto& node_value = rank_storage.nodes_[order.expression_];
-        if (node_value.kind_ == db_node_kind::column && node_value.qualifier_.empty()) {
-            for (const auto index : rank_storage.projections_) {
-                const auto& projection = rank_storage.nodes_[index];
-                if (projection.text_ == node_value.text_ && (projection.kind_ == db_node_kind::alias || projection.kind_ == db_node_kind::column)) {
-                    order.expression_ = projection.kind_ == db_node_kind::alias ? projection.left_ : index;
-                    result_value.storage().orders_[i].expression_ = order.expression_;
+    // A bare ORDER BY name can refer to an output column. Resolve it against
+    // the source projections once before deriving both lean snapshots so
+    // `ranked` never clones heavy projection or CTE subtrees just to drop them.
+    std::vector<db_stored_order> resolved_orders = s.order_by_;
+    for (auto& order : resolved_orders) {
+        const auto& node_value = s.nodes_[order.expression_];
+        if (node_value.kind_ == db_node_kind::column && node_value.qualifier_index() == no_db_u32) {
+            const auto order_name = arena_text(s, node_value.text_);
+            for (const auto index : s.projections_) {
+                const auto& projection = s.nodes_[index];
+                if ((projection.kind_ == db_node_kind::alias || projection.kind_ == db_node_kind::column) && arena_text(s, projection.text_) == order_name) {
+                    order.expression_ = projection.kind_ == db_node_kind::alias ? projection.left_node() : index;
                     break;
                 }
             }
         }
     }
-    rank_storage.projections_.clear();
-    auto window = ranked.make_node(db_node_kind::window);
-    window.left_ = ranked.require_expression(ranked.call("row_number"));
-    window.args_.reserve(primary_key.size());
+
+    auto result_value = query.snapshot(db_query_snapshot_options{
+        .include_pagination_ = false,
+        .replacement_orders_ = resolved_orders,
+    });
+    if (scope_lock) {
+        result_value.storage().lock_->tables_.emplace_back(root_alias);
+    }
+
+    // Select a page of root identities before filtering the expanded result.
+    // Ranking makes joined ordering deterministic for each root, and avoids
+    // applying LIMIT to child rows or truncating a loaded collection.
+    // Refer to the outer WITH bindings rather than duplicating CTE declarations.
+    auto ranked = query.snapshot(db_query_snapshot_options{
+        .include_projections_ = false,
+        .include_distinct_ = false,
+        .include_orders_ = false,
+        .include_pagination_ = false,
+        .include_lock_ = false,
+        .include_ctes_ = false,
+        .include_cache_ = false,
+        .replacement_orders_ = resolved_orders,
+    });
+    auto& rank_storage = ranked.storage();
+    auto orders = std::exchange(rank_storage.order_by_, {});
+
     constexpr std::string_view key_prefix = "__ruvia_page_key_";
     constexpr std::string_view order_prefix = "__ruvia_page_order_";
     std::array<char, order_prefix.size() + max_decimal_size> alias_buffer;
@@ -289,15 +313,17 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
         const auto suffix = format_decimal(std::span<char, max_decimal_size>(digits, max_decimal_size), index);
         return {alias_buffer.data(), prefix.size() + suffix.size()};
     };
+    std::vector<std::size_t> partition_keys;
+    partition_keys.reserve(primary_key.size());
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
         const auto name = alias_name(key_prefix, i);
         const auto key = ranked.column(primary_key[i], root_alias);
-        window.args_.push_back(ranked.require_expression(key));
+        partition_keys.push_back(ranked.require_expression(key));
         ranked.add_select(db_expr(ranked.alias(key, name)));
     }
     if (orders.empty()) {
-        orders.reserve(window.args_.size());
-        for (const auto key : window.args_) {
+        orders.reserve(partition_keys.size());
+        for (const auto key : partition_keys) {
             orders.push_back({key, order_direction::asc, db_nulls_order::default_});
         }
     }
@@ -309,22 +335,24 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
         const auto name = alias_name(order_prefix, i);
         ranked.add_select(db_expr(ranked.alias(db_expression(&rank_storage, orders[i].expression_), name)));
     }
-    window.orders_ = std::move(orders);
+    auto window = ranked.make_node(db_node_kind::window);
+    window.set_left_node(ranked.require_expression(ranked.call("row_number")));
+    window.args_ = push_arena_node_list(rank_storage, partition_keys);
+    window.set_orders_span(push_arena_orders(rank_storage, orders));
     const auto window_expr = ranked.push_node(std::move(window));
     ranked.add_select(db_expr(ranked.alias(window_expr, "__ruvia_page_rank")));
 
     // The ranked projections already own the aliases, keys first, then ordering.
     const auto ranked_name = [&rank_storage](std::size_t projection) noexcept -> std::string_view {
-        return rank_storage.nodes_[rank_storage.projections_[projection]].text_;
+        return arena_text(rank_storage, rank_storage.nodes_[rank_storage.projections_[projection]].text_);
     };
 
     db_query page;
     for (std::size_t i = 0; i < primary_key.size(); ++i) {
         page.add_select(db_expr(page.column(ranked_name(i), "__ruvia_ranked")));
     }
-    const auto& window_orders = rank_storage.nodes_[ranked.require_expression(window_expr)].orders_;
-    for (std::size_t i = 0; i < window_orders.size(); ++i) {
-        page.add_order_by(page.column(ranked_name(primary_key.size() + i), "__ruvia_ranked"), window_orders[i].direction_, window_orders[i].nulls_);
+    for (std::size_t i = 0; i < orders.size(); ++i) {
+        page.add_order_by(page.column(ranked_name(primary_key.size() + i), "__ruvia_ranked"), orders[i].direction_, orders[i].nulls_);
     }
     page.where(page.binary(page.column("__ruvia_page_rank", "__ruvia_ranked"), db_binary_op::equal, page.value(1)));
     // Break ordering ties using the complete primary key, including composite keys.
@@ -340,7 +368,6 @@ std::optional<db_query> db_relation_plan::prepare_entity_read(const db_query& qu
     }
     page.from(std::move(ranked), "__ruvia_ranked");
     included.from(std::move(page), page_alias);
-    result_value.limit(std::nullopt).offset(std::nullopt);
     result_value.and_where(result_value.exists(std::move(included)));
     return result_value;
 }

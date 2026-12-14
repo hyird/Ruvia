@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -25,6 +26,7 @@
 
 #include "connection_lifecycle.h"
 #include "http_client_request_storage.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -61,7 +63,20 @@
 #include "ruvia/http3_connection.h"
 #endif
 
+namespace ruvia {
+class operation_deadline;
+class response_stream_writer;
+}  // namespace ruvia
+
 namespace ruvia::detail {
+
+class client_request_policy;
+class http_client_content_decoder;
+class http_client_pool;
+class http_client_response_state;
+struct http2_client_stream;
+struct http_client_route;
+struct http_client_websocket_handshake;
 
 class http_client_result_budget_domain final {
 public:
@@ -84,18 +99,6 @@ private:
     const std::size_t max_in_flight_bytes_;
     std::size_t in_flight_bytes_{0};
 };
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
-class operation_deadline;
-}  // namespace ruvia
-
-namespace ruvia::detail {
-
-class client_request_policy;
-class http_client_response_state;
-struct http_client_websocket_handshake;
 
 // One received final response head, after its protocol driver stored the
 // response fields in the state's headers_.
@@ -129,8 +132,6 @@ void accept_extended_connect_websocket_response(http_client_websocket_handshake&
 // Transport EOF checks the exchange deadline. Only the consumer drains the
 // decoder and validates the final coding boundary.
 void check_response_decode_deadline(const http_client_response_state& state_value, const operation_deadline& timeout);
-
-class http_client_result_budget_domain;
 
 // Response storage and in-flight budget accounting of one client pool, plus the
 // registry of live response states so the pool can retire their transport
@@ -166,9 +167,11 @@ public:
     void detach_transport_bindings(http_client_pool& pool) noexcept;
 
 private:
-    enum class phase_type : unsigned char { prepared,
+    enum class phase_type : unsigned char {
+        prepared,
         active,
-        retired };
+        retired,
+    };
 
     http_client_response_memory_domain(const worker_ref& worker_value, const std::shared_ptr<http_client_result_budget_domain>& result_budget_domain);
     ~http_client_response_memory_domain();
@@ -264,17 +267,46 @@ private:
     std::size_t bytes_{0};
 };
 
-}  // namespace ruvia::detail
+// Heap-allocated optional mode or transient state charged to the response memory domain.
+template <typename mode_type>
+class http_client_charged_box final {
+public:
+    constexpr http_client_charged_box() noexcept = default;
+    template <typename... args_type>
+    explicit http_client_charged_box(http_client_response_memory_domain& domain, args_type&&... args) :
+        reservation_(&domain) {
+        reservation_.resize_to(sizeof(mode_type));
+        value_ = std::make_unique<mode_type>(std::forward<args_type>(args)...);
+    }
+    http_client_charged_box(const http_client_charged_box&) = delete;
+    http_client_charged_box& operator=(const http_client_charged_box&) = delete;
+    http_client_charged_box(http_client_charged_box&&) noexcept = default;
+    http_client_charged_box& operator=(http_client_charged_box&&) noexcept = default;
+    ~http_client_charged_box() = default;
 
-namespace ruvia {
-class response_stream_writer;
-}
+    void reset() noexcept {
+        value_.reset();
+        reservation_.clear();
+    }
 
-namespace ruvia::detail {
+    [[nodiscard]] mode_type* get() const noexcept {
+        return value_.get();
+    }
+    [[nodiscard]] mode_type& operator*() const noexcept {
+        return *value_;
+    }
+    [[nodiscard]] mode_type* operator->() const noexcept {
+        return value_.get();
+    }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return value_ != nullptr;
+    }
 
-struct http_client_route;
-
-class http_client_response_memory_domain;
+private:
+    // Declared before value_ so value_ is destroyed before its charge is released.
+    http_client_in_flight_reservation reservation_{};
+    std::unique_ptr<mode_type> value_{};
+};
 
 inline std::uint64_t next_nonzero_id(std::uint64_t& value) noexcept {
     if (++value == 0) {
@@ -282,6 +314,285 @@ inline std::uint64_t next_nonzero_id(std::uint64_t& value) noexcept {
     }
     return value;
 }
+
+// Unified value-semantic deadline state machine shared by HTTP/1, HTTP/2 and HTTP/3
+// client exchanges: admission/acquisition, connect, total request_timeout_,
+// read/write inactivity, consumer backpressure suspension, ordinary tunnel
+// preservation of request_timeout_ with tunnel idle_timeout_, and WebSocket exemption.
+enum class client_exchange_deadline_phase : std::uint8_t {
+    acquiring,
+    connecting,
+    exchanging,
+    reading_body,
+    ordinary_tunnel,
+    websocket_tunnel,
+};
+
+struct client_exchange_timeouts final {
+    std::optional<timeout_duration> connect_{};
+    std::optional<timeout_duration> read_{};
+    std::optional<timeout_duration> write_{};
+    std::optional<timeout_duration> acquire_{};
+    std::optional<timeout_duration> tunnel_idle_{};
+    bool websocket_{false};
+};
+
+class client_exchange_deadline_tracker final {
+public:
+    using time_point = std::chrono::steady_clock::time_point;
+
+    client_exchange_deadline_tracker() noexcept = default;
+    client_exchange_deadline_tracker(operation_deadline total_deadline, client_exchange_timeouts timeouts) noexcept :
+        total_deadline_(total_deadline),
+        acquire_deadline_(total_deadline.constrained_by(timeouts.acquire_)),
+        connect_deadline_(total_deadline.constrained_by(timeouts.connect_)),
+        timeouts_(timeouts) {}
+
+    [[nodiscard]] client_exchange_deadline_phase phase() const noexcept {
+        return phase_;
+    }
+    [[nodiscard]] const client_exchange_timeouts& timeouts() const noexcept {
+        return timeouts_;
+    }
+    [[nodiscard]] const operation_deadline& total_deadline() const noexcept {
+        return total_deadline_;
+    }
+    [[nodiscard]] const operation_deadline& acquire_deadline() const noexcept {
+        return acquire_deadline_;
+    }
+    [[nodiscard]] const operation_deadline& connect_deadline() const noexcept {
+        return connect_deadline_;
+    }
+    [[nodiscard]] const operation_deadline& active_deadline() const noexcept {
+        switch (phase_) {
+            case client_exchange_deadline_phase::acquiring:
+                return acquire_deadline_;
+            case client_exchange_deadline_phase::connecting:
+                return connect_deadline_;
+            case client_exchange_deadline_phase::exchanging:
+            case client_exchange_deadline_phase::reading_body:
+            case client_exchange_deadline_phase::ordinary_tunnel:
+            case client_exchange_deadline_phase::websocket_tunnel:
+                break;
+        }
+        return total_deadline_;
+    }
+
+    [[nodiscard]] operation_deadline single_write_deadline() const noexcept {
+        return active_deadline().constrained_by(timeouts_.write_);
+    }
+    [[nodiscard]] operation_deadline single_read_deadline(bool apply_inactivity = true) const noexcept {
+        return apply_inactivity ? active_deadline().constrained_by(active_inactivity_duration()) : active_deadline();
+    }
+
+    [[nodiscard]] std::optional<timeout_duration> active_inactivity_duration() const noexcept {
+        if (receive_complete_) {
+            return std::nullopt;
+        }
+        switch (phase_) {
+            case client_exchange_deadline_phase::exchanging:
+            case client_exchange_deadline_phase::reading_body:
+                return timeouts_.read_;
+            case client_exchange_deadline_phase::ordinary_tunnel:
+                return timeouts_.tunnel_idle_;
+            case client_exchange_deadline_phase::acquiring:
+            case client_exchange_deadline_phase::connecting:
+            case client_exchange_deadline_phase::websocket_tunnel:
+                break;
+        }
+        return std::nullopt;
+    }
+
+    const operation_deadline& begin_acquire() noexcept {
+        phase_ = client_exchange_deadline_phase::acquiring;
+        receive_complete_ = false;
+        read_deadline_.reset();
+        write_deadline_.reset();
+        acquire_deadline_ = total_deadline_.constrained_by(timeouts_.acquire_);
+        return acquire_deadline_;
+    }
+
+    const operation_deadline& begin_acquire(operation_deadline existing_acquire) noexcept {
+        phase_ = client_exchange_deadline_phase::acquiring;
+        receive_complete_ = false;
+        read_deadline_.reset();
+        write_deadline_.reset();
+        acquire_deadline_ = existing_acquire;
+        return acquire_deadline_;
+    }
+
+    const operation_deadline& begin_connect() noexcept {
+        phase_ = client_exchange_deadline_phase::connecting;
+        read_deadline_.reset();
+        write_deadline_.reset();
+        connect_deadline_ = total_deadline_.constrained_by(timeouts_.connect_);
+        return connect_deadline_;
+    }
+
+    void begin_exchange(bool arm_read_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
+        phase_ = client_exchange_deadline_phase::exchanging;
+        receive_complete_ = false;
+        write_deadline_.reset();
+        if (arm_read_inactivity) {
+            arm_inactivity(now);
+        } else {
+            read_deadline_.reset();
+        }
+    }
+
+    void on_final_head(bool accepted_tunnel, bool suppress_read_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
+        if (timeouts_.websocket_ && accepted_tunnel) {
+            phase_ = client_exchange_deadline_phase::websocket_tunnel;
+            total_deadline_ = operation_deadline{};
+            read_deadline_.reset();
+            return;
+        }
+        phase_ = accepted_tunnel ? client_exchange_deadline_phase::ordinary_tunnel : client_exchange_deadline_phase::reading_body;
+        if (suppress_read_inactivity) {
+            read_deadline_.reset();
+        } else {
+            arm_inactivity(now);
+        }
+    }
+
+    void on_receive_complete() noexcept {
+        receive_complete_ = true;
+        read_deadline_.reset();
+    }
+
+    void on_read_progress(bool suppress_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
+        if (suppress_inactivity || receive_complete_) {
+            read_deadline_.reset();
+            return;
+        }
+        arm_inactivity(now);
+    }
+
+    void on_send_progress(bool suppress_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
+        if (suppress_inactivity || receive_complete_) {
+            return;
+        }
+        if ((phase_ == client_exchange_deadline_phase::exchanging || phase_ == client_exchange_deadline_phase::ordinary_tunnel) && read_deadline_.has_value()) {
+            arm_inactivity(now);
+        }
+    }
+
+    void suspend_read_inactivity() noexcept {
+        read_deadline_.reset();
+    }
+
+    void begin_write(time_point now = std::chrono::steady_clock::now()) noexcept {
+        write_deadline_ = timeouts_.write_ ? std::optional(deadline_after(now, timeouts_.write_->value())) : std::nullopt;
+    }
+
+    void on_write_progress(time_point now = std::chrono::steady_clock::now()) noexcept {
+        begin_write(now);
+    }
+
+    void end_write() noexcept {
+        write_deadline_.reset();
+    }
+
+    [[nodiscard]] std::optional<time_point> read_deadline() const noexcept {
+        return read_deadline_;
+    }
+    [[nodiscard]] std::optional<time_point> write_deadline() const noexcept {
+        return write_deadline_;
+    }
+
+    [[nodiscard]] std::optional<time_point> earliest_deadline() const noexcept {
+        auto deadline = active_deadline().deadline();
+        for (const auto bound : {read_deadline_, write_deadline_}) {
+            if (bound && (!deadline || *bound < *deadline)) {
+                deadline = bound;
+            }
+        }
+        return deadline;
+    }
+
+    [[nodiscard]] bool expired(time_point now = std::chrono::steady_clock::now()) const noexcept {
+        const auto outer = active_deadline().deadline();
+        return (outer && *outer <= now) || (read_deadline_ && *read_deadline_ <= now) || (write_deadline_ && *write_deadline_ <= now);
+    }
+
+private:
+    void arm_inactivity(time_point now) noexcept {
+        if (const auto duration = active_inactivity_duration()) {
+            read_deadline_ = deadline_after(now, duration->value());
+        } else {
+            read_deadline_.reset();
+        }
+    }
+
+    operation_deadline total_deadline_{};
+    operation_deadline acquire_deadline_{};
+    operation_deadline connect_deadline_{};
+    client_exchange_timeouts timeouts_{};
+    std::optional<time_point> read_deadline_{};
+    std::optional<time_point> write_deadline_{};
+    client_exchange_deadline_phase phase_{client_exchange_deadline_phase::acquiring};
+    bool receive_complete_{false};
+};
+
+// Composite per-stream timer armed from client_exchange_deadline_tracker;
+// reschedules lazily when a deadline only moves later and cancels immediately
+// once no deadline remains (e.g. an accepted WebSocket session).
+struct http_client_stream_timer final {
+    using time_point = std::chrono::steady_clock::time_point;
+
+    std::optional<time_point> timer_at_;
+    worker_timer_registration timer_;
+
+    void cancel() noexcept {
+        timer_.cancel();
+        timer_at_.reset();
+    }
+
+    template <typename callback_type>
+    void schedule(const worker_ref& worker, const client_exchange_deadline_tracker& deadlines, callback_type&& on_expired) {
+        const auto deadline = deadlines.earliest_deadline();
+        if (!deadline) {
+            cancel();
+            return;
+        }
+        if (timer_at_ && *timer_at_ <= *deadline) {
+            return;
+        }
+        timer_.cancel();
+        timer_at_.reset();
+        if (timer_.schedule(worker, *deadline, [on_expired = std::forward<callback_type>(on_expired)](worker_timer_status outcome) mutable noexcept {
+            if (outcome == worker_timer_status::expired) {
+                on_expired();
+            }
+        })) {
+            timer_at_ = deadline;
+        }
+    }
+    template <typename callback_type>
+    void schedule(worker_ref&&, const client_exchange_deadline_tracker&, callback_type&&) = delete;
+    template <typename callback_type>
+    void schedule(const worker_ref&&, const client_exchange_deadline_tracker&, callback_type&&) = delete;
+
+    template <typename expired_type, typename error_type>
+    void schedule_with_retry(const worker_ref& worker, const client_exchange_deadline_tracker& deadlines, expired_type on_expired, error_type on_error) {
+        schedule(worker, deadlines, [this, &worker, &deadlines, on_expired, on_error]() noexcept {
+            timer_at_.reset();
+            if (deadlines.expired()) {
+                on_expired();
+                return;
+            }
+            try {
+                schedule_with_retry(worker, deadlines, on_expired, on_error);
+            } catch (...) {
+                on_error(std::current_exception());
+            }
+        });
+    }
+    template <typename expired_type, typename error_type>
+    void schedule_with_retry(worker_ref&&, const client_exchange_deadline_tracker&, expired_type, error_type) = delete;
+    template <typename expired_type, typename error_type>
+    void schedule_with_retry(const worker_ref&&, const client_exchange_deadline_tracker&, expired_type, error_type) = delete;
+};
 
 // Owned by the response memory domain, not by a connection/session arena.
 // At most one application chunk is queued; wire drivers borrow it until their
@@ -298,6 +609,7 @@ public:
             wake_(wake_target_);
         }
     }
+
     [[nodiscard]] bool chunk_ready() const noexcept {
         return !std::holds_alternative<std::monostate>(chunk_);
     }
@@ -402,8 +714,8 @@ public:
 };
 
 // Transfers the response of an exchange or a push to its consumer once, after
-// the final head arrived. Embedded in the address-stable response state; one
-// started receive runs at a time, and the owner retiring closes the cold ones.
+// the final head arrived. Allocated only for streaming upload and push modes;
+// one started receive runs at a time, and the owner retiring closes cold ones.
 class http_client_response_handoff final {
 public:
     explicit http_client_response_handoff(const worker_ref& worker_value) noexcept :
@@ -419,12 +731,7 @@ public:
     [[nodiscard]] bool has_pending_receive() const noexcept {
         return scope_.has_pending_operations();
     }
-    // A cold receive of `pin`'s response, bound to this handoff's scope;
-    // `head_message` (static text) reports a failure before the head. Its
-    // own `operation` interrupts only this wait.
     [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> receive(http_client_response pin, std::string_view head_message, operation_options operation);
-    // The owner retires: its pending receives close, and once the response was
-    // transferred the owner's handle no longer consumes it.
     void release(http_client_response& owner) noexcept;
 
 private:
@@ -435,30 +742,42 @@ private:
     bool active_{false};
 };
 
-// The client half of an http_tunnel. Embedded in its response state, which
-// the entries below receive as their target, so the tunnel's address survives
-// moves of the public http_client_tunnel owner.
+#ifdef RUVIA_ENABLE_HTTP3
+struct http_client_http3_datagram_state final {
+    explicit http_client_http3_datagram_state(http_client_response_memory_domain& domain) noexcept :
+        reservation_(&domain) {}
+
+    std::deque<std::string> queue_{};
+    std::size_t bytes_{0};
+    http_client_in_flight_reservation reservation_;
+};
+#endif
+
+// Optional heavy mode for CONNECT, CONNECT-UDP, HTTP/1.1 Upgrade and WebSocket.
 class http_client_tunnel_state final {
 public:
     http_client_tunnel_state(http_client_response_state& response, http_client_tunnel_config config, bool udp);
 #ifdef RUVIA_ENABLE_HTTP3
-    // An accepted HTTP/3 tunnel carries datagrams natively.
     void bind_native_datagrams() noexcept;
+    [[nodiscard]] http_client_http3_datagram_state& ensure_http3_datagrams(http_client_response_memory_domain& domain) {
+        if (!http3_datagrams_) {
+            http3_datagrams_ = http_client_charged_box<http_client_http3_datagram_state>(domain, domain);
+        }
+        return *http3_datagrams_;
+    }
 #endif
     http_client_output_queue output_;
     http_client_tunnel_config config_;
+#ifdef RUVIA_ENABLE_HTTP3
+    http_client_charged_box<http_client_http3_datagram_state> http3_datagrams_{};
+    bool http3_native_datagrams_{false};
+#endif
     bool udp_;
     bool accepted_{};
     bool receive_ended_{};
     http_tunnel stream_;
 
 private:
-    // The http_tunnel entries; `target` is the response state embedding this
-    // tunnel. Each validates when called and returns a cold operation:
-    // - read, write, finish: the body/output scopes expire unstarted tasks
-    //   with the tunnel. Each task takes its own state pin before return.
-    // - native datagram callbacks are only run by a capsule operation, which
-    //   pins the response state for its whole duration.
     static task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
     static task<std::optional<std::span<const std::byte>>> read_pinned(http_client_response pin, operation_options operation);
     static task<void> write(void* target, outbound_bytes&& bytes, operation_options operation);
@@ -470,6 +789,7 @@ private:
 #endif
 };
 
+// Optional heavy mode for streaming request-body uploads.
 class http_client_upload_state final {
 public:
     http_client_upload_state(const worker_ref& worker_value, http_client_upload_config config) :
@@ -479,111 +799,197 @@ public:
         response_(worker_value) {}
     http_client_upload_state(worker_ref&&, http_client_upload_config) = delete;
     http_client_upload_state(const worker_ref&&, http_client_upload_config) = delete;
+
     http_client_output_queue output_;
     http_client_upload_config config_;
     http_field_block trailers_;
-    // The caller stopped sending through abandon(); the response stays valid.
     bool abandoned_{};
-    // Upload-only failures belong to the writer, not to an otherwise valid
-    // response. HTTP/1 may record them while the response is still arriving;
-    // late failures in any protocol must preserve an already validated EOF.
     std::exception_ptr failure_;
     bool content_released_{};
     http_client_response_handoff response_;
-    // Fixed when the upload starts, not when its response is collected.
     operation_deadline redirect_deadline_;
     std::unique_ptr<http_client_request> redirect_request_;
 };
 
-// Composite per-stream deadline timer shared by HTTP/2 and HTTP/3 client
-// streams: combines the operation timeout with active read/write inactivity
-// deadlines and reschedules lazily when a deadline only moves later.
-struct http_client_stream_timer final {
-    using time_point = std::chrono::steady_clock::time_point;
+// Optional heavy mode for accepted HTTP/2 server pushes.
+struct http_client_push_state final {
+    explicit http_client_push_state(const worker_ref& worker_value) noexcept :
+        response_(worker_value) {}
+    http_client_push_state(worker_ref&&) = delete;
+    http_client_push_state(const worker_ref&&) = delete;
 
-    std::optional<time_point> read_deadline_;
-    std::optional<time_point> write_deadline_;
-    std::optional<time_point> timer_at_;
-    worker_timer_registration timer_;
-
-    void cancel() noexcept {
-        timer_.cancel();
-        timer_at_.reset();
-    }
-
-    [[nodiscard]] std::optional<time_point> earliest_deadline(const operation_deadline& timeout) const noexcept {
-        auto deadline = timeout.deadline();
-        for (const auto bound : {read_deadline_, write_deadline_}) {
-            if (bound && (!deadline || *bound < *deadline)) {
-                deadline = bound;
-            }
-        }
-        return deadline;
-    }
-
-    [[nodiscard]] bool expired(const operation_deadline& timeout, time_point now = std::chrono::steady_clock::now()) const noexcept {
-        return timeout.expired() || (read_deadline_ && *read_deadline_ <= now) || (write_deadline_ && *write_deadline_ <= now);
-    }
-
-    template <typename callback_type>
-    void schedule(const worker_ref& worker, const operation_deadline& timeout, callback_type&& on_expired) {
-        const auto deadline = earliest_deadline(timeout);
-        if (!deadline || (timer_at_ && *timer_at_ <= *deadline)) {
-            return;
-        }
-        timer_.cancel();
-        timer_at_.reset();
-        if (timer_.schedule(worker, *deadline, [on_expired = std::forward<callback_type>(on_expired)](worker_timer_status outcome) mutable noexcept {
-            if (outcome == worker_timer_status::expired) {
-                on_expired();
-            }
-        })) {
-            timer_at_ = deadline;
-        }
-    }
-    template <typename callback_type>
-    void schedule(worker_ref&&, const operation_deadline&, callback_type&&) = delete;
-    template <typename callback_type>
-    void schedule(const worker_ref&&, const operation_deadline&, callback_type&&) = delete;
-
-    template <typename timeout_source_type, typename expired_type, typename error_type>
-    void schedule_with_retry(const worker_ref& worker, const timeout_source_type& timeout_source, expired_type on_expired, error_type on_error) {
-        const auto current_timeout = [&timeout_source]() noexcept -> const operation_deadline& {
-            if constexpr (std::is_pointer_v<timeout_source_type>) {
-                return *timeout_source;
-            } else {
-                return timeout_source;
-            }
-        };
-        schedule(worker, current_timeout(), [this, &worker, &timeout_source, current_timeout, on_expired, on_error]() noexcept {
-            timer_at_.reset();
-            if (expired(current_timeout())) {
-                on_expired();
-                return;
-            }
-            try {
-                schedule_with_retry(worker, timeout_source, on_expired, on_error);
-            } catch (...) {
-                on_error(std::current_exception());
-            }
-        });
-    }
-    template <typename timeout_source_type, typename expired_type, typename error_type>
-    void schedule_with_retry(worker_ref&&, const timeout_source_type&, expired_type, error_type) = delete;
-    template <typename timeout_source_type, typename expired_type, typename error_type>
-    void schedule_with_retry(const worker_ref&&, const timeout_source_type&, expired_type, error_type) = delete;
-    template <typename timeout_source_type, typename expired_type, typename error_type>
-        requires(!std::is_lvalue_reference_v<timeout_source_type>)
-    void schedule_with_retry(const worker_ref&, timeout_source_type&&, expired_type, error_type) = delete;
+    http2_push_request promised_request_{};
+    http_client_response_handoff response_;
 };
-
-class http_client_content_decoder;
 
 enum class http_client_response_transport : std::uint8_t {
     unassigned,
     http1,
     http2,
     http3,
+};
+
+enum class http_client_informational_delivery_phase : std::uint8_t {
+    idle,
+    active,
+    failed,
+};
+
+// Transient in-flight exchange and transport-binding control state. Detached
+// and freed as soon as the exchange finishes (or when the pool detaches).
+struct http_client_exchange_control_state final {
+    client_exchange_timeouts timeouts_{};
+    std::shared_ptr<http_client_informational_callback> informational_callback_{};
+    stop_token informational_stop_{};
+    std::optional<stop_source> informational_abort_{};
+    http_field_section_budget informational_budget_{};
+    std::size_t informational_heap_{0};
+    std::size_t informational_delivered_{0};
+    std::size_t max_decompression_ratio_{100};
+    std::size_t max_decompressed_response_bytes_{std::size_t{64} * 1024 * 1024};
+    const http_client_route* route_{nullptr};
+#ifdef RUVIA_ENABLE_HTTP3
+    std::optional<std::time_t> alt_svc_request_time_{};
+#endif
+#ifdef RUVIA_ENABLE_HTTP2
+    http2_client_stream* http2_stream_{nullptr};
+#endif
+    std::size_t connection_index_{0};
+    std::uint64_t connection_serial_{0};
+    std::uint64_t connection_generation_{0};
+    std::uint64_t request_id_{0};
+    std::uint64_t cancellation_ticket_{0};
+    std::uint64_t stream_id_{0};
+    http_client_informational_delivery_phase informational_phase_{http_client_informational_delivery_phase::idle};
+    bool informational_stop_requested_{false};
+};
+
+// Dual-representation response body buffer: uses std::string by default for
+// SSO and borrowed-slice appends, and adopts owned std::vector<std::byte>
+// payloads from HTTP/3 DATA events without copying bytes.
+class http_client_body_buffer final {
+public:
+    http_client_body_buffer() noexcept = default;
+
+    [[nodiscard]] bool holds_vector() const noexcept {
+        return std::holds_alternative<std::vector<std::byte>>(storage_);
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        if (const auto* text = std::get_if<std::string>(&storage_)) {
+            return text->size();
+        }
+        return std::get<std::vector<std::byte>>(storage_).size();
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return size() == 0;
+    }
+
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        if (const auto* text = std::get_if<std::string>(&storage_)) {
+            return text->capacity();
+        }
+        return std::get<std::vector<std::byte>>(storage_).capacity();
+    }
+
+    [[nodiscard]] std::size_t max_size() const noexcept {
+        if (const auto* text = std::get_if<std::string>(&storage_)) {
+            return text->max_size();
+        }
+        return std::get<std::vector<std::byte>>(storage_).max_size();
+    }
+
+    [[nodiscard]] std::size_t heap_bytes() const noexcept {
+        if (const auto* text = std::get_if<std::string>(&storage_)) {
+            static const std::size_t sso_capacity = std::string{}.capacity();
+            return text->capacity() > sso_capacity ? text->capacity() : 0;
+        }
+        return std::get<std::vector<std::byte>>(storage_).capacity();
+    }
+
+    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        if (const auto* text = std::get_if<std::string>(&storage_)) {
+            return *text;
+        }
+        return as_chars(byte_view(std::get<std::vector<std::byte>>(storage_)));
+    }
+    std::string_view view() const&& = delete;
+
+    void adopt(std::vector<std::byte>&& bytes) noexcept {
+        storage_.emplace<std::vector<std::byte>>(std::move(bytes));
+    }
+
+    void reserve(std::size_t target) {
+        if (auto* text = std::get_if<std::string>(&storage_)) {
+            text->reserve(target);
+            return;
+        }
+        std::get<std::vector<std::byte>>(storage_).reserve(target);
+    }
+
+    void append(std::string_view bytes_value) {
+        if (bytes_value.empty()) {
+            return;
+        }
+        if (auto* text = std::get_if<std::string>(&storage_)) {
+            text->append(bytes_value);
+            return;
+        }
+        auto& vec = std::get<std::vector<std::byte>>(storage_);
+        const auto raw = as_bytes(bytes_value);
+        vec.insert(vec.end(), raw.begin(), raw.end());
+    }
+
+    void erase_prefix(std::size_t count) noexcept {
+        if (count == 0) {
+            return;
+        }
+        if (auto* text = std::get_if<std::string>(&storage_)) {
+            text->erase(0, count);
+            return;
+        }
+        auto& vec = std::get<std::vector<std::byte>>(storage_);
+        vec.erase(vec.begin(), vec.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+
+    void clear_retaining_small(std::size_t retained_bytes) noexcept {
+        if (auto* text = std::get_if<std::string>(&storage_)) {
+            http_clear_string_retaining_small(*text, retained_bytes);
+            return;
+        }
+        auto& vec = std::get<std::vector<std::byte>>(storage_);
+        vec.clear();
+        if (vec.capacity() > retained_bytes) {
+            storage_.emplace<std::string>();
+        }
+    }
+
+    void discard() noexcept {
+        storage_.emplace<std::string>();
+    }
+
+    [[nodiscard]] std::string take_string_from(std::size_t offset = 0) {
+        if (auto* text = std::get_if<std::string>(&storage_)) {
+            std::string result;
+            result.swap(*text);
+            if (offset != 0) {
+                result.erase(0, offset);
+            }
+            return result;
+        }
+        const std::string_view slice = view().substr(offset);
+        std::string result(slice);
+        storage_.emplace<std::string>();
+        return result;
+    }
+
+    void swap(http_client_body_buffer& other) noexcept {
+        storage_.swap(other.storage_);
+    }
+
+private:
+    std::variant<std::string, std::vector<std::byte>> storage_{std::in_place_type<std::string>};
 };
 
 struct http_client_forwarded_response final {
@@ -597,22 +1003,23 @@ struct http_client_response_output final {
     std::optional<http_client_forwarded_response> forwarded_{};
 };
 
-// Address-stable response storage. Network stream registration and connection
-// leases are added here rather than to the movable public response wrapper.
+// Lean address-stable resident response storage. Heavy modes (tunnel, upload,
+// push, H3 datagrams) and transient in-flight exchange control state live in
+// separate domain-charged allocations.
 class http_client_response_state final {
-    // The pool selects at most one output mode before publishing the exchange.
-    // It never changes while drivers or cold operations borrow this storage.
     friend class http_client_pool;
-    std::variant<std::monostate, http_client_tunnel_state, http_client_upload_state> output_state_;
+    using mode_variant = std::variant<
+        std::monostate,
+        http_client_charged_box<http_client_tunnel_state>,
+        http_client_charged_box<http_client_upload_state>,
+        http_client_charged_box<http_client_push_state>>;
+    mode_variant mode_;
+    http_client_charged_box<http_client_exchange_control_state> exchange_;
 
 public:
     explicit http_client_response_state(http_client_response_memory_domain& memory_domain);
     ~http_client_response_state();
 
-    // Body algorithms run on the address-stable storage owner. The public
-    // facade tracks cold frames in body_operation_scope_; the algorithms claim
-    // body_operation_active_ only when their lazy task starts. `operation` is
-    // validated by the facade and timed from here.
     template <typename view>
     [[nodiscard]] task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>, http_client_failure>> consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t> output = {});
     template <typename result_type>
@@ -624,13 +1031,8 @@ public:
     [[nodiscard]] http_client_response_memory_domain& memory_domain() const noexcept {
         return memory_domain_;
     }
-    // Response storage is worker-local: throws std::logic_error(`message`)
-    // when called off the worker that owns it.
     void require_owner_worker(const char* message) const;
     void notify_producer_space() noexcept;
-    // Final-head delivery waits for informational callbacks. Later body
-    // failures do not revoke a valid head; required content decoding must
-    // still finish successfully before delivery.
     [[nodiscard]] task<void> await_head(std::string_view head_message);
     void rethrow_response_failure() const;
     [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
@@ -639,41 +1041,74 @@ public:
     [[nodiscard]] http_client_error make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const {
         return http_client_error(code, message, status, bound_connection_info(), request_written_);
     }
-    // The running consumer (body read or head receive) or output operation's
-    // own interruption, reported as http_client_error timeout / cancelled.
     [[nodiscard]] bool read_interrupted() const noexcept {
         return read_operation_ != nullptr && read_operation_->interrupted();
     }
     void throw_if_read_interrupted() const;
     void throw_if_output_interrupted() const;
-    // A forward's downstream response_stream_writer step runs with the time
-    // left in `steps`; http_client_error(timeout) once none is left.
     [[nodiscard]] operation_options downstream_step(const operation_steps& steps) const;
-    // Rethrows the exception being handled, reporting a downstream step that
-    // `steps` interrupted as this client's http_client_error.
     [[noreturn]] void rethrow_downstream_failure(const operation_steps& steps) const;
     void discard_response_body() noexcept;
     void discard_failed_encoded_response() noexcept;
     [[nodiscard]] task<void> dispatch_informational(const operation_deadline& timeout);
+
+    [[nodiscard]] http_client_exchange_control_state& ensure_exchange_control() {
+        if (!exchange_) {
+            exchange_ = http_client_charged_box<http_client_exchange_control_state>(memory_domain_);
+        }
+        return *exchange_;
+    }
+    [[nodiscard]] http_client_exchange_control_state* exchange_control() noexcept {
+        return exchange_.get();
+    }
+    [[nodiscard]] const http_client_exchange_control_state* exchange_control() const noexcept {
+        return exchange_.get();
+    }
+    void finish_exchange_control() noexcept {
+        exchange_.reset();
+    }
+
+    [[nodiscard]] http_client_tunnel_state& emplace_tunnel_mode(http_client_tunnel_config config, bool udp) {
+        auto& box = mode_.emplace<http_client_charged_box<http_client_tunnel_state>>(memory_domain_, *this, config, udp);
+        return *box;
+    }
+    [[nodiscard]] http_client_upload_state& emplace_upload_mode(http_client_upload_config config) {
+        auto& box = mode_.emplace<http_client_charged_box<http_client_upload_state>>(memory_domain_, memory_domain_.worker(), config);
+        return *box;
+    }
+    [[nodiscard]] http_client_push_state& emplace_push_mode() {
+        auto& box = mode_.emplace<http_client_charged_box<http_client_push_state>>(memory_domain_, memory_domain_.worker());
+        return *box;
+    }
+
+    [[nodiscard]] bool has_informational_callback() const noexcept {
+        const auto* ex = exchange_control();
+        return ex != nullptr && static_cast<bool>(ex->informational_callback_);
+    }
     [[nodiscard]] bool informational_active() const noexcept {
-        return informational_phase_ == informational_delivery_phase::active;
+        const auto* ex = exchange_control();
+        return ex != nullptr && ex->informational_phase_ == http_client_informational_delivery_phase::active;
+    }
+    [[nodiscard]] bool read_inactivity_suppressed() const noexcept {
+        return informational_active() || (data_credit_.has_value() && accepted_tunnel() == nullptr);
     }
     void request_informational_stop() noexcept {
-        informational_stop_requested_ = informational_stop_requested_ || informational_active();
-        if (informational_abort_) {
-            informational_abort_->request_stop();
+        if (auto* ex = exchange_control()) {
+            ex->informational_stop_requested_ = ex->informational_stop_requested_ || informational_active();
+            if (ex->informational_abort_) {
+                ex->informational_abort_->request_stop();
+            }
         }
     }
+
     [[nodiscard]] static constexpr std::size_t saturating_mul(std::size_t left, std::size_t right) noexcept {
         return right != 0 && left > (std::numeric_limits<std::size_t>::max)() / right ? (std::numeric_limits<std::size_t>::max)() : left * right;
     }
-    [[nodiscard]] static std::size_t string_heap_bytes(const std::string& value) noexcept {
-        static const std::size_t sso_capacity = std::string{}.capacity();
-        return value.capacity() > sso_capacity ? value.capacity() : 0;
-    }
+
     void shrink_body_in_flight() noexcept {
-        body_reservation_.shrink_to(saturating_add(string_heap_bytes(buffered_), string_heap_bytes(pending_)));
+        body_reservation_.shrink_to(saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
     }
+
     void append_in_flight_body(std::string_view bytes_value) {
         if (bytes_value.empty()) {
             return;
@@ -686,8 +1121,8 @@ public:
             const auto doubled = pending_.capacity() > pending_.max_size() / 2 ? pending_.max_size() : pending_.capacity() * 2;
             const auto target = (std::max)(needed, doubled);
             static const std::size_t sso_capacity = std::string{}.capacity();
-            const auto buffered_heap = string_heap_bytes(buffered_);
-            const auto next_pending_heap = target > sso_capacity ? target : 0;
+            const auto buffered_heap = buffered_.heap_bytes();
+            const auto next_pending_heap = pending_.holds_vector() ? target : (target > sso_capacity ? target : std::size_t{0});
             if (next_pending_heap > (std::numeric_limits<std::size_t>::max)() - buffered_heap) {
                 throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
             }
@@ -700,8 +1135,21 @@ public:
             }
         }
         pending_.append(bytes_value);
-        body_reservation_.resize_to(saturating_add(string_heap_bytes(buffered_), string_heap_bytes(pending_)));
+        body_reservation_.resize_to(saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
     }
+
+    void adopt_in_flight_body(std::vector<std::byte>&& owned) {
+        if (owned.empty()) {
+            return;
+        }
+        const auto buffered_heap = buffered_.heap_bytes();
+        if (owned.capacity() > (std::numeric_limits<std::size_t>::max)() - buffered_heap) {
+            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+        }
+        body_reservation_.resize_to(buffered_heap + owned.capacity());
+        pending_.adopt(std::move(owned));
+    }
+
     void set_headers(http_field_block&& fields) {
         headers_reservation_.resize_to(fields.heap_bytes());
         headers_ = std::move(fields);
@@ -716,17 +1164,18 @@ public:
         trailers_ = {};
         trailers_reservation_.clear();
         informational_.clear();
-        informational_budget_ = {};
-        informational_heap_ = 0;
-        informational_delivered_ = 0;
+        if (auto* ex = exchange_control()) {
+            ex->informational_budget_ = {};
+            ex->informational_heap_ = 0;
+            ex->informational_delivered_ = 0;
+        }
+        informational_failed_ = false;
         informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
     }
 #ifdef RUVIA_ENABLE_HTTP3
     void note_alt_svc_request_start() noexcept;
 #endif
     void release_consumed_body_prefix();
-    // Raw responses borrow buffered_; encoded responses borrow decoder-owned
-    // output. Compressed input is never part of the decoded representation.
     [[nodiscard]] std::string_view buffered_body() const noexcept;
     void promote_pending_body(std::optional<std::size_t> collection_limit = std::nullopt);
     [[nodiscard]] bool has_pending_decoder_work() const noexcept;
@@ -744,8 +1193,6 @@ public:
     [[nodiscard]] bool collecting_body() const noexcept {
         return collection_limit_ && !exceeds_body_limit(*collection_limit_);
     }
-    // A raw collector can let producers append directly to its result. A
-    // decoded collector still has to drain bounded wire input between reads.
     [[nodiscard]] bool collecting_wire_body() const noexcept {
         return !content_decoder_ && collecting_body();
     }
@@ -759,9 +1206,8 @@ public:
         return !receive_complete() && buffered_body().size() == offset_ && pending_offset_ == pending_.size() && !has_pending_decoder_work();
     }
     [[nodiscard]] bool append_received_body(std::string_view bytes_value, std::size_t max_response_bytes) {
-        // Compact only when a producer actually appends, not on each read.
         if (pending_offset_ != 0) {
-            pending_.erase(0, std::exchange(pending_offset_, 0));
+            pending_.erase_prefix(std::exchange(pending_offset_, 0));
         }
         if (collecting_wire_body()) {
             const auto retained = buffered_.size() - offset_ + pending_.size();
@@ -770,15 +1216,36 @@ public:
                 return false;
             }
         }
-        // The consumer's last borrowed view lives in buffered, not pending.
-        // Appending producer output must never relocate that view.
         append_in_flight_body(bytes_value);
         body_signal_.notify();
         return true;
     }
-    // Keeps the receive credit of DATA appended for a consumer that takes it
-    // piecewise, until it does. Raw whole-body collection can return credit
-    // immediately; decoded collection returns it after consuming wire input.
+    [[nodiscard]] bool append_received_data_event(http_stream_data_event& event, std::size_t max_response_bytes) {
+        if (!event.owns_bytes()) {
+            return append_received_body(event.text(), max_response_bytes);
+        }
+        if (pending_offset_ != 0) {
+            pending_.erase_prefix(std::exchange(pending_offset_, 0));
+        }
+        const auto incoming_size = event.bytes().size();
+        if (collecting_wire_body()) {
+            const auto retained = buffered_.size() - offset_ + pending_.size();
+            if (incoming_size > max_response_bytes - (std::min)(retained, max_response_bytes)) {
+                discard_response_body();
+                return false;
+            }
+        }
+        if (incoming_size == 0) {
+            return true;
+        }
+        if (pending_.empty()) {
+            adopt_in_flight_body(std::move(event).take_bytes());
+        } else {
+            append_in_flight_body(event.text());
+        }
+        body_signal_.notify();
+        return true;
+    }
     [[nodiscard]] bool retain_data_credit(::ruvia::http_received_data_credit&& credit) {
         if (collecting_wire_body() || !credit.valid()) {
             return false;
@@ -790,8 +1257,6 @@ public:
         }
         return true;
     }
-    // The consumer took the buffered DATA: its credit returns to the issuing
-    // connection, or nowhere once that is gone. False when none was held.
     bool release_data_credit() noexcept {
         if (!data_credit_) {
             return false;
@@ -803,17 +1268,39 @@ public:
     void retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal);
 
     [[nodiscard]] http_client_upload_state* upload() noexcept {
-        return std::get_if<http_client_upload_state>(&output_state_);
+        auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
+    }
+    [[nodiscard]] const http_client_upload_state* upload() const noexcept {
+        const auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
     }
     [[nodiscard]] http_client_tunnel_state* tunnel() noexcept {
-        return std::get_if<http_client_tunnel_state>(&output_state_);
+        auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
+    }
+    [[nodiscard]] const http_client_tunnel_state* tunnel() const noexcept {
+        const auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
+    }
+    [[nodiscard]] http_client_push_state* push() noexcept {
+        auto* box = std::get_if<http_client_charged_box<http_client_push_state>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
+    }
+    [[nodiscard]] const http_client_push_state* push() const noexcept {
+        const auto* box = std::get_if<http_client_charged_box<http_client_push_state>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
     }
     [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept {
         auto* value = tunnel();
         return value && value->accepted_ ? value : nullptr;
     }
+    [[nodiscard]] const http_client_tunnel_state* accepted_tunnel() const noexcept {
+        const auto* value = tunnel();
+        return value && value->accepted_ ? value : nullptr;
+    }
     [[nodiscard]] bool has_output() const noexcept {
-        return !std::holds_alternative<std::monostate>(output_state_);
+        return tunnel() != nullptr || upload() != nullptr;
     }
     [[nodiscard]] http_client_output_queue* output() noexcept {
         if (auto* value = tunnel()) {
@@ -822,13 +1309,21 @@ public:
         auto* value = upload();
         return value ? &value->output_ : nullptr;
     }
+    [[nodiscard]] const http_client_output_queue* output() const noexcept {
+        if (const auto* value = tunnel()) {
+            return &value->output_;
+        }
+        const auto* value = upload();
+        return value ? &value->output_ : nullptr;
+    }
     [[nodiscard]] bool tunnel_receive_ended() const noexcept {
-        const auto* value = std::get_if<http_client_tunnel_state>(&output_state_);
+        const auto* value = tunnel();
         return value && value->accepted_ && value->receive_ended_;
     }
     [[nodiscard]] bool receive_complete() const noexcept {
         return complete_ || tunnel_receive_ended();
     }
+
     worker_signal head_signal_;
     worker_signal body_signal_;
     worker_signal space_signal_;
@@ -840,85 +1335,37 @@ public:
     http_client_response_framing framing_{http_client_response_framing::none};
     std::optional<std::uint64_t> content_length_;
     http_client_connection_info connection_info_;
-    bool request_written_{false};
-#ifdef RUVIA_ENABLE_HTTP3
-    std::optional<std::time_t> alt_svc_request_time_;
-#endif
-    std::optional<timeout_duration> effective_connect_timeout_;
-    std::optional<timeout_duration> effective_read_timeout_;
-    std::optional<timeout_duration> effective_write_timeout_;
-    std::optional<timeout_duration> effective_acquire_timeout_;
-    std::shared_ptr<http_client_informational_callback> informational_callback_;
-    stop_token informational_stop_;
-    std::optional<stop_source> informational_abort_;
-    enum class informational_delivery_phase : std::uint8_t { idle,
-        active,
-        failed };
-    informational_delivery_phase informational_phase_{informational_delivery_phase::idle};
-    bool informational_stop_requested_{false};
-    bool decode_content_{true};
     std::vector<http_client_informational_response> informational_;
-    // One aggregate byte budget across every retained interim head.
-    http_field_section_budget informational_budget_;
-    std::size_t informational_heap_{};
-    std::size_t informational_delivered_{};
     http_field_block headers_;
     http_field_block trailers_;
-    std::string buffered_;
-    // Producers only append here. The consumer swaps it with `buffered` before
-    // returning a view, so later network progress cannot invalidate that view.
-    std::string pending_;
+    http_client_body_buffer buffered_;
+    http_client_body_buffer pending_;
     std::size_t offset_{0};
     std::size_t pending_offset_{0};
-    // Successful consumption survives buffer compaction and whole-body collection.
     std::uint64_t consumed_body_bytes_{0};
     std::size_t buffered_limit_{default_max_buffered_body_bytes};
-    std::size_t max_decompression_ratio_{100};
-    std::size_t max_decompressed_response_bytes_{std::size_t{64} * 1024 * 1024};
     std::exception_ptr failure_;
-    // The pool retired before the exchange completed; consumers report
-    // http_client_error::closing with their own operation message.
-    bool pool_closed_{false};
     std::size_t references_{1};
-    bool head_ready_{false};
-    bool complete_{false};
-    bool abandoned_{false};
-    // A chunk crossing this bound is retained for retry, but restores ordinary
-    // receive backpressure before the collection coroutine is resumed.
     std::optional<std::size_t> collection_limit_;
-    bool body_operation_active_{false};
-    // The interrupts of the running consumer and output operations; null
-    // while none runs. Their source routes stop requests on this worker.
     const operation_interrupt* read_operation_{};
     const operation_interrupt* output_operation_{};
-    bool body_decoded_{false};
-    bool body_decode_blocks_forwarding_{false};
     std::unique_ptr<http_client_content_decoder> content_decoder_;
-    http_client_response_transport transport_{http_client_response_transport::unassigned};
-    // Receive credit of buffered HTTP/2 or HTTP/3 response DATA, returned as
-    // the consumer takes it (RFC 9113 §6.9, RFC 9000 §4.1).
     std::optional<::ruvia::http_received_data_credit> data_credit_{};
-    std::optional<std::deque<std::string>> http3_datagrams_;
-    std::size_t http3_datagram_bytes_{0};
-    bool http3_native_datagrams_{false};
     http_client_in_flight_reservation body_reservation_;
     http_client_in_flight_reservation headers_reservation_;
     http_client_in_flight_reservation trailers_reservation_;
     http_client_in_flight_reservation informational_reservation_;
-    http_client_in_flight_reservation datagram_reservation_;
-    // Pool position and pool-unique serial of the connection owner carrying
-    // this response; positions are reused once their owner is reclaimed.
-    std::size_t connection_index_{0};
-    std::uint64_t connection_serial_{0};
-    std::uint64_t connection_generation_{0};
-    // The request's route while its exchange runs: a final head may teach it
-    // Alt-Svc. Null for pushes and once the request finished.
-    const http_client_route* route_{};
-    std::uint64_t request_id_{0};
-    std::uint64_t cancellation_id_{0};
-    std::uint64_t stream_id_{0};
-    std::optional<http2_push_request> promised_request_{};
-    http_client_response_handoff push_response_;
+    http_client_response_transport transport_{http_client_response_transport::unassigned};
+    bool request_written_{false};
+    bool decode_content_{true};
+    bool pool_closed_{false};
+    bool head_ready_{false};
+    bool complete_{false};
+    bool abandoned_{false};
+    bool body_operation_active_{false};
+    bool body_decoded_{false};
+    bool body_decode_blocks_forwarding_{false};
+    bool informational_failed_{false};
     operation_interrupt_source interrupt_source_;
     // Declared after every field a body coroutine borrows, so the operation
     // scope closes while they are alive.
@@ -953,7 +1400,6 @@ template <typename wake_fn_type, typename stop_predicate_type, typename release_
     const auto stopped = [&output, &stop_predicate] {
         return output.ended_ || output.stopped_ || stop_predicate();
     };
-    // Continue and tunnel acceptance are one-way gates, not per-chunk checks.
     if (!ready) {
         worker_timer_registration continue_timer;
         if (upload) {
@@ -989,8 +1435,6 @@ template <typename wake_fn_type, typename stop_predicate_type, typename release_
     } while (!stopped());
 }
 
-// task_scope::spawn starts its child immediately. Yield before running user
-// code so informational callbacks cannot reenter the transport's event pump.
 struct http_client_informational_dispatch_turn final {
     const worker_ref& worker_;
 
@@ -1005,11 +1449,15 @@ struct http_client_informational_dispatch_turn final {
 
 template <typename settle_type>
 void settle_multiplexed_client_informational(http_client_response_state& response, std::exception_ptr failure, const settle_type& settle_stream) noexcept {
-    // Rearming read inactivity must see the delivery as no longer active.
-    response.informational_phase_ = http_client_response_state::informational_delivery_phase::idle;
+    if (auto* ex = response.exchange_control()) {
+        ex->informational_phase_ = http_client_informational_delivery_phase::idle;
+    }
     settle_stream(response, failure);
     if (failure) {
-        response.informational_phase_ = http_client_response_state::informational_delivery_phase::failed;
+        if (auto* ex = response.exchange_control()) {
+            ex->informational_phase_ = http_client_informational_delivery_phase::failed;
+        }
+        response.informational_failed_ = true;
         response.failure_ = std::move(failure);
     }
     response.head_signal_.notify();
@@ -1030,15 +1478,14 @@ template <typename release_type, typename settle_type>
 }
 
 template <typename release_type, typename settle_type>
-void queue_multiplexed_client_informational(task_scope& tasks, http_client_response_state& response, http_client_stream_timer& timer, const operation_deadline& timeout, std::size_t& borrowed_operations, release_type release, settle_type settle_stream) {
-    if (!response.informational_callback_ || response.informational_active()) {
+void queue_multiplexed_client_informational(task_scope& tasks, http_client_response_state& response, client_exchange_deadline_tracker& deadlines, const operation_deadline& timeout, std::size_t& borrowed_operations, release_type release, settle_type settle_stream) {
+    if (!response.has_informational_callback() || response.informational_active()) {
         return;
     }
-    response.informational_phase_ = http_client_response_state::informational_delivery_phase::active;
-    timer.read_deadline_.reset();
+    response.exchange_control()->informational_phase_ = http_client_informational_delivery_phase::active;
+    deadlines.suspend_read_inactivity();
     response.retain_reference();
     ++borrowed_operations;
-    // Own both borrows before constructing or spawning the cold task.
     auto release_borrow = [release](http_client_response_state* value) noexcept {
         value->release_reference();
         release();
@@ -1056,21 +1503,24 @@ enum class http_client_data_receive_status : std::uint8_t {
     too_large,
 };
 
-[[nodiscard]] inline http_client_data_receive_status receive_multiplexed_client_data(http_client_response_state& response, http_client_stream_timer& timer, std::string_view bytes, http_received_data_credit&& credit, std::size_t max_bytes) {
-    if (!response.append_received_body(bytes, max_bytes)) {
+[[nodiscard]] inline http_client_data_receive_status receive_multiplexed_client_data(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_data_event& event, http_received_data_credit&& credit, std::size_t max_bytes) {
+    if (!response.append_received_data_event(event, max_bytes)) {
         return http_client_data_receive_status::too_large;
     }
     if (!response.retain_data_credit(std::move(credit))) {
         return http_client_data_receive_status::progress;
     }
-    // A consumer must return credit before the peer can make more progress.
-    timer.read_deadline_.reset();
+    if (deadlines.phase() != client_exchange_deadline_phase::ordinary_tunnel) {
+        // A consumer must return credit before the peer can make more progress.
+        deadlines.suspend_read_inactivity();
+    }
     return http_client_data_receive_status::waiting_for_credit;
 }
 
-inline void finish_multiplexed_client_body(http_client_response_state& response, http_stream_message_end_event& end, const operation_deadline& timeout) {
+inline void finish_multiplexed_client_body(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_message_end_event& end) {
     response.set_trailers(std::move(end).take_trailers());
-    check_response_decode_deadline(response, timeout);
+    check_response_decode_deadline(response, deadlines.active_deadline());
+    deadlines.on_receive_complete();
     response.complete_ = true;
 }
 
@@ -1079,11 +1529,6 @@ enum class http_client_operation_lane : std::uint8_t {
     output,
 };
 
-// Binds one operation's own timeout and stop token to a response lane while it
-// runs. A read interruption wakes the consumer and keeps buffered bytes; an
-// output interruption stops the output and abandons the exchange or tunnel,
-// since a partly sent chunk cannot be withdrawn. An already-stopped token
-// throws http_client_error(cancelled) before anything is armed.
 class http_client_operation_interruption final {
 public:
     http_client_operation_interruption(http_client_response_state& state, http_client_operation_lane lane, const operation_options& operation);
@@ -1100,36 +1545,147 @@ private:
     operation_interrupt interrupt_;
 };
 
-// Publish both identities before arm(), which may deliver cancellation inline.
-// The owner must declare this after any generation/stream guard so callback
-// retirement precedes unpublishing the operation.
-template <typename target_type>
+enum class http_client_idle_kind : std::uint8_t {
+    http1 = 0,
+    multiplexed = 1,
+};
+
+struct http_client_idle_node;
+
+struct http_client_idle_link final {
+    http_client_idle_node* prev_{nullptr};
+    http_client_idle_node* next_{nullptr};
+};
+
+// Embedded by value in http_client_connection and http3_client_connection for
+// synchronous O(1) per-pool and per-worker LRU tracking without eviction scans.
+struct http_client_idle_node final {
+    http_client_pool* pool_{nullptr};
+    void* owner_{nullptr};
+    void (*evict_)(void*) noexcept {nullptr};
+    std::uint64_t order_{0};
+    http_client_idle_kind kind_{http_client_idle_kind::http1};
+    bool linked_{false};
+    http_client_idle_link pool_link_{};
+    http_client_idle_link worker_link_{};
+};
+
+template <http_client_idle_link http_client_idle_node::* link_member>
+class http_client_idle_lru_list final {
+public:
+    constexpr http_client_idle_lru_list() noexcept = default;
+    http_client_idle_lru_list(const http_client_idle_lru_list&) = delete;
+    http_client_idle_lru_list& operator=(const http_client_idle_lru_list&) = delete;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return size_;
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return head_ == nullptr;
+    }
+    [[nodiscard]] http_client_idle_node* oldest() const noexcept {
+        return head_;
+    }
+    [[nodiscard]] http_client_idle_node* newest() const noexcept {
+        return tail_;
+    }
+
+    void push_back(http_client_idle_node& node) noexcept {
+        auto& link = node.*link_member;
+        link.prev_ = tail_;
+        link.next_ = nullptr;
+        if (tail_ != nullptr) {
+            (tail_->*link_member).next_ = &node;
+        } else {
+            head_ = &node;
+        }
+        tail_ = &node;
+        ++size_;
+    }
+
+    void erase(http_client_idle_node& node) noexcept {
+        auto& link = node.*link_member;
+        if (link.prev_ != nullptr) {
+            (link.prev_->*link_member).next_ = link.next_;
+        } else {
+            head_ = link.next_;
+        }
+        if (link.next_ != nullptr) {
+            (link.next_->*link_member).prev_ = link.prev_;
+        } else {
+            tail_ = link.prev_;
+        }
+        link.prev_ = nullptr;
+        link.next_ = nullptr;
+        --size_;
+    }
+
+private:
+    http_client_idle_node* head_{nullptr};
+    http_client_idle_node* tail_{nullptr};
+    std::size_t size_{0};
+};
+
+// O(1) indexed cancellation directory entry embedded on the waiting stack frame.
+struct http_client_cancel_entry final {
+    void* context_{nullptr};
+    void (*cancel_)(void*) noexcept {nullptr};
+
+    void cancel() const noexcept {
+        if (cancel_ != nullptr) {
+            cancel_(context_);
+        }
+    }
+};
+
+class http_client_cancellation_guard final {
+public:
+    http_client_cancellation_guard(http_client_pool& pool, void* context, void (*on_cancel)(void*) noexcept);
+    http_client_cancellation_guard(const http_client_cancellation_guard&) = delete;
+    http_client_cancellation_guard& operator=(const http_client_cancellation_guard&) = delete;
+    http_client_cancellation_guard(http_client_cancellation_guard&&) = delete;
+    http_client_cancellation_guard& operator=(http_client_cancellation_guard&&) = delete;
+    ~http_client_cancellation_guard();
+
+    [[nodiscard]] std::uint64_t ticket() const noexcept {
+        return directory_lease_.ticket_;
+    }
+    void arm(const stop_token& stop);
+
+private:
+    struct directory_lease final {
+        http_client_pool& pool_;
+        std::uint64_t ticket_{0};
+        directory_lease(http_client_pool& pool, http_client_cancel_entry& entry);
+        ~directory_lease();
+    };
+
+    http_client_cancel_entry entry_;
+    directory_lease directory_lease_;
+    std::uint64_t registered_ticket_{0};
+    // Declared last so stop_registration joins before the directory slot is released.
+    worker_cancellation_registration<worker_cancellation_target<http_client_pool>> registration_;
+};
+
 class http_client_response_cancellation final {
 public:
-    http_client_response_cancellation(const std::shared_ptr<target_type>& target, std::uint64_t& identity, http_client_response_state& response) :
-        response_(response),
-        registration_(target, identity) {
-        response_.cancellation_id_ = registration_.id();
-    }
-    http_client_response_cancellation(std::shared_ptr<target_type>&&, std::uint64_t&, http_client_response_state&) = delete;
-    http_client_response_cancellation(const std::shared_ptr<target_type>&&, std::uint64_t&, http_client_response_state&) = delete;
+    http_client_response_cancellation(http_client_pool& pool, http_client_response_state& response, void* context, void (*on_cancel)(void*) noexcept);
     http_client_response_cancellation(const http_client_response_cancellation&) = delete;
     http_client_response_cancellation& operator=(const http_client_response_cancellation&) = delete;
     http_client_response_cancellation(http_client_response_cancellation&&) = delete;
     http_client_response_cancellation& operator=(http_client_response_cancellation&&) = delete;
-    ~http_client_response_cancellation() {
-        registration_.reset();
-        if (response_.cancellation_id_ == registration_.id()) {
-            response_.cancellation_id_ = 0;
-        }
+    ~http_client_response_cancellation();
+
+    [[nodiscard]] std::uint64_t ticket() const noexcept {
+        return guard_.ticket();
     }
     void arm(const stop_token& stop) {
-        registration_.arm(stop);
+        guard_.arm(stop);
     }
 
 private:
     http_client_response_state& response_;
-    worker_cancellation_registration<target_type> registration_;
+    http_client_cancellation_guard guard_;
 };
 
 }  // namespace ruvia::detail

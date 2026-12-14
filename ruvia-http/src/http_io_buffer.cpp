@@ -21,6 +21,79 @@ constexpr std::size_t max_io_buffer_bytes = static_cast<std::size_t>((std::numer
 
 }  // namespace
 
+namespace detail {
+
+http_io_buffer_growth_plan http_io_buffer_growth_plan::for_prepare(const http_io_buffer& buffer, std::size_t bytes) {
+    const auto old_capacity = buffer.capacity_;
+    const auto final_capacity = buffer.capacity_after_write(bytes);
+    const bool reallocating = final_capacity > old_capacity;
+    return {
+        .old_capacity_ = old_capacity,
+        .final_capacity_ = final_capacity,
+        .peak_bytes_ = reallocating ? old_capacity + final_capacity : final_capacity,
+        .reallocating_ = reallocating,
+    };
+}
+
+http_io_buffer_growth_plan http_io_buffer_growth_plan::for_append(const http_io_buffer& buffer, std::string_view bytes) {
+    const auto old_capacity = buffer.capacity_;
+    if (bytes.empty() || bytes.size() <= old_capacity - buffer.end_) {
+        return {
+            .old_capacity_ = old_capacity,
+            .final_capacity_ = old_capacity,
+            .peak_bytes_ = old_capacity,
+            .reallocating_ = false,
+        };
+    }
+    const auto final_capacity = buffer.capacity_after_write(bytes.size());
+    // Compaction writes only the relocated window. An alias overlapping that
+    // destination forces a same-capacity reallocation snapshot instead.
+    const bool reallocating = final_capacity > old_capacity || http_text_overlaps(bytes, std::string_view(buffer.storage_, buffer.size()));
+    return {
+        .old_capacity_ = old_capacity,
+        .final_capacity_ = final_capacity,
+        .peak_bytes_ = reallocating ? old_capacity + final_capacity : final_capacity,
+        .reallocating_ = reallocating,
+    };
+}
+
+http_io_buffer_growth_plan http_io_buffer_growth_plan::for_reserve(const http_io_buffer& buffer, std::size_t capacity) {
+    if (capacity > max_io_buffer_bytes) {
+        throw std::length_error("http_io_buffer size exceeds the addressable range");
+    }
+    const auto old_capacity = buffer.capacity_;
+    const bool reallocating = capacity > old_capacity;
+    const auto final_capacity = reallocating ? capacity : old_capacity;
+    return {
+        .old_capacity_ = old_capacity,
+        .final_capacity_ = final_capacity,
+        .peak_bytes_ = reallocating ? old_capacity + final_capacity : final_capacity,
+        .reallocating_ = reallocating,
+    };
+}
+
+http_io_buffer_growth_plan http_io_buffer_growth_plan::for_shrink_to(const http_io_buffer& buffer, std::size_t bytes) noexcept {
+    const auto old_capacity = buffer.capacity_;
+    const auto target = (std::max)(buffer.size(), bytes);
+    if (old_capacity <= target) {
+        return {
+            .old_capacity_ = old_capacity,
+            .final_capacity_ = old_capacity,
+            .peak_bytes_ = old_capacity,
+            .reallocating_ = false,
+        };
+    }
+    const bool allocates_replacement = target != 0;
+    return {
+        .old_capacity_ = old_capacity,
+        .final_capacity_ = target,
+        .peak_bytes_ = allocates_replacement ? old_capacity + target : old_capacity,
+        .reallocating_ = allocates_replacement,
+    };
+}
+
+}  // namespace detail
+
 http_io_buffer::http_io_buffer(http_io_buffer&& other) noexcept :
     storage_(std::exchange(other.storage_, nullptr)),
     capacity_(std::exchange(other.capacity_, 0)),
@@ -68,11 +141,9 @@ void http_io_buffer::append(std::string_view bytes) {
         return;
     }
     if (capacity_ - end_ < bytes.size()) {
-        const auto capacity = capacity_after_write(bytes.size());
-        // Compaction writes only the relocated window. The old live bytes
-        // and any alias outside that destination survive until the append.
-        if (capacity > capacity_ || detail::http_text_overlaps(bytes, std::string_view(storage_, size()))) {
-            reallocate(capacity, bytes);
+        const auto plan = detail::http_io_buffer_growth_plan::for_append(*this, bytes);
+        if (plan.reallocating_) {
+            reallocate(plan.final_capacity_, bytes);
             return;
         }
         move_window_to_front();
@@ -89,18 +160,16 @@ void http_io_buffer::consume(std::size_t bytes) noexcept {
 }
 
 void http_io_buffer::reserve(std::size_t bytes) {
-    if (bytes > max_io_buffer_bytes) {
-        throw std::length_error("http_io_buffer size exceeds the addressable range");
-    }
-    if (bytes > capacity_) {
-        reallocate(bytes);
+    const auto plan = detail::http_io_buffer_growth_plan::for_reserve(*this, bytes);
+    if (plan.reallocating_) {
+        reallocate(plan.final_capacity_);
     }
 }
 
 void http_io_buffer::shrink_to(std::size_t bytes) {
-    const auto target = (std::max)(size(), bytes);
-    if (capacity_ > target) {
-        reallocate(target);
+    const auto plan = detail::http_io_buffer_growth_plan::for_shrink_to(*this, bytes);
+    if (plan.final_capacity_ != plan.old_capacity_) {
+        reallocate(plan.final_capacity_);
     }
 }
 
@@ -128,9 +197,9 @@ std::size_t http_io_buffer::capacity_after_write(std::size_t bytes) const {
 }
 
 void http_io_buffer::make_room(std::size_t bytes) {
-    const auto capacity = capacity_after_write(bytes);
-    if (capacity > capacity_) {
-        reallocate(capacity);
+    const auto plan = detail::http_io_buffer_growth_plan::for_prepare(*this, bytes);
+    if (plan.reallocating_) {
+        reallocate(plan.final_capacity_);
         return;
     }
     move_window_to_front();

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -72,6 +73,7 @@ private:
     std::uint32_t known_bit_{0};
     bool owned_{false};
     bool append_{false};
+    bool block_owned_{false};
 };
 
 static_assert(std::is_trivially_copyable_v<http_response_header>);
@@ -157,8 +159,8 @@ private:
     static constexpr std::size_t known_header_count = 22;
     static constexpr std::size_t inline_capacity = 8;
 
-    // Stages up to three owned descriptors without touching the table and
-    // publishes them later without allocation or failure.
+    // Stages batch removals, replacements, and additions against the current
+    // table before reserving and publishing without failure.
     class descriptor_stage;
 
     // Mutable iteration for the owning block and its friends. Named apart from
@@ -174,6 +176,7 @@ private:
 
     // Header-only transaction publication. `staged` is left empty and independent.
     void commit(http_response_headers&& staged) noexcept;
+    void apply_content_encoding_headers(std::string_view content_encoding, std::optional<std::size_t> encoded_body_size);
     // Replaces the field's line with `prepared`, or appends it; ownership of
     // `prepared` transfers either way.
     void publish_header(http_response_header prepared);
@@ -220,6 +223,8 @@ private:
 
     std::vector<http_response_header> heap_;
     std::array<http_response_header, inline_capacity> inline_{};
+    std::unique_ptr<char[]> bulk_;
+    std::size_t bulk_live_count_{0};
     std::size_t size_{0};
     bool spilled_{false};
     std::uint32_t known_header_bits_{0};

@@ -58,7 +58,7 @@ void scoped_task_node::terminate_contract_violation() noexcept {
 void scoped_task_node::destroy_coroutine_frame() noexcept {
     if (void* address = std::exchange(coroutine_address_, nullptr)) {
         const auto coroutine = std::coroutine_handle<>::from_address(address);
-        if (!coroutine.done() && started_) [[unlikely]] {
+        if (!coroutine.done() && started()) [[unlikely]] {
             terminate_contract_violation();
         }
         coroutine.destroy();
@@ -82,9 +82,7 @@ void scoped_task_node::retire_owner() noexcept {
         if (dispatcher == nullptr || !dispatcher->is_current()) [[unlikely]] {
             terminate_contract_violation();
         }
-        phase_.store(scope_phase::retiring, std::memory_order_release);
-        destroy_coroutine_frame();
-        leave_scope(scope_phase::expired);
+        retire_cold_owner();
     }
     dec_ref();
 }

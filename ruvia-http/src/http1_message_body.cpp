@@ -91,9 +91,6 @@ void http1_body_decoder::start() {
         }
     }
     remaining_ = framing_.content_length();
-    pending_body_bytes_ = 0;
-    pending_delimiter_bytes_ = 0;
-    chunk_retry_prefix_ = 0;
     discard_content_ = false;
     eof_ = false;
     chunked_phase_ = chunked_phase_type::reading;
@@ -171,9 +168,9 @@ http1_body_decode_result http1_body_decoder::step(std::string_view available, st
 
 http1_body_decode_result http1_body_decoder::step_content(std::string_view available, std::span<char> scratch, std::size_t max_output_bytes, bool eof) {
     if (chunked_phase_ == chunked_phase_type::trailers_published) {
-        // The empty terminal replay retires the published trailer storage
-        // without touching input for a following message.
-        (void)chunked_->decode({});
+        // Retire the published trailer storage without touching input for a
+        // following message.
+        chunked_->retire_trailers();
         chunked_phase_ = chunked_phase_type::finished;
     }
     if (chunked_phase_ == chunked_phase_type::finished) {
@@ -250,103 +247,51 @@ http1_body_decode_result http1_body_decoder::step_close_delimited(std::string_vi
 }
 
 http1_body_decode_result http1_body_decoder::step_chunked(std::string_view available, std::span<char> scratch, std::size_t max_output_bytes, bool eof) {
-    if (available.size() < chunk_retry_prefix_) {
-        throw std::invalid_argument("HTTP/1 body decoder retry requires the original input");
-    }
-    std::size_t consumed = std::exchange(chunk_retry_prefix_, 0);
+    std::size_t cursor = chunked_->begin_step(available);
     for (;;) {
-        if (auto pending = drain_pending_chunk(available, consumed, scratch, eof)) {
-            return *pending;
+        const auto pulled = chunked_->pull(available, cursor);
+        if (const auto* error = std::get_if<http1_chunk_decode_error>(&pulled)) {
+            return fail(chunk_framing_error(*error), cursor);
         }
-        const auto rest = available.substr(consumed);
-        const auto decoded = [&] {
-            try {
-                return chunked_->decode(rest, transfer_ ? (std::numeric_limits<std::size_t>::max)() : max_output_bytes);
-            } catch (...) {
-                // The chunk decoder can retry the trailers from rest, but
-                // earlier chunks in this call have already advanced.
-                chunk_retry_prefix_ = consumed;
-                throw;
-            }
-        }();
-        const auto chunk_consumed = consumed + decoded.consumed_bytes();
-        if (const auto* failure = decoded.get_if<http1_chunk_decode_failure>()) {
-            return fail(chunk_framing_error(failure->error()), chunk_consumed);
+        if (std::holds_alternative<decode_need_input>(pulled)) {
+            return need_input_or_incomplete(cursor, eof);
         }
-        if (decoded.holds<decode_need_input>()) {
-            return need_input_or_incomplete(chunk_consumed, eof);
-        }
-        if (const auto* chunked_end = decoded.get_if<http1_chunk_decode_complete>()) {
+        if (const auto* const* completed_trailers = std::get_if<const http_field_block*>(&pulled)) {
             chunked_phase_ = chunked_phase_type::trailers_published;
-            return http1_body_decode_result(chunk_consumed, http1_body_trailers(chunked_end->trailers()));
+            return http1_body_decode_result(cursor, http1_body_trailers(**completed_trailers));
         }
-        const auto body = decoded.get_if<decode_output>()->text();
+        const auto payload = std::get<decode_output>(pulled).text();
         if (!transfer_) {
+            const auto taken = discard_content_ ? payload.size() : (std::min)(payload.size(), max_output_bytes);
+            const auto body = payload.substr(0, taken);
+            if (const auto delimiter_error = chunked_->commit_payload(available, cursor, taken)) {
+                return fail(chunk_framing_error(*delimiter_error), cursor);
+            }
             if (discard_content_) {
-                consumed = chunk_consumed;
                 continue;
             }
-            return http1_body_decode_result(chunk_consumed, decode_output(body));
+            return http1_body_decode_result(cursor, decode_output(body));
         }
-        // The chunk decoder already consumed the whole chunk, but the transfer
-        // decoder may take only part of its data. Track the rest as wire bytes
-        // so the caller keeps the unconsumed suffix without a borrowed view.
-        consumed += static_cast<std::size_t>(body.data() - rest.data());
-        pending_body_bytes_ = body.size();
-        pending_delimiter_bytes_ = chunk_consumed - consumed - body.size();
-    }
-}
-
-// Feeds pending chunk data to the transfer decoder and then skips the chunk
-// delimiter. Returns nothing once both are consumed and framing can continue.
-std::optional<http1_body_decode_result> http1_body_decoder::drain_pending_chunk(std::string_view available, std::size_t& consumed, std::span<char> scratch, bool eof) {
-    if (pending_body_bytes_ != 0) {
-        const auto input = available.substr(consumed, (std::min)(pending_body_bytes_, available.size() - consumed));
-        if (!transfer_) {
-            // Content was discarded inside this chunk: its remaining data is
-            // skipped like the delimiter the chunk decoder already validated.
-            pending_body_bytes_ -= input.size();
-            consumed += input.size();
-            if (pending_body_bytes_ != 0) {
-                return need_input_or_incomplete(consumed, eof);
-            }
-            consume_pending_delimiter(available, consumed);
-        } else if (transfer_phase_ == transfer_phase_type::ended && !input.empty()) {
+        if (transfer_phase_ == transfer_phase_type::ended) {
             // Chunk data after the transfer coding completed belongs to no
             // coding; the finished stack would only repeat its end.
-            return fail(http1_body_decode_error::invalid_transfer_coding, consumed);
-        } else {
-            const auto driven = drive_transfer(input, consumed, scratch);
-            const auto input_consumed = driven.consumed_bytes() - consumed;
-            pending_body_bytes_ -= input_consumed;
-            consumed += input_consumed;
-            if (pending_body_bytes_ == 0) {
-                consume_pending_delimiter(available, consumed);
-            }
-            if (!driven.holds<decode_need_input>()) {
-                // Re-report the transfer result with the wire bytes consumed
-                // after its input, such as the chunk delimiter that follows
-                // the final chunk data.
-                return driven.with_consumed_bytes(consumed);
-            }
-            if (pending_body_bytes_ != 0 || consumed == available.size()) {
-                return need_input_or_incomplete(consumed, eof);
-            }
+            return fail(http1_body_decode_error::invalid_transfer_coding, cursor);
         }
-    } else {
-        consume_pending_delimiter(available, consumed);
+        const auto driven = drive_transfer(payload, cursor, scratch);
+        if (driven.holds<http1_body_decode_failure>()) {
+            return driven;
+        }
+        const auto payload_consumed = driven.consumed_bytes() - cursor;
+        if (const auto delimiter_error = chunked_->commit_payload(available, cursor, payload_consumed)) {
+            return fail(chunk_framing_error(*delimiter_error), cursor);
+        }
+        if (!driven.holds<decode_need_input>()) {
+            return driven.with_consumed_bytes(cursor);
+        }
+        if (chunked_->has_remaining_payload() || cursor == available.size()) {
+            return need_input_or_incomplete(cursor, eof);
+        }
     }
-    if (pending_delimiter_bytes_ != 0) {
-        return need_input_or_incomplete(consumed, eof);
-    }
-    return std::nullopt;
-}
-
-// The chunk decoder already validated these delimiter bytes.
-void http1_body_decoder::consume_pending_delimiter(std::string_view available, std::size_t& consumed) noexcept {
-    const auto bytes = (std::min)(pending_delimiter_bytes_, available.size() - consumed);
-    consumed += bytes;
-    pending_delimiter_bytes_ -= bytes;
 }
 
 http1_body_decode_result http1_body_decoder::drive_transfer(std::string_view input, std::size_t wire_prefix, std::span<char> scratch) {

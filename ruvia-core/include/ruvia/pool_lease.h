@@ -23,6 +23,10 @@ class pool_lease_acquire_operation;
 template <typename waiter_type>
 class intrusive_waiter_fifo;
 
+namespace detail {
+struct pool_lease_access;
+}  // namespace detail
+
 // Single-worker owner of pool slot leases and their asynchronous wait queue.
 // The worker endpoint is retained once by the scheduler. Acquires copy
 // their inputs before return and borrow only their scheduler, which must
@@ -57,6 +61,7 @@ public:
 
 private:
     friend class pool_lease_acquire_operation;
+    friend struct detail::pool_lease_access;
 
     struct waiter_state_type;
     static constexpr std::size_t no_free_slot = static_cast<std::size_t>(-1);
@@ -139,5 +144,17 @@ private:
     // begins destruction.
     stop_registration stop_registration_;
 };
+
+namespace detail {
+
+struct pool_lease_access final {
+    static void require_leased(pool_lease_scheduler& scheduler, std::size_t slot) noexcept {
+        if (slot >= scheduler.slot_count_ || scheduler.slot_link(slot) != pool_lease_scheduler::slot_leased) {
+            std::terminate();
+        }
+    }
+};
+
+}  // namespace detail
 
 }  // namespace ruvia

@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include <asio/execution_context.hpp>
+
 #include "context_services.h"
 #include "http_client_pool.h"
 #include "http_client_registry.h"
@@ -17,12 +19,14 @@
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_protocol.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
+#include "worker_io_timer.h"
 #include "worker_state.h"
 
 // The application capabilities one worker owns: HTTP clients, worker state,
@@ -35,6 +39,9 @@ class env;
 namespace ruvia::detail {
 
 struct connection_failure_sink;
+class worker_retained_io_service;
+
+[[nodiscard]] retained_io_token active_retained_io_token(asio::execution_context& context, const worker_ref& worker) noexcept;
 
 struct worker_capability_slot final {
     enum class peer_use : std::uint8_t { none,
@@ -146,6 +153,15 @@ public:
     // failure retires everything this call started before rethrowing.
     [[nodiscard]] task<void> start();
     [[nodiscard]] bool has_live_peer_dependencies() const noexcept;
+    void activate_retained_io();
+    void release_retained_io() noexcept;
+    [[nodiscard]] bool has_retained_io() const noexcept {
+        return retained_io_ && static_cast<bool>(*retained_io_);
+    }
+    [[nodiscard]] retained_io_token retained_io() const& noexcept RUVIA_LIFETIMEBOUND {
+        return retained_io_ ? retained_io_->token() : retained_io_token{};
+    }
+    retained_io_token retained_io() const&& = delete;
     // Interrupts independent capabilities immediately. A successfully started
     // provider stays usable until its dependants are joined in stop().
     void close_now() noexcept;
@@ -171,6 +187,7 @@ public:
 
 private:
     worker_ref worker_;
+    asio::execution_context& io_;
     worker_capability_options options_;
     http_client_worker_services http_client_services_;
     worker_capability_slot_list extensions_;
@@ -178,6 +195,8 @@ private:
     std::optional<worker_state_registry> worker_states_;
     rate_limiter rate_limiter_;
     context_worker_services worker_services_;
+    worker_retained_io_service* retained_io_service_{nullptr};
+    std::optional<retained_io_lease> retained_io_{};
     bool ready_{false};
     bool stopped_{false};
 };

@@ -39,6 +39,7 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "worker_capabilities.h"
 
 namespace ruvia {
 namespace {
@@ -646,12 +647,17 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
         co_return dns_resolve_result{.error_ = asio::error::timed_out};
     }
 
+    auto& context = asio_executor(worker_).context();
     if (mode == dns_resolve_mode::bypass_cache) {
         const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
+        if (retain_io && !worker_.accepting()) {
+            const auto retained_io = detail::active_retained_io_token(context, worker_);
+            co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
+        }
         co_return finish_dns_offload(co_await run_blocking(worker_, query{std::move(host), port, family, preference}, linked.options()));
     }
 
-    auto& service = asio::use_service<dns_worker_cache_service>(asio_executor(worker_).context());
+    auto& service = asio::use_service<dns_worker_cache_service>(context);
     const auto alive = service.alive_token();
     std::array<char, 256> host_buf{};
     std::string host_overflow;
@@ -675,7 +681,8 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
             // Normal flights and their follower timers stop at admission
             // close. A retained reconnect has its own finite I/O deadline.
             const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
-            co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), detail::blocking_wait_mode::retained_io));
+            const auto retained_io = detail::active_retained_io_token(context, worker_);
+            co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
         }
         if (!owned_key) {
             owned_key.emplace(std::string(key_view.host_), port, family, preference);

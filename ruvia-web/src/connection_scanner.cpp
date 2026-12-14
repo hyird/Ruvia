@@ -59,15 +59,25 @@ connection_scanner::entry::~entry() noexcept {
     detach_periodic_checks();
 }
 void connection_scanner::entry::bind_lifecycle(connection_lifecycle* lifecycle) noexcept {
+    bind_control_record(lifecycle != nullptr ? lifecycle->control_record() : nullptr);
+}
+void connection_scanner::entry::bind_control_record(connection_control_record* record) noexcept {
+    if (record_ == record) {
+        return;
+    }
     release_write_progress();
-    lifecycle_ = lifecycle;
-    if (lifecycle_ != nullptr) {
-        lifecycle_->write_progress_ = this;
+    record_ = record;
+    if (record_ != nullptr) {
+        record_->bind_write_progress(this);
     }
 }
+connection_lifecycle* connection_scanner::entry::lifecycle() const noexcept {
+    return record_ != nullptr ? record_->owner() : nullptr;
+}
 void connection_scanner::entry::release_write_progress() noexcept {
-    if (lifecycle_ != nullptr && lifecycle_->write_progress_ == this) {
-        lifecycle_->write_progress_ = nullptr;
+    if (record_ != nullptr) {
+        auto* const previous = std::exchange(record_, nullptr);
+        previous->release_write_progress(this);
     }
 }
 void connection_scanner::entry::touch() noexcept {
@@ -314,8 +324,8 @@ bool connection_scanner::evict_oldest_reusable() noexcept {
         // Closed at once rather than asked to close: the new connection takes
         // the slot now. The close request keeps the entry out of the list
         // while its owner unwinds.
-        if (current->lifecycle_ != nullptr) {
-            current->lifecycle_->set_reason(connection_close_reason::aborted);
+        if (current->record_ != nullptr) {
+            current->record_->set_reason(connection_close_reason::aborted);
         }
         impl_type::record_close_request(*current, impl_->cached_now_ms_);
         current->transport_.close();
@@ -389,8 +399,8 @@ void connection_scanner::impl_type::unregister_entry(entry& entry_value) noexcep
 }
 void connection_scanner::impl_type::close_all() noexcept {
     for (auto* current = sentinel_.next_; current != &sentinel_; current = current->next_) {
-        if (current->lifecycle_ != nullptr) {
-            current->lifecycle_->set_reason(connection_close_reason::cancelled);
+        if (current->record_ != nullptr) {
+            current->record_->set_reason(connection_close_reason::cancelled);
         }
         current->transport_.close();
     }
@@ -512,8 +522,8 @@ bool connection_scanner::impl_type::active_since(const entry& entry_value, std::
     return entry_value.last_active_ms_ >= interval_start || entry_value.write_pending() || (!entry_value.reading_request_head_ && entry_value.phase_ != phase::long_lived && entry_value.phase_ != phase::awaiting_stream);
 }
 void connection_scanner::impl_type::expire(entry& entry_value) noexcept {
-    if (entry_value.lifecycle_ != nullptr) {
-        entry_value.lifecycle_->set_reason(connection_close_reason::timeout);
+    if (entry_value.record_ != nullptr) {
+        entry_value.record_->set_reason(connection_close_reason::timeout);
     }
     if (!entry_value.close_requested_) {
         const auto now = cached_now_ms_;

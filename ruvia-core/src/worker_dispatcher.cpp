@@ -1,6 +1,7 @@
 #include "worker_dispatcher.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <coroutine>
@@ -112,12 +113,12 @@ worker_dispatcher::worker_dispatcher(asio::io_context& io_context, worker_queue_
     blocking_pool_(pool),
     nodes_(capacity.storage_size()),
     worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)),
-    resumes_(capacity.storage_size()) {
+    resumes_((std::clamp)(capacity_, std::size_t{16}, initial_resume_capacity_cap)) {
     for (std::size_t index = 0; index + 1 < nodes_.size(); ++index) {
         nodes_[index].next_ = index + 1;
     }
     free_head_ = 0;
-    timers_.reserve(capacity_);
+    timers_.reserve((std::min)(capacity_, initial_timer_capacity_cap));
     // Timer slots are address-stable (deque); they grow on demand.
 }
 
@@ -301,6 +302,17 @@ void worker_dispatcher::publish(std::size_t index) {
     }
 }
 
+std::vector<worker_dispatcher::node_type> worker_dispatcher::try_reclaim_detached_nodes_locked() noexcept {
+    if (!context_attached_ && !accepting_ && pending_count_ == 0 && active_count_ == 0 && !nodes_.empty()) {
+        free_head_ = no_node;
+        ready_head_ = no_node;
+        ready_tail_ = no_node;
+        ready_count_ = 0;
+        return std::move(nodes_);
+    }
+    return {};
+}
+
 void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     // The caller exclusively claimed this pending node. Move its payload out
     // before returning the slot; user destruction can reenter admission or
@@ -308,11 +320,15 @@ void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     const join_dependency reservation(*this);
     auto abandoned = std::move(nodes_[index].task_);
     waiter_node_type* callbacks = nullptr;
+    std::vector<node_type> retired_nodes;
     bool all_pending_released = false;
     {
         std::lock_guard lock(mutex_);
         prepend_free_nodes_locked({.head_ = index, .tail_ = index});
         all_pending_released = (--pending_count_ == 0);
+        if (all_pending_released) {
+            retired_nodes = try_reclaim_detached_nodes_locked();
+        }
         callbacks = take_idle_callbacks_locked();
     }
     function_access::retire_task(abandoned);
@@ -608,6 +624,9 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
 }
 
 void worker_dispatcher::close() noexcept {
+    if (!accepting_.load(std::memory_order_acquire)) {
+        return;
+    }
     notify_stopping(begin_stopping(false));
 }
 
@@ -728,6 +747,15 @@ void worker_dispatcher::finish_detaching_context() noexcept {
     stop_timers(timer_cancel_delivery::discard);
     disable_external_runner();
     abandon_queued();
+    std::vector<node_type> retired_nodes;
+    std::vector<std::coroutine_handle<>> retired_resumes;
+    {
+        std::lock_guard lock(mutex_);
+        retired_nodes = try_reclaim_detached_nodes_locked();
+        if (resumes_.idle_for_reclaim()) {
+            retired_resumes = resumes_.release_storage();
+        }
+    }
     // An attached worker can retire while its caller-owned io_context keeps
     // running. Release its identity before that context can host a new worker.
     if (g_current_worker == this) {
@@ -874,7 +902,7 @@ void worker_dispatcher::drain() {
     // back to the io_context. Any remaining or newly published work is left to
     // a freshly posted handler, so I/O completions, timers, and deferred
     // continuations interleave with a busy queue instead of starving behind it.
-    constexpr std::size_t max_drain_batch = 128;
+    constexpr std::size_t max_drain_batch = worker_queue_capacity::max_batch;
     node_chain batch;
     std::size_t batch_count = 0;
     bool abandon = false;
@@ -951,6 +979,7 @@ void worker_dispatcher::drain() {
 
     bool post_next_drain = false;
     bool track_defer = false;
+    std::vector<node_type> retired_nodes;
     {
         // The finished batch returns to the free list. A post failure leaves
         // drain unscheduled and escapes as a worker failure, whose handling
@@ -967,6 +996,9 @@ void worker_dispatcher::drain() {
             post_next_drain = true;
         } else {
             drain_scheduled_ = false;
+            if (!abandon) {
+                retired_nodes = try_reclaim_detached_nodes_locked();
+            }
         }
         callbacks = take_idle_callbacks_locked();
     }
@@ -976,6 +1008,8 @@ void worker_dispatcher::drain() {
     notify_waiters(callbacks);
     if (abandon) {
         abandon_queued();
+        std::lock_guard lock(mutex_);
+        retired_nodes = try_reclaim_detached_nodes_locked();
     }
 }
 
@@ -1030,6 +1064,7 @@ bool worker_dispatcher::enqueue_completion(worker_completion_node& node) noexcep
             completion_head_ = &node;
         }
         completion_tail_ = &node;
+        ++completion_count_;
         post_wakeup = schedule_completion_wakeup_locked(track_defer);
     }
     if (post_wakeup) {
@@ -1050,16 +1085,40 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
     }
     bool post_wakeup = false;
     bool track_defer = false;
+    std::vector<std::coroutine_handle<>> candidate;
     std::vector<std::coroutine_handle<>> retired_resumes;
     {
-        std::lock_guard lock(mutex_);
-        if (!context_attached_) {
-            return false;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (!context_attached_) {
+                return false;
+            }
+            if (resumes_.has_space()) {
+                resumes_.push_back_unchecked(continuation);
+                post_wakeup = schedule_completion_wakeup_locked(track_defer);
+                break;
+            }
+            const std::size_t next_capacity = resumes_.next_growth_capacity();
+            if (next_capacity <= resumes_.capacity()) {
+                return false;
+            }
+            lock.unlock();
+            try {
+                candidate.resize(next_capacity);
+            } catch (const std::bad_alloc&) {
+                return false;
+            } catch (const std::length_error&) {
+                return false;
+            }
+            lock.lock();
+            if (!context_attached_) {
+                return false;
+            }
+            if (candidate.size() > resumes_.capacity()) {
+                resumes_.adopt_grown_storage(std::move(candidate), retired_resumes);
+            }
+            candidate.clear();
         }
-        if (!resumes_.try_push_back(continuation, retired_resumes)) {
-            return false;
-        }
-        post_wakeup = schedule_completion_wakeup_locked(track_defer);
     }
     if (post_wakeup) {
         post_completion_wakeup_unlocked(track_defer);
@@ -1104,38 +1163,83 @@ void worker_dispatcher::drain_completions() {
         bool previous_defer_;
     } active_guard(draining_completions_, defer_posted_during_drain_);
 
-    std::exception_ptr failure;
-    for (std::size_t ran = 0; ran < max_completion_batch; ++ran) {
-        worker_completion_node* node = nullptr;
-        std::coroutine_handle<> resume{};
-        {
-            const std::lock_guard lock(mutex_);
-            // Alternate between queued callbacks and resumes, even across
-            // batch boundaries and early yields to Asio.
-            if (!resumes_.empty() && (prefer_resume_ || completion_head_ == nullptr)) {
-                resume = resumes_.pop_front();
-                prefer_resume_ = false;
-            } else if (completion_head_ != nullptr) {
-                node = completion_head_;
-                completion_head_ = std::exchange(node->next_, nullptr);
-                if (completion_head_ == nullptr) {
-                    completion_tail_ = nullptr;
-                }
-                prefer_resume_ = true;
+    // Splice up to max_completion_batch items in one critical section while
+    // preserving alternating fairness between intrusive completions and resumes.
+    worker_completion_node* spliced_head = nullptr;
+    std::size_t spliced_completions = 0;
+    std::array<std::coroutine_handle<>, max_completion_batch> spliced_resumes{};
+    std::size_t spliced_resume_count = 0;
+    bool next_prefer_resume = false;
+    {
+        const std::lock_guard lock(mutex_);
+        next_prefer_resume = prefer_resume_;
+        const std::size_t avail_c = completion_count_;
+        const std::size_t avail_r = resumes_.size();
+        std::size_t take_c = 0;
+        std::size_t take_r = 0;
+        if (avail_r == 0) {
+            take_c = (std::min)(avail_c, max_completion_batch);
+        } else if (avail_c == 0) {
+            take_r = (std::min)(avail_r, max_completion_batch);
+        } else {
+            constexpr std::size_t half_batch = max_completion_batch / 2;
+            if (avail_c + avail_r <= max_completion_batch) {
+                take_c = avail_c;
+                take_r = avail_r;
+            } else if (avail_r < half_batch) {
+                take_r = avail_r;
+                take_c = max_completion_batch - take_r;
+            } else if (avail_c < half_batch) {
+                take_c = avail_c;
+                take_r = max_completion_batch - take_c;
             } else {
-                break;
+                take_c = half_batch;
+                take_r = half_batch;
             }
         }
+        if (take_c != 0) {
+            spliced_head = completion_head_;
+            spliced_completions = take_c;
+            if (take_c == completion_count_) {
+                completion_head_ = nullptr;
+                completion_tail_ = nullptr;
+            } else {
+                auto* tail = spliced_head;
+                for (std::size_t rem = take_c - 1; rem != 0; --rem) {
+                    tail = tail->next_;
+                }
+                completion_head_ = std::exchange(tail->next_, nullptr);
+            }
+            completion_count_ -= take_c;
+        }
+        if (take_r != 0) {
+            for (std::size_t i = 0; i < take_r; ++i) {
+                spliced_resumes[i] = resumes_.pop_front();
+            }
+            resumes_.add_in_flight(take_r);
+            spliced_resume_count = take_r;
+        }
+    }
 
-        if (node) {
-            node->run_(node);
-        } else {
+    std::exception_ptr failure;
+    std::size_t resume_index = 0;
+    std::size_t remaining_completions = spliced_completions;
+    while (spliced_head != nullptr || resume_index < spliced_resume_count) {
+        if (resume_index < spliced_resume_count && (next_prefer_resume || spliced_head == nullptr)) {
+            const auto resume = spliced_resumes[resume_index++];
+            next_prefer_resume = false;
             try {
                 resume.resume();
             } catch (...) {
                 failure = std::current_exception();
                 break;
             }
+        } else {
+            auto* const node = spliced_head;
+            spliced_head = std::exchange(node->next_, nullptr);
+            --remaining_completions;
+            next_prefer_resume = true;
+            node->run_(node);
         }
         if (std::exchange(defer_posted_during_drain_, false)) {
             break;
@@ -1146,8 +1250,28 @@ void worker_dispatcher::drain_completions() {
     bool post_next = false;
     bool track_defer = false;
     waiter_node_type* callbacks = nullptr;
+    std::vector<std::coroutine_handle<>> retired_resumes;
     {
         std::lock_guard lock(mutex_);
+        prefer_resume_ = next_prefer_resume;
+        resumes_.finish_in_flight(spliced_resume_count);
+        if (resume_index < spliced_resume_count) {
+            for (std::size_t i = spliced_resume_count; i > resume_index; --i) {
+                resumes_.push_front_unchecked(spliced_resumes[i - 1]);
+            }
+        }
+        if (spliced_head != nullptr) {
+            auto* tail = spliced_head;
+            while (tail->next_ != nullptr) {
+                tail = tail->next_;
+            }
+            tail->next_ = completion_head_;
+            completion_head_ = spliced_head;
+            if (completion_tail_ == nullptr) {
+                completion_tail_ = tail;
+            }
+            completion_count_ += remaining_completions;
+        }
         if (completion_head_ != nullptr || !resumes_.empty()) {
             track_defer = !running_on_worker();
             if (track_defer) {
@@ -1156,6 +1280,9 @@ void worker_dispatcher::drain_completions() {
             post_next = true;
         } else {
             completion_wakeup_scheduled_ = false;
+            if (!context_attached_ && resumes_.idle_for_reclaim()) {
+                retired_resumes = resumes_.release_storage();
+            }
             callbacks = take_idle_callbacks_locked();
         }
     }
@@ -1324,16 +1451,94 @@ bool worker_timer_registration::schedule(const worker_ref& worker_value, std::ch
     return schedule_worker_timer(*this, worker_value, deadline_value, std::move(completion), detail::timer_kind::regular);
 }
 
+bool detail::worker_dispatcher::acquire_retained_io() {
+    if (!is_current()) {
+        throw std::logic_error("retained I/O lease must be acquired on its bound worker");
+    }
+    if (timers_stopping()) {
+        return false;
+    }
+    ++retained_io_leases_;
+    return true;
+}
+
+void detail::worker_dispatcher::release_retained_io() noexcept {
+    if (retained_io_leases_ == 0) {
+        std::terminate();
+    }
+    if (!is_current()) {
+        if (attached()) {
+            std::terminate();
+        }
+        --retained_io_leases_;
+        return;
+    }
+    --retained_io_leases_;
+    if (!has_retained_io() && regular_timers_stopping_ && !timers_stopping()) {
+        stop_timers();
+    }
+}
+
+detail::retained_io_lease::retained_io_lease(const worker_ref& worker) {
+    auto* const dispatcher = detail::worker_dispatcher::of(worker);
+    if (dispatcher == nullptr) {
+        throw std::invalid_argument("retained I/O lease requires a valid worker");
+    }
+    if (dispatcher->acquire_retained_io()) {
+        dispatcher_ = dispatcher->shared_from_this();
+    }
+}
+
+void detail::retained_io_lease::reset() noexcept {
+    if (auto dispatcher = std::exchange(dispatcher_, nullptr)) {
+        dispatcher->release_retained_io();
+    }
+}
+
+bool detail::retained_io_token::available() const noexcept {
+    return dispatcher_ != nullptr && dispatcher_->retained_io_available();
+}
+
+worker_ref detail::retained_io_token::worker() const noexcept {
+    if (dispatcher_ == nullptr) {
+        return {};
+    }
+    return detail::worker_dispatcher::make_ref(dispatcher_->shared_from_this());
+}
+
+bool detail::retained_io_token::schedule_timer(worker_timer_registration& timer, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) const {
+    if (!completion) {
+        throw std::invalid_argument("worker timer completion must be callable");
+    }
+    if (dispatcher_ == nullptr) {
+        return false;
+    }
+    return dispatcher_->schedule_timer(timer, deadline, std::move(completion), detail::timer_kind::io);
+}
+
+bool detail::retained_io_available(retained_io_token token) noexcept {
+    return token.available();
+}
+
+worker_ref detail::retained_io_worker(retained_io_token token) noexcept {
+    return token.worker();
+}
+
 void detail::keep_io_timers_until_finalize(const worker_ref& worker) noexcept {
     detail::worker_dispatcher::of(worker)->keep_io_timers_until_finalize();
 }
 
 bool detail::retained_io_available(const worker_ref& worker) noexcept {
-    return detail::worker_dispatcher::of(worker)->retained_io_available();
+    auto* const dispatcher = detail::worker_dispatcher::of(worker);
+    return dispatcher != nullptr && dispatcher->retained_io_available();
 }
 
 bool detail::schedule_io_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {
     return schedule_worker_timer(timer, worker, deadline, std::move(completion), detail::timer_kind::io);
+}
+
+bool detail::schedule_io_timer(worker_timer_registration& timer, retained_io_token retained_io, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {
+    return retained_io.schedule_timer(timer, deadline, std::move(completion));
 }
 
 }  // namespace ruvia

@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <exception>
-#include <optional>
 #include <span>
 
 #include <asio/buffer.hpp>
@@ -14,10 +13,8 @@
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_io_buffer.h"
-#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_timer.h"
 
 namespace ruvia {
@@ -41,36 +38,26 @@ public:
     http1_client_exchange(const http1_client_exchange&) = delete;
     http1_client_exchange& operator=(const http1_client_exchange&) = delete;
 
-    [[nodiscard]] task<void> run(const http_client_request_storage& request, const operation_deadline& timeout, stop_token stop_token_value, http_client_response_state& state_value);
+    [[nodiscard]] task<void> run(const http_client_request_storage& request, const client_exchange_deadline_tracker& initial_deadlines, stop_token stop_token_value, http_client_response_state& state_value);
 
 private:
-    // Receives the final response head, then the body or an accepted tunnel.
-    [[nodiscard]] task<void> receive(const http_client_request_storage& request, const operation_deadline& timeout, http_client_response_state& state_value, http1_client_response_parser& parser);
-    // Waits until the consumer releases pending and borrowed response bytes.
-    [[nodiscard]] task<void> wait_for_body_space(http_client_response_state& state_value, const operation_deadline& timeout);
+    [[nodiscard]] task<void> receive(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser);
+    [[nodiscard]] task<void> wait_for_body_space(http_client_response_state& state_value);
     void expire_tunnel() noexcept;
-    [[nodiscard]] task<void> write_tunnel_output(http_client_output_queue& output, const operation_deadline& timeout, client_tcp_tunnel& tunnel, std::exception_ptr& failure);
-    [[nodiscard]] task<void> run_tunnel(http_client_response_state& state_value, const operation_deadline& timeout, bool websocket);
-    [[nodiscard]] task<void> write_immediate(std::span<const asio::const_buffer> parts, const operation_deadline& timeout, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure);
-    [[nodiscard]] task<void> write_upload(http_client_response_state& state_value, const operation_deadline& timeout, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure);
-    // One transport write of all `parts` (a head, or a framed upload chunk:
-    // prefix, payload, suffix) under the write timeout.
-    [[nodiscard]] task<void> write(std::span<const asio::const_buffer> parts, const operation_deadline& timeout);
-    // Restarts the exchange-level inactivity bound, when armed: read
-    // inactivity counted from the last progress in either direction.
+    [[nodiscard]] task<void> write_tunnel_output(http_client_output_queue& output, client_tcp_tunnel& tunnel, std::exception_ptr& failure);
+    [[nodiscard]] task<void> run_tunnel(http_client_response_state& state_value);
+    [[nodiscard]] task<void> write_immediate(std::span<const asio::const_buffer> parts, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure);
+    [[nodiscard]] task<void> write_upload(http_client_response_state& state_value, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure);
+    [[nodiscard]] task<void> write(std::span<const asio::const_buffer> parts);
     void restart_inactivity() noexcept;
     void stop_inactivity() noexcept;
-    // Appends at most `max_bytes` read from the transport to `target` under the
-    // read inactivity bound; returns the read, which is not ok() at the peer's
-    // end of stream, and throws any other transport failure.
-    [[nodiscard]] task<client_transport_result> read_append(http_io_buffer& target, std::size_t max_bytes, const operation_deadline& timeout, bool read_inactivity_bound = true);
+    [[nodiscard]] task<client_transport_result> read_append(http_io_buffer& target, std::size_t max_bytes, bool apply_read_inactivity = true);
 
     http_client_pool& pool_;
     http_client_connection& connection_;
     http_client_response_state* response_{};
-    // Armed while request content may still be sent before the final response
-    // head (read_timeout_), and through an accepted tunnel (its idle_timeout_).
-    std::optional<timeout_duration> inactivity_bound_;
+    client_exchange_deadline_tracker deadlines_{};
+    bool shared_inactivity_armed_{false};
     // Last: destroyed first, so its expiry never sees a retiring exchange.
     worker_timer_registration inactivity_timer_;
 };

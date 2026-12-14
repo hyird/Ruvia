@@ -34,7 +34,7 @@ namespace ruvia {
 
 namespace detail {
 class client_tcp_tunnel;
-class redis_connection;
+struct client_transport_retained_io_access;
 }  // namespace detail
 
 // Returns the error of the first enabled policy that cannot be applied.
@@ -166,7 +166,7 @@ public:
 
 private:
     friend class detail::client_tcp_tunnel;
-    friend class detail::redis_connection;
+    friend struct detail::client_transport_retained_io_access;
 
     void retain_dns_during_shutdown() noexcept {
         retain_dns_io_ = true;

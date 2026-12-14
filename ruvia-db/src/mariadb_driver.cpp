@@ -132,14 +132,6 @@ struct mysql_connection_deleter final {
 
 using mysql_connection_owner = std::unique_ptr<MYSQL, mysql_connection_deleter>;
 
-struct mysql_res_deleter final {
-    void operator()(MYSQL_RES* res) const noexcept {
-        mysql_free_result(res);
-    }
-};
-
-using mysql_res_owner = std::unique_ptr<MYSQL_RES, mysql_res_deleter>;
-
 [[nodiscard]] db_error mysql_statement_error(mariadb_pool& pool, std::size_t index, std::string_view operation, bool statement_only = false) {
     auto& connection = *pool.slot(index).connection_;
     auto error = mysql_error(connection, operation, backend_error_code::command_failed);
@@ -159,6 +151,14 @@ void discard_unbuffered_result(void* result_value) noexcept {
         mysql_free_result(raw_result);
     }
 }
+
+struct mysql_unbuffered_res_deleter final {
+    void operator()(MYSQL_RES* res) const noexcept {
+        discard_unbuffered_result(res);
+    }
+};
+
+using mysql_unbuffered_res_owner = std::unique_ptr<MYSQL_RES, mysql_unbuffered_res_deleter>;
 
 struct mysql_wait final {
     db_driver_socket_wait<mariadb_driver> wait_;
@@ -274,14 +274,141 @@ task<void> run_mysql_text_statement(mariadb_pool& pool, std::size_t index, std::
     }
 }
 
-task<MYSQL_RES*> store_mysql_result(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value) {
-    auto& connection = *pool.slot(index).connection_;
-    MYSQL_RES* result_value = nullptr;
-    int status = mysql_store_result_start(&result_value, &connection);
-    while (status != 0) {
-        status = mysql_store_result_cont(&result_value, &connection, co_await wait_for_mysql(pool, index, status, deadline_value));
+[[nodiscard]] bool is_mysql_text_binary_field(const MYSQL_FIELD& field) noexcept {
+    switch (field.type) {
+        case MYSQL_TYPE_BIT:
+            return true;
+        case MYSQL_TYPE_TINY_BLOB:
+        case MYSQL_TYPE_MEDIUM_BLOB:
+        case MYSQL_TYPE_LONG_BLOB:
+        case MYSQL_TYPE_BLOB:
+        case MYSQL_TYPE_STRING:
+        case MYSQL_TYPE_VAR_STRING:
+        case MYSQL_TYPE_VARCHAR:
+            return (field.flags & BINARY_FLAG) != 0 && field.charsetnr == 63;
+        default:
+            return false;
     }
-    co_return result_value;
+}
+
+void populate_mysql_column_names(std::vector<std::string>& names, const MYSQL_FIELD* fields, std::size_t count) {
+    if (fields == nullptr || count == 0) {
+        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB result has no field metadata",
+            db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+    }
+    names.reserve(count);
+    for (const auto& field : std::span(fields, count)) {
+        if (field.name == nullptr) {
+            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB result has an unnamed field",
+                db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+        }
+        names.emplace_back(field.name, static_cast<std::size_t>(field.name_length));
+    }
+}
+
+void append_mysql_text_row(db_rows_storage& storage, const MYSQL_FIELD* fields, std::size_t field_count, MYSQL_ROW row, const unsigned long* lengths) {
+    if (lengths == nullptr || fields == nullptr) {
+        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field metadata or lengths",
+            db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+    }
+    for (std::size_t i = 0; i < field_count; ++i) {
+        if (row[i] == nullptr) {
+            db_result_access::append_null(storage);
+            continue;
+        }
+        const std::string_view raw(row[i], lengths[i]);
+        if (is_mysql_text_binary_field(fields[i])) {
+            db_result_access::append_bytes(storage, byte_view(reinterpret_cast<const std::byte*>(raw.data()), raw.size()));
+        } else if ((fields[i].type == MYSQL_TYPE_NEWDECIMAL || fields[i].type == MYSQL_TYPE_DECIMAL) && (fields[i].flags & ZEROFILL_FLAG) == 0) {
+            if (const auto parsed = decimal::try_parse(raw); parsed.has_value()) {
+                db_result_access::append_decimal(storage, *parsed);
+            } else {
+                db_result_access::append_text(storage, raw);
+            }
+        } else {
+            db_result_access::append_text(storage, raw);
+        }
+    }
+    db_result_access::finish_row(storage);
+}
+
+// Streams an unbuffered text-protocol result set directly into `*output` (when
+// non-null) or drains it in O(1) memory, returning true when the command
+// produced a row set.
+task<bool> stream_mysql_text_result(mariadb_pool& pool, std::size_t index, db_rows* output, std::exception_ptr* output_failure, const operation_deadline& deadline_value, bool close_on_command_error = true) {
+    auto& connection = *pool.slot(index).connection_;
+    if (mysql_field_count(&connection) == 0) {
+        if (mysql_errno(&connection) != 0) {
+            if (close_on_command_error) {
+                throw mysql_statement_error(pool, index, "mysql_use_result");
+            }
+            throw mysql_error(connection, "mysql_use_result", backend_error_code::command_failed);
+        }
+        co_return false;
+    }
+
+    connection.net.last_errno = 0;
+    connection.net.last_error[0] = '\0';
+    std::memcpy(connection.net.sqlstate, "00000", 6);
+    mysql_unbuffered_res_owner raw_result(mysql_use_result(&connection));
+    if (raw_result == nullptr) {
+        if (close_on_command_error) {
+            throw mysql_statement_error(pool, index, "mysql_use_result");
+        }
+        throw mysql_error(connection, "mysql_use_result", backend_error_code::command_failed);
+    }
+
+    const auto field_count = static_cast<std::size_t>(mysql_num_fields(raw_result.get()));
+    const auto* fields = mysql_fetch_fields(raw_result.get());
+    if (output != nullptr && (output_failure == nullptr || *output_failure == nullptr)) {
+        try {
+            auto& storage = db_result_access::storage(*output);
+            populate_mysql_column_names(storage.column_names_, fields, field_count);
+            db_result_access::finalize_columns(storage);
+        } catch (...) {
+            db_result_access::clear(*output);
+            if (output_failure != nullptr) {
+                *output_failure = std::current_exception();
+            } else {
+                throw;
+            }
+        }
+    }
+
+    for (;;) {
+        MYSQL_ROW row = nullptr;
+        int status = mysql_fetch_row_start(&row, raw_result.get());
+        while (status != 0) {
+            status = mysql_fetch_row_cont(&row, raw_result.get(), co_await wait_for_mysql(pool, index, status, deadline_value));
+        }
+        if (row == nullptr) {
+            break;
+        }
+        if (output != nullptr && (output_failure == nullptr || *output_failure == nullptr)) {
+            try {
+                append_mysql_text_row(db_result_access::storage(*output), fields, field_count, row, mysql_fetch_lengths(raw_result.get()));
+            } catch (...) {
+                db_result_access::clear(*output);
+                if (output_failure != nullptr) {
+                    *output_failure = std::current_exception();
+                } else {
+                    throw;
+                }
+            }
+        }
+    }
+
+    mysql_free_result(raw_result.release());
+    if (mysql_errno(&connection) != 0) {
+        if (output != nullptr) {
+            db_result_access::clear(*output);
+        }
+        if (close_on_command_error) {
+            throw mysql_statement_error(pool, index, "mysql_fetch_row");
+        }
+        throw mysql_error(connection, "mysql_fetch_row", backend_error_code::command_failed);
+    }
+    co_return true;
 }
 
 task<bool> finish_mysql_results(mariadb_pool& pool, std::size_t index, const operation_deadline& deadline_value) {
@@ -296,12 +423,7 @@ task<bool> finish_mysql_results(mariadb_pool& pool, std::size_t index, const ope
         if (next_result != 0) {
             throw mysql_statement_error(pool, index, "mysql_next_result");
         }
-        if (mysql_field_count(&connection) != 0) {
-            auto* extra = co_await store_mysql_result(pool, index, deadline_value);
-            if (extra == nullptr) {
-                throw mysql_statement_error(pool, index, "mysql_store_result");
-            }
-            free_stored_result(extra);
+        if (co_await stream_mysql_text_result(pool, index, nullptr, nullptr, deadline_value)) {
             extra_row_set = true;
         }
     }
@@ -364,74 +486,6 @@ task<bool> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQ
         }
     }
     co_return extra_row_set;
-}
-
-[[nodiscard]] bool is_mysql_text_binary_field(const MYSQL_FIELD& field) noexcept {
-    switch (field.type) {
-        case MYSQL_TYPE_BIT:
-            return true;
-        case MYSQL_TYPE_TINY_BLOB:
-        case MYSQL_TYPE_MEDIUM_BLOB:
-        case MYSQL_TYPE_LONG_BLOB:
-        case MYSQL_TYPE_BLOB:
-        case MYSQL_TYPE_STRING:
-        case MYSQL_TYPE_VAR_STRING:
-        case MYSQL_TYPE_VARCHAR:
-            return (field.flags & BINARY_FLAG) != 0 && field.charsetnr == 63;
-        default:
-            return false;
-    }
-}
-
-void populate_mysql_column_names(std::vector<std::string>& names, const MYSQL_FIELD* fields, std::size_t count) {
-    if (fields == nullptr || count == 0) {
-        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB result has no field metadata",
-            db_error_info{.kind_ = db_error_kind::protocol_mismatch});
-    }
-    names.reserve(count);
-    for (const auto& field : std::span(fields, count)) {
-        if (field.name == nullptr) {
-            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB result has an unnamed field",
-                db_error_info{.kind_ = db_error_kind::protocol_mismatch});
-        }
-        names.emplace_back(field.name, static_cast<std::size_t>(field.name_length));
-    }
-}
-
-void materialize_mysql_rows(db_rows& output, MYSQL_RES& raw_result) {
-    const auto field_count = static_cast<std::size_t>(mysql_num_fields(&raw_result));
-    const auto row_count = static_cast<std::size_t>(mysql_num_rows(&raw_result));
-    const auto* fields = mysql_fetch_fields(&raw_result);
-    auto& storage = db_result_access::storage(output);
-    db_result_access::reserve_result(storage, row_count, field_count);
-    populate_mysql_column_names(storage.column_names_, fields, field_count);
-    db_result_access::finalize_columns(storage);
-    while (auto* row = mysql_fetch_row(&raw_result)) {
-        const auto* lengths = mysql_fetch_lengths(&raw_result);
-        if (lengths == nullptr) {
-            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field lengths",
-                db_error_info{.kind_ = db_error_kind::protocol_mismatch});
-        }
-        for (std::size_t i = 0; i < field_count; ++i) {
-            if (row[i] == nullptr) {
-                db_result_access::append_null(storage);
-                continue;
-            }
-            const std::string_view raw(row[i], lengths[i]);
-            if (is_mysql_text_binary_field(fields[i])) {
-                db_result_access::append_bytes(storage, byte_view(reinterpret_cast<const std::byte*>(raw.data()), raw.size()));
-            } else if ((fields[i].type == MYSQL_TYPE_NEWDECIMAL || fields[i].type == MYSQL_TYPE_DECIMAL) && (fields[i].flags & ZEROFILL_FLAG) == 0) {
-                if (const auto parsed = decimal::try_parse(raw); parsed.has_value()) {
-                    db_result_access::append_decimal(storage, *parsed);
-                } else {
-                    db_result_access::append_text(storage, raw);
-                }
-            } else {
-                db_result_access::append_text(storage, raw);
-            }
-        }
-        db_result_access::finish_row(storage);
-    }
 }
 
 enum class mariadb_statement_intent : std::uint8_t {
@@ -511,14 +565,11 @@ task<result_type> run_mysql_statement(
             ? start_mariadb_prepared(statements, *found, params)
             : start_mariadb_transient_prepared(statements, sql, params);
         run.may_commit_on_error_ = may_commit_on_error;
+        db_rows* const target_rows = returns_rows ? &output : nullptr;
         while (run.step_ != mariadb_prepared_run::step::done) {
-            if (run.step_ == mariadb_prepared_run::step::rows) {
-                take_mariadb_prepared_rows(run, returns_rows ? &output : nullptr);
-                continue;
-            }
-            int status = resume_mariadb_prepared(connection, run, 0, commit);
+            int status = resume_mariadb_prepared(connection, run, 0, target_rows, commit);
             while (status != 0) {
-                status = resume_mariadb_prepared(connection, run, co_await wait_for_mysql(pool, index, status, deadline_value), commit);
+                status = resume_mariadb_prepared(connection, run, co_await wait_for_mysql(pool, index, status, deadline_value), target_rows, commit);
             }
         }
         if (run.text_) {
@@ -546,21 +597,8 @@ task<result_type> run_mysql_statement(
         },
     };
     auto output = db_result_access::make_result();
-    mysql_res_owner raw_result(co_await store_mysql_result(pool, index, deadline_value));
-    if (raw_result == nullptr && (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0)) {
-        throw mysql_statement_error(pool, index, "mysql_store_result");
-    }
-    if (raw_result != nullptr) {
+    if (co_await stream_mysql_text_result(pool, index, returns_rows ? &output : nullptr, &result.output_failure_, deadline_value)) {
         result.row_sets_ = mariadb_row_set_shape::single;
-        if constexpr (returns_rows) {
-            try {
-                materialize_mysql_rows(output, *raw_result);
-            } catch (...) {
-                db_result_access::clear(output);
-                result.output_failure_ = std::current_exception();
-            }
-        }
-        raw_result.reset();
     }
     if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
         result.row_sets_ = mariadb_row_set_shape::extra;
@@ -673,13 +711,6 @@ void start_mysql_operation(mariadb_pipeline_io::group_state& state_value, mariad
     state_value.done_ = status == 0;
 }
 
-void start_mysql_store(mariadb_pipeline_io::group_state& state_value, MYSQL& connection) noexcept {
-    MYSQL_RES* stored = nullptr;
-    const int status = mysql_store_result_start(&stored, &connection);
-    state_value.stored_ = stored;
-    start_mysql_operation(state_value, mariadb_operation::store, status);
-}
-
 [[nodiscard]] db_pipeline_outcome make_mysql_outcome(mariadb_statement_result& result, mariadb_statement_intent intent) {
     db_pipeline_outcome outcome{.failure_ = take_mariadb_statement_failure(result, intent)};
     if (outcome.failure_ == nullptr && intent == mariadb_statement_intent::execute) {
@@ -736,30 +767,98 @@ void advance_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t inde
     complete_mysql_head(state, index, reader);
 }
 
-void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
-    if (mysql_field_count(&connection) != 0) {
-        start_mysql_store(state.group(index).io_, connection);
-        return;
-    }
-    advance_mysql_head(state, index, reader, connection);
-}
-
-void take_mysql_row_set(mariadb_group& group, MYSQL_RES* stored) {
-    mysql_res_owner raw_result(stored);
+[[nodiscard]] bool consume_pipelined_mysql_row(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
+    auto& group = state.group(index);
     auto& data = group.io_;
+    auto* raw_result = data.streaming_;
+    auto* row = std::exchange(data.current_row_, nullptr);
     auto& head = group.records_[group.head_];
     auto* member = head.member_;
-    auto& result = data.head_result_;
-    if (result.record_row_set() != mariadb_row_set_shape::single || member == nullptr || member->rows_ == nullptr) {
+    if (row != nullptr) {
+        if (data.head_result_.row_sets_ == mariadb_row_set_shape::single && member != nullptr && member->rows_ != nullptr &&
+            data.head_result_.output_failure_ == nullptr && data.head_result_.command_failure_ == nullptr) {
+            try {
+                append_mysql_text_row(
+                    db_result_access::storage(*member->rows_),
+                    mysql_fetch_fields(raw_result),
+                    static_cast<std::size_t>(mysql_num_fields(raw_result)),
+                    row,
+                    mysql_fetch_lengths(raw_result));
+            } catch (...) {
+                db_result_access::clear(*member->rows_);
+                data.head_result_.output_failure_ = std::current_exception();
+            }
+        }
+        return true;
+    }
+
+    mysql_free_result(std::exchange(data.streaming_, nullptr));
+    if (mysql_errno(&connection) != 0) {
+        if (member != nullptr && member->rows_ != nullptr) {
+            db_result_access::clear(*member->rows_);
+        }
+        auto failure = mysql_pipelined_failure(connection, "mysql_fetch_row");
+        if (data.head_result_.command_failure_ == nullptr) {
+            data.head_result_.command_failure_ = std::move(failure);
+        }
+        complete_mysql_head(state, index, reader);
+        return false;
+    }
+    advance_mysql_head(state, index, reader, connection);
+    return false;
+}
+
+void pump_pipelined_mysql_rows(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
+    auto& data = state.group(index).io_;
+    while (data.streaming_ != nullptr) {
+        const int status = mysql_fetch_row_start(&data.current_row_, data.streaming_);
+        if (status != 0) {
+            start_mysql_operation(data, mariadb_operation::fetch_rows, status);
+            return;
+        }
+        if (!consume_pipelined_mysql_row(state, index, reader, connection)) {
+            return;
+        }
+    }
+}
+
+void continue_mysql_head(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
+    if (mysql_field_count(&connection) == 0) {
+        advance_mysql_head(state, index, reader, connection);
         return;
     }
-    auto& output = *member->rows_;
-    try {
-        materialize_mysql_rows(output, *raw_result);
-    } catch (...) {
-        db_result_access::clear(output);
-        result.output_failure_ = std::current_exception();
+    auto& group = state.group(index);
+    auto& data = group.io_;
+    connection.net.last_errno = 0;
+    connection.net.last_error[0] = '\0';
+    std::memcpy(connection.net.sqlstate, "00000", 6);
+    auto* raw_result = mysql_use_result(&connection);
+    if (raw_result == nullptr) {
+        data.head_result_.command_failure_ = mysql_pipelined_failure(connection, "mysql_use_result");
+        complete_mysql_head(state, index, reader);
+        return;
     }
+    data.streaming_ = raw_result;
+    const auto shape = data.head_result_.record_row_set();
+    auto* member = group.records_[group.head_].member_;
+    if (member != nullptr && member->rows_ != nullptr) {
+        if (shape == mariadb_row_set_shape::single && data.head_result_.output_failure_ == nullptr && data.head_result_.command_failure_ == nullptr) {
+            try {
+                auto& storage = db_result_access::storage(*member->rows_);
+                populate_mysql_column_names(
+                    storage.column_names_,
+                    mysql_fetch_fields(raw_result),
+                    static_cast<std::size_t>(mysql_num_fields(raw_result)));
+                db_result_access::finalize_columns(storage);
+            } catch (...) {
+                db_result_access::clear(*member->rows_);
+                data.head_result_.output_failure_ = std::current_exception();
+            }
+        } else if (shape == mariadb_row_set_shape::extra) {
+            db_result_access::clear(*member->rows_);
+        }
+    }
+    pump_pipelined_mysql_rows(state, index, reader, connection);
 }
 
 void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t index, mariadb_pipeline_io::member_type& reader, MYSQL& connection) {
@@ -803,15 +902,10 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
             };
             continue_mysql_head(state, index, reader, connection);
             return;
-        case mariadb_operation::store:
-            if (auto* stored = std::exchange(data.stored_, nullptr); stored != nullptr) {
-                take_mysql_row_set(group, stored);
-            } else {
-                data.head_result_.command_failure_ = mysql_pipelined_failure(connection, "mysql_store_result");
-                complete_mysql_head(state, index, reader);
-                return;
+        case mariadb_operation::fetch_rows:
+            if (consume_pipelined_mysql_row(state, index, reader, connection)) {
+                pump_pipelined_mysql_rows(state, index, reader, connection);
             }
-            advance_mysql_head(state, index, reader, connection);
             return;
         case mariadb_operation::next_result:
             if (data.result_ != 0) {
@@ -832,13 +926,7 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
                 if (member == nullptr) {
                     abandon_mariadb_prepared(run);
                 } else {
-                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, run, 0, member->commit_));
-                    return;
-                }
-            } else if (run.step_ == mariadb_prepared_run::step::rows) {
-                take_mariadb_prepared_rows(run, member == nullptr ? nullptr : member->rows_);
-                if (run.step_ != mariadb_prepared_run::step::done) {
-                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, run, 0, member == nullptr ? nullptr : member->commit_));
+                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, run, 0, member->rows_, member->commit_));
                     return;
                 }
             }
@@ -859,9 +947,10 @@ void finish_mysql_operation(mariadb_pipeline_io::state_type& state, std::size_t 
 }  // namespace
 
 void mariadb_pipeline_io::group_state::reset() noexcept {
-    if (stored_ != nullptr) {
-        mysql_free_result(std::exchange(stored_, nullptr));
+    if (streaming_ != nullptr) {
+        discard_unbuffered_result(std::exchange(streaming_, nullptr));
     }
+    current_row_ = nullptr;
     operation_ = mariadb_operation::none;
     status_ = 0;
     done_ = false;
@@ -940,7 +1029,7 @@ bool mariadb_pipeline_io::advance(state_type& state, std::size_t index, member_t
                 }
                 data.prepared_ = found.has_value() ? start_mariadb_prepared(statements, *found, record.flight_.params_) : start_mariadb_transient_prepared(statements, record.flight_.sql_, record.flight_.params_);
                 data.prepared_.may_commit_on_error_ = record.flight_.routine_ || record.flight_.exclusive_;
-                start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0, record.member_->commit_));
+                start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0, record.member_->rows_, record.member_->commit_));
                 return true;
             }
         } else {
@@ -956,7 +1045,7 @@ bool mariadb_pipeline_io::advance(state_type& state, std::size_t index, member_t
                     record.flight_.sent_ = true;
                     ++data.sent_;
                     data.prepared_ = start_mariadb_prepared(statements, *found, {});
-                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0, record.member_->commit_));
+                    start_mysql_operation(data, mariadb_operation::prepared, resume_mariadb_prepared(connection, data.prepared_, 0, record.member_->rows_, record.member_->commit_));
                     return true;
                 }
                 if (data.bytes_in_flight_ == 0 || data.bytes_in_flight_ + record.flight_.sql_.size() <= mariadb_pipeline_send_budget) {
@@ -1028,15 +1117,15 @@ void mariadb_pipeline_io::exchange(state_type& state, std::size_t index, db_sock
             data.result_ = failed;
             break;
         }
-        case mariadb_operation::store:
-            status = mysql_store_result_cont(&data.stored_, &connection, mask);
+        case mariadb_operation::fetch_rows:
+            status = mysql_fetch_row_cont(&data.current_row_, data.streaming_, mask);
             break;
         case mariadb_operation::next_result:
             status = mysql_next_result_cont(&data.result_, &connection, mask);
             break;
         case mariadb_operation::prepared: {
             const auto* member = slot.session_.pipeline_.record(0).member_;
-            status = resume_mariadb_prepared(connection, data.prepared_, mask, member == nullptr ? nullptr : member->commit_);
+            status = resume_mariadb_prepared(connection, data.prepared_, mask, member == nullptr ? nullptr : member->rows_, member == nullptr ? nullptr : member->commit_);
             break;
         }
         case mariadb_operation::none:
@@ -1350,15 +1439,22 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                     },
                 };
                 auto rows = db_result_access::make_result();
-                mysql_res_owner raw_result(co_await store_mysql_result(pool, index, deadline_value));
-                if (raw_result == nullptr && (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0)) {
-                    auto err = mysql_error(connection, "mysql_store_result", backend_error_code::command_failed);
-                    if (err.code() != backend_error_code::command_failed || mariadb_connection_failure(mysql_errno(&connection))) {
-                        throw err;
+                const bool want_rows = cmd.returns_rows_ && first_failure == nullptr && send_failure == nullptr;
+                bool stream_command_failed = false;
+                try {
+                    if (co_await stream_mysql_text_result(pool, index, want_rows ? &rows : nullptr, &result.output_failure_, deadline_value, false)) {
+                        result.row_sets_ = mariadb_row_set_shape::single;
+                    }
+                } catch (const db_error& stream_err) {
+                    if (stream_err.code() != backend_error_code::command_failed || mariadb_connection_failure(mysql_errno(&connection))) {
+                        throw;
                     }
                     if (first_failure == nullptr) {
-                        first_failure = std::make_exception_ptr(std::move(err));
+                        first_failure = std::current_exception();
                     }
+                    stream_command_failed = true;
+                }
+                if (stream_command_failed) {
                     if (mysql_more_results(&connection) != 0) {
                         try {
                             (void)co_await finish_mysql_results(pool, index, deadline_value);
@@ -1373,18 +1469,6 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                     }
                     ++drained_count;
                     continue;
-                }
-                if (raw_result != nullptr) {
-                    result.row_sets_ = mariadb_row_set_shape::single;
-                    if (cmd.returns_rows_ && first_failure == nullptr && send_failure == nullptr) {
-                        try {
-                            materialize_mysql_rows(rows, *raw_result);
-                        } catch (...) {
-                            db_result_access::clear(rows);
-                            result.output_failure_ = std::current_exception();
-                        }
-                    }
-                    raw_result.reset();
                 }
                 if (mysql_more_results(&connection) != 0) {
                     try {
@@ -1569,7 +1653,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     }
     db_stream_start start;
     populate_mysql_column_names(start.column_names_, connection.fields, field_count);
-    auto* binds = bind_mariadb_stmt_results(statements, raw_stmt->fields, field_count, true);
+    auto* binds = bind_mariadb_stmt_results(statements, raw_stmt->fields, field_count);
     if (mysql_stmt_bind_result(raw_stmt, binds) != 0) {
         throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_bind_result");
     }
@@ -1661,7 +1745,7 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
         }
         db_result_access::clear_stream_row(row_storage);
         for (std::size_t i = 0; i < field_count; ++i) {
-            append_mariadb_stmt_field(row_storage, *stmt, i, stmt->fields[i], statements.binds_[i], statements.columns_[i]);
+            append_mariadb_stmt_field(statements, row_storage, *stmt, i, stmt->fields[i], statements.binds_[i], statements.columns_[i]);
         }
         db_result_access::finish_row(row_storage);
         co_return db_stream_step::row;
@@ -1687,32 +1771,12 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
         co_return db_stream_step::exhausted;
     }
     const auto field_count = static_cast<std::size_t>(mysql_num_fields(raw_result));
-    const auto* fields = mysql_fetch_fields(raw_result);
-    const auto* lengths = mysql_fetch_lengths(raw_result);
-    if (lengths == nullptr || fields == nullptr || row_storage.column_names_.size() != field_count) {
+    if (row_storage.column_names_.size() != field_count) {
         throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field metadata or lengths",
             db_error_info{.kind_ = db_error_kind::protocol_mismatch});
     }
     db_result_access::clear_stream_row(row_storage);
-    for (std::size_t i = 0; i < field_count; ++i) {
-        if (row[i] == nullptr) {
-            db_result_access::append_null(row_storage);
-            continue;
-        }
-        const std::string_view raw(row[i], lengths[i]);
-        if (is_mysql_text_binary_field(fields[i])) {
-            db_result_access::append_bytes(row_storage, byte_view(reinterpret_cast<const std::byte*>(raw.data()), raw.size()));
-        } else if ((fields[i].type == MYSQL_TYPE_NEWDECIMAL || fields[i].type == MYSQL_TYPE_DECIMAL) && (fields[i].flags & ZEROFILL_FLAG) == 0) {
-            if (const auto parsed = decimal::try_parse(raw); parsed.has_value()) {
-                db_result_access::append_decimal(row_storage, *parsed);
-            } else {
-                db_result_access::append_text(row_storage, raw);
-            }
-        } else {
-            db_result_access::append_text(row_storage, raw);
-        }
-    }
-    db_result_access::finish_row(row_storage);
+    append_mysql_text_row(row_storage, mysql_fetch_fields(raw_result), field_count, row, mysql_fetch_lengths(raw_result));
     co_return db_stream_step::row;
 }
 
@@ -1804,10 +1868,6 @@ void finish_mariadb_statement(const st_mysql& connection, db_statement_commit* c
     if (commit != nullptr) {
         *commit = (connection.server_status & SERVER_STATUS_IN_TRANS) != 0 ? db_statement_commit::none : db_statement_commit::confirmed;
     }
-}
-
-void free_stored_result(void* result_value) noexcept {
-    mysql_free_result(static_cast<st_mysql_res*>(result_value));
 }
 
 }  // namespace ruvia::detail

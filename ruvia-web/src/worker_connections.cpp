@@ -153,9 +153,10 @@ worker_connections::worker_connections(asio::io_context& io, const worker_ref& w
 #if defined(RUVIA_ENABLE_HTTP3)
     // Every worker (and the Windows acceptor) numbers the HTTP/3 listeners
     // alike, so a handed-over datagram names its endpoint by index.
+    std::size_t next_http3_index = 0;
     for (std::size_t index = 0; index < listeners_.size(); ++index) {
         if (listeners_[index]->session_.http3_.has_value()) {
-            add_http3_endpoint(index, http3_endpoints_.size());
+            add_http3_endpoint(index, next_http3_index++);
         }
     }
 #endif
@@ -164,10 +165,11 @@ worker_connections::worker_connections(asio::io_context& io, const worker_ref& w
 #if defined(RUVIA_ENABLE_HTTP3)
 void worker_connections::add_http3_endpoint(std::size_t listener_index, std::size_t http3_index) {
     auto& configured = *listeners_[listener_index];
-    if (http3_endpoints_.size() <= http3_index) {
-        http3_endpoints_.resize(http3_index + 1);
+    auto endpoint = std::make_unique<http3_endpoint>(http3_services_, configured.session_, asio::ip::udp::endpoint(configured.endpoint_.address(), configured.session_.http3_->port_), http3_index, configured.tasks_, gauges_[listener_index]->count_);
+    const auto [slot_ptr, inserted] = http3_endpoints_.try_emplace(http3_index, std::move(endpoint));
+    if (!inserted) {
+        *slot_ptr = std::make_unique<http3_endpoint>(http3_services_, configured.session_, asio::ip::udp::endpoint(configured.endpoint_.address(), configured.session_.http3_->port_), http3_index, configured.tasks_, gauges_[listener_index]->count_);
     }
-    http3_endpoints_[http3_index] = std::make_unique<http3_endpoint>(http3_services_, configured.session_, asio::ip::udp::endpoint(configured.endpoint_.address(), configured.session_.http3_->port_), http3_index, configured.tasks_, gauges_[listener_index]->count_);
     configured.http3_index_ = http3_index;
 }
 #endif
@@ -250,11 +252,13 @@ void worker_connections::prepare_listener_resources(std::size_t index) {
 #if defined(RUVIA_ENABLE_HTTP3)
     // After configure_http_server_tls_contexts built the QUIC context.
     if (configured.http3_index_.has_value()) {
+        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
 #if defined(_WIN32)
-        http3_endpoints_[*configured.http3_index_]->open(nullptr);
+            (*endpoint)->open(nullptr);
 #else
-        http3_endpoints_[*configured.http3_index_]->open(configured.inherited_.get());
+            (*endpoint)->open(configured.inherited_.get());
 #endif
+        }
     }
 #endif
 #if !defined(_WIN32)
@@ -292,7 +296,9 @@ void worker_connections::start_listener(std::size_t index) noexcept {
     configured.activated_.notify();
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_index_) {
-        http3_endpoints_[*configured.http3_index_]->start();
+        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
+            (*endpoint)->start();
+        }
     }
 #endif
 }
@@ -345,8 +351,8 @@ void worker_connections::prepare_listener(std::size_t index, [[maybe_unused]] st
         }
         // No task owns the listener yet.
 #if defined(RUVIA_ENABLE_HTTP3)
-        if (http3_index.has_value() && *http3_index < http3_endpoints_.size()) {
-            http3_endpoints_[*http3_index].reset();
+        if (http3_index.has_value()) {
+            (void)http3_endpoints_.erase(*http3_index);
         }
 #endif
         listeners_[index].reset();
@@ -399,7 +405,9 @@ void worker_connections::remove_listener(std::size_t index, [[maybe_unused]] std
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_index_.has_value()) {
-        http3_endpoints_[*configured.http3_index_]->retire();
+        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
+            (*endpoint)->retire();
+        }
     }
 #endif
     configured.retired_.notify();
@@ -416,7 +424,11 @@ listener_socket_duplicates worker_connections::duplicate_listener(std::size_t in
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_index_.has_value()) {
         try {
-            duplicates.udp_ = http3_endpoints_[*configured.http3_index_]->duplicate_socket();
+            auto* const endpoint = http3_endpoints_.find(*configured.http3_index_);
+            if (endpoint == nullptr || *endpoint == nullptr) {
+                throw std::logic_error("the HTTP/3 listener socket is closed");
+            }
+            duplicates.udp_ = (*endpoint)->duplicate_socket();
         } catch (...) {
             close_native_socket(duplicates.tcp_);
             throw;
@@ -435,7 +447,9 @@ void worker_connections::close_listener_sockets(listener& configured) noexcept {
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_index_.has_value()) {
-        http3_endpoints_[*configured.http3_index_]->close();
+        if (auto* const endpoint = http3_endpoints_.find(*configured.http3_index_); endpoint != nullptr && *endpoint != nullptr) {
+            (*endpoint)->close();
+        }
     }
 #endif
 }
@@ -445,10 +459,13 @@ task<void> worker_connections::retire_listener(std::size_t index) {
     co_await configured.tasks_.join();
 #if defined(RUVIA_ENABLE_HTTP3)
     if (configured.http3_index_.has_value()) {
-        http3_endpoints_[*configured.http3_index_].reset();
+        (void)http3_endpoints_.erase(*configured.http3_index_);
     }
 #endif
     listeners_[index].reset();
+    while (!listeners_.empty() && listeners_.back() == nullptr) {
+        listeners_.pop_back();
+    }
 }
 void worker_connections::stop() noexcept {
     {
@@ -475,11 +492,11 @@ void worker_connections::stop() noexcept {
     if (std::exchange(http3_attached_, false)) {
         http3_placement_.directory_->detach(http3_placement_.worker_index_);
     }
-    for (auto& endpoint : http3_endpoints_) {
+    http3_endpoints_.for_each([](std::unique_ptr<http3_endpoint>& endpoint) noexcept {
         if (endpoint != nullptr) {
             endpoint->close();
         }
-    }
+    });
 #endif
     // Each listener retires once the tasks these closes end have unwound.
     for (auto& configured : listeners_) {
@@ -491,9 +508,9 @@ void worker_connections::stop() noexcept {
 }
 #if defined(RUVIA_ENABLE_HTTP3)
 void worker_connections::receive_http3_handoff(std::size_t listener_index, http3_handoff_datagram& datagram) noexcept {
-    // A retired endpoint's slot stays empty.
-    if (listener_index < http3_endpoints_.size() && http3_endpoints_[listener_index] != nullptr) {
-        http3_endpoints_[listener_index]->receive_handoff(datagram);
+    // A retired endpoint's slot was erased when its tasks joined.
+    if (auto* const endpoint = http3_endpoints_.find(listener_index); endpoint != nullptr && *endpoint != nullptr) {
+        (*endpoint)->receive_handoff(datagram);
     }
 }
 #endif
@@ -680,10 +697,10 @@ task<void> worker_connections::run_accept_loop(std::size_t index) {
 // carries none of the TLS stream, handshake and certificate state. Both keep
 // the remote address outside their try so the failure report can name the
 // peer; it stays empty if the failure happened before the address was resolved.
-task<void> worker_connections::run_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix) {
+task<void> worker_connections::run_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id) {
     auto& socket = connection.socket();
     auto& lifecycle = connection.lifecycle();
-    inbound_socket_stream input(socket, std::move(prefix), &lifecycle);
+    inbound_socket_stream input(socket, connection.take_prefix(), &lifecycle);
     std::string remote_address;
     std::uint16_t remote_port = 0;
     try {
@@ -711,10 +728,9 @@ task<void> worker_connections::run_session(http_server_session_config& listener_
     }
 }
 
-task<void> worker_connections::run_tls_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix) {
+task<void> worker_connections::run_tls_session(http_server_session_config& listener_value, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id) {
     auto& socket = connection.socket();
     auto& lifecycle = connection.lifecycle();
-    inbound_socket_stream input(socket, std::move(prefix), &lifecycle);
     std::string remote_address;
     std::uint16_t remote_port = 0;
     try {
@@ -723,11 +739,11 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
         if (!http_server_worker_running(state_) || !socket.is_open()) {
             co_return;
         }
-        connection_scanner::entry handshake_entry;
-        handshake_entry.bind_lifecycle(&lifecycle);
+        auto& handshake_entry = connection.scanner_entry();
         std::optional<connection_scanner::guard> handshake_guard;
-        handshake_guard.emplace(scanner_, handshake_entry, connection_transport::tcp(socket));
+        handshake_guard.emplace(scanner_, handshake_entry, lifecycle.transport());
         handshake_entry.read_request_head(connection_scanner::phase::reading_initial);
+        inbound_socket_stream input(socket, connection.take_prefix(), &lifecycle);
         if (listener_value.accepts_plaintext()) {
             // Peek one byte under the same initial-read clocks used by TLS.
             // The TLS handshake below does not receive a fresh deadline.
@@ -744,7 +760,18 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
             }
             if (first != 0x16) {
                 handshake_guard.reset();
-                co_await run_session(listener_value, std::move(connection), remote, connection_id, input.take_prefix());
+                inbound_socket_stream plain_input(socket, input.take_prefix(), &lifecycle);
+                if (listener_value.connection_.has_value()) {
+                    co_await serve_connection(plain_input, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = std::nullopt, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
+                    ruvia::close_socket(socket);
+                    co_return;
+                }
+                server_byte_stream byte_stream(plain_input);
+                const auto close_mode = co_await run_stream(listener_value, byte_stream, socket, capabilities_.make_context_services(stop_token_).with_plain_transport(connection_id, remote_address, remote_port).with_connection_lifecycle(lifecycle).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{}));
+                if (close_mode == http_connection_close::linger && !stop_token_.stop_requested()) {
+                    co_await linger_http_connection(socket, scanner_, worker_);
+                }
+                ruvia::close_socket(socket);
                 co_return;
             }
         }
@@ -979,17 +1006,17 @@ void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_typ
             refused_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        connection_lifecycle lifecycle(registry_, &listeners_[listener_index]->session_, std::move(event), options_.connection_open_, options_.connection_close_, 0, connection_transport::tcp(socket));
+        connection_lifecycle lifecycle(registry_, &listeners_[listener_index]->session_, std::move(event), options_.connection_open_, options_.connection_close_, 0, connection_transport::tcp(socket), options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
         if (listeners_[listener_index]->session_.proxy_protocol_) {
             lifecycle.restrict_forwarding_trust(socket_peer);
         }
         lifecycle.note_read(bytes_read);
-        accepted_connection_lease connection(std::move(socket), gauges_[listener_index]->count_, std::move(lifecycle));
+        accepted_connection_lease connection(std::move(socket), gauges_[listener_index]->count_, std::move(lifecycle), std::move(prefix));
         // The session borrows its listener, whose scope joins it before the
         // listener retires.
         auto& configured = *listeners_[listener_index];
         auto& listener_value = configured.session_;
-        configured.tasks_.spawn(listener_value.tls() != nullptr ? run_tls_session(listener_value, std::move(connection), remote, connection_id, std::move(prefix)) : run_session(listener_value, std::move(connection), remote, connection_id, std::move(prefix)));
+        configured.tasks_.spawn(listener_value.tls() != nullptr ? run_tls_session(listener_value, std::move(connection), remote, connection_id) : run_session(listener_value, std::move(connection), remote, connection_id));
     } catch (...) {
         auto failure = std::current_exception();
         std::string remote_address;

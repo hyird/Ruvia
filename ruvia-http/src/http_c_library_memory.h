@@ -50,12 +50,6 @@ public:
     // Pre-reserves worst-case working-set bytes against both native_budget_ and
     // memory_ (throwing std::bad_alloc on excess) before entering C state init.
     void pre_reserve(std::size_t bytes);
-    // Allows mid-encode allocations beyond initial reservation to fall back
-    // when only the soft budget cap would reject them (avoiding exit() in C
-    // codecs such as libbrotlienc).
-    void enable_soft_budget_fallback() noexcept {
-        soft_budget_fallback_ = true;
-    }
 
     static void record_overflow_failure(void* context) noexcept;
     static void* allocate(std::size_t size, void* context) noexcept;
@@ -80,7 +74,6 @@ private:
     std::exception_ptr failure_;
     bool budget_exceeded_{false};
     bool throw_on_budget_exceeded_{false};
-    bool soft_budget_fallback_{false};
     http_codec_memory* memory_;
 };
 

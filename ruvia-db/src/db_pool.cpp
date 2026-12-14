@@ -127,8 +127,9 @@ struct db_transaction_start_plan final {
     }
     throw std::invalid_argument("transaction options require a database driver");
 }
+}  // namespace
 
-[[maybe_unused]] [[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept {
+bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept {
     try {
         std::rethrow_exception(failure);
     } catch (const db_error& error) {
@@ -137,7 +138,132 @@ struct db_transaction_start_plan final {
         return true;
     }
 }
-}  // namespace
+
+void collect_pipeline_command_writes(db_write_set& writes, const db_pipeline_command& command) {
+    if (!command.has_precomputed_write_effects_) {
+        writes.collect(command.sql_);
+        return;
+    }
+    writes.wildcard_ |= command.precomputed_wildcard_write_;
+    for (const auto& tag : command.precomputed_write_tags_) {
+        if (std::ranges::find(writes.tables_, tag) == writes.tables_.end()) {
+            writes.tables_.push_back(tag);
+        }
+    }
+}
+
+void db_pipeline_batch::collect_write_tags(db_write_set& writes) const {
+    if (postgresql_) {
+        const auto collect_range = [&](std::size_t begin, std::size_t end) {
+            for (const auto& cmd : commands_.subspan(begin, end - begin)) {
+                collect_pipeline_command_writes(writes, cmd);
+            }
+        };
+        for (const auto& range : postgresql_->committed_) {
+            collect_range(range.begin_, range.end_);
+        }
+        if (postgresql_->pending_commit_ != db_statement_commit::none) {
+            collect_range(postgresql_->pending_begin_, postgresql_->pending_commit_end_);
+        }
+        return;
+    }
+    for (const auto& cmd : affected()) {
+        collect_pipeline_command_writes(writes, cmd);
+    }
+}
+
+void db_transaction_statement::collect_sql(std::string_view sql) {
+    if (pending_ != nullptr) {
+        pending_->collect(sql);
+    }
+}
+
+void db_transaction_statement::collect_command(const db_pipeline_command& command) {
+    if (pending_ != nullptr) {
+        collect_pipeline_command_writes(*pending_, command);
+    }
+}
+
+void db_transaction_statement::discard_pending() noexcept {
+    if (pending_ != nullptr) {
+        pending_->tables_.clear();
+        pending_->wildcard_ = false;
+    }
+}
+
+void db_transaction_statement::record_boundary(bool certain) {
+    if (pending_ == nullptr || pending_->empty()) {
+        return;
+    }
+    if (certain && committed_.empty()) {
+        committed_ = std::exchange(*pending_, {});
+        return;
+    }
+    committed_.wildcard_ |= pending_->wildcard_;
+    for (auto& tag : pending_->tables_) {
+        if (std::ranges::find(committed_.tables_, tag) == committed_.tables_.end()) {
+            if (certain) {
+                committed_.tables_.push_back(std::move(tag));
+            } else {
+                committed_.tables_.push_back(tag);
+            }
+        }
+    }
+    if (certain) {
+        discard_pending();
+    }
+}
+
+void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_driver driver, bool started_outside_transaction, bool failed) {
+    if (pending_ == nullptr) {
+        return;
+    }
+    if (const auto& pg = batch.postgresql_) {
+        if (pg->first_boundary_ == db_postgresql_batch::boundary::committed) {
+            record_boundary(true);
+        } else if (pg->first_boundary_ == db_postgresql_batch::boundary::discarded) {
+            discard_pending();
+        }
+        for (const auto& range : pg->committed_) {
+            for (const auto& cmd : batch.commands_.subspan(range.begin_, range.end_ - range.begin_)) {
+                collect_pipeline_command_writes(committed_, cmd);
+            }
+        }
+        const auto collect_pending_range = [&](std::size_t begin, std::size_t end) {
+            for (const auto& cmd : batch.commands_.subspan(begin, end - begin)) {
+                collect_pipeline_command_writes(*pending_, cmd);
+            }
+        };
+        collect_pending_range(pg->pending_begin_, pg->pending_commit_end_);
+        if (pg->pending_commit_ != db_statement_commit::none) {
+            record_boundary(pg->pending_commit_ == db_statement_commit::confirmed);
+        }
+        collect_pending_range(pg->pending_commit_end_, (std::max)(pg->pending_commit_end_, batch.possibly_applied_));
+        return;
+    }
+    const auto affected = batch.affected();
+    for (const auto& cmd : affected.first(batch.committed_prefix_)) {
+        collect_pipeline_command_writes(*pending_, cmd);
+    }
+    if (batch.committed_prefix_ != 0) {
+        record_boundary(true);
+    }
+    bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
+    const auto remaining = affected.subspan(batch.committed_prefix_);
+    for (const auto& cmd : remaining) {
+        collect_pipeline_command_writes(*pending_, cmd);
+#ifdef RUVIA_ENABLE_MARIADB
+        if (driver == db_driver::mariadb) {
+            ambiguous |= failed && possible_maria_commit_on_error(cmd.sql_);
+        }
+#else
+        (void)driver;
+#endif
+    }
+    if (failed && ambiguous && !remaining.empty()) {
+        record_boundary(false);
+    }
+}
 
 db_resolved_addresses_type collect_db_resolved_addresses(const dns_resolve_result& results, db_driver driver) {
     db_resolved_addresses_type addresses;
@@ -238,7 +364,7 @@ void db_pool<driver_type>::slot_policy::throw_aborted(const db_pool& pool, pool_
 
 template <typename driver_type>
 void db_pool<driver_type>::slot_policy::expire_slot(db_pool& pool, std::size_t index, db_deadline_kind kind) noexcept {
-    auto& slot = *pool.slots_[index];
+    auto& slot = pool.slots_[index];
     switch (kind) {
         case db_deadline_kind::resolve:
             slot.resolver_.cancel();
@@ -260,24 +386,54 @@ void db_pool<driver_type>::slot_policy::cancel_slot(db_pool& pool, std::size_t i
 }
 
 template <typename driver_type>
+db_pool<driver_type>::contiguous_slots::contiguous_slots(std::size_t count, asio::io_context& io_context, const worker_ref& worker) :
+    storage_(count == 0 ? nullptr : std::make_unique<slot_cell[]>(count)) {
+    try {
+        while (size_ < count) {
+            std::construct_at(&storage_[size_].value_, io_context, worker);
+            ++size_;
+        }
+    } catch (...) {
+        destroy_constructed();
+        throw;
+    }
+}
+
+template <typename driver_type>
+db_pool<driver_type>::contiguous_slots::~contiguous_slots() {
+    destroy_constructed();
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::contiguous_slots::destroy_constructed() noexcept {
+    while (size_ > 0) {
+        --size_;
+        std::destroy_at(&storage_[size_].value_);
+    }
+}
+
+template <typename driver_type>
+db_config_storage db_pool<driver_type>::validate_pool_config(db_config_storage config) {
+    if (config.driver_ != driver_type::driver) {
+        throw std::invalid_argument(std::string(driver_type::name).append(" pool requires its own driver"));
+    }
+    if (config.pool_size_per_worker_ == 0 || config.pool_size_per_worker_ > leases_type::max_slot_count) {
+        throw std::invalid_argument("slot pool size must be between 1 and maximum addressable slot count");
+    }
+    return config;
+}
+
+template <typename driver_type>
 db_pool<driver_type>::db_pool(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config) :
     io_context_(io_context),
-    config_(std::move(config)),
+    config_(validate_pool_config(std::move(config))),
     tls_storage_(config_.tls_),
     worker_(require_db_worker(worker_value)),
     tls_prepared_(config_.tls_.mode_ == client_tls_mode::disabled),
-    slots_(),
+    slots_(config_.pool_size_per_worker_, io_context_, worker_),
     leases_(*this, config_.pool_size_per_worker_, worker_),
     state_(*this, worker_),
-    maintenance_scope_(worker_) {
-    if (config_.driver_ != driver_type::driver) {
-        throw std::invalid_argument(std::string(driver_type::name).append(" pool requires its own driver"));
-    }
-    slots_.reserve(config_.pool_size_per_worker_);
-    for (std::size_t index = 0; index < config_.pool_size_per_worker_; ++index) {
-        slots_.push_back(std::make_unique<slot_type>(io_context_, worker_));
-    }
-}
+    maintenance_scope_(worker_) {}
 
 template <typename driver_type>
 db_pool<driver_type>::~db_pool() {
@@ -297,14 +453,101 @@ db_error db_pool<driver_type>::closing_error() const {
 }
 
 template <typename driver_type>
-task<void> db_pool<driver_type>::connect(operation_options options) {
-    const operation_deadline timeout(options.timeout_);
-    for (std::size_t index = 0; index < slots_.size(); ++index) {
-        typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+task<void> db_pool<driver_type>::connect_initial_slot(std::size_t index, operation_deadline timeout, stop_token shared_stop, stop_source& startup_cancel, std::exception_ptr& first_failure) {
+    try {
+        typename leases_type::cancellation_guard cancellation(leases_, index, shared_stop);
         if (timeout.expired()) {
             throw timed_out();
         }
         co_await open_slot(index, timeout);
+    } catch (...) {
+        leases_.reset_abort(index);
+        if (first_failure == nullptr) {
+            first_failure = std::current_exception();
+        }
+        (void)startup_cancel.request_stop();
+    }
+}
+
+template <typename driver_type>
+task<void> db_pool<driver_type>::connect(operation_options options) {
+    const operation_deadline timeout(options.timeout_);
+    if (leases_.closing()) {
+        throw closing_error();
+    }
+    if (options.stop_token_.stop_requested()) {
+        slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
+    }
+    if (slots_.size() == 0) {
+        co_return;
+    }
+    if (!tls_prepared_) {
+        typename leases_type::cancellation_guard cancellation(leases_, 0, options.stop_token_);
+        if (timeout.expired()) {
+            throw timed_out();
+        }
+        slots_[0].startup_stop_.emplace();
+        try {
+            co_await ensure_tls_prepared(0, timeout.constrained_by(config_.connect_timeout_));
+        } catch (...) {
+            close_slot(0);
+            throw;
+        }
+    }
+    if (slots_.size() == 1) {
+        typename leases_type::cancellation_guard cancellation(leases_, 0, options.stop_token_);
+        if (timeout.expired()) {
+            throw timed_out();
+        }
+        co_await open_slot(0, timeout);
+        co_return;
+    }
+
+    task_scope startup_scope(worker_);
+    stop_source startup_cancel;
+    const stop_token shared_stop = startup_cancel.token();
+    stop_registration user_stop_link;
+    if (options.stop_token_.stoppable()) {
+        options.stop_token_.register_callback(user_stop_link, [&startup_cancel]() noexcept {
+            (void)startup_cancel.request_stop();
+        });
+    }
+    std::exception_ptr first_failure;
+    try {
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            if (first_failure != nullptr || shared_stop.stop_requested()) {
+                break;
+            }
+            startup_scope.spawn(connect_initial_slot(index, timeout, shared_stop, startup_cancel, first_failure));
+        }
+    } catch (...) {
+        if (first_failure == nullptr) {
+            first_failure = std::current_exception();
+        }
+        (void)startup_cancel.request_stop();
+    }
+    try {
+        co_await startup_scope.join();
+    } catch (...) {
+        if (first_failure == nullptr) {
+            first_failure = std::current_exception();
+        }
+    }
+    user_stop_link.reset();
+    if (options.stop_token_.stop_requested()) {
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            close_slot(index);
+        }
+        slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
+    }
+    if (first_failure != nullptr) {
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            close_slot(index);
+        }
+        std::rethrow_exception(first_failure);
+    }
+    if (leases_.closing()) {
+        throw closing_error();
     }
 }
 
@@ -332,8 +575,8 @@ task<void> db_pool<driver_type>::join() & {
 
 template <typename driver_type>
 void db_pool<driver_type>::wake_tls_waiters() noexcept {
-    for (auto& slot_ptr : slots_) {
-        auto& s = *slot_ptr;
+    for (std::size_t index = 0; index < slots_.size(); ++index) {
+        auto& s = slots_[index];
         if (std::exchange(s.tls_waiting_, false)) {
             if (auto continuation = std::exchange(s.deadline_continuation_, {})) {
                 (void)worker_.defer_resume(continuation);
@@ -489,7 +732,7 @@ void db_pool<driver_type>::leave_lease_operation(std::size_t index) {
 
 template <typename driver_type>
 operation_deadline db_pool<driver_type>::lease_operation_timeout(std::size_t index, const operation_deadline& timeout) const noexcept {
-    const auto& lease = slots_[index]->lease_timeout_;
+    const auto& lease = slots_[index].lease_timeout_;
     const auto lease_deadline = lease.deadline();
     const auto own_deadline = timeout.deadline();
     if (lease_deadline.has_value() && (!own_deadline.has_value() || *lease_deadline < *own_deadline)) {
@@ -523,8 +766,9 @@ void db_pool<driver_type>::retire_dead_idle_connection(std::size_t index) noexce
 
 template <typename driver_type>
 void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
-    auto& slot_ref = *slots_[index];
+    auto& slot_ref = slots_[index];
     slot_ref.close_requested_ = true;
+    state_.sync_slot_connectivity(index);
     slot_ref.tls_waiting_ = false;
     if (slot_ref.startup_stop_) {
         slot_ref.startup_stop_->request_stop();
@@ -554,6 +798,7 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
     }
     slot_ref.connected_ = false;
     slot_ref.close_requested_ = false;
+    state_.sync_slot_connectivity(index);
 }
 
 template <typename driver_type>
@@ -570,7 +815,7 @@ task<void> db_pool<driver_type>::open_slot(std::size_t index, const operation_de
     if (leases_.closing()) {
         throw closing_error();
     }
-    auto& slot_ref = *slots_[index];
+    auto& slot_ref = slots_[index];
     if (slot_ref.connected_) {
         co_return;
     }
@@ -586,6 +831,7 @@ task<void> db_pool<driver_type>::open_slot(std::size_t index, const operation_de
             throw timed_out();
         }
         slot_ref.connected_ = true;
+        state_.sync_slot_connectivity(index);
     } catch (...) {
         close_slot(index);
         throw;
@@ -603,7 +849,7 @@ task<db_resolved_addresses_type> db_pool<driver_type>::resolve_host(std::size_t 
     if (!leases_.arm_deadline(index, deadline_value.deadline(), db_deadline_kind::resolve)) {
         throw resolve_timed_out();
     }
-    auto& slot_ref = *slots_[index];
+    auto& slot_ref = slots_[index];
     try {
         db_slot_active_wait_guard active_resolve(slot_ref);
         dns_resolve_result completion;
@@ -643,12 +889,12 @@ db_pool<driver_type>::slot_wait::slot_wait(db_pool& pool, std::size_t index, db_
     native_(native),
     wait_deadline_(wait_deadline),
     operation_deadline_(operation_deadline_value),
-    socket_wait_(pool.slots_[index]->wait_socket_.wait(wanted)) {}
+    socket_wait_(pool.slots_[index].wait_socket_.wait(wanted)) {}
 
 template <typename driver_type>
 db_pool<driver_type>::slot_wait::~slot_wait() {
     if (borrowed_) {
-        pool_.slots_[index_]->wait_active_ = false;
+        pool_.slots_[index_].wait_active_ = false;
     }
 }
 
@@ -656,7 +902,7 @@ template <typename driver_type>
 bool db_pool<driver_type>::slot_wait::await_ready() {
     auto& leases = pool_.leases_;
     leases.throw_if_aborted(index_);
-    auto& slot_ref = *pool_.slots_[index_];
+    auto& slot_ref = pool_.slots_[index_];
     if (kind_ == db_deadline_kind::socket) {
         if (const auto error = slot_ref.wait_socket_.attach(native_); error) {
             throw db_error(backend_error_code::io_error, driver_type::driver, std::string("registering ").append(driver_type::name).append(" connection socket: ").append(error_code_text(error)),
@@ -677,7 +923,7 @@ bool db_pool<driver_type>::slot_wait::await_ready() {
 template <typename driver_type>
 bool db_pool<driver_type>::slot_wait::await_suspend(std::coroutine_handle<> continuation) noexcept {
     if (kind_ == db_deadline_kind::sleep) {
-        pool_.slots_[index_]->deadline_continuation_ = continuation;
+        pool_.slots_[index_].deadline_continuation_ = continuation;
         return true;
     }
     return socket_wait_.await_suspend(continuation);
@@ -686,7 +932,7 @@ bool db_pool<driver_type>::slot_wait::await_suspend(std::coroutine_handle<> cont
 template <typename driver_type>
 db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
     auto& leases = pool_.leases_;
-    auto& slot_ref = *pool_.slots_[index_];
+    auto& slot_ref = pool_.slots_[index_];
     db_socket_wait_result result_value;
     std::exception_ptr wait_failure;
     if (borrowed_) {
@@ -700,6 +946,14 @@ db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
         slot_ref.wait_active_ = false;
         borrowed_ = false;
     }
+    const bool timer_expired = leases.clear_deadline(index_);
+    const bool check_wait_deadline = kind_ != db_deadline_kind::sleep && !timer_expired && wait_deadline_.has_value() &&
+        result_value.ready_ == db_socket_readiness::none;
+    const auto op_deadline = operation_deadline_.deadline();
+    std::optional<std::chrono::steady_clock::time_point> now;
+    if (check_wait_deadline || op_deadline.has_value()) {
+        now = std::chrono::steady_clock::now();
+    }
     if (kind_ == db_deadline_kind::sleep) {
         slot_ref.deadline_continuation_ = {};
         result_value.expired_ = true;
@@ -707,14 +961,13 @@ db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
         if (!slot_ref.connected_) {
             slot_ref.wait_socket_.close();
         }
-        result_value.expired_ = leases.poll_deadline(index_) || (wait_deadline_.has_value() && *wait_deadline_ <= std::chrono::steady_clock::now());
+        result_value.expired_ = timer_expired || (check_wait_deadline && *wait_deadline_ <= *now);
     }
-    (void)leases.clear_deadline(index_);
     leases.throw_if_aborted(index_);
     if (slot_ref.close_requested_) {
         throw pool_.closing_error();
     }
-    if (operation_deadline_.expired()) {
+    if (op_deadline.has_value() && *op_deadline <= *now) {
         throw pool_.timed_out();
     }
     if (wait_failure != nullptr) {
@@ -786,34 +1039,123 @@ task<void> db_pool<driver_type>::retire_failed_transaction_slot(std::size_t inde
     close_slot(index);
 }
 
+// Claim before registering cancellation. Any unwind before delivery or a
+// conclusive recovery (including failure to allocate the recovery task)
+// disconnects and returns the lease here, never in the transaction caller.
+template <typename driver_type>
+class db_pool<driver_type>::transaction_operation final {
+    using lease_state = db_transaction_statement::lease_state;
+
+public:
+    transaction_operation(db_pool& pool, db_transaction_statement& statement) noexcept :
+        pool_(pool),
+        statement_(statement) {
+        pool_.require_slot_index(statement_.slot_);
+        statement_.state_ = lease_state::in_pool;
+    }
+    transaction_operation(const transaction_operation&) = delete;
+    transaction_operation& operator=(const transaction_operation&) = delete;
+
+    ~transaction_operation() {
+        if (statement_.state_ == lease_state::in_pool) {
+            pool_.close_slot(statement_.slot_);
+            release();
+        }
+    }
+
+    [[nodiscard]] const operation_deadline& start(const operation_options& options) {
+        const auto index = statement_.slot_;
+        timeout_ = pool_.lease_operation_timeout(index, operation_deadline(options.timeout_));
+        cancellation_.emplace(pool_.leases_, index, options.stop_token_);
+        pool_.enter_transaction_operation(index);
+        command_timeout_ = timeout_.constrained_by(pool_.config_.command_timeout_);
+        return command_timeout_;
+    }
+
+    void deliver() {
+        pool_.leave_lease_operation(statement_.slot_);
+        statement_.state_ = lease_state::delivered;
+    }
+
+    task<void> recover(std::exception_ptr& failure) {
+        const auto index = statement_.slot_;
+        if (statement_.recovery_ == db_transaction_recovery::retire_lease) {
+            co_await pool_.retire_failed_transaction_slot(index, timeout_, failure);
+            release();
+            co_return;
+        }
+        auto& slot = pool_.slot(index);
+        if (!slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_) {
+            co_return;
+        }
+        std::optional<bool> open;
+        try {
+            if constexpr (driver_type::driver == db_driver::mariadb) {
+                // A failed command's status flags are stale. Do not give the
+                // probe a fresh command budget.
+                if (!command_timeout_.expired()) {
+                    pool_.leases_.throw_if_aborted(index);
+                    const auto rows = co_await driver_type::query(pool_, index, "SELECT @@in_transaction", {}, command_timeout_, db_statement_policy::unnamed_one_shot);
+                    open = db_result_access::single_field(rows).template as<bool>();
+                }
+            } else {
+                open = driver_type::transaction_open(*slot.connection_);
+            }
+            if (open.has_value()) {
+                pool_.leave_lease_operation(index);
+            }
+        } catch (...) {
+            // The original error survives a failed probe. A known outcome
+            // followed by lease expiry is instead a transaction timeout.
+            if (open.has_value()) {
+                failure = std::current_exception();
+            }
+            co_return;
+        }
+        if (open.value_or(false)) {
+            statement_.state_ = lease_state::retained;
+        } else if (open.has_value()) {
+            release();
+        }
+    }
+
+    void release() noexcept {
+        cancellation_.reset();
+        statement_.state_ = lease_state::returned;
+        pool_.release_slot(statement_.slot_);
+    }
+
+private:
+    db_pool& pool_;
+    db_transaction_statement& statement_;
+    operation_deadline timeout_;
+    operation_deadline command_timeout_;
+    std::optional<typename leases_type::cancellation_guard> cancellation_;
+};
+
 template <typename driver_type>
 template <typename result_type, bool exec_statement>
 task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy) {
+    transaction_operation operation(*this, transaction);
     const auto index = transaction.slot_;
-    require_slot_index(index);
-    transaction.on_failure_ = db_transaction_failure_action::abort_lease;
-    const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
-    typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    const auto& command_timeout = operation.start(options);
     std::exception_ptr failure;
-    operation_deadline command_timeout;
     auto commit = db_statement_commit::none;
     bool started_outside_transaction = false;
     auto pg_boundary = postgresql_single_boundary::none;
     try {
-        enter_transaction_operation(index);
-        command_timeout = timeout.constrained_by(config_.command_timeout_);
-        if (transaction.pending_) {
+        if (transaction.tracks_writes()) {
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
             }
-            transaction.pending_->collect(sql);
+            transaction.collect_sql(sql);
             if constexpr (driver_type::driver == db_driver::mariadb) {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
             }
         }
         auto result_value = co_await [&] {
             if constexpr (driver_type::driver == db_driver::mariadb) {
-                auto* progress = transaction.pending_ && !transaction.pending_->empty() ? &commit : nullptr;
+                auto* progress = transaction.tracks_writes() && !transaction.pending_->empty() ? &commit : nullptr;
                 if constexpr (exec_statement) {
                     return driver_type::execute(*this, index, sql, params, command_timeout, policy, progress);
                 } else {
@@ -827,72 +1169,39 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         }();
         if constexpr (driver_type::driver == db_driver::mariadb) {
             if (commit == db_statement_commit::confirmed) {
-                transaction.record_boundary();
+                transaction.record_boundary(true);
             }
-        } else if (transaction.pending_ != nullptr) {
+        } else if (transaction.tracks_writes()) {
             if (pg_boundary == postgresql_single_boundary::commit) {
-                transaction.record_boundary();
+                transaction.record_boundary(true);
             } else if (pg_boundary == postgresql_single_boundary::rollback) {
-                *transaction.pending_ = {};
+                transaction.discard_pending();
             }
         }
         if (is_ddl_sql(sql)) {
             increment_ddl_epoch();
         }
-        leave_lease_operation(index);
+        operation.deliver();
         co_return result_value;
     } catch (...) {
         failure = std::current_exception();
     }
-    if constexpr (driver_type::driver == db_driver::mariadb) {
-        if (commit == db_statement_commit::confirmed) {
-            transaction.record_boundary();
-        } else if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
+    try {
+        if constexpr (driver_type::driver == db_driver::mariadb) {
+            if (commit == db_statement_commit::confirmed) {
+                transaction.record_boundary(true);
+            } else if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
+                transaction.record_boundary(false);
+            }
+        } else if (transaction.tracks_writes() && pg_boundary == postgresql_single_boundary::commit && is_ambiguous_db_commit_failure(failure)) {
             transaction.record_boundary(false);
         }
-    } else if (transaction.pending_ != nullptr && pg_boundary == postgresql_single_boundary::commit && is_ambiguous_db_commit_failure(failure)) {
-        transaction.record_boundary(false);
+        std::string().swap(sql);
+        std::vector<db_value>().swap(params);
+        co_await operation.recover(failure);
+    } catch (...) {
+        report_unhandled_failure("recovering failed transaction statement", std::current_exception());
     }
-    std::string().swap(sql);
-    std::vector<db_value>().swap(params);
-    if (transaction.recovery_ == db_transaction_recovery::recover_at_savepoint && slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
-        std::optional<bool> transaction_open;
-        try {
-            if constexpr (driver_type::driver == db_driver::mariadb) {
-                if (!command_timeout.expired()) {
-                    leases_.throw_if_aborted(index);
-                    const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout, db_statement_policy::unnamed_one_shot);
-                    transaction_open = db_result_access::single_field(rows).template as<bool>();
-                }
-            } else {
-                transaction_open = driver_type::transaction_open(*slot(index).connection_);
-            }
-            if (transaction_open.has_value()) {
-                leave_lease_operation(index);
-            }
-        } catch (...) {
-            if (transaction_open.has_value()) {
-                failure = std::current_exception();
-            }
-            transaction_open.reset();
-        }
-        if (transaction_open.value_or(false)) {
-            transaction.on_failure_ = db_transaction_failure_action::retain_lease;
-            std::rethrow_exception(failure);
-        }
-        if (!transaction_open.has_value()) {
-            close_slot(index);
-        }
-    } else {
-        try {
-            co_await retire_failed_transaction_slot(index, timeout, failure);
-        } catch (...) {
-            close_slot(index);
-        }
-    }
-    cancellation.finish();
-    release_slot(index);
-    transaction.on_failure_ = db_transaction_failure_action::lease_returned;
     std::rethrow_exception(failure);
 }
 
@@ -911,115 +1220,33 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
     if (batch.commands_.empty()) {
         co_return std::vector<db_pipeline_result>{};
     }
+    transaction_operation operation(*this, transaction);
     const auto index = transaction.slot_;
-    require_slot_index(index);
-    transaction.on_failure_ = db_transaction_failure_action::abort_lease;
-    const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
-    typename leases_type::cancellation_guard cancellation(leases_, index, options.stop_token_);
+    const auto& command_timeout = operation.start(options);
     std::exception_ptr failure;
-    operation_deadline command_timeout;
     bool started_outside_transaction = false;
-    batch.track_cache_writes_ = transaction.pending_ != nullptr;
-    auto record_writes = [&](bool failed) {
-        if (!transaction.pending_) {
-            return;
-        }
-        if (const auto& pg = batch.postgresql_) {
-            if (pg->first_boundary_ == db_postgresql_batch::boundary::committed) {
-                transaction.record_boundary();
-            } else if (pg->first_boundary_ == db_postgresql_batch::boundary::discarded) {
-                *transaction.pending_ = {};
-            }
-            for (const auto& range : pg->committed_) {
-                for (const auto& cmd : batch.commands_.subspan(range.begin_, range.end_ - range.begin_)) {
-                    transaction.committed_.collect(cmd.sql_);
-                }
-            }
-            const auto collect = [&](std::size_t begin, std::size_t end) {
-                for (const auto& cmd : batch.commands_.subspan(begin, end - begin)) {
-                    transaction.pending_->collect(cmd.sql_);
-                }
-            };
-            collect(pg->pending_begin_, pg->pending_commit_end_);
-            if (pg->pending_commit_ != db_statement_commit::none) {
-                transaction.record_boundary(pg->pending_commit_ == db_statement_commit::confirmed);
-            }
-            collect(pg->pending_commit_end_, (std::max)(pg->pending_commit_end_, batch.possibly_applied_));
-            return;
-        }
-        const auto affected = batch.affected();
-        for (const auto& cmd : affected.first(batch.committed_prefix_)) {
-            transaction.pending_->collect(cmd.sql_);
-        }
-        if (batch.committed_prefix_ != 0) {
-            transaction.record_boundary();
-        }
-        bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
-        const auto remaining = affected.subspan(batch.committed_prefix_);
-        for (const auto& cmd : remaining) {
-            transaction.pending_->collect(cmd.sql_);
-            if constexpr (driver_type::driver == db_driver::mariadb) {
-                ambiguous |= failed && possible_maria_commit_on_error(cmd.sql_);
-            }
-        }
-        if (failed && ambiguous && !remaining.empty()) {
-            transaction.record_boundary(false);
-        }
-    };
+    batch.track_cache_writes_ = transaction.tracks_writes();
+    if constexpr (driver_type::driver == db_driver::mariadb) {
+        started_outside_transaction = transaction.tracks_writes() && !driver_type::transaction_open(*slot(index).connection_);
+    }
+    std::vector<db_pipeline_result> results;
     try {
-        enter_transaction_operation(index);
-        command_timeout = timeout.constrained_by(config_.command_timeout_);
-        if constexpr (driver_type::driver == db_driver::mariadb) {
-            started_outside_transaction = transaction.pending_ && !driver_type::transaction_open(*slot(index).connection_);
-        }
-        auto results = co_await driver_type::execute_pipeline(*this, index, batch, command_timeout);
-        observe_batch_ddl(*this, batch);
-        leave_lease_operation(index);
-        record_writes(false);
-        co_return results;
+        results = co_await driver_type::execute_pipeline(*this, index, batch, command_timeout);
     } catch (...) {
         failure = std::current_exception();
     }
     observe_batch_ddl(*this, batch);
-    record_writes(true);
-    if (transaction.recovery_ == db_transaction_recovery::recover_at_savepoint && slot(index).connected_ && db_slot_reusable_after(failure) && !leases_.closing() && !slot(index).close_requested_) {
-        std::optional<bool> transaction_open;
-        try {
-            if constexpr (driver_type::driver == db_driver::mariadb) {
-                if (!command_timeout.expired()) {
-                    leases_.throw_if_aborted(index);
-                    const auto rows = co_await driver_type::query(*this, index, "SELECT @@in_transaction", {}, command_timeout, db_statement_policy::unnamed_one_shot);
-                    transaction_open = db_result_access::single_field(rows).template as<bool>();
-                }
-            } else {
-                transaction_open = driver_type::transaction_open(*slot(index).connection_);
-            }
-            if (transaction_open.has_value()) {
-                leave_lease_operation(index);
-            }
-        } catch (...) {
-            if (transaction_open.has_value()) {
-                failure = std::current_exception();
-            }
-            transaction_open.reset();
-        }
-        if (transaction_open.value_or(false)) {
-            transaction.on_failure_ = db_transaction_failure_action::retain_lease;
-            std::rethrow_exception(failure);
-        }
-        if (!transaction_open.has_value()) {
-            close_slot(index);
-        }
-    } else {
-        try {
-            co_await retire_failed_transaction_slot(index, timeout, failure);
-        } catch (...) {
-            close_slot(index);
-        }
+    if (!failure) {
+        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction, false);
+        operation.deliver();
+        co_return results;
     }
-    cancellation.finish();
-    release_slot(index);
-    transaction.on_failure_ = db_transaction_failure_action::lease_returned;
+    try {
+        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction, true);
+        co_await operation.recover(failure);
+    } catch (...) {
+        report_unhandled_failure("recovering failed transaction pipeline", std::current_exception());
+    }
     std::rethrow_exception(failure);
 }
 
@@ -1056,14 +1283,12 @@ task<db_transaction> db_pool<driver_type>::begin_transaction(operation_options o
 template <typename driver_type>
 template <bool commit>
 task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const operation_options& options) {
-    require_slot_index(index);
-    const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
-    std::optional<typename leases_type::cancellation_guard> cancellation;
+    db_write_set unused_committed;
+    db_transaction_statement statement(index, db_transaction_recovery::retire_lease, nullptr, unused_committed);
+    transaction_operation operation(*this, statement);
     std::exception_ptr failure;
     try {
-        cancellation.emplace(leases_, index, options.stop_token_);
-        enter_transaction_operation(index);
-        const auto command_timeout = timeout.constrained_by(config_.command_timeout_);
+        const auto& command_timeout = operation.start(options);
         if constexpr (commit && driver_type::driver == db_driver::postgresql) {
             (void)co_await driver_type::commit(*this, index, command_timeout);
         } else {
@@ -1074,18 +1299,14 @@ task<void> db_pool<driver_type>::finish_transaction(std::size_t index, const ope
     }
     if (failure != nullptr) {
         try {
-            co_await retire_failed_transaction_slot(index, timeout, failure);
+            co_await operation.recover(failure);
         } catch (...) {
             close_slot(index);
+            operation.release();
         }
-    }
-    if (cancellation) {
-        cancellation->finish();
-    }
-    release_slot(index);
-    if (failure != nullptr) {
         std::rethrow_exception(failure);
     }
+    operation.release();
 }
 
 template <typename driver_type>

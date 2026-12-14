@@ -49,7 +49,9 @@ http_stream_request_head_event::http_stream_request_head_event(http_stream_reque
     has_host_(std::exchange(other.has_host_, false)),
     has_path_(std::exchange(other.has_path_, false)),
     has_protocol_(std::exchange(other.has_protocol_, false)),
+    known_method_(std::exchange(other.known_method_, http_known_method::unknown)),
     has_cookie_(std::exchange(other.has_cookie_, false)),
+    synthesize_host_(std::exchange(other.synthesize_host_, false)),
     standard_connect_(std::exchange(other.standard_connect_, false)),
     early_data_(std::exchange(other.early_data_, false)) {}
 
@@ -75,16 +77,19 @@ http_request http_stream_request_head_event::build_request(borrowed_text body) c
         .version_ = protocol_version_,
         .target_form_ = protocol_version_ == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2,
         .method_ = slice(method_),
+        .known_method_ = known_method_,
         .scheme_ = slice(scheme_),
         .authority_fields_ = {
             .authority_ = has_authority_ ? std::optional(slice(authority_)) : std::nullopt,
             .host_ = has_host_ ? std::optional(slice(host_)) : std::nullopt,
         },
+        .prevalidated_synthesized_host_ = synthesize_host_ ? std::optional(slice(authority_)) : std::nullopt,
         .path_ = slice(path_),
         .protocol_ = slice(protocol_),
         .cookie_ = has_cookie_ ? slice(cookie_) : std::string_view{},
         .body_ = body.view(),
         .regular_header_count_ = headers_.size(),
+        .host_decision_precomputed_ = true,
         .has_path_ = has_path_,
         .has_cookie_ = has_cookie_,
         .standard_connect_ = standard_connect_,
@@ -148,6 +153,7 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
     event.authority_ = append_slice(authority);
     event.path_ = append_slice(request.target_);
     event.cookie_ = append_slice(cookie_value);
+    event.known_method_ = classify_http_method(request.method_);
     event.has_method_ = true;
     event.has_scheme_ = true;
     event.has_authority_ = true;
@@ -178,6 +184,7 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
             .kind_ = kind,
         });
     }
+    event.synthesize_host_ = !event.has_host_ && !authority.empty() && (is_http_request_scheme(request.scheme_) || is_valid_host_header(authority));
     return event;
 }
 
@@ -222,6 +229,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             }
             event_.has_method_ = true;
             known_method_ = classify_http_method(value);
+            event_.known_method_ = known_method_;
             record_pseudo(http2_request_pseudo_header::method);
             return true;
         }
@@ -293,6 +301,11 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
         case http_field_kind::content_length:
             if (content_length_.parse_field(value) != http_content_length_parse_status::ok) {
                 return false;
+            }
+            break;
+        case http_field_kind::other:
+            if (name == "priority") {
+                saw_priority_field_ = true;
             }
             break;
         default:
@@ -393,13 +406,11 @@ bool binary_request_head_decoder::finalize(const completion_options& options, ht
     }
 
     // append_storage_text may grow storage_ and invalidate prior string_views into it.
+    // For http(s), is_valid_binary_request_authority already verified Host syntax.
     const auto post_scheme = event_.slice(event_.scheme_);
     const auto post_authority = event_.slice(event_.authority_);
-    const auto synthesized_host = synthesized_binary_request_host(post_scheme, {
-                                                                                   .authority_ = event_.has_authority_ ? std::optional(post_authority) : std::nullopt,
-                                                                                   .host_ = event_.has_host_ ? std::optional(event_.slice(event_.host_)) : std::nullopt,
-                                                                               });
-    if (event_.headers_.size() + static_cast<std::size_t>(synthesized_host.has_value()) + static_cast<std::size_t>(event_.has_cookie_) > max_http_header_fields) {
+    event_.synthesize_host_ = !event_.has_host_ && event_.has_authority_ && (is_http_request_scheme(post_scheme) || is_valid_host_header(post_authority));
+    if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(event_.has_cookie_) > max_http_header_fields) {
         return false;
     }
 

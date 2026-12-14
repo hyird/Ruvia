@@ -22,8 +22,9 @@ namespace ruvia::detail {
 
 // Shared outbound binary field-section builder for HTTP/2 (nghttp2_nv) and
 // HTTP/3 (nghttp3_nv). Already-lowercase names and caller-owned values are
-// borrowed. A null name or value marks bytes appended to owned_ in field
-// order. Resolve those pointers only when the buffer can no longer grow.
+// borrowed. Owned lowercase names and formatted values stage explicit byte
+// offsets into owned_ and materialize final nv_type pointers right before
+// submission without null-pointer sentinels.
 template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t default_flag = 0>
 class http_binary_field_section final {
 public:
@@ -59,6 +60,11 @@ public:
         } else {
             nv_.clear();
         }
+        if (patches_.capacity() > http_retained_string_bytes / sizeof(owned_patch)) {
+            patches_ = std::vector<owned_patch>();
+        } else {
+            patches_.clear();
+        }
     }
 
     void reserve(std::size_t fields) {
@@ -86,25 +92,36 @@ public:
     }
 
     void add_owned_value(std::string_view name, std::string_view value, bool sensitive) {
-        add(name, value, sensitive);
+        const std::size_t field_index = nv_.size();
+        add(name, {}, sensitive);
+        nv_.back().valuelen = value.size();
         if (!value.empty()) {
-            reserve_geometric(owned_, owned_.size() + value.size());
+            const std::size_t offset = owned_.size();
+            reserve_geometric(owned_, offset + value.size());
+            reserve_geometric(patches_, patches_.size() + 1);
             owned_.append(value);
-            nv_.back().value = nullptr;
+            patches_.push_back({.field_index_ = field_index, .offset_ = offset, .is_value_ = true});
         }
     }
 
     // Binary HTTP field names are lowercase on the wire (RFC 9113 §8.2.1, RFC 9114 §4.2).
     void add_lowercase(std::string_view name, std::string_view value) {
-        const auto offset = owned_.size();
-        const auto lower = http_lower_header_name(name, [this, offset](std::size_t size) {
+        const std::size_t field_index = nv_.size();
+        const std::size_t offset = owned_.size();
+        bool owned_name = false;
+        const auto lower = http_lower_header_name(name, [this, offset, &owned_name](std::size_t size) {
+            owned_name = true;
             reserve_geometric(owned_, offset + size);
             owned_.resize(offset + size);
             return owned_.data() + offset;
         });
-        add(lower, value);
-        if (lower.data() != name.data()) {
-            nv_.back().name = nullptr;
+        if (owned_name) {
+            reserve_geometric(patches_, patches_.size() + 1);
+            add({}, value, http_field_never_indexed(lower));
+            nv_.back().namelen = name.size();
+            patches_.push_back({.field_index_ = field_index, .offset_ = offset, .is_value_ = false});
+        } else {
+            add(lower, value);
         }
     }
 
@@ -160,19 +177,17 @@ public:
         });
     }
 
-    // Finalize once, immediately before submission. Already-lowercase,
-    // entirely borrowed sections need no second pass.
+    // Materialize staged offsets into owned_ immediately before submission.
+    // Already-lowercase, entirely borrowed sections need no second pass.
     [[nodiscard]] std::span<const nv_type> nv() noexcept {
-        if (!owned_.empty()) {
-            auto* cursor = owned_.data();
-            for (auto& field : nv_) {
-                if (field.name == nullptr) {
-                    field.name = reinterpret_cast<std::uint8_t*>(cursor);
-                    cursor += field.namelen;
-                }
-                if (field.value == nullptr) {
-                    field.value = reinterpret_cast<std::uint8_t*>(cursor);
-                    cursor += field.valuelen;
+        if (!patches_.empty()) {
+            auto* const base = reinterpret_cast<std::uint8_t*>(owned_.data());
+            for (const auto& patch : patches_) {
+                auto& field = nv_[patch.field_index_];
+                if (patch.is_value_) {
+                    field.value = base + patch.offset_;
+                } else {
+                    field.name = base + patch.offset_;
                 }
             }
         }
@@ -180,8 +195,13 @@ public:
     }
 
 private:
-    // The native descriptors use mutable pointers even for copied input.
-    // An empty borrowed view must not be mistaken for an owned field.
+    struct owned_patch final {
+        std::size_t field_index_{0};
+        std::size_t offset_{0};
+        bool is_value_{false};
+    };
+
+    // The native descriptors use mutable non-null pointers even for empty views.
     [[nodiscard]] static std::uint8_t* native_bytes(std::string_view text) noexcept {
         return reinterpret_cast<std::uint8_t*>(const_cast<char*>(text.empty() ? "" : text.data()));
     }
@@ -207,6 +227,7 @@ private:
 
     std::string owned_;
     std::vector<nv_type> nv_;
+    std::vector<owned_patch> patches_;
 };
 
 }  // namespace ruvia::detail

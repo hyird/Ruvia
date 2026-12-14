@@ -18,6 +18,7 @@
 #include <asio/cancellation_signal.hpp>
 
 #include "connection_scanner.h"
+#include "duplex_byte_lane.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/http_io_buffer.h"
@@ -158,22 +159,17 @@ public:
     websocket_state(const worker_ref& worker, websocket_session_core& core) :
         worker_(worker),
         core_(core),
-        operation_scope_(worker_) {}
+        lane_(worker_) {}
     websocket_state(const websocket_state&) = delete;
     websocket_state& operator=(const websocket_state&) = delete;
     ~websocket_state() {
-        if (operation_scope_.has_pending_operations() && !worker_.is_current()) {
+        if (lane_.scope().has_pending_operations() && !worker_.is_current()) {
             std::terminate();
         }
     }
 
     void require_active() const {
-        if (!worker_.is_current()) {
-            std::terminate();
-        }
-        if (!operation_scope_.active()) {
-            throw std::logic_error("websocket lifetime has expired");
-        }
+        lane_.require_active("websocket lifetime has expired");
     }
     [[nodiscard]] task<std::optional<websocket_message>> read(operation_options) &;
     task<void> send(websocket_message&&, websocket_send_options, operation_options) &;
@@ -192,10 +188,8 @@ public:
     [[nodiscard]] std::uint64_t bytes_sent() const noexcept;
 
     const worker_ref worker_;
-    // The session retires the scope before it destroys the core.
+    // The session retires the lane scope before it destroys the core.
     websocket_session_core& core_;
-    bool read_active_{false};
-    bool write_active_{false};
     bool message_send_active_{false};
     bool fragmented_message_active_{false};
     std::uint64_t fragmented_message_sequence_{0};
@@ -203,7 +197,7 @@ public:
     std::optional<timeout_duration> read_timeout_;
     std::shared_ptr<void> owner_;
     void (*retire_)(void*) noexcept {nullptr};
-    operation_scope operation_scope_;
+    duplex_byte_lane lane_;
 };
 
 // Non-template RFC 6455 session state machine compiled once in
@@ -233,7 +227,7 @@ public:
     // A cancelled or timed-out read ends only its own wait: buffered input,
     // the read lane and the session stay intact for the next read.
     // Facade reads also claim the lane that protects borrowed message bytes.
-    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options options = {}, bool* facade_read_lane = nullptr);
+    [[nodiscard]] task<std::optional<websocket_message>> read(operation_options options = {}, duplex_byte_lane* facade_lane = nullptr);
     // A cancelled or timed-out output operation aborts the session, since a
     // partly written frame cannot be withdrawn.
     [[nodiscard]] task<void> write(websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent, operation_options options);

@@ -2093,11 +2093,15 @@ private:
 };
 
 namespace detail {
+struct db_executor_access;
 struct db_pipeline_command final {
     std::string sql_{};
     std::vector<db_value> params_{};
     bool returns_rows_{false};
     db_statement_policy policy_{db_statement_policy::cached};
+    std::vector<std::string> precomputed_write_tags_{};
+    bool has_precomputed_write_effects_{false};
+    bool precomputed_wildcard_write_{false};
 };
 }  // namespace detail
 
@@ -2620,6 +2624,7 @@ private:
             }
         }
     }
+    friend struct detail::db_executor_access;
     friend class detail::db_registry;
     friend class db_command_set<db_executor>;
     friend class db_pipeline;
@@ -2945,6 +2950,7 @@ public:
     const worker_ref& worker() const&& = delete;
 
 private:
+    friend struct detail::db_executor_access;
     std::shared_ptr<detail::db_client_state> state_;
 };
 

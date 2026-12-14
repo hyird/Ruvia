@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,67 +24,6 @@
 #include "ruvia/http_request.h"
 
 namespace ruvia {
-
-// Owns only newly staged descriptors, never copies the existing header block.
-// Staging and reservation may throw and leave the block unchanged; publication
-// transfers every descriptor without allocation; unwinding releases the rest.
-class http_response_headers::descriptor_stage final {
-public:
-    explicit descriptor_stage(http_response_headers& owner_value) noexcept :
-        owner_(owner_value) {}
-    descriptor_stage(const descriptor_stage&) = delete;
-    descriptor_stage& operator=(const descriptor_stage&) = delete;
-
-    ~descriptor_stage() noexcept {
-        for (std::size_t slot = 0; slot < count_; ++slot) {
-            owner_.release_header(prepared_[slot]);
-        }
-    }
-
-    // Each staged field must be a distinct known header.
-    void stage(std::string_view name, std::string_view value, std::uint32_t known_bit) {
-        prepared_[count_] = owner_.make_header(name, value, known_bit);
-        ++count_;
-    }
-
-    void stage_weak_etag(std::string_view strong_etag) {
-        auto prepared = owner_.make_uninitialized_header("ETag", strong_etag.size() + 2U, detail::response_header_etag);
-        auto* const out = detail::http_response_header_access::value_begin(prepared);
-        out[0] = 'W';
-        out[1] = '/';
-        std::memcpy(out + 2, strong_etag.data(), strong_etag.size());
-        prepared_[count_++] = prepared;
-    }
-
-    // Every known field to be removed frees at least one slot if present.
-    // Staged fields survive the removal or are appended into the reserved table.
-    void reserve_after_removal(std::uint32_t removed_bits) {
-        std::uint32_t staged_bits = 0;
-        for (std::size_t slot = 0; slot < count_; ++slot) {
-            staged_bits |= detail::http_response_header_access::known_bit(prepared_[slot]);
-        }
-        const auto removed_count = static_cast<std::size_t>(std::popcount(owner_.known_header_bits_ & removed_bits));
-        const auto retained_bits = owner_.known_header_bits_ & ~removed_bits;
-        const auto added_count = static_cast<std::size_t>(std::popcount(staged_bits & ~retained_bits));
-        owner_.reserve(owner_.size() - removed_count + added_count);
-    }
-
-    // Replace each field in place, collapsing earlier appended lines, or append it.
-    void publish() noexcept {
-        for (std::size_t slot = 0; slot < count_; ++slot) {
-            // The prepared header table has room for each staged field.
-            owner_.publish_header(prepared_[slot]);
-        }
-        count_ = 0;
-    }
-
-private:
-    static constexpr std::size_t capacity = 3;
-
-    http_response_headers& owner_;
-    std::array<http_response_header, capacity> prepared_{};
-    std::size_t count_{0};
-};
 
 std::string_view http_response::body() const& noexcept {
     return body_.bytes();
@@ -272,49 +210,12 @@ void http_response::replace_body_with_content_encoding(std::string&& value, std:
 }
 
 void http_response::apply_encoded_representation(std::string_view content_encoding, std::string* body) {
-    detail::validate_response_header_storage_size(std::string_view("Content-Encoding").size(), content_encoding.size());
-    // Coding-list parsing permits field-line OWS; publish normalized field
-    // content so the same response can be emitted by HTTP/1 and HTTP/2.
-    content_encoding = http_trim_ows(content_encoding);
-    detail::response_field_state fields;
-    if (detail::validate_response_field(detail::http_field_kind::content_encoding, content_encoding, fields) != detail::response_field_status::ok) {
-        throw std::invalid_argument("invalid HTTP Content-Encoding header");
-    }
-    // RFC 9110 §8.8.3: the coded representation is not byte-identical to the
-    // identity one, so a strong validator becomes weak. A value that is not an
-    // entity-tag cannot be weakened unambiguously and is dropped (nginx gzip
-    // filter, Pingora weaken_or_clear_etag).
-    const auto current_etag = detail::http_response_header_state_access::known_header_value(headers_, detail::response_header_etag);
-    const bool etag_well_formed = is_valid_http_entity_tag(current_etag);
-    http_response_headers::descriptor_stage update(headers_);
-    update.stage("Content-Encoding", content_encoding, detail::response_header_content_encoding);
-    if (etag_well_formed && !detail::http_is_weak_etag(current_etag)) {
-        update.stage_weak_etag(current_etag);
-    }
-    std::array<char, max_decimal_size> length_digits;
-    if (body != nullptr) {
-        update.stage("Content-Length", format_decimal(length_digits, body->size()), detail::response_header_content_length);
-    }
-    // Byte ranges of the identity representation do not address the coded
-    // one, and the framework never serves ranges of a body it encoded
-    // (RFC 9110 §14.3).
-    auto removed_bits = detail::response_header_accept_ranges;
-    if (body == nullptr) {
-        removed_bits |= detail::response_header_content_length;
-    }
-    if (!etag_well_formed) {
-        removed_bits |= detail::response_header_etag;
-    }
-    update.reserve_after_removal(removed_bits);
-    // Every descriptor and table slot exists before the body changes. set_owned
-    // has a strong failure guarantee; everything after it is no-throw publication.
+    headers_.apply_content_encoding_headers(content_encoding, body != nullptr ? std::optional<std::size_t>{body->size()} : std::nullopt);
     if (body != nullptr) {
         body_.set_owned(std::move(*body));
     } else if (body_.size() == 0 && !body_.file_representation()) {
         mark_head_metadata_only();
     }
-    (void)headers_.remove_known_headers(removed_bits);
-    update.publish();
 }
 
 void http_response::file_body(http_native_path_string file, http_file_slice slice, http_response_file_identity identity, http_response_file_descriptor opened) {

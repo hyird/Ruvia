@@ -37,6 +37,8 @@ class db_query_storage;
 struct db_query_node;
 enum class db_node_kind : std::uint8_t;
 class db_query_compiler;
+struct db_compiled_plan;
+struct db_query_snapshot_options;
 class db_relation_plan;
 struct db_query_plan;
 struct qualified_expression_importer;
@@ -1217,6 +1219,7 @@ public:
 
 private:
     friend class db_query;
+    friend class detail::db_query_compiler;
     template <typename>
     friend class db_command_set;
     friend struct detail::db_query_plan;
@@ -1699,6 +1702,7 @@ private:
     using storage_owner_type = std::unique_ptr<detail::db_query_storage>;
     explicit db_query(storage_owner_type storage) noexcept;
     [[nodiscard]] static storage_owner_type copy_storage(const detail::db_query_storage& source);
+    [[nodiscard]] db_query snapshot(const detail::db_query_snapshot_options& options) const;
     [[nodiscard]] detail::db_query_storage& storage();
     [[nodiscard]] const detail::db_query_storage& storage() const;
     [[nodiscard]] std::size_t require_expression(db_expression expression) const;
@@ -1706,7 +1710,7 @@ private:
     db_query& combine_clause_predicate(std::size_t& clause, detail::db_binary_op op, const db_expr& predicate);
     // Every expression builder constructs exactly its own node kind and
     // appends it here; the returned handle addresses the appended node.
-    [[nodiscard]] detail::db_query_node make_node(detail::db_node_kind kind, std::span<const db_expression> args = {}) const;
+    [[nodiscard]] detail::db_query_node make_node(detail::db_node_kind kind, std::span<const db_expression> args = {});
     db_expression push_node(detail::db_query_node&& node);
     // Callers prepare clause metadata and reserve every publication slot first.
     [[nodiscard]] db_query adopt(db_query&& query) const;

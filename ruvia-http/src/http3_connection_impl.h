@@ -10,8 +10,8 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nghttp3/nghttp3.h>
@@ -22,6 +22,7 @@
 #include "http_c_library_memory.h"
 #include "http_received_data_target.h"
 #include "http_response_framing.h"
+#include "indexed_stream_table.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http_connection_advertisement.h"
@@ -107,79 +108,108 @@ public:
 
         outbound_bytes bytes_;
         std::size_t acknowledged_{0};
-        bool provided_{false};
     };
 
-    // One inline slot covers the common single-chunk buffered response with
-    // zero heap allocation; additional chunks spill to std::deque without
-    // relocating already-provided chunks (nghttp3 retains pointers into them
-    // until acked_stream_data_callback).
+    // Dual-cursor address-stable body queue: one inline slot covers the common
+    // single-chunk buffered response with zero heap allocation; additional
+    // chunks spill to std::deque without relocating already-provided chunks
+    // (nghttp3 retains pointers into them until acked_stream_data_callback).
+    // provide_cursor_ and ack_cursor_ advance independently in O(1) so read
+    // callbacks never re-walk already-provided unacknowledged chunks.
     class body_chunk_queue final {
     public:
         [[nodiscard]] bool empty() const noexcept {
-            return !head_.has_value() && (!tail_.has_value() || tail_->empty());
+            return ack_cursor_ == write_cursor_;
         }
 
-        [[nodiscard]] body_chunk& front() noexcept {
-            return head_.has_value() ? *head_ : tail_->front();
+        [[nodiscard]] bool has_unprovided() const noexcept {
+            return provide_cursor_ < write_cursor_;
         }
 
-        [[nodiscard]] body_chunk& back() noexcept {
-            return (tail_.has_value() && !tail_->empty()) ? tail_->back() : *head_;
+        [[nodiscard]] bool front_is_provided() const noexcept {
+            return ack_cursor_ < provide_cursor_;
+        }
+
+        [[nodiscard]] body_chunk& front_unacked() noexcept {
+            return chunk_at(ack_cursor_);
+        }
+
+        [[nodiscard]] body_chunk& next_to_provide() noexcept {
+            return chunk_at(provide_cursor_);
+        }
+
+        [[nodiscard]] body_chunk& back_unprovided() noexcept {
+            return chunk_at(write_cursor_ - 1);
         }
 
         template <typename... args_type>
         void emplace_back(args_type&&... args) {
-            if (!head_.has_value() && (!tail_.has_value() || tail_->empty())) {
-                head_.emplace(std::forward<args_type>(args)...);
+            if (ack_cursor_ == write_cursor_) {
+                inline_chunk_.emplace(std::forward<args_type>(args)...);
+                write_cursor_ = 1;
                 return;
             }
-            if (!tail_.has_value()) {
-                tail_.emplace();
+            if (!overflow_.has_value()) {
+                overflow_.emplace();
             }
-            tail_->emplace_back(std::forward<args_type>(args)...);
+            overflow_->emplace_back(std::forward<args_type>(args)...);
+            ++write_cursor_;
         }
 
-        void pop_front() noexcept {
-            if (head_.has_value()) {
-                head_.reset();
-            } else if (tail_.has_value() && !tail_->empty()) {
-                tail_->pop_front();
-            }
+        void advance_provide_cursor() noexcept {
+            ++provide_cursor_;
         }
 
-        void pop_back() noexcept {
-            if (tail_.has_value() && !tail_->empty()) {
-                tail_->pop_back();
+        void advance_ack_cursor() noexcept {
+            if (ack_cursor_ == 0) {
+                inline_chunk_.reset();
             } else {
-                head_.reset();
+                overflow_->pop_front();
+                ++overflow_base_;
+            }
+            ++ack_cursor_;
+            if (ack_cursor_ == write_cursor_) {
+                reset_cursors();
+            }
+        }
+
+        void pop_unprovided_back() noexcept {
+            --write_cursor_;
+            if (write_cursor_ == 0) {
+                inline_chunk_.reset();
+            } else {
+                overflow_->pop_back();
+            }
+            if (ack_cursor_ == write_cursor_) {
+                reset_cursors();
             }
         }
 
         void discard_unprovided(std::size_t& pending_bytes) noexcept {
-            while (!empty() && !back().provided_) {
-                pending_bytes -= back().bytes_.size();
-                pop_back();
-            }
-        }
-
-        template <typename fn_type>
-        void for_each(fn_type&& fn) {
-            if (head_.has_value() && !fn(*head_)) {
-                return;
-            }
-            if (tail_.has_value()) {
-                for (auto& chunk : *tail_) {
-                    if (!fn(chunk)) {
-                        return;
-                    }
-                }
+            while (provide_cursor_ < write_cursor_) {
+                pending_bytes -= back_unprovided().bytes_.size();
+                pop_unprovided_back();
             }
         }
 
     private:
-        std::optional<body_chunk> head_;
-        std::optional<std::deque<body_chunk>> tail_;
+        [[nodiscard]] body_chunk& chunk_at(std::size_t cursor) noexcept {
+            return cursor == 0 ? *inline_chunk_ : (*overflow_)[cursor - overflow_base_];
+        }
+
+        void reset_cursors() noexcept {
+            ack_cursor_ = 0;
+            provide_cursor_ = 0;
+            write_cursor_ = 0;
+            overflow_base_ = 1;
+        }
+
+        std::optional<body_chunk> inline_chunk_;
+        std::optional<std::deque<body_chunk>> overflow_;
+        std::size_t ack_cursor_{0};
+        std::size_t provide_cursor_{0};
+        std::size_t write_cursor_{0};
+        std::size_t overflow_base_{1};
     };
 
     enum class send_phase : std::uint8_t {
@@ -195,52 +225,56 @@ public:
         bool fin_committed_{false};
     };
 
+    struct trailer_section_decoder final {
+        http_field_block fields_;
+        http_field_section_budget budget_{http_trailer_section_budget()};
+    };
+
+    // Transient field-section decoding storage kept out of resident stream_state
+    // so established streams do not retain cold decoder buffers.
+    struct active_header_block final {
+        using decoder_variant = std::variant<std::monostate, detail::binary_request_head_decoder, detail::binary_response_head_decoder, trailer_section_decoder>;
+
+        decoder_variant decoder_;
+        bool inline_slot_{false};
+    };
+
     struct stream_state final {
         stream_state() noexcept :
             building_header_size_(0) {}
 
         body_chunk_queue body_;
-        // The section being decoded; server requests pack straight into event arena.
-        std::optional<detail::binary_request_head_decoder> building_request_;
-        std::optional<http_field_block> building_fields_;
+        active_header_block* building_header_{nullptr};
         std::size_t building_field_count_{0};
-        std::optional<http_received_status> building_status_;
-        detail::http_content_length_state building_content_length_;
-        http_response_content_semantics building_response_semantics_{http_response_content_semantics::with_content};
-        bool building_saw_regular_header_{false};
-        bool building_section_observed_{false};
-        http_field_section_budget building_trailer_budget_{http_trailer_section_budget()};
-        // The received trailer section, published with the message end.
-        http_field_block received_trailers_;
         detail::binary_field_section_size building_header_size_;
+        // The received trailer section and its charged budget, published with message_end.
+        http_field_block received_trailers_;
+        http_field_section_budget received_trailer_budget_{http_trailer_section_budget()};
         // Submitted DATA payload not yet acknowledged by the peer.
         std::size_t pending_bytes_{0};
         send_progress progress_;
-        bool body_unprovided_{false};
-        bool bare_fin_offered_{false};
         detail::http_local_content_state local_content_;
-        detail::http_local_content_state remote_content_;
+        detail::http_remote_content_state remote_content_;
         http_known_method request_method_{http_known_method::unknown};
         send_phase send_phase_{send_phase::head_pending};
+        detail::http_request_continue_gate request_continue_gate_;
+        std::optional<http_stream_close_source> abort_source_;
+        std::optional<http3_error_code> local_abort_error_;
+        bool bare_fin_offered_{false};
+        bool building_section_observed_{false};
         bool building_trailers_{false};
         bool received_head_{false};
         bool received_informational_head_{false};
         bool read_finished_{false};
-        detail::http_request_continue_gate request_continue_gate_;
         bool tunnel_active_{false};
         // Server: the decoded WebSocket request head did not carry FIN.
         bool websocket_bootstrap_{false};
-        // Client: the final response carries no content semantics (a HEAD
-        // response, 204 or 304).
-        bool metadata_only_{false};
         // Client: a non-HEAD 205 response whose framed DATA is consumed and discarded.
         bool discard_content_{false};
         bool early_data_{false};
         bool read_aborted_{false};
         bool write_aborted_{false};
         bool transport_write_blocked_{false};
-        std::optional<http_stream_close_source> abort_source_;
-        std::optional<http3_error_code> local_abort_error_;
         // Client: reported as http_stream_request_unprocessed_event; no later
         // event names the stream.
         bool unprocessed_{false};
@@ -271,108 +305,238 @@ public:
         }
     };
 
-    // Address-stable stream table: 8 inline slots avoid per-stream heap
-    // allocation for typical concurrency while keeping stream_state* pointers
-    // passed to nghttp3 stable until erase().
-    class stream_table final {
+    using stream_table = detail::indexed_stream_table<std::int64_t, stream_state>;
+
+    class bare_fin_tracker final {
     public:
-        [[nodiscard]] stream_state* find(std::int64_t stream_id) noexcept {
-            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
-                return &*inline_[idx];
-            }
-            const auto found = overflow_.find(stream_id);
-            return found == overflow_.end() ? nullptr : &found->second;
+        static constexpr std::size_t inline_capacity = 8;
+
+        [[nodiscard]] bool has_unblocked() const noexcept {
+            return unblocked_count_ != 0;
         }
 
-        [[nodiscard]] const stream_state* find(std::int64_t stream_id) const noexcept {
-            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
-                return &*inline_[idx];
+        void add(std::int64_t stream_id, bool blocked) {
+            if (!overflow_.empty()) {
+                detail::reserve_geometric(overflow_, overflow_.size() + 1);
+                overflow_.push_back(stream_id);
+            } else if (inline_size_ < inline_capacity) {
+                inline_[inline_size_++] = stream_id;
+            } else {
+                overflow_.reserve(inline_capacity * 2);
+                overflow_.assign(inline_.begin(), inline_.end());
+                overflow_.push_back(stream_id);
+                inline_size_ = 0;
             }
-            const auto found = overflow_.find(stream_id);
-            return found == overflow_.end() ? nullptr : &found->second;
+            if (!blocked) {
+                ++unblocked_count_;
+            }
         }
 
-        [[nodiscard]] bool contains(std::int64_t stream_id) const noexcept {
-            return find(stream_id) != nullptr;
-        }
-
-        [[nodiscard]] std::pair<stream_state*, bool> try_emplace(std::int64_t stream_id) {
-            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
-                return {&*inline_[idx], false};
+        void remove(std::int64_t stream_id, bool was_blocked) noexcept {
+            if (!was_blocked) {
+                --unblocked_count_;
             }
-            if (inline_active_mask_ == full_inline_mask) {
-                auto [position, inserted] = overflow_.try_emplace(stream_id);
-                if (inserted) {
-                    ++size_;
+            if (!overflow_.empty()) {
+                for (std::size_t i = 0; i < overflow_.size(); ++i) {
+                    if (overflow_[i] == stream_id) {
+                        overflow_.erase(overflow_.begin() + static_cast<std::ptrdiff_t>(i));
+                        return;
+                    }
                 }
-                return {&position->second, inserted};
+                return;
             }
-            // An unoccupied inline slot does not displace an existing stream.
-            if (const auto found = overflow_.find(stream_id); found != overflow_.end()) {
-                return {&found->second, false};
+            for (std::size_t i = 0; i < inline_size_; ++i) {
+                if (inline_[i] == stream_id) {
+                    for (std::size_t j = i + 1; j < inline_size_; ++j) {
+                        inline_[j - 1] = inline_[j];
+                    }
+                    --inline_size_;
+                    return;
+                }
             }
-            const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
-            inline_[idx].emplace();
-            inline_ids_[idx] = stream_id;
-            inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
-            ++size_;
-            return {&*inline_[idx], true};
         }
 
-        bool erase(std::int64_t stream_id) noexcept {
-            if (const auto idx = find_inline(stream_id); idx != inline_capacity) {
-                inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
-                inline_ids_[idx] = 0;
-                inline_[idx].reset();
-                --size_;
-                return true;
-            }
-            if (overflow_.erase(stream_id) != 0) {
-                --size_;
-                return true;
-            }
-            return false;
+        void on_blocked() noexcept {
+            --unblocked_count_;
         }
 
-        [[nodiscard]] bool empty() const noexcept {
-            return size_ == 0;
+        void on_unblocked() noexcept {
+            ++unblocked_count_;
         }
 
-        [[nodiscard]] std::size_t size() const noexcept {
-            return size_;
+        [[nodiscard]] std::span<const std::int64_t> stream_ids() const noexcept {
+            return !overflow_.empty()
+                ? std::span<const std::int64_t>(overflow_.data(), overflow_.size())
+                : std::span<const std::int64_t>(inline_.data(), inline_size_);
         }
 
-        template <typename fn_type>
-        void for_each(fn_type&& fn) {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                fn(inline_ids_[idx], *inline_[idx]);
+    private:
+        std::array<std::int64_t, inline_capacity> inline_{};
+        std::vector<std::int64_t> overflow_;
+        std::size_t inline_size_{0};
+        std::size_t unblocked_count_{0};
+    };
+
+    // Zero-allocation wire scanner extracting Prioritized Element IDs from
+    // RFC 9218 PRIORITY_UPDATE (0xf0700) frames on the peer's control stream.
+    class peer_control_priority_scanner final {
+    public:
+        void scan(std::int64_t stream_id, std::span<const std::byte> bytes, detail::http_multiplex_progress_tracker& progress) noexcept {
+            if (bytes.empty() || (stream_id & 3) != 2) {
+                return;
             }
-            for (auto& [stream_id, stream] : overflow_) {
-                fn(stream_id, stream);
+            if (control_stream_id_.has_value()) {
+                if (stream_id == *control_stream_id_) {
+                    scan_control_frames(bytes, progress);
+                }
+                return;
+            }
+            for (std::size_t i = 0; i < ignored_count_; ++i) {
+                if (ignored_streams_[i] == stream_id) {
+                    return;
+                }
+            }
+            uni_type_reader* reader = nullptr;
+            std::size_t reader_index = 0;
+            for (; reader_index < pending_count_; ++reader_index) {
+                if (pending_types_[reader_index].stream_id_ == stream_id) {
+                    reader = &pending_types_[reader_index];
+                    break;
+                }
+            }
+            if (reader == nullptr) {
+                if (pending_count_ >= pending_types_.size()) {
+                    return;
+                }
+                reader_index = pending_count_++;
+                pending_types_[reader_index] = {.stream_id_ = stream_id};
+                reader = &pending_types_[reader_index];
+            }
+            std::size_t offset = 0;
+            while (offset < bytes.size()) {
+                const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
+                if (reader->size_ == 0) {
+                    reader->size_ = static_cast<std::uint8_t>(1U << (byte >> 6));
+                    reader->value_ = byte & 0x3fU;
+                    reader->read_ = 1;
+                } else {
+                    reader->value_ = (reader->value_ << 8) | byte;
+                    ++reader->read_;
+                }
+                if (reader->read_ != reader->size_) {
+                    continue;
+                }
+                const std::uint64_t stream_type = reader->value_;
+                pending_types_[reader_index] = pending_types_[--pending_count_];
+                if (stream_type == 0) {
+                    control_stream_id_ = stream_id;
+                    pending_count_ = 0;
+                    ignored_count_ = 0;
+                    scan_control_frames(bytes.subspan(offset), progress);
+                } else if (ignored_count_ < ignored_streams_.size()) {
+                    ignored_streams_[ignored_count_++] = stream_id;
+                }
+                return;
+            }
+        }
+
+        void forget_stream(std::int64_t stream_id) noexcept {
+            if (control_stream_id_.has_value()) {
+                return;
+            }
+            for (std::size_t i = 0; i < pending_count_; ++i) {
+                if (pending_types_[i].stream_id_ == stream_id) {
+                    pending_types_[i] = pending_types_[--pending_count_];
+                    break;
+                }
+            }
+            for (std::size_t i = 0; i < ignored_count_; ++i) {
+                if (ignored_streams_[i] == stream_id) {
+                    ignored_streams_[i] = ignored_streams_[--ignored_count_];
+                    break;
+                }
             }
         }
 
     private:
-        static constexpr std::size_t inline_capacity = 8;
-        static constexpr auto full_inline_mask = (std::numeric_limits<std::uint8_t>::max)();
-        static_assert(inline_capacity == std::numeric_limits<std::uint8_t>::digits);
+        enum class frame_phase : std::uint8_t {
+            frame_type,
+            frame_length,
+            element_id,
+            skip_payload,
+        };
 
-        [[nodiscard]] std::size_t find_inline(std::int64_t stream_id) const noexcept {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if (inline_ids_[idx] == stream_id) {
-                    return idx;
+        struct uni_type_reader final {
+            std::int64_t stream_id_{-1};
+            std::uint8_t size_{0};
+            std::uint8_t read_{0};
+            std::uint64_t value_{0};
+        };
+
+        void scan_control_frames(std::span<const std::byte> bytes, detail::http_multiplex_progress_tracker& progress) noexcept {
+            std::size_t offset = 0;
+            while (offset < bytes.size()) {
+                if (phase_ == frame_phase::skip_payload) {
+                    const auto skipped = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size() - offset)));
+                    offset += skipped;
+                    remaining_ -= skipped;
+                    if (remaining_ == 0) {
+                        phase_ = frame_phase::frame_type;
+                    }
+                    continue;
+                }
+                const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
+                if (phase_ == frame_phase::element_id) {
+                    --remaining_;
+                }
+                if (varint_size_ == 0) {
+                    varint_size_ = static_cast<std::uint8_t>(1U << (byte >> 6));
+                    value_ = byte & 0x3fU;
+                    varint_read_ = 1;
+                } else {
+                    value_ = (value_ << 8) | byte;
+                    ++varint_read_;
+                }
+                if (varint_read_ != varint_size_) {
+                    if (phase_ == frame_phase::element_id && remaining_ == 0) {
+                        varint_size_ = 0;
+                        phase_ = frame_phase::frame_type;
+                    }
+                    continue;
+                }
+                varint_size_ = 0;
+                if (phase_ == frame_phase::frame_type) {
+                    type_ = value_;
+                    phase_ = frame_phase::frame_length;
+                } else if (phase_ == frame_phase::frame_length) {
+                    remaining_ = value_;
+                    if (remaining_ == 0) {
+                        phase_ = frame_phase::frame_type;
+                    } else if (type_ == static_cast<std::uint64_t>(http3_frame_type::priority_update_request)) {
+                        phase_ = frame_phase::element_id;
+                    } else {
+                        phase_ = frame_phase::skip_payload;
+                    }
+                } else {
+                    if ((value_ & 3U) == 0 && value_ <= detail::max_http3_stream_id) {
+                        progress.mark_stream(value_);
+                    }
+                    phase_ = remaining_ == 0 ? frame_phase::frame_type : frame_phase::skip_payload;
                 }
             }
-            return inline_capacity;
         }
 
-        std::array<std::int64_t, inline_capacity> inline_ids_{};
-        std::uint8_t inline_active_mask_{0};
-        std::array<std::optional<stream_state>, inline_capacity> inline_{};
-        std::unordered_map<std::int64_t, stream_state> overflow_;
-        std::size_t size_{0};
+        std::optional<std::int64_t> control_stream_id_;
+        std::array<uni_type_reader, 16> pending_types_{};
+        std::array<std::int64_t, 16> ignored_streams_{};
+        std::size_t pending_count_{0};
+        std::size_t ignored_count_{0};
+        frame_phase phase_{frame_phase::frame_type};
+        std::uint8_t varint_size_{0};
+        std::uint8_t varint_read_{0};
+        std::uint64_t value_{0};
+        std::uint64_t type_{0};
+        std::uint64_t remaining_{0};
     };
 
     struct conn_deleter final {
@@ -432,14 +596,14 @@ public:
             output_offer_.reset();
         }
     }
-    void forget_bare_fin(stream_state& stream) noexcept {
+    void forget_bare_fin(std::int64_t stream_id, stream_state& stream) noexcept {
         if (std::exchange(stream.bare_fin_offered_, false)) {
-            --pending_bare_fins_;
+            bare_fins_.remove(stream_id, stream.transport_write_blocked_);
         }
     }
     void abort_stream_write(std::int64_t stream_id, stream_state& stream) noexcept {
         discard_output_offer(stream_id);
-        forget_bare_fin(stream);
+        forget_bare_fin(stream_id, stream);
         stream.write_aborted_ = true;
         // QUIC can still own buffers published before the reset request.
         // Only discard DATA that has never been handed to nghttp3.
@@ -483,6 +647,7 @@ public:
         return streams_.find(stream_id);
     }
 
+    [[nodiscard]] active_header_block& acquire_header_block(stream_state& stream);
     void abandon_header_block(stream_state& stream) noexcept;
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
     void reset_drained_events(bool preserve_packet_events = false) noexcept;
@@ -497,7 +662,7 @@ public:
     void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
     void reject_received_message(std::int64_t stream_id, stream_state& stream);
     void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
-    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, http_field_block fields, std::optional<http_received_status> status, detail::http_content_length_state length, bool stream_ended);
+    [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
     void finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder decoder, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
@@ -591,7 +756,10 @@ public:
         bool fin_;
     };
     std::optional<output_offer> output_offer_;
-    std::size_t pending_bare_fins_{0};
+    bare_fin_tracker bare_fins_;
+    std::optional<active_header_block> inline_header_block_;
+    peer_control_priority_scanner priority_scanner_;
+    detail::http_multiplex_progress_tracker progress_;
     std::optional<std::int64_t> input_stream_id_;
     std::vector<std::int64_t> deferred_read_shutdowns_;
     detail::http3_control_extension_output control_output_;

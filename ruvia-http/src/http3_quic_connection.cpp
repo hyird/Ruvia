@@ -494,6 +494,7 @@ public:
         if (packet_input_) {
             replacement.begin_packet_input();
         }
+        replacement.impl_->progress_.mark_wake_all();
         http3_ = std::move(replacement);
         control_stream_count_ = 0;
         http3_started_ = false;

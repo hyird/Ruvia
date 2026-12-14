@@ -32,6 +32,21 @@ db_slot_socket::waitable_type& db_slot_socket::waitable() noexcept {
 
 bool db_slot_socket::readiness_awaiter::await_suspend(std::coroutine_handle<> continuation) noexcept {
     continuation_ = continuation;
+    if (is_single_db_socket_readiness(wanted_)) {
+        switch (wanted_) {
+            case db_socket_readiness::read:
+                start_single(waitable_type::wait_read);
+                return pending_ != 0;
+            case db_socket_readiness::write:
+                start_single(waitable_type::wait_write);
+                return pending_ != 0;
+            case db_socket_readiness::error:
+                start_single(waitable_type::wait_error);
+                return pending_ != 0;
+            case db_socket_readiness::none:
+                return false;
+        }
+    }
     try {
         // Count an operation only after Asio accepts it. If a later initiation
         // throws, cancel and stay suspended until the already-published
@@ -48,9 +63,31 @@ bool db_slot_socket::readiness_awaiter::await_suspend(std::coroutine_handle<> co
     } catch (...) {
         initiation_failure_ = std::current_exception();
         completed_ = true;
-        socket_.cancel();
+        if (pending_ != 0) {
+            socket_.cancel();
+        }
     }
     return pending_ != 0;
+}
+
+void db_slot_socket::readiness_awaiter::start_single(waitable_type::wait_type wait_type) noexcept {
+    try {
+        socket_.waitable().async_wait(wait_type, [this](std::error_code wait_error) noexcept {
+            complete_single(wait_error);
+        });
+        pending_ = 1;
+    } catch (...) {
+        initiation_failure_ = std::current_exception();
+    }
+}
+
+void db_slot_socket::readiness_awaiter::complete_single(std::error_code error) noexcept {
+    result_.error_ = error;
+    if (!error) {
+        result_.ready_ = wanted_;
+    }
+    pending_ = 0;
+    continuation_.resume();
 }
 
 void db_slot_socket::readiness_awaiter::start(waitable_type::wait_type wait_type, db_socket_readiness readiness) {

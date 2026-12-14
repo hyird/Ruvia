@@ -23,6 +23,7 @@
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http2_hpack.h"
+#include "ruvia/http_codec_memory.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 
@@ -3479,4 +3480,138 @@ TEST(Ruvia, http2_header_fragment_budget_yields_to_frame_size_and_frame_sequence
         EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::protocol_error);
     }
+}
+
+TEST(Ruvia, http2_escaped_received_data_credit_outlives_connection_and_codec_memory_without_uaf) {
+    std::optional<ruvia::http_received_data_credit> escaped_credit;
+    {
+        struct memory_probe final {
+            std::size_t live_bytes_{0};
+            bool alive_{true};
+            ~memory_probe() {
+                alive_ = false;
+            }
+            static void* alloc(std::size_t bytes, std::size_t alignment, void* ctx) {
+                auto& self = *static_cast<memory_probe*>(ctx);
+                if (!self.alive_) {
+                    std::terminate();
+                }
+                void* ptr = ::operator new(bytes, std::align_val_t{alignment});
+                self.live_bytes_ += bytes;
+                return ptr;
+            }
+            static void dealloc(void* ptr, std::size_t bytes, std::size_t alignment, void* ctx) noexcept {
+                auto& self = *static_cast<memory_probe*>(ctx);
+                if (!self.alive_) {
+                    std::terminate();
+                }
+                self.live_bytes_ -= bytes;
+                ::operator delete(ptr, bytes, std::align_val_t{alignment});
+            }
+        } probe;
+
+        {
+            ruvia::http_codec_memory codec_memory(4 * 1024 * 1024, {&probe, &memory_probe::alloc, &memory_probe::dealloc});
+            {
+                ruvia::test::output_relay relay;
+                auto client = ruvia::http2_connection::client({});
+                auto server = ruvia::http2_connection::server({.memory_ = &codec_memory});
+                EXPECT_GT(codec_memory.live_bytes(), 0U);
+                relay.transfer(client, server);
+                relay.transfer(server, client);
+                relay.transfer(client, server);
+
+                const std::array headers{ruvia::http_header_view{"content-type", "text/plain"}};
+                const auto stream_id = client.submit_request_head({
+                    .method_ = "POST",
+                    .scheme_ = "https",
+                    .authority_ = "example.test",
+                    .target_ = "/credit-escape",
+                    .headers_ = headers,
+                    .content_ = ruvia::http_request_content_plan::streaming(11),
+                });
+                ASSERT_TRUE(stream_id.has_value());
+                ASSERT_EQ(client.submit_data(*stream_id, "escaped-pay", ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+                relay.transfer(client, server);
+
+                while (auto event = server.next_event()) {
+                    if (auto* data = event->data()) {
+                        escaped_credit.emplace(std::move(*data).take_credit());
+                    }
+                }
+                ASSERT_TRUE(escaped_credit.has_value());
+                EXPECT_TRUE(escaped_credit->valid());
+            }
+            // Destroying http2_connection immediately destroys http2_engine and releases
+            // all native nghttp2 allocations even while escaped_credit remains live.
+            EXPECT_EQ(codec_memory.live_bytes(), 0U);
+            EXPECT_EQ(probe.live_bytes_, 0U);
+        }
+    }
+    // Both http2_connection and http_codec_memory (and its callback context) are gone.
+    ASSERT_TRUE(escaped_credit.has_value());
+    EXPECT_TRUE(escaped_credit->valid());
+    escaped_credit.reset();
+}
+
+TEST(Ruvia, http2_multiplex_progress_and_validated_trailers_fast_paths) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({});
+    auto server = ruvia::http2_connection::server({});
+    relay.transfer(client, server);
+    // Initial client preface + SETTINGS marks connection-wide wake_all on server.
+    EXPECT_TRUE(ruvia::detail::http_multiplex_progress_access::wake_all(server));
+    ruvia::detail::http_multiplex_progress_access::clear(server);
+    EXPECT_FALSE(ruvia::detail::http_multiplex_progress_access::wake_all(server));
+    EXPECT_TRUE(ruvia::detail::http_multiplex_progress_access::dirty_streams(server).empty());
+
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    const std::array headers{ruvia::http_header_view{"content-type", "text/plain"}};
+    const auto stream_id = client.submit_request_head({
+        .method_ = "POST",
+        .scheme_ = "https",
+        .authority_ = "example.test",
+        .target_ = "/progress",
+        .headers_ = headers,
+        .content_ = ruvia::http_request_content_plan::streaming(),
+    });
+    ASSERT_TRUE(stream_id.has_value());
+    relay.transfer(client, server);
+    while (server.next_event().has_value()) {
+    }
+    ruvia::detail::http_multiplex_progress_access::clear(server);
+
+    // Stream-specific WINDOW_UPDATE marks only that stream dirty.
+    std::string window_wire;
+    const std::array<char, 4> increment{0, 0, 0x04, 0};
+    append_frame(window_wire, ruvia::http2_frame_type::window_update, 0, *stream_id, std::string_view(increment.data(), increment.size()));
+    ASSERT_EQ(server.feed(window_wire), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(ruvia::detail::http_multiplex_progress_access::wake_all(server));
+    const auto dirty = ruvia::detail::http_multiplex_progress_access::dirty_streams(server);
+    ASSERT_EQ(dirty.size(), 1U);
+    EXPECT_EQ(dirty.front(), *stream_id);
+
+    // Validated trailers fast path preserves retained fields and charged trailer budget.
+    std::string trailer_block;
+    ruvia::hpack_encoder::encode_header(trailer_block, "x-checksum", "abc123");
+    ruvia::hpack_encoder::encode_header(trailer_block, "content-length", "0");
+    std::string trailer_wire;
+    append_frame(trailer_wire, ruvia::http2_frame_type::headers, 0x5, *stream_id, trailer_block);
+    ASSERT_EQ(server.feed(trailer_wire), ruvia::http2_feed_status::accepted);
+
+    bool adopted = false;
+    while (auto event = server.next_event()) {
+        if (auto* end = event->message_end()) {
+            ruvia::http_request_trailers trailers;
+            const auto& budget = ruvia::detail::http_stream_event_access::trailer_budget(*end);
+            EXPECT_GT(budget.bytes(), ruvia::http_trailer_section_budget().bytes());
+            EXPECT_EQ(ruvia::detail::http_validated_trailers_access::adopt_validated(trailers, std::move(*end).take_trailers(), budget), ruvia::http_request_trailer_status::accepted);
+            EXPECT_EQ(trailers.field("x-checksum"), std::optional<std::string_view>{"abc123"});
+            EXPECT_FALSE(trailers.field("content-length").has_value());
+            adopted = true;
+        }
+    }
+    EXPECT_TRUE(adopted);
 }

@@ -556,7 +556,14 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read_chunked
             co_return output->bytes();
         }
         if (result_value.holds<http1_body_trailers>()) {
-            if (trailers_.append_received(body_decoder_.extract_trailers()) != http_request_trailer_status::accepted) {
+            auto extracted = body_decoder_.extract_trailers();
+            auto budget = http_trailer_section_budget();
+            for (const auto field : extracted) {
+                if (!budget.add_field(field.name(), field.value())) {
+                    throw std::logic_error("HTTP/1 decoder published invalid request trailers");
+                }
+            }
+            if (http_validated_trailers_access::adopt_validated(trailers_, std::move(extracted), budget) != http_request_trailer_status::accepted) {
                 throw std::logic_error("HTTP/1 decoder published invalid request trailers");
             }
             continue;

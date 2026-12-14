@@ -136,6 +136,9 @@ void worker_group::request_stop() noexcept {
     bool dispatch = false;
     {
         const std::lock_guard lock(mutex_);
+        if (stopping_ && !stop_dispatching_) {
+            return;
+        }
         if (!stopping_) {
             stopping_ = true;
             stop_dispatching_ = true;

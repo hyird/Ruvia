@@ -350,15 +350,15 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     return error == asio::error::eof || scanner_entry.close_requested() ? http_connection_close::notify : http_connection_close::abort;
 }
 
-[[nodiscard]] http1_route_dispatch make_http1_route_dispatch(http1_connection_session& session, const http1_server_request_parser& parsed_value, http_request_admission& admission, const route_table& routes_value, const http_server_options& options, http_response& response, bool request_pipelined) {
+[[nodiscard]] http1_route_dispatch make_http1_route_dispatch(http1_connection_session& session, const http1_server_request_parser& parsed_value, const context_services& services, const http_response_tail& tail, const route_table& routes_value, const http_server_options& options, http_response& response, bool request_pipelined) {
     return http1_route_dispatch{
         .stream_ = session.stream_,
         .scanner_entry_ = session.scanner_entry_,
         .parsed_ = parsed_value,
-        .response_coding_ = *admission.tail().coding_policy().selection(),
-        .cors_ = admission.tail().cors(options),
+        .response_coding_ = *tail.coding_policy().selection(),
+        .cors_ = tail.cors(options),
         .routes_ = routes_value,
-        .base_route_services_ = admission.services(),
+        .base_route_services_ = services,
         .options_ = options,
         .response_ = response,
         .request_sequence_ = session.request_sequence_,
@@ -369,11 +369,11 @@ http_response make_auto_https_redirect_response(const http_request& request, std
 
 using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_completion, http_connection_close>;
 
-[[nodiscard]] task<http1_unbuffered_dispatch_outcome> dispatch_http1_unbuffered_request(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, http_request_admission& admission, http_response& response, std::string_view buffer_view, std::size_t request_head_bytes, bool request_pipelined) {
+[[nodiscard]] task<http1_unbuffered_dispatch_outcome> dispatch_http1_unbuffered_request(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, const http_request_admission& admission, const context_services& services, http_response_tail& tail, http_response& response, std::string_view buffer_view, std::size_t request_head_bytes, bool request_pipelined) {
     const auto& parsed_value = work_set.parsed_;
     const auto* resolved = admission.resolved();
     if (resolved == nullptr) {
-        co_await routes_value.dispatch_buffered_response(parsed_value.request(), work_set.route_resolution_, options.document_root_.binding(), admission.services(), admission.static_file_mode(), response);
+        co_await routes_value.dispatch_buffered_response(parsed_value.request(), work_set.route_resolution_, options.document_root_.binding(), services, admission.static_file_mode(), response);
         // An unresolved request never reads its body, whether the shared Web
         // dispatch selected a document-root file, 404, 405, or OPTIONS response.
         auto completion = finalize_unread_body_response(response, parsed_value, request_head_bytes, buffer_view, session.request_sequence_, admission.body_limit());
@@ -381,11 +381,11 @@ using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_com
         co_return std::move(completion);
     }
 
-    auto route_dispatch = make_http1_route_dispatch(session, parsed_value, admission, routes_value, options, response, request_pipelined);
+    auto route_dispatch = make_http1_route_dispatch(session, parsed_value, services, tail, routes_value, options, response, request_pipelined);
     const auto endpoint_kind = admission.endpoint();
     if (endpoint_kind == http_request_endpoint::tunnel || endpoint_kind == http_request_endpoint::websocket) {
         const auto pending = buffer_view.substr(request_head_bytes);
-        auto completion = endpoint_kind == http_request_endpoint::tunnel ? co_await dispatch_http_tunnel_route(std::move(route_dispatch), admission.tail(), *resolved, admission.tunnel_kind(), pending) : co_await dispatch_http_websocket_route(std::move(route_dispatch), admission.tail(), *resolved, pending);
+        auto completion = endpoint_kind == http_request_endpoint::tunnel ? co_await dispatch_http_tunnel_route(std::move(route_dispatch), tail, *resolved, admission.tunnel_kind(), pending) : co_await dispatch_http_websocket_route(std::move(route_dispatch), tail, *resolved, pending);
         if (!completion) {
             co_return endpoint_kind == http_request_endpoint::websocket&& session.stream_.raw_socket().is_open() ? http_connection_close::linger : http_connection_close::abort;
         }
@@ -401,19 +401,17 @@ using http1_unbuffered_dispatch_outcome = std::variant<http1_session_request_com
     co_return co_await dispatch_http1_body_route(std::move(route_dispatch), request_head_bytes, work_set.route_resolution_, admission.body_limit(), buffer_view);
 }
 
-[[nodiscard]] task<http1_session_request_completion> recover_http1_request_failure(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, std::optional<http_request_admission>& admission, const std::optional<http_request_rejection>& request_rejection, std::optional<http1_session_request_completion>& request_completion, std::size_t request_head_bytes, http_response& response) {
+[[nodiscard]] task<http1_session_request_completion> recover_http1_request_failure(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const context_services& services, http_response_tail& tail, protocol_byte_limit body_limit, const std::optional<http_request_rejection>& request_rejection, std::optional<http1_session_request_completion>& request_completion, std::size_t request_head_bytes, http_response& response) {
     if (request_rejection) {
-        if (admission) {
-            admission->tail().disable_response_coding();
-        }
-        response = co_await respond_http_request_rejection(routes_value, work_set.parsed_.request(), *request_rejection, admission ? admission->services() : session.route_services_);
-        request_completion.emplace(request_rejection->rate_limit() != nullptr && request_head_bytes != 0 ? finalize_unread_body_response(response, work_set.parsed_, request_head_bytes, work_set.read_buffer_.pending(), session.request_sequence_, admission->body_limit()) : close_with_framework_response(response, work_set.parsed_.connection_plan()));
+        tail.disable_response_coding();
+        response = co_await respond_http_request_rejection(routes_value, work_set.parsed_.request(), *request_rejection, services);
+        request_completion.emplace(request_rejection->rate_limit() != nullptr && request_head_bytes != 0 ? finalize_unread_body_response(response, work_set.parsed_, request_head_bytes, work_set.read_buffer_.pending(), session.request_sequence_, body_limit) : close_with_framework_response(response, work_set.parsed_.connection_plan()));
     }
     if (!request_completion) {
         throw std::logic_error("HTTP/1 request dispatch returned no terminal completion");
     }
     if (const auto* rejected = request_completion->rejected_final_response()) {
-        co_return co_await complete_failed_http_route(session.scanner_entry_, std::make_exception_ptr(rejected->exception()), work_set.parsed_, routes_value, admission ? admission->services() : session.route_services_, response);
+        co_return co_await complete_failed_http_route(session.scanner_entry_, std::make_exception_ptr(rejected->exception()), work_set.parsed_, routes_value, services, response);
     }
     co_return std::move(*request_completion);
 }
@@ -437,12 +435,11 @@ struct slow_http1_buffered_write final {
     http1_head_failure head_failure_{};
 };
 
-[[nodiscard]] std::variant<fast_http1_buffered_write, slow_http1_buffered_write> prepare_http1_buffered_response_write(connection_work_set& work_set, const http_server_options& options, const http_server_worker_state& worker_state, std::optional<http_request_admission>& admission, http_response& response, const http1_session_request_completion& request_completion, const http1_request_connection_plan& connection_plan, bool plain_tcp) {
-    if (!admission || response.file_body() || response.has_multipart_file_body()) {
+[[nodiscard]] std::variant<fast_http1_buffered_write, slow_http1_buffered_write> prepare_http1_buffered_response_write(connection_work_set& work_set, const http_server_options& options, const http_server_worker_state& worker_state, const context_services& services, const http_response_tail& tail, http_response& response, const http1_session_request_completion& request_completion, const http1_request_connection_plan& connection_plan, bool plain_tcp) {
+    if (response.file_body() || response.has_multipart_file_body()) {
         return slow_http1_buffered_write{};
     }
-    auto& tail = admission->tail();
-    auto preparation = tail.prepare(response, options, admission->services().worker());
+    auto preparation = tail.prepare(response, options, services.worker());
     const auto* ready = preparation.ready();
     if (ready == nullptr || ready->recovered_) {
         return slow_http1_buffered_write{.preparation_ = std::move(preparation)};
@@ -461,20 +458,12 @@ struct slow_http1_buffered_write final {
 }
 
 // Handles buffered responses that require asynchronous preparation (offloaded
-// compression or 406/500 error recovery), file I/O, head-serialization error
-// recovery, or a pre-admission parse-rejection fallback tail.
-[[nodiscard]] task<bool> write_slow_http1_buffered_response(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, const http_server_worker_state& worker_state, const stop_token& stop_token_value, http1_response_output& response_output, std::optional<http_request_admission>& admission, std::chrono::steady_clock::time_point request_start, slow_http1_buffered_write slow_write, http_response& response, std::optional<http1_session_request_completion>& request_completion, http1_request_connection_plan& connection_plan) {
+// compression or 406/500 error recovery), file I/O or head-serialization error recovery.
+[[nodiscard]] task<bool> write_slow_http1_buffered_response(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, const http_server_worker_state& worker_state, const stop_token& stop_token_value, http1_response_output& response_output, const context_services& services, http_response_tail& tail, slow_http1_buffered_write slow_write, http_response& response, std::optional<http1_session_request_completion>& request_completion, http1_request_connection_plan& connection_plan) {
     auto& stream = session.stream_;
     auto& scanner_entry = session.scanner_entry_;
     auto& response_head = work_set.response_head_;
     const bool plain_tcp = !stream.is_tls();
-    std::optional<http_response_tail> fallback_tail;
-    if (!admission) {
-        const auto peer_ip = session.route_services_.get_connection_info().remote().address();
-        fallback_tail.emplace(work_set.parsed_.request(), http_response_coding_policy::disabled(), peer_ip, peer_ip, request_start);
-    }
-    auto& tail = admission ? admission->tail() : *fallback_tail;
-    const auto& services = admission ? admission->services() : session.route_services_;
 
     std::optional<http1_response_head_plan> planned_response;
     std::optional<http1_response_write_start> started_write;
@@ -721,13 +710,19 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
                 parsed_.reset();
             }
         } header_lifetime{parsed_value};
+        // The active request's first bytes have arrived, even if reserving
+        // space to retain them failed.
+        const auto request_start = options_.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        http_response_tail tail(parsed_value.request(), request_start);
+        auto request_services = base_route_services;
+        tail.bind_services(request_services);
         http_response response;
         const auto reject_input_limit = [] {
             return http_request_rejection::error(make_http_protocol_error(http_request_body_failure::buffer_limit));
         };
         http1_interim_response_sink interim_sink(stream, parsed_value.request(), response_output, scanner_entry, base_route_services.worker());
-        base_route_services.bind_interim_output(interim_sink.output());
-        std::optional<http_request_admission> admission;
+        request_services.bind_interim_output(interim_sink.output());
+        auto body_limit = protocol_byte_limit::unlimited();
         std::optional<http1_session_request_completion> request_completion;
         // Rejections funnel through one co_await site after the read loop:
         // every co_await expression in a coroutine reserves its own frame
@@ -737,9 +732,6 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
         std::optional<http_request_rejection> request_rejection;
         // Size of the request head once it is complete; zero until then.
         std::size_t request_head_bytes = 0;
-        // The active request's first bytes have arrived, even if reserving
-        // space to retain them failed.
-        const auto request_start = options_.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (;;) {
             if (std::exchange(input_limited, false)) {
                 request_rejection = reject_input_limit();
@@ -781,20 +773,18 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
                     } else if (request_framing.kind() == http1_framing_kind::chunked) {
                         initial_body.framing_ = request_body_framing::chunked;
                     }
-                    base_route_services.bind_body_state(initial_body);
-                    admission.emplace(admit_http_request(
+                    request_services.bind_body_state(initial_body);
+                    const auto admission = tail.admit(
                         {
-                            .request_ = parsed_value.request(),
                             .resolution_ = route_resolution_value,
-                            .coding_ = http_response_coding_selection_for(parsed_value.request()),
                             .expectation_ = &expectation_plan,
-                            .start_ = request_start,
                         },
-                        admission_policy, base_route_services));
+                        admission_policy, request_services);
+                    body_limit = admission.body_limit();
 
                     if (redirect != nullptr) {
-                        if (admission->endpoint() == http_request_endpoint::rejection) {
-                            request_rejection = *admission->rejection();
+                        if (admission.endpoint() == http_request_endpoint::rejection) {
+                            request_rejection = *admission.rejection();
                             break;
                         }
                         if (auto_https_redirect_authority(parsed_value.request()).empty()) {
@@ -802,7 +792,7 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
                             break;
                         }
                         response = make_auto_https_redirect_response(parsed_value.request(), redirect->https_port_);
-                        if (http_response_needs_not_acceptable(admission->tail().coding_policy(), parsed_value.request(), response)) {
+                        if (http_response_needs_not_acceptable(tail.coding_policy(), parsed_value.request(), response)) {
                             static constexpr auto not_acceptable = http_not_acceptable_coding_error();
                             request_rejection = http_request_rejection::error(not_acceptable.status_, static_text{not_acceptable.code_.view()}, not_acceptable.message_.view());
                             break;
@@ -811,21 +801,21 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
                         scanner_entry.touch();
                         break;
                     }
-                    if (const auto* rejection = admission->rejection()) {
+                    if (const auto* rejection = admission.rejection()) {
                         request_rejection = *rejection;
                         break;
                     }
-                    if (const auto body_failure = content_length_limit_failure(parsed_value.body_plan(), admission->body_limit())) {
+                    if (const auto body_failure = content_length_limit_failure(parsed_value.body_plan(), body_limit)) {
                         request_rejection = http_request_rejection::error(make_http_protocol_error(*body_failure));
                         break;
                     }
 
-                    const auto* resolved = admission->resolved();
+                    const auto* resolved = admission.resolved();
                     const auto& framing = parsed_value.body_plan().framing();
                     const bool has_body = framing.requires_consumption();
 
-                    if (resolved == nullptr || admission->endpoint() != http_request_endpoint::buffered || has_body) {
-                        auto outcome = co_await dispatch_http1_unbuffered_request(session, work_set, routes_value, options_, *admission, response, buffer_view, request_head_bytes, request_pipelined);
+                    if (resolved == nullptr || admission.endpoint() != http_request_endpoint::buffered || has_body) {
+                        auto outcome = co_await dispatch_http1_unbuffered_request(session, work_set, routes_value, options_, admission, request_services, tail, response, buffer_view, request_head_bytes, request_pipelined);
                         if (const auto* close_mode = std::get_if<http_connection_close>(&outcome)) {
                             co_return *close_mode;
                         }
@@ -833,7 +823,7 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
                         break;
                     }
 
-                    (void)co_await routes_value.dispatch_resolved_route(parsed_value.request(), *resolved, admission->services(), nullptr, response);
+                    (void)co_await routes_value.dispatch_resolved_route(parsed_value.request(), *resolved, request_services, nullptr, response);
                     request_completion.emplace(finalize_buffered_route_response(response, parsed_value.connection_plan(), request_sequence, request_head_bytes));
                     break;
                 }
@@ -888,19 +878,18 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
         }
 
         if (request_rejection || !request_completion || request_completion->rejected_final_response() != nullptr) [[unlikely]] {
-            request_completion.emplace(co_await recover_http1_request_failure(session, work_set, routes_value, admission, request_rejection, request_completion, request_head_bytes, response));
+            request_completion.emplace(co_await recover_http1_request_failure(session, work_set, routes_value, request_services, tail, body_limit, request_rejection, request_completion, request_head_bytes, response));
         }
 
         auto connection_plan = request_completion->connection_plan();
         if (request_completion->buffered_response() != nullptr) {
-            auto write_step = prepare_http1_buffered_response_write(work_set, options_, state_, admission, response, *request_completion, connection_plan, plain_tcp);
+            auto write_step = prepare_http1_buffered_response_write(work_set, options_, state_, request_services, tail, response, *request_completion, connection_plan, plain_tcp);
             if (auto* slow = std::get_if<slow_http1_buffered_write>(&write_step)) {
-                if (!co_await write_slow_http1_buffered_response(session, work_set, routes_value, options_, state_, stop_token_, response_output, admission, request_start, std::move(*slow), response, request_completion, connection_plan)) {
+                if (!co_await write_slow_http1_buffered_response(session, work_set, routes_value, options_, state_, stop_token_, response_output, request_services, tail, std::move(*slow), response, request_completion, connection_plan)) {
                     co_return http_connection_close::abort;
                 }
             } else {
                 const auto& fast = std::get<fast_http1_buffered_write>(write_step);
-                auto& tail = admission->tail();
                 if (fast.start_.held_) {
                     // Logged once the write that carries its head commits it.
                     tail.defer_access(options_.access_log_, work_set.deferred_access_, fast.start_.head_bytes_, fast.plan_.body_plan().response_status());
@@ -923,7 +912,7 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
             }
         } else if (const auto* committed = request_completion->committed_stream()) {
             scanner_entry.set_phase(connection_scanner::phase::idle);
-            admission->tail().record_access(options_.access_log_, committed->status());
+            tail.record_access(options_.access_log_, committed->status());
             if (committed->truncated()) {
                 co_return http_connection_close::abort;
             }

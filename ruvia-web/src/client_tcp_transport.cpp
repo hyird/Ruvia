@@ -44,6 +44,7 @@
 #include "ruvia/worker_timer.h"
 #include "tls.h"
 #include "transport_stream_end.h"
+#include "worker_capabilities.h"
 #include "worker_io_timer.h"
 
 namespace ruvia {
@@ -442,14 +443,22 @@ bool client_tcp_transport::arm(lane_deadline& lane, const operation_deadline& ti
     }
     const auto deadline_value = *timeout.deadline();
     lane.deadline_.arm(deadline_value);
-    const bool scheduled = detail::schedule_io_timer(lane.timer_, worker_, deadline_value, [this, &lane](worker_timer_status outcome) noexcept {
+    auto on_timer = [this, &lane](worker_timer_status outcome) noexcept {
         if (outcome == worker_timer_status::expired && lane.deadline_.expire(std::chrono::steady_clock::now())) {
             abort(client_abort_reason::timeout);
         } else if (outcome == worker_timer_status::cancelled && lane.deadline_.kind() != nullptr) {
             lane.deadline_.reset();
             abort(client_abort_reason::closing);
         }
-    });
+    };
+    const bool scheduled = [&] {
+        if (!worker_.accepting()) {
+            if (const auto retained_io = detail::active_retained_io_token(io_, worker_)) {
+                return detail::schedule_io_timer(lane.timer_, retained_io, deadline_value, std::move(on_timer));
+            }
+        }
+        return detail::schedule_io_timer(lane.timer_, worker_, deadline_value, std::move(on_timer));
+    }();
     if (!scheduled) {
         lane.deadline_.reset();
         abort(client_abort_reason::closing);

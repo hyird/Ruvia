@@ -791,18 +791,30 @@ void db_result_access::append_text(db_rows_storage& storage, std::string_view va
     if (!std::in_range<std::uint32_t>(value.size())) {
         throw std::length_error("database text field exceeds supported slice size");
     }
-    const auto offset = static_cast<std::uint64_t>(storage.text_arena_.size());
+    const auto prior_size = storage.text_arena_.size();
+    const auto offset = static_cast<std::uint64_t>(prior_size);
     storage.text_arena_.append(value);
-    storage.cells_.push_back({offset, static_cast<std::uint32_t>(value.size()), db_cell_kind::wire_text});
+    try {
+        storage.cells_.push_back({offset, static_cast<std::uint32_t>(value.size()), db_cell_kind::wire_text});
+    } catch (...) {
+        storage.text_arena_.resize(prior_size);
+        throw;
+    }
 }
 
 void db_result_access::append_bytes(db_rows_storage& storage, byte_view value) {
     if (!std::in_range<std::uint32_t>(value.size())) {
         throw std::length_error("database binary field exceeds supported slice size");
     }
-    const auto offset = static_cast<std::uint64_t>(storage.byte_arena_.size());
+    const auto prior_size = storage.byte_arena_.size();
+    const auto offset = static_cast<std::uint64_t>(prior_size);
     storage.byte_arena_.insert(storage.byte_arena_.end(), value.begin(), value.end());
-    storage.cells_.push_back({offset, static_cast<std::uint32_t>(value.size()), db_cell_kind::wire_bytes});
+    try {
+        storage.cells_.push_back({offset, static_cast<std::uint32_t>(value.size()), db_cell_kind::wire_bytes});
+    } catch (...) {
+        storage.byte_arena_.resize(prior_size);
+        throw;
+    }
 }
 
 void db_result_access::append_signed(db_rows_storage& storage, std::int64_t value) {
@@ -839,15 +851,26 @@ void db_result_access::append_uuid(db_rows_storage& storage, byte_view sixteen_b
     if (sixteen_bytes.size() != 16) {
         throw std::invalid_argument("database UUID field requires 16 bytes");
     }
-    const auto offset = static_cast<std::uint64_t>(storage.byte_arena_.size());
+    const auto prior_size = storage.byte_arena_.size();
+    const auto offset = static_cast<std::uint64_t>(prior_size);
     storage.byte_arena_.insert(storage.byte_arena_.end(), sixteen_bytes.begin(), sixteen_bytes.end());
-    storage.cells_.push_back({offset, 16U, db_cell_kind::uuid});
+    try {
+        storage.cells_.push_back({offset, 16U, db_cell_kind::uuid});
+    } catch (...) {
+        storage.byte_arena_.resize(prior_size);
+        throw;
+    }
 }
 
 void db_result_access::append_decimal(db_rows_storage& storage, const decimal& value) {
     const auto idx = static_cast<std::uint64_t>(storage.decimals_.size());
     storage.decimals_.push_back(value);
-    storage.cells_.push_back({idx, 0, db_cell_kind::decimal});
+    try {
+        storage.cells_.push_back({idx, 0, db_cell_kind::decimal});
+    } catch (...) {
+        storage.decimals_.pop_back();
+        throw;
+    }
 }
 
 namespace {
@@ -1011,15 +1034,16 @@ void for_each_postgresql_array_element(std::string_view source, function_ref<voi
     }
 }
 
-bytes unescape_postgresql_bytea(std::string_view text) {
+namespace {
+
+void decode_postgresql_bytea_into(std::vector<std::byte>& decoded, std::string_view text) {
     if (text.starts_with("\\x")) {
         constexpr std::string_view whitespace = " \t\r\n";
         auto digit = text.find_first_not_of(whitespace, 2);
         if (digit == std::string_view::npos) {
-            return {};
+            return;
         }
-        std::vector<std::byte> decoded;
-        decoded.reserve((text.size() - digit) / 2);
+        decoded.reserve(decoded.size() + (text.size() - digit) / 2);
         for (; digit < text.size();) {
             const auto high = decode_hex_nibble(text[digit]);
             if (high < 0 && whitespace.find(text[digit]) != std::string_view::npos) {
@@ -1036,10 +1060,9 @@ bytes unescape_postgresql_bytea(std::string_view text) {
             decoded.push_back(static_cast<std::byte>((high << 4) | low));
             digit += 2;
         }
-        return bytes(std::move(decoded));
+        return;
     }
-    std::vector<std::byte> decoded;
-    decoded.reserve(text.size());
+    decoded.reserve(decoded.size() + text.size());
     for (std::size_t i = 0; i < text.size();) {
         if (text[i] != '\\') {
             decoded.push_back(static_cast<std::byte>(static_cast<unsigned char>(text[i++])));
@@ -1058,7 +1081,29 @@ bytes unescape_postgresql_bytea(std::string_view text) {
         }
         throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea escape literal");
     }
+}
+
+}  // namespace
+
+bytes unescape_postgresql_bytea(std::string_view text) {
+    std::vector<std::byte> decoded;
+    decode_postgresql_bytea_into(decoded, text);
     return bytes(std::move(decoded));
+}
+
+void append_unescaped_postgresql_bytea(db_rows_storage& storage, std::string_view text) {
+    const auto prior_size = storage.byte_arena_.size();
+    try {
+        decode_postgresql_bytea_into(storage.byte_arena_, text);
+        const auto byte_count = storage.byte_arena_.size() - prior_size;
+        if (!std::in_range<std::uint32_t>(byte_count)) {
+            throw std::length_error("database binary field exceeds supported slice size");
+        }
+        storage.cells_.push_back({static_cast<std::uint64_t>(prior_size), static_cast<std::uint32_t>(byte_count), db_cell_kind::wire_bytes});
+    } catch (...) {
+        storage.byte_arena_.resize(prior_size);
+        throw;
+    }
 }
 
 }  // namespace ruvia::detail

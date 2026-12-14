@@ -55,7 +55,7 @@ namespace ruvia::detail {
 class web_worker_dispatch final {
 public:
     using job_type = move_only_function<ruvia::task<void>(web_worker_context&)>;
-    using completion_type = std::shared_ptr<root_task_state<void>>;
+    using completion_type = std::shared_ptr<root_result_state<void>>;
 
     web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_scope& jobs, const stop_token& stop_token_value);
 
@@ -191,6 +191,7 @@ private:
     void serve_on_context();
     void stop_service_on_context() noexcept;
     void stop_admission_on_context() noexcept;
+    void finalize_on_context() noexcept;
     task<void> run_worker();
     ruvia::worker_runtime runtime_;
     asio::io_context& io_context_;

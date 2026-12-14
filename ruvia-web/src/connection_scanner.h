@@ -22,6 +22,7 @@
 // the longest reusable connection at the connection cap.
 namespace ruvia::detail {
 
+class connection_control_record;
 class connection_lifecycle;
 
 // Monotonic milliseconds shared by worker-local deadlines (connection scanner,
@@ -185,9 +186,8 @@ public:
         // destruction withdraws the entry; output completing after that
         // renews no clock.
         void bind_lifecycle(connection_lifecycle* lifecycle) noexcept;
-        [[nodiscard]] connection_lifecycle* lifecycle() const noexcept {
-            return lifecycle_;
-        }
+        void bind_control_record(connection_control_record* record) noexcept;
+        [[nodiscard]] connection_lifecycle* lifecycle() const noexcept;
         void touch() noexcept;
         // Records transport progress of a write that bypasses the native
         // stream (a raw-socket ciphertext writer, a QUIC datagram): activity
@@ -268,6 +268,7 @@ public:
 
     private:
         friend class connection_scanner;
+        friend class connection_control_record;
         friend class connection_lifecycle;
         friend class periodic_check_registration;
         friend struct impl_type;
@@ -298,7 +299,7 @@ public:
         void sync_reusable() noexcept;
         void unlink_reusable() noexcept;
         connection_transport transport_{};
-        connection_lifecycle* lifecycle_{};
+        connection_control_record* record_{nullptr};
         connection_scanner* scanner_{nullptr};
         entry* prev_{nullptr};
         entry* next_{nullptr};

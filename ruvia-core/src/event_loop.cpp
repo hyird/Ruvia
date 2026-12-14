@@ -70,6 +70,7 @@ struct event_loop_pool::impl_type final {
     std::shared_ptr<blocking_pool> owned_blocking_pool_;
     std::vector<std::shared_ptr<detail::event_loop_state>> loops_;
     worker_group group_;
+    std::atomic_bool all_loops_stopped_{false};
     std::mutex failure_mutex_;
     bool joined_{false};
     alignas(64) std::atomic<std::size_t> next_index_{0};
@@ -140,10 +141,16 @@ void event_loop_pool::impl_type::report_failure(detail::event_loop_state& loop, 
 }
 
 void event_loop_pool::impl_type::request_stop() noexcept {
+    if (all_loops_stopped_.load(std::memory_order_acquire)) {
+        return;
+    }
     group_.request_stop();
     for (const auto& loop : loops_) {
-        loop->stop();
+        if (!loop->stopping_.load(std::memory_order_acquire)) {
+            loop->stop();
+        }
     }
+    all_loops_stopped_.store(true, std::memory_order_release);
 }
 
 std::exception_ptr event_loop_pool::impl_type::join() noexcept {
@@ -595,7 +602,7 @@ void event_loop_state::fail_teardown_start(std::exception_ptr failure) noexcept 
 }
 
 void event_loop_state::stop() noexcept {
-    if (stopping_.exchange(true, std::memory_order_acq_rel)) {
+    if (stopping_.load(std::memory_order_acquire) || stopping_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     const std::weak_ptr<event_loop_state> weak = weak_from_this();

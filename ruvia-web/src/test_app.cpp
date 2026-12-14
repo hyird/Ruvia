@@ -15,7 +15,6 @@
 #include "http_client_config_storage.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
-#include "response_coding_policy.h"
 #include "response_file.h"
 #include "route_table.h"
 #include "ruvia/asio_bridge.h"
@@ -25,12 +24,10 @@
 #include "ruvia/env.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_response.h"
-#include "ruvia/ip_address.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
@@ -249,6 +246,7 @@ struct test_app::impl_type final {
 
         const auto& routes_value = routes_->table_;
         const auto resolution = routes_value.resolve(parsed_value);
+        detail::http_response_tail tail(parsed_value, request_start);
         // A test request has no transport connection, hence connection id zero.
         auto services = capabilities_->make_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0});
         if (!clients_.empty()) {
@@ -257,7 +255,7 @@ struct test_app::impl_type final {
 
         // A malformed request is rejected before admission, with no coding
         // promise, exactly as a server answers a malformed head.
-        std::optional<detail::http_request_admission> admission;
+        tail.bind_services(services);
         http_response response;
         if (parse_error.has_value()) {
             const auto rejection = detail::http_request_rejection::error(*parse_error);
@@ -269,23 +267,16 @@ struct test_app::impl_type final {
             // These borrowed arguments must remain in the coroutine frame across
             // suspension. MSVC cannot tail-transfer this call with braced temporaries.
             const detail::http_request_admission_input input{
-                .request_ = parsed_value,
                 .resolution_ = resolution,
-                .coding_ = http_response_coding_selection_for(parsed_value),
                 .expectation_ = &expectation,
-                .start_ = request_start,
                 .pinned_arrival_ = request.arrival_,
             };
             const auto policy = detail::http_request_admission_policy::server(options_);
-            auto admitted = co_await detail::admit_and_dispatch_buffered_request(routes_value, input, policy, services, response);
-            admission.emplace(std::move(admitted));
+            co_await tail.dispatch_buffered(routes_value, input, policy, services, response);
         }
-        const auto& request_services = admission ? admission->services() : services;
-        const auto remote_ip = ip_address::try_parse(request.remote_address_).value_or(ip_address{});
-        const auto tail = admission ? admission->tail() : detail::http_response_tail(parsed_value, detail::http_response_coding_policy::disabled(), remote_ip, remote_ip, request_start);
         const auto preparation = tail.prepare(response, options_, worker_);
         const auto* ready = preparation.ready();
-        const auto prepared = ready != nullptr ? *ready : co_await tail.finish_prepare(preparation, response, options_, routes_value, request_services);
+        const auto prepared = ready != nullptr ? *ready : co_await tail.finish_prepare(preparation, response, options_, routes_value, services);
 
         std::string body;
         // On the wire, HEAD responses and content-forbidden statuses carry no

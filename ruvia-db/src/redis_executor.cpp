@@ -352,6 +352,18 @@ task<bool> execute_pool_watched_transaction(
     });
 }
 
+redis_executor redis_executor_access::make_scoped(
+    redis_client_runtime& runtime,
+    operation_scope& scope,
+    request_io_metrics* io_metrics,
+    operation_options options,
+    stop_token request_stop) noexcept {
+    redis_executor executor(runtime, scope, io_metrics);
+    executor.operation_options_ = std::move(options);
+    executor.request_stop_ = std::move(request_stop);
+    return executor;
+}
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -605,10 +617,7 @@ redis_subscription redis_executor::subscription() const {
 
 redis_executor redis_executor::bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
     registration_.require_active();
-    redis_executor bound(*runtime_, scope, io_metrics);
-    bound.request_stop_ = stop_token_value;
-    bound.operation_options_ = std::move(operation_options_);
-    return bound;
+    return detail::redis_executor_access::make_scoped(*runtime_, scope, io_metrics, std::move(operation_options_), stop_token_value);
 }
 
 template <redis_batch_mode mode>

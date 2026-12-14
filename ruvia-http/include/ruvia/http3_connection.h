@@ -650,6 +650,7 @@ public:
 
 private:
     friend class http3_quic_connection;
+    friend struct detail::http_multiplex_progress_access;
     [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
     [[nodiscard]] http_data_submit_result submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream);
     void begin_packet_input() noexcept;

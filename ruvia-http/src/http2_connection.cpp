@@ -347,6 +347,7 @@ void http2_engine::fail_connection(http2_error_code error) {
     }
     discard_inbound_header_block();
     local_connection_state_.fail(error);
+    progress_.mark_wake_all();
     // Queues GOAWAY(error) and makes nghttp2 ignore every later inbound frame.
     // An allocation failure here only loses the GOAWAY; the state is already terminal.
     (void)nghttp2_session_terminate_session(session_.get(), static_cast<std::uint32_t>(error));
@@ -417,6 +418,7 @@ void http2_engine::flush_session() {
         if (local_connection_state_.fatal_failure() == nullptr) {
             discard_inbound_header_block();
             local_connection_state_.fail(http2_error_code::internal_error);
+            progress_.mark_wake_all();
         }
         throw;
     }
@@ -479,7 +481,9 @@ http2_feed_status http2_engine::feed(std::string_view in) {
     if (event_offset_ < events_.size()) {
         return http2_feed_status::events_pending;
     }
+    progress_.clear();
     if (local_connection_state_.fatal_failure() != nullptr) {
+        progress_.mark_wake_all();
         return http2_feed_status::protocol_failure;
     }
     events_.clear();
@@ -733,6 +737,11 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
             on_goaway_frame(frame);
             break;
         case NGHTTP2_WINDOW_UPDATE:
+            if (frame.hd.stream_id == 0) {
+                progress_.mark_wake_all();
+            } else {
+                progress_.mark_stream(static_cast<http_stream_id>(static_cast<std::uint32_t>(frame.hd.stream_id)));
+            }
             if (receive_frame_metadata_) {
                 publish_event(http2_queued_event(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)}));
             }
@@ -753,6 +762,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
 }
 
 void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
+    progress_.mark_wake_all();
     // nghttp2 applied the frame before this callback; later reads cost nothing.
     peer_settings_ = http2_peer_settings{
         .enable_connect_protocol_ = peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1,
@@ -860,6 +870,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
         finish_drain_round_trip();
     }
     peer_goaway_ = goaway;
+    progress_.mark_wake_all();
     publish_event(http2_queued_event(goaway));
     for (const auto stream_id : unprocessed_stream_ids) {
         auto* stream = streams_.find(stream_id);
@@ -952,6 +963,7 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
     } else {
         return;
     }
+    progress_.mark_stream(id);
     publish_event(http2_queued_event(http_priority_update{id, (id & 1U) == 0, fields}));
 }
 
@@ -1039,6 +1051,7 @@ int http2_engine::on_frame_send(const nghttp2_frame& frame) {
     if (frame.hd.type == NGHTTP2_GOAWAY && frame.goaway.error_code != NGHTTP2_NO_ERROR && local_connection_state_.fatal_failure() == nullptr) {
         discard_inbound_header_block();
         local_connection_state_.fail(static_cast<http2_error_code>(frame.goaway.error_code));
+        progress_.mark_wake_all();
     } else if (frame.hd.type == NGHTTP2_DATA && (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
         const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
         if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->tunnel().rejected() != nullptr && stream->local_send().connect_pending() != nullptr) {
@@ -1295,6 +1308,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     }
     const auto stream_id = stream->id();
     (void)stream->abort(source_value);
+    progress_.mark_stream(stream_id);
     // Release the concurrency slot now; outstanding DATA credit keeps the
     // aborted record alive until its debt is returned.
     retire_stream_if_complete(stream);

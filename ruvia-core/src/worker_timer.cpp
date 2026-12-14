@@ -267,7 +267,8 @@ bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, 
         registration.release();
     }
     const auto stopped = [this, kind] {
-        return timers_stopping_.load(std::memory_order_acquire) || (regular_timers_stopping_ && kind == timer_kind::regular);
+        return timers_stopping_.load(std::memory_order_acquire) ||
+            (regular_timers_stopping_ && (kind == timer_kind::regular || !has_retained_io()));
     };
     if (stopped()) {
         return false;
@@ -480,21 +481,22 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
     if (!timers_.empty() || dispatching_timers_) {
         return;
     }
-    if (timers_.capacity() > capacity_) {
+    const std::size_t baseline_capacity = (std::min)(capacity_, initial_timer_capacity_cap);
+    if (timers_.capacity() > baseline_capacity) {
         try {
             std::vector<timer_entry> baseline;
-            baseline.reserve(capacity_);
+            baseline.reserve(baseline_capacity);
             timers_.swap(baseline);
         } catch (...) {
             std::vector<timer_entry>().swap(timers_);
         }
     }
-    if (timer_slots_.size() <= capacity_ || timer_slots_in_use_ != 0) {
+    if (timer_slots_.size() <= baseline_capacity || timer_slots_in_use_ != 0) {
         return;
     }
     {
         const std::scoped_lock lock(mutex_);
-        timer_slots_.resize(capacity_);
+        timer_slots_.resize(baseline_capacity);
         try {
             timer_slots_.shrink_to_fit();
         } catch (...) {
@@ -505,7 +507,7 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
 }
 
 void worker_dispatcher::stop_admission_timers() noexcept {
-    if (!keep_io_timers_) {
+    if (!has_retained_io()) {
         stop_timers();
         return;
     }

@@ -24,6 +24,7 @@
 #include <asio/ssl/error.hpp>
 
 #include "connection_scanner.h"
+#include "indexed_stream_table.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/connection_transport.h"
 #include "ruvia/decimal_text.h"
@@ -31,6 +32,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_server.h"
+#include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/one_shot.h"
@@ -303,33 +305,67 @@ inline void report_recoverable_accept_error(std::atomic<std::size_t>& failures, 
     ruvia::report_unhandled_failure("web accept", std::move(failure));
 }
 
-// Intrusive, worker-affine registry. No lock is held while invoking user code
-// or releasing state. IDs are retired before close callbacks can reenter.
+class connection_control_record;
+
+// Worker-affine physical connection registry: O(1) lookup by `connection_id`
+// plus intrusive doubly-linked list for listener-scoped closure. No lock is
+// held while invoking user code or releasing state, and IDs are retired before
+// close callbacks can reenter.
 class connection_registry final {
 public:
+    connection_registry() noexcept = default;
+    connection_registry(const connection_registry&) = delete;
+    connection_registry& operator=(const connection_registry&) = delete;
+    ~connection_registry() noexcept;
+
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     void close_listener(const void* listener) noexcept;
 
 private:
-    friend class connection_lifecycle;
-    connection_lifecycle* head_{};
+    friend class connection_control_record;
+    connection_control_record* head_{nullptr};
+    indexed_stream_table<std::uint64_t, connection_control_record*> by_id_{};
 };
 
-class connection_lifecycle final {
+// Address-stable physical connection control record: anchors connection
+// identity, registry membership, optional TCP socket & count slot, scanner
+// entry / write-progress binding, and the connection-level inbound buffer
+// account across handshake -> HTTP/1 -> prior-knowledge HTTP/2 transitions.
+class connection_control_record final {
 public:
-    connection_lifecycle(connection_registry& registry, const void* listener, connection_event event, connection_open_callback_ref opened, connection_close_callback_ref closed, std::uint32_t interface_index = 0, connection_transport transport = {}) :
-        registry_(&registry),
+    connection_control_record(
+        connection_lifecycle* owner_value,
+        connection_registry& registry,
+        const void* listener,
+        connection_event event,
+        connection_open_callback_ref opened,
+        connection_close_callback_ref closed,
+        std::uint32_t interface_index,
+        connection_transport transport,
+        inbound_buffer_budget* inbound_budget = nullptr,
+        std::size_t max_inbound_bytes = 0) :
+        owner_(owner_value),
         listener_(listener),
         event_(std::move(event)),
         closed_(closed),
         transport_(transport),
         interface_index_(interface_index) {
+        format_local();
+        if (inbound_budget != nullptr && max_inbound_bytes != 0) {
+            inbound_buffers_.emplace(*inbound_budget, max_inbound_bytes);
+        }
+        scanner_entry_.bind_control_record(this);
+        const auto [slot_ptr, inserted] = registry.by_id_.try_emplace(event_.connection_id(), this);
+        (void)slot_ptr;
+        if (!inserted) {
+            std::terminate();
+        }
+        registry_ = &registry;
         next_ = registry.head_;
         if (next_ != nullptr) {
             next_->prev_ = this;
         }
         registry.head_ = this;
-        format_local();
         try {
             if (opened) {
                 state_ = opened(event_);
@@ -340,43 +376,56 @@ public:
             throw;
         }
     }
-    connection_lifecycle(const connection_lifecycle&) = delete;
-    connection_lifecycle& operator=(const connection_lifecycle&) = delete;
-    connection_lifecycle& operator=(connection_lifecycle&&) = delete;
-    // A scanner entry bound for write progress stays bound to `other`, which
-    // must outlive it; the new object starts with none.
-    connection_lifecycle(connection_lifecycle&& other) noexcept :
-        registry_(std::exchange(other.registry_, nullptr)),
-        listener_(other.listener_),
-        prev_(other.prev_),
-        next_(other.next_),
-        event_(other.event_),
-        closed_(other.closed_),
-        state_(std::move(other.state_)),
-        info_(other.info_),
-        nearest_hop_(other.nearest_hop_),
-        hop_restricted_(other.hop_restricted_),
-        transport_(other.transport_),
-        aborted_(other.aborted_),
-        interface_index_(other.interface_index_),
-        local_text_(other.local_text_),
-        local_text_size_(other.local_text_size_) {
-        if (registry_ != nullptr) {
-            if (prev_ != nullptr) {
-                prev_->next_ = this;
-            } else {
-                registry_->head_ = this;
-            }
-            if (next_ != nullptr) {
-                next_->prev_ = this;
-            }
+
+    connection_control_record(const connection_control_record&) = delete;
+    connection_control_record& operator=(const connection_control_record&) = delete;
+    connection_control_record(connection_control_record&&) = delete;
+    connection_control_record& operator=(connection_control_record&&) = delete;
+
+    ~connection_control_record() noexcept {
+        owner_ = nullptr;
+        detach_write_progress();
+        if (tcp_socket_.has_value() && tcp_socket_->is_open()) {
+            std::error_code ignored;
+            tcp_socket_->close(ignored);
         }
-    }
-    ~connection_lifecycle() {
         if (registry_ != nullptr) {
             retire();
         }
     }
+
+    void attach_tcp_socket(asio::ip::tcp::socket&& socket, connection_count& count, inbound_buffer_budget* inbound_budget = nullptr, std::size_t max_inbound_bytes = 0) noexcept {
+        slot_.emplace(count);
+        tcp_socket_.emplace(std::move(socket));
+        if (!inbound_buffers_.has_value() && inbound_budget != nullptr && max_inbound_bytes != 0) {
+            inbound_buffers_.emplace(*inbound_budget, max_inbound_bytes);
+        }
+        bind_transport(connection_transport::tcp(*tcp_socket_));
+    }
+
+    [[nodiscard]] asio::ip::tcp::socket& tcp_socket() noexcept {
+        if (!tcp_socket_.has_value()) {
+            std::terminate();
+        }
+        return *tcp_socket_;
+    }
+
+    [[nodiscard]] connection_scanner::entry& scanner_entry() noexcept {
+        scanner_entry_.bind_control_record(this);
+        return scanner_entry_;
+    }
+
+    [[nodiscard]] inbound_buffer_account* inbound_buffers() noexcept {
+        return inbound_buffers_.has_value() ? &*inbound_buffers_ : nullptr;
+    }
+
+    [[nodiscard]] connection_lifecycle* owner() const noexcept {
+        return owner_;
+    }
+    void set_owner(connection_lifecycle* owner_value) noexcept {
+        owner_ = owner_value;
+    }
+
     [[nodiscard]] std::uint64_t connection_id() const noexcept {
         return event_.connection_id();
     }
@@ -392,8 +441,6 @@ public:
     [[nodiscard]] connection_endpoints endpoint_snapshot() const noexcept {
         return event_.endpoint_snapshot();
     }
-    // On a PROXY protocol listener the event's remote is self-reported by the
-    // socket peer; forwarding trust must also hold for that nearest hop.
     void restrict_forwarding_trust(std::optional<ip_address> nearest_hop) noexcept {
         nearest_hop_ = nearest_hop;
         hop_restricted_ = true;
@@ -416,9 +463,6 @@ public:
     void note_write(std::size_t bytes) noexcept {
         add_bytes(info_.bytes_out_, bytes);
     }
-    // Output of the connection's native socket stream: counts `bytes`, and a
-    // successful transfer of at least one byte is write progress of the
-    // scanner entry bound last (connection_scanner::entry::bind_lifecycle).
     void note_transport_write(std::size_t bytes, const std::error_code& error) noexcept {
         note_write(bytes);
         if (bytes != 0 && !error && write_progress_ != nullptr) {
@@ -459,9 +503,12 @@ public:
     [[nodiscard]] std::uint32_t interface_index() const noexcept {
         return interface_index_;
     }
-    void bind_transport(connection_transport transport) noexcept {
-        transport_ = transport;
-        if (aborted_) {
+    [[nodiscard]] connection_transport transport() const noexcept {
+        return transport_;
+    }
+    void bind_transport(connection_transport transport_value) noexcept {
+        transport_ = transport_value;
+        if (aborted_ && transport_.valid()) {
             transport_.close();
         }
     }
@@ -476,19 +523,42 @@ public:
         return aborted_;
     }
 
+    void bind_write_progress(connection_scanner::entry* entry_value) noexcept {
+        if (write_progress_ != nullptr && write_progress_ != entry_value) {
+            write_progress_->record_ = nullptr;
+        }
+        write_progress_ = entry_value;
+    }
+    void release_write_progress(connection_scanner::entry* entry_value) noexcept {
+        if (write_progress_ == entry_value) {
+            write_progress_ = nullptr;
+        }
+    }
+
 private:
     friend class connection_registry;
-    friend class connection_scanner::entry;
+
+    void detach_write_progress() noexcept {
+        if (write_progress_ != nullptr) {
+            write_progress_->record_ = nullptr;
+            write_progress_ = nullptr;
+        }
+    }
+
     void retire(connection_transport failed_transport = {}) noexcept {
-        if (prev_ != nullptr) {
-            prev_->next_ = next_;
-        } else {
-            registry_->head_ = next_;
+        auto* const reg = std::exchange(registry_, nullptr);
+        if (reg != nullptr) {
+            if (prev_ != nullptr) {
+                prev_->next_ = next_;
+            } else {
+                reg->head_ = next_;
+            }
+            if (next_ != nullptr) {
+                next_->prev_ = prev_;
+            }
+            prev_ = next_ = nullptr;
+            (void)reg->by_id_.erase(event_.connection_id());
         }
-        if (next_ != nullptr) {
-            next_->prev_ = prev_;
-        }
-        registry_ = nullptr;
         const auto closed = closed_;
         const auto event = event_;
         const auto info = info_;
@@ -500,48 +570,175 @@ private:
             closed(event, state, info);
         }
     }
+
     static void add_bytes(std::uint64_t& value, std::size_t bytes) noexcept {
         value = saturating_add(value, static_cast<std::uint64_t>(bytes));
     }
+
     void format_local() noexcept {
         local_text_size_ = static_cast<std::uint8_t>(event_.local().address().format_to(local_text_).size());
     }
-    connection_registry* registry_;
-    const void* listener_;
-    connection_lifecycle* prev_{};
-    connection_lifecycle* next_{};
+
+    // Declared first: released last, after the socket closes and the close
+    // callback completes.
+    std::optional<connection_slot> slot_{};
+    std::optional<asio::ip::tcp::socket> tcp_socket_{};
+    connection_lifecycle* owner_{nullptr};
+    connection_registry* registry_{nullptr};
+    const void* listener_{nullptr};
+    connection_control_record* prev_{nullptr};
+    connection_control_record* next_{nullptr};
     connection_event event_;
-    connection_close_callback_ref closed_;
-    std::shared_ptr<void> state_;
-    connection_close_info info_;
-    std::optional<ip_address> nearest_hop_;
-    bool hop_restricted_{};
-    connection_transport transport_;
-    connection_scanner::entry* write_progress_{};
-    bool aborted_{};
-    std::uint32_t interface_index_{};
+    connection_close_callback_ref closed_{};
+    std::shared_ptr<void> state_{};
+    connection_close_info info_{};
+    std::optional<ip_address> nearest_hop_{};
+    bool hop_restricted_{false};
+    connection_transport transport_{};
+    connection_scanner::entry* write_progress_{nullptr};
+    bool aborted_{false};
+    std::uint32_t interface_index_{0};
     std::array<char, ip_address::max_text_size> local_text_{};
-    std::uint8_t local_text_size_{};
+    std::uint8_t local_text_size_{0};
+    std::optional<inbound_buffer_account> inbound_buffers_{};
+    connection_scanner::entry scanner_entry_{};
 };
+
+// Lightweight movable lease over an address-stable `connection_control_record`.
+// Moving this handle never relocates the intrusive registry node, bound
+// transport, scanner link, or connection inbound buffer account.
+class connection_lifecycle final {
+public:
+    connection_lifecycle(
+        connection_registry& registry,
+        const void* listener,
+        connection_event event,
+        connection_open_callback_ref opened,
+        connection_close_callback_ref closed,
+        std::uint32_t interface_index = 0,
+        connection_transport transport = {},
+        inbound_buffer_budget* inbound_budget = nullptr,
+        std::size_t max_inbound_bytes = 0) :
+        record_(std::make_unique<connection_control_record>(this, registry, listener, std::move(event), opened, closed, interface_index, transport, inbound_budget, max_inbound_bytes)) {}
+
+    connection_lifecycle(const connection_lifecycle&) = delete;
+    connection_lifecycle& operator=(const connection_lifecycle&) = delete;
+    connection_lifecycle& operator=(connection_lifecycle&&) = delete;
+
+    connection_lifecycle(connection_lifecycle&& other) noexcept :
+        record_(std::move(other.record_)) {
+        if (record_ != nullptr) {
+            record_->set_owner(this);
+        }
+    }
+
+    ~connection_lifecycle() = default;
+
+    [[nodiscard]] connection_control_record* control_record() const noexcept {
+        return record_.get();
+    }
+    [[nodiscard]] connection_scanner::entry& scanner_entry() noexcept {
+        return record_->scanner_entry();
+    }
+    [[nodiscard]] inbound_buffer_account* inbound_buffers() noexcept {
+        return record_->inbound_buffers();
+    }
+    [[nodiscard]] connection_transport transport() const noexcept {
+        return record_->transport();
+    }
+
+    [[nodiscard]] std::uint64_t connection_id() const noexcept {
+        return record_->connection_id();
+    }
+    [[nodiscard]] const std::shared_ptr<void>& state() const noexcept {
+        return record_->state();
+    }
+    [[nodiscard]] std::string_view local_address() const noexcept {
+        return record_->local_address();
+    }
+    [[nodiscard]] ip_endpoint local() const noexcept {
+        return record_->local();
+    }
+    [[nodiscard]] connection_endpoints endpoint_snapshot() const noexcept {
+        return record_->endpoint_snapshot();
+    }
+    void restrict_forwarding_trust(std::optional<ip_address> nearest_hop) noexcept {
+        record_->restrict_forwarding_trust(nearest_hop);
+    }
+    [[nodiscard]] bool forwarding_trust_restricted() const noexcept {
+        return record_->forwarding_trust_restricted();
+    }
+    [[nodiscard]] const std::optional<ip_address>& nearest_hop() const noexcept {
+        return record_->nearest_hop();
+    }
+    void set_reason(connection_close_reason reason) noexcept {
+        record_->set_reason(reason);
+    }
+    void note_read(std::size_t bytes) noexcept {
+        record_->note_read(bytes);
+    }
+    void note_write(std::size_t bytes) noexcept {
+        record_->note_write(bytes);
+    }
+    void note_transport_write(std::size_t bytes, const std::error_code& error) noexcept {
+        record_->note_transport_write(bytes, error);
+    }
+    void note_request() noexcept {
+        record_->note_request();
+    }
+    void note_error(const std::error_code& error) noexcept {
+        record_->note_error(error);
+    }
+    void note_exception(const std::exception_ptr& failure) noexcept {
+        record_->note_exception(failure);
+    }
+    [[nodiscard]] std::uint32_t interface_index() const noexcept {
+        return record_->interface_index();
+    }
+    void bind_transport(connection_transport transport_value) noexcept {
+        record_->bind_transport(transport_value);
+    }
+    void abort() noexcept {
+        record_->abort();
+    }
+    [[nodiscard]] bool aborted() const noexcept {
+        return record_->aborted();
+    }
+
+private:
+    std::unique_ptr<connection_control_record> record_;
+};
+
+inline connection_registry::~connection_registry() noexcept {
+    for (auto* node = head_; node != nullptr;) {
+        auto* const next = node->next_;
+        node->prev_ = nullptr;
+        node->next_ = nullptr;
+        node->registry_ = nullptr;
+        node = next;
+    }
+    head_ = nullptr;
+    by_id_.clear();
+}
 
 inline bool connection_registry::close_connection(std::uint64_t id) noexcept {
     if (id == 0) {
         return false;
     }
-    for (auto* node = head_; node != nullptr; node = node->next_) {
-        if (node->connection_id() == id) {
-            node->abort();
-            return true;
-        }
+    if (auto* const* found = by_id_.find(id)) {
+        (*found)->abort();
+        return true;
     }
     return false;
 }
 
 inline void connection_registry::close_listener(const void* listener) noexcept {
-    for (auto* node = head_; node != nullptr; node = node->next_) {
+    for (auto* node = head_; node != nullptr;) {
+        auto* const next = node->next_;
         if (node->listener_ == listener) {
             node->abort();
         }
+        node = next;
     }
 }
 

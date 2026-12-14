@@ -13,6 +13,7 @@
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/http1_message_body.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
@@ -208,7 +209,269 @@ template <typename visitor_type>
     return {};
 }
 
+enum class chunk_delimiter_status : std::uint8_t {
+    incomplete,
+    consumed,
+    invalid,
+};
+
+[[nodiscard]] chunk_delimiter_status consume_chunk_delimiter(std::string_view available, std::size_t& cursor) noexcept {
+    constexpr std::string_view crlf = "\r\n";
+    const auto prefix = available.substr(cursor, crlf.size());
+    if (!crlf.starts_with(prefix)) {
+        return chunk_delimiter_status::invalid;
+    }
+    if (prefix.size() != crlf.size()) {
+        return chunk_delimiter_status::incomplete;
+    }
+    cursor += crlf.size();
+    return chunk_delimiter_status::consumed;
+}
+
+void clear_chunk_trailer_block(http_field_block& trailers) noexcept {
+    if (trailers.heap_bytes() > http_retained_string_bytes) {
+        (void)std::exchange(trailers, {});
+    } else {
+        trailers.clear();
+    }
+}
+
+[[nodiscard]] tl::expected<void, http1_chunk_decode_error> publish_chunk_trailer_block(std::string_view trailers, http1_trailer_obs_fold obs_fold, http1_trailer_message trailer_message, http_field_block& out) {
+    // Received fields that were not permitted as trailers are discarded, never
+    // merged (RFC 9112 section 7.1.2), so framing validity depends only on
+    // field syntax and the section budget.
+    const auto discarded = [trailer_message](std::string_view name) noexcept {
+        return trailer_message == http1_trailer_message::request ? is_forbidden_http_request_trailer_field_name(name) : is_forbidden_http_response_trailer_field_name(name);
+    };
+    std::string unfolded;
+    const auto publish = [&out, &discarded, &unfolded](std::string_view name, std::string_view value, std::size_t unfolded_size) {
+        if (discarded(name)) {
+            return;
+        }
+        // RFC 9112 section 5.2: each accepted obs-fold becomes SP before the
+        // value is interpreted.
+        if (value.size() != unfolded_size) {
+            detail::copy_unfolded_field_lines(value, value.find('\r'), detail::field_line_folding_policy::http, unfolded);
+            value = unfolded;
+        }
+        out.append_lowercase(name, value);
+    };
+    try {
+        return visit_http1_trailer_block(trailers, obs_fold, publish);
+    } catch (...) {
+        clear_chunk_trailer_block(out);
+        throw;
+    }
+}
+
+template <typename progress_type, typename state_variant_type>
+[[nodiscard]] detail::http1_chunk_cursor::pull_step pull_chunk_framing(
+    std::string_view available,
+    std::size_t& cursor,
+    const protocol_byte_limit& body_limit,
+    http1_trailer_obs_fold obs_fold,
+    http1_trailer_message trailer_message,
+    state_variant_type& state,
+    std::size_t& size_line_search_offset,
+    std::size_t& trailer_search_offset,
+    std::size_t& remaining,
+    std::size_t& decoded_bytes,
+    std::size_t& framing_overhead_bytes,
+    http_field_block& trailers) {
+    if (const auto* error = std::get_if<http1_chunk_decode_error>(&state)) {
+        return *error;
+    }
+    const auto fail = [&](http1_chunk_decode_error error) noexcept -> detail::http1_chunk_cursor::pull_step {
+        state = error;
+        clear_chunk_trailer_block(trailers);
+        return error;
+    };
+    // Keep framing progress local across delimiter -> zero-chunk -> trailers
+    // until we can commit a non-throwing outcome; an exception while owning
+    // trailers leaves state ready to retry from the entry cursor.
+    auto phase = std::get<progress_type>(state);
+    for (;;) {
+        switch (phase) {
+            case progress_type::size_line: {
+                // Every LF must end a CRLF (RFC 9112 section 7.1), so a bare LF is
+                // rejected as soon as it arrives instead of waiting for a CRLF.
+                const auto line = available.substr(cursor, max_http_header_bytes);
+                const auto line_feed = line.find('\n', size_line_search_offset);
+                if (line_feed == std::string_view::npos) {
+                    const auto line_bytes = line.size();
+                    if (line_bytes >= max_http_header_bytes) {
+                        return fail(http1_chunk_decode_error::framing_limit_exceeded);
+                    }
+                    size_line_search_offset = line_bytes;
+                    state = progress_type::size_line;
+                    return decode_need_input{};
+                }
+                if (line_feed == 0 || line[line_feed - 1] != '\r') {
+                    return fail(http1_chunk_decode_error::invalid_framing);
+                }
+                const auto line_end = line_feed - 1;
+                const auto size_line = parse_http_chunk_size_line(line.substr(0, line_end));
+                if (!size_line) {
+                    return fail(http1_chunk_decode_error::invalid_framing);
+                }
+                // RFC 9112 section 7.1.1: a recipient ought to limit the total
+                // chunk-ext length of a message; leading zeros cost the same scan.
+                if (max_http_header_bytes - framing_overhead_bytes < size_line->overhead_bytes_) {
+                    return fail(http1_chunk_decode_error::framing_limit_exceeded);
+                }
+                cursor += line_end + 2;
+                if (size_line->size_ == 0) {
+                    phase = progress_type::trailers;
+                    break;
+                }
+                if (body_limit.addition_exceeds(decoded_bytes, size_line->size_)) {
+                    return fail(http1_chunk_decode_error::body_limit_exceeded);
+                }
+                size_line_search_offset = 0;
+                framing_overhead_bytes += size_line->overhead_bytes_;
+                decoded_bytes += size_line->size_;
+                remaining = size_line->size_;
+                phase = progress_type::body;
+                state = phase;
+                [[fallthrough]];
+            }
+            case progress_type::body: {
+                const auto bytes_value = (std::min)(remaining, available.size() - cursor);
+                if (bytes_value == 0) {
+                    return decode_need_input{};
+                }
+                return decode_output(available.substr(cursor, bytes_value));
+            }
+            case progress_type::delimiter:
+                switch (consume_chunk_delimiter(available, cursor)) {
+                    case chunk_delimiter_status::incomplete:
+                        return decode_need_input{};
+                    case chunk_delimiter_status::invalid:
+                        return fail(http1_chunk_decode_error::invalid_framing);
+                    case chunk_delimiter_status::consumed:
+                        phase = progress_type::size_line;
+                        break;
+                }
+                break;
+            case progress_type::trailers: {
+                const auto trailer_window = available.substr(cursor, max_http_header_bytes);
+                if (trailer_window.starts_with("\r\n")) {
+                    cursor += 2;
+                    state = progress_type::complete;
+                    return &trailers;
+                }
+                // Scan only bytes not examined by an earlier call. Each LF must be
+                // preceded by CR; an LF directly after a CRLF ends the section.
+                auto trailer_end = std::string_view::npos;
+                for (auto line_feed = trailer_window.find('\n', trailer_search_offset); line_feed != std::string_view::npos; line_feed = trailer_window.find('\n', line_feed + 1)) {
+                    if (line_feed == 0 || trailer_window[line_feed - 1] != '\r') {
+                        return fail(http1_chunk_decode_error::invalid_framing);
+                    }
+                    if (line_feed >= 3 && trailer_window[line_feed - 2] == '\n') {
+                        trailer_end = line_feed - 3;
+                        break;
+                    }
+                }
+                if (trailer_end == std::string_view::npos) {
+                    if (trailer_window.size() >= max_http_header_bytes) {
+                        return fail(http1_chunk_decode_error::framing_limit_exceeded);
+                    }
+                    trailer_search_offset = trailer_window.size();
+                    state = progress_type::trailers;
+                    return decode_need_input{};
+                }
+                if (const auto published = publish_chunk_trailer_block(trailer_window.substr(0, trailer_end), obs_fold, trailer_message, trailers); !published) {
+                    return fail(published.error());
+                }
+                cursor += trailer_end + 4;
+                state = progress_type::complete;
+                return &trailers;
+            }
+            case progress_type::complete:
+                clear_chunk_trailer_block(trailers);
+                return &trailers;
+        }
+    }
+}
+
+template <typename progress_type, typename state_variant_type>
+[[nodiscard]] std::optional<http1_chunk_decode_error> commit_chunk_payload_bytes(
+    std::string_view available,
+    std::size_t& cursor,
+    std::size_t consumed_payload_bytes,
+    state_variant_type& state,
+    std::size_t& remaining,
+    http_field_block& trailers) noexcept {
+    remaining -= consumed_payload_bytes;
+    cursor += consumed_payload_bytes;
+    if (remaining == 0) {
+        state = progress_type::delimiter;
+        // Consume a complete trailing delimiter alongside the final chunk bytes.
+        const auto delimiter = consume_chunk_delimiter(available, cursor);
+        if (delimiter == chunk_delimiter_status::invalid) {
+            state = http1_chunk_decode_error::invalid_framing;
+            clear_chunk_trailer_block(trailers);
+            return http1_chunk_decode_error::invalid_framing;
+        }
+        if (delimiter == chunk_delimiter_status::consumed) {
+            state = progress_type::size_line;
+        }
+    }
+    return std::nullopt;
+}
+
 }  // namespace
+
+namespace detail {
+
+http1_chunk_cursor::http1_chunk_cursor(http1_chunked_body_decoder_options config) noexcept :
+    body_limit_(config.body_limit_),
+    obs_fold_(config.obs_fold_),
+    trailer_message_(config.trailer_message_) {}
+
+http1_chunk_cursor::~http1_chunk_cursor() = default;
+
+std::size_t http1_chunk_cursor::begin_step(std::string_view available) {
+    if (available.size() < unreported_bytes_) {
+        throw std::invalid_argument("HTTP/1 body decoder retry requires the original input");
+    }
+    return std::exchange(unreported_bytes_, 0);
+}
+
+http1_chunk_cursor::pull_step http1_chunk_cursor::pull(std::string_view available, std::size_t& cursor) & {
+    const auto entry_cursor = cursor;
+    try {
+        return pull_chunk_framing<progress>(available, cursor, body_limit_, obs_fold_, trailer_message_, state_, size_line_search_offset_, trailer_search_offset_, remaining_, decoded_bytes_, framing_overhead_bytes_, trailers_);
+    } catch (...) {
+        unreported_bytes_ = entry_cursor;
+        throw;
+    }
+}
+
+std::optional<http1_chunk_decode_error> http1_chunk_cursor::commit_payload(std::string_view available, std::size_t& cursor, std::size_t consumed_payload_bytes) noexcept {
+    return commit_chunk_payload_bytes<progress>(available, cursor, consumed_payload_bytes, state_, remaining_, trailers_);
+}
+
+http_field_block http1_chunk_cursor::extract_trailers() & noexcept {
+    return std::exchange(trailers_, {});
+}
+
+void http1_chunk_cursor::retire_trailers() noexcept {
+    clear_chunk_trailer_block(trailers_);
+}
+
+void http1_chunk_cursor::reset() noexcept {
+    state_ = progress::size_line;
+    size_line_search_offset_ = 0;
+    trailer_search_offset_ = 0;
+    remaining_ = 0;
+    decoded_bytes_ = 0;
+    framing_overhead_bytes_ = 0;
+    unreported_bytes_ = 0;
+    clear_chunk_trailer_block(trailers_);
+}
+
+}  // namespace detail
 
 http1_chunked_body_decoder::http1_chunked_body_decoder(http1_chunked_body_decoder_options config) noexcept :
     body_limit_(config.body_limit_),
@@ -244,177 +507,43 @@ http1_chunk_decode_result http1_chunked_body_decoder::decode(std::string_view av
     if (max_body_bytes == 0) {
         throw std::invalid_argument("HTTP/1 chunk decode body quota must be greater than zero");
     }
-    if (const auto* error = std::get_if<http1_chunk_decode_error>(&state_)) {
-        return http1_chunk_decode_result(0, http1_chunk_decode_failure(*error));
-    }
     std::size_t cursor = 0;
-    // Keep framing progress local until we can report the consumed prefix.
-    // Owning the trailers may throw after scanning a delimiter and zero chunk.
-    auto phase = std::get<progress>(state_);
-    for (;;) {
-        switch (phase) {
-            case progress::size_line: {
-                // Every LF must end a CRLF (RFC 9112 section 7.1), so a bare LF is
-                // rejected as soon as it arrives instead of waiting for a CRLF.
-                const auto line = available.substr(cursor, max_http_header_bytes);
-                const auto line_feed = line.find('\n', size_line_search_offset_);
-                if (line_feed == std::string_view::npos) {
-                    const auto line_bytes = line.size();
-                    if (line_bytes >= max_http_header_bytes) {
-                        return fail(cursor, http1_chunk_decode_error::framing_limit_exceeded);
-                    }
-                    size_line_search_offset_ = line_bytes;
-                    state_ = progress::size_line;
-                    return http1_chunk_decode_result(cursor, decode_need_input{});
-                }
-                if (line_feed == 0 || line[line_feed - 1] != '\r') {
-                    return fail(cursor, http1_chunk_decode_error::invalid_framing);
-                }
-                const auto line_end = line_feed - 1;
-                const auto size_line = parse_http_chunk_size_line(line.substr(0, line_end));
-                if (!size_line) {
-                    return fail(cursor, http1_chunk_decode_error::invalid_framing);
-                }
-                // RFC 9112 section 7.1.1: a recipient ought to limit the total
-                // chunk-ext length of a message; leading zeros cost the same scan.
-                if (max_http_header_bytes - framing_overhead_bytes_ < size_line->overhead_bytes_) {
-                    return fail(cursor, http1_chunk_decode_error::framing_limit_exceeded);
-                }
-                cursor += line_end + 2;
-                if (size_line->size_ == 0) {
-                    phase = progress::trailers;
-                    break;
-                }
-                if (body_limit_.addition_exceeds(decoded_bytes_, size_line->size_)) {
-                    return fail(cursor, http1_chunk_decode_error::body_limit_exceeded);
-                }
-                size_line_search_offset_ = 0;
-                framing_overhead_bytes_ += size_line->overhead_bytes_;
-                decoded_bytes_ += size_line->size_;
-                remaining_ = size_line->size_;
-                phase = progress::body;
-                state_ = phase;
-                break;
-            }
-            case progress::body: {
-                const auto bytes_value = (std::min)({remaining_, available.size() - cursor, max_body_bytes});
-                if (bytes_value == 0) {
-                    return http1_chunk_decode_result(cursor, decode_need_input{});
-                }
-                const auto body = available.substr(cursor, bytes_value);
-                remaining_ -= bytes_value;
-                cursor += bytes_value;
-                if (remaining_ == 0) {
-                    state_ = progress::delimiter;
-                    // Consume a complete delimiter with the final data bytes.
-                    const auto delimiter = consume_delimiter(available, cursor);
-                    if (delimiter == delimiter_status::invalid) {
-                        return fail(cursor, http1_chunk_decode_error::invalid_framing);
-                    }
-                    if (delimiter == delimiter_status::consumed) {
-                        state_ = progress::size_line;
-                    }
-                }
-                return http1_chunk_decode_result(cursor, decode_output(body));
-            }
-            case progress::delimiter:
-                switch (consume_delimiter(available, cursor)) {
-                    case delimiter_status::incomplete:
-                        return http1_chunk_decode_result(cursor, decode_need_input{});
-                    case delimiter_status::invalid:
-                        return fail(cursor, http1_chunk_decode_error::invalid_framing);
-                    case delimiter_status::consumed:
-                        phase = progress::size_line;
-                        break;
-                }
-                break;
-            case progress::trailers: {
-                const auto trailers = available.substr(cursor, max_http_header_bytes);
-                if (trailers.starts_with("\r\n")) {
-                    state_ = progress::complete;
-                    return http1_chunk_decode_result(cursor + 2, http1_chunk_decode_complete(trailers_));
-                }
-                // Scan only bytes not examined by an earlier call. Each LF must be
-                // preceded by CR; an LF directly after a CRLF ends the section.
-                auto trailer_end = std::string_view::npos;
-                for (auto line_feed = trailers.find('\n', trailer_search_offset_); line_feed != std::string_view::npos; line_feed = trailers.find('\n', line_feed + 1)) {
-                    if (line_feed == 0 || trailers[line_feed - 1] != '\r') {
-                        return fail(cursor, http1_chunk_decode_error::invalid_framing);
-                    }
-                    if (line_feed >= 3 && trailers[line_feed - 2] == '\n') {
-                        trailer_end = line_feed - 3;
-                        break;
-                    }
-                }
-                if (trailer_end == std::string_view::npos) {
-                    if (trailers.size() >= max_http_header_bytes) {
-                        return fail(cursor, http1_chunk_decode_error::framing_limit_exceeded);
-                    }
-                    trailer_search_offset_ = trailers.size();
-                    state_ = progress::trailers;
-                    return http1_chunk_decode_result(cursor, decode_need_input{});
-                }
-                const auto trailer_bytes = trailer_end + 4;
-                if (const auto published = publish_trailers(trailers.substr(0, trailer_end)); !published) {
-                    return fail(cursor, published.error());
-                }
-                state_ = progress::complete;
-                return http1_chunk_decode_result(cursor + trailer_bytes, http1_chunk_decode_complete(trailers_));
-            }
-            case progress::complete:
-                clear_trailers();
-                return http1_chunk_decode_result(cursor, http1_chunk_decode_complete(trailers_));
-        }
+    const auto pulled = pull_chunk_framing<progress>(available, cursor, body_limit_, obs_fold_, trailer_message_, state_, size_line_search_offset_, trailer_search_offset_, remaining_, decoded_bytes_, framing_overhead_bytes_, trailers_);
+    if (const auto* error = std::get_if<http1_chunk_decode_error>(&pulled)) {
+        return http1_chunk_decode_result(cursor, http1_chunk_decode_failure(*error));
     }
+    if (std::holds_alternative<decode_need_input>(pulled)) {
+        return http1_chunk_decode_result(cursor, decode_need_input{});
+    }
+    if (const auto* const* completed_trailers = std::get_if<const http_field_block*>(&pulled)) {
+        return http1_chunk_decode_result(cursor, http1_chunk_decode_complete(**completed_trailers));
+    }
+    const auto payload = std::get<decode_output>(pulled).text();
+    const auto body = payload.substr(0, (std::min)(payload.size(), max_body_bytes));
+    if (const auto delimiter_error = commit_chunk_payload_bytes<progress>(available, cursor, body.size(), state_, remaining_, trailers_)) {
+        return http1_chunk_decode_result(cursor, http1_chunk_decode_failure(*delimiter_error));
+    }
+    return http1_chunk_decode_result(cursor, decode_output(body));
 }
 
 http1_chunked_body_decoder::delimiter_status http1_chunked_body_decoder::consume_delimiter(std::string_view available, std::size_t& cursor) noexcept {
-    constexpr std::string_view crlf = "\r\n";
-    const auto prefix = available.substr(cursor, crlf.size());
-    if (!crlf.starts_with(prefix)) {
-        return delimiter_status::invalid;
+    switch (consume_chunk_delimiter(available, cursor)) {
+        case chunk_delimiter_status::incomplete:
+            return delimiter_status::incomplete;
+        case chunk_delimiter_status::consumed:
+            return delimiter_status::consumed;
+        case chunk_delimiter_status::invalid:
+            return delimiter_status::invalid;
     }
-    if (prefix.size() != crlf.size()) {
-        return delimiter_status::incomplete;
-    }
-    cursor += crlf.size();
-    return delimiter_status::consumed;
+    return delimiter_status::invalid;
 }
 
 tl::expected<void, http1_chunk_decode_error> http1_chunked_body_decoder::publish_trailers(std::string_view trailers) {
-    // Received fields that were not permitted as trailers are discarded, never
-    // merged (RFC 9112 section 7.1.2), so framing validity depends only on
-    // field syntax and the section budget.
-    const auto discarded = [message = trailer_message_](std::string_view name) noexcept {
-        return message == http1_trailer_message::request ? is_forbidden_http_request_trailer_field_name(name) : is_forbidden_http_response_trailer_field_name(name);
-    };
-    std::string unfolded;
-    const auto publish = [this, &discarded, &unfolded](std::string_view name, std::string_view value, std::size_t unfolded_size) {
-        if (discarded(name)) {
-            return;
-        }
-        // RFC 9112 section 5.2: each accepted obs-fold becomes SP before the
-        // value is interpreted.
-        if (value.size() != unfolded_size) {
-            detail::copy_unfolded_field_lines(value, value.find('\r'), detail::field_line_folding_policy::http, unfolded);
-            value = unfolded;
-        }
-        trailers_.append_lowercase(name, value);
-    };
-    try {
-        return visit_http1_trailer_block(trailers, obs_fold_, publish);
-    } catch (...) {
-        clear_trailers();
-        throw;
-    }
+    return publish_chunk_trailer_block(trailers, obs_fold_, trailer_message_, trailers_);
 }
 
 void http1_chunked_body_decoder::clear_trailers() noexcept {
-    if (trailers_.heap_bytes() > http_retained_string_bytes) {
-        (void)extract_trailers();
-    } else {
-        trailers_.clear();
-    }
+    clear_chunk_trailer_block(trailers_);
 }
 
 http1_chunk_decode_result http1_chunked_body_decoder::fail(std::size_t consumed_bytes, http1_chunk_decode_error error) noexcept {

@@ -865,6 +865,7 @@ template <typename... args_type>
 concept redis_pair_argument_pack = redis_argument_pack<args_type...> && sizeof...(args_type) % 2 == 0;
 
 namespace detail {
+struct redis_executor_access;
 class redis_client_runtime;
 class redis_client_state;
 class redis_subscription_connection;
@@ -2448,6 +2449,7 @@ public:
     [[nodiscard]] redis_repository<entity_type> repository() const;
 
 private:
+    friend struct detail::redis_executor_access;
     friend class detail::redis_client_runtime;
     friend class redis_command_set<redis_executor>;
     template <typename entity_type>
@@ -2548,6 +2550,7 @@ public:
     const worker_ref& worker() const&& = delete;
 
 private:
+    friend struct detail::redis_executor_access;
     std::shared_ptr<detail::redis_client_state> state_;
 };
 

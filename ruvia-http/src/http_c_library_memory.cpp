@@ -67,11 +67,10 @@ namespace {
 
 struct allocation_header final {
     std::size_t total_;
-    std::size_t budgeted_;
 };
 
 constexpr std::size_t allocation_alignment = alignof(std::max_align_t);
-// The prefix keeps the payload max-aligned while recording total and budgeted bytes.
+// The prefix keeps the payload max-aligned while recording total allocated bytes.
 constexpr std::size_t allocation_prefix_bytes = ((sizeof(allocation_header) + allocation_alignment - 1) / allocation_alignment) * allocation_alignment;
 
 [[nodiscard]] std::byte* allocation_base(void* pointer) noexcept {
@@ -84,8 +83,8 @@ constexpr std::size_t allocation_prefix_bytes = ((sizeof(allocation_header) + al
     return header;
 }
 
-void write_allocation_header(std::byte* base, std::size_t total, std::size_t budgeted) noexcept {
-    const allocation_header header{total, budgeted};
+void write_allocation_header(std::byte* base, std::size_t total) noexcept {
+    const allocation_header header{total};
     std::memcpy(base, &header, sizeof(header));
 }
 
@@ -149,32 +148,23 @@ void* http_c_library_memory::allocate(std::size_t size, void* context) noexcept 
         return nullptr;
     }
     const std::size_t covered = (std::min)(effective_size, self.reserved_remaining_);
-    std::size_t extra = effective_size - covered;
+    const std::size_t extra = effective_size - covered;
     if (extra > 0) {
         if (extra > self.native_budget_ - self.live_bytes_) {
-            if (self.soft_budget_fallback_) {
-                extra = 0;
-            } else {
-                self.budget_exceeded_ = true;
-                if (self.throw_on_budget_exceeded_ && !self.failure_) {
-                    self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-                }
-                return nullptr;
+            self.budget_exceeded_ = true;
+            if (self.throw_on_budget_exceeded_ && !self.failure_) {
+                self.failure_ = std::make_exception_ptr(std::bad_alloc{});
             }
+            return nullptr;
         }
-        if (extra > 0 && self.memory_ != nullptr && extra > self.memory_->max_bytes_ - self.memory_->live_bytes_) {
-            if (self.soft_budget_fallback_) {
-                extra = 0;
-            } else {
-                if (!self.failure_) {
-                    self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-                }
-                return nullptr;
+        if (self.memory_ != nullptr && extra > self.memory_->max_bytes_ - self.memory_->live_bytes_) {
+            if (!self.failure_) {
+                self.failure_ = std::make_exception_ptr(std::bad_alloc{});
             }
+            return nullptr;
         }
     }
     const std::size_t total = effective_size + allocation_prefix_bytes;
-    const std::size_t block_budgeted = covered + extra;
     self.reserved_remaining_ -= covered;
     self.live_bytes_ += extra;
     bool reserved_external = false;
@@ -184,7 +174,7 @@ void* http_c_library_memory::allocate(std::size_t size, void* context) noexcept 
             reserved_external = true;
         }
         auto* base = static_cast<std::byte*>(self.memory_ != nullptr ? self.memory_->allocate_storage(total, allocation_alignment) : ::operator new(total, std::align_val_t{allocation_alignment}));
-        write_allocation_header(base, total, block_budgeted);
+        write_allocation_header(base, total);
         return base + allocation_prefix_bytes;
     } catch (...) {
         if (reserved_external) {
@@ -227,7 +217,7 @@ void http_c_library_memory::deallocate(void* pointer, void* context) noexcept {
     } else {
         ::operator delete(base, header.total_, std::align_val_t{allocation_alignment});
     }
-    self.release_budgeted(header.budgeted_);
+    self.release_budgeted(header.total_ - allocation_prefix_bytes);
 }
 
 void* http_c_library_memory::allocate_zeroed(std::size_t count, std::size_t size, void* context) noexcept {
@@ -253,7 +243,6 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
     auto& self = *static_cast<http_c_library_memory*>(context);
     const auto old_header = read_allocation_header(pointer);
     const std::size_t old_size = old_header.total_ - allocation_prefix_bytes;
-    const std::size_t old_budgeted = old_header.budgeted_;
     const std::size_t new_size = size == 0 ? std::size_t{1} : size;
     if (new_size == old_size) {
         return pointer;
@@ -263,39 +252,27 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
         return nullptr;
     }
     const std::size_t new_total = new_size + allocation_prefix_bytes;
-    std::size_t target_budgeted = new_size;
     std::size_t covered = 0;
     std::size_t extra = 0;
-    if (new_size >= old_budgeted) {
-        const std::size_t need = new_size - old_budgeted;
+    if (new_size > old_size) {
+        const std::size_t need = new_size - old_size;
         covered = (std::min)(need, self.reserved_remaining_);
         extra = need - covered;
         if (extra > 0) {
             if (extra > self.native_budget_ - self.live_bytes_) {
-                if (self.soft_budget_fallback_) {
-                    // Keep the existing charge and apply available reservation;
-                    // only the bytes that could not be reserved are unbudgeted.
-                    extra = 0;
-                } else {
-                    self.budget_exceeded_ = true;
-                    if (self.throw_on_budget_exceeded_ && !self.failure_) {
-                        self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-                    }
-                    return nullptr;
+                self.budget_exceeded_ = true;
+                if (self.throw_on_budget_exceeded_ && !self.failure_) {
+                    self.failure_ = std::make_exception_ptr(std::bad_alloc{});
                 }
+                return nullptr;
             }
-            if (extra > 0 && self.memory_ != nullptr && extra > self.memory_->max_bytes_ - self.memory_->live_bytes_) {
-                if (self.soft_budget_fallback_) {
-                    extra = 0;
-                } else {
-                    if (!self.failure_) {
-                        self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-                    }
-                    return nullptr;
+            if (self.memory_ != nullptr && extra > self.memory_->max_bytes_ - self.memory_->live_bytes_) {
+                if (!self.failure_) {
+                    self.failure_ = std::make_exception_ptr(std::bad_alloc{});
                 }
+                return nullptr;
             }
         }
-        target_budgeted = old_budgeted + covered + extra;
     }
     bool reserved_external = false;
     try {
@@ -304,7 +281,7 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
             reserved_external = true;
         }
         auto* new_base = static_cast<std::byte*>(self.memory_ != nullptr ? self.memory_->allocate_storage(new_total, allocation_alignment) : ::operator new(new_total, std::align_val_t{allocation_alignment}));
-        write_allocation_header(new_base, new_total, target_budgeted);
+        write_allocation_header(new_base, new_total);
         const std::size_t copy_bytes = (std::min)(size, old_size);
         if (copy_bytes != 0) {
             std::memcpy(new_base + allocation_prefix_bytes, pointer, copy_bytes);
@@ -315,11 +292,11 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
         } else {
             ::operator delete(old_base, old_header.total_, std::align_val_t{allocation_alignment});
         }
-        if (target_budgeted >= old_budgeted) {
+        if (new_size >= old_size) {
             self.reserved_remaining_ -= covered;
             self.live_bytes_ += extra;
         } else {
-            self.release_budgeted(old_budgeted - target_budgeted);
+            self.release_budgeted(old_size - new_size);
         }
         return new_base + allocation_prefix_bytes;
     } catch (...) {

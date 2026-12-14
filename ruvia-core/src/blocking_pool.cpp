@@ -354,6 +354,10 @@ auto blocking_pool::impl_type::post(prepare_type prepare, settle_type settle) {
         release_reservation(*node);
         throw;
     }
+    if (!node->task_) {
+        release_reservation(*node);
+        return settle(post_status::stopping, nullptr);
+    }
     bool stopped = false;
     {
         std::lock_guard lock(mutex_);

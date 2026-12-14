@@ -23,6 +23,7 @@
 #include <openssl/ssl.h>
 
 #include "connection_scanner.h"
+#include "duplex_byte_lane.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
@@ -48,6 +49,7 @@ class client_tcp_transport;
 
 namespace ruvia::detail {
 
+class connection_control_record;
 class connection_lifecycle;
 
 // Activated after the CONNECT head has been flushed and before tunnel I/O starts.
@@ -81,7 +83,7 @@ private:
     SSL& ssl_;
     asio::ip::tcp::socket& socket_;
     const worker_ref& worker_;
-    connection_lifecycle* lifecycle_;
+    connection_control_record* record_;
     BIO* previous_{nullptr};
     std::vector<char> bytes_;
     std::size_t head_{0};
@@ -251,7 +253,7 @@ public:
     void abort(duplex_abort_mode mode = duplex_abort_mode::normal) noexcept;
     [[nodiscard]] task<void> finish(operation_options operation = {});
     [[nodiscard]] bool aborted() const noexcept {
-        return aborted_;
+        return lane_.aborted();
     }
     // Aborts the transport once no tunnel byte has moved for `timeout`; the
     // scanner check stays registered until the session is destroyed.
@@ -266,7 +268,6 @@ private:
     class write_activity;
 
     static void idle_tick(void* raw, std::int64_t now) noexcept;
-    static void wake_read(void* raw) noexcept;
     static void abort_thunk_default(void* raw) noexcept;
 
     [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
@@ -276,7 +277,6 @@ private:
     [[nodiscard]] static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
     [[nodiscard]] static task<bool> write_datagram_thunk(void* raw, std::string_view bytes, operation_options operation);
 
-    void require_active() const;
     [[nodiscard]] task<bool> read_some();
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation);
     [[nodiscard]] task<void> write_chunk(outbound_bytes bytes_value, operation_options operation);
@@ -285,7 +285,6 @@ private:
     [[nodiscard]] task<bool> write_datagram(std::string_view bytes, operation_options operation);
 
     duplex_byte_transport transport_;
-    const worker_ref& worker_;
     // The chunk the last read returned, consumed when the next read starts.
     http_io_buffer read_buffer_;
     inbound_buffer_reservation read_reservation_;
@@ -294,18 +293,11 @@ private:
     // The preread chunk the last read returned.
     std::string delivered_;
     inbound_buffer_reservation delivered_reservation_;
-    bool ended_{false};
-    bool receive_ended_{false};
-    bool aborted_{false};
-    bool read_active_{false};
-    bool write_active_{false};
     // Writes started and not yet finished; idleness counts none of them.
     std::uint32_t writes_in_flight_{0};
     std::int64_t last_transfer_ms_{steady_stamp_ms()};
     std::int64_t idle_timeout_ms_{0};
-    asio::cancellation_signal read_cancellation_;
-    operation_interrupt_source interrupts_;
-    ::ruvia::operation_scope operations_;
+    duplex_byte_lane lane_;
     // Declared last so destruction unregisters before the state it reads.
     connection_scanner::periodic_check_registration idle_check_;
 };

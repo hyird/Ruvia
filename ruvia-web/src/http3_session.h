@@ -3,7 +3,6 @@
 #if defined(RUVIA_ENABLE_HTTP3)
 
 #include <array>
-#include <bit>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -16,7 +15,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,6 +27,7 @@
 #include "context_access.h"
 #include "http3_endpoint.h"
 #include "http3_quic_driver.h"
+#include "indexed_stream_table.h"
 #include "multiplexed_session.h"
 #include "response_file.h"
 #include "route_table.h"
@@ -219,9 +218,9 @@ public:
     http3_buffered_response_writer(http3_buffered_response_writer&&) = delete;
     http3_buffered_response_writer& operator=(http3_buffered_response_writer&&) = delete;
 
-    [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
+    [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
     [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
+    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan);
 
 private:
     [[nodiscard]] bool stream_ended(http_stream_id stream_id) noexcept;
@@ -295,98 +294,7 @@ public:
     [[nodiscard]] http3_quic_status submit_datagram(http_stream_id stream_id, std::span<const std::byte> payload);
 
 private:
-    // Address-stable stream table: 8 inline slots avoid per-stream heap
-    // allocation for typical HTTP/3 concurrency, spilling into an address-stable
-    // unordered_map only above 8 concurrent streams.
-    class http3_stream_table final {
-    public:
-        [[nodiscard]] http3_stream* find(http_stream_id stream_id) noexcept {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if (inline_ids_[idx] == stream_id) {
-                    return &*inline_[idx];
-                }
-            }
-            const auto found = overflow_.find(stream_id);
-            return found == overflow_.end() ? nullptr : &found->second;
-        }
-
-        template <typename... args_type>
-        [[nodiscard]] http3_stream& emplace(http_stream_id stream_id, args_type&&... args) {
-            if (inline_active_mask_ != 0xFFU) {
-                const auto idx = static_cast<std::size_t>(std::countr_one(inline_active_mask_));
-                inline_[idx].emplace(std::forward<args_type>(args)...);
-                inline_ids_[idx] = stream_id;
-                inline_active_mask_ |= static_cast<std::uint8_t>(1U << idx);
-                ++size_;
-                return *inline_[idx];
-            }
-            auto [position, inserted] = overflow_.try_emplace(stream_id, std::forward<args_type>(args)...);
-            if (inserted) {
-                ++size_;
-            }
-            return position->second;
-        }
-
-        bool erase(http_stream_id stream_id) noexcept {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if (inline_ids_[idx] == stream_id) {
-                    inline_active_mask_ &= static_cast<std::uint8_t>(~(1U << idx));
-                    inline_ids_[idx] = 0;
-                    inline_[idx].reset();
-                    --size_;
-                    return true;
-                }
-            }
-            if (overflow_.erase(stream_id) != 0) {
-                --size_;
-                return true;
-            }
-            return false;
-        }
-
-        [[nodiscard]] bool empty() const noexcept {
-            return size_ == 0;
-        }
-
-        template <typename fn_type>
-        void for_each(fn_type&& fn) {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                fn(inline_ids_[idx], *inline_[idx]);
-            }
-            for (auto& [stream_id, stream] : overflow_) {
-                fn(stream_id, stream);
-            }
-        }
-
-        template <typename fn_type>
-        void for_each_removable(fn_type&& fn) {
-            for (auto mask = inline_active_mask_; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1U)) {
-                const auto idx = static_cast<std::size_t>(std::countr_zero(mask));
-                if ((inline_active_mask_ & static_cast<std::uint8_t>(1U << idx)) != 0) {
-                    fn(inline_ids_[idx], *inline_[idx]);
-                }
-            }
-            for (auto it = overflow_.begin(); it != overflow_.end();) {
-                const auto stream_id = it->first;
-                auto& stream = it->second;
-                ++it;
-                fn(stream_id, stream);
-            }
-        }
-
-    private:
-        static constexpr std::size_t inline_capacity = 8;
-        static_assert(inline_capacity == 8);
-
-        std::array<http_stream_id, inline_capacity> inline_ids_{};
-        std::uint8_t inline_active_mask_{0};
-        std::array<std::optional<http3_stream>, inline_capacity> inline_{};
-        std::unordered_map<http_stream_id, http3_stream> overflow_;
-        std::size_t size_{0};
-    };
+    using http3_stream_table = indexed_stream_table<http_stream_id, http3_stream>;
 
     enum class lifecycle_type : std::uint8_t {
         open,
@@ -490,6 +398,7 @@ private:
     // A writer pass completed after the final GOAWAY was queued, so the
     // drain's CONNECTION_CLOSE no longer overtakes it.
     bool final_goaway_flushed_{false};
+    bool datagram_output_blocked_{false};
     // The deadline the expiry timer is armed for, in ngtcp2 time.
     ngtcp2_tstamp armed_expiry_{UINT64_MAX};
     connection_scanner::entry scanner_entry_;

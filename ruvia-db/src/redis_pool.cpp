@@ -119,18 +119,30 @@ struct redis_pool::shared_member final {
         wire_(std::move(wire)),
         operation_timeout_(operation_timeout_value),
         stop_token_(stop_token_value),
-        target_(target),
-        cancellation_(pool.shared_cancellation_target_, cancellation_id_) {
-        next_ = pool_.shared_members_;
-        if (next_ != nullptr) {
-            next_->previous_ = this;
+        target_(target) {
+        if (!pool_.slots_.worker().is_current()) {
+            throw std::logic_error("worker cancellation operation id must be allocated on its bound worker");
         }
-        pool_.shared_members_ = this;
-        cancellation_.arm(stop_token_);
+        if (stop_token_.stoppable()) {
+            cancellation_ticket_ = pool_.shared_cancellations_.insert(this);
+            try {
+                cancellation_.emplace(pool_.shared_cancellation_target_, cancellation_id_, cancellation_ticket_);
+                cancellation_->arm(stop_token_);
+            } catch (...) {
+                cancellation_.reset();
+                if (cancellation_ticket_ != 0) {
+                    (void)pool_.shared_cancellations_.erase(std::exchange(cancellation_ticket_, 0));
+                }
+                throw;
+            }
+        }
     }
 
     ~shared_member() {
         cancellation_.reset();
+        if (cancellation_ticket_ != 0) {
+            (void)pool_.shared_cancellations_.erase(std::exchange(cancellation_ticket_, 0));
+        }
         timer_.cancel();
         pool_.retire_shared_member(*this);
     }
@@ -175,11 +187,10 @@ struct redis_pool::shared_member final {
     bool cancel_requested_{false};
     shared_member* previous_parked_{nullptr};
     shared_member* next_parked_{nullptr};
-    shared_member* previous_{nullptr};
-    shared_member* next_{nullptr};
     worker_timer_registration timer_;
     std::uint64_t cancellation_id_{0};
-    worker_cancellation_registration<shared_cancellation_target_type> cancellation_;
+    std::uint64_t cancellation_ticket_{0};
+    std::optional<worker_cancellation_registration<shared_cancellation_target_type>> cancellation_;
 };
 
 // Releasing a slot can hand it directly to a parked shared command. The
@@ -279,6 +290,7 @@ redis_pool::redis_pool(asio::io_context& io_context, const redis_config_storage&
     connections_.reserve(pool_size);
     if (allow_sharing_) {
         shared_groups_.reserve(pool_size);
+        shared_load_buckets_.resize(pool_size);
     }
     for (std::size_t i = 0; i < pool_size; ++i) {
         connections_.push_back(std::make_unique<redis_connection>(io_context, tls_context, slots_.worker(), config_, wire_counters_));
@@ -296,17 +308,93 @@ redis_pool::~redis_pool() {
 }
 
 task<void> redis_pool::connect(operation_options options) {
+    if (connections_.empty()) {
+        co_return;
+    }
     const operation_deadline deadline(options.timeout_);
-    for (std::size_t slot = 0; slot < connections_.size(); ++slot) {
-        // Startup has exclusive access to these slots until the client is ready.
-        // Reuse command cancellation routing throughout DNS, TCP/TLS and setup.
-        slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
-        slots_.throw_if_aborted(slot);
+    if (connections_.size() == 1) {
+        slot_pool_type::cancellation_guard cancellation(slots_, 0, options.stop_token_);
+        slots_.throw_if_aborted(0);
         if (deadline.expired()) {
             throw redis_error(backend_error_code::timeout, "redis connect timed out");
         }
-        co_await connections_[slot]->connect(&deadline, command_timeout_);
-        slots_.throw_if_aborted(slot);
+        co_await connections_[0]->connect(&deadline, command_timeout_);
+        slots_.throw_if_aborted(0);
+        co_return;
+    }
+
+    if (!slots_.worker().is_current()) {
+        throw std::logic_error("worker cancellation registration must run on its bound worker");
+    }
+    if (slots_.closing()) {
+        slot_policy::throw_aborted(*this, pool_slot_abort_reason::closing);
+    }
+    if (options.stop_token_.stop_requested()) {
+        slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
+    }
+    if (deadline.expired()) {
+        throw redis_error(backend_error_code::timeout, "redis connect timed out");
+    }
+
+    constexpr std::size_t max_concurrent_connects = 8;
+    const std::size_t worker_count = (std::min)(connections_.size(), max_concurrent_connects);
+    stop_source attempt_stop;
+    const linked_operation_options linked({.stop_token_ = options.stop_token_}, attempt_stop.token());
+    std::size_t next_slot = 0;
+    std::exception_ptr first_failure;
+    const auto connect_worker = [&]() -> task<void> {
+        try {
+            while (!first_failure && !attempt_stop.stop_requested()) {
+                const std::size_t slot = next_slot++;
+                if (slot >= connections_.size()) {
+                    break;
+                }
+                // Startup has exclusive access to these slots until the client is ready.
+                // Reuse command cancellation routing throughout DNS, TCP/TLS and setup.
+                slot_pool_type::cancellation_guard cancellation(slots_, slot, linked.options().stop_token_);
+                slots_.throw_if_aborted(slot);
+                if (deadline.expired()) {
+                    throw redis_error(backend_error_code::timeout, "redis connect timed out");
+                }
+                co_await connections_[slot]->connect(&deadline, command_timeout_);
+                slots_.throw_if_aborted(slot);
+            }
+        } catch (...) {
+            if (!first_failure) {
+                first_failure = std::current_exception();
+            }
+            attempt_stop.request_stop();
+        }
+    };
+
+    task_scope connect_tasks(slots_.worker());
+    std::exception_ptr spawn_failure;
+    try {
+        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
+            connect_tasks.spawn(connect_worker());
+        }
+    } catch (...) {
+        spawn_failure = std::current_exception();
+        attempt_stop.request_stop();
+    }
+    co_await connect_tasks.join();
+
+    if (first_failure != nullptr || spawn_failure != nullptr) {
+        disconnect_all();
+        if (slots_.closing()) {
+            slot_policy::throw_aborted(*this, pool_slot_abort_reason::closing);
+        }
+        if (options.stop_token_.stop_requested()) {
+            slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
+        }
+        std::rethrow_exception(first_failure != nullptr ? first_failure : spawn_failure);
+    }
+}
+
+void redis_pool::disconnect_all() noexcept {
+    for (std::size_t slot = 0; slot < connections_.size(); ++slot) {
+        connections_[slot]->close();
+        slots_.reset_abort(slot);
     }
 }
 
@@ -330,6 +418,7 @@ void redis_pool::close_now() noexcept {
     for (std::size_t slot = 0; slot < connections_.size(); ++slot) {
         connections_[slot]->abort(client_abort_reason::closing);
         if (allow_sharing_) {
+            shared_load_buckets_.remove(slot);
             auto& group = *shared_groups_[slot];
             if (group.active_) {
                 group.closing_ = true;
@@ -392,11 +481,10 @@ void redis_pool::prepare_write_buffer(std::string& write_buffer, redis_owned_com
     if (wire.empty()) {
         throw std::invalid_argument("redis command must not be empty");
     }
-    if (source.inline_size_ == 0 && source.wire_.capacity() > write_buffer.capacity()) {
+    if (source.inline_size_ == 0) {
         write_buffer = std::move(source.wire_);
     } else {
         write_buffer.assign(wire.data(), wire.size());
-        std::string().swap(source.wire_);
     }
     source.inline_size_ = 0;
 }
@@ -431,7 +519,7 @@ task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_rep
         slots_.throw_if_aborted(slot);
 
         auto& write_buffer = connection.write_buffer();
-        if (auto* owned = std::get_if<std::string>(&wire); owned != nullptr && owned->capacity() > write_buffer.capacity()) {
+        if (auto* owned = std::get_if<std::string>(&wire)) {
             write_buffer = std::move(*owned);
         } else {
             write_buffer.assign(command_wire_view(wire));
@@ -481,33 +569,32 @@ bool redis_pool::may_share(std::uint64_t arrival) const noexcept {
     return !exclusive.has_value() || arrival < *exclusive;
 }
 
-std::optional<std::size_t> redis_pool::roomiest_shared_slot() const noexcept {
-    std::optional<std::size_t> best;
-    std::size_t best_room = 0;
-    for (std::size_t slot = 0; slot < shared_groups_.size(); ++slot) {
-        const auto& group = *shared_groups_[slot];
-        if (!group.joinable()) {
-            continue;
-        }
-        const auto room = group.room();
-        if (room > best_room) {
-            best = slot;
-            best_room = room;
-        }
+void redis_pool::sync_shared_slot_load(std::size_t slot) noexcept {
+    if (!allow_sharing_) {
+        return;
     }
-    return best;
+    const auto& group = *shared_groups_[slot];
+    shared_load_buckets_.update(slot, group.joinable(), group.pending_);
+}
+
+std::optional<std::size_t> redis_pool::roomiest_shared_slot() const noexcept {
+    return shared_load_buckets_.roomiest_slot();
 }
 
 void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role) {
     auto& group = *shared_groups_[slot];
     const auto idx = (group.head_ + group.pending_) % pipeline_depth;
-    try {
-        group.staging_buffer_.append(command_wire_view(member.wire_));
-    } catch (...) {
-        if (role == shared_join_role::new_slot) {
-            slots_.release(slot);
+    if (auto* const owned = std::get_if<std::string>(&member.wire_); owned != nullptr && group.staging_buffer_.empty()) {
+        group.staging_buffer_.swap(*owned);
+    } else {
+        try {
+            group.staging_buffer_.append(command_wire_view(member.wire_));
+        } catch (...) {
+            if (role == shared_join_role::new_slot) {
+                slots_.release(slot);
+            }
+            throw;
         }
-        throw;
     }
     member.wire_.emplace<borrowed_text>();
     group.records_[idx] = &member;
@@ -535,11 +622,13 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, share
             group.active_ = false;
             group.connecting_ = false;
             group.write_scheduled_ = false;
+            shared_load_buckets_.remove(slot);
             http_clear_string_retaining_small(group.staging_buffer_, 0);
             member.phase_ = shared_phase::admitting;
             slots_.release(slot);
             throw;
         }
+        sync_shared_slot_load(slot);
         if (already_connected && member.phase_ == shared_phase::in_flight && member.event_ == shared_event::none) {
             try {
                 member.arm_command_timer();
@@ -551,6 +640,7 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, share
         return;
     }
 
+    sync_shared_slot_load(slot);
     const auto schedule_flush = [&]() noexcept {
         if (!group.closing_ && !group.writing_ && !group.write_scheduled_ && group.staged_count_ != 0) {
             group.write_scheduled_ = true;
@@ -689,19 +779,6 @@ void redis_pool::settle_shared_member(shared_member& member, shared_event event)
     }
 }
 
-void redis_pool::unlink_shared_member(shared_member& member) noexcept {
-    if (member.previous_ != nullptr) {
-        member.previous_->next_ = member.next_;
-    } else {
-        shared_members_ = member.next_;
-    }
-    if (member.next_ != nullptr) {
-        member.next_->previous_ = member.previous_;
-    }
-    member.previous_ = nullptr;
-    member.next_ = nullptr;
-}
-
 void redis_pool::abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept {
     member.timer_.cancel();
     if (member.phase_ != shared_phase::in_flight) {
@@ -718,14 +795,12 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
             connections_[member.slot_]->abort(abort_if_empty);
             group.state_changed_.notify();
         }
+        sync_shared_slot_load(member.slot_);
     }
     member.phase_ = shared_phase::settled;
 }
 
 void redis_pool::retire_shared_member(shared_member& member) noexcept {
-    if (!member.cancel_requested_) {
-        unlink_shared_member(member);
-    }
     if (member.phase_ == shared_phase::parked) {
         unpark_shared_member(member);
         member.phase_ = shared_phase::settled;
@@ -735,17 +810,11 @@ void redis_pool::retire_shared_member(shared_member& member) noexcept {
 }
 
 void redis_pool::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    if (cancellation_id == 0) {
-        return;
-    }
-    auto* member = shared_members_;
-    while (member != nullptr && member->cancellation_id_ != cancellation_id) {
-        member = member->next_;
-    }
+    auto* const member = shared_cancellations_.erase(cancellation_id);
     if (member == nullptr) {
         return;
     }
-    unlink_shared_member(*member);
+    member->cancellation_ticket_ = 0;
     member->cancel_requested_ = true;
     if (member->phase_ == shared_phase::parked) {
         unpark_shared_member(*member);
@@ -758,6 +827,7 @@ void redis_pool::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept 
 }
 
 void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept {
+    shared_load_buckets_.remove(slot);
     auto& group = *shared_groups_[slot];
     if (!group.closing_) {
         group.closing_ = true;
@@ -827,8 +897,11 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
             connection.close();
             co_await connection.connect(&connect_deadline, command_timeout_);
             group.connecting_ = false;
+            sync_shared_slot_load(slot);
             if (!group.closing_ && !slots_.closing()) {
-                group.records_[group.head_]->arm_command_timer();
+                if (auto* const head_member = group.records_[group.head_]) {
+                    head_member->arm_command_timer();
+                }
                 dispatch_shareable();
             }
         } else if (group.write_scheduled_) {
@@ -895,6 +968,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                     settle_shared_member(*member, shared_event::completed);
                 }
             }
+            sync_shared_slot_load(slot);
             dispatch_shareable();
         }
     } catch (...) {
@@ -903,6 +977,8 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
         }
     }
 
+    group.active_ = false;
+    shared_load_buckets_.remove(slot);
     while (group.writing_ || group.write_scheduled_) {
         co_await group.writer_idle_.wait();
     }
@@ -1423,6 +1499,13 @@ void redis_connection::throw_if_aborted() const {
     }
 }
 
+std::array<char, redis_read_buffer_bytes>& redis_connection::ensure_read_buffer() {
+    if (!read_buffer_) {
+        read_buffer_ = std::make_unique_for_overwrite<std::array<char, redis_read_buffer_bytes>>();
+    }
+    return *read_buffer_;
+}
+
 void redis_connection::ensure_reader() {
     if (!reply_builder_.has_value()) {
         reply_builder_.emplace(config_.max_reply_bytes_, config_.max_array_depth_);
@@ -1521,13 +1604,14 @@ bool redis_connection::try_read_buffered_reply_direct(redis_direct_sink* sink, s
 }
 
 task<void> redis_connection::finish_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure) {
+    auto& read_buffer = ensure_read_buffer();
     do {
-        auto read_capacity = read_buffer_.size();
+        auto read_capacity = read_buffer.size();
         if (config_.max_reply_bytes_.has_value()) {
             const auto unread = reader_->len - reader_->pos;
             read_capacity = (std::min)(read_capacity, *config_.max_reply_bytes_ - reply_bytes_ - unread);
         }
-        const auto received = co_await transport_.read_some(std::span<char>(read_buffer_.data(), read_capacity), timeout);
+        const auto received = co_await transport_.read_some(std::span<char>(read_buffer.data(), read_capacity), timeout);
         // A cancellation or shutdown closed the connection and released its
         // reader; report it before touching the reader again. A close without
         // an owner reason (a failed concurrent write) can still deliver a read
@@ -1542,7 +1626,7 @@ task<void> redis_connection::finish_reply(const operation_deadline& timeout, std
         if (input_time != nullptr) {
             *input_time = std::chrono::steady_clock::now();
         }
-        if (redisReaderFeed(reader_.get(), read_buffer_.data(), received.bytes_) != REDIS_OK) {
+        if (redisReaderFeed(reader_.get(), read_buffer.data(), received.bytes_) != REDIS_OK) {
             if (reader_->err == REDIS_ERR_OOM) {
                 throw std::bad_alloc();
             }
@@ -1582,6 +1666,7 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
             throw_redis_connect_error(connected);
         }
         connected_ = true;
+        (void)ensure_read_buffer();
         ensure_reader();
         const auto control_deadline = deadline_value.constrained_by(command_timeout);
         // An ACL user must authenticate by name even without a password (a

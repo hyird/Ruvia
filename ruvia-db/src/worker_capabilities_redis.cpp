@@ -96,13 +96,15 @@ redis_executor redis_from_services(ruvia::const_worker_services services) {
     auto* const io_metrics = services.io_metrics();
     const auto& stop = services.stop_token();
     if (clients.has_borrowed()) {
-        return redis_from_services(services, default_capability_alias);
+        if (const auto* const client = static_cast<const redis_client*>(clients.borrowed_extension(borrowed_redis_kind_key(), default_capability_alias))) {
+            return redis_executor_access::make_scoped(*client, scope, io_metrics, stop);
+        }
     }
     auto* const redis = static_cast<redis_registry*>(clients.capability_registry(redis_capability_key()));
     if (!clients.attached() || redis == nullptr) {
         throw redis_error(backend_error_code::not_configured, "redis is not configured");
     }
-    return redis->get(scope, io_metrics).bind_caller_scope(scope, io_metrics, stop);
+    return redis_executor_access::make_scoped(*redis, scope, io_metrics, stop);
 }
 
 redis_executor redis_from_services(ruvia::const_worker_services services, std::string_view alias) {
@@ -111,17 +113,15 @@ redis_executor redis_from_services(ruvia::const_worker_services services, std::s
     auto* const io_metrics = services.io_metrics();
     const auto& stop = services.stop_token();
     if (clients.has_borrowed()) {
-        const auto* const client = static_cast<const redis_client*>(clients.borrowed_extension(borrowed_redis_kind_key(), alias));
-        if (client == nullptr) {
-            throw redis_error(backend_error_code::not_configured, "redis is not configured");
+        if (const auto* const client = static_cast<const redis_client*>(clients.borrowed_extension(borrowed_redis_kind_key(), alias))) {
+            return redis_executor_access::make_scoped(*client, scope, io_metrics, stop);
         }
-        return client->executor().bind_caller_scope(scope, io_metrics, stop);
     }
     auto* const redis = static_cast<redis_registry*>(clients.capability_registry(redis_capability_key()));
     if (!clients.attached() || redis == nullptr) {
         throw redis_error(backend_error_code::not_configured, "redis is not configured");
     }
-    return redis->get(alias, scope, io_metrics).bind_caller_scope(scope, io_metrics, stop);
+    return redis_executor_access::make_scoped(*redis, alias, scope, io_metrics, stop);
 }
 
 }  // namespace ruvia::detail

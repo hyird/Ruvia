@@ -113,7 +113,7 @@ public:
                 response_.discard_response_body();
                 co_return false;
             }
-            const auto unread = std::string_view(response_.buffered_).substr(response_.offset_);
+            const auto unread = response_.buffered_.view().substr(response_.offset_);
             bytes.append(unread);
             response_.offset_ = response_.buffered_.size();
             response_.consumed_body_bytes_ = saturating_add(response_.consumed_body_bytes_, static_cast<std::uint64_t>(unread.size()));
@@ -319,7 +319,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         handshake = std::make_shared<detail::http_client_websocket_handshake>(websocket_client_negotiation_config_view{.subprotocols_ = std::span<const std::string_view>(protocols), .deflate_ = request.deflate_});
         stored.emplace(std::string("GET"), std::move(request.path_), std::move(request.headers_));
         stored->informational_ = detail::share_http_client_informational(std::move(request.request_options_.informational_));
-        stored->options_ = std::move(request.request_options_);
+        stored->options_ = detail::http_client_stored_request_options(std::move(request.request_options_));
         stored->pool_owner_ = request.client_.pool_owner_;
         stored->set_host_stop(request.client_.host_stop_token_);
         stored->set_tunnel(pool.config().authority_, "websocket");

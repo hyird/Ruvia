@@ -449,9 +449,9 @@ struct context_access final {
     // retain the output state, since a stream may have committed in that scope.
     class route_binding final {
     public:
-        route_binding(context& value, std::string_view path, std::span<const std::string_view> names, std::span<const std::string_view> values, std::uintptr_t scope) :
+        route_binding(context& value, std::string_view path, std::span<const std::string_view> names, std::span<const std::string_view> values, std::uintptr_t scope) noexcept :
             context_(value),
-            services_(value.runtime_services()),
+            routing_overlay_(value.runtime_services().save_routing_overlay()),
             path_(value.route_path_),
             names_(value.param_names_),
             values_(value.param_values_),
@@ -470,9 +470,7 @@ struct context_access final {
         route_binding& operator=(const route_binding&) = delete;
         ~route_binding() {
             context_.response_state().defer_buffered_policy(false);
-            const auto output = context_.runtime_services().response_output();
-            context_.runtime_services() = services_;
-            context_.runtime_services().response_output() = output;
+            context_.runtime_services().restore_routing_overlay(routing_overlay_);
             context_.route_path_ = path_;
             context_.param_names_ = names_;
             context_.param_values_ = values_;
@@ -482,7 +480,7 @@ struct context_access final {
 
     private:
         context& context_;
-        context_services services_;
+        context_routing_overlay routing_overlay_;
         std::string_view path_;
         const std::string_view* names_;
         const std::string_view* values_;

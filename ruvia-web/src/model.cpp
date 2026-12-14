@@ -275,20 +275,28 @@ bool json_parse_budget::consume_owned_text_chunk(std::size_t bytes, std::size_t 
 }
 
 bool json_parse_budget::consume_element() noexcept {
-    if (elements_ == 0) {
+    return consume_elements(1);
+}
+
+bool json_parse_budget::consume_elements(std::size_t count) noexcept {
+    if (count > elements_) {
         exhausted_ = true;
         return false;
     }
-    --elements_;
+    elements_ -= count;
     return true;
 }
 
 bool json_parse_budget::consume_scanned_token() noexcept {
-    if (scanned_tokens_ == 0) {
+    return consume_scanned_tokens(1);
+}
+
+bool json_parse_budget::consume_scanned_tokens(std::size_t count) noexcept {
+    if (count > scanned_tokens_) {
         exhausted_ = true;
         return false;
     }
-    --scanned_tokens_;
+    scanned_tokens_ -= count;
     return true;
 }
 
@@ -376,6 +384,8 @@ public:
         const auto before = input.size();
         doc_.nodes_.emplace_back();
         auto kind = json_node_kind::null;
+        bool escaped = false;
+        bool nonzero_significand = false;
         bool consumed = false;
         switch (input.front()) {
             case '{':
@@ -388,7 +398,10 @@ public:
                 break;
             case '"':
                 kind = json_node_kind::string;
-                consumed = parse_json_string(input).has_value();
+                if (const auto str_tok = parse_json_string(input)) {
+                    consumed = true;
+                    escaped = str_tok->encoding() == json_string_encoding::escaped;
+                }
                 break;
             case 't':
                 kind = json_node_kind::boolean;
@@ -403,7 +416,11 @@ public:
                 break;
             default:
                 kind = json_node_kind::number;
-                consumed = skip_json_number_token(input);
+                if (const auto num_tok = scan_json_number_token(input); num_tok.length_ != 0) {
+                    input.remove_prefix(num_tok.length_);
+                    consumed = true;
+                    nonzero_significand = num_tok.nonzero_significand_;
+                }
                 break;
         }
         // Recursion can relocate the node table.
@@ -413,6 +430,8 @@ public:
         }
         node.offset_ = offset;
         node.kind_ = kind;
+        node.escaped_ = escaped;
+        node.nonzero_significand_ = nonzero_significand;
         return index;
     }
 
@@ -519,7 +538,12 @@ void copy_json_subtree_index(const json_document& source, std::uint32_t root_ind
     const auto tail = std::span(source.nodes_).subspan(root_index);
     const auto& root = tail.front();
     if (root.child_count_ == 0) {
-        target.nodes_.push_back({.length_ = root.length_, .kind_ = root.kind_});
+        target.nodes_.push_back({
+            .length_ = root.length_,
+            .kind_ = root.kind_,
+            .escaped_ = root.escaped_,
+            .nonzero_significand_ = root.nonzero_significand_,
+        });
         return;
     }
     // Node offsets increase in wire order. Stop before the first sibling.
@@ -745,17 +769,581 @@ std::shared_ptr<json_document> clone_json_document_subtree(const json_document& 
     return doc;
 }
 
-std::shared_ptr<json_document> build_serialized_json_document(std::string&& body, std::string_view& out_slice) {
+std::shared_ptr<json_document> extract_indexed_json_subtree_with_budget(const indexed_json_cursor& cursor, std::size_t token_struct_size, bool require_object, json_parse_budget& budget, std::string_view& out_slice) {
+    if (require_object && cursor.kind() != json_node_kind::object) {
+        return nullptr;
+    }
+    const auto options = budget.effective_options();
+    if (!budget.consume_bytes(token_struct_size + sizeof(json_document))) {
+        return nullptr;
+    }
+    if (!cursor.doc_) {
+        const std::string_view text = cursor.empty_kind_ == json_node_kind::object ? "{}" : "null";
+        if (!budget.consume_scanned_token() || !budget.consume_bytes(sizeof(json_index_node)) || !budget.consume_owned_text(text.size())) {
+            return nullptr;
+        }
+        auto doc = std::make_shared<json_document>();
+        doc->owns_storage_ = true;
+        doc->options_ = options;
+        doc->storage_.assign(text);
+        doc->base_ptr_ = doc->storage_.data();
+        doc->nodes_.push_back({.length_ = static_cast<std::uint32_t>(text.size()), .kind_ = cursor.empty_kind_});
+        out_slice = std::string_view(doc->storage_);
+        return doc;
+    }
+
+    const auto& source = *cursor.doc_;
+    const auto tail = std::span(source.nodes_).subspan(cursor.node_index_);
+    const auto& root = tail.front();
+    if (root.child_count_ == 0) {
+        if (!budget.consume_scanned_token() || !budget.consume_bytes(sizeof(json_index_node)) || !budget.consume_owned_text(root.length_)) {
+            return nullptr;
+        }
+        auto doc = std::make_shared<json_document>();
+        doc->owns_storage_ = true;
+        doc->options_ = options;
+        doc->storage_.assign(source.node_slice(root));
+        doc->base_ptr_ = doc->storage_.data();
+        doc->nodes_.push_back({
+            .length_ = root.length_,
+            .kind_ = root.kind_,
+            .escaped_ = root.escaped_,
+            .nonzero_significand_ = root.nonzero_significand_,
+        });
+        out_slice = std::string_view(doc->storage_);
+        return doc;
+    }
+
+    const auto end_offset = static_cast<std::size_t>(root.offset_) + root.length_;
+    const auto end = std::ranges::lower_bound(tail, end_offset, {}, &json_index_node::offset_);
+    const auto subtree_nodes = std::span(tail.begin(), end);
+    json_index_range members, sorted, children;
+    for (const auto& node : subtree_nodes) {
+        if (node.kind_ == json_node_kind::array) {
+            children.include(node.child_begin_, node.child_count_);
+        } else if (node.kind_ == json_node_kind::object) {
+            members.include(node.child_begin_, node.child_count_);
+            if (node.child_count_ > json_document::small_object_limit) {
+                sorted.include(node.sorted_begin_, node.child_count_);
+            }
+        }
+    }
+    if (!budget.consume_scanned_tokens(subtree_nodes.size() + members.count_) || !budget.consume_elements(children.count_)) {
+        return nullptr;
+    }
+    json_index_range keys;
+    for (const auto& member : std::span(source.members_).subspan(members.first_, members.count_)) {
+        if (member.key_escaped_) {
+            keys.include(member.key_offset_, member.key_length_);
+        }
+    }
+    const std::size_t table_bytes = subtree_nodes.size() * sizeof(json_index_node) + members.count_ * sizeof(json_index_member) + sorted.count_ * sizeof(std::uint32_t) + children.count_ * sizeof(std::uint32_t);
+    if (!budget.consume_bytes(table_bytes) ||
+        (keys.count_ != 0 && !budget.consume_owned_text(keys.count_, 2)) ||
+        !budget.consume_owned_text(root.length_)) {
+        return nullptr;
+    }
+
     auto doc = std::make_shared<json_document>();
     doc->owns_storage_ = true;
-    doc->storage_ = std::move(body);
+    doc->options_ = options;
+    doc->storage_.assign(source.node_slice(root));
     doc->base_ptr_ = doc->storage_.data();
-    std::string_view cursor(doc->storage_);
-    if (!json_index_builder(*doc, nullptr).index_node(cursor, 0)) {
-        throw std::length_error("serialized Model exceeds JSON index limits");
+    doc->nodes_.assign(subtree_nodes.begin(), subtree_nodes.end());
+    members.copy(source.members_, doc->members_);
+    sorted.copy(source.sorted_members_, doc->sorted_members_);
+    children.copy(source.array_children_, doc->array_children_);
+    doc->decoded_keys_.assign(source.decoded_keys_, keys.first_, keys.count_);
+    for (auto& member : doc->members_) {
+        member.value_node_ -= cursor.node_index_;
+        member.key_offset_ -= member.key_escaped_ ? keys.first_ : root.offset_;
+    }
+    for (auto& index : doc->sorted_members_) {
+        index -= members.first_;
+    }
+    for (auto& index : doc->array_children_) {
+        index -= cursor.node_index_;
+    }
+    for (auto& node : doc->nodes_) {
+        node.offset_ -= root.offset_;
+        if (node.child_count_ == 0) {
+            node.child_begin_ = 0;
+        } else if (node.kind_ == json_node_kind::array) {
+            node.child_begin_ -= children.first_;
+        } else if (node.kind_ == json_node_kind::object) {
+            node.child_begin_ -= members.first_;
+            if (node.child_count_ > json_document::small_object_limit) {
+                node.sorted_begin_ -= sorted.first_;
+            }
+        }
     }
     out_slice = std::string_view(doc->storage_);
     return doc;
+}
+
+bool skip_indexed_json_subtree_with_budget(const indexed_json_cursor& cursor, json_parse_budget& budget) noexcept {
+    if (!cursor.doc_) {
+        return budget.consume_scanned_token();
+    }
+    const auto& doc = *cursor.doc_;
+    const auto tail = std::span(doc.nodes_).subspan(cursor.node_index_);
+    const auto& root = tail.front();
+    if (root.child_count_ == 0) {
+        return budget.consume_scanned_token();
+    }
+    const auto end_offset = static_cast<std::size_t>(root.offset_) + root.length_;
+    const auto end = std::ranges::lower_bound(tail, end_offset, {}, &json_index_node::offset_);
+    const auto subtree_nodes = std::span(tail.begin(), end);
+    std::size_t tokens = subtree_nodes.size();
+    std::size_t elements = 0;
+    for (const auto& node : subtree_nodes) {
+        if (node.kind_ == json_node_kind::object) {
+            tokens += node.child_count_;
+        } else if (node.kind_ == json_node_kind::array) {
+            elements += node.child_count_;
+        }
+    }
+    return budget.consume_scanned_tokens(tokens) && budget.consume_elements(elements);
+}
+
+namespace {
+
+[[noreturn]] void throw_json_index_limit() {
+    throw std::length_error("serialized Model exceeds JSON index limits");
+}
+
+[[nodiscard]] std::uint32_t require_u32_index(std::size_t value) {
+    std::uint32_t out = 0;
+    if (!to_u32_checked(value, out)) {
+        throw_json_index_limit();
+    }
+    return out;
+}
+
+template <typename entry_type>
+void publish_indexing_stack(std::size_t first, std::span<entry_type> inline_entries, std::size_t& inline_size, std::vector<entry_type>& overflow, std::vector<entry_type>& destination, json_index_node& node) {
+    const std::size_t total = inline_size + overflow.size();
+    const std::size_t count = total - first;
+    if (count == 0) {
+        return;
+    }
+    node.child_begin_ = require_u32_index(destination.size());
+    if (count > (std::numeric_limits<std::uint32_t>::max)() - node.child_begin_) {
+        throw_json_index_limit();
+    }
+    node.child_count_ = static_cast<std::uint32_t>(count);
+    const std::size_t local = (std::min)(first, inline_size);
+    const std::size_t spill = first - local;
+    if (local != inline_size) {
+        destination.insert(destination.end(), inline_entries.data() + local, inline_entries.data() + inline_size);
+        inline_size = local;
+    }
+    if (spill != overflow.size()) {
+        destination.insert(destination.end(), overflow.data() + spill, overflow.data() + overflow.size());
+        overflow.resize(spill);
+    }
+}
+
+}  // namespace
+
+json_indexing_wire_sink::json_indexing_wire_sink() :
+    doc_(std::make_shared<json_document>()) {
+    doc_->owns_storage_ = true;
+}
+
+json_indexing_wire_sink::~json_indexing_wire_sink() = default;
+
+std::size_t json_indexing_wire_sink::prepare_value_slot() {
+    if (depth_ > 0 && !pending_member_.active_) {
+        const auto& frame = frames_[depth_ - 1];
+        if (children_stack_size() > frame.stack_first_) {
+            wire_.push_back(',');
+        }
+    }
+    return wire_.size();
+}
+
+void json_indexing_wire_sink::push_member(json_index_member member) {
+    if (inline_members_size_ < inline_members_.size()) {
+        inline_members_[inline_members_size_++] = member;
+    } else {
+        overflow_members_.push_back(member);
+    }
+}
+
+void json_indexing_wire_sink::push_child(std::uint32_t child_node) {
+    if (inline_children_size_ < inline_children_.size()) {
+        inline_children_[inline_children_size_++] = child_node;
+    } else {
+        overflow_children_.push_back(child_node);
+    }
+}
+
+std::uint32_t json_indexing_wire_sink::allocate_node(std::size_t offset, json_node_kind kind) {
+    if (depth_ > max_json_depth) {
+        throw_json_index_limit();
+    }
+    const std::uint32_t node_index = require_u32_index(doc_->nodes_.size());
+    const std::uint32_t offset_u32 = require_u32_index(offset);
+    doc_->nodes_.push_back({.offset_ = offset_u32, .kind_ = kind});
+    link_child_node(node_index);
+    return node_index;
+}
+
+void json_indexing_wire_sink::link_child_node(std::uint32_t node_index) {
+    if (depth_ == 0) {
+        return;
+    }
+    if (pending_member_.active_) {
+        pending_member_.active_ = false;
+        push_member({
+            .key_offset_ = pending_member_.key_offset_,
+            .key_length_ = pending_member_.key_length_,
+            .value_node_ = node_index,
+            .key_escaped_ = pending_member_.key_escaped_,
+        });
+    } else {
+        push_child(node_index);
+    }
+}
+
+void json_indexing_wire_sink::record_leaf_node(std::size_t offset, std::size_t length, json_node_kind kind, bool escaped, bool nonzero_significand) {
+    const std::uint32_t node_index = allocate_node(offset, kind);
+    auto& node = doc_->nodes_[node_index];
+    node.length_ = require_u32_index(length);
+    node.escaped_ = escaped;
+    node.nonzero_significand_ = nonzero_significand;
+}
+
+void json_indexing_wire_sink::begin_object() {
+    const std::size_t offset = prepare_value_slot();
+    const std::uint32_t node_index = allocate_node(offset, json_node_kind::object);
+    frames_[depth_++] = {
+        .node_index_ = node_index,
+        .offset_ = static_cast<std::uint32_t>(offset),
+        .stack_first_ = members_stack_size(),
+    };
+    wire_.push_back('{');
+}
+
+void json_indexing_wire_sink::end_object() {
+    wire_.push_back('}');
+    const auto frame = frames_[--depth_];
+    auto& node = doc_->nodes_[frame.node_index_];
+    node.length_ = require_u32_index(wire_.size() - frame.offset_);
+    publish_indexing_stack<json_index_member>(frame.stack_first_, inline_members_, inline_members_size_, overflow_members_, doc_->members_, node);
+    if (node.child_count_ <= json_document::small_object_limit) {
+        return;
+    }
+    node.sorted_begin_ = require_u32_index(doc_->sorted_members_.size());
+    if (node.child_count_ > (std::numeric_limits<std::uint32_t>::max)() - node.sorted_begin_) {
+        throw_json_index_limit();
+    }
+    doc_->sorted_members_.reserve(doc_->sorted_members_.size() + node.child_count_);
+    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
+        doc_->sorted_members_.push_back(node.child_begin_ + i);
+    }
+    const char* const wire_base = wire_.data();
+    const char* const decoded_base = doc_->decoded_keys_.data();
+    const auto member_key_view = [this, wire_base, decoded_base](std::uint32_t member_idx) noexcept -> std::string_view {
+        const auto& m = doc_->members_[member_idx];
+        return m.key_escaped_ ? std::string_view(decoded_base + m.key_offset_, m.key_length_) : std::string_view(wire_base + m.key_offset_, m.key_length_);
+    };
+    std::ranges::sort(std::span(doc_->sorted_members_).last(node.child_count_), [&](std::uint32_t left, std::uint32_t right) noexcept {
+        const auto order = member_key_view(left) <=> member_key_view(right);
+        return order < 0 || (order == 0 && left < right);
+    });
+}
+
+void json_indexing_wire_sink::begin_array() {
+    const std::size_t offset = prepare_value_slot();
+    const std::uint32_t node_index = allocate_node(offset, json_node_kind::array);
+    frames_[depth_++] = {
+        .node_index_ = node_index,
+        .offset_ = static_cast<std::uint32_t>(offset),
+        .stack_first_ = children_stack_size(),
+    };
+    wire_.push_back('[');
+}
+
+void json_indexing_wire_sink::end_array() {
+    wire_.push_back(']');
+    const auto frame = frames_[--depth_];
+    auto& node = doc_->nodes_[frame.node_index_];
+    node.length_ = require_u32_index(wire_.size() - frame.offset_);
+    publish_indexing_stack<std::uint32_t>(frame.stack_first_, inline_children_, inline_children_size_, overflow_children_, doc_->array_children_, node);
+}
+
+void json_indexing_wire_sink::append_compiled_member_key(std::string_view encoded_member_key, std::string_view unescaped_name) {
+    const bool leading_comma = !encoded_member_key.empty() && encoded_member_key.front() == ',';
+    const std::size_t quote_delta = leading_comma ? 2U : 1U;
+    const std::size_t punctuation_width = leading_comma ? 4U : 3U;
+    const std::size_t key_raw_offset = wire_.size() + quote_delta;
+    const std::size_t encoded_key_len = encoded_member_key.size() - punctuation_width;
+    wire_.append(encoded_member_key);
+    const bool escaped = encoded_key_len != unescaped_name.size();
+    if (escaped) {
+        const std::uint32_t decoded_offset = require_u32_index(doc_->decoded_keys_.size());
+        const std::uint32_t decoded_len = require_u32_index(unescaped_name.size());
+        doc_->decoded_keys_.append(unescaped_name);
+        pending_member_ = {.key_offset_ = decoded_offset, .key_length_ = decoded_len, .key_escaped_ = true, .active_ = true};
+    } else {
+        pending_member_ = {
+            .key_offset_ = require_u32_index(key_raw_offset),
+            .key_length_ = require_u32_index(unescaped_name.size()),
+            .key_escaped_ = false,
+            .active_ = true,
+        };
+    }
+}
+
+void json_indexing_wire_sink::append_dynamic_member_key(bool comma, std::string_view name) {
+    if (comma) {
+        wire_.push_back(',');
+    }
+    wire_.push_back('"');
+    const std::size_t key_raw_offset = wire_.size();
+    std::size_t chunk_begin = 0;
+    bool saw_escape = false;
+    bool saw_malformed = false;
+    const auto append_unchanged = [&](std::size_t i) {
+        if (i > chunk_begin) {
+            wire_.append(name.data() + chunk_begin, i - chunk_begin);
+        }
+    };
+    (void)visit_json_string_escapes(name, [&](std::size_t i, unsigned char byte) {
+        saw_escape = true;
+        append_unchanged(i);
+        append_json_escape(wire_, byte);
+        chunk_begin = i + 1;
+    }, [&](std::size_t i, std::size_t width) {
+        saw_malformed = true;
+        append_unchanged(i);
+        wire_.append(std::string_view("\xEF\xBF\xBD"));
+        chunk_begin = i + width;
+        return true;
+    });
+    append_unchanged(name.size());
+    const std::size_t wire_key_len = wire_.size() - key_raw_offset;
+    wire_.append(std::string_view("\":"));
+    if (!saw_escape) {
+        pending_member_ = {
+            .key_offset_ = require_u32_index(key_raw_offset),
+            .key_length_ = require_u32_index(wire_key_len),
+            .key_escaped_ = false,
+            .active_ = true,
+        };
+        return;
+    }
+    const std::uint32_t decoded_offset = require_u32_index(doc_->decoded_keys_.size());
+    if (!saw_malformed) {
+        doc_->decoded_keys_.append(name);
+    } else {
+        std::size_t dec_begin = 0;
+        (void)visit_json_string_escapes(name, [](std::size_t, unsigned char) noexcept {}, [&](std::size_t i, std::size_t width) {
+            if (i > dec_begin) {
+                doc_->decoded_keys_.append(name.data() + dec_begin, i - dec_begin);
+            }
+            doc_->decoded_keys_.append(std::string_view("\xEF\xBF\xBD"));
+            dec_begin = i + width;
+            return true;
+        });
+        if (name.size() > dec_begin) {
+            doc_->decoded_keys_.append(name.data() + dec_begin, name.size() - dec_begin);
+        }
+    }
+    const std::uint32_t decoded_len = require_u32_index(doc_->decoded_keys_.size() - decoded_offset);
+    pending_member_ = {
+        .key_offset_ = decoded_offset,
+        .key_length_ = decoded_len,
+        .key_escaped_ = true,
+        .active_ = true,
+    };
+}
+
+void json_indexing_wire_sink::append_null() {
+    const std::size_t offset = prepare_value_slot();
+    wire_.append(std::string_view("null"));
+    record_leaf_node(offset, 4, json_node_kind::null, false, false);
+}
+
+void json_indexing_wire_sink::append_boolean(bool value) {
+    const std::size_t offset = prepare_value_slot();
+    const std::string_view literal = value ? std::string_view("true") : std::string_view("false");
+    wire_.append(literal);
+    record_leaf_node(offset, literal.size(), json_node_kind::boolean, false, false);
+}
+
+void json_indexing_wire_sink::append_string_value(std::string_view value) {
+    const std::size_t offset = prepare_value_slot();
+    wire_.push_back('"');
+    std::size_t chunk_begin = 0;
+    bool saw_escape = false;
+    const auto append_unchanged = [&](std::size_t i) {
+        if (i > chunk_begin) {
+            wire_.append(value.data() + chunk_begin, i - chunk_begin);
+        }
+    };
+    (void)visit_json_string_escapes(value, [&](std::size_t i, unsigned char byte) {
+        saw_escape = true;
+        append_unchanged(i);
+        append_json_escape(wire_, byte);
+        chunk_begin = i + 1;
+    }, [&](std::size_t i, std::size_t width) {
+        append_unchanged(i);
+        wire_.append(std::string_view("\xEF\xBF\xBD"));
+        chunk_begin = i + width;
+        return true;
+    });
+    append_unchanged(value.size());
+    wire_.push_back('"');
+    record_leaf_node(offset, wire_.size() - offset, json_node_kind::string, saw_escape, false);
+}
+
+void json_indexing_wire_sink::append_literal_quoted_token(const char* data, std::size_t size) {
+    const std::size_t offset = prepare_value_slot();
+    wire_.append(data, size);
+    record_leaf_node(offset, size, json_node_kind::string, false, false);
+}
+
+void json_indexing_wire_sink::append_literal_number_token(std::string_view formatted, bool nonzero_significand) {
+    const std::size_t offset = prepare_value_slot();
+    wire_.append(formatted);
+    record_leaf_node(offset, formatted.size(), json_node_kind::number, false, nonzero_significand);
+}
+
+void json_indexing_wire_sink::append_binary(byte_view value, bytes_encoding encoding) {
+    const std::size_t offset = prepare_value_slot();
+    wire_.append_binary(value, encoding);
+    record_leaf_node(offset, wire_.size() - offset, json_node_kind::string, false, false);
+}
+
+void json_indexing_wire_sink::append_indexed_token(std::string_view raw_view, const json_document* source_doc, std::uint32_t source_node_index, json_node_kind empty_kind) {
+    const std::size_t wire_start = prepare_value_slot();
+    wire_.append(raw_view);
+    if (source_doc == nullptr) {
+        record_leaf_node(wire_start, raw_view.size(), empty_kind, false, false);
+        return;
+    }
+    const auto tail = std::span(source_doc->nodes_).subspan(source_node_index);
+    const auto& root = tail.front();
+    const char* const token_ptr = source_doc->base_ptr_ + root.offset_;
+    const std::size_t leading_ws = static_cast<std::size_t>(token_ptr - raw_view.data());
+    const std::size_t new_root_offset = wire_start + leading_ws;
+    if (root.child_count_ == 0) {
+        record_leaf_node(new_root_offset, root.length_, root.kind_, root.escaped_, root.nonzero_significand_);
+        return;
+    }
+
+    const auto end_offset = static_cast<std::size_t>(root.offset_) + root.length_;
+    const auto end = std::ranges::lower_bound(tail, end_offset, {}, &json_index_node::offset_);
+    const auto subtree_nodes = std::span(tail.begin(), end);
+
+    std::array<std::size_t, max_json_depth + 2> open_ends{};
+    std::size_t open_depth = 0;
+    json_index_range members, sorted, children;
+    for (const auto& node : subtree_nodes) {
+        while (open_depth > 0 && node.offset_ >= open_ends[open_depth - 1]) {
+            --open_depth;
+        }
+        if (depth_ + open_depth > max_json_depth) {
+            throw_json_index_limit();
+        }
+        if (node.child_count_ != 0) {
+            open_ends[open_depth++] = static_cast<std::size_t>(node.offset_) + node.length_;
+        }
+        if (node.kind_ == json_node_kind::array) {
+            children.include(node.child_begin_, node.child_count_);
+        } else if (node.kind_ == json_node_kind::object) {
+            members.include(node.child_begin_, node.child_count_);
+            if (node.child_count_ > json_document::small_object_limit) {
+                sorted.include(node.sorted_begin_, node.child_count_);
+            }
+        }
+    }
+
+    const std::uint32_t new_node_base = require_u32_index(doc_->nodes_.size());
+    if (subtree_nodes.size() > (std::numeric_limits<std::uint32_t>::max)() - new_node_base) {
+        throw_json_index_limit();
+    }
+    const std::uint32_t new_root_offset_u32 = require_u32_index(new_root_offset);
+    if (root.length_ > (std::numeric_limits<std::uint32_t>::max)() - new_root_offset_u32) {
+        throw_json_index_limit();
+    }
+    const std::uint32_t new_members_base = require_u32_index(doc_->members_.size());
+    if (members.count_ > (std::numeric_limits<std::uint32_t>::max)() - new_members_base) {
+        throw_json_index_limit();
+    }
+    const std::uint32_t new_sorted_base = require_u32_index(doc_->sorted_members_.size());
+    if (sorted.count_ > (std::numeric_limits<std::uint32_t>::max)() - new_sorted_base) {
+        throw_json_index_limit();
+    }
+    const std::uint32_t new_children_base = require_u32_index(doc_->array_children_.size());
+    if (children.count_ > (std::numeric_limits<std::uint32_t>::max)() - new_children_base) {
+        throw_json_index_limit();
+    }
+
+    json_index_range keys;
+    for (const auto& member : std::span(source_doc->members_).subspan(members.first_, members.count_)) {
+        if (member.key_escaped_) {
+            keys.include(member.key_offset_, member.key_length_);
+        }
+    }
+    const std::uint32_t new_keys_base = require_u32_index(doc_->decoded_keys_.size());
+    if (keys.count_ > (std::numeric_limits<std::uint32_t>::max)() - new_keys_base) {
+        throw_json_index_limit();
+    }
+
+    link_child_node(new_node_base);
+
+    doc_->nodes_.insert(doc_->nodes_.end(), subtree_nodes.begin(), subtree_nodes.end());
+    for (auto& node : std::span(doc_->nodes_).subspan(new_node_base, subtree_nodes.size())) {
+        node.offset_ = node.offset_ - root.offset_ + new_root_offset_u32;
+        if (node.child_count_ == 0) {
+            node.child_begin_ = 0;
+        } else if (node.kind_ == json_node_kind::array) {
+            node.child_begin_ = node.child_begin_ - children.first_ + new_children_base;
+        } else if (node.kind_ == json_node_kind::object) {
+            node.child_begin_ = node.child_begin_ - members.first_ + new_members_base;
+            if (node.child_count_ > json_document::small_object_limit) {
+                node.sorted_begin_ = node.sorted_begin_ - sorted.first_ + new_sorted_base;
+            }
+        }
+    }
+
+    const auto src_members = std::span(source_doc->members_).subspan(members.first_, members.count_);
+    doc_->members_.insert(doc_->members_.end(), src_members.begin(), src_members.end());
+    for (auto& member : std::span(doc_->members_).subspan(new_members_base, members.count_)) {
+        member.value_node_ = member.value_node_ - source_node_index + new_node_base;
+        if (member.key_escaped_) {
+            member.key_offset_ = member.key_offset_ - keys.first_ + new_keys_base;
+        } else {
+            member.key_offset_ = member.key_offset_ - root.offset_ + new_root_offset_u32;
+        }
+    }
+
+    if (keys.count_ != 0) {
+        doc_->decoded_keys_.append(source_doc->decoded_keys_, keys.first_, keys.count_);
+    }
+
+    const auto src_sorted = std::span(source_doc->sorted_members_).subspan(sorted.first_, sorted.count_);
+    doc_->sorted_members_.insert(doc_->sorted_members_.end(), src_sorted.begin(), src_sorted.end());
+    for (auto& idx : std::span(doc_->sorted_members_).subspan(new_sorted_base, sorted.count_)) {
+        idx = idx - members.first_ + new_members_base;
+    }
+
+    const auto src_children = std::span(source_doc->array_children_).subspan(children.first_, children.count_);
+    doc_->array_children_.insert(doc_->array_children_.end(), src_children.begin(), src_children.end());
+    for (auto& idx : std::span(doc_->array_children_).subspan(new_children_base, children.count_)) {
+        idx = idx - source_node_index + new_node_base;
+    }
+}
+
+std::shared_ptr<json_document> json_indexing_wire_sink::finish(std::string_view& out_slice) && {
+    doc_->storage_ = std::move(wire_).finish();
+    doc_->base_ptr_ = doc_->storage_.data();
+    out_slice = std::string_view(doc_->storage_);
+    return std::move(doc_);
 }
 
 unique_lookup<std::uint32_t> find_json_document_member(const json_document& doc, std::uint32_t object_node, std::string_view field) noexcept {

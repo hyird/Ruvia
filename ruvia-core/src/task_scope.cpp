@@ -64,13 +64,8 @@ void task_scope::spawn(task<void>&& task_value) & {
     ++active_;
     const auto handle = task_value.coroutine();
     auto& control = handle.promise().control_;
-    auto& completion_node = control.scope_completion();
-    completion_node.next_ = nullptr;
-    completion_node.run_ = &task_scope::run_child_completion;
-    completion_node.scope_ = this;
     task_value.mark_started();
-    completion_node.task_raw_ = task_value.release_raw();
-    control.set_completion(&completion_node, &task_scope::child_complete);
+    control.arm_scope_completion(this, task_value.release_raw(), &task_scope::run_child_completion);
     handle.resume();
 }
 
@@ -155,11 +150,14 @@ void task_scope::resume_join_if_idle() noexcept {
     }
 }
 
-void task_scope::child_complete(void* raw) noexcept {
-    auto* node = static_cast<detail::task_scope_completion_node*>(raw);
-    const worker_ref worker_value = node->scope_->worker_;
-    worker_value.enqueue_completion_or_terminate(*node);
+namespace detail {
+
+void complete_task_scope_child(task_scope_completion_node& node) noexcept {
+    const worker_ref worker_value = node.scope_->worker_;
+    worker_value.enqueue_completion_or_terminate(node);
 }
+
+}  // namespace detail
 
 void task_scope::run_child_completion(worker_completion_node* raw) noexcept {
     auto* node = static_cast<detail::task_scope_completion_node*>(raw);

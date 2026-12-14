@@ -12,6 +12,7 @@
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/http_connect_udp.h"
+#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
@@ -125,39 +126,47 @@ void http_response_tail::defer_access(const access_log_sink& access_log, http1_d
     deferred.defer(head_end, *request_, client_address_, start_, status, io_metrics_);
 }
 
-http_request_admission admit_http_request(const http_request_admission_input& input, const http_request_admission_policy& policy, const context_services& services) {
-    const auto& request = input.request_;
+void http_response_tail::bind_services(context_services& services) & noexcept {
+    // Subrequests charge outbound work to their parent, but dispatch into
+    // their own router scope so recovery cannot replace the parent's owner.
+    if (services.io_metrics() == nullptr) {
+        services.bind_io_metrics(&io_metrics_);
+    }
+    services.bind_router_scope(&router_scope_);
+    remote_address_ = services.get_connection_info().remote().address();
+    client_address_ = remote_address_;
+}
+
+http_request_admission http_response_tail::admit(const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services) & {
+    const auto& request = *request_;
     // The host's compression and CORS policies cover request stream responses
     // too; the application-wide rate limit belongs to the routes alone, and a
     // router applies its own.
     const bool request_stream = static_cast<bool>(services.request_stream());
-    const auto coding = input.coding_;
     // Negotiate against every coding. A document root or context::static_file
     // may serve an indexed precompressed sidecar even when this worker has no
     // runtime encoder; the encoder capability travels to representation
     // preparation instead of pruning the client's choices here. A failed
     // negotiation stays in the selection until the response status is known: a
     // buffered 204/205/304 carries no representation and must not become 406.
-    auto coding_policy = http_response_coding_policy::selected(coding);
+    const auto coding = http_response_coding_selection_for(request);
+    coding_policy_ = http_response_coding_policy::selected(coding);
     // Keyed on the client, not the hop: behind a trusted proxy every request
     // would otherwise share the proxy's single key. Resolved once per request
     // and bound to the services every context of this request is created from.
     const auto* resolved = input.resolution_.resolved();
-    http_request_admission admission(request, coding_policy, input.start_, services);
+    http_request_admission admission(services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only);
     if (services.peer_trusted()) {
-        admission.services_.bind_connection_info(services.resolve_connection_info(request));
+        services.bind_connection_info(services.resolve_connection_info(request));
     }
-    const auto& connection = admission.services_.get_connection_info();
-    const auto remote_address = connection.remote().address();
-    const auto client_address = connection.client().address();
-    admission.tail_.bind_addresses(remote_address, client_address);
-    admission.tail_.bind_alternative_service(services.alternative_service());
-    admission.services_.bind_response_coding(coding);
+    client_address_ = services.get_connection_info().client().address();
+    alternative_service_ = services.alternative_service();
+    services.bind_response_coding(coding);
     if (input.pinned_arrival_.has_value()) {
-        admission.services_.pin_arrival(*input.pinned_arrival_);
+        services.pin_arrival(*input.pinned_arrival_);
     }
     if (resolved != nullptr) {
-        admission.services_.bind_route_body_limit(resolved->route().max_request_body_bytes());
+        services.bind_route_body_limit(resolved->route().max_request_body_bytes());
     }
     admission.resolved_ = resolved;
     const auto* endpoint = resolved != nullptr ? &resolved->route().endpoint() : nullptr;
@@ -187,7 +196,7 @@ http_request_admission admit_http_request(const http_request_admission_input& in
         return admission;
     }
     if (policy.apply_rate_limit_ && !request_stream) {
-        if (const auto rejection = decide_request_rate_limit(admission.services_.rate_limiter(), client_address, input.pinned_arrival_)) {
+        if (const auto rejection = decide_request_rate_limit(services.rate_limiter(), client_address_, input.pinned_arrival_)) {
             mark_rejected(http_request_rejection::rate_limited(*rejection));
             return admission;
         }
@@ -236,16 +245,15 @@ http_request_admission admit_http_request(const http_request_admission_input& in
     return admission;
 }
 
-task<http_request_admission> admit_and_dispatch_buffered_request(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, const context_services& services, http_response& response) {
-    auto admission = admit_http_request(input, policy, services);
+task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) & {
+    const auto admission = admit(input, policy, services);
     if (const auto* rejection = admission.rejection()) {
         // As in the server: a rejection does not inherit the coding promise.
-        admission.tail().disable_response_coding();
-        response = co_await respond_http_request_rejection(routes, input.request_, *rejection, admission.services());
+        disable_response_coding();
+        response = co_await respond_http_request_rejection(routes, *request_, *rejection, services);
     } else {
-        co_await routes.dispatch_buffered_response(input.request_, input.resolution_, document_root_binding::none(), admission.services(), admission.static_file_mode(), response);
+        co_await routes.dispatch_buffered_response(*request_, input.resolution_, document_root_binding::none(), services, admission.static_file_mode(), response);
     }
-    co_return admission;
 }
 
 http_response_preparation http_response_tail::prepare(http_response& response, const http_server_options& options, const worker_ref& worker) const {

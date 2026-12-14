@@ -19,6 +19,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/task_scope.h"
 #include "ruvia/worker_capability.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis_pool.h"
@@ -101,6 +102,7 @@ public:
         }
     }
     [[nodiscard]] db_executor executor();
+    [[nodiscard]] db_executor executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -146,6 +148,19 @@ void db_client_state::throw_not_ready() {
 db_executor db_client_state::executor() {
     lifecycle().require_ready();
     return databases_.get(lifecycle().operation_scope(), nullptr);
+}
+
+db_executor db_client_state::executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
+    lifecycle().require_ready();
+    return databases_.get(scope, io_metrics, request_stop);
+}
+
+db_executor db_executor_access::make_scoped(
+    const db_client& client,
+    ::ruvia::operation_scope& operation_scope,
+    request_io_metrics* io_metrics,
+    const stop_token& request_stop) {
+    return client.state_->executor(operation_scope, io_metrics, request_stop);
 }
 
 }  // namespace ruvia::detail
@@ -213,6 +228,7 @@ namespace {
 }  // namespace
 
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config) :
+    worker_(worker_value),
     entries_(),
     alias_index_()
 #ifdef RUVIA_ENABLE_REDIS
@@ -226,6 +242,7 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
 }
 
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const detail::db_definition> databases, redis_registry* redis) :
+    worker_(worker_value),
     entries_(),
     alias_index_()
 #ifdef RUVIA_ENABLE_REDIS
@@ -266,12 +283,12 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
     attach_cache(0, worker_value, std::move(store), db_cache_config_storage(policy), pool_config(entries_[0].pool_), default_capability_alias);
 }
 
-void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias, bool tracks_redis_io_metrics) {
+void detail::db_registry::attach_cache(std::size_t index, const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias) {
     if (!store) {
         throw std::invalid_argument("database query cache store must not be null");
     }
     auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
-    entries_[index].cache_ = std::make_unique<db_query_cache_state>(worker_value, std::move(store), policy, std::move(prefix), tracks_redis_io_metrics);
+    entries_[index].cache_ = std::make_unique<db_query_cache_state>(worker_value, std::move(store), policy, std::move(prefix));
 }
 
 #ifdef RUVIA_ENABLE_REDIS
@@ -284,7 +301,8 @@ void detail::db_registry::attach_cache(std::size_t index, const worker_ref& work
     if (redis.worker().id() != worker_value.id()) {
         throw std::invalid_argument("database query cache Redis capability must belong to the same worker");
     }
-    attach_cache(index, worker_value, make_redis_query_cache_store(redis), policy, config, alias, true);
+    auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
+    entries_[index].cache_ = std::make_unique<db_query_cache_state>(worker_value, redis, policy, std::move(prefix));
 }
 #endif
 
@@ -330,15 +348,48 @@ task<void> detail::db_registry::connect(operation_options options) {
             pending.runtime_.general().retain_dns_during_shutdown();
             const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
             entry.cache_ = std::make_unique<db_query_cache_state>(pending.runtime_.worker(),
-                make_redis_query_cache_store(executor), pending.policy_, std::move(pending.prefix_), true);
+                executor, pending.policy_, std::move(pending.prefix_));
             entry.pending_cache_.reset();
         }
     }
 #endif
-    for (auto& entry : entries_) {
-        co_await visit_db_pool(pool_ref(entry.pool_), [&](auto& pool) {
+    if (entries_.empty()) {
+        co_return;
+    }
+    if (entries_.size() == 1U) {
+        co_await visit_db_pool(pool_ref(entries_[0].pool_), [&](auto& pool) {
             return pool.connect(options);
         });
+        co_return;
+    }
+    task_scope connect_scope(worker_);
+    const linked_operation_options linked(options, connect_scope.token());
+    std::exception_ptr first_failure;
+    const auto connect_one = [](db_pool_ref_type pool_value, const operation_options& shared_options, task_scope& scope, std::exception_ptr& recorded_failure) -> task<void> {
+        try {
+            co_await visit_db_pool(pool_value, [&](auto& pool) {
+                return pool.connect(shared_options);
+            });
+        } catch (...) {
+            if (!recorded_failure) {
+                recorded_failure = std::current_exception();
+                scope.request_stop();
+            }
+        }
+    };
+    try {
+        for (auto& entry : entries_) {
+            connect_scope.spawn(connect_one(pool_ref(entry.pool_), linked.options(), connect_scope, first_failure));
+        }
+    } catch (...) {
+        if (!first_failure) {
+            first_failure = std::current_exception();
+        }
+        connect_scope.request_stop();
+    }
+    co_await connect_scope.join();
+    if (first_failure) {
+        std::rethrow_exception(first_failure);
     }
 }
 
@@ -371,26 +422,32 @@ task<void> detail::db_registry::join_after_operations() & {
 #endif
 }
 
-db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) const {
-    return db_executor(pool_ref(entry.pool_), operation_scope, io_metrics, entry.cache_.get(), pool_config(entry.pool_).statement_policy_);
+db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const {
+    return detail::db_executor_access::make_scoped(
+        pool_ref(entry.pool_),
+        operation_scope,
+        io_metrics,
+        entry.cache_.get(),
+        pool_config(entry.pool_).statement_policy_,
+        request_stop);
 }
 
 bool detail::db_registry::empty() const noexcept {
     return entries_.empty();
 }
 
-db_executor detail::db_registry::get(::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) const {
+db_executor detail::db_registry::get(::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const {
     const auto default_pool_index = alias_index_.default_index();
     if (!default_pool_index.has_value()) {
         throw db_error(backend_error_code::not_configured, std::nullopt, "default database is not configured");
     }
-    return executor(entries_[*default_pool_index], operation_scope, io_metrics);
+    return executor(entries_[*default_pool_index], operation_scope, io_metrics, request_stop);
 }
 
-db_executor detail::db_registry::get(std::string_view alias, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) const {
+db_executor detail::db_registry::get(std::string_view alias, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const {
     const auto match = alias_index_.find(alias);
     if (match.has_value()) {
-        return executor(entries_[*match], operation_scope, io_metrics);
+        return executor(entries_[*match], operation_scope, io_metrics, request_stop);
     }
     throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
 }

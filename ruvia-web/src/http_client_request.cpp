@@ -25,6 +25,7 @@
 #include "http_client_registry.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
+#include "http_uri_host.h"
 #include "inline_storage.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
@@ -106,20 +107,69 @@ void http_client_request_storage::set_tunnel(std::string authority, std::string 
     mode_ = request_mode::connect;
 }
 
-namespace {
-// host[:port] without userinfo, like the authority of base_url_.
-[[nodiscard]] http_authority_view parse_route_authority(std::string_view authority) {
+parsed_client_route_authority parse_client_route_authority(std::string_view authority) {
     const auto parsed = parse_http_authority(borrowed_text(authority));
     if (!parsed || authority.find_first_of("@/?#") != std::string_view::npos || parsed->host().empty() || parsed->port_kind() == http_authority_port_kind::empty || parsed->port() == 0) {
         throw std::invalid_argument("HTTP request authority must be host[:port]");
     }
-    auto host = parsed->host();
-    if (host.starts_with('[')) {
-        host = host.substr(1, host.size() - 2);
-    }
-    validate_client_origin_host(host, "HTTP request authority host must not be empty", "HTTP request authority host is invalid");
-    return *parsed;
+    const auto uri_host = parsed->host();
+    const auto uri_host_offset = static_cast<std::size_t>(uri_host.data() - authority.data());
+    const bool bracketed = uri_host.starts_with('[');
+    const std::size_t transport_offset = bracketed ? uri_host_offset + 1 : uri_host_offset;
+    const std::size_t transport_size = bracketed ? uri_host.size() - 2 : uri_host.size();
+    validate_client_origin_host(authority.substr(transport_offset, transport_size), "HTTP request authority host must not be empty", "HTTP request authority host is invalid");
+    const auto port_text = parsed->port_text();
+    const bool canonical_port = parsed->port_kind() != http_authority_port_kind::value || port_text.size() <= 1 || port_text.front() != '0';
+    return parsed_client_route_authority{
+        .uri_host_offset_ = uri_host_offset,
+        .uri_host_size_ = uri_host.size(),
+        .transport_host_offset_ = transport_offset,
+        .transport_host_size_ = transport_size,
+        .explicit_port_ = parsed->port(),
+        .canonical_port_text_ = canonical_port,
+    };
 }
+
+http_client_authority_override::http_client_authority_override(std::string text) :
+    text_(std::move(text)),
+    parts_(parse_client_route_authority(text_)) {}
+
+http_client_authority_override http_client_authority_override::from_origin(const http_origin_view& origin) {
+    std::string formatted = format_http_origin_authority(origin);
+    const auto host = origin.host();
+    const bool bracketed = host.starts_with('[');
+    const port_number default_port(origin.scheme() == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80});
+    const std::optional<port_number> explicit_port = origin.port() == default_port ? std::nullopt : std::optional<port_number>(origin.port());
+    return http_client_authority_override(
+        std::move(formatted),
+        parsed_client_route_authority{
+            .uri_host_offset_ = 0,
+            .uri_host_size_ = host.size(),
+            .transport_host_offset_ = bracketed ? std::size_t{1} : std::size_t{0},
+            .transport_host_size_ = bracketed ? host.size() - 2 : host.size(),
+            .explicit_port_ = explicit_port,
+            .canonical_port_text_ = true,
+        });
+}
+
+namespace {
+
+void validate_non_authority_route_overrides(const std::optional<std::string>& dial_host, const std::optional<port_number>& dial_port, const std::optional<std::string>& server_name, const std::optional<http_client_versions>& versions) {
+    if (dial_host) {
+        validate_client_origin_host(*dial_host, "HTTP request dial host must not be empty", "HTTP request dial host is invalid");
+    }
+    if (dial_port && dial_port->value() == 0) {
+        throw std::invalid_argument("HTTP request dial port must be positive");
+    }
+    if (server_name) {
+        validate_client_origin_host(*server_name, "HTTP request TLS server name must not be empty", "HTTP request TLS server name is invalid");
+    }
+    if (versions) {
+        // The alias scheme is checked with the route.
+        validate_http_client_versions(*versions, http_scheme::https);
+    }
+}
+
 }  // namespace
 
 void validate_http_client_request_options(const http_client_request_options& options) {
@@ -143,32 +193,47 @@ std::shared_ptr<http_client_informational_callback> share_http_client_informatio
 
 void validate_http_client_route_options(const http_client_request_options& options) {
     if (options.authority_) {
-        (void)parse_route_authority(*options.authority_);
+        (void)parse_client_route_authority(*options.authority_);
     }
-    if (options.dial_host_) {
-        validate_client_origin_host(*options.dial_host_, "HTTP request dial host must not be empty", "HTTP request dial host is invalid");
-    }
-    if (options.dial_port_ && options.dial_port_->value() == 0) {
-        throw std::invalid_argument("HTTP request dial port must be positive");
-    }
-    if (options.server_name_) {
-        validate_client_origin_host(*options.server_name_, "HTTP request TLS server name must not be empty", "HTTP request TLS server name is invalid");
-    }
-    if (options.versions_) {
-        // The alias scheme is checked with the route.
-        validate_http_client_versions(*options.versions_, http_scheme::https);
-    }
+    validate_non_authority_route_overrides(options.dial_host_, options.dial_port_, options.server_name_, options.versions_);
 }
 
-http_client_request_options copy_http_client_request_settings(const http_client_request_options& options) {
-    // Binding every member keeps this copy exhaustive: a new option fails to compile here.
+http_client_stored_request_options::http_client_stored_request_options(const http_client_request_options& options) {
+    // Binding every member keeps this conversion exhaustive: a new option fails to compile here.
     const auto& [decode_content, field_source, fresh_connection, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
     (void)informational;
-    return {.decode_content_ = decode_content, .field_source_ = field_source, .fresh_connection_ = fresh_connection, .timeouts_ = timeouts, .informational_ = {}, .authority_ = authority, .dial_host_ = dial_host, .dial_port_ = dial_port, .server_name_ = server_name, .versions_ = versions};
+    validate_non_authority_route_overrides(dial_host, dial_port, server_name, versions);
+    decode_content_ = decode_content;
+    field_source_ = field_source;
+    fresh_connection_ = fresh_connection;
+    timeouts_ = timeouts;
+    if (authority) {
+        authority_.emplace(*authority);
+    }
+    dial_host_ = dial_host;
+    dial_port_ = dial_port;
+    server_name_ = server_name;
+    versions_ = versions;
+}
+
+http_client_stored_request_options::http_client_stored_request_options(http_client_request_options&& options) {
+    auto& [decode_content, field_source, fresh_connection, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
+    (void)informational;
+    validate_non_authority_route_overrides(dial_host, dial_port, server_name, versions);
+    decode_content_ = decode_content;
+    field_source_ = field_source;
+    fresh_connection_ = fresh_connection;
+    timeouts_ = timeouts;
+    if (authority) {
+        authority_.emplace(std::move(*authority));
+    }
+    dial_host_ = std::move(dial_host);
+    dial_port_ = dial_port;
+    server_name_ = std::move(server_name);
+    versions_ = versions;
 }
 
 void http_client_request_storage::resolve_route(const http_client_config_storage& config) {
-    validate_http_client_route_options(options_);
     const bool https = config.scheme_ == http_scheme::https;
     if (options_.server_name_ && !https) {
         throw std::invalid_argument("HTTP request TLS server name requires an https origin");
@@ -176,42 +241,47 @@ void http_client_request_storage::resolve_route(const http_client_config_storage
     if (!config.fixed_origin_ && !options_.authority_) {
         throw std::invalid_argument("HTTP client alias without a fixed origin requires authority_ on each request");
     }
+    if (options_.versions_) {
+        validate_http_client_versions(*options_.versions_, config.scheme_);
+    }
     const port_number default_port = https ? 443 : 80;
     std::optional<http_origin_view> authority_origin;
+    std::string_view authority_text;
     std::string_view authority_host;
+    bool alias_origin = true;
     if (options_.authority_) {
-        const auto parsed = parse_route_authority(*options_.authority_);
-        const http_origin_options origin{.host_ = parsed.host(), .port_ = parsed.effective_port(default_port)};
-        authority_origin = http_origin_view(config.scheme_, origin);
-        route_authority_ = format_http_origin_authority(*authority_origin);
-        authority_host = parsed.host();
-        if (authority_host.starts_with('[')) {
-            authority_host = authority_host.substr(1, authority_host.size() - 2);
+        const auto& override_value = *options_.authority_;
+        const auto uri_host = override_value.uri_host();
+        const auto effective_port = override_value.effective_port(default_port);
+        authority_origin.emplace(config.scheme_, http_origin_options{.host_ = uri_host, .port_ = effective_port});
+        authority_host = override_value.transport_host();
+        if (effective_port == default_port) {
+            authority_text = uri_host;
+        } else if (override_value.canonical_port_text()) {
+            authority_text = override_value.raw_text();
+        } else {
+            route_authority_ = format_http_origin_authority(*authority_origin);
+            authority_text = route_authority_;
         }
+        alias_origin = config.fixed_origin_ && effective_port.value() == config.port_ && http_uri_host_equals(uri_host, config.uri_host_);
     }
     const auto origin_value = authority_origin ? *authority_origin : config.origin();
     http_client_route route{
         .origin_ = origin_value,
-        .authority_ = authority_origin ? std::string_view(route_authority_) : std::string_view(config.authority_),
+        .authority_ = authority_origin ? authority_text : std::string_view(config.authority_),
         // An alias without a fixed origin (or dial target) dials the authority.
         .dial_host_ = config.dial_host_.empty() ? authority_host : std::string_view(config.dial_host_),
         .dial_port_ = config.dial_port_ != 0 ? config.dial_port_ : origin_value.port().value(),
         .server_name_ = {},
-        .alias_origin_ = true,
+        .alias_origin_ = alias_origin,
         .alias_transport_ = true,
-        .versions_ = options_.versions_.value_or(config.versions_)
+        .versions_ = options_.versions_.value_or(config.versions_),
     };
-    if (options_.versions_) {
-        validate_http_client_versions(*options_.versions_, config.scheme_);
-    }
-    if (authority_origin) {
-        route.alias_origin_ = config.fixed_origin_ && http_authorities_equal(borrowed_text(route.authority_), borrowed_text(std::string_view(config.authority_)), default_port);
-    }
     if (is_connect() && options_.authority_) {
         if (websocket_ != nullptr) {
             // The alias authority named by the WebSocket handshake follows the override.
             tunnel_authority_.assign(route.authority_);
-        } else if (tunnel_protocol_.empty() || !http_authorities_equal(borrowed_text(std::string_view(tunnel_authority_)), borrowed_text(route.authority_), default_port)) {
+        } else if (tunnel_protocol_.empty() || (tunnel_authority_ != options_.authority_->raw_text() && tunnel_authority_ != route.authority_ && !http_authorities_equal(borrowed_text(std::string_view(tunnel_authority_)), borrowed_text(route.authority_), default_port))) {
             throw std::invalid_argument("a CONNECT request names its own authority");
         }
     }
@@ -372,22 +442,12 @@ void validate_tunnel_policy(const http_client_tunnel_config& config, const char*
 }
 
 // The origin a request addresses: its authority override, else the alias.
-// Redirect targets resolve against it.
-[[nodiscard]] http_origin_view request_origin(const http_client_ref& client, const http_client_request_options& options) {
+// Redirect targets resolve against it without reparsing stored overrides.
+[[nodiscard]] http_origin_view request_origin(const http_client_ref& client, const detail::http_client_stored_request_options& options) {
     if (!options.authority_) {
         return client.origin();
     }
-    const auto parsed = detail::parse_route_authority(*options.authority_);
-    const http_origin_options origin{.host_ = parsed.host(), .port_ = parsed.port()};
-    return http_origin_view(client.scheme(), origin);
-}
-
-void clear_route_overrides(http_client_request_options& options) noexcept {
-    options.authority_.reset();
-    options.dial_host_.reset();
-    options.dial_port_.reset();
-    options.server_name_.reset();
-    options.versions_.reset();
+    return options.authority_->origin(client.scheme());
 }
 
 }  // namespace
@@ -488,7 +548,7 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_r
     client_.registration_.require_active();
     validate_tunnel_policy(config, "invalid HTTP Upgrade tunnel policy");
     detail::http_client_request_storage request(std::move(method_), std::move(target_), std::move(headers_));
-    request.options_ = std::move(request_options_);
+    request.options_ = detail::http_client_stored_request_options(std::move(request_options_));
     request.informational_ = std::move(informational_callback_);
     request.pool_owner_ = client_.pool_owner_;
     request.set_host_stop(client_.host_stop_token_);
@@ -503,7 +563,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
     client_.registration_.require_active();
     if (max_redirects_ == 0) {
         detail::http_client_request_storage stored(std::move(method_), std::move(target_), std::move(headers_));
-        stored.options_ = std::move(request_options_);
+        stored.options_ = detail::http_client_stored_request_options(std::move(request_options_));
         stored.informational_ = std::move(informational_callback_);
         stored.pool_owner_ = client_.pool_owner_;
         stored.set_host_stop(client_.host_stop_token_);
@@ -539,6 +599,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
     std::shared_ptr<const std::string> replay_body;
     std::string fragment_suffix;
     try {
+        detail::http_client_stored_request_options stored_options(std::move(request.request_options_));
         for (std::size_t redirects = 0;; ++redirects) {
             std::optional<http_client_response> hop_response;
             if (redirects == 0 && initial_response.has_value()) {
@@ -555,7 +616,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                     auto stored = last_hop
                         ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_))
                         : detail::http_client_request_storage(request.method_, request.target_, request.headers_);
-                    stored.options_ = last_hop ? std::move(request.request_options_) : detail::copy_http_client_request_settings(request.request_options_);
+                    stored.options_ = last_hop ? std::move(stored_options) : stored_options;
                     stored.informational_ = last_hop ? std::move(request.informational_callback_) : request.informational_callback_;
                     stored.pool_owner_ = request.client_.pool_owner_;
                     stored.set_host_stop(request.client_.host_stop_token_);
@@ -615,7 +676,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 co_return response;
             }
             const std::string_view location = location_lookup.value_;
-            const auto current_origin = request_origin(request.client_, request.request_options_);
+            const auto current_origin = request_origin(request.client_, stored_options);
             const std::string_view source_target = request.target_;
             const bool source_asterisk = source_target == "*";
             // RFC 9112 §§3.2.1, 3.3: OPTIONS * has an empty URI path, which
@@ -689,10 +750,10 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                     co_return response;
                 }
                 // Route overrides belong to the origin that set them.
-                clear_route_overrides(request.request_options_);
+                stored_options.clear_route_overrides();
                 if (!request.client_.pool_->config().fixed_origin_ && has_custom_policy && next->scheme() == request.client_.scheme()) {
                     // An alias without a fixed origin reaches the accepted origin itself.
-                    request.request_options_.authority_.emplace(format_http_origin_authority(next->origin()));
+                    stored_options.set_origin_authority(next->origin());
                 } else {
                     if (request.client_.registry_ == nullptr) {
                         co_return response;
@@ -758,7 +819,9 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
         auto storage = replay
             ? detail::http_client_request_storage(request.method_, request.target_, request.headers_)
             : detail::http_client_request_storage(std::move(request.method_), std::move(request.target_), std::move(request.headers_));
-        storage.options_ = replay ? detail::copy_http_client_request_settings(request.request_options_) : std::move(request.request_options_);
+        storage.options_ = replay
+            ? detail::http_client_stored_request_options(request.request_options_)
+            : detail::http_client_stored_request_options(std::move(request.request_options_));
         storage.informational_ = replay ? request.informational_callback_ : std::move(request.informational_callback_);
         storage.pool_owner_ = request.client_.pool_owner_;
         storage.set_host_stop(request.client_.host_stop_token_);
@@ -850,7 +913,7 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
         headers_.emplace_back("Capsule-Protocol", "?1");
     }
     detail::http_client_request_storage request(std::string("CONNECT"), std::move(target_), std::move(headers_));
-    request.options_ = std::move(request_options_);
+    request.options_ = detail::http_client_stored_request_options(std::move(request_options_));
     request.informational_ = std::move(informational_callback_);
     request.pool_owner_ = client_.pool_owner_;
     request.set_tunnel(std::move(authority), std::move(protocol));

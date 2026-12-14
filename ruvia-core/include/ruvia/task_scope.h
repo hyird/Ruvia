@@ -99,7 +99,8 @@ private:
     };
     struct task_scope_joined_type final {};
 
-    static void child_complete(void* raw) noexcept;
+    friend void detail::complete_task_scope_child(detail::task_scope_completion_node& node) noexcept;
+
     static void run_child_completion(worker_completion_node* raw) noexcept;
     void finish(task<void> completed_task) noexcept;
     void resume_join_if_idle() noexcept;

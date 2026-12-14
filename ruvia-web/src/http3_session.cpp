@@ -513,6 +513,9 @@ void http3_session::reset_stream(http_stream_id stream_id, http3_error_code erro
 
 http3_quic_status http3_session::submit_datagram(http_stream_id stream_id, std::span<const std::byte> payload) {
     const auto status = connection_->submit_datagram(stream_id, payload);
+    if (status == http3_quic_status::would_block) {
+        datagram_output_blocked_ = true;
+    }
     if (status == http3_quic_status::accepted || status == http3_quic_status::would_block) {
         wake_writer();
     }
@@ -601,13 +604,24 @@ void http3_session::dispatch_events(bool refresh_priorities) {
         // server never sends.
     }
     if (refresh_priorities) {
-        streams_.for_each([this](http_stream_id stream_id, http3_stream& stream) {
-            if (!stream.aborted() && !stream.handler_done()) {
-                if (const auto priority = codec().stream_priority(stream_id)) {
-                    stream.set_priority(priority);
+        const auto progress = http_multiplex_progress_access::peek(codec());
+        if (progress.wake_all_) {
+            streams_.for_each([this](http_stream_id stream_id, http3_stream& stream) {
+                if (!stream.aborted() && !stream.handler_done()) {
+                    if (const auto priority = codec().stream_priority(stream_id)) {
+                        stream.set_priority(priority);
+                    }
+                }
+            });
+        } else {
+            for (const auto stream_id : progress.dirty_streams_) {
+                if (auto* stream = find_stream(stream_id); stream != nullptr && !stream->aborted() && !stream->handler_done()) {
+                    if (const auto priority = codec().stream_priority(stream_id)) {
+                        stream->set_priority(priority);
+                    }
                 }
             }
-        });
+        }
     }
     set_inactivity_phase();
     if (drain_begun_) {
@@ -642,7 +656,7 @@ void http3_session::start_application() {
         wake_writer();
     }
     // Authenticate the connection before releasing its bounded 0-RTT requests.
-    streams_.for_each_removable([this](http_stream_id stream_id, http3_stream& stream) {
+    streams_.for_each([this](http_stream_id stream_id, http3_stream& stream) {
         if (stream.aborted()) {
             return;
         }
@@ -667,7 +681,7 @@ void http3_session::on_request_head(http_stream_request_head_event& event) {
     // The connection validated the head; a malformed request never reaches
     // here (RFC 9114 §4.1.2).
     auto resolution = resolve_multiplexed_stream_route(services_.routes_, endpoint_.session_config().request_stream_, event.method(), event.path(), event.authority(), event.protocol());
-    auto& stream = streams_.emplace(stream_id, std::move(event), std::move(resolution), &inbound_buffers_);
+    auto& stream = *streams_.try_emplace(stream_id, std::move(event), std::move(resolution), &inbound_buffers_).first;
     stream.set_priority(codec().stream_priority(stream_id));
     // An accepted stream ends the stream-less idle wait (awaiting_stream).
     set_inactivity_phase();
@@ -685,16 +699,13 @@ void http3_session::on_request_head(http_stream_request_head_event& event) {
 void http3_session::on_data(http_stream_data_event& event) {
     const auto stream_id = event.stream_id();
     const auto kind = event.kind();
-    const auto bytes = event.text();
-    // Credit the stream does not keep returns when this scope ends.
-    auto credit = std::move(event).take_credit();
-    if (credit.valid()) {
-        wake_writer();
-    }
     auto* stream = find_stream(stream_id);
     // Content nobody will read -- of a stream already answered or abandoned,
     // or a failed body -- returns its credit at once.
     if (stream == nullptr || stream->aborted() || stream->handler_done() || reject_early_request(stream->head()) || stream->body_failure().has_value()) {
+        if (std::move(event).take_credit().valid()) {
+            wake_writer();
+        }
         return;
     }
     stream->note_request_body_progress(scanner_entry_.last_active_ms());
@@ -704,13 +715,15 @@ void http3_session::on_data(http_stream_data_event& event) {
         // or WebSocket route accepts has no reader: its bytes are dropped and
         // their credit returns, so its refusal is still answered.
         if (stream->allows_tunnel_data(endpoint_.session_config().request_stream_)) {
-            store_multiplexed_tunnel_bytes(*stream, bytes, std::move(credit), backlog_limit, [this, stream_id]() noexcept {
+            store_multiplexed_tunnel_bytes(*stream, event, backlog_limit, [this, stream_id]() noexcept {
                 reset_stream(stream_id, http3_error_code::request_cancelled);
             });
+        } else if (std::move(event).take_credit().valid()) {
+            wake_writer();
         }
         return;
     }
-    store_multiplexed_request_body_chunk(*stream, bytes, std::move(credit), backlog_limit, [this, stream_id]() noexcept {
+    store_multiplexed_request_body_chunk(*stream, event, backlog_limit, [this, stream_id]() noexcept {
         reset_stream(stream_id, http3_error_code::request_cancelled);
     }, [this]() noexcept {
         wake_writer();
@@ -720,10 +733,13 @@ void http3_session::on_data(http_stream_data_event& event) {
 void http3_session::on_message_end(http_stream_message_end_event& event) {
     const auto stream_id = event.stream_id();
     auto* stream = find_stream(stream_id);
-    if (stream != nullptr && !stream->aborted() && !stream->handler_done() && !event.trailers().empty() && stream->trailers().append_received(std::move(event).take_trailers()) != http_request_trailer_status::accepted) {
-        // RFC 9114 §4.1.2: a malformed trailer section makes the request
-        // malformed.
-        reset_stream(stream_id, http3_error_code::message_error);
+    if (stream != nullptr && !stream->aborted() && !stream->handler_done()) {
+        const auto trailer_budget = http_stream_event_access::trailer_budget(event);
+        if (http_validated_trailers_access::adopt_validated(stream->trailers(), std::move(event).take_trailers(), trailer_budget) != http_request_trailer_status::accepted) {
+            // RFC 9114 §4.1.2: a malformed trailer section makes the request
+            // malformed.
+            reset_stream(stream_id, http3_error_code::message_error);
+        }
     }
     on_stream_end(stream_id);
 }
@@ -788,9 +804,20 @@ void http3_session::on_stream_close(const http_stream_closed_event& event) noexc
 }
 
 void http3_session::wake_output_waiters() noexcept {
-    streams_.for_each([](http_stream_id, http3_stream& stream) noexcept {
-        stream.wake_output_waiter();
-    });
+    auto& h3 = codec();
+    const auto progress = http_multiplex_progress_access::peek(h3);
+    if (std::exchange(datagram_output_blocked_, false) || progress.wake_all_) {
+        streams_.for_each([](http_stream_id, http3_stream& stream) noexcept {
+            stream.wake_output_waiter();
+        });
+    } else {
+        for (const auto stream_id : progress.dirty_streams_) {
+            if (auto* stream = find_stream(stream_id)) {
+                stream->wake_output_waiter();
+            }
+        }
+    }
+    http_multiplex_progress_access::clear(h3);
 }
 
 void http3_session::remove_stream_if_done(http_stream_id stream_id) noexcept {
@@ -856,7 +883,7 @@ void http3_session::set_inactivity_phase() noexcept {
 
 void http3_session::expire_stream_deadlines(std::int64_t now_ms) noexcept {
     const auto& server = services_.options_.server_;
-    streams_.for_each_removable([this, now_ms, &server](http_stream_id stream_id, http3_stream& stream) noexcept {
+    streams_.for_each([this, now_ms, &server](http_stream_id stream_id, http3_stream& stream) noexcept {
         if (stream.aborted()) {
             return;
         }
@@ -1490,35 +1517,56 @@ struct http3_buffered_response_adapter final {
     void on_bodyless_committed() const noexcept {
         session_.wake_writer();
     }
-    [[nodiscard]] bool try_write_memory_body_sync(std::string_view body, std::optional<std::string_view>& remaining_body) const {
+    [[nodiscard]] bool try_write_memory_body_sync(http_response& response, std::optional<std::string_view>& remaining_body) const {
         auto* stream = session_.find_stream(stream_id_);
         if (signal_->terminated()) {
             session_.wake_writer();
             return true;
         }
-        while (!body.empty()) {
-            if (session_.codec().available_output_bytes(stream_id_) == 0) {
-                session_.wake_writer();
-                remaining_body = body;
-                return false;
-            }
+        auto body = response.body();
+        if (!body.empty()) {
             if (signal_->stopped() || stream == nullptr || stream->aborted()) {
                 session_.wake_writer();
                 return true;
             }
-            const auto submitted = session_.codec().submit_data(stream_id_, body);
-            if (submitted.status_ == http_data_submit_status::invalid_message) {
-                throw std::length_error("HTTP/3 response exceeds Content-Length");
-            }
-            if (submitted.status_ == http_data_submit_status::closed) {
-                session_.wake_writer();
-                return true;
-            }
-            body.remove_prefix(submitted.consumed_bytes_);
-            if (submitted.status_ != http_data_submit_status::complete && !body.empty()) {
+            const auto available = session_.codec().available_output_bytes(stream_id_);
+            if (available == 0) {
                 session_.wake_writer();
                 remaining_body = body;
                 return false;
+            }
+            if (body.size() <= available) {
+                const auto submitted = session_.codec().submit_data(stream_id_, std::move(response).take_body(), http_stream_end::end_stream);
+                if (submitted.status_ == http_data_submit_status::invalid_message) {
+                    throw std::length_error("HTTP/3 response exceeds Content-Length");
+                }
+                session_.wake_writer();
+                return true;
+            }
+            while (!body.empty()) {
+                if (session_.codec().available_output_bytes(stream_id_) == 0) {
+                    session_.wake_writer();
+                    remaining_body = body;
+                    return false;
+                }
+                if (signal_->stopped() || stream == nullptr || stream->aborted()) {
+                    session_.wake_writer();
+                    return true;
+                }
+                const auto submitted = session_.codec().submit_data(stream_id_, body);
+                if (submitted.status_ == http_data_submit_status::invalid_message) {
+                    throw std::length_error("HTTP/3 response exceeds Content-Length");
+                }
+                if (submitted.status_ == http_data_submit_status::closed) {
+                    session_.wake_writer();
+                    return true;
+                }
+                body.remove_prefix(submitted.consumed_bytes_);
+                if (submitted.status_ != http_data_submit_status::complete && !body.empty()) {
+                    session_.wake_writer();
+                    remaining_body = body;
+                    return false;
+                }
             }
         }
         if (session_.codec().finish_stream(stream_id_) != http_finish_status::accepted) {
@@ -1527,7 +1575,16 @@ struct http3_buffered_response_adapter final {
         session_.wake_writer();
         return true;
     }
-    [[nodiscard]] task<void> write_memory_body(std::string_view body) const {
+    [[nodiscard]] task<void> write_memory_body(http_response& response) const {
+        const auto body = response.body();
+        if (!body.empty() && !signal_->terminated() && !signal_->stopped() && !http3_stream_ended(session_, stream_id_) && body.size() <= session_.codec().available_output_bytes(stream_id_)) {
+            const auto submitted = session_.codec().submit_data(stream_id_, std::move(response).take_body(), http_stream_end::end_stream);
+            if (submitted.status_ == http_data_submit_status::invalid_message) {
+                throw std::length_error("HTTP/3 response exceeds Content-Length");
+            }
+            session_.wake_writer();
+            co_return;
+        }
         session_.wake_writer();
         const auto status = co_await write_http3_stream_data(session_, stream_id_, *signal_, body);
         if (status == http3_data_write_status::completed) {
@@ -1550,7 +1607,7 @@ bool http3_buffered_response_writer::stream_ended(http_stream_id stream_id) noex
     return http3_stream_ended(session_, stream_id);
 }
 
-bool http3_buffered_response_writer::try_write_prepared_sync(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
+bool http3_buffered_response_writer::try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
     return try_write_multiplexed_prepared_sync(http3_buffered_response_adapter{session_, stream_id}, response, std::move(write_plan), remaining_body, committed_status);
 }
 
@@ -1570,7 +1627,7 @@ task<multiplexed_buffered_response_write_result> http3_buffered_response_writer:
     co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
 }
 
-task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan) {
+task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan) {
     return write_multiplexed_buffered_response(http3_buffered_response_adapter{session_, stream_id}, file_reads_, file_io_, response, std::move(write_plan));
 }
 

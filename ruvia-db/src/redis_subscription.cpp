@@ -30,8 +30,19 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
     connection_(owner.io_context_, owner.tls_context_, owner.worker_, owner.config_, owner.wire_counters_),
     current_reply_(redis_types_access::null_value()),
     ping_written_(owner.worker_),
-    scope_(owner.worker_),
-    cancellation_(owner.cancellation_target_, cancellation_id_) {
+    scope_(owner.worker_) {
+    if (!owner_.worker_.is_current()) {
+        throw std::logic_error("worker cancellation operation id must be allocated on its bound worker");
+    }
+    if (options_.stop_token_.stoppable()) {
+        cancellation_ticket_ = owner_.cancellations_.insert(this);
+        try {
+            cancellation_.emplace(owner_.cancellation_target_, cancellation_id_, cancellation_ticket_);
+        } catch (...) {
+            (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
+            throw;
+        }
+    }
     owner_.link(*this);
     if (owner_.closing_) {
         closed_ = true;
@@ -39,19 +50,32 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
         scope_.seal();
     }
     // An already-requested stop is delivered inline, so the connection must
-    // be linked and addressable by its id first.
-    cancellation_.arm(options_.stop_token_);
+    // be linked and addressable by its ticket first.
+    if (cancellation_.has_value()) {
+        try {
+            cancellation_->arm(options_.stop_token_);
+        } catch (...) {
+            cancellation_.reset();
+            if (cancellation_ticket_ != 0) {
+                (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
+            }
+            scope_.close();
+            owner_.unlink(*this);
+            throw;
+        }
+    }
 }
 
 redis_subscription_connection::~redis_subscription_connection() {
+    cancellation_.reset();
+    if (cancellation_ticket_ != 0) {
+        (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
+    }
     if (has_active_operations() || !owner_.worker_.is_current()) {
         std::terminate();
     }
     scope_.close();
     owner_.unlink(*this);
-    if (owner_.closing_) {
-        owner_.idle_.notify();
-    }
 }
 
 const worker_ref& redis_subscription_connection::worker() const noexcept {
@@ -90,14 +114,20 @@ void redis_subscription_connection::abort(client_abort_reason reason) noexcept {
 }
 
 task<void> redis_subscription_connection::send(redis_owned_command command, bool subscribes) {
-    struct closing_notify_guard final {
+    struct active_operation_guard final {
         redis_subscription_set& owner_;
-        ~closing_notify_guard() {
-            if (owner_.closing_) {
+        explicit active_operation_guard(redis_subscription_set& owner) noexcept :
+            owner_(owner) {
+            ++owner_.active_operations_;
+        }
+        active_operation_guard(const active_operation_guard&) = delete;
+        active_operation_guard& operator=(const active_operation_guard&) = delete;
+        ~active_operation_guard() {
+            if (--owner_.active_operations_ == 0 && owner_.closing_) {
                 owner_.idle_.notify();
             }
         }
-    } notify_closing{owner_};
+    } active_operation{owner_};
     auto lease = acquire_operation_lane(write_active_, "redis subscription command is already in progress");
     throw_if_closed();
     const operation_deadline operation_timeout_value(options_.timeout_);
@@ -135,14 +165,20 @@ bool redis_subscription_connection::accept_reply(redis_value&& reply) {
 }
 
 task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(operation_options operation) {
-    struct closing_notify_guard final {
+    struct active_operation_guard final {
         redis_subscription_set& owner_;
-        ~closing_notify_guard() {
-            if (owner_.closing_) {
+        explicit active_operation_guard(redis_subscription_set& owner) noexcept :
+            owner_(owner) {
+            ++owner_.active_operations_;
+        }
+        active_operation_guard(const active_operation_guard&) = delete;
+        active_operation_guard& operator=(const active_operation_guard&) = delete;
+        ~active_operation_guard() {
+            if (--owner_.active_operations_ == 0 && owner_.closing_) {
                 owner_.idle_.notify();
             }
         }
-    } notify_closing{owner_};
+    } active_operation{owner_};
     auto lease = acquire_operation_lane(read_active_, "redis subscription read is already in progress");
     if (closed_) {
         co_return std::nullopt;
@@ -392,30 +428,16 @@ void redis_subscription_set::close_now() noexcept {
     }
 }
 
-bool redis_subscription_set::has_in_flight_operations() const noexcept {
-    for (const auto* connection = head_; connection != nullptr; connection = connection->next_) {
-        if (connection->has_active_operations() || connection->scope_.has_pending_operations()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 task<void> redis_subscription_set::join() {
-    while (has_in_flight_operations()) {
+    while (active_operations_ != 0) {
         co_await idle_.wait();
     }
 }
 
 void redis_subscription_set::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    if (cancellation_id == 0) {
-        return;
-    }
-    for (auto* connection = head_; connection != nullptr; connection = connection->next_) {
-        if (connection->cancellation_id_ == cancellation_id) {
-            connection->abort(client_abort_reason::cancelled);
-            return;
-        }
+    if (auto* const connection = cancellations_.erase(cancellation_id)) {
+        connection->cancellation_ticket_ = 0;
+        connection->abort(client_abort_reason::cancelled);
     }
 }
 

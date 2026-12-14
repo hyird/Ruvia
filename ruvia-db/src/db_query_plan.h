@@ -62,6 +62,9 @@ struct db_query_step final {
     std::optional<std::string> cache_key_;
     std::optional<std::chrono::milliseconds> cache_duration_;
     std::vector<std::string> cache_tags_;
+    std::vector<std::string> precomputed_read_tags_{};
+    db_write_set precomputed_writes_{};
+    bool has_precomputed_plan_tags_{false};
 };
 
 // Preparation owns every statement and cache key before returning a cold task.

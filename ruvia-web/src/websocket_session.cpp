@@ -420,7 +420,7 @@ websocket_session_core::~websocket_session_core() {
     join_operations_.close();
     close_operations_.close();
     if (facade_) {
-        facade_->operation_scope_.close();
+        facade_->lane_.scope().close();
     }
     if (cancellation_target_) {
         cancellation_target_->detach(*this);
@@ -689,11 +689,11 @@ void websocket_session_core::throw_interrupted(operation_interrupt reason, const
     throw websocket_interruption(std::make_error_code(std::errc::operation_canceled), operation_name);
 }
 
-task<std::optional<websocket_message>> websocket_session_core::read(operation_options options, bool* facade_read_lane) {
+task<std::optional<websocket_message>> websocket_session_core::read(operation_options options, duplex_byte_lane* facade_lane) {
     require_current_worker();
     std::optional<operation_lane_lease> facade_lease;
-    if (facade_read_lane != nullptr) {
-        facade_lease.emplace(acquire_operation_lane(*facade_read_lane, "concurrent websocket reads are not supported"));
+    if (facade_lane != nullptr) {
+        facade_lease.emplace(facade_lane->claim_read("concurrent websocket reads are not supported"));
     }
     std::optional<operation_interrupt> interrupted;
     {
@@ -1003,7 +1003,7 @@ task<void> websocket_session_core::detach_and_drain_writes() {
     join_operations_.seal();
     close_operations_.seal();
     if (facade_ && !facade_->owner_) {
-        facade_->operation_scope_.seal();
+        facade_->lane_.scope().seal();
     }
     periodic_check_.reset();
     liveness_stopped_ = true;
@@ -1027,7 +1027,7 @@ task<void> websocket_session_core::detach_and_drain_writes() {
     co_await close_operations_.close_and_join();
     if (facade_ && !facade_->owner_) {
         auto facade = std::exchange(facade_, nullptr);
-        co_await facade->operation_scope_.close_and_join();
+        co_await facade->lane_.scope().close_and_join();
     } else {
         facade_.reset();
     }

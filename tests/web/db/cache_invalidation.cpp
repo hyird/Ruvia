@@ -37,6 +37,9 @@
 #include <gtest/gtest.h>
 
 #include "backend_client_fixture.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/context.h"
+#include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
@@ -47,8 +50,10 @@
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_orm.h"
 #endif
+#include "ruvia/router.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_REDIS)
 #include "http_server_fixture.h"
@@ -70,7 +75,7 @@ RUVIA_DB_ENTITY(record, "records", ruvia::db_column<"v", std::string>);
 constexpr std::string_view cache_id = "item";
 constexpr std::chrono::milliseconds cache_lifetime = std::chrono::minutes(1);
 // What every cache entry starts with, as the framework writes it.
-[[maybe_unused]] constexpr std::string_view cache_entry_magic = "RUVIAQC\x03";
+[[maybe_unused]] constexpr std::string_view cache_entry_magic = "RUVIAQC\x04";
 
 #ifdef RUVIA_ENABLE_REDIS
 // A RESP2 key-value store answering GET, SET, DEL and SCAN on every accepted
@@ -567,25 +572,27 @@ TEST(Ruvia, db_query_result_cache_remove_invalidates_repository_result_shapes) {
                 constexpr std::string_view suffixed_id = "item-one";
                 const std::vector<std::string> gamma({std::string("gamma")});
                 EXPECT_TRUE(co_await read_many(executor, suffixed_id) == gamma);
-                // Removing the caller's id drops every result shape cached under
-                // it and leaves the independent id's entry alone.
+                // Removing the caller's id advances its permanent monotonic ID
+                // generation counter, drops every result shape cached under it,
+                // and leaves the independent id's entry alone.
                 co_await executor.query_result_cache().remove(cache_id);
-                EXPECT_EQ(redis_peer.key_count(), std::size_t{1});
+                EXPECT_EQ(redis_peer.key_count(), std::size_t{2});
                 EXPECT_EQ(co_await read_one(executor), std::string("beta"));
                 EXPECT_TRUE(!(co_await read_exists(executor)));
                 EXPECT_EQ(co_await read_count(executor), std::uint64_t{5});
                 EXPECT_TRUE(co_await read_many(executor, suffixed_id) == gamma);
-                // A multi-id removal drops every shape for each id.
+                // A multi-id removal drops every shape for each id while keeping
+                // both monotonic per-id generation fences.
                 co_await executor.query_result_cache().remove(cache_id, suffixed_id);
-                EXPECT_EQ(redis_peer.key_count(), std::size_t{0});
+                EXPECT_EQ(redis_peer.key_count(), std::size_t{2});
                 EXPECT_TRUE(co_await read_many(executor, suffixed_id) == std::vector<std::string>({std::string("delta")}));
                 EXPECT_EQ(co_await read_sql_cached(executor, "sql-key"), "sql-entry");
                 // Clear uses the same cached namespace prefix without touching
-                // an unrelated Redis key.
+                // an unrelated Redis key or deleting generation fences.
                 (void)co_await store.set("outside-cache", "keep");
                 co_await executor.query_result_cache().clear();
-                // Only the unrelated key and the monotonic global generation remain.
-                EXPECT_EQ(redis_peer.key_count(), std::size_t{2});
+                // The unrelated key, global generation, and two per-id generation fences remain.
+                EXPECT_EQ(redis_peer.key_count(), std::size_t{4});
                 const auto outside = co_await store.get("outside-cache");
                 EXPECT_TRUE(outside.has_value() && *outside == "keep");
                 EXPECT_TRUE(co_await read_many(executor, suffixed_id) == std::vector<std::string>({std::string("epsilon")}));
@@ -659,16 +666,18 @@ TEST(Ruvia, db_query_result_cache_distinguishes_sql_parameter_values) {
 
 TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
     redis_store_peer redis_peer;
-    // A valid snapshot for this query, followed by little-endian row and column counts.
+    // A valid v4 snapshot for this query, followed by little-endian checked dimensions.
+    std::string id_tag = "id:";
+    ruvia::append_lower_hex(id_tag, ruvia::sha256_of(cache_id));
     std::string empty(cache_entry_magic);
-    empty.append("\2\0\0\0", 4);
-    for (const std::string_view tag : {"__global__", "records"}) {
+    empty.append("\3\0\0\0", 4);
+    for (const std::string_view tag : {std::string_view("__global__"), std::string_view(id_tag), std::string_view("records")}) {
         empty.push_back(static_cast<char>(tag.size()));
-        empty.append(7, '\0').append(tag).append(8, '\0');
+        empty.append(3, '\0').append(tag).append(8, '\0');
     }
     const auto row_count_offset = empty.size();
     const auto column_count_offset = row_count_offset + 8;
-    empty.append(16, '\0');
+    empty.append(40, '\0');
     redis_peer.poison_reads(empty);
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>());
     decltype(auto) io = ruvia::test::new_test_io_context();
@@ -689,7 +698,7 @@ TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
                 auto empty_with_schema = decltype(empty)(empty);
                 empty_with_schema[column_count_offset] = 1;
                 empty_with_schema.push_back('\1');
-                empty_with_schema.append(7, '\0');
+                empty_with_schema.append(3, '\0');
                 empty_with_schema.push_back('v');
                 redis_peer.poison_reads(std::move(empty_with_schema));
                 auto named_empty_rows = co_await query.get_raw_many();
@@ -746,8 +755,8 @@ TEST(Ruvia, db_query_result_cache_rejects_corrupt_zero_column_entries) {
     redis_store_peer redis_peer;
     std::string corrupt(cache_entry_magic);
     corrupt.append(4, '\0');
-    corrupt.append(8, '\xff');
-    corrupt.append(8, '\0');
+    corrupt.append(4, '\xff').append(4, '\0');
+    corrupt.append(32, '\0');
     redis_peer.poison_reads(std::move(corrupt));
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("fresh")})}}));
     decltype(auto) io = ruvia::test::new_test_io_context();
@@ -2041,11 +2050,11 @@ TEST(Ruvia, db_query_result_cache_does_not_open_legacy_entry_keys) {
             store->entries_.emplace(std::move(legacy), "legacy encoding");
         };
         EXPECT_EQ(co_await read_one(db), "old-id");
-        install_legacy("id:one:");
+        install_legacy("v3:id:one:");
         EXPECT_EQ(co_await read_one(db), "new-id");
         store->entries_.clear();
         EXPECT_EQ(co_await read_sql_cached(db, "key"), "old-sql");
-        install_legacy("sql:");
+        install_legacy("v3:sql:");
         EXPECT_EQ(co_await read_sql_cached(db, "key"), "new-sql");
     });
 }
@@ -3358,6 +3367,225 @@ TEST(Ruvia, db_query_result_cache_handles_utf8_identifiers_doubled_quotes_and_pg
         co_await db.query_result_cache().invalidate_tags("my\"tbl");
         EXPECT_EQ(co_await read_cell(quoted_q), "q_after_invalidate");
     });
+}
+
+#if defined(RUVIA_ENABLE_POSTGRESQL) && defined(RUVIA_ENABLE_REDIS)
+TEST(Ruvia, db_query_result_cache_remove_rejects_another_clients_cold_id_fill) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    redis_store_peer redis_peer;
+    peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>{
+        {{.rows_ = {"stale"}, .deferred_ = true}, {.rows_ = {"fresh"}}, {.rows_ = {"fresh-one"}}}, {}
+    });
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    redis_client redis(attachment.loop(), {.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
+    test::drive_backend_client(attachment, redis, [&](redis_client& connected) -> task<void> {
+        db_client reader(attachment.loop(), peer.config(), connected.executor(), db_cache_config{});
+        db_client remover(attachment.loop(), peer.config(), connected.executor(), db_cache_config{});
+        auto exercise_reader = [&](db_client&) -> task<void> {
+            auto exercise_remover = [&](db_client&) -> task<void> {
+                read_outcome before;
+                const auto db = reader.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+                task_scope reads(reader.worker());
+                reads.spawn(read_many_into(db, before));
+                co_await wait_until(reader.worker(), [&] {
+                    return !peer.postgres_parses().empty();
+                });
+                // remover runs on a separate db_client with no local fill table
+                // entry for reader's miss; only the monotonic id generation fence
+                // prevents reader's stale cold fill from resurrecting cache_id.
+                co_await remover.executor().query_result_cache().remove(cache_id);
+                peer.release_replies();
+                co_await reads.join();
+                EXPECT_FALSE(before.error_.has_value());
+                EXPECT_EQ(before.value_, "stale");
+                EXPECT_EQ(co_await read_many(db), std::vector<std::string>({"fresh"}));
+                EXPECT_EQ(co_await read_many(db), std::vector<std::string>({"fresh"}));
+                EXPECT_EQ(co_await read_one(db), "fresh-one");
+                EXPECT_EQ(co_await read_one(db), "fresh-one");
+            };
+            co_await test::exercise_backend_client(remover, exercise_remover);
+        };
+        co_await test::exercise_backend_client(reader, exercise_reader);
+    });
+}
+#endif
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(Ruvia, db_query_result_cache_dependency_indexed_fills_and_binary_decimal_roundtrip) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    constexpr std::uint32_t pg_numeric_oid = 1700;
+    peer_type peer(
+        peer_type::protocol::postgresql,
+        false,
+        peer_type::after_startup::idle,
+        std::vector<peer_type::postgres_reply>{
+            {.rows_ = {"keep-records"}, .deferred_ = true},
+            {.rows_ = {"drop-other"}, .deferred_ = true},
+            {.rows_ = {"fresh-other"}},
+            {.column_ = "amount", .type_ = pg_numeric_oid, .rows_ = {"-12345678901234567890.12345678", "0.0000", "42"}},
+        },
+        2);
+    auto cfg = peer.config();
+    cfg.pool_size_per_worker_ = 2;
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    auto store = std::make_shared<memory_query_cache_store>();
+    db_client client(attachment.loop(), cfg, store, db_cache_config{});
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+
+        db_query other_q;
+        other_q.select(db_expr::column("v")).from("other_records").cache({.duration_ = cache_lifetime});
+
+        read_outcome records_leader;
+        read_outcome records_follower;
+        read_outcome other_leader;
+
+        auto read_other_into = [&](read_outcome& out) -> task<void> {
+            try {
+                const auto rows = co_await db.query(other_q);
+                out.value_ = rows.front()[0].as<std::string>().value();
+            } catch (const db_error& error) {
+                out.error_ = error.code();
+            }
+            out.done_ = true;
+        };
+
+        task_scope scope(connected.worker());
+        scope.spawn(read_many_into(db, records_leader));
+        scope.spawn(read_many_into(db, records_follower));
+        co_await wait_until(connected.worker(), [&] {
+            return peer.postgres_parses().size() == 1U && store->get_count_ >= 1U;
+        });
+        scope.spawn(read_other_into(other_leader));
+        co_await wait_until(connected.worker(), [&] {
+            return peer.postgres_parses().size() == 2U && store->get_count_ >= 2U;
+        });
+
+        // Invalidating "other_records" must NOT invalidate the unrelated in-flight
+        // "records" fill or break its in-memory follower sharing.
+        co_await db.query_result_cache().invalidate_tags("other_records");
+        peer.release_replies();
+        co_await scope.join();
+
+        EXPECT_FALSE(records_leader.error_.has_value());
+        EXPECT_EQ(records_leader.value_, "keep-records");
+        EXPECT_FALSE(records_follower.error_.has_value());
+        EXPECT_EQ(records_follower.value_, "keep-records");
+        EXPECT_FALSE(other_leader.error_.has_value());
+        EXPECT_EQ(other_leader.value_, "drop-other");
+
+        // "records" was stored by its uninvalidated fill; "other_records" was fenced and refetches.
+        EXPECT_EQ(co_await read_many(db), std::vector<std::string>({"keep-records"}));
+        const auto refreshed_other = co_await db.query(other_q);
+        EXPECT_EQ(refreshed_other.front()[0].as<std::string>().value(), "fresh-other");
+
+        // Binary decimal round-trip across 128-bit high-limb negative, fractional zero, and integer decimals.
+        db_query dec_q;
+        dec_q.select(db_expr::column("amount")).from("ledger").cache({.id_ = "ledger-decimals", .duration_ = cache_lifetime});
+        const auto check_decimals = [](const db_rows& rows) {
+            ASSERT_EQ(rows.size(), 3U);
+            EXPECT_EQ(rows[0][0].type(), db_value_type::decimal);
+            EXPECT_EQ(rows[0][0].as<decimal>().value(), decimal("-12345678901234567890.12345678"));
+            EXPECT_EQ(rows[0][0].as<std::string>().value(), "-12345678901234567890.12345678");
+            EXPECT_EQ(rows[1][0].as<decimal>().value(), decimal("0.0000"));
+            EXPECT_EQ(rows[1][0].as<std::string>().value(), "0.0000");
+            EXPECT_EQ(rows[2][0].as<decimal>().value(), decimal("42"));
+            EXPECT_EQ(rows[2][0].as<std::string>().value(), "42");
+        };
+        check_decimals(co_await db.query(dec_q));
+        check_decimals(co_await db.query(dec_q));
+    });
+}
+#endif
+
+class borrowed_fallback_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/borrowed-fallback")
+    RUVIA_ROUTES_BEGIN(borrowed_fallback_controller)
+    RUVIA_GET("/borrowed", query_borrowed);
+    RUVIA_GET("/default", query_default);
+    RUVIA_GET("/analytics", query_analytics);
+    RUVIA_GET("/missing", query_missing);
+    RUVIA_ROUTES_END
+
+private:
+    ruvia::task<ruvia::http_response> query_borrowed(ruvia::context& c) {
+        const auto rows = co_await ruvia::db(c, "borrowed").query("SELECT v FROM records");
+        co_return c.text(rows.front()[0].as<std::string>().value());
+    }
+
+    ruvia::task<ruvia::http_response> query_default(ruvia::context& c) {
+        const auto rows = co_await ruvia::db(c).query("SELECT v FROM records");
+        co_return c.text(rows.front()[0].as<std::string>().value());
+    }
+
+    ruvia::task<ruvia::http_response> query_analytics(ruvia::context& c) {
+        const auto rows = co_await ruvia::db(c, "analytics").query("SELECT v FROM records");
+        co_return c.text(rows.front()[0].as<std::string>().value());
+    }
+
+    ruvia::task<ruvia::http_response> query_missing(ruvia::context& c) {
+        try {
+            (void)ruvia::db(c, "missing");
+            co_return c.text("unexpected");
+        } catch (const ruvia::db_error& error) {
+            co_return c.text(error.code() == ruvia::backend_error_code::not_configured ? "not_configured" : "wrong_error");
+        }
+    }
+};
+
+TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type host_default_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "v", .rows_ = {"host-default"}}});
+    peer_type host_named_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "v", .rows_ = {"host-named"}}});
+    peer_type borrowed_peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "v", .rows_ = {"borrowed-custom"}}});
+    auto host_default_cfg = host_default_peer.config();
+    auto host_named_cfg = host_named_peer.config();
+    auto borrowed_cfg = borrowed_peer.config();
+#else
+    peer_type host_default_peer(std::vector<peer_type::maria_reply>({{.column_ = "v", .rows_ = {"host-default"}}}), peer_type::after_startup::idle);
+    peer_type host_named_peer(std::vector<peer_type::maria_reply>({{.column_ = "v", .rows_ = {"host-named"}}}), peer_type::after_startup::idle);
+    peer_type borrowed_peer(std::vector<peer_type::maria_reply>({{.column_ = "v", .rows_ = {"borrowed-custom"}}}), peer_type::after_startup::idle);
+    auto host_default_cfg = host_default_peer.config();
+    host_default_cfg.driver_ = db_driver::mariadb;
+    host_default_cfg.username_ = "test";
+    auto host_named_cfg = host_named_peer.config();
+    host_named_cfg.driver_ = db_driver::mariadb;
+    host_named_cfg.username_ = "test";
+    auto borrowed_cfg = borrowed_peer.config();
+    borrowed_cfg.driver_ = db_driver::mariadb;
+    borrowed_cfg.username_ = "test";
+#endif
+
+    event_loop_pool pool({.loop_count_ = 1});
+    auto loop = pool.loop(0);
+    db_client borrowed_client(loop, borrowed_cfg);
+    pool.start();
+    loop.submit(borrowed_client.connect()).take_value().take_value();
+    {
+        test_app app(loop);
+        app.install(use_db(host_default_cfg))
+            .install(use_db(db_registration_config{.alias_ = "analytics", .config_ = host_named_cfg}))
+            .install(bind_db("borrowed", borrowed_client))
+            .controllers<borrowed_fallback_controller>();
+
+        const auto borrowed_resp = app.dispatch(test_request::get("/borrowed-fallback/borrowed"));
+        const auto default_resp = app.dispatch(test_request::get("/borrowed-fallback/default"));
+        const auto analytics_resp = app.dispatch(test_request::get("/borrowed-fallback/analytics"));
+        const auto missing_resp = app.dispatch(test_request::get("/borrowed-fallback/missing"));
+        EXPECT_EQ(borrowed_resp.body(), "borrowed-custom");
+        EXPECT_EQ(default_resp.body(), "host-default");
+        EXPECT_EQ(analytics_resp.body(), "host-named");
+        EXPECT_EQ(missing_resp.body(), "not_configured");
+    }
+    loop.submit(borrowed_client.shutdown()).take_value().take_value();
+    pool.join();
 }
 
 }  // namespace query_cache_test

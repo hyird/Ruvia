@@ -45,6 +45,11 @@ enum class db_socket_readiness : std::uint8_t {
     return (static_cast<std::uint8_t>(set) & static_cast<std::uint8_t>(value)) != 0;
 }
 
+[[nodiscard]] constexpr bool is_single_db_socket_readiness(db_socket_readiness set) noexcept {
+    const auto mask = static_cast<std::uint8_t>(set);
+    return mask != 0U && (mask & (mask - 1U)) == 0U;
+}
+
 struct db_socket_wait_result final {
     // The class that completed first; none when the wait failed or was cancelled.
     db_socket_readiness ready_{db_socket_readiness::none};
@@ -108,6 +113,8 @@ struct db_slot_socket final {
         [[nodiscard]] db_socket_wait_result await_resume() const;
 
     private:
+        void start_single(waitable_type::wait_type wait_type) noexcept;
+        void complete_single(std::error_code error) noexcept;
         void start(waitable_type::wait_type wait_type, db_socket_readiness readiness);
         void complete(db_socket_readiness readiness, std::error_code error) noexcept;
 

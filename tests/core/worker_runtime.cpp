@@ -1822,6 +1822,41 @@ TEST(Ruvia, worker_runtime_failure_hook_and_retained_loop_handle_lifetime_safe) 
         loop.report_failure(std::make_exception_ptr(std::runtime_error("late loop failure")));
         EXPECT_EQ(late_reports.load(), 1);
     }
+
+    // 3. Calling runtime.loop() does not create a permanent strong reference
+    // cycle keeping the runtime dispatcher or hooks alive past retirement.
+    {
+        ruvia::worker_timer_cancellation dispatcher_probe;
+        std::weak_ptr<int> hook_resource;
+        std::weak_ptr<int> stop_resource;
+        {
+            auto hook_sentinel = std::make_shared<int>(1);
+            auto stop_sentinel = std::make_shared<int>(2);
+            hook_resource = hook_sentinel;
+            stop_resource = stop_sentinel;
+            ruvia::worker_runtime runtime;
+            ruvia::worker_timer_registration timer;
+            runtime.configure({
+                .startup_ = [&] {
+                EXPECT_TRUE(timer.schedule(runtime.worker(), std::chrono::steady_clock::now() + std::chrono::hours(1), [](ruvia::worker_timer_status) noexcept {}));
+                dispatcher_probe = timer.cancellation();
+                runtime.mark_ready();
+            },
+                .failure_ = [hook_sentinel = std::move(hook_sentinel)](std::exception_ptr) noexcept {},
+            });
+            auto stop_reg = runtime.loop().on_stop([stop_sentinel = std::move(stop_sentinel)]() -> ruvia::task<void> {
+                co_return;
+            });
+            ASSERT_TRUE(runtime.start());
+            ASSERT_TRUE(runtime.wait_until_ready());
+            EXPECT_TRUE(dispatcher_probe.valid());
+            EXPECT_FALSE(hook_resource.expired());
+            EXPECT_FALSE(stop_resource.expired());
+        }
+        EXPECT_FALSE(dispatcher_probe.valid());
+        EXPECT_TRUE(hook_resource.expired());
+        EXPECT_TRUE(stop_resource.expired());
+    }
 }
 
 }  // namespace worker_runtime_test

@@ -125,13 +125,16 @@ struct binary_request_materialization_spec final {
     http_protocol_version version_{http_protocol_version::http2};
     ::ruvia::http_request_target_form target_form_{::ruvia::http_request_target_form::http2};
     std::string_view method_{};
+    std::optional<http_known_method> known_method_{};
     std::string_view scheme_{};
     binary_request_authority_fields authority_fields_{};
+    std::optional<std::string_view> prevalidated_synthesized_host_{};
     std::string_view path_{};
     std::string_view protocol_{};
     std::string_view cookie_{};
     std::string_view body_{};
     std::size_t regular_header_count_{0};
+    bool host_decision_precomputed_{false};
     bool has_path_{false};
     bool has_cookie_{false};
     bool standard_connect_{false};
@@ -159,7 +162,11 @@ template <typename header_accessor_type>
     const auto& authorities = spec.authority_fields_;
     const auto effective_authority = authorities.authority_.value_or(authorities.host_.value_or(std::string_view{}));
 
-    http_request_access::set_method(request, spec.method_);
+    if (spec.known_method_.has_value()) {
+        http_request_access::set_method(request, spec.method_, *spec.known_method_);
+    } else {
+        http_request_access::set_method(request, spec.method_);
+    }
     http_request_access::set_protocol_version(request, spec.version_);
     http_request_access::set_target(request, target);
     http_request_access::set_scheme(request, spec.scheme_);
@@ -172,7 +179,7 @@ template <typename header_accessor_type>
 
     // A non-HTTP target can carry an authority that is not legal Host syntax;
     // never manufacture an invalid regular field from that distinct grammar.
-    const auto synthesized_host = synthesized_binary_request_host(spec.scheme_, authorities);
+    const auto synthesized_host = spec.host_decision_precomputed_ ? spec.prevalidated_synthesized_host_ : synthesized_binary_request_host(spec.scheme_, authorities);
     const auto header_count = spec.regular_header_count_ + static_cast<std::size_t>(synthesized_host.has_value()) + static_cast<std::size_t>(spec.has_cookie_);
     if (header_count > (std::numeric_limits<std::uint16_t>::max)()) {
         throw std::logic_error(spec.failure_message_);
@@ -968,6 +975,9 @@ public:
     [[nodiscard]] bool stream_ended() const noexcept {
         return event_.snapshot_.initial_end_stream_;
     }
+    [[nodiscard]] bool saw_priority_field() const noexcept {
+        return saw_priority_field_;
+    }
     [[nodiscard]] std::optional<std::uint64_t> declared_content_length() const noexcept {
         return content_length_.value();
     }
@@ -989,7 +999,283 @@ private:
     http_known_method known_method_{http_known_method::unknown};
     std::uint16_t scheme_default_port_{0};
     bool regular_seen_{false};
+    bool saw_priority_field_{false};
     bool validate_connect_host_syntax_{false};
+};
+
+class http_remote_content_allowed_without_length final {
+public:
+    [[nodiscard]] constexpr std::uint64_t received_bytes() const noexcept {
+        return received_bytes_;
+    }
+
+private:
+    friend class http_remote_content_state;
+
+    explicit constexpr http_remote_content_allowed_without_length(std::uint64_t received_bytes = 0) noexcept :
+        received_bytes_(received_bytes) {}
+
+    std::uint64_t received_bytes_{0};
+};
+
+class http_remote_content_allowed_known_length final {
+public:
+    [[nodiscard]] constexpr std::uint64_t declared_length() const noexcept {
+        return declared_length_;
+    }
+
+    [[nodiscard]] constexpr std::uint64_t received_bytes() const noexcept {
+        return received_bytes_;
+    }
+
+private:
+    friend class http_remote_content_state;
+
+    explicit constexpr http_remote_content_allowed_known_length(std::uint64_t declared_length, std::uint64_t received_bytes = 0) noexcept :
+        declared_length_(declared_length),
+        received_bytes_(received_bytes) {}
+
+    std::uint64_t declared_length_;
+    std::uint64_t received_bytes_{0};
+};
+
+class http_remote_content_metadata_only_known_length final {
+public:
+    [[nodiscard]] constexpr std::uint64_t declared_length() const noexcept {
+        return declared_length_;
+    }
+
+private:
+    friend class http_remote_content_state;
+
+    explicit constexpr http_remote_content_metadata_only_known_length(std::uint64_t declared_length) noexcept :
+        declared_length_(declared_length) {}
+
+    std::uint64_t declared_length_;
+};
+
+enum class http_remote_content_accounting_result : std::uint8_t {
+    accepted,
+    counter_overflow,
+    declared_length_exceeded,
+    content_forbidden,
+};
+
+// Unified peer-content allowance, Content-Length ownership, and received-byte
+// accounting shared by HTTP/2 and HTTP/3. HEAD/204/304 responses retain
+// representation length metadata while rejecting non-empty DATA as content.
+class http_remote_content_state final {
+public:
+    constexpr http_remote_content_state() noexcept = default;
+
+    [[nodiscard]] bool declare_known_length(std::uint64_t length) noexcept {
+        if (const auto* known = allowed_known_length(); known != nullptr) {
+            return known->declared_length() == length;
+        }
+        if (const auto* known = metadata_only_known_length(); known != nullptr) {
+            return known->declared_length() == length;
+        }
+        if (const auto* allowed = allowed_without_length(); allowed != nullptr) {
+            if (allowed->received_bytes() != 0) {
+                return false;
+            }
+            state_ = http_remote_content_allowed_known_length(length);
+            return true;
+        }
+        if (metadata_only_without_length() != nullptr) {
+            state_ = http_remote_content_metadata_only_known_length(length);
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool select_metadata_only() noexcept {
+        if (metadata_only_without_length() != nullptr || metadata_only_known_length() != nullptr) {
+            return true;
+        }
+        if (const auto* allowed = allowed_without_length(); allowed != nullptr) {
+            if (allowed->received_bytes() != 0) {
+                return false;
+            }
+            state_ = std::monostate{};
+            return true;
+        }
+        if (const auto* allowed = allowed_known_length(); allowed != nullptr) {
+            if (allowed->received_bytes() != 0) {
+                return false;
+            }
+            state_ = http_remote_content_metadata_only_known_length(allowed->declared_length());
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] http_remote_content_accounting_result account(std::size_t bytes_value) noexcept {
+        const auto amount = static_cast<std::uint64_t>(bytes_value);
+        if (auto* allowed = std::get_if<http_remote_content_allowed_without_length>(&state_); allowed != nullptr) {
+            if (amount > (std::numeric_limits<std::uint64_t>::max)() - allowed->received_bytes_) {
+                return http_remote_content_accounting_result::counter_overflow;
+            }
+            allowed->received_bytes_ += amount;
+            return http_remote_content_accounting_result::accepted;
+        }
+        if (auto* allowed = std::get_if<http_remote_content_allowed_known_length>(&state_); allowed != nullptr) {
+            if (amount > (std::numeric_limits<std::uint64_t>::max)() - allowed->received_bytes_) {
+                return http_remote_content_accounting_result::counter_overflow;
+            }
+            if (allowed->received_bytes_ > allowed->declared_length_ || amount > allowed->declared_length_ - allowed->received_bytes_) {
+                return http_remote_content_accounting_result::declared_length_exceeded;
+            }
+            allowed->received_bytes_ += amount;
+            return http_remote_content_accounting_result::accepted;
+        }
+        return bytes_value == 0 ? http_remote_content_accounting_result::accepted : http_remote_content_accounting_result::content_forbidden;
+    }
+
+    [[nodiscard]] constexpr const http_remote_content_allowed_without_length* allowed_without_length() const& noexcept {
+        return std::get_if<http_remote_content_allowed_without_length>(&state_);
+    }
+    const http_remote_content_allowed_without_length* allowed_without_length() const&& = delete;
+
+    [[nodiscard]] constexpr const http_remote_content_allowed_known_length* allowed_known_length() const& noexcept {
+        return std::get_if<http_remote_content_allowed_known_length>(&state_);
+    }
+    const http_remote_content_allowed_known_length* allowed_known_length() const&& = delete;
+
+    [[nodiscard]] constexpr const void* metadata_only_without_length() const& noexcept {
+        return std::holds_alternative<std::monostate>(state_) ? this : nullptr;
+    }
+    const void* metadata_only_without_length() const&& = delete;
+
+    [[nodiscard]] constexpr const http_remote_content_metadata_only_known_length* metadata_only_known_length() const& noexcept {
+        return std::get_if<http_remote_content_metadata_only_known_length>(&state_);
+    }
+    const http_remote_content_metadata_only_known_length* metadata_only_known_length() const&& = delete;
+
+    [[nodiscard]] constexpr std::optional<std::uint64_t> declared_length() const noexcept {
+        if (const auto* known = allowed_known_length()) {
+            return known->declared_length();
+        }
+        if (const auto* metadata = metadata_only_known_length()) {
+            return metadata->declared_length();
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] constexpr http_message_content_semantics message_content_semantics() const noexcept {
+        return metadata_only_without_length() != nullptr || metadata_only_known_length() != nullptr
+            ? http_message_content_semantics::metadata_only
+            : http_message_content_semantics::content;
+    }
+
+    [[nodiscard]] constexpr bool terminal_length_valid() const noexcept {
+        const auto* known = allowed_known_length();
+        return known == nullptr || known->received_bytes() == known->declared_length();
+    }
+
+private:
+    std::variant<http_remote_content_allowed_without_length, http_remote_content_allowed_known_length, std::monostate, http_remote_content_metadata_only_known_length> state_{http_remote_content_allowed_without_length()};
+};
+
+// Shared incremental decoder/validator for inbound HTTP/2 and HTTP/3 response heads.
+class binary_response_head_decoder final {
+public:
+    binary_response_head_decoder(http_protocol_version version, http_known_method request_method) noexcept :
+        version_(version),
+        request_method_(request_method) {}
+
+    [[nodiscard]] bool accept_header(std::string_view name, std::string_view value) {
+        if (name.empty()) {
+            return false;
+        }
+        if (name.front() == ':') {
+            if (name != ":status" || status_.has_value() || saw_regular_) {
+                return false;
+            }
+            // RFC 9110 §15: a received 000..099 or 600..999 is processed as a 5xx response.
+            const auto parsed = http_received_status::try_parse(value);
+            if (!parsed || parsed->status() == http_status::switching_protocols) {
+                return false;
+            }
+            status_ = *parsed;
+            content_semantics_ = classify_http_response_content_semantics(request_method_, parsed->status());
+            return true;
+        }
+        if (!status_.has_value() || !is_valid_binary_field_name(name) || !is_valid_http_header_value(value) || is_forbidden_http_binary_response_field(name)) {
+            return false;
+        }
+        saw_regular_ = true;
+        if (!status_->status().is_informational() && content_semantics_ != http_response_content_semantics::connect_tunnel && classify_http_field(name) == http_field_kind::content_length) {
+            if (content_length_.parse_field(value) != http_content_length_parse_status::ok) {
+                return false;
+            }
+        }
+        if (fields_.size() >= max_http_header_fields) {
+            return false;
+        }
+        if (fields_.empty()) {
+            fields_.reserve(16, 256);
+        }
+        fields_.append(name, value);
+        return true;
+    }
+
+    [[nodiscard]] std::optional<http_received_status> status() const noexcept {
+        return status_;
+    }
+    [[nodiscard]] bool is_informational() const noexcept {
+        return status_.has_value() && status_->status().is_informational();
+    }
+    [[nodiscard]] http_response_content_semantics content_semantics() const noexcept {
+        return content_semantics_;
+    }
+
+    [[nodiscard]] std::optional<http_client_response_head> finalize_informational(bool stream_ended) {
+        if (!is_informational() || stream_ended) {
+            return std::nullopt;
+        }
+        auto head = http_client_response_head_access::make(*status_, version_);
+        if (!fields_.empty()) {
+            http_client_response_head_access::headers(head) = std::move(fields_);
+        }
+        return head;
+    }
+
+    [[nodiscard]] std::optional<http_client_response_head> finalize_final(http_remote_content_state& remote_content, bool stream_ended) {
+        if (!status_.has_value() || status_->status().is_informational()) {
+            return std::nullopt;
+        }
+        auto staged_content = remote_content;
+        if (content_semantics_ != http_response_content_semantics::connect_tunnel) {
+            if (const auto length = content_length_.value(); length.has_value() && !staged_content.declare_known_length(*length)) {
+                return std::nullopt;
+            }
+            if (content_semantics_ == http_response_content_semantics::without_content && !staged_content.select_metadata_only()) {
+                return std::nullopt;
+            }
+            if (stream_ended && !staged_content.terminal_length_valid()) {
+                return std::nullopt;
+            }
+        }
+        remote_content = staged_content;
+        auto head = http_client_response_head_access::make(*status_, version_);
+        if (const auto length = remote_content.declared_length()) {
+            http_client_response_head_access::content_length(head, *length);
+        }
+        if (!fields_.empty()) {
+            http_client_response_head_access::headers(head) = std::move(fields_);
+        }
+        return head;
+    }
+
+private:
+    http_field_block fields_;
+    http_content_length_state content_length_;
+    std::optional<http_received_status> status_;
+    http_protocol_version version_;
+    http_known_method request_method_;
+    http_response_content_semantics content_semantics_{http_response_content_semantics::with_content};
+    bool saw_regular_{false};
 };
 
 }  // namespace ruvia::detail

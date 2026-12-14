@@ -52,16 +52,10 @@
 namespace ruvia::detail {
 namespace {
 
-// The largest request head the client sends: the header limit plus the
-// request line and generated fields.
 constexpr std::size_t max_client_request_head_bytes = max_http_header_bytes + 1024;
 constexpr std::size_t response_read_chunk_bytes = 16384;
 constexpr std::size_t max_response_read_chunk_bytes = 65536;
 
-// Prepares one HTTP/1 request head (`prepare(std::span<char>)`) into the
-// uninitialized storage of `buffer`, first at its retained capacity. A larger
-// head asks for exactly its required size once, up to `max_head_bytes`; the
-// caller reports the remaining too-small result.
 template <typename prepare_type>
 [[nodiscard]] http1_client_request_prepare_result prepare_http1_request_head(http_io_buffer& buffer, std::size_t max_head_bytes, const prepare_type& prepare) {
     auto first = prepare(buffer.prepare((std::max)(buffer.capacity(), http_retained_string_bytes)));
@@ -72,12 +66,9 @@ template <typename prepare_type>
     return prepare(buffer.prepare(too_small->required_head_bytes()));
 }
 
-// The returned plan borrows only the request body and the output buffer, not
-// the temporary header descriptors or the assembled Cookie field.
 [[nodiscard]] http1_client_request_prepare_result prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, const http_client_upload_state* upload, http_io_buffer& write_buffer) {
     client_prepared_request_scratch scratch;
     auto head = pool.policy().prepare_request(request, upload, scratch);
-    // HTTP/1 carries CONNECT-UDP as a GET Upgrade to the tunnel authority.
     auto origin = request.route().origin_;
     if (request.udp_tunnel()) {
         head.method_ = "GET";
@@ -89,7 +80,6 @@ template <typename prepare_type>
         origin = http_origin_view(pool.config().scheme_, options);
     }
     const auto target_policy = pool.config().request_target_policy_;
-    // One preparation entry; the head's method and protocol select the kind.
     const auto prepare = [&](std::span<char> buffer) {
         if (const auto* websocket = request.websocket()) {
             return prepare_http1_websocket_client_request(origin, head.target_, websocket->key_, websocket->negotiation_, head.headers_, buffer, head.field_source_, target_policy);
@@ -99,8 +89,6 @@ template <typename prepare_type>
     return prepare_http1_request_head(write_buffer, max_client_request_head_bytes, prepare);
 }
 
-// One contiguous write() part. A temporary argument outlives the write: it is
-// destroyed only at the end of the full-expression that awaits it.
 [[nodiscard]] std::array<asio::const_buffer, 1> single_part(std::string_view bytes) noexcept {
     return {asio::buffer(bytes)};
 }
@@ -143,17 +131,15 @@ template <typename prepare_type>
     throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/1 response body decoding timed out");
 }
 
-// The parser validates the exact offered protocols and Connection options;
-// every accepted Upgrade uses the same transparent byte tunnel as CONNECT.
 [[nodiscard]] bool opens_tunnel(const http_client_request_storage& request, const http1_parsed_client_response_head& head) noexcept {
     return request.is_tunnel() && (head.plan().connect_tunnel() || ((request.is_upgrade() || request.udp_tunnel() || request.websocket() != nullptr) && head.plan().protocol_upgrade()));
 }
 
 }  // namespace
 
-task<void> http1_client_exchange::write(std::span<const asio::const_buffer> parts, const operation_deadline& timeout) {
+task<void> http1_client_exchange::write(std::span<const asio::const_buffer> parts) {
     response_->request_written_ = true;
-    const auto written = co_await connection_.transport_.write(parts, timeout.constrained_by(response_->effective_write_timeout_));
+    const auto written = co_await connection_.transport_.write(parts, deadlines_.single_write_deadline());
     if (!written.ok()) {
         throw_http_client_transport_error(written, "upstream closed while receiving the HTTP request");
     }
@@ -161,37 +147,38 @@ task<void> http1_client_exchange::write(std::span<const asio::const_buffer> part
 
 void http1_client_exchange::restart_inactivity() noexcept {
     inactivity_timer_.cancel();
-    if (!inactivity_bound_) {
+    if (!shared_inactivity_armed_) {
+        return;
+    }
+    const auto deadline = deadlines_.read_deadline();
+    if (!deadline) {
         return;
     }
     try {
-        (void)inactivity_timer_.schedule(pool_.worker(), deadline_after(inactivity_bound_->value()), [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
+        (void)inactivity_timer_.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
             if (outcome == worker_timer_status::expired) {
                 connection_.cancel(generation, client_abort_reason::timeout);
             }
         });
     } catch (...) {
-        // An exchange without its inactivity bound is not continued.
         connection_.cancel(connection_.generation_, client_abort_reason::timeout);
     }
 }
 
 void http1_client_exchange::stop_inactivity() noexcept {
-    inactivity_bound_.reset();
+    shared_inactivity_armed_ = false;
+    deadlines_.suspend_read_inactivity();
     inactivity_timer_.cancel();
 }
 
-task<client_transport_result> http1_client_exchange::read_append(http_io_buffer& target, std::size_t max_bytes, const operation_deadline& timeout, bool read_inactivity_bound) {
+task<client_transport_result> http1_client_exchange::read_append(http_io_buffer& target, std::size_t max_bytes, bool apply_read_inactivity) {
     auto read_space = target.prepare_spare();
     if (read_space.empty() || (target.empty() && read_space.size() < max_bytes)) {
         read_space = target.prepare(max_bytes);
     } else {
         read_space = read_space.first((std::min)(max_bytes, read_space.size()));
     }
-    // Each read restarts the inactivity bound, inside the exchange deadline.
-    auto read = co_await connection_.transport_.read_some(read_space, read_inactivity_bound ? timeout.constrained_by(response_->effective_read_timeout_) : timeout);
-    // close() may clear the target while the read is pending; never publish
-    // bytes of a closed connection into it.
+    auto read = co_await connection_.transport_.read_some(read_space, deadlines_.single_read_deadline(apply_read_inactivity));
     if (!connection_.connected_) {
         if (read.ok() || read.status_ == client_transport_status::eof) {
             read.status_ = client_transport_status::io_failed;
@@ -205,11 +192,13 @@ task<client_transport_result> http1_client_exchange::read_append(http_io_buffer&
     throw_http_client_transport_error(read, "upstream closed the HTTP connection");
 }
 
-task<void> http1_client_exchange::run(const http_client_request_storage& request, const operation_deadline& timeout, stop_token stop_token_value, http_client_response_state& state_value) {
+task<void> http1_client_exchange::run(const http_client_request_storage& request, const client_exchange_deadline_tracker& initial_deadlines, stop_token stop_token_value, http_client_response_state& state_value) {
     if (!request.is_upgrade() && !request.tunnel_protocol().empty() && !request.udp_tunnel() && request.websocket() == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "Extended CONNECT requires HTTP/2");
     }
     response_ = &state_value;
+    deadlines_ = initial_deadlines;
+    deadlines_.begin_exchange(false);
     auto& connection = connection_;
     connection.end_idle();
     connection.transport_.reset_abort();
@@ -221,16 +210,21 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
             connection_.http1_response_ = nullptr;
         }
     } exchange_generation_value{connection};
-    http_client_response_cancellation cancellation(pool_.cancellation_target(), connection.cancellation_id_, state_value);
-    // Bound for the exchange so a cancellation or shutdown stops the
-    // response's output and wakes its producer waits.
+    struct exchange_cancel_context final {
+        http_client_connection& connection_;
+        std::uint64_t generation_;
+        static void cancel(void* target) noexcept {
+            auto& ctx = *static_cast<exchange_cancel_context*>(target);
+            ctx.connection_.cancel(ctx.generation_, client_abort_reason::cancelled);
+        }
+    } cancel_context{connection, connection.generation_};
+    http_client_response_cancellation cancellation(pool_, state_value, &cancel_context, &exchange_cancel_context::cancel);
     connection.http1_response_ = &state_value;
     state_value.transport_ = http_client_response_transport::http1;
     state_value.request_method_ = classify_http_method(request.method());
     cancellation.arm(stop_token_value);
 
     auto* const upload = state_value.upload();
-    // The head is written into the connection's retained, uninitialized buffer.
     auto& write_buffer = connection_.write_buffer_;
     write_buffer.clear();
     auto prepared_result = prepare_client_head(pool_, request, upload, write_buffer);
@@ -247,52 +241,43 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     state_value.note_alt_svc_request_start();
 #endif
     if (!immediate_content) {
-        // Streaming/continue-gated content sends its head before the upload.
-        co_await write(single_part(prepared->head()), timeout);
+        co_await write(single_part(prepared->head()));
         write_buffer.clear_retaining_small();
     }
     if (upload == nullptr && !immediate_content) {
-        co_await receive(request, timeout, state_value, parser);
+        co_await receive(request, state_value, parser);
         connection_.retain_idle_buffers();
         co_return;
     }
     task_scope writers(pool_.worker());
     std::exception_ptr writer_failure;
     bool immediate_completed = false;
-    // An origin may read the whole request before it answers: until the final
-    // head, sending progress also restarts the read inactivity bound.
-    inactivity_bound_ = state_value.effective_read_timeout_;
+    // Until the final head, sending progress also restarts the read inactivity bound.
+    shared_inactivity_armed_ = true;
+    deadlines_.on_read_progress(false);
     restart_inactivity();
     std::array<asio::const_buffer, 2> parts;
     if (immediate_content) {
         parts = {asio::buffer(prepared->head()), asio::buffer(immediate_bytes)};
-        // Preserve one scatter/gather write (and small TLS coalescing) while
-        // receiving 1xx concurrently, without copying the owned request body.
         const auto write_parts = coalesce_tls_write_parts(connection_.transport_.secure(), write_buffer, parts);
-        writers.spawn(write_immediate(write_parts, timeout, parser, immediate_completed, writer_failure));
+        writers.spawn(write_immediate(write_parts, parser, immediate_completed, writer_failure));
     } else {
-        writers.spawn(write_upload(state_value, timeout, http1_request_content_writer(*prepared), parser, writer_failure));
+        writers.spawn(write_upload(state_value, http1_request_content_writer(*prepared), parser, writer_failure));
     }
     worker_timer_registration upload_completion_timer;
     std::exception_ptr receive_failure;
     try {
-        co_await receive(request, timeout, state_value, parser);
-        // Response framing can finish before the request content. Publish that
-        // boundary independently, but keep the connection leased until the
-        // writer finishes the request or is explicitly stopped.
+        co_await receive(request, state_value, parser);
         state_value.complete_ = true;
         state_value.body_signal_.notify();
         if (immediate_content && !immediate_completed) {
-            // A complete early response ends the buffered exchange. Never wait
-            // for a peer that stopped consuming content, or pool its remainder.
             connection_.close();
         }
-        // Keep fallible deadline setup on the same close-and-join path as
-        // receive: the writer can still be parked waiting for its producer.
         if (upload != nullptr && !upload->output_.ended_ && !upload->output_.stopped_) {
-            if (timeout.expired()) {
+            const auto& total = deadlines_.active_deadline();
+            if (total.expired()) {
                 connection_.cancel(connection_.generation_, client_abort_reason::timeout);
-            } else if (const auto deadline = timeout.deadline()) {
+            } else if (const auto deadline = total.deadline()) {
                 (void)upload_completion_timer.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
                     if (outcome == worker_timer_status::expired) {
                         connection_.cancel(generation, client_abort_reason::timeout);
@@ -302,9 +287,6 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
         }
     } catch (...) {
         receive_failure = std::current_exception();
-        // The upload writer may be waiting for application content rather
-        // than transport I/O. Stop its queue before joining it; closing the
-        // connection alone cannot wake that worker-side wait.
         if (upload != nullptr) {
             upload->output_.stop();
         }
@@ -316,9 +298,6 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
         connection_.close();
     }
     connection_.retain_idle_buffers();
-    // The receive side decides an ordinary rejected write, including our own
-    // early-response close. Preserve its callback/protocol failure as well.
-    // Timeout, cancellation, TLS and local write failures still fail both lanes.
     const bool receive_decides_write = immediate_content && writer_failure && http_client_failure_code(writer_failure) == make_error_code(http_client_errc::io_error);
     if (writer_failure && !receive_decides_write) {
         std::rethrow_exception(writer_failure);
@@ -329,14 +308,13 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     connection_.throw_if_aborted();
 }
 
-task<void> http1_client_exchange::receive(const http_client_request_storage& request, const operation_deadline& timeout, http_client_response_state& state_value, http1_client_response_parser& parser) {
+task<void> http1_client_exchange::receive(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser) {
     auto& read_buffer = connection_.read_buffer_;
-    // The parsed head is move-constructible only, so it is emplaced once.
     std::optional<http1_parsed_client_response_head> head;
     std::size_t head_bytes = 0;
     while (!head) {
         connection_.throw_if_aborted();
-        if (timeout.expired()) {
+        if (deadlines_.active_deadline().expired()) {
             throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response head timed out");
         }
         auto parse_result = parser.parse(read_buffer.view());
@@ -348,10 +326,13 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP response head is too large");
             }
             const auto head_read_bytes = request.is_tunnel() ? response_read_chunk_bytes : std::clamp(read_buffer.capacity(), response_read_chunk_bytes, max_response_read_chunk_bytes);
-            if (!(co_await read_append(read_buffer, head_read_bytes, timeout, !inactivity_bound_)).ok()) {
+            if (!(co_await read_append(read_buffer, head_read_bytes, !shared_inactivity_armed_)).ok()) {
                 throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed before the HTTP response head");
             }
-            restart_inactivity();
+            if (shared_inactivity_armed_) {
+                deadlines_.on_read_progress(false);
+                restart_inactivity();
+            }
             continue;
         }
         auto* parsed = parse_result.get_if<http1_parsed_client_response_head>();
@@ -366,9 +347,16 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         const auto content_signal = parsed->plan().request_content_signal();
         state_value.retain_informational(std::move(*parsed).take_head(), content_signal);
         read_buffer.consume(parse_result.consumed_bytes());
-        // No further transport input or parsing while the consumer is suspended.
-        if (state_value.informational_callback_) {
-            co_await state_value.dispatch_informational(timeout);
+        if (state_value.has_informational_callback()) {
+            if (shared_inactivity_armed_) {
+                deadlines_.suspend_read_inactivity();
+                inactivity_timer_.cancel();
+            }
+            co_await state_value.dispatch_informational(deadlines_.active_deadline());
+            if (shared_inactivity_armed_) {
+                deadlines_.on_read_progress(false);
+                restart_inactivity();
+            }
         }
     }
     if (auto* websocket = request.websocket()) {
@@ -380,8 +368,6 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         websocket->compression_ = negotiated->compression_;
     }
     const auto& plan = head->plan();
-    // The parser's message-length precedence is authoritative, including HEAD,
-    // 205 framing, ignored HTTP/1.0 Transfer-Encoding and accepted tunnels.
     state_value.content_length_ = head->head().content_length();
     const auto* framing = plan.framing();
     if (plan.connect_tunnel()) {
@@ -409,11 +395,17 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     if (!tunnel_opened && (plan.connect_tunnel() || plan.protocol_upgrade())) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP tunnel and protocol upgrade responses require a dedicated API");
     }
-    const http_client_final_head final_head{.status_ = head->head().received_status(), .protocol_version_ = head->head().protocol_version(), .request_content_signal_ = plan.request_content_signal(), .origin_target_ = pool_.policy().addresses_origin(request) ? std::optional(request.target()) : std::nullopt, .opens_tunnel_ = tunnel_opened};
-    // Parsed fields already use the response resource: transfer, not copy.
+    const http_client_final_head final_head{
+        .status_ = head->head().received_status(),
+        .protocol_version_ = head->head().protocol_version(),
+        .request_content_signal_ = plan.request_content_signal(),
+        .origin_target_ = pool_.policy().addresses_origin(request) ? std::optional(request.target()) : std::nullopt,
+        .opens_tunnel_ = tunnel_opened,
+    };
     state_value.set_headers(std::move(*head).take_head().take_headers());
     read_buffer.consume(head_bytes);
     publish_http_client_final_head(state_value, pool_.policy(), final_head, false);
+    deadlines_.on_final_head(tunnel_opened, false);
     bool head_notified = false;
     const auto notify_head_once = [&]() noexcept {
         if (!head_notified) {
@@ -425,15 +417,9 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         notify_head_once();
     }
     if (tunnel_opened) {
-        // The HTTP request deadline ends at a WebSocket's accepted Upgrade.
-        // Its subsequent operations carry their own deadlines.
-        const auto tunnel_timeout = request.websocket() ? operation_deadline() : timeout;
-        co_await run_tunnel(state_value, tunnel_timeout, request.websocket() != nullptr);
+        co_await run_tunnel(state_value);
         co_return;
     }
-    // A discarding plan (205) consumes its framing without transfer decoding,
-    // so its decoder is built from the coding-less framing of the same kind
-    // and no transfer codec is constructed.
     const auto body_framing = !plan.discards_content() ? *framing : framing->kind() == http1_framing_kind::chunked ? http1_message_framing::chunked()
         : framing->kind() == http1_framing_kind::close_delimited                                                   ? http1_message_framing::close_delimited()
                                                                                                                    : *framing;
@@ -442,22 +428,16 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         body_decoder.discard_content();
     }
 
-    // The body loop stays in this frame: one exchange costs one receive frame.
     const auto max_response_bytes = pool_.config().max_response_bytes_;
-    // Only transfer-coded content needs scratch; it borrows uninitialized
-    // worker storage without inflating this coroutine frame.
     const bool needs_transfer_scratch = framing->requires_consumption() && !plan.discards_content() && !framing->transfer_codings().empty();
     http_io_buffer output_storage;
     const auto transfer_output = needs_transfer_scratch ? output_storage.prepare(http_body_buffer_bytes) : std::span<char>{};
     std::uint64_t body_wire_consumed = 0;
     bool eof = false;
     for (;;) {
-        // Buffered protocol input may still complete the response without I/O.
-        // Drain it within the queue limit before waiting for the consumer, so
-        // a complete retained response does not depend on a later body read.
         if (!state_value.collecting_wire_body() && state_value.pending_.size() >= max_response_bytes) {
             notify_head_once();
-            co_await wait_for_body_space(state_value, timeout);
+            co_await wait_for_body_space(state_value);
         }
         connection_.throw_if_aborted();
         const auto decode_step_bytes = (!needs_transfer_scratch && (head_notified || state_value.collecting_body())) ? max_response_read_chunk_bytes : http_body_buffer_bytes;
@@ -466,7 +446,6 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             try {
                 return eof ? body_decoder.finish_input(read_buffer.view(), transfer_output, capacity) : body_decoder.decode(read_buffer.view(), transfer_output, capacity);
             } catch (const http_content_codec_error&) {
-                // A transfer codec that cannot run is reported like any other body failure.
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/1 response body decoder failed");
             }
         }();
@@ -481,7 +460,6 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         } else if (const auto* failure = decoded.get_if<http1_body_decode_failure>()) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), http1_body_decode_error_message(failure->error()));
         }
-        // Output/trailers have been owned before their source is compacted.
         read_buffer.consume(consumed);
         if (decoded.holds<decode_complete>()) {
             break;
@@ -492,12 +470,9 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         if (eof) {
             throw std::logic_error("HTTP body decoder requested input after EOF");
         }
-        // Only a new network read spends inactivity budget. Outstanding delivery
-        // (including the last borrowed chunk) postpones that read, not decoder
-        // completion on bytes already received.
         if (state_value.awaiting_body_space()) {
             notify_head_once();
-            co_await wait_for_body_space(state_value, timeout);
+            co_await wait_for_body_space(state_value);
         }
         notify_head_once();
         std::size_t read_chunk_bytes = response_read_chunk_bytes;
@@ -509,28 +484,23 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
                 read_chunk_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(remaining, ceiling));
             }
         }
-        const auto read = co_await read_append(read_buffer, read_chunk_bytes, timeout);
-        // A TLS peer that drops TCP without close_notify leaves the message end
-        // unauthenticated: an attacker could cut a close-delimited body short
-        // (RFC 9112 §9.8). Every other framing still needed bytes here too.
+        const auto read = co_await read_append(read_buffer, read_chunk_bytes);
         if (read.error_ == asio::ssl::error::stream_truncated) {
             throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
         }
         eof = !read.ok();
     }
-    // Bytes beyond this response's framing cannot belong to a response the
-    // client requested. Preserve the complete framed response, but retire the
-    // transport so those bytes are discarded rather than parsed as a future
-    // response. A rejected CONNECT likewise leaves subsequent ownership
-    // unknown (RFC 9112 §9.6).
     const bool reusable = plan.close_policy() == http1_close_policy::allow_reuse && !request.is_connect() && read_buffer.empty();
-    check_response_decode_deadline(state_value, timeout);
+    check_response_decode_deadline(state_value, deadlines_.active_deadline());
+    deadlines_.on_receive_complete();
     if (!reusable) {
         connection_.close();
     }
 }
 
-task<void> http1_client_exchange::wait_for_body_space(http_client_response_state& state_value, const operation_deadline& timeout) {
+task<void> http1_client_exchange::wait_for_body_space(http_client_response_state& state_value) {
+    deadlines_.suspend_read_inactivity();
+    const auto& timeout = deadlines_.active_deadline();
     while (state_value.awaiting_body_space()) {
         connection_.throw_if_aborted();
         const auto deadline = timeout.deadline();
@@ -565,7 +535,7 @@ void http1_client_exchange::expire_tunnel() noexcept {
     connection_.close();
 }
 
-task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& output, const operation_deadline& timeout, client_tcp_tunnel& tunnel, std::exception_ptr& failure) {
+task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& output, client_tcp_tunnel& tunnel, std::exception_ptr& failure) {
     const bool secure = connection_.transport_.secure();
     try {
         while (!output.ended_ && !output.stopped_) {
@@ -573,7 +543,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
                 co_await output.chunk_signal_.wait();
                 continue;
             }
-            const auto write_timeout = timeout.constrained_by(response_->effective_write_timeout_);
+            const auto write_timeout = deadlines_.single_write_deadline();
             if (write_timeout.expired()) {
                 expire_tunnel();
                 connection_.throw_if_aborted();
@@ -596,7 +566,10 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             }
             pool_.wire_counters().sent_ += completed_bytes;
             write_timer.cancel();
-            restart_inactivity();
+            if (shared_inactivity_armed_) {
+                deadlines_.on_send_progress(false);
+                restart_inactivity();
+            }
             connection_.throw_if_aborted();
             if (error) {
                 throw http_client_error(secure && is_tls_error(error) ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), error_code_text(error));
@@ -614,34 +587,32 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
     }
 }
 
-task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_value, const operation_deadline& timeout, bool websocket) {
+task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_value) {
     auto& connection = connection_;
     auto& tunnel_state = *state_value.tunnel();
     auto& output = tunnel_state.output_;
     const auto max_response_bytes = pool_.config().max_response_bytes_;
-    // Everything that can throw after the TLS writer starts runs inside the
-    // receive try below, so the started writer is always joined before the
-    // tunnel is destroyed; the scope and timer slots are allocated first.
     task_scope writers(pool_.worker());
     worker_timer_registration lifetime_timer;
     client_tcp_tunnel tunnel(connection.transport_);
     std::exception_ptr writer_failure;
     std::exception_ptr receive_failure;
     try {
-        if (timeout.expired()) {
+        const auto& total = deadlines_.active_deadline();
+        if (total.expired()) {
             expire_tunnel();
             connection.throw_if_aborted();
         }
-        if (const auto deadline = timeout.deadline()) {
+        if (const auto deadline = total.deadline()) {
             (void)lifetime_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
                     expire_tunnel();
                 }
             });
         }
-        inactivity_bound_ = websocket ? std::nullopt : tunnel_state.config_.idle_timeout_;
+        shared_inactivity_armed_ = deadlines_.active_inactivity_duration().has_value();
         restart_inactivity();
-        writers.spawn(write_tunnel_output(output, timeout, tunnel, writer_failure));
+        writers.spawn(write_tunnel_output(output, tunnel, writer_failure));
         auto& read_buffer = connection.read_buffer_;
         constexpr std::size_t read_chunk_bytes = 4096;
         for (;;) {
@@ -663,23 +634,17 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
                 state_value.body_signal_.notify();
                 continue;
             }
-            // The consumer may swap pending_ away while a read is in flight, so
-            // reads land in the connection buffer and move on the next pass.
-            // A WebSocket arms read inactivity only while its application is
-            // receiving; the background tunnel still observes the total deadline.
-            // read_timeout_ no longer applies; the tunnel's idle timeout counts
-            // both directions. A WebSocket arms read inactivity only while its
-            // application is receiving.
-            const auto read = co_await read_append(read_buffer, (std::min)(read_chunk_bytes, room), timeout, false);
-            restart_inactivity();
+            const auto read = co_await read_append(read_buffer, (std::min)(read_chunk_bytes, room), false);
+            if (shared_inactivity_armed_) {
+                deadlines_.on_read_progress(false);
+                restart_inactivity();
+            }
             if (!read.ok()) {
-                // Same rule as a message body: a TLS peer that drops TCP
-                // without close_notify leaves the tunnel end unauthenticated
-                // (RFC 8446 section 6.1), so it is a failure, not an orderly end.
                 if (read.error_ == asio::ssl::error::stream_truncated) {
                     throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
                 }
                 tunnel_state.receive_ended_ = true;
+                deadlines_.on_receive_complete();
                 state_value.body_signal_.notify();
                 break;
             }
@@ -705,10 +670,13 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     }
 }
 
-task<void> http1_client_exchange::write_immediate(std::span<const asio::const_buffer> parts, const operation_deadline& timeout, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure) {
+task<void> http1_client_exchange::write_immediate(std::span<const asio::const_buffer> parts, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure) {
     try {
-        co_await write(parts, timeout);
-        restart_inactivity();
+        co_await write(parts);
+        if (shared_inactivity_armed_) {
+            deadlines_.on_send_progress(response_->informational_active());
+            restart_inactivity();
+        }
         completed = true;
         const auto status = parser.complete_request_content();
         if (status == http1_client_request_content_completion_status::already_complete) {
@@ -717,15 +685,13 @@ task<void> http1_client_exchange::write_immediate(std::span<const asio::const_bu
         connection_.write_buffer_.clear_retaining_small();
     } catch (...) {
         failure = std::current_exception();
-        // A plain write failure can race a valid final response in the other
-        // TCP direction; let its framing decide. Other failures stop the reader.
         if (http_client_failure_code(failure) != make_error_code(http_client_errc::io_error)) {
             connection_.close();
         }
     }
 }
 
-task<void> http1_client_exchange::write_upload(http_client_response_state& state_value, const operation_deadline& timeout, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure) {
+task<void> http1_client_exchange::write_upload(http_client_response_state& state_value, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure) {
     auto& upload = *state_value.upload();
     worker_timer_registration continue_timer;
     if (!upload.content_released_) {
@@ -744,7 +710,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 co_return;
             }
             connection_.throw_if_aborted();
-            if (timeout.expired()) {
+            if (deadlines_.active_deadline().expired()) {
                 throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP upload timed out");
             }
             if (!upload.content_released_ || (!upload.output_.chunk_ready() && !upload.output_.end_requested_)) {
@@ -761,12 +727,13 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                     throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload content length mismatch");
                 }
                 const auto& planned = *chunk;
-                // The write lane has its own deadline, so the concurrent
-                // response reader keeps its read deadline.
                 std::array<asio::const_buffer, 3> parts{asio::buffer(planned.prefix()), asio::buffer(planned.payload()), asio::buffer(planned.suffix())};
                 const auto write_parts = coalesce_tls_write_parts(connection_.transport_.secure(), connection_.write_buffer_, parts);
-                co_await write(write_parts, timeout);
-                restart_inactivity();
+                co_await write(write_parts);
+                if (shared_inactivity_armed_) {
+                    deadlines_.on_send_progress(state_value.informational_active());
+                    restart_inactivity();
+                }
                 if (write_parts.size() == 1) {
                     connection_.write_buffer_.clear_retaining_small();
                 }
@@ -774,10 +741,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 upload.output_.acknowledge_chunk();
                 continue;
             }
-            // finish() admitted these owned fields against the trailer section budget.
             const auto required_bytes = http1_last_chunk_prefix.size() + http1_trailer_section_terminator.size() + upload.trailers_.storage_bytes() + upload.trailers_.size() * http_field_line_overhead;
-            // Keep the last-chunk line and small trailer sections in this
-            // operation; larger trailer sections allocate only their exact wire size.
             constexpr std::size_t inline_ending_bytes = 256;
             std::array<char, inline_ending_bytes> inline_ending;
             http_io_buffer scratch;
@@ -801,13 +765,11 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 }
             } completion(upload);
             if (const auto bytes = *ending; !bytes.empty()) {
-                co_await write(single_part(bytes), timeout);
+                co_await write(single_part(bytes));
             }
             writer.commit_finish();
             const auto completed = parser.complete_request_content();
             if (completed == http1_client_request_content_completion_status::exchange_terminal && !state_value.head_ready_) {
-                // The receiver already failed this exchange after the parser
-                // left await_response; it owns and reports that failure.
                 co_return;
             }
             upload.output_.finish();
@@ -815,11 +777,6 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
         }
     } catch (...) {
         const auto upload_failure = std::current_exception();
-        // TCP directions are independent: a peer can reject more request
-        // bytes while a complete final response is already on its way. Keep
-        // reading after a plain transport write failure; framing decides
-        // whether that response is valid. Timeout, cancellation, local
-        // request errors and explicit abandonment still terminate both lanes.
         const bool preserve_response = !state_value.abandoned_ && connection_.transport_.abort_reason() == client_abort_reason::none && http_client_failure_code(upload_failure) == make_error_code(http_client_errc::io_error);
         if (preserve_response) {
             upload.failure_ = upload_failure;
@@ -828,8 +785,6 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             }
         } else if (!state_value.complete_ && !upload.output_.stopped_) {
             failure = upload_failure;
-            // The caller's pending write() wakes on stop() below and reports
-            // the published exchange failure instead of a bare cancellation.
             if (state_value.failure_ == nullptr) {
                 state_value.failure_ = failure;
             }

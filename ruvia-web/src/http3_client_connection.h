@@ -62,13 +62,12 @@ public:
     ~http3_client_connection();
     http3_client_connection(const http3_client_connection&) = delete;
     http3_client_connection& operator=(const http3_client_connection&) = delete;
-    [[nodiscard]] task<bool> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<bool> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, const client_exchange_deadline_tracker& initial_deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
     void close() noexcept;
     void retire_addresses() noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept;
     void shutdown() noexcept;
     [[nodiscard]] task<void> join();
-    [[nodiscard]] bool cancel_by_id(std::uint64_t id) noexcept;
     void abandon(http_client_response_state& response, bool malformed) noexcept;
     void release_response_credit(http_client_response_state& response) noexcept;
     void reprioritize(http_client_response_state& response, http_priority priority);
@@ -85,27 +84,27 @@ public:
     [[nodiscard]] const http3_client_route& route() const noexcept {
         return route_;
     }
-    // The current QUIC peer while a session is open.
     [[nodiscard]] std::optional<asio::ip::udp::endpoint> peer_endpoint() const noexcept;
     [[nodiscard]] bool serves(std::string_view host, std::uint16_t port, std::string_view server_name) const noexcept;
-    // An endpoint selection (resolve and handshake race) is in progress;
-    // further requests of the route queue behind it.
     [[nodiscard]] bool connecting() const noexcept;
-    // An open session without streams.
     [[nodiscard]] bool idle() const noexcept;
     void on_idle_if_unused() noexcept;
-    // Nothing runs on or borrows this owner any longer; the pool may destroy it.
+    void unlink_idle() noexcept;
+    [[nodiscard]] std::uint64_t idle_order() const noexcept {
+        return idle_node_.order_;
+    }
     [[nodiscard]] bool reclaimable() const noexcept;
 
-    // Requests the pool routed here that have not released it yet.
     std::size_t users_{0};
-    // Order in which the owner last turned idle (larger is newer); 0 in use.
-    std::uint64_t idle_order_{0};
+    http_client_idle_node idle_node_{};
 
 private:
     class session;
     class address_race;
-    [[nodiscard]] task<void> select_endpoint(bool allow_early, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
+    static void evict_idle_callback(void* owner) noexcept;
+    [[nodiscard]] task<void> select_endpoint(bool allow_early, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response);
+
+    http_client_pool& pool_;
     http3_client_tls& tls_;
     http3_client_route route_;
     std::size_t index_;
@@ -113,5 +112,6 @@ private:
     std::unique_ptr<session> session_;
     std::unique_ptr<address_race> race_;
 };
+
 }  // namespace ruvia::detail
 #endif

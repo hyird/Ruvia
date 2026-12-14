@@ -1,6 +1,7 @@
 #pragma once
 
 #include <coroutine>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -96,7 +97,7 @@ public:
         return active_;
     }
     [[nodiscard]] bool has_pending_operations() const noexcept {
-        return head_ != nullptr;
+        return cold_head_ != nullptr || running_count_ != 0 || retiring_count_ != 0;
     }
 
     // Ties a cold 8-byte task to this scope: close()/seal() discard its cold
@@ -123,7 +124,6 @@ public:
 private:
     friend class detail::scoped_task_node;
     friend class capability_link;
-    struct drain_guard;
     void check_worker() const;
     [[nodiscard]] bool on_bound_worker() const noexcept;
     [[nodiscard]] detail::scoped_task_node* attach_cold_frame(void* coroutine_address);
@@ -131,10 +131,15 @@ private:
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
     void finish_retirement_if_idle() noexcept;
-    void link(detail::scoped_task_node& operation, detail::scoped_task_node* previous = nullptr) noexcept;
-    void unlink(detail::scoped_task_node& operation) noexcept;
+    void link_cold(detail::scoped_task_node& operation) noexcept;
+    void unlink_cold(detail::scoped_task_node& operation) noexcept;
+    void promote_cold_to_running(detail::scoped_task_node& operation) noexcept;
+    void complete_running_operation() noexcept;
+    void complete_retiring_operation() noexcept;
 
-    detail::scoped_task_node* head_{nullptr};
+    detail::scoped_task_node* cold_head_{nullptr};
+    std::size_t running_count_{0};
+    std::size_t retiring_count_{0};
     capability_link* capability_head_{nullptr};
     const worker_ref& worker_;
     std::coroutine_handle<> join_continuation_{};

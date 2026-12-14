@@ -220,8 +220,6 @@ http_client_response_state::http_client_response_state(http_client_response_memo
     headers_reservation_(&memory_domain),
     trailers_reservation_(&memory_domain),
     informational_reservation_(&memory_domain),
-    datagram_reservation_(&memory_domain),
-    push_response_(memory_domain.worker()),
     body_operation_scope_(memory_domain.worker()),
     memory_domain_(memory_domain) {}
 
@@ -238,11 +236,7 @@ void http_client_response_state::detach_transport_bindings() noexcept {
         queue->stop();
     }
     data_credit_.reset();
-    connection_index_ = 0;
-    connection_serial_ = 0;
-    request_id_ = 0;
-    cancellation_id_ = 0;
-    stream_id_ = 0;
+    exchange_.reset();
     pool_ = nullptr;
     transport_ = http_client_response_transport::unassigned;
     if (!complete_) {
@@ -397,14 +391,13 @@ public:
 
 private:
     void append_output(std::string_view bytes) {
-        const auto old = output_.capacity();
-        const auto next = output_.capacity_after_write(bytes.size());
-        if (next != old) {
+        const auto plan = http_io_buffer_growth_plan::for_append(output_, bytes);
+        if (plan.reallocating_) {
             // Both allocations are live until the old output has been copied.
-            output_reservation_.resize_to(saturating_add(old, next));
+            output_reservation_.resize_to(plan.peak_bytes_);
         }
         output_.append(bytes);
-        output_reservation_.shrink_to(next);
+        output_reservation_.shrink_to(plan.final_capacity_);
     }
 
     [[noreturn]] void throw_decode_failure(http_content_decode_error error) const {
@@ -448,30 +441,34 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
     if (parsed_coding.codings().empty()) {
         return;
     }
+    const auto* ex = state_value.exchange_control();
+    const std::size_t max_decompressed = ex != nullptr ? ex->max_decompressed_response_bytes_ : (std::size_t{64} * 1024 * 1024);
+    const std::size_t max_ratio = ex != nullptr ? ex->max_decompression_ratio_ : std::size_t{100};
     state_value.body_decode_blocks_forwarding_ = has_http_cache_no_transform(state_value.headers_);
     state_value.body_decoded_ = true;
     state_value.content_decoder_ = std::make_unique<http_client_content_decoder>(
         state_value.memory_domain(),
         parsed_coding.codings(),
-        state_value.max_decompressed_response_bytes_,
-        state_value.max_decompression_ratio_);
+        max_decompressed,
+        max_ratio);
     state_value.headers_.erase_if([](http_header_view field) noexcept {
         return http_ascii_equals_ignore_case(field.name(), "Content-Encoding") || http_ascii_equals_ignore_case(field.name(), "Content-Length");
     });
 }
 
 void http_client_response_state::retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal) {
+    auto& ex = ensure_exchange_control();
     // The packed block contains exactly the names and values. Decoders bound
     // each head's field count; only the byte limit spans multiple heads.
     const auto& fields = received.headers();
-    auto budget = informational_budget_;
+    auto budget = ex.informational_budget_;
     if (!budget.add(fields.storage_bytes()) || !budget.add(saturating_mul(fields.size(), http_field_line_overhead))) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "informational response metadata exceeds byte limit");
     }
 
     // Even fieldless heads consume vector storage. Reserve before taking
     // ownership so a failure leaves the previous heads and their charge intact.
-    const auto heap = saturating_add(informational_heap_, fields.heap_bytes());
+    const auto heap = saturating_add(ex.informational_heap_, fields.heap_bytes());
     constexpr auto entry_bytes = sizeof(http_client_informational_response);
     const auto capacity = informational_.capacity();
     if (capacity == informational_.size()) {
@@ -483,7 +480,7 @@ void http_client_response_state::retain_informational(http_client_response_head&
                 informational_reservation_.resize_to(saturating_add(saturating_mul(informational_.capacity(), entry_bytes), heap));
             }
         } catch (...) {
-            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), entry_bytes), informational_heap_));
+            informational_reservation_.shrink_to(saturating_add(saturating_mul(informational_.capacity(), entry_bytes), ex.informational_heap_));
             throw;
         }
     } else {
@@ -493,8 +490,8 @@ void http_client_response_state::retain_informational(http_client_response_head&
     http_client_informational_response head(received.status());
     head.headers_ = std::move(received).take_headers();
     informational_.push_back(std::move(head));
-    informational_budget_ = budget;
-    informational_heap_ = heap;
+    ex.informational_budget_ = budget;
+    ex.informational_heap_ = heap;
     if (auto* value = upload(); value && request_content_signal == http_client_request_content_signal::continue_) {
         value->content_released_ = true;
         value->output_.notify_chunk();
@@ -508,8 +505,9 @@ void retain_http_client_binary_response_head(http_client_response_state& state_v
 
 #ifdef RUVIA_ENABLE_HTTP3
 void http_client_response_state::note_alt_svc_request_start() noexcept {
-    if (route_ != nullptr && pool_->can_observe_alt_svc(*route_)) {
-        alt_svc_request_time_ = std::time(nullptr);
+    auto* ex = exchange_control();
+    if (ex != nullptr && ex->route_ != nullptr && pool_ != nullptr && pool_->can_observe_alt_svc(*ex->route_)) {
+        ex->alt_svc_request_time_ = std::time(nullptr);
     }
 }
 #endif
@@ -542,8 +540,8 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         policy.retain_response_cookies(*head.origin_target_, state_value.headers_);
     }
 #ifdef RUVIA_ENABLE_HTTP3
-    if (state_value.route_ != nullptr && state_value.pool_ != nullptr) {
-        state_value.pool_->observe_alt_svc(*state_value.route_, state_value.headers_, state_value.alt_svc_request_time_);
+    if (const auto* ex = state_value.exchange_control(); ex != nullptr && ex->route_ != nullptr && state_value.pool_ != nullptr) {
+        state_value.pool_->observe_alt_svc(*ex->route_, state_value.headers_, ex->alt_svc_request_time_);
     }
 #endif
     auto* const tunnel = state_value.tunnel();
@@ -555,6 +553,11 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         if (!tunnel->accepted_) {
             tunnel->output_.stop();
         }
+#ifdef RUVIA_ENABLE_HTTP3
+        else if (head.protocol_version_ == http_protocol_version::http3) {
+            tunnel->bind_native_datagrams();
+        }
+#endif
     }
     if (tunnel == nullptr || !tunnel->accepted_) {
         configure_http_client_response_decoding(state_value, body_plan);
@@ -701,12 +704,7 @@ detail::http_client_response_state& require_response_body_state(detail::http_cli
 http_client_response::http_client_response(detail::http_client_pool& pool) :
     state_(pool.response_memory().create_state(pool)),
     body_(state_) {
-    const auto& config = pool.config();
-    state_->effective_connect_timeout_ = config.connect_timeout_;
-    state_->effective_read_timeout_ = config.read_timeout_;
-    state_->effective_write_timeout_ = config.write_timeout_;
-    state_->effective_acquire_timeout_ = config.acquire_timeout_;
-    state_->decode_content_ = config.decode_content_;
+    state_->decode_content_ = pool.config().decode_content_;
 }
 
 http_client_response::http_client_response(detail::http_client_response_state* state_value) noexcept :
@@ -854,20 +852,24 @@ void detail::http_client_response_state::rethrow_response_failure() const {
 }
 
 task<void> detail::http_client_response_state::dispatch_informational(const operation_deadline& timeout) {
-    while (informational_delivered_ < informational_.size()) {
-        const auto index = informational_delivered_++;
-        auto callback = informational_callback_;
+    for (;;) {
+        auto* ex = exchange_control();
+        if (ex == nullptr || ex->informational_delivered_ >= informational_.size()) {
+            break;
+        }
+        const auto index = ex->informational_delivered_++;
+        auto callback = ex->informational_callback_;
         if (!callback || !*callback) {
             continue;
         }
-        if (!informational_abort_) {
-            informational_abort_.emplace();
+        if (!ex->informational_abort_) {
+            ex->informational_abort_.emplace();
         }
-        if (informational_stop_requested_) {
-            informational_abort_->request_stop();
+        if (ex->informational_stop_requested_) {
+            ex->informational_abort_->request_stop();
         }
         stop_source deadline_stop;
-        stop_group cancellation{informational_stop_, informational_abort_->token(), deadline_stop.token()};
+        stop_group cancellation{ex->informational_stop_, ex->informational_abort_->token(), deadline_stop.token()};
         worker_timer_registration timer;
         if (const auto deadline = timeout.deadline()) {
             (void)timer.schedule(memory_domain_.worker(), *deadline, [&deadline_stop](worker_timer_status outcome) noexcept {
@@ -877,20 +879,30 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
             });
         }
         if (timeout.expired()) {
+            informational_failed_ = true;
             throw http_client_error(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
         }
         if (cancellation.token().stop_requested()) {
+            informational_failed_ = true;
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
         }
         // Later interim heads may relocate informational_ while the callback is
         // suspended. Borrow from the coroutine frame until delivery completes.
         auto fields = std::move(informational_[index].headers_);
-        co_await (*callback)(informational_[index].status(), fields, cancellation.token());
+        try {
+            co_await (*callback)(informational_[index].status(), fields, cancellation.token());
+        } catch (...) {
+            informational_[index].headers_ = std::move(fields);
+            informational_failed_ = true;
+            throw;
+        }
         informational_[index].headers_ = std::move(fields);
         if (timeout.expired()) {
+            informational_failed_ = true;
             throw http_client_error(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
         }
         if (cancellation.token().stop_requested()) {
+            informational_failed_ = true;
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
         }
     }
@@ -901,7 +913,7 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
         throw_if_read_interrupted();
         co_await head_signal_.wait();
     }
-    if (!head_ready_ || informational_active() || informational_phase_ == informational_delivery_phase::failed) {
+    if (!head_ready_ || informational_active() || informational_failed_) {
         rethrow_response_failure();
     }
     if (pool_closed_) {
@@ -977,16 +989,12 @@ void detail::http_client_operation_interruption::abort_output(void* state) noexc
 }
 
 std::string_view detail::http_client_response_state::buffered_body() const noexcept {
-    return content_decoder_ ? content_decoder_->output() : std::string_view(buffered_);
+    return content_decoder_ ? content_decoder_->output() : buffered_.view();
 }
 
 void detail::http_client_response_state::discard_response_body() noexcept {
-    {
-        std::string empty_buffered;
-        std::string empty_pending;
-        buffered_.swap(empty_buffered);
-        pending_.swap(empty_pending);
-    }
+    buffered_.discard();
+    pending_.discard();
     body_reservation_.clear();
     offset_ = 0;
     pending_offset_ = 0;
@@ -998,7 +1006,7 @@ void detail::http_client_response_state::discard_failed_encoded_response() noexc
     if (!complete_ && content_decoder_ != nullptr) {
         // A producer-side failure is not a consumer read. Keep the allocation
         // backing the last delivered slice until the next read (or destruction).
-        std::string{}.swap(pending_);
+        pending_.discard();
         pending_offset_ = 0;
         content_decoder_->discard_stages();
         shrink_body_in_flight();
@@ -1036,10 +1044,15 @@ void detail::http_client_response_state::release_consumed_body_prefix() {
     }
     if (content_decoder_) {
         content_decoder_->clear_output();
-    } else {
-        http_clear_string_retaining_small(buffered_, response_body_read_chunk_bytes);
+    } else if (buffered_.holds_vector()) {
+        // An owned HTTP/3 DATA buffer came from its codec event; release it so
+        // the next owned DATA event can be adopted without copying.
+        buffered_.discard();
         shrink_body_in_flight();
-        if (pending_.empty() && pending_offset_ == 0 && buffered_.capacity() > pending_.capacity()) {
+    } else {
+        buffered_.clear_retaining_small(response_body_read_chunk_bytes);
+        shrink_body_in_flight();
+        if (pending_.empty() && pending_offset_ == 0 && !pending_.holds_vector() && buffered_.capacity() > pending_.capacity()) {
             pending_.swap(buffered_);
         }
     }
@@ -1070,7 +1083,7 @@ void detail::http_client_response_state::promote_pending_body(std::optional<std:
         return;
     }
     const bool wire_eof = receive_complete() && !failure_ && !pool_closed_;
-    const auto wire = std::string_view(pending_).substr(pending_offset_);
+    const auto wire = pending_.view().substr(pending_offset_);
     if (wire.empty() && !content_decoder_->has_pending_work() && !wire_eof) {
         return;
     }
@@ -1081,7 +1094,11 @@ void detail::http_client_response_state::promote_pending_body(std::optional<std:
         pending_offset_ += content_decoder_->pump(wire, wire_eof, stop_at);
         if (pending_offset_ == pending_.size()) {
             pending_offset_ = 0;
-            http_clear_string_retaining_small(pending_, response_body_read_chunk_bytes);
+            if (pending_.holds_vector()) {
+                pending_.discard();
+            } else {
+                pending_.clear_retaining_small(response_body_read_chunk_bytes);
+            }
             shrink_body_in_flight();
         }
     } catch (...) {
@@ -1234,7 +1251,7 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
         throw make_response_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client retained result byte budget is exhausted");
     }
     const auto buffered = buffered_body().substr(offset_);
-    const auto pending = std::string_view(pending_).substr(pending_offset_);
+    const auto pending = pending_.view().substr(pending_offset_);
     const auto consume = [this, total_remaining]() noexcept {
         consumed_body_bytes_ = saturating_add(consumed_body_bytes_, static_cast<std::uint64_t>(total_remaining));
         discard_response_body();

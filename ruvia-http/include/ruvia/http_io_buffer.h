@@ -28,6 +28,33 @@ inline void http_clear_string_retaining_small(std::string& target, std::size_t r
     target.swap(empty);
 }
 
+class http_io_buffer;
+
+namespace detail {
+
+// Exact capacity and transient allocation overlap of one http_io_buffer
+// mutation before it runs. When reallocating_ is true, both the existing
+// storage (old_capacity_) and the replacement (final_capacity_) are live
+// until the readable window (and any aliased append slice) has been copied, so
+// peak_bytes_ equals old_capacity_ + final_capacity_; otherwise no second
+// buffer is allocated and peak_bytes_ equals final_capacity_.
+struct http_io_buffer_growth_plan final {
+    std::size_t old_capacity_{0};
+    std::size_t final_capacity_{0};
+    std::size_t peak_bytes_{0};
+    bool reallocating_{false};
+
+    [[nodiscard]] static http_io_buffer_growth_plan for_prepare(const http_io_buffer& buffer, std::size_t bytes);
+    [[nodiscard]] static http_io_buffer_growth_plan for_append(const http_io_buffer& buffer, std::string_view bytes);
+    [[nodiscard]] static http_io_buffer_growth_plan for_append(const http_io_buffer& buffer, byte_view bytes) {
+        return for_append(buffer, as_chars(bytes));
+    }
+    [[nodiscard]] static http_io_buffer_growth_plan for_reserve(const http_io_buffer& buffer, std::size_t capacity);
+    [[nodiscard]] static http_io_buffer_growth_plan for_shrink_to(const http_io_buffer& buffer, std::size_t bytes) noexcept;
+};
+
+}  // namespace detail
+
 // Byte buffer for transport input: a readable window followed by writable
 // space. A read fills the span prepare() or prepare_spare() returns; commit()
 // publishes the bytes it wrote. Unlike std::string, growing for a read never
@@ -135,6 +162,8 @@ public:
     void clear_retaining_small(std::size_t retained_bytes = http_retained_string_bytes) noexcept;
 
 private:
+    friend struct detail::http_io_buffer_growth_plan;
+
     void make_room(std::size_t bytes);
     void move_window_to_front() noexcept;
     void reallocate(std::size_t capacity, std::string_view tail = {});

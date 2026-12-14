@@ -1631,3 +1631,117 @@ TEST(Ruvia, http_client_origin_ref_resolve_dns_off_worker_throws_logic_error) {
     ruvia::test::run_worker_tasks(attachment1, run1());
     lookups.join();
 }
+
+#if defined(RUVIA_ENABLE_HTTP3)
+TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_exempt) {
+    using namespace origin_routing_tests;
+    ruvia::blocking_pool preparation({.thread_count_ = 1});
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(io, {.blocking_pool_ = &preparation});
+    auto loop = attachment.loop();
+    ruvia::test::tcp_port_reservation https_port(io);
+    ruvia::test::udp_port_reservation http3_port(io);
+    const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+
+    const auto serve_stream = [](ruvia::request_stream& stream) -> ruvia::task<void> {
+        if (stream.request().protocol() == "websocket") {
+            auto accepted = co_await stream.accept_websocket();
+            auto* ws = accepted.session();
+            if (ws == nullptr) {
+                co_return;
+            }
+            while (const auto message = co_await ws->read()) {
+                co_await ws->text(message->text());
+            }
+            co_return;
+        }
+        if (stream.tunnel_requested()) {
+            auto* tunnel = co_await stream.accept_tunnel();
+            if (tunnel == nullptr) {
+                co_return;
+            }
+            while (const auto chunk = co_await tunnel->read_text()) {
+                co_await tunnel->write(std::string(*chunk));
+            }
+            co_await tunnel->finish();
+        }
+    };
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_server server(loop, {.request_stream_ = serve_stream});
+        server.listen({
+            .address_ = "127.0.0.1",
+            .https_ = https_port.endpoint().port(),
+            .http3_ = http3_port.endpoint().port(),
+            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}},
+            .dispatch_ = ruvia::listener_dispatch::request_stream,
+        });
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            const std::string base_url = "https://127.0.0.1:" + std::to_string(http3_port.endpoint().port());
+            ruvia::http_client_config config{
+                .base_url_ = base_url,
+                .read_timeout_ = 50ms,
+                .request_timeout_ = 250ms,
+                .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true},
+            };
+            config.tls_.ca_file_ = identity.ca_file_;
+            ruvia::http_client client(loop, config);
+            std::exception_ptr client_failure;
+            try {
+                // 1) Accepted non-WebSocket CONNECT tunnel: exempt from read_timeout_ (50ms),
+                //    but still bounded by total request_timeout_ (250ms).
+                {
+                    auto opened = unwrap_client(co_await client.ref().connect("echo.test:443").open());
+                    auto* tunnel = opened.tunnel();
+                    EXPECT_NE(tunnel, nullptr);
+                    if (tunnel != nullptr) {
+                        EXPECT_EQ(tunnel->protocol_version(), ruvia::http_protocol_version::http3);
+                        (void)co_await ruvia::sleep_for(loop.worker(), 100ms);
+                        co_await tunnel->stream().write(std::string_view("ping"));
+                        EXPECT_EQ(co_await tunnel->stream().read_text(), std::optional<std::string_view>("ping"));
+
+                        std::optional<std::error_code> timed_out;
+                        try {
+                            (void)co_await tunnel->stream().read();
+                        } catch (const ruvia::http_client_error& error) {
+                            timed_out = error.code();
+                        }
+                        EXPECT_EQ(timed_out, std::make_error_code(std::errc::timed_out));
+                    }
+                }
+                // 2) Accepted HTTP/3 WebSocket: exempt from request_timeout_ (250ms) once open.
+                {
+                    auto ws = unwrap_client(co_await client.ref().websocket("/ws").connect());
+                    (void)co_await ruvia::sleep_for(loop.worker(), 350ms);
+                    co_await ws.text("still-alive");
+                    const auto reply = co_await ws.read();
+                    EXPECT_TRUE(reply.has_value());
+                    if (reply) {
+                        EXPECT_EQ(reply->text(), "still-alive");
+                    }
+                    co_await ws.close();
+                }
+            } catch (...) {
+                client_failure = std::current_exception();
+            }
+            co_await client.shutdown();
+            if (client_failure) {
+                std::rethrow_exception(client_failure);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    preparation.join();
+    std::move(root).take_value();
+}
+#endif

@@ -208,7 +208,7 @@ public:
         socket_(socket),
         io_executor_(worker_io_executor(socket)),
         prefix_(std::move(prefix)),
-        lifecycle_(lifecycle) {}
+        record_(lifecycle != nullptr ? lifecycle->control_record() : nullptr) {}
 
     [[nodiscard]] std::span<const std::byte> prefix() const noexcept {
         return prefix_.span();
@@ -269,9 +269,9 @@ public:
         if (bytes != 0 && remaining_inline_writes_ != 0) {
             --remaining_inline_writes_;
         }
-        if (lifecycle_ != nullptr) {
-            lifecycle_->note_transport_write(bytes, error);
-            lifecycle_->note_error(error);
+        if (record_ != nullptr) {
+            record_->note_transport_write(bytes, error);
+            record_->note_error(error);
         }
         return bytes;
     }
@@ -283,9 +283,9 @@ public:
             return consume_prefix(buffers);
         }
         const auto bytes = socket_.read_some(buffers, error);
-        if (lifecycle_ != nullptr) {
-            lifecycle_->note_read(bytes);
-            lifecycle_->note_error(error);
+        if (record_ != nullptr) {
+            record_->note_read(bytes);
+            record_->note_error(error);
         }
         return bytes;
     }
@@ -401,7 +401,7 @@ private:
     asio::ip::tcp::socket& socket_;
     asio::io_context::executor_type io_executor_;
     adopted_prefix prefix_;
-    connection_lifecycle* lifecycle_;
+    connection_control_record* record_;
     // A hot producer must yield through the event loop periodically. Each
     // non-blocking send and each inline completion spends one; a completion
     // the event loop delivers refills it. Consecutive writes share it.
@@ -423,17 +423,17 @@ struct inbound_socket_completion final {
         if (!inbound_immediate_executor::completing_inline()) {
             owner_->remaining_inline_writes_ = inbound_socket_stream::max_inline_writes;
         }
-        auto* lifecycle = owner_->lifecycle_;
-        if (lifecycle != nullptr) {
+        auto* record = owner_->record_;
+        if (record != nullptr) {
             if constexpr (writing) {
-                lifecycle->note_transport_write(bytes, error);
+                record->note_transport_write(bytes, error);
             } else {
-                lifecycle->note_read(bytes);
+                record->note_read(bytes);
             }
             // Protocol drivers also cancel reads for a successful drain.
             // Timeout, shutdown and explicit abort record their cause first.
             if (error != asio::error::operation_aborted && error != asio::error::bad_descriptor) {
-                lifecycle->note_error(error);
+                record->note_error(error);
             }
         }
         std::move(handler_)(error, bytes);

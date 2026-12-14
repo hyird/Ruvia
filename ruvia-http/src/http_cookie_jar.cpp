@@ -14,13 +14,17 @@
 #include <utility>
 #include <vector>
 
+#include "http_field_kind.h"
 #include "http_field_text.h"
+#include "http_message_access.h"
 #include "http_uri_syntax.h"
+#include "request_cookie.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_uri.h"
 
 namespace ruvia {
@@ -116,6 +120,7 @@ void http_cookie_jar::normalize_host() {
         host_.erase(host_.size() - 1, 1);
         host_.erase(0, 1);
     }
+    ipv6_host_ = host_.find(':') != std::string::npos;
 }
 
 bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_view domain) noexcept {
@@ -178,18 +183,6 @@ std::vector<http_cookie_jar::stored_cookie>::iterator http_cookie_jar::first_pat
     });
 }
 
-std::vector<http_cookie_jar::stored_cookie*> http_cookie_jar::received_by_age() {
-    std::vector<stored_cookie*> order;
-    order.reserve(cookies_.size());
-    for (auto& cookie : cookies_) {
-        if (!cookie.configured_) {
-            order.push_back(&cookie);
-        }
-    }
-    std::ranges::sort(order, {}, &stored_cookie::receipt_);
-    return order;
-}
-
 void http_cookie_jar::reserve_cookie_slot() {
     if (cookies_.size() < cookies_.capacity()) {
         return;
@@ -237,7 +230,7 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
         throw std::invalid_argument("configured cookie exceeds HTTP cookie jar budget");
     }
     const auto match = std::ranges::find_if(first_path_at_most(1), cookies_.end(), [name](const stored_cookie& cookie) noexcept {
-        return cookie.configured_ && cookie.name_ == name;
+        return cookie.configured_ && cookie.name_.size() == name.size() && cookie.name_ == name;
     });
     const bool adding = match == cookies_.end();
     auto retained = cookie_bytes_ - (adding ? 0 : match->storage_bytes());
@@ -268,8 +261,17 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
                 }
             }
             if (!retire(*oldest)) {
-                for (const auto* cookie : received_by_age()) {
-                    if (cookie != oldest && retire(*cookie)) {
+                detail::http_header_descriptor_storage<const stored_cookie*, 256> remaining_received;
+                remaining_received.reserve(cookies_.size());
+                for (const auto& cookie : cookies_) {
+                    if (!cookie.configured_ && &cookie != oldest) {
+                        remaining_received.append(&cookie);
+                    }
+                }
+                auto ordered = remaining_received.mutable_view();
+                std::ranges::sort(ordered, {}, &stored_cookie::receipt_);
+                for (const auto* cookie : ordered) {
+                    if (retire(*cookie)) {
                         break;
                     }
                 }
@@ -345,8 +347,9 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
     // host-only case and an explicit domain equal to the host share a key.
     const auto scope_size = domain_bytes == 0 ? host_.size() : domain_bytes;
     const auto same_domain = [this, scope_size](std::size_t stored) noexcept {
-        return (stored == 0 ? host_.size() : stored) == scope_size || host_.find(':') != std::string::npos;
+        return (stored == 0 ? host_.size() : stored) == scope_size || ipv6_host_;
     };
+    const auto parsed_name = parsed->name();
     const auto path_size = path.size();
     const auto end = cookies_.end();
     auto current = first_path_at_most(path_size);
@@ -356,7 +359,7 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
         if (current->configured_) {
             continue;
         }
-        if (current->name_ == parsed->name() && current->path_ == path && current->partitioned_ == partitioned && same_domain(current->domain_bytes_)) {
+        if (current->partitioned_ == partitioned && current->name_.size() == parsed_name.size() && same_domain(current->domain_bytes_) && current->name_ == parsed_name && current->path_ == path) {
             match = current;
             break;
         }
@@ -384,7 +387,15 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
 
     if (match == end) {
         if (next_receipt_ == (std::numeric_limits<std::size_t>::max)()) {
-            const auto order = received_by_age();
+            detail::http_header_descriptor_storage<stored_cookie*, 256> received;
+            received.reserve(cookies_.size());
+            for (auto& cookie : cookies_) {
+                if (!cookie.configured_) {
+                    received.append(&cookie);
+                }
+            }
+            auto order = received.mutable_view();
+            std::ranges::sort(order, {}, &stored_cookie::receipt_);
             next_receipt_ = 0;
             for (auto* entry : order) {
                 entry->receipt_.second = next_receipt_++;
@@ -515,11 +526,62 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
 }
 
 std::string http_cookie_jar::format_cookie_header(std::string_view request_target, bool include_received, std::chrono::system_clock::time_point now) {
-    std::string output;
-    visit_matching_cookies(request_target, include_received, now, [&output](std::string_view name, std::string_view value) {
-        append_cookie_request_pair(output, name, value);
+    detail::http_header_descriptor_storage<http_header_view, 256> matched;
+    std::size_t total_bytes = 0;
+    constexpr auto max_bytes = std::string{}.max_size();
+    visit_matching_cookies(request_target, include_received, now, [&matched, &total_bytes](std::string_view name, std::string_view value) {
+        const std::size_t separator_bytes = matched.size() == 0 ? 0 : 2;
+        const auto remaining = max_bytes - total_bytes;
+        if (remaining < separator_bytes + 1 || name.size() > remaining - separator_bytes - 1 || value.size() > remaining - separator_bytes - 1 - name.size()) {
+            throw std::length_error("cookie request header length is not representable");
+        }
+        total_bytes += separator_bytes + cookie_request_pair_size(name, value);
+        matched.append(http_header_view{name, value});
     });
+    std::string output;
+    const auto pairs = matched.view();
+    if (pairs.empty()) {
+        return output;
+    }
+    output.reserve(total_bytes);
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        if (i != 0) {
+            output.append("; ", 2);
+        }
+        output.append(pairs[i].name());
+        output.push_back('=');
+        output.append(pairs[i].value());
+    }
     return output;
 }
+
+namespace detail {
+
+bool scan_request_cookies(const http_request& request, void* context, bool (*visit)(void* context, http_header_view cookie)) {
+    return http_request_access::visit_known_headers(request, http_field_kind::cookie, [context, visit](std::string_view field) {
+        while (const auto pair = next_cookie_pair(field)) {
+            if (!visit(context, *pair)) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+std::optional<std::string_view> find_first_request_cookie(const http_request& request, std::string_view name) noexcept {
+    std::optional<std::string_view> found;
+    (void)http_request_access::visit_known_headers(request, http_field_kind::cookie, [name, &found](std::string_view field) noexcept {
+        while (const auto pair = next_cookie_pair(field)) {
+            if (pair->name() == name) {
+                found = pair->value();
+                return false;
+            }
+        }
+        return true;
+    });
+    return found;
+}
+
+}  // namespace detail
 
 }  // namespace ruvia

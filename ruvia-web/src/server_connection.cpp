@@ -15,6 +15,7 @@
 
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
+#include "duplex_byte_lane.h"
 #include "http_tunnel_session.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
@@ -46,8 +47,8 @@ public:
         transport_(stream, tls_output, &entry),
         entry_(entry),
         lifecycle_(fields.lifecycle_),
-        worker_(worker_value),
         read_reservation_(&inbound),
+        lane_(worker_value),
         facade_(fields, stop_token_value, worker_value, this, &read_thunk, &write_thunk, &finish_thunk, &abort_thunk) {}
     server_connection_session(const server_connection_session&) = delete;
     server_connection_session& operator=(const server_connection_session&) = delete;
@@ -56,10 +57,10 @@ public:
         return facade_;
     }
     [[nodiscard]] bool aborted() const noexcept {
-        return aborted_;
+        return lane_.aborted();
     }
     void abort() noexcept {
-        aborted_ = true;
+        lane_.mark_aborted();
         if (lifecycle_ != nullptr) {
             lifecycle_->set_reason(connection_close_reason::aborted);
         }
@@ -68,19 +69,16 @@ public:
     // Expires the facade once the handler returned. An operation the handler
     // left running is aborted first, so the join cannot wait on the peer.
     [[nodiscard]] operation_scope::join_operation join() {
-        if (facade_.read_active_ || facade_.write_active_) {
-            abort();
-        }
-        return facade_.operations_.close_and_join();
+        return lane_.close_and_join(this, &abort_thunk_raw);
     }
     [[nodiscard]] bool send_ended() const noexcept {
-        return facade_.send_ended_;
+        return lane_.send_ended();
     }
     void mark_send_ended() noexcept {
-        facade_.send_ended_ = true;
+        lane_.mark_send_ended();
     }
     [[nodiscard]] task<void> end_send(operation_options operation) {
-        operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk, "server connection finish");
+        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_raw, "server connection finish");
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
@@ -89,64 +87,77 @@ public:
     }
 
 private:
-    static void wake_read(void* raw) noexcept {
-        static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
-    }
+    static constexpr const char* expired_message = "server connection has expired";
+    static constexpr const char* send_ended_message = "server connection send direction has ended";
     static constexpr const char* lane_in_progress = "server connection operation already in progress on this direction";
-    static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, bool& read_active, operation_options operation) {
-        auto lease = acquire_operation_lane(read_active, lane_in_progress);
-        auto& owner = *static_cast<server_connection_session*>(raw);
-        operation_interrupt interrupt(owner.interrupts_, owner.worker_, operation, &owner.read_cancellation_, &wake_read, "server connection read");
-        if (owner.receive_ended_) {
+
+    [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation) {
+        auto lease = lane_.claim_read(lane_in_progress);
+        auto interrupt = lane_.arm_read_interrupt(operation, "server connection read");
+        if (lane_.receive_ended()) {
             co_return std::nullopt;
         }
-        owner.read_buffer_.clear();
-        if (!(co_await owner.transport_.read_more(owner.read_buffer_, [&interrupt] {
-            interrupt.throw_if_interrupted();
-        }, owner.read_cancellation_.slot(), &owner.read_reservation_))) {
-            owner.receive_ended_ = true;
-            if (owner.lifecycle_ != nullptr) {
-                owner.lifecycle_->set_reason(connection_close_reason::peer_eof);
+        read_buffer_.clear();
+        if (!(co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_))) {
+            lane_.mark_receive_ended();
+            if (lifecycle_ != nullptr) {
+                lifecycle_->set_reason(connection_close_reason::peer_eof);
             }
             co_return std::nullopt;
         }
-        owner.entry_.touch();
-        co_return owner.read_buffer_.bytes();
+        entry_.touch();
+        co_return read_buffer_.bytes();
     }
-    static task<void> write_thunk(void* raw, outbound_bytes bytes, bool& write_active, const bool& send_ended, operation_options operation) {
-        auto lease = acquire_operation_lane(write_active, lane_in_progress);
-        if (send_ended) {
-            throw std::logic_error("server connection send direction has ended");
-        }
-        auto& owner = *static_cast<server_connection_session*>(raw);
-        operation_interrupt interrupt(owner.interrupts_, owner.worker_, operation, raw, &abort_thunk, "server connection write");
-        const auto error = co_await owner.transport_.write_bytes(bytes.text(), http_stream_end::keep_open);
+
+    [[nodiscard]] task<void> write_chunk(outbound_bytes bytes, operation_options operation) {
+        auto lease = lane_.claim_write(lane_in_progress);
+        lane_.require_send_open(send_ended_message);
+        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_raw, "server connection write");
+        const auto error = co_await transport_.write_bytes(bytes.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
             throw inbound_transport_error(error, "server connection write");
         }
     }
-    static task<void> finish_thunk(void* raw, bool& write_active, bool& send_ended, operation_options operation) {
-        auto lease = acquire_operation_lane(write_active, lane_in_progress);
-        if (!send_ended) {
-            co_await static_cast<server_connection_session*>(raw)->end_send(std::move(operation));
-            send_ended = true;
+
+    [[nodiscard]] task<void> finish_output(operation_options operation) {
+        auto lease = lane_.claim_write(lane_in_progress);
+        if (!lane_.send_ended()) {
+            co_await end_send(std::move(operation));
+            lane_.mark_send_ended();
         }
     }
-    static void abort_thunk(void* raw) noexcept {
+
+    static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation) {
+        auto& owner = *static_cast<server_connection_session*>(raw);
+        owner.lane_.require_active(expired_message);
+        return owner.lane_.attach(owner.read_chunk(std::move(operation)));
+    }
+    static task<void> write_thunk(void* raw, outbound_bytes&& bytes, operation_options operation) {
+        auto& owner = *static_cast<server_connection_session*>(raw);
+        owner.lane_.require_active(expired_message);
+        owner.lane_.require_send_open(send_ended_message);
+        return owner.lane_.attach(owner.write_chunk(std::move(bytes), std::move(operation)));
+    }
+    static task<void> finish_thunk(void* raw, operation_options operation) {
+        auto& owner = *static_cast<server_connection_session*>(raw);
+        owner.lane_.require_active(expired_message);
+        return owner.lane_.attach(owner.finish_output(std::move(operation)));
+    }
+    static void abort_thunk_raw(void* raw) noexcept {
         static_cast<server_connection_session*>(raw)->abort();
+    }
+    static void abort_thunk(void* raw) noexcept {
+        auto& owner = *static_cast<server_connection_session*>(raw);
+        owner.lane_.abort_if_active(raw, &abort_thunk_raw);
     }
 
     http_socket_tunnel_transport<stream_type> transport_;
     connection_scanner::entry& entry_;
     connection_lifecycle* lifecycle_;
-    const worker_ref& worker_;
     http_io_buffer read_buffer_;
     inbound_buffer_reservation read_reservation_;
-    asio::cancellation_signal read_cancellation_;
-    bool receive_ended_{false};
-    bool aborted_{false};
-    operation_interrupt_source interrupts_;
+    duplex_byte_lane lane_;
     server_connection facade_;
 };
 
@@ -154,7 +165,7 @@ private:
 
 namespace ruvia {
 
-server_connection::server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value) :
+server_connection::server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value) noexcept :
     endpoints_(fields.endpoints_),
     worker_(worker_value),
     target_(target),
@@ -164,21 +175,10 @@ server_connection::server_connection(const detail::server_connection_fields& fie
     abort_(abort_value),
     tls_(fields.tls_),
     stop_token_(stop_token_value),
-    state_(fields.state_),
-    operations_(worker_) {}
-
-void server_connection::require_active() const {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (!operations_.active()) {
-        throw std::logic_error("server connection has expired");
-    }
-}
+    state_(fields.state_) {}
 
 task<std::optional<std::span<const std::byte>>> server_connection::read(operation_options operation) & {
-    require_active();
-    return operations_.attach(read_(target_, read_active_, std::move(operation)));
+    return read_(target_, std::move(operation));
 }
 
 task<std::optional<std::string_view>> server_connection::read_text(operation_options operation) & {
@@ -186,25 +186,15 @@ task<std::optional<std::string_view>> server_connection::read_text(operation_opt
 }
 
 task<void> server_connection::write(outbound_bytes bytes, operation_options operation) & {
-    require_active();
-    if (send_ended_) {
-        throw std::logic_error("server connection send direction has ended");
-    }
-    return operations_.attach(write_(target_, std::move(bytes), write_active_, send_ended_, std::move(operation)));
+    return write_(target_, std::move(bytes), std::move(operation));
 }
 
 task<void> server_connection::finish(operation_options operation) & {
-    require_active();
-    return operations_.attach(finish_(target_, write_active_, send_ended_, std::move(operation)));
+    return finish_(target_, std::move(operation));
 }
 
 void server_connection::abort() & noexcept {
-    if (!worker_.is_current()) {
-        std::terminate();
-    }
-    if (operations_.active()) {
-        abort_(target_);
-    }
+    abort_(target_);
 }
 
 }  // namespace ruvia
@@ -221,10 +211,13 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
     if (!http_server_worker_running(state_) || !socket.is_open()) {
         co_return;
     }
-    connection_scanner::entry scanner_entry;
-    scanner_entry.bind_lifecycle(fields.lifecycle_);
+    std::optional<connection_scanner::entry> fallback_scanner_entry;
+    auto& scanner_entry = fields.lifecycle_ != nullptr ? fields.lifecycle_->scanner_entry() : fallback_scanner_entry.emplace();
     connection_scanner::guard scanner_guard(scanner_, scanner_entry, connection_transport::tcp(socket));
-    inbound_buffer_account connection_buffers(*options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
+    std::optional<inbound_buffer_account> fallback_buffers;
+    auto& connection_buffers = (fields.lifecycle_ != nullptr && fields.lifecycle_->inbound_buffers() != nullptr)
+        ? *fields.lifecycle_->inbound_buffers()
+        : fallback_buffers.emplace(*options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
     const adopted_prefix_account_scope prefix_scope(stream, connection_buffers);
     std::optional<tls_tunnel_output> tls_output;
     if constexpr (requires { stream.next_layer(); }) {

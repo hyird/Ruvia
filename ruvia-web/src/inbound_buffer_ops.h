@@ -7,7 +7,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
+#include "ruvia/byte_view.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
 #include "ruvia/inbound_buffer.h"
@@ -126,6 +128,43 @@ inline void inbound_discard(std::string& target, inbound_buffer_reservation& res
     reservation.clear();
 }
 
+inline void inbound_append_bytes(std::vector<std::byte>& target, inbound_buffer_reservation& reservation, byte_view bytes) {
+    if (bytes.empty()) {
+        return;
+    }
+    if (bytes.size() > target.max_size() - target.size()) {
+        throw std::length_error("inbound buffer length overflow");
+    }
+    const auto needed = target.size() + bytes.size();
+    if (needed <= target.capacity()) {
+        target.insert(target.end(), bytes.begin(), bytes.end());
+        return;
+    }
+    const auto previous = reservation.bytes();
+    const auto current_capacity = target.capacity();
+    const auto doubled = current_capacity > target.max_size() / 2 ? target.max_size() : current_capacity * 2;
+    const auto capacity = (std::max)(needed, doubled);
+    if (capacity > previous) {
+        reservation.resize_to(capacity);
+    }
+    try {
+        std::vector<std::byte> replacement;
+        replacement.reserve(capacity);
+        replacement.insert(replacement.end(), target.begin(), target.end());
+        replacement.insert(replacement.end(), bytes.begin(), bytes.end());
+        const auto final_capacity = replacement.capacity();
+        if (final_capacity > reservation.bytes()) {
+            reservation.resize_to(final_capacity);
+        }
+        target.swap(replacement);
+        std::vector<std::byte>{}.swap(replacement);
+        reservation.shrink_to(final_capacity);
+    } catch (...) {
+        reservation.shrink_to(previous);
+        throw;
+    }
+}
+
 template <typename write_type>
 inline decltype(auto) with_inbound_io_capacity(inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {
     const auto previous = reservation.bytes();
@@ -142,22 +181,25 @@ inline decltype(auto) with_inbound_io_capacity(inbound_buffer_reservation& reser
 }
 
 [[nodiscard]] inline std::span<char> inbound_prepare(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t bytes) {
-    return with_inbound_io_capacity(reservation, buffer.capacity_after_write(bytes), [&buffer, bytes] {
+    const auto plan = http_io_buffer_growth_plan::for_prepare(buffer, bytes);
+    return with_inbound_io_capacity(reservation, plan.final_capacity_, [&buffer, bytes] {
         return buffer.prepare(bytes);
     });
 }
 
 inline void inbound_reserve(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t capacity) {
-    if (capacity <= buffer.capacity()) {
+    const auto plan = http_io_buffer_growth_plan::for_reserve(buffer, capacity);
+    if (!plan.reallocating_ && plan.final_capacity_ <= reservation.bytes()) {
         return;
     }
-    with_inbound_io_capacity(reservation, capacity, [&buffer, capacity] {
+    with_inbound_io_capacity(reservation, plan.final_capacity_, [&buffer, capacity] {
         buffer.reserve(capacity);
     });
 }
 
 inline void inbound_append(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::string_view bytes) {
-    with_inbound_io_capacity(reservation, buffer.capacity_after_write(bytes.size()), [&buffer, bytes] {
+    const auto plan = http_io_buffer_growth_plan::for_append(buffer, bytes);
+    with_inbound_io_capacity(reservation, plan.final_capacity_, [&buffer, bytes] {
         buffer.append(bytes);
     });
 }
@@ -168,20 +210,24 @@ inline void inbound_append(http_io_buffer& buffer, inbound_buffer_reservation& r
 template <typename retire_type>
     requires std::is_nothrow_invocable_v<retire_type&, bool>
 inline void inbound_append_retiring(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::string_view bytes, inbound_buffer_reservation& source_reservation, retire_type retire_source) {
-    const auto capacity = buffer.capacity();
-    const auto next_capacity = buffer.capacity_after_write(bytes.size());
-    const auto reclaimed = reservation.account() == source_reservation.account() ? (std::min)(next_capacity - capacity, source_reservation.bytes()) : 0;
-    with_inbound_io_capacity(reservation, next_capacity - reclaimed, [&buffer, bytes] {
+    const auto plan = http_io_buffer_growth_plan::for_append(buffer, bytes);
+    const auto previous = reservation.bytes();
+    const auto growth = plan.final_capacity_ > previous ? plan.final_capacity_ - previous : 0;
+    const auto reclaimed = reservation.account() == source_reservation.account() ? (std::min)(growth, source_reservation.bytes()) : 0;
+    with_inbound_io_capacity(reservation, plan.final_capacity_ - reclaimed, [&buffer, bytes] {
         buffer.append(bytes);
     });
     retire_source(reclaimed != 0);
     // The source just released at least the balance that wasn't prepaid.
-    reservation.resize_to(next_capacity);
+    reservation.resize_to(plan.final_capacity_);
 }
 
 inline void inbound_shrink_to(http_io_buffer& buffer, inbound_buffer_reservation& reservation, std::size_t bytes) {
-    buffer.shrink_to(bytes);
-    reservation.shrink_to(buffer.capacity());
+    const auto plan = http_io_buffer_growth_plan::for_shrink_to(buffer, bytes);
+    if (plan.final_capacity_ != plan.old_capacity_) {
+        buffer.shrink_to(bytes);
+    }
+    reservation.shrink_to(plan.final_capacity_);
 }
 
 }  // namespace ruvia::detail

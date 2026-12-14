@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -64,13 +66,79 @@ redis_registry::redis_registry(asio::io_context& io_context, std::span<const red
 redis_registry::~redis_registry() = default;
 
 task<void> redis_registry::connect(operation_options options) {
-    options.timeout_ = operation_deadline(options.timeout_).timeout();
-    for (auto& entry : runtimes_) {
-        co_await entry->connect(options);
+    if (runtimes_.empty()) {
+        co_return;
+    }
+    const operation_deadline deadline(options.timeout_);
+    if (runtimes_.size() == 1) {
+        options.timeout_ = deadline.timeout();
+        co_await runtimes_.front()->connect(std::move(options));
+        co_return;
+    }
+    if (!runtimes_.front()->worker().is_current()) {
+        throw std::logic_error("worker cancellation registration must run on its bound worker");
+    }
+    if (closing_) {
+        throw redis_error(backend_error_code::closing, "redis client is closing");
+    }
+    if (options.stop_token_.stop_requested()) {
+        throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
+    }
+    if (deadline.expired()) {
+        throw redis_error(backend_error_code::timeout, "redis connection timed out");
+    }
+
+    constexpr std::size_t max_concurrent_alias_connects = 4;
+    const std::size_t worker_count = (std::min)(runtimes_.size(), max_concurrent_alias_connects);
+    stop_source attempt_stop;
+    const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_}, attempt_stop.token());
+    std::size_t next_index = 0;
+    std::exception_ptr first_failure;
+    const auto connect_worker = [&]() -> task<void> {
+        try {
+            while (!first_failure && !attempt_stop.stop_requested()) {
+                const std::size_t index = next_index++;
+                if (index >= runtimes_.size()) {
+                    break;
+                }
+                co_await runtimes_[index]->connect(linked.options());
+            }
+        } catch (...) {
+            if (!first_failure) {
+                first_failure = std::current_exception();
+            }
+            attempt_stop.request_stop();
+        }
+    };
+
+    task_scope connect_tasks(runtimes_.front()->worker());
+    std::exception_ptr spawn_failure;
+    try {
+        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
+            connect_tasks.spawn(connect_worker());
+        }
+    } catch (...) {
+        spawn_failure = std::current_exception();
+        attempt_stop.request_stop();
+    }
+    co_await connect_tasks.join();
+
+    if (first_failure != nullptr || spawn_failure != nullptr) {
+        for (auto& entry : runtimes_) {
+            entry->general().disconnect_all();
+        }
+        if (closing_) {
+            throw redis_error(backend_error_code::closing, "redis client is closing");
+        }
+        if (options.stop_token_.stop_requested()) {
+            throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
+        }
+        std::rethrow_exception(first_failure != nullptr ? first_failure : spawn_failure);
     }
 }
 
 void redis_registry::close_now() noexcept {
+    closing_ = true;
     for (auto& entry : runtimes_) {
         entry->close_now();
     }
@@ -87,15 +155,19 @@ bool redis_registry::empty() const noexcept {
 }
 
 redis_executor redis_registry::get(operation_scope& operation_scope, request_io_metrics* io_metrics) const {
-    const auto default_pool_index = alias_index_.default_index();
-    if (!default_pool_index.has_value()) {
-        throw redis_error(backend_error_code::not_configured, "default redis is not configured");
-    }
-    return runtimes_[*default_pool_index]->executor(operation_scope, io_metrics);
+    return default_runtime().executor(operation_scope, io_metrics);
 }
 
 redis_executor redis_registry::get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics) const {
     return runtime_for(alias).executor(operation_scope, io_metrics);
+}
+
+redis_client_runtime& redis_registry::default_runtime() const {
+    const auto default_pool_index = alias_index_.default_index();
+    if (!default_pool_index.has_value()) {
+        throw redis_error(backend_error_code::not_configured, "default redis is not configured");
+    }
+    return *runtimes_[*default_pool_index];
 }
 
 redis_client_runtime& redis_registry::runtime_for(std::string_view alias) const {
@@ -182,6 +254,7 @@ public:
         lifecycle_.emplace(*this, loop_);
     }
     [[nodiscard]] redis_executor executor();
+    [[nodiscard]] redis_executor scoped_executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -217,6 +290,36 @@ redis_executor redis_client_state::executor() {
     // A with_options() token replaces it; runtime_.close_now() independently
     // cancels all command pools and subscriptions during client shutdown.
     return runtime_.executor(lifecycle().operation_scope(), {.stop_token_ = lifecycle().token()});
+}
+
+redis_executor redis_client_state::scoped_executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
+    lifecycle().require_ready();
+    return redis_executor_access::make_scoped(runtime_, scope, io_metrics, {.stop_token_ = lifecycle().token()}, request_stop);
+}
+
+redis_executor redis_executor_access::make_scoped(
+    const redis_registry& registry,
+    operation_scope& scope,
+    request_io_metrics* io_metrics,
+    const stop_token& request_stop) {
+    return make_scoped(registry.default_runtime(), scope, io_metrics, {}, request_stop);
+}
+
+redis_executor redis_executor_access::make_scoped(
+    const redis_registry& registry,
+    std::string_view alias,
+    operation_scope& scope,
+    request_io_metrics* io_metrics,
+    const stop_token& request_stop) {
+    return make_scoped(registry.runtime_for(alias), scope, io_metrics, {}, request_stop);
+}
+
+redis_executor redis_executor_access::make_scoped(
+    const redis_client& client,
+    operation_scope& scope,
+    request_io_metrics* io_metrics,
+    const stop_token& request_stop) {
+    return client.state_->scoped_executor(scope, io_metrics, request_stop);
 }
 
 }  // namespace ruvia::detail

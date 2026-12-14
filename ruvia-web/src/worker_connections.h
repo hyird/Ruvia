@@ -19,6 +19,7 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "http1_session_state.h"
+#include "indexed_stream_table.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -50,52 +51,50 @@ class route_table;
 struct server_connection_fields;
 class worker_capabilities;
 
-// Owns one admitted socket and its connection_slot as one linear value. The
-// slot is acquired only after socket configuration succeeds, then moves into
-// the lazy session task before task_scope::spawn. If coroutine allocation or
-// spawn throws, destroying that cold ownership chain closes the socket first
-// and releases the count second.
+// Lightweight movable lease over an admitted TCP connection's stable
+// `connection_control_record`. Moving this handle across handshake, dual-mode
+// plaintext fallback, and protocol handoffs never relocates the socket,
+// intrusive registry node, scanner link, or connection inbound buffer account.
 class accepted_connection_lease final {
 public:
-    accepted_connection_lease(asio::ip::tcp::socket socket, connection_count& count, connection_lifecycle lifecycle) noexcept :
-        slot_(count),
-        socket_(std::move(socket)),
-        lifecycle_(std::move(lifecycle)) {
-        lifecycle_.bind_transport(connection_transport::tcp(socket_));
+    accepted_connection_lease(asio::ip::tcp::socket socket, connection_count& count, connection_lifecycle lifecycle, adopted_prefix prefix = {}) :
+        lifecycle_(std::move(lifecycle)),
+        prefix_(std::move(prefix)) {
+        auto* const record = lifecycle_.control_record();
+        record->attach_tcp_socket(std::move(socket), count);
+        if (auto* const inbound = record->inbound_buffers()) {
+            (void)prefix_.rebind_account(inbound);
+        }
     }
 
     accepted_connection_lease(const accepted_connection_lease&) = delete;
     accepted_connection_lease& operator=(const accepted_connection_lease&) = delete;
-    accepted_connection_lease(accepted_connection_lease&& other) noexcept :
-        slot_(std::move(other.slot_)),
-        socket_(std::move(other.socket_)),
-        lifecycle_(std::move(other.lifecycle_)) {
-        lifecycle_.bind_transport(connection_transport::tcp(socket_));
-    }
+    accepted_connection_lease(accepted_connection_lease&&) noexcept = default;
     accepted_connection_lease& operator=(accepted_connection_lease&&) = delete;
-
-    ~accepted_connection_lease() {
-        // Session bodies may close their socket before deferred frame retirement.
-        // Keep the count until retirement, and close cold tasks or early exits here.
-        if (socket_.is_open()) {
-            std::error_code ignored;
-            socket_.close(ignored);
-        }
-    }
+    ~accepted_connection_lease() = default;
 
     [[nodiscard]] asio::ip::tcp::socket& socket() & noexcept {
-        return socket_;
+        return lifecycle_.control_record()->tcp_socket();
     }
     asio::ip::tcp::socket& socket() && = delete;
+
     [[nodiscard]] connection_lifecycle& lifecycle() noexcept {
         return lifecycle_;
     }
 
+    [[nodiscard]] connection_scanner::entry& scanner_entry() noexcept {
+        return lifecycle_.scanner_entry();
+    }
+
+    [[nodiscard]] adopted_prefix take_prefix() noexcept {
+        return std::move(prefix_);
+    }
+
 private:
-    // Declared first: released after the socket closes.
-    connection_slot slot_;
-    asio::ip::tcp::socket socket_;
+    // `prefix_` is declared after `lifecycle_` so any unconsumed prefix
+    // reservation releases before the control record's inbound buffer account.
     connection_lifecycle lifecycle_;
+    adopted_prefix prefix_;
 };
 
 #if !defined(_WIN32)
@@ -293,8 +292,8 @@ private:
     void admit_socket(std::size_t index, tcp_socket_type socket, std::optional<ip_endpoint> remote, adopted_prefix prefix, std::size_t bytes_read = 0);
     // `remote` is the peer accept_socket() read before the socket moved into
     // the lease; absent when the socket no longer knew its peer.
-    task<void> run_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix);
-    task<void> run_tls_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id, adopted_prefix prefix);
+    task<void> run_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id);
+    task<void> run_tls_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id);
     void report_session_failure(tcp_socket_type& socket, std::string_view remote_address, std::exception_ptr failure) noexcept;
     task<http_connection_close> run_stream(http_server_session_config& listener_value, server_byte_stream& stream, tcp_socket_type& socket, context_services services);
 #if defined(RUVIA_ENABLE_HTTP2)
@@ -349,9 +348,10 @@ private:
     http3_worker_placement http3_placement_;
     http3_worker_services http3_services_;
     bool http3_attached_{false};
-    // Indexed by HTTP/3 slot, like listeners_. Declared last: destroyed
-    // before every service its connections borrow.
-    std::vector<std::unique_ptr<http3_endpoint>> http3_endpoints_;
+    // Live HTTP/3 endpoints indexed by HTTP/3 slot; retired slots are erased
+    // once their tasks join. Declared last: destroyed before every service its
+    // connections borrow.
+    indexed_stream_table<std::size_t, std::unique_ptr<http3_endpoint>> http3_endpoints_;
 #endif
 };
 

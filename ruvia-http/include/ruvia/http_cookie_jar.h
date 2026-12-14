@@ -140,12 +140,12 @@ private:
     [[nodiscard]] bool receive_set_cookie(cookie_receipt& receipt, std::string_view field);
     [[nodiscard]] bool borrows_cookie_text(std::string_view text) const noexcept;
     [[nodiscard]] std::vector<stored_cookie>::iterator first_path_at_most(std::size_t length) noexcept;
-    [[nodiscard]] std::vector<stored_cookie*> received_by_age();
     void reserve_cookie_slot();
     void discard_expired(std::chrono::system_clock::time_point now);
 
     std::string host_;
     http_scheme scheme_{http_scheme::http};
+    bool ipv6_host_{false};
     std::size_t max_cookies_{256};
     std::size_t max_cookie_bytes_{std::size_t{32} * 1024};
     std::vector<stored_cookie> cookies_;

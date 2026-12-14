@@ -25,6 +25,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
@@ -257,10 +258,14 @@ void http_response_headers::clear() noexcept {
     if (spilled_) {
         heap_.clear();
     }
+    bulk_.reset();
+    bulk_live_count_ = 0;
     size_ = 0;
 }
 
 void http_response_headers::move_from(http_response_headers&& other) noexcept {
+    bulk_ = std::move(other.bulk_);
+    bulk_live_count_ = std::exchange(other.bulk_live_count_, std::size_t{0});
     known_header_bits_ = std::exchange(other.known_header_bits_, 0U);
     if (known_header_bits_ != 0) {
         known_header_indexes_ = other.known_header_indexes_;
@@ -320,10 +325,17 @@ std::optional<http_response_header> http_response_headers::make_static_header(st
 void http_response_headers::release_header(http_response_header& header_value) noexcept {
     const char* const bytes = std::exchange(header_value.bytes_, nullptr);
     const bool owned = std::exchange(header_value.owned_, false);
+    const bool block_owned = std::exchange(header_value.block_owned_, false);
     header_value.name_size_ = 0;
     header_value.value_size_ = 0;
     header_value.known_bit_ = 0;
     header_value.append_ = false;
+    if (block_owned) {
+        if (bulk_live_count_ != 0 && --bulk_live_count_ == 0) {
+            bulk_.reset();
+        }
+        return;
+    }
     if (owned && bytes != nullptr) {
         const std::unique_ptr<const char[]> retired(bytes);
     }
@@ -361,7 +373,7 @@ bool http_response_headers::erase_headers_if(iterator first, predicate_type matc
 
 http_response_header& http_response_headers::append_header(http_response_header header_value) {
     // Keep freshly allocated text owned until its descriptor is published.
-    std::unique_ptr<const char[]> pending(header_value.owned_ ? header_value.bytes_ : nullptr);
+    std::unique_ptr<const char[]> pending(header_value.owned_ && !header_value.block_owned_ ? header_value.bytes_ : nullptr);
     reserve(size() + 1);
     auto& appended = append_prepared_header(header_value);
     (void)pending.release();
@@ -656,41 +668,363 @@ namespace {
 }
 
 // An owned descriptor already proves that its contiguous name and value fit.
-[[nodiscard]] std::unique_ptr<char[]> copy_response_field_bytes(const http_response_header& field) {
-    const auto size = field.name().size() + field.value().size();
-    auto bytes = std::make_unique_for_overwrite<char[]>(size);
-    std::memcpy(bytes.get(), field.name().data(), size);
-    return bytes;
+[[nodiscard]] http_response_header copy_response_field_descriptor(const http_response_header& field) {
+    const auto name_size = field.name().size();
+    const auto value_size = field.value().size();
+    const auto total = name_size + value_size;
+    char* bytes_value = nullptr;
+    if (total != 0) {
+        auto bytes = std::make_unique_for_overwrite<char[]>(total);
+        std::memcpy(bytes.get(), field.name().data(), total);
+        bytes_value = bytes.release();
+    }
+    return detail::http_response_header_access::make(bytes_value, static_cast<std::uint32_t>(name_size), static_cast<std::uint32_t>(value_size), detail::http_response_header_access::known_bit(field), total != 0);
 }
 
-struct transfer_line final {
-    const http_response_header* source_;
-    std::size_t index_;
-    std::unique_ptr<char[]> bytes_;
-};
-
-struct transfer_slot final {
-    bool consumed_;
-    bool plural_;
-    bool remove_;
-};
-
 }  // namespace
+
+// Unified batch edit transaction against an existing header block, shared by
+// transfer_from() and content-encoding representation updates. Staging and
+// reservation leave the block and its iterators untouched on failure;
+// commit() then publishes every removal, replacement, and addition without
+// allocating or throwing.
+class http_response_headers::descriptor_stage final {
+public:
+    explicit descriptor_stage(http_response_headers& owner) noexcept :
+        owner_(owner),
+        original_(owner.data(), owner.size()) {}
+    descriptor_stage(const descriptor_stage&) = delete;
+    descriptor_stage& operator=(const descriptor_stage&) = delete;
+
+    ~descriptor_stage() noexcept {
+        for (std::size_t i = 0; i < edit_count_; ++i) {
+            auto& edit = edit_at(i);
+            if (!edit.reuse_storage_ && edit.prepared_.owned_ && !edit.prepared_.block_owned_ && edit.prepared_.bytes_ != nullptr) {
+                const std::unique_ptr<const char[]> retired(edit.prepared_.bytes_);
+            }
+        }
+    }
+
+    void mark_remove_known_headers(std::uint32_t bits) {
+        if ((owner_.known_header_bits_ & bits) == 0) {
+            return;
+        }
+        const auto marks = ensure_slots();
+        for (std::size_t i = 0; i < original_.size(); ++i) {
+            if ((original_[i].known_bit_ & bits) != 0 && !marks[i].remove_) {
+                marks[i].remove_ = true;
+                ++removed_;
+            }
+        }
+    }
+
+    // Stages an upsert of a distinct known header, collapsing duplicate lines.
+    void stage_known(std::string_view name, std::string_view value, std::uint32_t known_bit) {
+        const auto first = owner_.find_header_index(name, known_bit);
+        if (const auto static_header = owner_.make_static_header(name, value, known_bit)) {
+            stage_prepared_known(*static_header, first);
+            return;
+        }
+        if (first && original_[*first].owned_ && original_[*first].name_size_ == name.size() && original_[*first].value_size_ == value.size() && !detail::response_header_storage_overlaps(original_[*first], value)) {
+            collapse_replaced_slot(*first, known_bit);
+            auto& edit = push_edit(0);
+            edit.reuse_name_ = name;
+            edit.reuse_value_ = value;
+            edit.index_ = *first;
+            edit.reuse_known_bit_ = known_bit;
+            edit.reuse_storage_ = true;
+            edit.reuse_append_ = false;
+            return;
+        }
+        stage_prepared_known(owner_.make_owned_header(name, value, known_bit), first);
+    }
+
+    void stage_weak_etag(std::string_view strong_etag) {
+        const auto first = owner_.find_header_index("ETag", detail::response_header_etag);
+        auto prepared = owner_.make_uninitialized_header("ETag", strong_etag.size() + 2U, detail::response_header_etag);
+        auto* const out = detail::http_response_header_access::value_begin(prepared);
+        out[0] = 'W';
+        out[1] = '/';
+        std::memcpy(out + 2, strong_etag.data(), strong_etag.size());
+        stage_prepared_known(prepared, first);
+    }
+
+    void stage_transfer(const http_response_headers& source, http_response_header_transfer mode) {
+        const bool assign_cookies = mode == http_response_header_transfer::assign && (source.known_header_bits_ & detail::response_header_set_cookie) != 0;
+        if (assign_cookies) {
+            mark_remove_known_headers(detail::response_header_set_cookie);
+        }
+        for (const auto& field : source) {
+            const auto bit = field.known_bit_;
+            if (mode == http_response_header_transfer::assign && bit == detail::response_header_content_type) {
+                continue;
+            }
+            const auto name = field.name();
+            std::optional<std::size_t> replace;
+            if (bit == detail::response_header_set_cookie) {
+                if (!assign_cookies) {
+                    if (const auto* match = owner_.find_set_cookie_header(field.value())) {
+                        replace = static_cast<std::size_t>(match - original_.data());
+                    } else if (const auto first = owner_.find_header_index(name, bit)) {
+                        ensure_slots()[*first].plural_ = true;
+                    }
+                }
+            } else if (const auto first = owner_.find_header_index(name, bit)) {
+                if (field.append_) {
+                    const auto marks = ensure_slots();
+                    const auto limit = original_[*first].append_ ? original_.size() : *first + 1;
+                    auto i = *first;
+                    for (; i < limit; ++i) {
+                        if (!marks[i].consumed_ && original_[i].value() == field.value() && detail::response_header_matches(original_[i], name, bit)) {
+                            marks[i].consumed_ = true;
+                            break;
+                        }
+                    }
+                    if (i != limit) {
+                        continue;
+                    }
+                    marks[*first].plural_ = true;
+                } else if (mode == http_response_header_transfer::merge) {
+                    continue;
+                } else {
+                    replace = *first;
+                    collapse_replaced_slot(*first, bit, name);
+                }
+            }
+
+            const bool append_flag = field.append_ || bit == detail::response_header_set_cookie;
+            const auto remaining_tail = static_cast<std::size_t>(source.end() - &field);
+            if (field.owned_ && replace && original_[*replace].owned_ && original_[*replace].value_size_ == field.value_size_) {
+                auto& edit = push_edit(remaining_tail);
+                edit.reuse_name_ = name;
+                edit.reuse_value_ = field.value();
+                edit.index_ = *replace;
+                edit.reuse_known_bit_ = bit;
+                edit.reuse_storage_ = true;
+                edit.reuse_append_ = bit == detail::response_header_set_cookie;
+                continue;
+            }
+
+            http_response_header prepared = field;
+            prepared.append_ = append_flag;
+            prepared.block_owned_ = false;
+            std::unique_ptr<const char[]> guard;
+            if (field.owned_) {
+                prepared = copy_response_field_descriptor(field);
+                prepared.append_ = append_flag;
+                guard.reset(prepared.bytes_);
+            }
+            auto& edit = push_edit(remaining_tail);
+            edit.prepared_ = prepared;
+            edit.index_ = replace.value_or(original_.size());
+            if (!replace) {
+                ++additions_;
+            }
+            (void)guard.release();
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return edit_count_ == 0 && removed_ == 0;
+    }
+
+    void reserve() {
+        if (empty()) {
+            return;
+        }
+        owner_.reserve(original_.size() - removed_ + additions_);
+    }
+
+    void commit() noexcept {
+        if (empty()) {
+            return;
+        }
+        const auto append_index = original_.size();
+        if (edit_count_ != additions_) {
+            for (std::size_t i = 0; i < edit_count_; ++i) {
+                auto& edit = edit_at(i);
+                if (edit.index_ == append_index) {
+                    continue;
+                }
+                auto& current = owner_.data()[edit.index_];
+                if (edit.reuse_storage_) {
+                    auto* const dst = const_cast<char*>(current.bytes_);
+                    std::memcpy(dst, edit.reuse_name_.data(), edit.reuse_name_.size());
+                    if (!edit.reuse_value_.empty()) {
+                        std::memcpy(dst + edit.reuse_name_.size(), edit.reuse_value_.data(), edit.reuse_value_.size());
+                    }
+                    current.name_size_ = static_cast<std::uint32_t>(edit.reuse_name_.size());
+                    current.value_size_ = static_cast<std::uint32_t>(edit.reuse_value_.size());
+                    current.known_bit_ = edit.reuse_known_bit_;
+                    current.append_ = edit.reuse_append_;
+                } else {
+                    owner_.release_header(current);
+                    current = edit.prepared_;
+                    edit.prepared_.owned_ = false;
+                }
+            }
+        }
+        if (slots_.size() != 0) {
+            const auto marks = slots_.view();
+            auto* const first = owner_.data();
+            owner_.erase_headers_if(first, [first, marks](http_response_header& field) noexcept {
+                const auto& mark = marks[static_cast<std::size_t>(&field - first)];
+                field.append_ |= mark.plural_;
+                return mark.remove_;
+            });
+        }
+        for (std::size_t i = 0; additions_ != 0; ++i) {
+            auto& edit = edit_at(i);
+            if (edit.index_ == append_index) {
+                const auto index = owner_.size();
+                const auto& appended = owner_.append_prepared_header(edit.prepared_);
+                edit.prepared_.owned_ = false;
+                owner_.record_known_header_index(appended.known_bit_, index);
+                --additions_;
+            }
+        }
+        edit_count_ = 0;
+        removed_ = 0;
+    }
+
+private:
+    struct slot_mark final {
+        bool consumed_{false};
+        bool plural_{false};
+        bool remove_{false};
+    };
+
+    struct staged_edit final {
+        http_response_header prepared_{};
+        std::string_view reuse_name_{};
+        std::string_view reuse_value_{};
+        std::size_t index_{0};
+        std::uint32_t reuse_known_bit_{0};
+        bool reuse_storage_{false};
+        bool reuse_append_{false};
+    };
+
+    [[nodiscard]] std::span<slot_mark> ensure_slots() {
+        if (slots_.size() == 0 && !original_.empty()) {
+            slots_.reserve(original_.size());
+            for (std::size_t i = 0; i < original_.size(); ++i) {
+                slots_.append({});
+            }
+        }
+        return slots_.mutable_view();
+    }
+
+    void collapse_replaced_slot(std::size_t first, std::uint32_t known_bit, std::string_view key = {}) {
+        if (slots_.size() != 0) {
+            auto marks = slots_.mutable_view();
+            if (marks[first].remove_) {
+                marks[first].remove_ = false;
+                --removed_;
+            }
+        }
+        if (original_[first].append_) {
+            auto marks = ensure_slots();
+            for (auto i = first + 1; i < original_.size(); ++i) {
+                if (!marks[i].remove_ && detail::response_header_matches(original_[i], key, known_bit)) {
+                    marks[i].remove_ = true;
+                    ++removed_;
+                }
+            }
+        }
+    }
+
+    void stage_prepared_known(http_response_header prepared, std::optional<std::size_t> first) {
+        std::unique_ptr<const char[]> guard(prepared.owned_ && !prepared.block_owned_ ? prepared.bytes_ : nullptr);
+        if (first) {
+            collapse_replaced_slot(*first, prepared.known_bit_);
+        }
+        auto& edit = push_edit(0);
+        edit.prepared_ = prepared;
+        edit.index_ = first.value_or(original_.size());
+        if (!first) {
+            ++additions_;
+        }
+        (void)guard.release();
+    }
+
+    [[nodiscard]] staged_edit& edit_at(std::size_t index) noexcept {
+        return index < local_.size() ? local_[index] : overflow_[index - local_.size()];
+    }
+
+    [[nodiscard]] staged_edit& push_edit(std::size_t remaining_hint) {
+        if (edit_count_ >= local_.size()) {
+            const auto overflow_index = edit_count_ - local_.size();
+            if (overflow_index >= overflow_capacity_) {
+                const auto next_capacity = (std::max)({std::size_t{1}, remaining_hint, overflow_capacity_ * 2});
+                auto grown = std::make_unique<staged_edit[]>(next_capacity);
+                for (std::size_t i = 0; i < overflow_index; ++i) {
+                    grown[i] = overflow_[i];
+                }
+                overflow_ = std::move(grown);
+                overflow_capacity_ = next_capacity;
+            }
+        }
+        return edit_at(edit_count_++);
+    }
+
+    http_response_headers& owner_;
+    std::span<const http_response_header> original_;
+    detail::http_header_descriptor_storage<slot_mark> slots_;
+    std::array<staged_edit, inline_capacity> local_{};
+    std::unique_ptr<staged_edit[]> overflow_;
+    std::size_t overflow_capacity_{0};
+    std::size_t edit_count_{0};
+    std::size_t additions_{0};
+    std::size_t removed_{0};
+};
 
 http_response_headers http_response_headers::clone(std::size_t additional_headers) const {
     const auto existing = size();
     if (additional_headers > heap_.max_size() - existing) {
         throw std::length_error("HTTP response header table is too large");
     }
+    std::size_t bulk_bytes = 0;
+    std::size_t bulk_count = 0;
+    for (const auto& header_value : *this) {
+        if (header_value.owned_) {
+            const auto field_bytes = static_cast<std::size_t>(header_value.name_size_) + header_value.value_size_;
+            if (field_bytes == 0) {
+                continue;
+            }
+            if (field_bytes > (std::numeric_limits<std::size_t>::max)() - bulk_bytes) {
+                throw std::length_error("HTTP response header table is too large");
+            }
+            bulk_bytes += field_bytes;
+            ++bulk_count;
+        }
+    }
     http_response_headers copy;
     copy.reserve(existing + additional_headers);
+    std::unique_ptr<char[]> bulk;
+    char* cursor = nullptr;
+    if (bulk_bytes != 0) {
+        bulk = std::make_unique_for_overwrite<char[]>(bulk_bytes);
+        cursor = bulk.get();
+    }
     for (const auto& header_value : *this) {
         auto descriptor = header_value;
         if (descriptor.owned_) {
-            descriptor.bytes_ = copy_response_field_bytes(header_value).release();
+            const auto field_bytes = static_cast<std::size_t>(descriptor.name_size_) + descriptor.value_size_;
+            if (field_bytes != 0) {
+                std::memcpy(cursor, header_value.bytes_, field_bytes);
+                descriptor.bytes_ = cursor;
+                cursor += field_bytes;
+                descriptor.block_owned_ = true;
+            } else {
+                descriptor.bytes_ = nullptr;
+                descriptor.owned_ = false;
+                descriptor.block_owned_ = false;
+            }
         }
         (void)copy.append_prepared_header(descriptor);
     }
+    copy.bulk_ = std::move(bulk);
+    copy.bulk_live_count_ = bulk_count;
     copy.known_header_bits_ = known_header_bits_;
     if (known_header_bits_ != 0) {
         copy.known_header_indexes_ = known_header_indexes_;
@@ -708,6 +1042,46 @@ void http_response_headers::commit(http_response_headers&& staged) noexcept {
     std::construct_at(this, std::move(staged));
 }
 
+void http_response_headers::apply_content_encoding_headers(std::string_view content_encoding, std::optional<std::size_t> encoded_body_size) {
+    detail::validate_response_header_storage_size(std::string_view("Content-Encoding").size(), content_encoding.size());
+    // Coding-list parsing permits field-line OWS; publish normalized field
+    // content so the same response can be emitted by HTTP/1 and HTTP/2.
+    content_encoding = http_trim_ows(content_encoding);
+    detail::response_field_state fields;
+    if (detail::validate_response_field(detail::http_field_kind::content_encoding, content_encoding, fields) != detail::response_field_status::ok) {
+        throw std::invalid_argument("invalid HTTP Content-Encoding header");
+    }
+    // RFC 9110 §8.8.3: the coded representation is not byte-identical to the
+    // identity one, so a strong validator becomes weak. A value that is not an
+    // entity-tag cannot be weakened unambiguously and is dropped (nginx gzip
+    // filter, Pingora weaken_or_clear_etag).
+    const auto current_etag = detail::http_response_header_state_access::known_header_value(*this, detail::response_header_etag);
+    const bool etag_well_formed = is_valid_http_entity_tag(current_etag);
+    // Byte ranges of the identity representation do not address the coded
+    // one, and the framework never serves ranges of a body it encoded
+    // (RFC 9110 §14.3).
+    auto removed_bits = detail::response_header_accept_ranges;
+    if (!encoded_body_size) {
+        removed_bits |= detail::response_header_content_length;
+    }
+    if (!etag_well_formed) {
+        removed_bits |= detail::response_header_etag;
+    }
+
+    descriptor_stage update(*this);
+    update.mark_remove_known_headers(removed_bits);
+    update.stage_known("Content-Encoding", content_encoding, detail::response_header_content_encoding);
+    if (etag_well_formed && !detail::http_is_weak_etag(current_etag)) {
+        update.stage_weak_etag(current_etag);
+    }
+    std::array<char, max_decimal_size> length_digits;
+    if (encoded_body_size) {
+        update.stage_known("Content-Length", format_decimal(length_digits, *encoded_body_size), detail::response_header_content_length);
+    }
+    update.reserve();
+    update.commit();
+}
+
 void http_response_headers::transfer_from(const http_response_headers& source, http_response_header_transfer mode) {
     switch (mode) {
         case http_response_header_transfer::merge:
@@ -720,155 +1094,10 @@ void http_response_headers::transfer_from(const http_response_headers& source, h
     if (this == &source || source.empty()) {
         return;
     }
-
-    // A source contains either one replacement or only appended lines for
-    // each name, and at most one cookie per storage key. Resolve every edit
-    // against the original table, never against lines added by this transfer.
-    const auto original = std::span<const http_response_header>(data(), size());
-    detail::http_header_descriptor_storage<transfer_slot> slots;
-    const auto original_slots = [&] {
-        if (slots.size() == 0) {
-            slots.reserve(original.size());
-            for (std::size_t i = 0; i < original.size(); ++i) {
-                slots.append({});
-            }
-        }
-        return slots.mutable_view();
-    };
-    std::size_t removed = 0;
-    const bool assign_cookies = mode == http_response_header_transfer::assign && (source.known_header_bits_ & detail::response_header_set_cookie) != 0;
-    if (assign_cookies && (known_header_bits_ & detail::response_header_set_cookie) != 0) {
-        const auto marks = original_slots();
-        for (std::size_t i = 0; i < original.size(); ++i) {
-            if (original[i].known_bit_ == detail::response_header_set_cookie) {
-                marks[i].remove_ = true;
-                ++removed;
-            }
-        }
-    }
-
-    // Only changed fields need staging. Keep the first edits inline even
-    // when a large source has a short tail of unmatched occurrences.
-    std::array<transfer_line, inline_capacity> local;
-    std::unique_ptr<transfer_line[]> overflow;
-    const auto edit_at = [&](std::size_t index) noexcept -> transfer_line& {
-        return index < local.size() ? local[index] : overflow[index - local.size()];
-    };
-    std::size_t changes = 0;
-    std::size_t additions = 0;
-    for (const auto& field : source) {
-        const auto bit = field.known_bit_;
-        if (mode == http_response_header_transfer::assign && bit == detail::response_header_content_type) {
-            continue;
-        }
-        const auto name = field.name();
-        std::optional<std::size_t> replace;
-        if (bit == detail::response_header_set_cookie) {
-            if (!assign_cookies) {
-                if (const auto* match = find_set_cookie_header(field.value())) {
-                    replace = static_cast<std::size_t>(match - original.data());
-                } else if (const auto first = find_header_index(name, bit)) {
-                    original_slots()[*first].plural_ = true;
-                }
-            }
-        } else if (const auto first = find_header_index(name, bit)) {
-            if (field.append_) {
-                // Pair each occurrence with one original line. Equal values
-                // in later, newly appended lines cannot satisfy another one.
-                const auto marks = original_slots();
-                const auto limit = original[*first].append_ ? original.size() : *first + 1;
-                auto i = *first;
-                for (; i < limit; ++i) {
-                    if (!marks[i].consumed_ && original[i].value() == field.value() && detail::response_header_matches(original[i], name, bit)) {
-                        marks[i].consumed_ = true;
-                        break;
-                    }
-                }
-                if (i != limit) {
-                    continue;
-                }
-                marks[*first].plural_ = true;
-            } else if (mode == http_response_header_transfer::merge) {
-                continue;
-            } else {
-                replace = *first;
-                if (original[*first].append_) {
-                    const auto marks = original_slots();
-                    for (auto i = *first + 1; i < original.size(); ++i) {
-                        if (detail::response_header_matches(original[i], name, bit)) {
-                            marks[i].remove_ = true;
-                            ++removed;
-                        }
-                    }
-                }
-            }
-        }
-        if (changes == local.size()) {
-            overflow = std::make_unique_for_overwrite<transfer_line[]>(static_cast<std::size_t>(source.end() - &field));
-        }
-        auto& edit = edit_at(changes++);
-        edit.source_ = &field;
-        edit.index_ = replace.value_or(original.size());
-        if (!replace) {
-            ++additions;
-        }
-        // Matching names have equal lengths. An equal-sized owned assignment
-        // needs only a nonthrowing copy, deferred until the entire batch fits.
-        if (field.owned_ && !(replace && original[*replace].owned_ && original[*replace].value_size_ == field.value_size_)) {
-            edit.bytes_ = copy_response_field_bytes(field);
-        }
-    }
-    if (changes == 0) {
-        return;
-    }
-
-    // Reserve last: a successful spill invalidates original and its iterators.
-    // Replacements use original indices, so finish them before compacting.
-    const auto append_index = original.size();
-    reserve(append_index - removed + additions);
-    const auto take = [](transfer_line& edit) noexcept {
-        auto field = *edit.source_;
-        field.append_ |= field.known_bit_ == detail::response_header_set_cookie;
-        if (field.owned_) {
-            field.bytes_ = edit.bytes_.release();
-        }
-        return field;
-    };
-    if (changes != additions) {
-        for (std::size_t i = 0; i < changes; ++i) {
-            auto& edit = edit_at(i);
-            if (edit.index_ == append_index) {
-                continue;
-            }
-            auto& current = data()[edit.index_];
-            const auto& source_field = *edit.source_;
-            if (source_field.owned_ && !edit.bytes_) {
-                std::memcpy(const_cast<char*>(current.bytes_), source_field.bytes_, source_field.name().size() + source_field.value().size());
-                current.append_ = current.known_bit_ == detail::response_header_set_cookie;
-            } else {
-                release_header(current);
-                current = take(edit);
-            }
-        }
-    }
-    if (slots.size() != 0) {
-        const auto marks = slots.view();
-        auto* const first = data();
-        erase_headers_if(first, [first, marks](http_response_header& field) noexcept {
-            const auto& mark = marks[static_cast<std::size_t>(&field - first)];
-            field.append_ |= mark.plural_;
-            return mark.remove_;
-        });
-    }
-    for (std::size_t i = 0; additions != 0; ++i) {
-        auto& edit = edit_at(i);
-        if (edit.index_ == append_index) {
-            const auto index = size();
-            const auto& appended = append_prepared_header(take(edit));
-            record_known_header_index(appended.known_bit_, index);
-            --additions;
-        }
-    }
+    descriptor_stage stage(*this);
+    stage.stage_transfer(source, mode);
+    stage.reserve();
+    stage.commit();
 }
 
 void http_response_headers::record_known_header_index(std::uint32_t known_bit, std::size_t index) noexcept {

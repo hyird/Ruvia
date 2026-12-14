@@ -94,7 +94,8 @@ public:
                 return false;
             }
             // Only the winner reads the hook; it can then move the target unlocked.
-            failure_observed_ = delivery == failure_delivery::rethrown || (delivery == failure_delivery::notify_hook && hooks_.failure_);
+            failure_hook_claimed_ = delivery == failure_delivery::notify_hook;
+            failure_observed_ = delivery == failure_delivery::rethrown || (failure_hook_claimed_ && hooks_.failure_);
             failure_ = failure;
         }
         // Publish the cause before stopping another member wakes a group phase
@@ -171,9 +172,26 @@ public:
     }
 
     [[nodiscard]] std::exception_ptr retire_owner() noexcept {
-        const std::lock_guard lock(mutex_);
-        owner_retired_ = true;
-        return failure_observed_ ? nullptr : std::exchange(failure_, nullptr);
+        std::shared_ptr<detail::event_loop_state> retired_loop;
+        std::exception_ptr unobserved_failure;
+        bool retire_failure_hook = false;
+        {
+            const std::lock_guard lock(mutex_);
+            owner_retired_ = true;
+            retired_loop = std::move(loop_);
+            retire_failure_hook = !failure_hook_claimed_;
+            unobserved_failure = failure_observed_ ? nullptr : std::exchange(failure_, nullptr);
+        }
+        hooks_.startup_ = nullptr;
+        hooks_.serve_ = nullptr;
+        hooks_.stop_admission_ = nullptr;
+        hooks_.finalize_ = nullptr;
+        hooks_.shutdown_ = nullptr;
+        if (retire_failure_hook) {
+            hooks_.failure_ = nullptr;
+        }
+        retired_loop.reset();
+        return unobserved_failure;
     }
 
     [[nodiscard]] worker_runtime_state state() const noexcept {
@@ -362,6 +380,10 @@ public:
     }
 
     void request_stop() noexcept {
+        if (const auto current = state_.load(std::memory_order_acquire);
+            (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) && !dispatcher_->accepting()) {
+            return;
+        }
         const auto self = shared_from_this();
         bool dispatch = false;
         {
@@ -369,10 +391,10 @@ public:
             const auto current = state();
             dispatch = current == worker_runtime_state::ready || current == worker_runtime_state::running;
             if (dispatch) {
-                state_.store(worker_runtime_state::stopping, std::memory_order_release);
                 // Stop notifications can query the barriers synchronously,
                 // even when another caller closes the dispatcher first.
                 abort_pending_phases_locked();
+                state_.store(worker_runtime_state::stopping, std::memory_order_release);
                 stop_dispatching_ = true;
                 stop_dispatch_thread_ = std::this_thread::get_id();
             }
@@ -638,6 +660,7 @@ public:
     detail::runtime_thread thread_;
     std::exception_ptr failure_;
     bool failure_observed_{};
+    bool failure_hook_claimed_{};
     bool owner_retired_{};
     phase_type ready_{phase_type::pending};
     phase_type serving_{phase_type::pending};

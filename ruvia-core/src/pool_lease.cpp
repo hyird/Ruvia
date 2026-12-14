@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "indexed_waiter_directory.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
@@ -42,7 +43,7 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
     intrusive_waiter_fifo<pool_lease_acquire_operation> waiters_;
-    std::uint64_t next_waiter_id_{0};
+    detail::indexed_waiter_directory<pool_lease_acquire_operation*> cancel_directory_;
     bool finished_{false};
 
     [[nodiscard]] bool hand_off(std::size_t index) noexcept {
@@ -85,11 +86,8 @@ struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_t
     }
 
     void dispatch(std::uint64_t waiter_id) noexcept {
-        for (auto* waiter = waiters_.front(); waiter != nullptr; waiter = waiter->next_) {
-            if (waiter->waiter_id_ == waiter_id) {
-                waiter->on_end(wait_status::cancelled);
-                return;
-            }
+        if (auto* waiter = cancel_directory_.find(waiter_id)) {
+            waiter->on_end(wait_status::cancelled);
         }
     }
 };
@@ -198,6 +196,7 @@ void pool_lease_acquire_operation::cancel_registrations() noexcept {
     bounds_.cancel_deadline();
     if (waiter_id_ != 0) {
         stop_registration_.reset();
+        (void)owner_->waiter_state_->cancel_directory_.erase(waiter_id_);
         waiter_id_ = 0;
     }
 }
@@ -295,10 +294,12 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
     if (!armed) {
         resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
     } else if (bounds_.token().stoppable()) {
-        if (++waiter_state.next_waiter_id_ == 0) {
-            ++waiter_state.next_waiter_id_;
+        try {
+            waiter_id_ = waiter_state.cancel_directory_.insert(this);
+        } catch (...) {
+            cancel_registrations();
+            throw;
         }
-        waiter_id_ = waiter_state.next_waiter_id_;
         // Unregistration joins this callback. Only the shared queue and id
         // may escape it; on the worker the linked waiter is already known.
         auto cancel = [this]() noexcept {

@@ -71,6 +71,10 @@ void validate_redis_session_ttl(std::chrono::seconds ttl) {
     }
 }
 
+[[nodiscard]] bool has_operation_overrides(const operation_options& options) noexcept {
+    return options.timeout_.has_value() || options.stop_token_.has_state();
+}
+
 [[nodiscard]] task<std::optional<std::string>> make_empty_session_payload() {
     co_return std::nullopt;
 }
@@ -87,7 +91,10 @@ public:
             return make_empty_session_payload();
         }
         const session_key key(key_prefix_, session_id);
-        return redis_.with_options(std::move(options)).get(key.view());
+        if (has_operation_overrides(options)) {
+            return redis_.with_options(std::move(options)).get(key.view());
+        }
+        return redis_.get(key.view());
     }
 
     task<bool> save(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
@@ -103,7 +110,10 @@ public:
             redis_set_options set_opts;
             set_opts.condition_ = redis_set_condition::if_absent;
             set_opts.expiration_ = redis_set_expiration::expires_after(ttl);
-            return redis_.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
+            if (has_operation_overrides(options)) {
+                return redis_.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
+            }
+            return redis_.set(key.view(), payload, std::move(set_opts));
         }();
         const auto result_value = co_await std::move(set_task);
         co_return result_value.applied();
@@ -122,7 +132,10 @@ public:
             const auto ttl_text = format_decimal(ttl_buffer, static_cast<std::uint64_t>(ttl.count()));
             const std::array<std::string_view, 2> keys{old_key.view(), new_key.view()};
             const std::array<std::string_view, 2> args{payload, ttl_text};
-            return redis_.with_options(std::move(options)).eval_script(rotation_script, keys, args);
+            if (has_operation_overrides(options)) {
+                return redis_.with_options(std::move(options)).eval_script(rotation_script, keys, args);
+            }
+            return redis_.eval_script(rotation_script, keys, args);
         }();
         const auto result_value = co_await std::move(eval_task);
         if (result_value.is_error()) {
@@ -140,7 +153,10 @@ public:
         }
         auto del_task = [&] {
             const session_key key(key_prefix_, session_id);
-            return redis_.with_options(std::move(options)).del(key.view());
+            if (has_operation_overrides(options)) {
+                return redis_.with_options(std::move(options)).del(key.view());
+            }
+            return redis_.del(key.view());
         }();
         co_return (co_await std::move(del_task)) > 0;
     }

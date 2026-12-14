@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include "duplex_byte_lane.h"
 #include "http_client_pool.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/byte_view.h"
@@ -36,8 +37,7 @@ public:
         inbound_(tunnel.inbound_),
         input_reservation_(inbound_),
         payload_reservation_(inbound_),
-        read_scope_(worker_),
-        output_scope_(worker_) {
+        lane_(worker_) {
         if (tunnel.client_ != nullptr) {
             memory_pin_.emplace(http_client_response(tunnel.client_));
         }
@@ -58,7 +58,8 @@ public:
     }
     [[nodiscard]] operation_lane_lease claim_lane(bool output) {
         require();
-        return acquire_operation_lane(output ? output_active_ : read_active_, "capsule stream operation is already active");
+        constexpr const char* message = "capsule stream operation is already active";
+        return output ? lane_.claim_write(message) : lane_.claim_read(message);
     }
     void retain() noexcept {
         ++references_;
@@ -104,15 +105,12 @@ public:
         native_input_ = false;
     }
     void close() noexcept {
-        if (!worker_.is_current()) {
-            std::terminate();
-        }
-        if (read_active_ || output_active_) {
+        lane_.require_current_worker();
+        if (lane_.any_active()) {
             std::terminate();
         }
         closed_ = true;
-        read_scope_.close();
-        output_scope_.close();
+        lane_.scope().close();
         inbound_discard(payload_, payload_reservation_);
         payload_reservation_.release();
         clear_input();
@@ -136,7 +134,7 @@ public:
             throw std::runtime_error("invalid or oversized capsule stream");
         }
         if (decoder_.state() == codec_state::finished) {
-            receive_ended_ = true;
+            lane_.mark_receive_ended();
         }
         return result_value.holds<http_capsule_boundary>();
     }
@@ -224,14 +222,9 @@ public:
     std::string payload_;
     inbound_buffer_reservation payload_reservation_{};
     std::uint64_t type_{};
-    bool receive_ended_{};
-    bool send_ended_{};
     bool closed_{};
-    bool read_active_{};
-    bool output_active_{};
     std::size_t references_{1};
-    ::ruvia::operation_scope read_scope_;
-    ::ruvia::operation_scope output_scope_;
+    duplex_byte_lane lane_;
 };
 class capsule_state_pin final {
 public:
@@ -398,14 +391,14 @@ task<std::optional<http_capsule>> http_capsule_stream::read(operation_options op
         throw std::logic_error("capsule stream is empty");
     }
     state_->require();
-    return state_->read_scope_.attach(read_owned(detail::capsule_state_pin(*state_), std::move(operation)));
+    return state_->lane_.attach(read_owned(detail::capsule_state_pin(*state_), std::move(operation)));
 }
 task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsule_state_pin pin, operation_options operation) {
     auto& state_value = pin.state();
     state_value.throw_if_stopped_before_start(operation, "capsule read");
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
-    if (state_value.receive_ended_) {
+    if (state_value.lane_.receive_ended()) {
         co_return std::nullopt;
     }
     try {
@@ -420,7 +413,7 @@ task<std::optional<http_capsule>> http_capsule_stream::read_owned(detail::capsul
                 state_value.payload_reservation_.clear();
                 co_return http_capsule(state_value, state_value.type_, std::move(payload_value));
             }
-            if (state_value.receive_ended_) {
+            if (state_value.lane_.receive_ended()) {
                 co_return std::nullopt;
             }
         }
@@ -436,9 +429,7 @@ task<void> http_capsule_stream::write(std::uint64_t type, outbound_bytes payload
         throw std::logic_error("capsule stream is empty");
     }
     state_->require();
-    if (state_->send_ended_) {
-        throw std::logic_error("capsule sending direction is closed");
-    }
+    state_->lane_.require_send_open("capsule sending direction is closed");
     std::array<std::byte, 16> header{};
     const auto encoded = encode_http_capsule_header(header, type, payload_value.size());
     if (!encoded || payload_value.size() > state_->config_.max_capsule_bytes_) {
@@ -453,9 +444,7 @@ namespace {
     state_value.throw_if_stopped_before_start(input.operation_, "capsule write");
     const ruvia::operation_steps steps(std::move(input.operation_));
     detail::running_capsule_operation running(state_value, true);
-    if (state_value.send_ended_) {
-        throw std::logic_error("capsule sending direction is closed");
-    }
+    state_value.lane_.require_send_open("capsule sending direction is closed");
     try {
         if (input.datagram_) {
             if (co_await state_value.send_datagram(input.bytes_, steps)) {
@@ -489,9 +478,9 @@ namespace {
     auto& state_value = pin.state();
     state_value.throw_if_stopped_before_start(finish_operation, "capsule finish");
     detail::running_capsule_operation running(state_value, true);
-    if (!state_value.send_ended_) {
+    if (!state_value.lane_.send_ended()) {
         co_await state_value.finish_output(std::move(finish_operation));
-        state_value.send_ended_ = true;
+        state_value.lane_.mark_send_ended();
     }
 }
 
@@ -502,14 +491,14 @@ task<void> http_capsule_stream::write_frame(std::string_view prefix, outbound_by
     if (!prefix.empty()) {
         bytes_value.insert(0, prefix);
     }
-    return state_->output_scope_.attach(write_capsule_frame(detail::capsule_write_input{detail::capsule_state_pin(*state_), std::move(bytes_value), datagram, std::move(operation)}));
+    return state_->lane_.attach(write_capsule_frame(detail::capsule_write_input{detail::capsule_state_pin(*state_), std::move(bytes_value), datagram, std::move(operation)}));
 }
 task<void> http_capsule_stream::finish(operation_options operation) & {
     if (!state_) {
         throw std::logic_error("capsule stream is empty");
     }
     state_->require();
-    return state_->output_scope_.attach(finish_capsule_stream(detail::capsule_state_pin(*state_), std::move(operation)));
+    return state_->lane_.attach(finish_capsule_stream(detail::capsule_state_pin(*state_), std::move(operation)));
 }
 
 http_datagram_stream::http_datagram_stream(http_capsule_stream&& stream, http_datagram_mode mode) :
@@ -532,7 +521,7 @@ task<std::optional<http_datagram>> http_datagram_stream::read(operation_options 
         throw std::logic_error("HTTP Datagram stream is empty");
     }
     stream_.state_->require();
-    return stream_.state_->read_scope_.attach(read_owned(detail::capsule_state_pin(*stream_.state_), mode_, std::move(operation)));
+    return stream_.state_->lane_.attach(read_owned(detail::capsule_state_pin(*stream_.state_), mode_, std::move(operation)));
 }
 task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation) {
     auto& state_value = pin.state();
@@ -541,7 +530,7 @@ task<std::optional<http_datagram>> http_datagram_stream::read_owned(detail::caps
     detail::running_capsule_operation running(state_value, false);
     try {
         for (;;) {
-            if (state_value.receive_ended_) {
+            if (state_value.lane_.receive_ended()) {
                 co_return std::nullopt;
             }
             bool fin{};
@@ -599,9 +588,7 @@ task<void> http_datagram_stream::write(outbound_bytes payload_value, operation_o
     }
     auto& state_value = *stream_.state_;
     state_value.require();
-    if (state_value.send_ended_) {
-        throw std::logic_error("HTTP Datagram sending direction is closed");
-    }
+    state_value.lane_.require_send_open("HTTP Datagram sending direction is closed");
     const bool udp = mode_ == http_datagram_mode::connect_udp;
     const auto context_bytes = udp ? std::size_t{1} : std::size_t{0};
     if (context_bytes > state_value.config_.max_capsule_bytes_ || payload_value.size() > state_value.config_.max_capsule_bytes_ - context_bytes) {

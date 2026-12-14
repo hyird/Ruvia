@@ -212,15 +212,16 @@ private:
 struct root_task_void_result final {};
 
 template <typename t_type>
-class root_task_state final : private worker_completion_node {
+class root_result_state {
 public:
-    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept :
+    root_result_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) noexcept :
         completion_(std::move(worker_value), std::move(loop_value)) {}
 
-    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value, task<t_type>&& task_value, root_task_retirement&& lease_value) noexcept :
-        retirement_lease_(std::move(lease_value)),
-        completion_(std::move(worker_value), std::move(loop_value)),
-        task_(std::move(task_value)) {}
+    root_result_state(const root_result_state&) = delete;
+    root_result_state& operator=(const root_result_state&) = delete;
+    root_result_state(root_result_state&&) = delete;
+    root_result_state& operator=(root_result_state&&) = delete;
+    ~root_result_state() = default;
 
     // The type-independent completion protocol; only the result is typed here.
     [[nodiscard]] root_task_completion& completion() noexcept {
@@ -231,26 +232,20 @@ public:
     }
 
     template <typename value_type>
-        requires std::same_as<std::remove_cvref_t<value_type>, std::remove_cv_t<t_type>>
+        requires(!std::is_void_v<t_type> && std::same_as<std::remove_cvref_t<value_type>, std::remove_cv_t<t_type>>)
     void stage_value(value_type&& value) {
         value_.emplace(std::forward<value_type>(value));
     }
 
-    void start(std::shared_ptr<root_task_state> self) noexcept {
-        try {
-            task_->prepare_direct_start();
-            task_->set_completion(this, &root_task_state::on_complete);
-            self_pin_ = std::move(self);
-            task_->start();
-        } catch (...) {
-            const auto lease = std::move(retirement_lease_);
-            self_pin_.reset();
-            task_.reset();
-            completion_.complete_failure(std::current_exception());
-        }
+    void complete_success() noexcept
+        requires std::is_void_v<t_type>
+    {
+        (void)completion_.publish_completion();
     }
 
-    void abandon_unstarted() noexcept;
+    void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
+        completion_.complete_failure(std::move(failure), report_failure);
+    }
 
     t_type take_value() {
         auto failure = completion_.take_failure();
@@ -271,6 +266,49 @@ public:
             return std::move(*value_);
         }
     }
+
+protected:
+    void discard_staged_value() noexcept {
+        if constexpr (!std::is_void_v<t_type>) {
+            value_.reset();
+        }
+    }
+
+private:
+    root_task_completion completion_;
+    [[no_unique_address]] std::conditional_t<std::is_void_v<t_type>, root_task_void_result, std::optional<t_type>> value_;
+};
+
+[[nodiscard]] inline std::shared_ptr<root_result_state<void>> make_root_void_result(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) {
+    return std::make_shared<root_result_state<void>>(std::move(worker_value), std::move(loop_value));
+}
+
+template <typename t_type>
+class root_task_state final : public root_result_state<t_type>, private worker_completion_node {
+public:
+    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) noexcept :
+        root_result_state<t_type>(std::move(worker_value), std::move(loop_value)) {}
+
+    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value, task<t_type>&& task_value, root_task_retirement&& lease_value) noexcept :
+        root_result_state<t_type>(std::move(worker_value), std::move(loop_value)),
+        retirement_lease_(std::move(lease_value)),
+        task_(std::move(task_value)) {}
+
+    void start(std::shared_ptr<root_task_state> self) noexcept {
+        try {
+            task_->prepare_direct_start();
+            task_->set_completion(this, &root_task_state::on_complete);
+            self_pin_ = std::move(self);
+            task_->start();
+        } catch (...) {
+            const auto lease = std::move(retirement_lease_);
+            self_pin_.reset();
+            task_.reset();
+            this->completion().complete_failure(std::current_exception());
+        }
+    }
+
+    void abandon_unstarted() noexcept;
 
     template <typename callback_type>
         requires std::is_void_v<t_type>
@@ -317,7 +355,7 @@ public:
 private:
     static void on_complete(void* raw) noexcept {
         auto* state = static_cast<root_task_state*>(raw);
-        const worker_ref bound_worker = state->completion_.worker();
+        const worker_ref bound_worker = state->completion().worker();
         state->run_ = &root_task_state::run_completion;
         bound_worker.enqueue_completion_or_terminate(*state);
     }
@@ -338,28 +376,24 @@ private:
         task_->prepare_direct_completion();
         auto& promise = task_->coroutine().promise();
         if (auto failure = promise.take_failure()) {
-            completion_.stage_failure(std::move(failure));
+            this->completion().stage_failure(std::move(failure));
         } else if constexpr (!std::is_void_v<t_type>) {
             try {
-                stage_value(promise.take_value());
+                this->stage_value(promise.take_value());
             } catch (...) {
-                completion_.stage_failure(std::current_exception());
+                this->completion().stage_failure(std::current_exception());
             }
         }
         task_->finish_direct_completion();
         task_.reset();
-        if (!completion_.publish_completion()) {
-            if constexpr (!std::is_void_v<t_type>) {
-                // An abandoned result is still ours to destroy. Its destructor
-                // may schedule cleanup, so keep the retirement lease until it returns.
-                value_.reset();
-            }
+        if (!this->completion().publish_completion()) {
+            // An abandoned result is still ours to destroy. Its destructor
+            // may schedule cleanup, so keep the retirement lease until it returns.
+            this->discard_staged_value();
         }
     }
 
     root_task_retirement retirement_lease_;
-    root_task_completion completion_;
-    [[no_unique_address]] std::conditional_t<std::is_void_v<t_type>, root_task_void_result, std::optional<t_type>> value_;
     std::optional<task<t_type>> task_;
     std::shared_ptr<root_task_state> self_pin_;
 };
@@ -435,7 +469,7 @@ public:
     void take_value() const&& = delete;
 
 private:
-    explicit root_task(std::shared_ptr<detail::root_task_state<t_type>> state_value) noexcept :
+    explicit root_task(std::shared_ptr<detail::root_result_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
 
     [[nodiscard]] static task<t_type> await_impl(root_task owner, worker_ref caller, operation_options options) {
@@ -474,7 +508,7 @@ private:
         }
         auto state_value = state_;
         struct retire_state final {
-            explicit retire_state(std::shared_ptr<detail::root_task_state<t_type>>& state, const std::shared_ptr<detail::root_task_state<t_type>>& expected) noexcept :
+            explicit retire_state(std::shared_ptr<detail::root_result_state<t_type>>& state, const std::shared_ptr<detail::root_result_state<t_type>>& expected) noexcept :
                 state_(state),
                 expected_(expected) {}
             retire_state(const retire_state&) = delete;
@@ -484,13 +518,13 @@ private:
                     state_.reset();
                 }
             }
-            std::shared_ptr<detail::root_task_state<t_type>>& state_;
-            const std::shared_ptr<detail::root_task_state<t_type>>& expected_;
+            std::shared_ptr<detail::root_result_state<t_type>>& state_;
+            const std::shared_ptr<detail::root_result_state<t_type>>& expected_;
         } retire{state_, state_value};
         return state_value->take_value();
     }
 
-    [[nodiscard]] const detail::root_task_state<t_type>& require_state() const {
+    [[nodiscard]] const detail::root_result_state<t_type>& require_state() const {
         if (!state_) {
             throw std::logic_error("root task has no state");
         }
@@ -503,7 +537,7 @@ private:
         }
     }
 
-    std::shared_ptr<detail::root_task_state<t_type>> state_;
+    std::shared_ptr<detail::root_result_state<t_type>> state_;
     friend struct detail::root_task_access;
 };
 
@@ -512,8 +546,13 @@ namespace detail {
 // launch's state into its public handle.
 struct root_task_access final {
     template <typename t_type>
-    [[nodiscard]] static root_task<t_type> make(std::shared_ptr<root_task_state<t_type>> state) noexcept {
+    [[nodiscard]] static root_task<t_type> make(std::shared_ptr<root_result_state<t_type>> state) noexcept {
         return root_task<t_type>(std::move(state));
+    }
+
+    template <typename t_type>
+    [[nodiscard]] static root_task<t_type> make(std::shared_ptr<root_task_state<t_type>> state) noexcept {
+        return root_task<t_type>(std::shared_ptr<root_result_state<t_type>>(std::move(state)));
     }
 };
 
@@ -559,7 +598,7 @@ inline void root_task_state<t_type>::abandon_unstarted() noexcept {
     } catch (...) {
         failure = std::current_exception();
     }
-    completion_.complete_failure(std::move(failure));
+    this->completion().complete_failure(std::move(failure));
 }
 
 // drain() destroys remaining queue closures without invoking them when

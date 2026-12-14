@@ -464,32 +464,51 @@ enum class multiplexed_body_store_status : std::uint8_t {
 class multiplexed_request_body_queue final {
 public:
     explicit multiplexed_request_body_queue(inbound_buffer_account* inbound = nullptr) noexcept :
-        queued_reservation_(inbound),
-        active_reservation_(inbound) {}
+        queued_(inbound),
+        active_(inbound) {}
 
     // Never too_large: the total limit belongs to the stream. Credit moves in
     // only after the append succeeded; otherwise it stays with the caller,
     // whose token returns it.
     [[nodiscard]] multiplexed_body_store_status enqueue_bounded(std::string_view bytes, http_received_data_credit&& credit, std::size_t backlog_limit) {
-        const auto queued_bytes = queued_chunk_.size();
-        if (queued_bytes > backlog_limit || bytes.size() > backlog_limit - queued_bytes) {
+        const auto current_bytes = queued_.size();
+        if (current_bytes > backlog_limit || bytes.size() > backlog_limit - current_bytes) {
             return multiplexed_body_store_status::backlog_overflow;
         }
         if (bytes.empty()) {
+            queued_.merge_credit(std::move(credit));
             return multiplexed_body_store_status::stored;
         }
         try {
-            inbound_append(queued_chunk_, queued_reservation_, bytes);
+            queued_.append(bytes);
         } catch (const inbound_buffer_limit_error&) {
             return multiplexed_body_store_status::buffer_limit;
         }
-        if (credit.valid()) {
-            if (queued_credit_.has_value()) {
-                queued_credit_->merge(std::move(credit));
-            } else {
-                queued_credit_.emplace(std::move(credit));
-            }
+        queued_.merge_credit(std::move(credit));
+        return multiplexed_body_store_status::stored;
+    }
+
+    // Adopts an already-owned byte vector without copying when the queue is
+    // empty and its heap capacity fits the inbound buffer budget.
+    [[nodiscard]] multiplexed_body_store_status enqueue_bounded(std::vector<std::byte>&& owned_bytes, http_received_data_credit&& credit, std::size_t backlog_limit) {
+        if (!queued_.empty()) {
+            return enqueue_bounded(as_chars(byte_view(owned_bytes)), std::move(credit), backlog_limit);
         }
+        if (owned_bytes.size() > backlog_limit) {
+            return multiplexed_body_store_status::backlog_overflow;
+        }
+        if (owned_bytes.empty()) {
+            queued_.merge_credit(std::move(credit));
+            return multiplexed_body_store_status::stored;
+        }
+        queued_.discard_bytes();
+        try {
+            queued_.reservation_.resize_to(owned_bytes.capacity());
+        } catch (const inbound_buffer_limit_error&) {
+            return multiplexed_body_store_status::buffer_limit;
+        }
+        queued_.storage_.emplace<std::vector<std::byte>>(std::move(owned_bytes));
+        queued_.merge_credit(std::move(credit));
         return multiplexed_body_store_status::stored;
     }
 
@@ -497,9 +516,9 @@ public:
     // retained capacity) and its credit return. True when credit returned, so
     // the caller can let the writer send it.
     bool release_active() noexcept {
-        inbound_clear_retaining_small(active_chunk_, active_reservation_);
-        const bool returned = active_credit_.has_value();
-        active_credit_.reset();
+        active_.clear_retaining_small();
+        const bool returned = active_.credit_.has_value();
+        active_.credit_.reset();
         return returned;
     }
 
@@ -518,17 +537,17 @@ public:
     // release_active(); it keeps its credit until then.
     [[nodiscard]] std::string_view pop() & {
         (void)release_active();
-        if (queued_chunk_.empty()) {
+        if (queued_.empty()) {
             return {};
         }
-        active_chunk_.swap(queued_chunk_);
-        active_reservation_.swap(queued_reservation_);
-        if (queued_credit_.has_value()) {
-            active_credit_.emplace(std::move(*queued_credit_));
-            queued_credit_.reset();
+        active_.storage_.swap(queued_.storage_);
+        active_.reservation_.swap(queued_.reservation_);
+        if (queued_.credit_.has_value()) {
+            active_.credit_.emplace(std::move(*queued_.credit_));
+            queued_.credit_.reset();
         }
-        inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
-        return std::string_view(active_chunk_);
+        queued_.clear_retaining_small();
+        return active_.view();
     }
     std::string_view pop() && = delete;
 
@@ -536,58 +555,59 @@ public:
     // view. Keep the bytes and their receive credit queued until it succeeds.
     template <typename wake_writer_type>
     [[nodiscard]] bool append_queued(http_io_buffer& buffer, inbound_buffer_reservation* reservation, wake_writer_type wake_writer) {
-        if (queued_chunk_.empty()) {
+        if (queued_.empty()) {
             return false;
         }
+        const auto bytes = queued_.view();
         if (reservation != nullptr) {
-            inbound_append_retiring(buffer, *reservation, queued_chunk_, queued_reservation_, [this](bool reclaim_source) noexcept {
+            inbound_append_retiring(buffer, *reservation, bytes, queued_.reservation_, [this](bool reclaim_source) noexcept {
                 if (reclaim_source) {
-                    inbound_discard(queued_chunk_, queued_reservation_);
+                    queued_.discard_bytes();
                 } else {
-                    inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+                    queued_.clear_retaining_small();
                 }
             });
         } else {
-            buffer.append(queued_chunk_);
-            inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+            buffer.append(bytes);
+            queued_.clear_retaining_small();
         }
-        if (queued_credit_) {
-            queued_credit_.reset();
+        if (queued_.credit_) {
+            queued_.credit_.reset();
             wake_writer();
         }
         return true;
     }
 
     [[nodiscard]] std::size_t queued_bytes() const noexcept {
-        return queued_chunk_.size();
+        return queued_.size();
     }
 
     // Moves queued bytes into `target`/`reservation` (zero-copy swap when
-    // `target` is empty on the same account; retiring append otherwise) and
-    // returns both active and queued receive credit.
+    // `target` is empty on the same account and queued storage is a string;
+    // retiring append otherwise) and returns both active and queued credit.
     template <typename wake_writer_type>
     [[nodiscard]] bool transfer_queued(std::string& target, inbound_buffer_reservation& reservation, wake_writer_type wake_writer) {
         if (release_active()) {
             wake_writer();
         }
-        if (queued_chunk_.empty()) {
+        if (queued_.empty()) {
             return false;
         }
-        if (target.empty() && reservation.account() == queued_reservation_.account()) {
-            target.swap(queued_chunk_);
-            reservation.swap(queued_reservation_);
-            inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+        if (auto* queued_text = std::get_if<std::string>(&queued_.storage_); queued_text != nullptr && target.empty() && reservation.account() == queued_.reservation_.account()) {
+            target.swap(*queued_text);
+            reservation.swap(queued_.reservation_);
+            queued_.clear_retaining_small();
         } else {
-            inbound_append_retiring(target, reservation, queued_chunk_, queued_reservation_, [this](bool reclaim_source) noexcept {
+            inbound_append_retiring(target, reservation, queued_.view(), queued_.reservation_, [this](bool reclaim_source) noexcept {
                 if (reclaim_source) {
-                    inbound_discard(queued_chunk_, queued_reservation_);
+                    queued_.discard_bytes();
                 } else {
-                    inbound_clear_retaining_small(queued_chunk_, queued_reservation_);
+                    queued_.clear_retaining_small();
                 }
             });
         }
-        if (queued_credit_) {
-            queued_credit_.reset();
+        if (queued_.credit_) {
+            queued_.credit_.reset();
             wake_writer();
         }
         return true;
@@ -595,11 +615,15 @@ public:
 
     // Every queued byte as storage the consumer owns from here on; its credit
     // returns now.
-    [[nodiscard]] std::string take_queued() noexcept {
+    [[nodiscard]] std::string take_queued() {
         std::string taken;
-        taken.swap(queued_chunk_);
-        queued_reservation_.clear();
-        queued_credit_.reset();
+        if (auto* text = std::get_if<std::string>(&queued_.storage_)) {
+            taken.swap(*text);
+        } else {
+            taken.assign(queued_.view());
+        }
+        queued_.discard_bytes();
+        queued_.credit_.reset();
         return taken;
     }
 
@@ -607,28 +631,91 @@ public:
     // active chunk stays: the reader's last view borrows it until its next
     // read starts (body_reader::read).
     void discard_unread() noexcept {
-        inbound_discard(queued_chunk_, queued_reservation_);
-        queued_credit_.reset();
-        active_credit_.reset();
+        queued_.discard_bytes();
+        queued_.credit_.reset();
+        active_.credit_.reset();
     }
 
     // No consumer is left.
     bool discard() noexcept {
-        const bool returned = queued_credit_.has_value() || active_credit_.has_value();
+        const bool returned = queued_.credit_.has_value() || active_.credit_.has_value();
         discard_unread();
-        inbound_discard(active_chunk_, active_reservation_);
+        active_.discard_bytes();
         return returned;
     }
 
 private:
-    // The byte storage is destroyed before its credits, so return-window side
-    // effects cannot outlive the copied data they account for.
-    std::optional<http_received_data_credit> queued_credit_;
-    std::optional<http_received_data_credit> active_credit_;
-    std::string queued_chunk_;
-    inbound_buffer_reservation queued_reservation_;
-    std::string active_chunk_;
-    inbound_buffer_reservation active_reservation_;
+    struct charged_chunk final {
+        explicit charged_chunk(inbound_buffer_account* inbound = nullptr) noexcept :
+            reservation_(inbound) {}
+
+        [[nodiscard]] bool empty() const noexcept {
+            return size() == 0;
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            if (const auto* text = std::get_if<std::string>(&storage_)) {
+                return text->size();
+            }
+            return std::get<std::vector<std::byte>>(storage_).size();
+        }
+
+        [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+            if (const auto* text = std::get_if<std::string>(&storage_)) {
+                return *text;
+            }
+            return as_chars(byte_view(std::get<std::vector<std::byte>>(storage_)));
+        }
+        std::string_view view() const&& = delete;
+
+        void append(std::string_view bytes) {
+            if (auto* text = std::get_if<std::string>(&storage_)) {
+                inbound_append(*text, reservation_, bytes);
+                return;
+            }
+            inbound_append_bytes(std::get<std::vector<std::byte>>(storage_), reservation_, as_bytes(bytes));
+        }
+
+        void merge_credit(http_received_data_credit&& incoming) {
+            if (!incoming.valid()) {
+                return;
+            }
+            if (credit_.has_value()) {
+                credit_->merge(std::move(incoming));
+            } else {
+                credit_.emplace(std::move(incoming));
+            }
+        }
+
+        void clear_retaining_small() noexcept {
+            if (auto* text = std::get_if<std::string>(&storage_)) {
+                inbound_clear_retaining_small(*text, reservation_);
+                return;
+            }
+            auto& raw = std::get<std::vector<std::byte>>(storage_);
+            raw.clear();
+            if (raw.capacity() > http_retained_string_bytes) {
+                storage_.emplace<std::string>();
+                reservation_.clear();
+            } else {
+                reservation_.shrink_to(raw.capacity());
+            }
+        }
+
+        void discard_bytes() noexcept {
+            storage_.emplace<std::string>();
+            reservation_.clear();
+        }
+
+        // Credit is declared first so byte storage and its reservation are
+        // destroyed before return-window side effects run.
+        std::optional<http_received_data_credit> credit_{};
+        inbound_buffer_reservation reservation_{};
+        std::variant<std::string, std::vector<std::byte>> storage_{std::in_place_type<std::string>};
+    };
+
+    charged_chunk queued_;
+    charged_chunk active_;
     bool ended_{false};
 };
 
@@ -733,6 +820,18 @@ public:
             return status;
         }
         remaining_body_bytes_ -= data.size();
+        return multiplexed_body_store_status::stored;
+    }
+
+    [[nodiscard]] multiplexed_body_store_status store_body(std::vector<std::byte>&& owned_data, http_received_data_credit&& credit, std::size_t backlog_limit) {
+        const auto byte_count = owned_data.size();
+        if (byte_count > remaining_body_bytes_) {
+            return multiplexed_body_store_status::too_large;
+        }
+        if (const auto status = body_queue_.enqueue_bounded(std::move(owned_data), std::move(credit), backlog_limit); status != multiplexed_body_store_status::stored) {
+            return status;
+        }
+        remaining_body_bytes_ -= byte_count;
         return multiplexed_body_store_status::stored;
     }
 
@@ -1355,13 +1454,20 @@ template <typename notify_type>
 //   cancel_stream() noexcept: resets a stream that cannot report the failure;
 //   wake_writer() noexcept: lets the writer send returned credit.
 template <typename cancel_type, typename wake_writer_type>
-void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stream, std::string_view bytes, http_received_data_credit&& chunk_credit, std::size_t backlog_limit, cancel_type&& cancel_stream, wake_writer_type&& wake_writer) {
+void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stream, http_stream_data_event& event, std::size_t backlog_limit, cancel_type&& cancel_stream, wake_writer_type&& wake_writer) {
     auto status = multiplexed_body_store_status::stored;
     {
         // Credit the stream does not keep returns here, before the writer is
         // woken for it.
-        auto credit = std::move(chunk_credit);
-        status = stream.store_body(bytes, std::move(credit), backlog_limit);
+        if (stream.body_queue().queued_bytes() == 0 && event.owns_bytes()) {
+            auto owned = std::move(event).take_bytes();
+            auto credit = std::move(event).take_credit();
+            status = stream.store_body(std::move(owned), std::move(credit), backlog_limit);
+        } else {
+            const auto bytes = event.text();
+            auto credit = std::move(event).take_credit();
+            status = stream.store_body(bytes, std::move(credit), backlog_limit);
+        }
     }
     if (status != multiplexed_body_store_status::stored) {
         stream.discard_unread_body();
@@ -1387,11 +1493,18 @@ void store_multiplexed_request_body_chunk(multiplexed_request_stream_state& stre
 // budget overflow, so `cancel_stream() noexcept` resets the stream as
 // cancelled rather than truncating the byte stream.
 template <typename cancel_type>
-void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, std::string_view bytes, http_received_data_credit&& chunk_credit, std::size_t backlog_limit, cancel_type&& cancel_stream) {
+void store_multiplexed_tunnel_bytes(multiplexed_request_stream_state& stream, http_stream_data_event& event, std::size_t backlog_limit, cancel_type&& cancel_stream) {
     auto status = multiplexed_body_store_status::stored;
     {
-        auto credit = std::move(chunk_credit);
-        status = stream.body_queue().enqueue_bounded(bytes, std::move(credit), backlog_limit);
+        if (stream.body_queue().queued_bytes() == 0 && event.owns_bytes()) {
+            auto owned = std::move(event).take_bytes();
+            auto credit = std::move(event).take_credit();
+            status = stream.body_queue().enqueue_bounded(std::move(owned), std::move(credit), backlog_limit);
+        } else {
+            const auto bytes = event.text();
+            auto credit = std::move(event).take_credit();
+            status = stream.body_queue().enqueue_bounded(bytes, std::move(credit), backlog_limit);
+        }
     }
     if (status != multiplexed_body_store_status::stored) {
         stream.discard_unread_body();
@@ -1599,7 +1712,7 @@ template <typename adapter_type>
 
 // Shared synchronous fast path for HTTP/2 and HTTP/3 buffered response writers.
 template <typename adapter_type>
-[[nodiscard]] bool try_write_multiplexed_prepared_sync(adapter_type adapter, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
+[[nodiscard]] bool try_write_multiplexed_prepared_sync(adapter_type adapter, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
     if (adapter.stream_ended()) {
         return true;
     }
@@ -1615,12 +1728,12 @@ template <typename adapter_type>
         adapter.on_bodyless_committed();
         return true;
     }
-    return adapter.try_write_memory_body_sync(response.body(), remaining_body);
+    return adapter.try_write_memory_body_sync(response, remaining_body);
 }
 
 // Shared asynchronous buffered/file response writer for HTTP/2 and HTTP/3.
 template <typename adapter_type>
-[[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_buffered_response(adapter_type adapter, multiplexed_file_read_limiter& file_reads, const response_file_io& file_io, const http_response& response, http_buffered_response_write_plan write_plan) {
+[[nodiscard]] task<multiplexed_buffered_response_write_result> write_multiplexed_buffered_response(adapter_type adapter, multiplexed_file_read_limiter& file_reads, const response_file_io& file_io, http_response& response, http_buffered_response_write_plan write_plan) {
     if (adapter.stream_ended()) {
         co_return multiplexed_buffered_response_write_result{};
     }
@@ -1644,7 +1757,7 @@ template <typename adapter_type>
     if (source) {
         co_return co_await write_multiplexed_file_body(std::move(adapter), file_reads, *source, committed_status);
     }
-    co_await adapter.write_memory_body(response.body());
+    co_await adapter.write_memory_body(response);
     co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
 }
 
@@ -1660,17 +1773,16 @@ template <typename adapter_type>
     using tunnel_transport_type = typename adapter_type::tunnel_transport_type;
 
     const auto& resolution = stream.resolution();
-    auto admission = admit_http_request(
+    http_response_tail tail(request, request_start);
+    auto request_services = admission_services;
+    tail.bind_services(request_services);
+    const auto admission = tail.admit(
         {
-            .request_ = request,
             .resolution_ = resolution,
-            .coding_ = http_response_coding_selection_for(request),
             .expectation_ = &expectation_plan,
-            .start_ = request_start,
             .reject_unsafe_early_data_ = adapter.reject_replay_unsafe_early_request(),
         },
-        admission_policy, admission_services);
-    const auto& request_services = admission.services();
+        admission_policy, request_services);
     const auto* resolved = admission.resolved();
 
     std::optional<body_reader_binding<body_reader_type>> body_reader_storage;
@@ -1691,15 +1803,15 @@ template <typename adapter_type>
     bool body_failure_handled = false;
     if (const auto& body_failure = stream.body_failure(); body_failure.has_value() && admission.endpoint() != http_request_endpoint::rejection && admission.endpoint() != http_request_endpoint::too_early) {
         body_failure_handled = true;
-        response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, admission.tail());
+        response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, tail);
     } else {
         switch (admission.endpoint()) {
             case http_request_endpoint::rejection:
-                admission.tail().disable_response_coding();
+                tail.disable_response_coding();
                 response = co_await respond_http_request_rejection(routes, request, *admission.rejection(), request_services);
                 break;
             case http_request_endpoint::too_early:
-                admission.tail().disable_response_coding();
+                tail.disable_response_coding();
                 // Replay rejection bypasses application and error handlers alike.
                 response.status(http_status::too_early);
                 response.static_body(static_text{"Replay-unsafe request requires a completed handshake"});
@@ -1710,21 +1822,21 @@ template <typename adapter_type>
                     adapter.reset_stream(false);
                     co_return;
                 }
-                auto commit = [&adapter, &admission](context& context_value, const http_response& head_response) {
+                auto commit = [&adapter, &tail](context& context_value, const http_response& head_response) {
                     adapter.submit_connect_head(head_response);
-                    return adapter.finish_upgrade_commit(head_response.status(), context_value, admission.tail());
+                    return adapter.finish_upgrade_commit(head_response.status(), context_value, tail);
                 };
-                auto commit_websocket = [&adapter, &request, &admission](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) -> websocket_upgrade_attempt<tunnel_transport_type> {
+                auto commit_websocket = [&adapter, &request, &tail](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) -> websocket_upgrade_attempt<tunnel_transport_type> {
                     const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
                     if (!validation) {
                         return tl::unexpected(reject_request_stream_websocket(context_value, validation.error()));
                     }
                     const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
-                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, admission.tail()), handshake.compression(), handshake.subprotocol());
+                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, tail), handshake.compression(), handshake.subprotocol());
                 };
                 std::optional<response_sink_type> refusal_sink;
-                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *admission.tail().coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, admission.tail().cors(options));
-                auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.tunnel_kind(), admission.tail(), commit, commit_websocket);
+                adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, tail.cors(options));
+                auto buffered = co_await execute_multiplexed_tunnel_endpoint<tunnel_transport_type>(*refusal_sink, routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, admission.tunnel_kind(), tail, commit, commit_websocket);
                 if (!buffered) {
                     co_return;
                 }
@@ -1735,16 +1847,16 @@ template <typename adapter_type>
                 const auto& endpoint = *resolved->route().endpoint().websocket();
                 const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
                 if (!validation) {
-                    response = co_await respond_websocket_handshake_failure(routes, request, validation.error(), request_services, admission.tail());
+                    response = co_await respond_websocket_handshake_failure(routes, request, validation.error(), request_services, tail);
                     break;
                 }
                 if (!adapter.can_accept_websocket()) {
                     adapter.reset_stream(false);
                     co_return;
                 }
-                auto commit = [&adapter, &request, &validation, &endpoint, &admission](context& context_value, std::span<const http_header_view> headers) {
+                auto commit = [&adapter, &request, &validation, &endpoint, &tail](context& context_value, std::span<const http_header_view> headers) {
                     const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
-                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, admission.tail()), handshake.compression(), handshake.subprotocol());
+                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, tail), handshake.compression(), handshake.subprotocol());
                 };
                 auto buffered = co_await execute_websocket_upgrade_session<tunnel_transport_type>(routes, request, *resolved, dispatch_services, options, scanner_entry, inbound_buffers, std::string_view{}, commit);
                 if (!buffered) {
@@ -1756,11 +1868,11 @@ template <typename adapter_type>
             case http_request_endpoint::response_stream: {
                 adapter.prepare_response_stream_dispatch();
                 std::optional<response_sink_type> sink_value;
-                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *admission.tail().coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, admission.tail().cors(options));
+                adapter.emplace_response_sink(sink_value, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, tail.cors(options));
                 auto result_value = co_await dispatch_response_stream_with(*sink_value, routes, request, *resolved, dispatch_services, [&adapter]() noexcept {
                     return adapter.stream_aborted();
                 });
-                if (complete_multiplexed_response_stream_dispatch(result_value, stream.body_failure().has_value(), options, remote_address, admission.tail(), response, body_failure_handled, reset_dispatch_stream)) {
+                if (complete_multiplexed_response_stream_dispatch(result_value, stream.body_failure().has_value(), options, remote_address, tail, response, body_failure_handled, reset_dispatch_stream)) {
                     co_return;
                 }
                 break;
@@ -1776,8 +1888,8 @@ template <typename adapter_type>
     }
 
     multiplexed_sync_finish_state sync_finish;
-    if (!try_finish_multiplexed_buffered_response_sync(adapter.stream_id(), stream.body_failure(), response, request_services, options, admission.tail(), adapter.writer(), reset_dispatch_stream, sync_finish)) {
-        co_await finish_multiplexed_buffered_response(adapter.stream_id(), stream.body_failure(), body_failure_handled, response, request, routes, request_services, options, remote_address, admission.tail(), adapter.writer(), reset_dispatch_stream, std::move(sync_finish));
+    if (!try_finish_multiplexed_buffered_response_sync(adapter.stream_id(), stream.body_failure(), response, request_services, options, tail, adapter.writer(), reset_dispatch_stream, sync_finish)) {
+        co_await finish_multiplexed_buffered_response(adapter.stream_id(), stream.body_failure(), body_failure_handled, response, request, routes, request_services, options, remote_address, tail, adapter.writer(), reset_dispatch_stream, std::move(sync_finish));
     }
 }
 

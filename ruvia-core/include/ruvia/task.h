@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -57,12 +58,11 @@ public:
         expired,
     };
 
-    scoped_task_node() noexcept = default;
     scoped_task_node(void* coroutine_address, const worker_ref& worker) noexcept;
 
     ~scoped_task_node() {
         const auto phase = phase_.load(std::memory_order_relaxed);
-        if (scope_ != nullptr || phase == scope_phase::running || phase == scope_phase::retiring) [[unlikely]] {
+        if (scope_ != nullptr || phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::retiring) [[unlikely]] {
             terminate_contract_violation();
         }
     }
@@ -82,7 +82,8 @@ public:
     }
 
     [[nodiscard]] bool started() const noexcept {
-        return started_;
+        const auto phase = phase_.load(std::memory_order_acquire);
+        return phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::complete;
     }
 
     [[nodiscard]] bool forbids_owner_move() const noexcept {
@@ -90,13 +91,7 @@ public:
         return phase == scope_phase::running || phase == scope_phase::retiring;
     }
 
-    void mark_started() noexcept {
-        if (started_ || phase_.load(std::memory_order_relaxed) != scope_phase::cold) [[unlikely]] {
-            terminate_contract_violation();
-        }
-        phase_.store(scope_phase::running, std::memory_order_relaxed);
-        started_ = true;
-    }
+    void mark_started() noexcept;
 
     [[noreturn]] static RUVIA_DETAIL_NOINLINE void terminate_contract_violation() noexcept;
     void check_start_worker(const worker_ref* destination = nullptr) const;
@@ -115,8 +110,7 @@ private:
     }
     void dec_ref() noexcept;
     void destroy_coroutine_frame() noexcept;
-    // Publish detachment before scope cleanup can reenter or retire the owner.
-    void leave_scope(scope_phase retired_phase) noexcept;
+    void retire_cold_owner() noexcept;
 
     void* coroutine_address_{nullptr};
     // Snapshot the endpoint without extending its lifetime past scope retirement.
@@ -126,7 +120,6 @@ private:
     scoped_task_node* next_{nullptr};
     // Foreign takeover checks may only observe the phase and weak endpoint.
     std::atomic<scope_phase> phase_{scope_phase::cold};
-    bool started_{false};
     std::atomic<std::uint8_t> refs_{1};
 };
 static_assert(alignof(scoped_task_node) >= 2);
@@ -139,10 +132,46 @@ struct task_scope_completion_node final : worker_completion_node {
     std::uintptr_t task_raw_{0};
 };
 
-struct empty_task_scope_completion final {};
+void complete_task_scope_child(task_scope_completion_node& node) noexcept;
+
+struct task_completion_callback final {
+    void* state_{nullptr};
+    void (*completion_)(void*) noexcept {nullptr};
+};
+
+enum class task_delivery_kind : std::uint8_t {
+    none,
+    continuation,
+    callback,
+    scope_child,
+};
+
+template <bool allow_scope_spawn>
+union task_delivery_storage {
+    constexpr task_delivery_storage() noexcept :
+        empty_(0) {}
+
+    std::uint8_t empty_;
+    std::coroutine_handle<> continuation_;
+    task_completion_callback callback_;
+};
+
+template <>
+union task_delivery_storage<true> {
+    constexpr task_delivery_storage() noexcept :
+        empty_(0) {}
+
+    std::uint8_t empty_;
+    std::coroutine_handle<> continuation_;
+    task_completion_callback callback_;
+    task_scope_completion_node scope_completion_;
+};
+
+static_assert(std::is_trivially_destructible_v<task_delivery_storage<false>>);
+static_assert(std::is_trivially_destructible_v<task_delivery_storage<true>>);
 
 // The frame is linear: cold frames may be discarded, started frames must finish.
-// Both promise signatures compose this exact control state; it never moves.
+// A started task uses at most one delivery mechanism, stored in a single union.
 template <bool allow_scope_spawn>
 class task_frame_control final {
 public:
@@ -163,43 +192,69 @@ public:
         started_ = true;
     }
 
-    [[nodiscard]] task_scope_completion_node& scope_completion() noexcept
-        requires(allow_scope_spawn)
-    {
-        return scope_completion_;
-    }
-
     void set_continuation(std::coroutine_handle<> continuation) noexcept {
-        continuation_ = continuation;
+        if (kind_ != task_delivery_kind::none) [[unlikely]] {
+            scoped_task_node::terminate_contract_violation();
+        }
+        ::new (static_cast<void*>(&storage_.continuation_)) std::coroutine_handle<>(continuation);
+        kind_ = task_delivery_kind::continuation;
     }
 
     void set_completion(void* state_value, void (*completion)(void*) noexcept) noexcept {
-        completion_state_ = state_value;
-        completion_ = completion;
+        if (kind_ != task_delivery_kind::none) [[unlikely]] {
+            scoped_task_node::terminate_contract_violation();
+        }
+        ::new (static_cast<void*>(&storage_.callback_)) task_completion_callback{state_value, completion};
+        kind_ = task_delivery_kind::callback;
     }
 
-    [[nodiscard]] std::coroutine_handle<> finish() const noexcept {
+    void arm_scope_completion(task_scope* scope, std::uintptr_t task_raw, void (*run)(worker_completion_node*) noexcept) noexcept
+        requires(allow_scope_spawn)
+    {
+        if (kind_ != task_delivery_kind::none) [[unlikely]] {
+            scoped_task_node::terminate_contract_violation();
+        }
+        auto* const node = ::new (static_cast<void*>(&storage_.scope_completion_)) task_scope_completion_node{};
+        node->next_ = nullptr;
+        node->run_ = run;
+        node->scope_ = scope;
+        node->task_raw_ = task_raw;
+        kind_ = task_delivery_kind::scope_child;
+    }
+
+    [[nodiscard]] std::coroutine_handle<> finish() noexcept {
         // Completion can destroy the containing coroutine frame. Snapshot every
         // input and never access this control again after invoking the callback.
-        const auto completion = completion_;
-        if (completion != nullptr) {
-            const auto state_value = completion_state_;
-            completion(state_value);
-            return std::noop_coroutine();
+        switch (kind_) {
+            case task_delivery_kind::none:
+                return std::noop_coroutine();
+            case task_delivery_kind::continuation:
+                return storage_.continuation_;
+            case task_delivery_kind::callback: {
+                const auto callback = storage_.callback_;
+                if (callback.completion_ != nullptr) {
+                    callback.completion_(callback.state_);
+                }
+                return std::noop_coroutine();
+            }
+            case task_delivery_kind::scope_child:
+                if constexpr (allow_scope_spawn) {
+                    complete_task_scope_child(storage_.scope_completion_);
+                } else {
+                    scoped_task_node::terminate_contract_violation();
+                }
+                return std::noop_coroutine();
         }
-        return continuation_;
+        return std::noop_coroutine();
     }
 
 private:
-    using scope_completion_storage_type = std::conditional_t<allow_scope_spawn, task_scope_completion_node, empty_task_scope_completion>;
-
-    std::coroutine_handle<> continuation_{std::noop_coroutine()};
-    void* completion_state_{nullptr};
-    void (*completion_)(void*) noexcept {nullptr};
+    task_delivery_storage<allow_scope_spawn> storage_{};
+    task_delivery_kind kind_{task_delivery_kind::none};
     bool started_{false};
-    [[no_unique_address]] scope_completion_storage_type scope_completion_{};
 };
-static_assert(sizeof(task_frame_control<false>) == 4 * sizeof(void*));
+static_assert(sizeof(task_frame_control<false>) == 3 * sizeof(void*));
+static_assert(sizeof(task_frame_control<true>) == 5 * sizeof(void*));
 
 struct task_final_awaiter final {
     [[nodiscard]] bool await_ready() const noexcept {

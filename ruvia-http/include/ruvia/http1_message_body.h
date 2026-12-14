@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
@@ -67,6 +68,56 @@ using http1_body_decode_failure = decode_failure<http1_body_decode_error>;
 // the trailer section of a chunked body (reported once, before the end), the
 // end of the body, or a failure.
 using http1_body_decode_result = decode_step<decode_need_input, decode_output, http1_body_trailers, decode_complete, http1_body_decode_failure>;
+
+namespace detail {
+
+// Internal pull/commit HTTP/1 chunk framing cursor: exposes the available
+// payload window of the active chunk without advancing past uncommitted
+// payload bytes or the trailing CRLF delimiter until commit_payload() is
+// called with the exact byte count accepted by the consumer.
+class http1_chunk_cursor final {
+public:
+    using pull_step = std::variant<decode_need_input, decode_output, const http_field_block*, http1_chunk_decode_error>;
+
+    explicit http1_chunk_cursor(http1_chunked_body_decoder_options config = {}) noexcept;
+    ~http1_chunk_cursor();
+    http1_chunk_cursor(const http1_chunk_cursor&) = delete;
+    http1_chunk_cursor& operator=(const http1_chunk_cursor&) = delete;
+
+    [[nodiscard]] std::size_t begin_step(std::string_view available);
+    [[nodiscard]] pull_step pull(std::string_view available RUVIA_LIFETIMEBOUND, std::size_t& cursor) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] std::optional<http1_chunk_decode_error> commit_payload(std::string_view available, std::size_t& cursor, std::size_t consumed_payload_bytes) noexcept;
+
+    [[nodiscard]] bool has_remaining_payload() const noexcept {
+        return remaining_ != 0;
+    }
+    [[nodiscard]] http_field_block extract_trailers() & noexcept;
+    void retire_trailers() noexcept;
+    void reset() noexcept;
+
+private:
+    enum class progress : std::uint8_t {
+        size_line,
+        body,
+        delimiter,
+        trailers,
+        complete,
+    };
+
+    protocol_byte_limit body_limit_;
+    http1_trailer_obs_fold obs_fold_;
+    std::variant<progress, http1_chunk_decode_error> state_{progress::size_line};
+    std::size_t size_line_search_offset_{0};
+    std::size_t trailer_search_offset_{0};
+    std::size_t remaining_{0};
+    std::size_t decoded_bytes_{0};
+    std::size_t framing_overhead_bytes_{0};
+    std::size_t unreported_bytes_{0};
+    http1_trailer_message trailer_message_;
+    http_field_block trailers_;
+};
+
+}  // namespace detail
 
 // What differs between the two roles that receive an HTTP/1 message body.
 struct http1_body_decoder_options final {
@@ -161,8 +212,6 @@ private:
     [[nodiscard]] http1_body_decode_result step_known_length(std::string_view available, std::size_t max_output_bytes, bool eof);
     [[nodiscard]] http1_body_decode_result step_close_delimited(std::string_view available, std::span<char> scratch, std::size_t max_output_bytes, bool eof);
     [[nodiscard]] http1_body_decode_result step_chunked(std::string_view available, std::span<char> scratch, std::size_t max_output_bytes, bool eof);
-    [[nodiscard]] std::optional<http1_body_decode_result> drain_pending_chunk(std::string_view available, std::size_t& consumed, std::span<char> scratch, bool eof);
-    void consume_pending_delimiter(std::string_view available, std::size_t& consumed) noexcept;
     [[nodiscard]] http1_body_decode_result need_input_or_incomplete(std::size_t consumed, bool eof) noexcept;
     [[nodiscard]] http1_body_decode_result emit_transfer_output(std::size_t consumed, std::string_view bytes) noexcept;
     [[nodiscard]] http1_body_decode_result complete(std::size_t consumed) noexcept;
@@ -173,18 +222,11 @@ private:
     http1_message_framing framing_;
     http1_body_decoder_options config_;
     std::optional<http_transfer_coding_stack_decoder> transfer_;
-    std::optional<http1_chunked_body_decoder> chunked_;
+    std::optional<detail::http1_chunk_cursor> chunked_;
     codec_state state_{codec_state::active};
     // Meaningful only while state_ is failed.
     http1_body_decode_error error_{http1_body_decode_error::invalid_framing};
     std::uint64_t remaining_{0};
-    // The chunk parser advances through a whole body view. These counters let
-    // the caller retain its unconsumed wire suffix without storing a borrowed view.
-    std::size_t pending_body_bytes_{0};
-    std::size_t pending_delimiter_bytes_{0};
-    // Wire bytes consumed by framing or transfer decoding before an unreported
-    // trailer allocation failure. Retry at this offset without replaying them.
-    std::size_t chunk_retry_prefix_{0};
     bool discard_content_{false};
     bool eof_{false};
     chunked_phase_type chunked_phase_{chunked_phase_type::reading};

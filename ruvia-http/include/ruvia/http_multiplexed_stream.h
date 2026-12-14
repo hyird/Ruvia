@@ -43,6 +43,10 @@
 //   streams and, after local finish_drain(), nghttp3_conn_is_drained2()).
 namespace ruvia {
 
+class http2_connection;
+class http3_connection;
+class http_stream_message_end_event;
+
 using http_stream_id = std::uint64_t;
 
 // HTTP/3 error codes (RFC 9114 §8.1), the QPACK codes (RFC 9204 §6) and
@@ -220,6 +224,76 @@ struct http_stream_event_access final {
     [[nodiscard]] static event_type make(argument_types&&... arguments) {
         return event_type(std::forward<argument_types>(arguments)...);
     }
+    [[nodiscard]] static const http_field_section_budget& trailer_budget(const http_stream_message_end_event& event) noexcept;
+};
+
+class http_multiplex_progress_tracker final {
+public:
+    static constexpr std::size_t inline_capacity = 32;
+
+    constexpr void clear() noexcept {
+        size_ = 0;
+        wake_all_ = false;
+    }
+
+    constexpr void mark_wake_all() noexcept {
+        size_ = 0;
+        wake_all_ = true;
+    }
+
+    constexpr void mark_stream(http_stream_id stream_id) noexcept {
+        if (wake_all_) {
+            return;
+        }
+        for (std::size_t index = 0; index < size_; ++index) {
+            if (streams_[index] == stream_id) {
+                return;
+            }
+        }
+        if (size_ < inline_capacity) {
+            streams_[size_++] = stream_id;
+        } else {
+            mark_wake_all();
+        }
+    }
+
+    [[nodiscard]] constexpr bool wake_all() const noexcept {
+        return wake_all_;
+    }
+
+    [[nodiscard]] constexpr std::span<const http_stream_id> dirty_streams() const& noexcept RUVIA_LIFETIMEBOUND {
+        return wake_all_ ? std::span<const http_stream_id>{} : std::span<const http_stream_id>(streams_.data(), size_);
+    }
+    std::span<const http_stream_id> dirty_streams() const&& = delete;
+
+private:
+    std::array<http_stream_id, inline_capacity> streams_{};
+    std::size_t size_{0};
+    bool wake_all_{false};
+};
+
+struct http_multiplex_progress_view final {
+    std::span<const http_stream_id> dirty_streams_{};
+    bool wake_all_{false};
+};
+
+struct http_multiplex_progress_access final {
+    [[nodiscard]] static http_multiplex_progress_view peek(const http2_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
+    [[nodiscard]] static http_multiplex_progress_view peek(const http3_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
+    [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http2_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
+        return peek(connection).dirty_streams_;
+    }
+    [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http3_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
+        return peek(connection).dirty_streams_;
+    }
+    [[nodiscard]] static bool wake_all(const http2_connection& connection) noexcept {
+        return peek(connection).wake_all_;
+    }
+    [[nodiscard]] static bool wake_all(const http3_connection& connection) noexcept {
+        return peek(connection).wake_all_;
+    }
+    static void clear(http2_connection& connection) noexcept;
+    static void clear(http3_connection& connection) noexcept;
 };
 
 struct http_stream_request_head_access;
@@ -392,7 +466,9 @@ private:
     bool has_host_{false};
     bool has_path_{false};
     bool has_protocol_{false};
+    http_known_method known_method_{http_known_method::unknown};
     bool has_cookie_{false};
+    bool synthesize_host_{false};
     bool standard_connect_{false};
     bool early_data_{false};
 };
@@ -600,14 +676,20 @@ public:
 
 private:
     friend struct detail::http_stream_event_access;
-    http_stream_message_end_event(http_stream_id stream_id, http_field_block trailers, http_message_content_semantics content_semantics) noexcept :
+    http_stream_message_end_event(http_stream_id stream_id, http_field_block trailers, http_message_content_semantics content_semantics, http_field_section_budget trailer_budget = http_trailer_section_budget()) noexcept :
         stream_id_(stream_id),
         trailers_(std::move(trailers)),
+        trailer_budget_(trailer_budget),
         content_semantics_(content_semantics) {}
     http_stream_id stream_id_;
     http_field_block trailers_;
+    http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     http_message_content_semantics content_semantics_;
 };
+
+inline const http_field_section_budget& detail::http_stream_event_access::trailer_budget(const http_stream_message_end_event& event) noexcept {
+    return event.trailer_budget_;
+}
 
 // Peer ended the receive direction of a CONNECT tunnel cleanly (FIN/END_STREAM).
 class http_stream_tunnel_end_event final {

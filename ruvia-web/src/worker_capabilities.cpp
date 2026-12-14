@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <asio/execution_context.hpp>
+
 #include "context_services.h"
 #include "http_client_pool.h"
 #include "route_table.h"
@@ -28,6 +30,53 @@
 #include "worker_state.h"
 
 namespace ruvia::detail {
+
+class worker_retained_io_service final : public asio::execution_context::service {
+public:
+    static inline asio::execution_context::id id{};
+
+    explicit worker_retained_io_service(asio::execution_context& owner) noexcept :
+        asio::execution_context::service(owner) {}
+
+    void shutdown() override {
+        owner_ = nullptr;
+        worker_id_ = 0;
+        token_ = {};
+    }
+
+    void publish(const worker_capabilities* owner, const worker_ref& worker, retained_io_token token) noexcept {
+        owner_ = owner;
+        worker_id_ = worker.id();
+        token_ = token;
+    }
+
+    void clear(const worker_capabilities* owner) noexcept {
+        if (owner_ == owner) {
+            owner_ = nullptr;
+            worker_id_ = 0;
+            token_ = {};
+        }
+    }
+
+    [[nodiscard]] retained_io_token token(const worker_ref& worker) const noexcept {
+        if (owner_ == nullptr || worker.id() != worker_id_) {
+            return {};
+        }
+        return token_;
+    }
+
+private:
+    const worker_capabilities* owner_{nullptr};
+    worker_id worker_id_{0};
+    retained_io_token token_{};
+};
+
+retained_io_token active_retained_io_token(asio::execution_context& context, const worker_ref& worker) noexcept {
+    if (!worker.valid() || !worker.is_current() || !asio::has_service<worker_retained_io_service>(context)) {
+        return {};
+    }
+    return asio::use_service<worker_retained_io_service>(context).token(worker);
+}
 
 namespace {
 
@@ -131,6 +180,7 @@ inline constexpr erased_capability_ops http_client_capability_ops{
 
 worker_capabilities::worker_capabilities(const event_loop& loop, worker_capability_definitions definitions, worker_capability_options options) :
     worker_(require_worker_capabilities_worker(loop.worker())),
+    io_(asio_context(loop)),
     options_(require_worker_capability_options(std::move(options))),
     http_client_services_(make_http_client_worker_services(options_.http_client_worker_)),
     extensions_(build_capability_extensions(loop, definitions, http_client_services_)),
@@ -151,6 +201,7 @@ worker_capabilities::worker_capabilities(const event_loop& loop, worker_capabili
 }
 
 worker_capabilities::~worker_capabilities() {
+    release_retained_io();
     if (worker_states_) {
         std::terminate();
     }
@@ -183,6 +234,32 @@ bool worker_capabilities::has_live_peer_dependencies() const noexcept {
     return ready_ && std::ranges::any_of(extension_slots(), [](const worker_capability_slot& slot) {
         return slot.peer_use_ == worker_capability_slot::peer_use::retained;
     });
+}
+
+void worker_capabilities::activate_retained_io() {
+    if (!has_live_peer_dependencies() || retained_io_) {
+        return;
+    }
+    auto& service = asio::use_service<worker_retained_io_service>(io_);
+    retained_io_lease lease(worker_);
+    if (!lease) {
+        return;
+    }
+    auto& active = retained_io_.emplace(std::move(lease));
+    retained_io_service_ = &service;
+    service.publish(this, worker_, active.token());
+}
+
+void worker_capabilities::release_retained_io() noexcept {
+    if (!retained_io_) {
+        return;
+    }
+    if (worker_.valid() && retained_io_service_ != nullptr) {
+        retained_io_service_->clear(this);
+    }
+    retained_io_service_ = nullptr;
+    auto retired = std::exchange(retained_io_, std::nullopt);
+    retired.reset();
 }
 
 void worker_capabilities::close_now() noexcept {

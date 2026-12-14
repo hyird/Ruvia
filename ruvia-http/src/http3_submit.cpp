@@ -47,22 +47,26 @@ int http3_connection::impl::acked_stream_data_callback(nghttp3_conn*, std::int64
         }
         auto& stream = *stream_ptr;
         auto& chunks = stream.body_;
+        const bool released = bytes != 0;
         while (bytes != 0 && !chunks.empty()) {
-            auto& chunk = chunks.front();
-            if (!chunk.provided_) {
+            if (!chunks.front_is_provided()) {
                 throw std::logic_error("nghttp3 acknowledged unprovided body data");
             }
+            auto& chunk = chunks.front_unacked();
             const auto remaining = chunk.bytes_.size() - chunk.acknowledged_;
             const auto consumed = static_cast<std::size_t>((std::min)(bytes, static_cast<std::uint64_t>(remaining)));
             chunk.acknowledged_ += consumed;
             stream.pending_bytes_ -= consumed;
             bytes -= consumed;
             if (chunk.acknowledged_ == chunk.bytes_.size()) {
-                chunks.pop_front();
+                chunks.advance_ack_cursor();
             }
         }
         if (bytes != 0) {
             throw std::logic_error("nghttp3 acknowledged excess body data");
+        }
+        if (released) {
+            self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         }
     });
 }
@@ -73,23 +77,15 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
         return NGHTTP3_ERR_WOULDBLOCK;
     }
     std::size_t count = 0;
-    bool all_provided = true;
-    stream.body_.for_each([&](body_chunk& chunk) noexcept {
-        if (chunk.provided_) {
-            return true;
-        }
-        if (count == vector_count) {
-            all_provided = false;
-            return false;
-        }
+    while (count < vector_count && stream.body_.has_unprovided()) {
+        auto& chunk = stream.body_.next_to_provide();
         vectors[count++] = {
             const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(chunk.bytes_.bytes().data())),
             chunk.bytes_.size(),
         };
-        chunk.provided_ = true;
-        return true;
-    });
-    stream.body_unprovided_ = !all_provided;
+        stream.body_.advance_provide_cursor();
+    }
+    const bool all_provided = !stream.body_.has_unprovided();
     if (stream.body_finished() && all_provided) {
         *flags |= NGHTTP3_DATA_FLAG_EOF;
         if (stream.send_phase_ == send_phase::trailers_ended) {
@@ -438,16 +434,15 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     if (result != 0) {
         stream->send_phase_ = previous_phase;
         if (moved) {
-            *owned_bytes = std::move(stream->body_.back().bytes_);
+            *owned_bytes = std::move(stream->body_.back_unprovided().bytes_);
         }
-        stream->body_.pop_back();
+        stream->body_.pop_unprovided_back();
         stream->pending_bytes_ -= accepted;
         impl_->throw_if_no_memory(result);
         (void)impl_->transport_status_from(result);
         return {.status_ = http_data_submit_status::closed};
     }
     impl_->throw_if_no_memory(result);
-    stream->body_unprovided_ = true;
     stream->local_content_.commit(accepted);
     return {.consumed_bytes_ = accepted, .status_ = complete ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
@@ -499,7 +494,7 @@ bool http3_connection::output_flushed(http_stream_id stream_id) const noexcept {
             return true;
         }
         const bool fin_pending = stream->send_phase_ == impl::send_phase::head_ended || stream->body_finished();
-        if (stream->body_unprovided_ || (fin_pending && !stream->progress_.fin_committed_)) {
+        if (stream->body_.has_unprovided() || (fin_pending && !stream->progress_.fin_committed_)) {
             return false;
         }
     }

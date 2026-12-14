@@ -293,4 +293,43 @@ std::optional<std::string_view> http_request_trailers::field(std::string_view na
     return find_first_http_header(fields_, name);
 }
 
+http_request_trailer_status detail::http_validated_trailers_access::adopt_validated(http_request_trailers& target, http_field_block&& fields, const http_field_section_budget& budget) {
+    const auto initial_budget = http_trailer_section_budget();
+    if (target.fields_.empty() && target.budget_.bytes() == initial_budget.bytes()) {
+        if (fields.empty()) {
+            fields.clear();
+        } else {
+            target.fields_ = std::move(fields);
+        }
+        target.budget_ = budget;
+        return http_request_trailer_status::accepted;
+    }
+
+    auto combined = target.budget_;
+    std::size_t retained_bytes = 0;
+    std::size_t retained_line_bytes = 0;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto field = fields[i];
+        if (!combined.add_field(field.name(), field.value())) {
+            return http_request_trailer_status::section_too_large;
+        }
+        const std::size_t field_bytes = field.name().size() + field.value().size();
+        retained_bytes += field_bytes;
+        retained_line_bytes += field_bytes + http_field_line_overhead;
+    }
+    const std::size_t section_delta = budget.bytes() > initial_budget.bytes() ? budget.bytes() - initial_budget.bytes() : 0;
+    if (section_delta > retained_line_bytes && !combined.add(section_delta - retained_line_bytes)) {
+        return http_request_trailer_status::section_too_large;
+    }
+    if (!fields.empty()) {
+        reserve_trailer_batch(target.fields_, fields.size(), retained_bytes);
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            target.fields_.append(fields[i]);
+        }
+        fields.clear();
+    }
+    target.budget_ = combined;
+    return http_request_trailer_status::accepted;
+}
+
 }  // namespace ruvia

@@ -85,6 +85,11 @@ struct http_request_access final {
         request.known_method_ = classify_http_method(method);
     }
 
+    static void set_method(http_request& request, std::string_view method, http_known_method known_method) noexcept {
+        request.method_ = method;
+        request.known_method_ = known_method;
+    }
+
     static void set_target(http_request& request, std::string_view target) noexcept {
         request.target_ = target;
     }

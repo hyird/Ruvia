@@ -61,15 +61,14 @@ struct one_shot_receiver_state {
 };
 
 template <one_shot_payload t_type>
-struct one_shot_state : one_shot_receiver_state {
+struct one_shot_state final : one_shot_receiver_state {
     using ready_storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
 
-    explicit one_shot_state(worker_ref target, bool retain_io = false) :
+    explicit one_shot_state(worker_ref target) :
         one_shot_receiver_state{[](one_shot_receiver_state& state) noexcept {
             static_cast<one_shot_state&>(state).close_receiver();
         }},
-        worker_(std::move(target)),
-        retain_io_(retain_io) {
+        worker_(std::move(target)) {
         if (!worker_.valid()) {
             throw std::invalid_argument("one-shot requires a valid worker");
         }
@@ -84,13 +83,8 @@ struct one_shot_state : one_shot_receiver_state {
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
     }
-    [[nodiscard]] bool retains_io() const noexcept {
-        return retain_io_;
-    }
-    // Under mutex_: a joined job that won the claim must still deliver its
-    // result during shutdown. This does not extend its original I/O timer.
     [[nodiscard]] bool accepts_completion() const noexcept {
-        return completion_required_ || retain_io_ || worker_.accepting();
+        return worker_.accepting();
     }
 
     [[nodiscard]] std::optional<one_shot_complete_status> completion_rejection() const noexcept {
@@ -155,10 +149,8 @@ struct one_shot_state : one_shot_receiver_state {
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
-    const bool retain_io_;
     std::mutex mutex_;
     one_shot_phase lifecycle_{one_shot_phase::pending};
-    bool completion_required_{false};
     // After publishing consumed/closed, the thread that claimed ready owns this
     // stable slot until its value has been moved or destroyed outside mutex_.
     [[no_unique_address]] std::optional<ready_storage_type> ready_value_;
@@ -170,7 +162,7 @@ void one_shot_state<t_type>::worker_stopping() noexcept {
     deferred_wake wake_waiter;
     {
         std::scoped_lock lock(mutex_);
-        if (completion_required_ || (lifecycle_ != one_shot_phase::pending && lifecycle_ != one_shot_phase::completing)) {
+        if (lifecycle_ != one_shot_phase::pending && lifecycle_ != one_shot_phase::completing) {
             return;
         }
         wake_waiter = stop_exchange();

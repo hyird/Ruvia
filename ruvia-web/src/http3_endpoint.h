@@ -4,12 +4,14 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,6 +31,7 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "http3_quic_driver.h"
+#include "indexed_stream_table.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_server.h"
 #include "ruvia/quic_connection_id.h"
@@ -101,24 +104,64 @@ class http3_endpoint;
 class windows_acceptor;
 #endif
 
-// One datagram handed to a worker that did not receive it. It owns its bytes
-// because it crosses threads.
+// Inline payload capacity covering standard <= 1500B Ethernet MTU QUIC packets
+// without per-packet heap allocation on cross-worker handoffs.
+inline constexpr std::size_t http3_inline_handoff_bytes = 1500;
+
+// One datagram handed to a worker that did not receive it. Typical <= 1500B
+// payloads stay in the slot's inline buffer; rare jumbo frames spill to
+// `overflow_` for the duration of the handoff and release on completion.
 struct http3_handoff_datagram final {
-    std::vector<std::byte> bytes_;
-    asio::ip::udp::endpoint remote_;
+    std::array<std::byte, http3_inline_handoff_bytes> inline_bytes_{};
+    std::vector<std::byte> overflow_{};
+    std::size_t size_{0};
+    asio::ip::udp::endpoint remote_{};
     std::uint32_t ecn_{0};
-    asio::ip::udp::endpoint local_;
-    std::uint32_t interface_index_{};
+    asio::ip::udp::endpoint local_{};
+    std::uint32_t interface_index_{0};
+
+    void assign_payload(std::span<const std::byte> source) {
+        size_ = source.size();
+        if (size_ == 0) {
+            return;
+        }
+        if (size_ <= inline_bytes_.size()) {
+            std::memcpy(inline_bytes_.data(), source.data(), size_);
+            return;
+        }
+        overflow_.assign(source.begin(), source.end());
+    }
+
+    void reset_payload() noexcept {
+        size_ = 0;
+        if (overflow_.capacity() != 0) {
+            std::vector<std::byte>{}.swap(overflow_);
+        }
+    }
+
+    [[nodiscard]] std::span<const std::byte> payload() const noexcept {
+        if (size_ <= inline_bytes_.size()) {
+            return std::span<const std::byte>(inline_bytes_.data(), size_);
+        }
+        return std::span<const std::byte>(overflow_.data(), size_);
+    }
 };
 
-// Slot identities outlive their worker-local endpoint. Another worker can
-// still own a connection issued under that slot's secret after this one has
-// released its last connection and socket.
-struct http3_endpoint_registration final {
-    http3_endpoint* endpoint_;
-    asio::ip::udp::endpoint local_;
+// Shared liveness accounting for one listener registration generation across
+// all workers. Retired registrations remain discoverable for cross-worker CID
+// authentication only until the generation's last endpoint, active session,
+// and in-flight handoff drain.
+struct http3_listener_generation final {
+    std::size_t listener_index_{0};
+    asio::ip::udp::endpoint bound_local_{};
     std::shared_ptr<const quic_endpoint_secret> secret_;
-    std::size_t listener_index_;
+    std::atomic<std::size_t> registered_endpoints_{0};
+    std::atomic<std::size_t> active_sessions_{0};
+    std::atomic<std::size_t> in_flight_handoffs_{0};
+
+    [[nodiscard]] bool drained() const noexcept {
+        return registered_endpoints_.load(std::memory_order_acquire) == 0 && active_sessions_.load(std::memory_order_acquire) == 0 && in_flight_handoffs_.load(std::memory_order_acquire) == 0;
+    }
 };
 
 // Datagrams in flight from one producer to one worker, product limit. A
@@ -188,13 +231,25 @@ public:
     void attach(std::size_t index, void* target, receive_type receive) noexcept;
     void detach(std::size_t index) noexcept;
 
+    struct retired_generation_entry final {
+        std::size_t listener_index_{0};
+        std::shared_ptr<const quic_endpoint_secret> secret_;
+        std::shared_ptr<http3_listener_generation> generation_;
+    };
+
+    struct local_endpoint_group final {
+        asio::ip::udp::endpoint local_{};
+        std::vector<http3_endpoint*> open_endpoints_{};
+        std::vector<retired_generation_entry> retired_generations_{};
+    };
+
     // Worker-local endpoint registrations share packet routing across removed
-    // and re-added listeners bound to the same UDP endpoint.
-    void register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index);
+    // and re-added listeners bound to the same UDP endpoint, garbage-collecting
+    // retired generations once their last session and handoff drain.
+    [[nodiscard]] std::shared_ptr<http3_listener_generation> register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index);
     void unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept;
-    [[nodiscard]] std::span<const http3_endpoint_registration> endpoints(std::size_t worker_index) const noexcept {
-        return slots_[worker_index].receiver_->endpoints_;
-    }
+    [[nodiscard]] local_endpoint_group* find_local_group(std::size_t worker_index, const asio::ip::udp::endpoint& local) noexcept;
+    void sweep_retired_generations(std::size_t worker_index) noexcept;
 
 #if !defined(_WIN32)
     // The first call for `listener_index` binds every worker's SO_REUSEPORT
@@ -209,15 +264,60 @@ public:
 #endif
     // Any thread. False when the datagram was dropped.
     [[nodiscard]] bool hand_off(std::size_t owner, std::size_t listener_index, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::uint32_t ecn = 0) noexcept;
+    [[nodiscard]] bool hand_off(std::size_t owner, std::size_t listener_index, const std::shared_ptr<http3_listener_generation>& generation, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::uint32_t ecn = 0) noexcept;
 
 private:
+    static constexpr std::size_t handoff_bank_slots = 64;
+    static constexpr std::size_t handoff_bank_count = http3_max_datagrams_in_flight / handoff_bank_slots;
+    static_assert(handoff_bank_count * handoff_bank_slots == http3_max_datagrams_in_flight);
+    static constexpr std::uint32_t no_handoff_slot = (std::numeric_limits<std::uint32_t>::max)();
+
+    struct handoff_slot final {
+        http3_handoff_datagram datagram_{};
+        std::size_t listener_index_{0};
+        std::shared_ptr<http3_listener_generation> generation_{};
+    };
+
+    struct handoff_bank final {
+        std::array<handoff_slot, handoff_bank_slots> slots_{};
+    };
+
     struct receiver final {
+        receiver() noexcept = default;
+        receiver(const receiver&) = delete;
+        receiver& operator=(const receiver&) = delete;
+        ~receiver() noexcept;
+
+        [[nodiscard]] local_endpoint_group* find_local_group(const asio::ip::udp::endpoint& local) noexcept;
+        [[nodiscard]] local_endpoint_group& ensure_local_group(const asio::ip::udp::endpoint& local);
+        void sweep_retired_generations() noexcept;
+
+        [[nodiscard]] handoff_bank* ensure_bank(std::size_t bank_index) noexcept;
+        [[nodiscard]] std::uint32_t try_acquire_handoff_slot() noexcept;
+        void release_handoff_slot(std::uint32_t slot_index) noexcept;
+        void deliver_handoff_slot(std::uint32_t slot_index) noexcept;
+
+        worker_ref owner_worker_{};
         // Read and written only on the owning worker's thread.
         void* target_{nullptr};
         receive_type receive_{nullptr};
-        std::atomic<std::size_t> in_flight_{0};
-        std::vector<http3_endpoint_registration> endpoints_{};
+        indexed_stream_table<std::size_t, http3_endpoint*> live_by_index_{};
+        std::vector<local_endpoint_group> local_groups_{};
+
+        // Cross-thread bounded recycled handoff slot pool (256 slots across 4
+        // lazily allocated 64-slot banks).
+        std::array<std::atomic<std::uint64_t>, handoff_bank_count> free_slots_{
+            ~std::uint64_t{0},
+            ~std::uint64_t{0},
+            ~std::uint64_t{0},
+            ~std::uint64_t{0},
+        };
+        std::array<std::atomic<handoff_bank*>, handoff_bank_count> banks_{nullptr, nullptr, nullptr, nullptr};
+        std::atomic<std::uint32_t> next_bank_hint_{0};
     };
+
+    struct pending_handoff;
+
     struct worker_slot final {
         worker_ref worker_;
         std::shared_ptr<receiver> receiver_{std::make_shared<receiver>()};
@@ -225,13 +325,15 @@ private:
 
     struct listener_socket_group final {
         std::vector<int> fds_{};
+        std::size_t remaining_claims_{0};
         bool initializing_{false};
     };
 
     std::vector<worker_slot> slots_;
     std::mutex bind_mutex_;
     std::condition_variable bind_cv_;
-    std::vector<listener_socket_group> listener_sockets_;
+    std::unordered_map<std::size_t, listener_socket_group> listener_sockets_;
+    std::unordered_map<std::size_t, std::shared_ptr<http3_listener_generation>> active_generations_;
 };
 
 // Where one worker's HTTP/3 endpoints sit among the application's workers:
@@ -334,6 +436,18 @@ public:
     [[nodiscard]] const asio::ip::udp::endpoint& local_endpoint() const noexcept {
         return local_endpoint_;
     }
+    [[nodiscard]] std::size_t listener_index() const noexcept {
+        return listener_index_;
+    }
+    [[nodiscard]] const std::shared_ptr<http3_listener_generation>& generation() const noexcept {
+        return generation_;
+    }
+    [[nodiscard]] bool is_open() const noexcept {
+        return open_;
+    }
+    [[nodiscard]] bool is_admitting() const noexcept {
+        return admitting_;
+    }
     // Sends one datagram without blocking. On POSIX would_block means the
     // socket's send buffer is full (then wait with wait_writable()); on
     // Windows the datagram is queued to the acceptor, or lost when that
@@ -381,6 +495,7 @@ private:
     std::unordered_map<http3_cid_key, http3_session*, http3_cid_key_hash> connections_;
     std::chrono::steady_clock::time_point stateless_reset_refill_at_{};
     std::size_t stateless_reset_tokens_{32};
+    std::shared_ptr<http3_listener_generation> generation_{};
     // Sessions serve() is running.
     std::size_t sessions_{0};
     // Between open() and close(): datagrams are processed.

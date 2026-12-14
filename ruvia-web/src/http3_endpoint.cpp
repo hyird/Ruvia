@@ -281,7 +281,7 @@ void http3_endpoint::open([[maybe_unused]] inherited_listener_sockets* inherited
     local_endpoint_ = socket_.local_endpoint();
     enable_http3_packet_info(socket_);
 #endif
-    services_.placement_.directory_->register_endpoint(services_.placement_.worker_index_, *this, local_endpoint_, session_.http3_->secret_, listener_index_);
+    generation_ = services_.placement_.directory_->register_endpoint(services_.placement_.worker_index_, *this, local_endpoint_, session_.http3_->secret_, listener_index_);
     registered_ = true;
     open_ = true;
 #if !defined(_WIN32)
@@ -408,7 +408,7 @@ task<void> http3_endpoint::run_receive_loop() {
 #endif
 
 void http3_endpoint::receive_handoff(http3_handoff_datagram& datagram) noexcept {
-    receive(std::span<const std::byte>(datagram.bytes_.data(), datagram.bytes_.size()), datagram.remote_, datagram.local_, datagram.interface_index_);
+    receive(datagram.payload(), datagram.remote_, datagram.local_, datagram.interface_index_);
 }
 
 void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
@@ -420,49 +420,83 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
     }
     const auto destination = std::span<const std::uint8_t>(header.dcid, header.dcidlen);
     const auto key = http3_cid_key::from(destination);
+    if (open_) {
+        if (const auto found = connections_.find(key); found != connections_.end()) {
+            found->second->receive(bytes, remote, local, interface_index);
+            return;
+        }
+    }
     const auto& placement = services_.placement_;
-    const http3_endpoint_registration* authenticated = nullptr;
+    auto* const group = placement.directory_->find_local_group(placement.worker_index_, local_endpoint_);
+    if (group == nullptr) {
+        return;
+    }
     http3_endpoint* admitting = nullptr;
-    std::optional<std::size_t> owner;
     // SO_REUSEPORT may choose any socket, including a removed listener's.
-    // Search the one worker-local directory before interpreting an unknown
-    // CID with the receiving socket's (possibly obsolete) secret.
-    for (const auto& registration : placement.directory_->endpoints(placement.worker_index_)) {
-        if (registration.local_ != local_endpoint_) {
+    // Check sibling live endpoints bound to `local_endpoint_` and sweep any
+    // retired generations that have since completely drained across workers.
+    for (auto* const candidate_endpoint : group->open_endpoints_) {
+        if (candidate_endpoint == nullptr || !candidate_endpoint->open_) {
             continue;
         }
-        auto* endpoint = registration.endpoint_;
-        if (endpoint != nullptr && endpoint->open_) {
-            if (const auto found = endpoint->connections_.find(key); found != endpoint->connections_.end()) {
+        if (candidate_endpoint != this) {
+            if (const auto found = candidate_endpoint->connections_.find(key); found != candidate_endpoint->connections_.end()) {
                 found->second->receive(bytes, remote, local, interface_index);
                 return;
             }
-            if (endpoint->admitting_) {
-                admitting = endpoint;
-            }
+        }
+        if (candidate_endpoint->admitting_) {
+            admitting = candidate_endpoint;
         }
     }
-    for (const auto& registration : placement.directory_->endpoints(placement.worker_index_)) {
-        if (registration.local_ != local_endpoint_) {
+
+    http3_endpoint* authenticated_endpoint = nullptr;
+    std::shared_ptr<http3_listener_generation> authenticated_generation;
+    std::size_t authenticated_listener_index = 0;
+    std::optional<std::size_t> owner;
+    const auto worker_count = placement.directory_->worker_count();
+
+    bool saw_drained_retired = false;
+    for (const auto& retired : group->retired_generations_) {
+        if (retired.generation_ != nullptr && retired.generation_->drained()) {
+            saw_drained_retired = true;
             continue;
         }
-        if (const auto candidate = routed_quic_cid_owner(*registration.secret_, std::as_bytes(destination), placement.directory_->worker_count())) {
-            authenticated = &registration;
+        if (const auto candidate = routed_quic_cid_owner(*retired.secret_, std::as_bytes(destination), worker_count)) {
+            authenticated_endpoint = nullptr;
+            authenticated_generation = retired.generation_;
+            authenticated_listener_index = retired.listener_index_;
+            owner = candidate;
+        }
+    }
+    if (saw_drained_retired) {
+        std::erase_if(group->retired_generations_, [](const auto& entry) noexcept {
+            return entry.generation_ == nullptr || entry.generation_->drained();
+        });
+    }
+    for (auto* const candidate_endpoint : group->open_endpoints_) {
+        if (candidate_endpoint == nullptr) {
+            continue;
+        }
+        if (const auto candidate = routed_quic_cid_owner(candidate_endpoint->secret(), std::as_bytes(destination), worker_count)) {
+            authenticated_endpoint = candidate_endpoint;
+            authenticated_generation = candidate_endpoint->generation_;
+            authenticated_listener_index = candidate_endpoint->listener_index_;
             owner = candidate;
         }
     }
     if (owner.has_value() && *owner != placement.worker_index_) {
-        (void)placement.directory_->hand_off(*owner, authenticated->listener_index_, bytes, remote, local, interface_index);
+        (void)placement.directory_->hand_off(*owner, authenticated_listener_index, authenticated_generation, bytes, remote, local, interface_index);
         return;
     }
-    auto* endpoint = authenticated != nullptr ? authenticated->endpoint_ : admitting;
+    auto* endpoint = (authenticated_generation != nullptr || owner.has_value()) ? authenticated_endpoint : admitting;
     if (endpoint == nullptr || !endpoint->open_) {
         return;
     }
     if (!owner.has_value() && header.version != 0) {
-        owner = quic_initial_worker(endpoint->secret(), std::as_bytes(destination), placement.directory_->worker_count());
+        owner = quic_initial_worker(endpoint->secret(), std::as_bytes(destination), worker_count);
         if (*owner != placement.worker_index_) {
-            (void)placement.directory_->hand_off(*owner, endpoint->listener_index_, bytes, remote, local, interface_index);
+            (void)placement.directory_->hand_off(*owner, endpoint->listener_index_, endpoint->generation_, bytes, remote, local, interface_index);
             return;
         }
     }
@@ -556,6 +590,18 @@ task<void> http3_endpoint::serve(session_pointer session) {
     // Spawning runs this task until its first suspension, so the count
     // includes every session spawned.
     ++sessions_;
+    const auto generation = generation_;
+    if (generation != nullptr) {
+        generation->active_sessions_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    struct session_generation_guard final {
+        const std::shared_ptr<http3_listener_generation>& generation_;
+        ~session_generation_guard() noexcept {
+            if (generation_ != nullptr) {
+                generation_->active_sessions_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+    } generation_guard{generation};
     try {
         co_await session->run();
     } catch (...) {
@@ -986,13 +1032,169 @@ void attach_reuseport_cbpf(int fd, const quic_endpoint_secret& secret, std::size
 }  // namespace
 #endif
 
+http3_worker_directory::receiver::~receiver() noexcept {
+    for (auto& bank_atomic : banks_) {
+        delete bank_atomic.exchange(nullptr, std::memory_order_acq_rel);
+    }
+}
+
+http3_worker_directory::local_endpoint_group* http3_worker_directory::receiver::find_local_group(const asio::ip::udp::endpoint& local) noexcept {
+    for (auto& group : local_groups_) {
+        if (group.local_ == local) {
+            return &group;
+        }
+    }
+    return nullptr;
+}
+
+http3_worker_directory::local_endpoint_group& http3_worker_directory::receiver::ensure_local_group(const asio::ip::udp::endpoint& local) {
+    if (auto* const existing = find_local_group(local)) {
+        return *existing;
+    }
+    local_groups_.push_back(local_endpoint_group{.local_ = local});
+    return local_groups_.back();
+}
+
+void http3_worker_directory::receiver::sweep_retired_generations() noexcept {
+    for (auto& group : local_groups_) {
+        std::erase_if(group.retired_generations_, [](const auto& entry) noexcept {
+            return entry.generation_ == nullptr || entry.generation_->drained();
+        });
+    }
+    std::erase_if(local_groups_, [](const auto& group) noexcept {
+        return group.open_endpoints_.empty() && group.retired_generations_.empty();
+    });
+}
+
+http3_worker_directory::handoff_bank* http3_worker_directory::receiver::ensure_bank(std::size_t bank_index) noexcept {
+    if (auto* const existing = banks_[bank_index].load(std::memory_order_acquire)) {
+        return existing;
+    }
+    auto* allocated = new (std::nothrow) handoff_bank();
+    if (allocated == nullptr) {
+        return nullptr;
+    }
+    handoff_bank* expected = nullptr;
+    if (!banks_[bank_index].compare_exchange_strong(expected, allocated, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        delete allocated;
+        return expected;
+    }
+    return allocated;
+}
+
+std::uint32_t http3_worker_directory::receiver::try_acquire_handoff_slot() noexcept {
+    const auto start = next_bank_hint_.fetch_add(1, std::memory_order_relaxed);
+    for (std::size_t offset = 0; offset < handoff_bank_count; ++offset) {
+        const std::size_t bank_index = (static_cast<std::size_t>(start) + offset) % handoff_bank_count;
+        auto available = free_slots_[bank_index].load(std::memory_order_relaxed);
+        while (available != 0) {
+            const auto bit_index = static_cast<std::uint32_t>(std::countr_zero(available));
+            const std::uint64_t bit = std::uint64_t{1} << bit_index;
+            const auto previous = free_slots_[bank_index].fetch_and(~bit, std::memory_order_acquire);
+            if ((previous & bit) != 0) {
+                if (ensure_bank(bank_index) == nullptr) {
+                    free_slots_[bank_index].fetch_or(bit, std::memory_order_release);
+                    return no_handoff_slot;
+                }
+                return static_cast<std::uint32_t>(bank_index * handoff_bank_slots) + bit_index;
+            }
+            available = previous & ~bit;
+        }
+    }
+    return no_handoff_slot;
+}
+
+void http3_worker_directory::receiver::release_handoff_slot(std::uint32_t slot_index) noexcept {
+    const std::size_t bank_index = static_cast<std::size_t>(slot_index) / handoff_bank_slots;
+    const std::size_t bit_index = static_cast<std::size_t>(slot_index) % handoff_bank_slots;
+    auto* const bank = banks_[bank_index].load(std::memory_order_acquire);
+    auto& slot = bank->slots_[bit_index];
+    slot.datagram_.reset_payload();
+    bool sweep = false;
+    if (auto generation = std::exchange(slot.generation_, nullptr)) {
+        if (generation->in_flight_handoffs_.fetch_sub(1, std::memory_order_acq_rel) == 1 && generation->drained()) {
+            sweep = true;
+        }
+    }
+    const std::uint64_t bit = std::uint64_t{1} << bit_index;
+    free_slots_[bank_index].fetch_or(bit, std::memory_order_release);
+    if (sweep && owner_worker_.valid() && owner_worker_.is_current()) {
+        sweep_retired_generations();
+    }
+}
+
+void http3_worker_directory::receiver::deliver_handoff_slot(std::uint32_t slot_index) noexcept {
+    struct slot_guard final {
+        receiver& owner_;
+        std::uint32_t index_;
+        ~slot_guard() noexcept {
+            owner_.release_handoff_slot(index_);
+        }
+    } guard{*this, slot_index};
+    if (receive_ == nullptr) {
+        return;
+    }
+    const std::size_t bank_index = static_cast<std::size_t>(slot_index) / handoff_bank_slots;
+    const std::size_t bit_index = static_cast<std::size_t>(slot_index) % handoff_bank_slots;
+    auto& slot = banks_[bank_index].load(std::memory_order_acquire)->slots_[bit_index];
+    if (auto* const* live = live_by_index_.find(slot.listener_index_); live != nullptr && *live != nullptr) {
+        receive_(target_, slot.listener_index_, slot.datagram_);
+        return;
+    }
+    // This worker may already have released the old endpoint while another
+    // worker still owns a session of that generation or queued a late packet.
+    if (slot.generation_ != nullptr) {
+        if (auto* const group = find_local_group(slot.generation_->bound_local_)) {
+            for (auto* const fallback : group->open_endpoints_) {
+                if (fallback != nullptr && fallback->is_open()) {
+                    receive_(target_, fallback->listener_index(), slot.datagram_);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+struct http3_worker_directory::pending_handoff final {
+    std::shared_ptr<receiver> receiver_;
+    std::uint32_t slot_index_{no_handoff_slot};
+
+    pending_handoff(std::shared_ptr<receiver> receiver_value, std::uint32_t slot_index) noexcept :
+        receiver_(std::move(receiver_value)),
+        slot_index_(slot_index) {}
+
+    pending_handoff(pending_handoff&& other) noexcept :
+        receiver_(std::move(other.receiver_)),
+        slot_index_(std::exchange(other.slot_index_, no_handoff_slot)) {}
+
+    pending_handoff(const pending_handoff&) = delete;
+    pending_handoff& operator=(const pending_handoff&) = delete;
+    pending_handoff& operator=(pending_handoff&&) = delete;
+
+    ~pending_handoff() {
+        if (slot_index_ != no_handoff_slot && receiver_ != nullptr) {
+            receiver_->release_handoff_slot(slot_index_);
+        }
+    }
+
+    void operator()() noexcept {
+        if (slot_index_ == no_handoff_slot || receiver_ == nullptr) {
+            return;
+        }
+        const auto index = std::exchange(slot_index_, no_handoff_slot);
+        receiver_->deliver_handoff_slot(index);
+    }
+};
+
 http3_worker_directory::http3_worker_directory(std::size_t worker_count) :
     slots_(worker_count),
-    listener_sockets_() {}
+    listener_sockets_(),
+    active_generations_() {}
 
 http3_worker_directory::~http3_worker_directory() {
 #if !defined(_WIN32)
-    for (auto& group : listener_sockets_) {
+    for (auto& [listener_index, group] : listener_sockets_) {
+        (void)listener_index;
         for (int& fd : group.fds_) {
             if (fd >= 0) {
                 (void)::close(std::exchange(fd, -1));
@@ -1007,6 +1209,7 @@ void http3_worker_directory::bind_worker(std::size_t index, const worker_ref& wo
         throw std::invalid_argument("invalid HTTP/3 worker directory slot");
     }
     slots_[index].worker_ = worker_value;
+    slots_[index].receiver_->owner_worker_ = worker_value;
 }
 
 void http3_worker_directory::attach(std::size_t index, void* target, receive_type receive) noexcept {
@@ -1021,15 +1224,84 @@ void http3_worker_directory::detach(std::size_t index) noexcept {
     value.receive_ = nullptr;
 }
 
-void http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index) {
-    slots_[worker_index].receiver_->endpoints_.push_back({&endpoint, local, std::move(secret), listener_index});
+http3_worker_directory::local_endpoint_group* http3_worker_directory::find_local_group(std::size_t worker_index, const asio::ip::udp::endpoint& local) noexcept {
+    return slots_[worker_index].receiver_->find_local_group(local);
+}
+
+void http3_worker_directory::sweep_retired_generations(std::size_t worker_index) noexcept {
+    slots_[worker_index].receiver_->sweep_retired_generations();
+}
+
+std::shared_ptr<http3_listener_generation> http3_worker_directory::register_endpoint(std::size_t worker_index, http3_endpoint& endpoint, const asio::ip::udp::endpoint& local, std::shared_ptr<const quic_endpoint_secret> secret, std::size_t listener_index) {
+    std::shared_ptr<http3_listener_generation> generation;
+    {
+        const std::lock_guard<std::mutex> lock(bind_mutex_);
+        auto& entry = active_generations_[listener_index];
+        if (!entry) {
+            entry = std::make_shared<http3_listener_generation>();
+            entry->listener_index_ = listener_index;
+            entry->bound_local_ = local;
+            entry->secret_ = secret;
+        }
+        generation = entry;
+    }
+    generation->registered_endpoints_.fetch_add(1, std::memory_order_acq_rel);
+
+    auto& worker_receiver = *slots_[worker_index].receiver_;
+    try {
+        worker_receiver.sweep_retired_generations();
+        auto& group = worker_receiver.ensure_local_group(local);
+        group.open_endpoints_.push_back(&endpoint);
+        const auto [slot_ptr, inserted] = worker_receiver.live_by_index_.try_emplace(listener_index, &endpoint);
+        if (!inserted) {
+            *slot_ptr = &endpoint;
+        }
+    } catch (...) {
+        std::erase(worker_receiver.ensure_local_group(local).open_endpoints_, &endpoint);
+        (void)worker_receiver.live_by_index_.erase(listener_index);
+        if (generation->registered_endpoints_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            const std::lock_guard<std::mutex> lock(bind_mutex_);
+            if (const auto it = active_generations_.find(listener_index); it != active_generations_.end() && it->second == generation && generation->registered_endpoints_.load(std::memory_order_acquire) == 0) {
+                active_generations_.erase(it);
+            }
+        }
+        throw;
+    }
+    return generation;
 }
 
 void http3_worker_directory::unregister_endpoint(std::size_t worker_index, http3_endpoint& endpoint) noexcept {
-    for (auto& registration : slots_[worker_index].receiver_->endpoints_) {
-        if (registration.endpoint_ == &endpoint) {
-            registration.endpoint_ = nullptr;
-            return;
+    auto& worker_receiver = *slots_[worker_index].receiver_;
+    const auto listener_index = endpoint.listener_index();
+    const auto generation = endpoint.generation();
+    (void)worker_receiver.live_by_index_.erase(listener_index);
+
+    bool last_endpoint = false;
+    if (generation != nullptr) {
+        last_endpoint = generation->registered_endpoints_.fetch_sub(1, std::memory_order_acq_rel) == 1;
+    }
+
+    if (auto* const group = worker_receiver.find_local_group(endpoint.local_endpoint())) {
+        std::erase(group->open_endpoints_, &endpoint);
+        if (generation != nullptr && !generation->drained()) {
+            try {
+                group->retired_generations_.push_back(retired_generation_entry{
+                    .listener_index_ = listener_index,
+                    .secret_ = generation->secret_,
+                    .generation_ = generation,
+                });
+            } catch (...) {
+                // Allocation failure only drops cross-worker routing fallback
+                // on this worker once its own endpoint has closed.
+            }
+        }
+    }
+    worker_receiver.sweep_retired_generations();
+
+    if (last_endpoint) {
+        const std::lock_guard<std::mutex> lock(bind_mutex_);
+        if (const auto it = active_generations_.find(listener_index); it != active_generations_.end() && it->second == generation && generation->registered_endpoints_.load(std::memory_order_acquire) == 0) {
+            active_generations_.erase(it);
         }
     }
 }
@@ -1041,20 +1313,7 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
     }
     bool should_initialize = false;
     {
-        std::vector<listener_socket_group> grown;
         std::unique_lock<std::mutex> lock(bind_mutex_);
-        if (listener_sockets_.size() <= listener_index) {
-            lock.unlock();
-            grown.resize(listener_index + 1);
-            lock.lock();
-            if (listener_sockets_.size() < grown.size()) {
-                for (std::size_t i = 0; i < listener_sockets_.size(); ++i) {
-                    grown[i].fds_.swap(listener_sockets_[i].fds_);
-                    grown[i].initializing_ = listener_sockets_[i].initializing_;
-                }
-                listener_sockets_.swap(grown);
-            }
-        }
         auto& group = listener_sockets_[listener_index];
         if (group.fds_.empty()) {
             if (!group.initializing_) {
@@ -1062,7 +1321,8 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
                 should_initialize = true;
             } else {
                 bind_cv_.wait(lock, [&] {
-                    return !listener_sockets_[listener_index].initializing_;
+                    const auto it = listener_sockets_.find(listener_index);
+                    return it == listener_sockets_.end() || !it->second.initializing_;
                 });
             }
         }
@@ -1109,6 +1369,7 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
                 const std::lock_guard<std::mutex> lock(bind_mutex_);
                 auto& group = listener_sockets_[listener_index];
                 group.fds_.swap(fds);
+                group.remaining_claims_ = slots_.size();
                 group.initializing_ = false;
             }
             committed = true;
@@ -1117,7 +1378,12 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
             if (!committed) {
                 {
                     const std::lock_guard<std::mutex> lock(bind_mutex_);
-                    listener_sockets_[listener_index].initializing_ = false;
+                    if (const auto it = listener_sockets_.find(listener_index); it != listener_sockets_.end()) {
+                        it->second.initializing_ = false;
+                        if (it->second.fds_.empty()) {
+                            listener_sockets_.erase(it);
+                        }
+                    }
                 }
                 bind_cv_.notify_all();
                 for (int& fd : fds) {
@@ -1133,11 +1399,14 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
     {
         std::unique_lock<std::mutex> lock(bind_mutex_);
         bind_cv_.wait(lock, [&] {
-            return !listener_sockets_[listener_index].initializing_;
+            const auto it = listener_sockets_.find(listener_index);
+            return it == listener_sockets_.end() || !it->second.initializing_;
         });
-        auto& group = listener_sockets_[listener_index].fds_;
-        if (worker_index < group.size()) {
-            claimed_fd = std::exchange(group[worker_index], -1);
+        if (const auto it = listener_sockets_.find(listener_index); it != listener_sockets_.end() && worker_index < it->second.fds_.size()) {
+            claimed_fd = std::exchange(it->second.fds_[worker_index], -1);
+            if (claimed_fd >= 0 && it->second.remaining_claims_ != 0 && --it->second.remaining_claims_ == 0) {
+                listener_sockets_.erase(it);
+            }
         }
     }
     if (claimed_fd < 0) {
@@ -1153,8 +1422,9 @@ void http3_worker_directory::close_unclaimed_listener_sockets(std::size_t listen
     std::vector<int> unclaimed;
     {
         const std::lock_guard<std::mutex> lock(bind_mutex_);
-        if (listener_index < listener_sockets_.size()) {
-            unclaimed.swap(listener_sockets_[listener_index].fds_);
+        if (const auto it = listener_sockets_.find(listener_index); it != listener_sockets_.end() && !it->second.initializing_) {
+            unclaimed.swap(it->second.fds_);
+            listener_sockets_.erase(it);
         }
     }
     for (int& fd : unclaimed) {
@@ -1166,59 +1436,56 @@ void http3_worker_directory::close_unclaimed_listener_sockets(std::size_t listen
 #endif
 
 bool http3_worker_directory::hand_off(std::size_t owner, std::size_t listener_index, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::uint32_t ecn) noexcept {
+    std::shared_ptr<http3_listener_generation> generation;
+    {
+        const std::lock_guard<std::mutex> lock(bind_mutex_);
+        if (const auto it = active_generations_.find(listener_index); it != active_generations_.end()) {
+            generation = it->second;
+        }
+    }
+    return hand_off(owner, listener_index, generation, bytes, remote, local, interface_index, ecn);
+}
+
+bool http3_worker_directory::hand_off(std::size_t owner, std::size_t listener_index, const std::shared_ptr<http3_listener_generation>& generation, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::uint32_t ecn) noexcept {
+    static_assert(move_only_function_fits_inline<pending_handoff>);
     if (owner >= slots_.size()) {
         return false;
     }
-    const auto& slot = slots_[owner];
-    auto token = http3_in_flight_token::reserve(slot.receiver_->in_flight_);
-    if (!token) {
+    const auto& worker_slot_value = slots_[owner];
+    auto& target_receiver = *worker_slot_value.receiver_;
+    const auto slot_index = target_receiver.try_acquire_handoff_slot();
+    if (slot_index == no_handoff_slot) {
         return false;
     }
-    struct pending_handoff final {
-        // A queued packet can outlive the directory. Retire the in-flight
-        // credit before its counter, and do not own the dispatcher's worker.
-        std::shared_ptr<receiver> receiver_;
-        http3_in_flight_token token_;
-        http3_handoff_datagram datagram_;
-        std::size_t listener_index_;
-
-        void operator()() noexcept {
-            const auto& target = *receiver_;
-            // The target pointer is confined to this, the owner's, thread.
-            if (target.receive_ == nullptr) {
-                return;
-            }
-            for (const auto& registration : target.endpoints_) {
-                if (registration.listener_index_ != listener_index_) {
-                    continue;
-                }
-                if (registration.endpoint_ != nullptr) {
-                    target.receive_(target.target_, listener_index_, datagram_);
-                    return;
-                }
-                // This worker may already have released the old endpoint
-                // while another worker still owns one of its connections.
-                for (const auto& fallback : target.endpoints_) {
-                    if (fallback.endpoint_ != nullptr && fallback.local_ == registration.local_) {
-                        target.receive_(target.target_, fallback.listener_index_, datagram_);
-                        return;
-                    }
-                }
-                return;
+    struct claimed_slot_guard final {
+        receiver& target_;
+        std::uint32_t index_;
+        ~claimed_slot_guard() noexcept {
+            if (index_ != no_handoff_slot) {
+                target_.release_handoff_slot(index_);
             }
         }
-    };
+        [[nodiscard]] std::uint32_t release() noexcept {
+            return std::exchange(index_, no_handoff_slot);
+        }
+    } claimed{target_receiver, slot_index};
+
     try {
-        const auto status = slot.worker_.post_factory([&slot, &token, bytes, &remote, &local, listener_index, interface_index, ecn]() -> move_only_function<void()> {
-            std::vector<std::byte> copied(bytes.begin(), bytes.end());
-            http3_handoff_datagram datagram{
-                .bytes_ = std::move(copied),
-                .remote_ = remote,
-                .ecn_ = ecn,
-                .local_ = local,
-                .interface_index_ = interface_index,
-            };
-            return pending_handoff{slot.receiver_, std::move(token), std::move(datagram), listener_index};
+        const auto status = worker_slot_value.worker_.post_factory([&worker_slot_value, &target_receiver, &claimed, &generation, bytes, &remote, &local, listener_index, interface_index, ecn]() -> move_only_function<void()> {
+            const std::size_t bank_index = static_cast<std::size_t>(claimed.index_) / handoff_bank_slots;
+            const std::size_t bit_index = static_cast<std::size_t>(claimed.index_) % handoff_bank_slots;
+            auto& slot = target_receiver.banks_[bank_index].load(std::memory_order_acquire)->slots_[bit_index];
+            slot.datagram_.assign_payload(bytes);
+            slot.datagram_.remote_ = remote;
+            slot.datagram_.ecn_ = ecn;
+            slot.datagram_.local_ = local;
+            slot.datagram_.interface_index_ = interface_index;
+            slot.listener_index_ = listener_index;
+            if (generation != nullptr) {
+                generation->in_flight_handoffs_.fetch_add(1, std::memory_order_acq_rel);
+                slot.generation_ = generation;
+            }
+            return pending_handoff(worker_slot_value.receiver_, claimed.release());
         });
         return status == post_status::accepted;
     } catch (...) {

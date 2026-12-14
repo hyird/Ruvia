@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,7 +25,13 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
 
+namespace ruvia {
+class redis_executor;
+}
+
 namespace ruvia::detail {
+
+class redis_query_cache_store;
 
 // Every result shape, so cache-id removal can name each entry of one id.
 inline constexpr std::array db_cache_shapes{db_cache_shape::rows, db_cache_shape::one, db_cache_shape::exists, db_cache_shape::count};
@@ -83,6 +90,9 @@ private:
 class db_query_cache_state final {
 public:
     db_query_cache_state(const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& config, std::string prefix, bool tracks_redis_io_metrics = false);
+#ifdef RUVIA_ENABLE_REDIS
+    db_query_cache_state(const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& config, std::string prefix);
+#endif
     ~db_query_cache_state();
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
@@ -92,23 +102,33 @@ public:
     [[nodiscard]] task<void> invalidate_committed_writes(const db_write_set& writes, request_io_metrics* io_metrics);
     [[nodiscard]] std::optional<std::string> key(const db_query& query, const db_statement& statement, db_driver driver);
     // Serves the step from the cache if generations match, or reads from `database` and stores via atomic CAS.
-    [[nodiscard]] task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline);
+    [[nodiscard]] task<db_rows> wrap(std::optional<std::chrono::milliseconds> duration, std::string key, std::vector<std::string> tags, db_cache_query database, operation_options options, operation_deadline deadline, std::optional<std::vector<std::string>> precomputed_read_tags = std::nullopt);
     [[nodiscard]] task<void> remove(std::span<const std::string_view> ids, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> invalidate_tags(std::span<const std::string_view> tags, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     [[nodiscard]] task<void> clear(request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
 
 private:
+    struct transparent_string_hash final {
+        using is_transparent = void;
+
+        [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
     struct fill final {
         enum class phase : std::uint8_t { reading,
             checking,
             writing };
 
-        explicit fill(std::string key) :
-            key_(std::move(key)) {}
+        fill(std::string key, std::vector<std::string> gen_keys) :
+            key_(std::move(key)),
+            gen_keys_(std::move(gen_keys)) {}
 
         const std::string key_;
+        const std::vector<std::string> gen_keys_;
         stop_source done_;
-        std::string encoded_bytes_;
+        std::optional<db_rows> shared_rows_{};
         phase phase_{phase::reading};
         bool awaited_{false};
         bool invalidated_{false};
@@ -119,9 +139,12 @@ private:
     void require_open() const;
     void require_running(const stop_token& stop) const;
     void check_wait(sleep_status status, const stop_source& signal, const stop_token& stop, const operation_deadline& deadline) const;
-    task<db_rows> query(std::string key, std::chrono::milliseconds duration, std::vector<std::string> entry_tags, db_cache_query database, operation_options options, operation_deadline deadline);
+    task<db_rows> query(std::string key, std::chrono::milliseconds duration, std::vector<std::string> entry_tags, std::optional<std::vector<std::string>> precomputed_read_tags, db_cache_query database, operation_options options, operation_deadline deadline);
+    void index_fill_dependencies(fill& listed);
+    void unindex_fill_dependencies(const fill& ended) noexcept;
     void unlist_fill(const fill& ended) noexcept;
-    [[nodiscard]] task<void> invalidate(std::optional<std::vector<std::string>> keys, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
+    void invalidate_fills_by_generation_keys(std::span<const std::string> gen_keys) noexcept;
+    [[nodiscard]] task<void> invalidate(std::optional<std::vector<std::string>> keys, std::vector<std::string> id_gen_keys, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
     enum class invalidation_context : std::uint8_t { ordinary,
         committed_write };
     [[nodiscard]] task<void> advance_generations(std::vector<std::string> keys, bool ignore_errors, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, invalidation_context context = invalidation_context::ordinary);
@@ -135,7 +158,11 @@ private:
     bool tracks_redis_io_metrics_;
     std::string prefix_;
     std::shared_ptr<db_query_cache_store> store_;
+#ifdef RUVIA_ENABLE_REDIS
+    redis_query_cache_store* builtin_redis_store_{nullptr};
+#endif
     std::unordered_map<std::string_view, fill_pointer> fills_;
+    std::unordered_map<std::string, std::vector<fill*>, transparent_string_hash, std::equal_to<>> fills_by_tag_;
     task_scope maintenance_scope_;
 };
 

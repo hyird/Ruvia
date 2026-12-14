@@ -90,25 +90,56 @@ enum class db_transaction_recovery : bool {
     recover_at_savepoint,
 };
 
-// The transaction operation owns this state; a statement borrows it until
-// completion. A locally failed operation must not return a lease the pool has
-// already returned.
-enum class db_transaction_failure_action : std::uint8_t {
-    retain_lease,
-    abort_lease,
-    lease_returned,
-};
+struct db_pipeline_batch;
 
+// A plan can hand the same lease to the pool several times. Only the pool
+// changes ownership. After delivery the caller owns any local decoding error.
 struct db_transaction_statement final {
-    std::size_t slot_;
-    db_transaction_recovery recovery_;
-    db_transaction_failure_action on_failure_{db_transaction_failure_action::abort_lease};
-    db_write_set* pending_{nullptr};
-    db_write_set committed_{};
+    enum class lease_state : std::uint8_t {
+        unclaimed,
+        in_pool,
+        delivered,
+        retained,
+        returned,
+    };
 
+    db_transaction_statement(std::size_t slot, db_transaction_recovery recovery, db_write_set* pending, db_write_set& committed) noexcept :
+        slot_(slot),
+        recovery_(recovery),
+        pending_(pending),
+        committed_(committed) {}
+    db_transaction_statement(const db_transaction_statement&) = delete;
+    db_transaction_statement& operator=(const db_transaction_statement&) = delete;
+
+    [[nodiscard]] lease_state state() const noexcept {
+        return state_;
+    }
+
+    [[nodiscard]] bool tracks_writes() const noexcept {
+        return pending_ != nullptr;
+    }
+
+    void collect_sql(std::string_view sql);
+    void collect_command(const db_pipeline_command& command);
+    void discard_pending() noexcept;
     // The driver confirmed a transaction boundary (or cannot exclude one).
     void record_boundary(bool certain = true);
+    void settle_batch(const db_pipeline_batch& batch, db_driver driver, bool started_outside_transaction, bool failed);
+
+    const std::size_t slot_;
+    const db_transaction_recovery recovery_;
+    db_write_set* const pending_;
+    db_write_set& committed_;
+
+private:
+    template <typename driver_type>
+    friend class db_pool;
+
+    lease_state state_{lease_state::unclaimed};
 };
+
+[[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept;
+void collect_pipeline_command_writes(db_write_set& writes, const db_pipeline_command& command);
 
 struct db_postgresql_batch final {
     enum class boundary : std::uint8_t {
@@ -338,7 +369,7 @@ public:
         return worker_;
     }
     [[nodiscard]] slot_type& slot(std::size_t index) noexcept {
-        return *slots_[index];
+        return slots_[index];
     }
     [[nodiscard]] std::uint64_t ddl_epoch() const noexcept {
         return ddl_epoch_;
@@ -495,13 +526,48 @@ private:
         typename leases_type::acquire_awaiter acquire_;
     };
 
+    class contiguous_slots final {
+    public:
+        contiguous_slots(std::size_t count, asio::io_context& io_context, const worker_ref& worker);
+        contiguous_slots(const contiguous_slots&) = delete;
+        contiguous_slots& operator=(const contiguous_slots&) = delete;
+        ~contiguous_slots();
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            return size_;
+        }
+        [[nodiscard]] slot_type& operator[](std::size_t index) noexcept {
+            return storage_[index].value_;
+        }
+        [[nodiscard]] const slot_type& operator[](std::size_t index) const noexcept {
+            return storage_[index].value_;
+        }
+
+    private:
+        union slot_cell {
+            char uninitialized_{'\0'};
+            slot_type value_;
+
+            slot_cell() noexcept {}
+            ~slot_cell() {}
+        };
+
+        void destroy_constructed() noexcept;
+
+        std::unique_ptr<slot_cell[]> storage_{};
+        std::size_t size_{0};
+    };
+
+    [[nodiscard]] static db_config_storage validate_pool_config(db_config_storage config);
     [[nodiscard]] db_statement_policy resolve_statement_policy(std::optional<db_statement_policy> policy) const noexcept {
         return policy.value_or(config_.statement_policy_);
     }
+    task<void> connect_initial_slot(std::size_t index, operation_deadline timeout, stop_token shared_stop, stop_source& startup_cancel, std::exception_ptr& first_failure);
     task<void> ensure_tls_prepared(std::size_t index, const operation_deadline& deadline);
     void wake_tls_waiters() noexcept;
     task<void> rollback_cleanup_task(std::size_t index, db_query_cache_state* cache, db_write_set& pending_invalidation);
 
+    class transaction_operation;
     template <typename result_type, bool exec_statement>
     task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy);
     template <bool commit>
@@ -531,7 +597,7 @@ private:
     bool joined_{false};
     bool tls_prepared_{false};
     bool tls_preparing_{false};
-    std::vector<std::unique_ptr<slot_type>> slots_;
+    contiguous_slots slots_;
     leases_type leases_;
     std::uint64_t arrivals_{0};
     intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;

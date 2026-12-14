@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -52,6 +53,10 @@ enum class http_request_trailer_status : unsigned char {
 // The section must fit the http_field_section_budget byte and field-count rule,
 // starting from http_trailer_section_budget(). Retained field names are
 // lowercase whichever append overload or protocol supplied them.
+namespace detail {
+struct http_validated_trailers_access;
+}
+
 class http_request_trailers final {
 public:
     http_request_trailers() noexcept = default;
@@ -86,9 +91,18 @@ public:
     std::optional<std::string_view> field(std::string_view) const&& = delete;
 
 private:
+    friend struct detail::http_validated_trailers_access;
     http_field_block fields_;
     http_field_section_budget budget_{http_trailer_section_budget()};
 };
+
+namespace detail {
+
+struct http_validated_trailers_access final {
+    static http_request_trailer_status adopt_validated(http_request_trailers& target, http_field_block&& fields, const http_field_section_budget& budget);
+};
+
+}  // namespace detail
 
 enum class http_request_target_form : std::uint8_t {
     origin,
@@ -131,12 +145,11 @@ public:
     http_request_header_block(const http_request_header_block&) = delete;
     http_request_header_block& operator=(const http_request_header_block&) = delete;
     http_request_header_block(http_request_header_block&& other) noexcept :
-        heap_fields_(std::move(other.heap_fields_)),
-        heap_kinds_(std::move(other.heap_kinds_)),
+        heap_storage_(std::move(other.heap_storage_)),
         size_(std::exchange(other.size_, std::uint16_t{0})),
-        capacity_(heap_fields_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity),
+        capacity_(heap_storage_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity),
         repeated_known_bits_(std::exchange(other.repeated_known_bits_, std::uint32_t{0})) {
-        if (heap_fields_ == nullptr) {
+        if (heap_storage_ == nullptr) {
             for (std::size_t i = 0; i < size_; ++i) {
                 inline_fields_[i] = other.inline_fields_[i];
                 inline_kinds_[i] = other.inline_kinds_[i];
@@ -146,12 +159,11 @@ public:
     http_request_header_block& operator=(http_request_header_block&& other) noexcept {
         if (this != &other) {
             release();
-            heap_fields_ = std::move(other.heap_fields_);
-            heap_kinds_ = std::move(other.heap_kinds_);
+            heap_storage_ = std::move(other.heap_storage_);
             size_ = std::exchange(other.size_, std::uint16_t{0});
-            capacity_ = heap_fields_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity;
+            capacity_ = heap_storage_ != nullptr ? std::exchange(other.capacity_, inline_capacity) : inline_capacity;
             repeated_known_bits_ = std::exchange(other.repeated_known_bits_, std::uint32_t{0});
-            if (heap_fields_ == nullptr) {
+            if (heap_storage_ == nullptr) {
                 for (std::size_t i = 0; i < size_; ++i) {
                     inline_fields_[i] = other.inline_fields_[i];
                     inline_kinds_[i] = other.inline_kinds_[i];
@@ -195,16 +207,24 @@ public:
         if (count <= capacity_) {
             return;
         }
-        auto replacement = std::make_unique<http_header_view[]>(count);
-        auto replacement_kinds = std::make_unique<http_field_kind[]>(count);
+        static_assert(alignof(http_header_view) >= alignof(http_field_kind));
+        static_assert(std::is_trivially_destructible_v<http_header_view> && std::is_trivially_destructible_v<http_field_kind>);
+        const std::size_t kind_bytes = count * sizeof(http_field_kind);
+        const std::size_t kind_slots = (kind_bytes + sizeof(storage_slot) - 1) / sizeof(storage_slot);
+        auto replacement = std::make_unique_for_overwrite<storage_slot[]>(count + kind_slots);
+        auto* const new_fields = reinterpret_cast<http_header_view*>(replacement.get());
+        auto* const new_kinds = reinterpret_cast<http_field_kind*>(replacement.get() + count);
+        for (std::size_t i = 0; i < count; ++i) {
+            std::construct_at(new_fields + i);
+            std::construct_at(new_kinds + i);
+        }
         const auto* const source_fields = field_data();
         const auto* const source_kinds = kind_data();
         for (std::size_t i = 0; i < size_; ++i) {
-            replacement[i] = source_fields[i];
-            replacement_kinds[i] = source_kinds[i];
+            new_fields[i] = source_fields[i];
+            new_kinds[i] = source_kinds[i];
         }
-        heap_fields_ = std::move(replacement);
-        heap_kinds_ = std::move(replacement_kinds);
+        heap_storage_ = std::move(replacement);
         capacity_ = static_cast<std::uint16_t>(count);
     }
 
@@ -230,22 +250,25 @@ public:
     }
 
 private:
+    struct alignas(http_header_view) storage_slot final {
+        std::byte bytes_[sizeof(http_header_view)];
+    };
+
     [[nodiscard]] http_header_view* field_data() noexcept {
-        return heap_fields_ != nullptr ? heap_fields_.get() : inline_fields_.data();
+        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<http_header_view*>(heap_storage_.get())) : inline_fields_.data();
     }
     [[nodiscard]] const http_header_view* field_data() const noexcept {
-        return heap_fields_ != nullptr ? heap_fields_.get() : inline_fields_.data();
+        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<const http_header_view*>(heap_storage_.get())) : inline_fields_.data();
     }
     [[nodiscard]] http_field_kind* kind_data() noexcept {
-        return heap_kinds_ != nullptr ? heap_kinds_.get() : inline_kinds_.data();
+        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<http_field_kind*>(heap_storage_.get() + capacity_)) : inline_kinds_.data();
     }
     [[nodiscard]] const http_field_kind* kind_data() const noexcept {
-        return heap_kinds_ != nullptr ? heap_kinds_.get() : inline_kinds_.data();
+        return heap_storage_ != nullptr ? std::launder(reinterpret_cast<const http_field_kind*>(heap_storage_.get() + capacity_)) : inline_kinds_.data();
     }
 
     void release() noexcept {
-        heap_fields_.reset();
-        heap_kinds_.reset();
+        heap_storage_.reset();
         size_ = 0;
         capacity_ = inline_capacity;
         repeated_known_bits_ = 0;
@@ -253,8 +276,7 @@ private:
 
     std::array<http_header_view, inline_capacity> inline_fields_{};
     std::array<http_field_kind, inline_capacity> inline_kinds_{};
-    std::unique_ptr<http_header_view[]> heap_fields_;
-    std::unique_ptr<http_field_kind[]> heap_kinds_;
+    std::unique_ptr<storage_slot[]> heap_storage_;
     std::uint16_t size_{0};
     std::uint16_t capacity_{inline_capacity};
     std::uint32_t repeated_known_bits_{0};

@@ -113,13 +113,15 @@ db_executor db_from_services(ruvia::const_worker_services services) {
     auto* const io_metrics = services.io_metrics();
     const auto& stop = services.stop_token();
     if (clients.has_borrowed()) {
-        return db_from_services(services, default_capability_alias);
+        if (const auto* const client = static_cast<const db_client*>(clients.borrowed_extension(borrowed_db_kind_key(), default_capability_alias))) {
+            return db_executor_access::make_scoped(*client, scope, io_metrics, stop);
+        }
     }
     auto* const databases = static_cast<db_registry*>(clients.capability_registry(db_capability_key()));
     if (!clients.attached() || databases == nullptr) {
         throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
     }
-    return databases->get(scope, io_metrics).bind_caller_scope(scope, io_metrics, stop);
+    return databases->get(scope, io_metrics, stop);
 }
 
 db_executor db_from_services(ruvia::const_worker_services services, std::string_view alias) {
@@ -128,17 +130,15 @@ db_executor db_from_services(ruvia::const_worker_services services, std::string_
     auto* const io_metrics = services.io_metrics();
     const auto& stop = services.stop_token();
     if (clients.has_borrowed()) {
-        const auto* const client = static_cast<const db_client*>(clients.borrowed_extension(borrowed_db_kind_key(), alias));
-        if (client == nullptr) {
-            throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
+        if (const auto* const client = static_cast<const db_client*>(clients.borrowed_extension(borrowed_db_kind_key(), alias))) {
+            return db_executor_access::make_scoped(*client, scope, io_metrics, stop);
         }
-        return client->executor().bind_caller_scope(scope, io_metrics, stop);
     }
     auto* const databases = static_cast<db_registry*>(clients.capability_registry(db_capability_key()));
     if (!clients.attached() || databases == nullptr) {
         throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
     }
-    return databases->get(alias, scope, io_metrics).bind_caller_scope(scope, io_metrics, stop);
+    return databases->get(alias, scope, io_metrics, stop);
 }
 
 }  // namespace ruvia::detail

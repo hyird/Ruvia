@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -56,22 +57,56 @@ namespace detail {
     return static_cast<std::uint32_t>(stream_id);
 }
 
-class http2_connection_owner_endpoint final : public detail::http_received_data_target {
+class http2_credit_target final : public detail::http_received_data_target {
 public:
-    http2_connection_owner_endpoint(http_connection_role role, const http2_engine_options& options) :
-        detail::http_received_data_target(detail::http_received_data_target::ops_for<http2_connection_owner_endpoint>()),
-        connection_(role, options) {}
+    explicit http2_credit_target(detail::http2_engine* engine) noexcept :
+        detail::http_received_data_target(detail::http_received_data_target::ops_for<http2_credit_target>()),
+        engine_(engine) {}
 
     void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept {
+        if (engine_ == nullptr || bytes == 0) {
+            return;
+        }
         const auto native_id = try_http2_stream_id(stream_id);
         if (!native_id) {
             return;
         }
         while (bytes != 0) {
             const auto chunk = static_cast<std::uint32_t>(bytes < UINT32_MAX ? bytes : UINT32_MAX);
-            connection_.return_received_data(*native_id, chunk);
+            engine_->return_received_data(*native_id, chunk);
             bytes -= chunk;
         }
+    }
+
+    void detach() noexcept {
+        engine_ = nullptr;
+    }
+
+private:
+    detail::http2_engine* engine_;
+};
+
+class http2_connection_owner_endpoint final {
+public:
+    struct credit_target_reference final {
+        explicit credit_target_reference(http2_credit_target& target) noexcept :
+            target_(target) {}
+        credit_target_reference(const credit_target_reference&) = delete;
+        credit_target_reference& operator=(const credit_target_reference&) = delete;
+        ~credit_target_reference() {
+            target_.detach();
+            target_.release();
+        }
+
+        http2_credit_target& target_;
+    };
+
+    http2_connection_owner_endpoint(http_connection_role role, const http2_engine_options& options) :
+        connection_(role, options),
+        credit_target_(*detail::http_received_data_target::create<http2_credit_target>(&connection_)) {}
+
+    void detach_credit_target() noexcept {
+        credit_target_.target_.detach();
     }
 
     template <typename event_record_type>
@@ -83,22 +118,26 @@ public:
             http_stream_request_head_access::refresh_content(value, stream != nullptr ? stream->request_content_indication() : http_request_content_indication::no_content);
             return ::ruvia::http2_event(std::move(value));
         } else if constexpr (std::is_same_v<value_type, detail::http2_data_record>) {
-            return ::ruvia::http2_event(detail::http_stream_event_access::make<http_stream_data_event>(value.stream_id_, value.kind_, as_bytes(value.bytes_), false, detail::http_received_data_credit_access::make(this, value.stream_id_, value.flow_control_bytes_)));
+            return ::ruvia::http2_event(detail::http_stream_event_access::make<http_stream_data_event>(value.stream_id_, value.kind_, as_bytes(value.bytes_), false, detail::http_received_data_credit_access::make(&credit_target_.target_, value.stream_id_, value.flow_control_bytes_)));
         } else {
             return ::ruvia::http2_event(std::move(value));
         }
     }
 
     detail::http2_engine connection_;
+    credit_target_reference credit_target_;
 };
 
-}  // namespace detail
-
-void http2_connection::impl_deleter_type::operator()(detail::http2_connection_owner_endpoint* value) const noexcept {
-    if (value != nullptr) {
-        value->release();
-    }
+http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_connection& connection) noexcept {
+    const auto& tracker = connection.impl_->connection_.progress();
+    return {.dirty_streams_ = tracker.dirty_streams(), .wake_all_ = tracker.wake_all()};
 }
+
+void http_multiplex_progress_access::clear(http2_connection& connection) noexcept {
+    connection.impl_->connection_.clear_progress();
+}
+
+}  // namespace detail
 
 http2_connection::http2_connection(http_connection_role role, const engine_options& wrapped_options) {
     const auto& options = wrapped_options.value_;
@@ -112,7 +151,7 @@ http2_connection::http2_connection(http_connection_role role, const engine_optio
     if (options.max_concurrent_streams_ == 0 || options.max_concurrent_streams_ > 65536 || options.initial_window_size_ > 0x7fffffffU || options.max_frame_size_ < http2_default_max_frame_size || options.max_frame_size_ > http2_max_frame_size || options.max_header_list_size_ == 0 || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
     }
-    impl_.reset(detail::http_received_data_target::create<detail::http2_connection_owner_endpoint>(role, options));
+    impl_ = std::make_unique<detail::http2_connection_owner_endpoint>(role, options);
     impl_->connection_.begin_connection();
 }
 
@@ -158,7 +197,11 @@ http2_connection http2_connection::client(http2_client_options options) {
                        }});
 }
 
-http2_connection::~http2_connection() = default;
+http2_connection::~http2_connection() {
+    if (impl_ != nullptr) {
+        impl_->detach_credit_target();
+    }
+}
 http2_connection::http2_connection(http2_connection&&) noexcept = default;
 http2_connection& http2_connection::operator=(http2_connection&&) noexcept = default;
 

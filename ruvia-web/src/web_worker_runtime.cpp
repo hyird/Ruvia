@@ -28,7 +28,6 @@
 #include "server_listener.h"
 #include "server_options.h"
 #include "worker_capabilities.h"
-#include "worker_io_timer.h"
 
 namespace ruvia {
 
@@ -121,11 +120,11 @@ struct abandon_reservation_deleter final {
 };
 using abandon_reservation_type = std::unique_ptr<web_worker_dispatch, abandon_reservation_deleter>;
 
-void cancel_queued_job(root_task_state<void>& completion) noexcept {
+void cancel_queued_job(root_result_state<void>& completion) noexcept {
     try {
-        completion.completion().complete_failure(std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled), "web worker stopped before starting the job")), false);
+        completion.complete_failure(std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled), "web worker stopped before starting the job")), false);
     } catch (...) {
-        completion.completion().complete_failure(std::current_exception(), false);
+        completion.complete_failure(std::current_exception(), false);
     }
 }
 
@@ -138,13 +137,16 @@ struct queued_web_job final {
         reservation_(std::move(reservation)),
         completion_(std::move(completion)),
         callback_(std::move(callback)) {}
-    queued_web_job(queued_web_job&&) noexcept = default;
+    queued_web_job(const queued_web_job&) = delete;
+    queued_web_job& operator=(const queued_web_job&) = delete;
 
     ~queued_web_job() {
-        if (reservation_ && completion_) {
+        if (reservation_) {
             callback_ = nullptr;
             reservation_.reset();
-            cancel_queued_job(*completion_);
+            if (completion_) {
+                cancel_queued_job(*completion_);
+            }
         }
     }
 };
@@ -186,13 +188,21 @@ web_worker_post_result web_worker_dispatch::post(job_type job, completion_type* 
     outstanding_.fetch_add(1, std::memory_order_acq_rel);
     abandon_reservation_type reservation(this);
     auto result = worker_.post_payload(std::move(job), [&](job_type&& admitted) -> move_only_function<void()> {
+        auto completion = tracked != nullptr ? make_root_void_result(worker_) : completion_type{};
+        auto queued = std::make_unique<queued_web_job>(std::move(reservation), completion, std::move(admitted));
         if (tracked != nullptr) {
-            *tracked = std::make_shared<root_task_state<void>>(worker_, std::weak_ptr<event_loop_state>{});
+            *tracked = std::move(completion);
         }
-        return [queued = queued_web_job(std::move(reservation), tracked == nullptr ? nullptr : *tracked, std::move(admitted))]() mutable {
-            auto* dispatch = queued.reservation_.release();
-            dispatch->start(std::move(queued.callback_), std::move(queued.completion_));
+        auto runner = [ticket = std::move(queued)]() mutable {
+            auto owned = std::move(ticket);
+            auto* const dispatch = owned->reservation_.release();
+            auto callback = std::move(owned->callback_);
+            auto tracked_completion = std::move(owned->completion_);
+            owned.reset();
+            dispatch->start(std::move(callback), std::move(tracked_completion));
         };
+        static_assert(move_only_function_fits_inline<decltype(runner)>);
+        return runner;
     });
     switch (result.status()) {
         case post_status::accepted:
@@ -236,7 +246,7 @@ void web_worker_dispatch::start(job_type job, completion_type completion) {
         job = nullptr;
         abandon();
         if (completion) {
-            completion->completion().complete_failure(std::current_exception());
+            completion->complete_failure(std::current_exception());
             return;
         }
         throw;
@@ -258,7 +268,11 @@ ruvia::task<void> web_worker_dispatch::run(job_type job, completion_type complet
         failed_count_.fetch_add(1, std::memory_order_relaxed);
     }
     if (completion) {
-        completion->completion().complete_failure(std::move(failure));
+        if (failure) {
+            completion->complete_failure(std::move(failure));
+        } else {
+            completion->complete_success();
+        }
     } else if (failure) {
         // A failed job fails its worker, like any other worker-owned work.
         (void)runtime_.fail(std::move(failure));
@@ -355,6 +369,10 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
             [this]() noexcept {
         stop_admission_on_context();
     },
+        .finalize_ =
+            [this]() noexcept {
+        finalize_on_context();
+    },
         .failure_ =
             [this](std::exception_ptr failure) noexcept {
         stop_source_.request_stop();
@@ -362,6 +380,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
         options_.failure_.notify(failure);
     },
         .shutdown_ = [this]() noexcept {
+        finalize_on_context();
         connections_.retire_tls();
         worker_state_ = http_server_worker_state::stopped;
     },
@@ -403,9 +422,13 @@ void web_worker_runtime::stop_admission_on_context() noexcept {
     stop_service_on_context();
     capabilities_.close_now();
     stop_signal_.notify();
-    if (!capabilities_.has_live_peer_dependencies()) {
+    if (!capabilities_.has_retained_io()) {
         runtime_.finalize();
     }
+}
+
+void web_worker_runtime::finalize_on_context() noexcept {
+    capabilities_.release_retained_io();
 }
 
 task<void> web_worker_runtime::run_worker() {
@@ -415,8 +438,8 @@ task<void> web_worker_runtime::run_worker() {
         if (!stop_token_.stop_requested()) {
             connections_.prepare();
             co_await capabilities_.start();
-            if (capabilities_.has_live_peer_dependencies()) {
-                keep_io_timers_until_finalize(runtime_.worker());
+            if (!stop_token_.stop_requested() && capabilities_.has_live_peer_dependencies()) {
+                capabilities_.activate_retained_io();
             }
             // Ignored once stopping: core has already aborted the barrier.
             runtime_.mark_ready();

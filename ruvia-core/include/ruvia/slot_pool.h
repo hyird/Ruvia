@@ -159,6 +159,7 @@ public:
     // A release that names no live lease is a caller bug and cannot be
     // reported through a noexcept path.
     void release(std::size_t slot) noexcept {
+        detail::pool_lease_access::require_leased(scheduler_, slot);
         (void)clear_deadline(slot);
         scheduler_.release(slot);
     }

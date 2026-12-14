@@ -43,26 +43,41 @@ inline constexpr std::size_t brotli_decoder_table_allowance = 3U * 1024U * 1024U
 }
 
 [[nodiscard]] std::size_t estimate_brotli_encoder_working_set(int window_bits, int quality) noexcept {
-    // Query Brotli's worst-case peak working-set for the configured window and
-    // quality using an input size covering the full window.
-    const auto full_window_input = window_bits >= 0 && window_bits < static_cast<int>(sizeof(std::size_t) * 8) ? (std::size_t{1} << window_bits) : (std::numeric_limits<std::size_t>::max)();
-    const auto estimate = BrotliEncoderEstimatePeakMemoryUsage(quality, window_bits, full_window_input);
-    if (quality < 10) {
-        return (std::max)(estimate, std::size_t{4096});
+    constexpr auto max_size = (std::numeric_limits<std::size_t>::max)();
+    const auto saturating_add = [](std::size_t left, std::size_t right) noexcept {
+        return right > max_size - left ? max_size : left + right;
+    };
+    const int clamped_quality = std::clamp(quality, BROTLI_MIN_QUALITY, BROTLI_MAX_QUALITY);
+    const int clamped_window = std::clamp(window_bits, BROTLI_MIN_WINDOW_BITS, BROTLI_LARGE_MAX_WINDOW_BITS);
+    // Size for an unbounded streaming session: input_size must cover at least
+    // 2 * max(window, max_input_block) so libbrotli accounts for the full
+    // streaming ringbuffer rather than shrinking lgblock to a single window.
+    const int stream_input_bits = (std::max)(clamped_window, BROTLI_MAX_INPUT_BLOCK_BITS) + 1;
+    const std::size_t stream_input_bytes = stream_input_bits < static_cast<int>(sizeof(std::size_t) * 8) ? (std::size_t{1} << stream_input_bits) : max_size;
+    const std::size_t estimate = BrotliEncoderEstimatePeakMemoryUsage(clamped_quality, clamped_window, stream_input_bytes);
+    // BrotliEncoderEstimatePeakMemoryUsage excludes the streaming bit-stream
+    // output buffer (`storage_`) and transient metablock histogram/state slack.
+    constexpr std::size_t streaming_output_allowance = std::size_t{1} << 20;
+    if (clamped_quality < 10) {
+        return (std::max)(saturating_add(estimate, streaming_output_allowance), std::size_t{4096});
     }
     // Upstream libbrotli adds a hardcoded 200 MiB enwik8 constant for
-    // quality >= 10 regardless of window_bits. Replace that constant with
-    // window-proportional HQ block-splitting and Zopfli headroom, bounded above
-    // by upstream's estimate; soft budget fallback absorbs transient spikes.
+    // quality >= 10 regardless of window_bits. Replace that constant with the
+    // deterministic HQ Zopfli and block-splitter working set for the effective
+    // HQ input block (`lgblock = clamp(lgwin, 16, 18)`) plus multi-block
+    // command and streaming output headroom.
     constexpr std::size_t brotli_hq_enwik8_allowance = std::size_t{200} << 20;
-    const auto max_size = (std::numeric_limits<std::size_t>::max)();
-    const auto hq_headroom = full_window_input > max_size / 8 ? max_size : full_window_input * 8;
+    const int hq_block_bits = std::clamp(clamped_window, BROTLI_MIN_INPUT_BLOCK_BITS, 18);
+    const std::size_t hq_block_bytes = std::size_t{1} << hq_block_bits;
+    const std::size_t zopfli_multiplier = clamped_quality == 10 ? 32U : 72U;
+    const std::size_t hq_working_set = saturating_add(hq_block_bytes * zopfli_multiplier, streaming_output_allowance * 2);
     if (estimate > brotli_hq_enwik8_allowance) {
-        const auto base = estimate - brotli_hq_enwik8_allowance;
-        const auto adjusted = hq_headroom > max_size - base ? max_size : base + hq_headroom;
-        return (std::max)((std::min)(estimate, adjusted), std::size_t{4096});
+        const std::size_t base = estimate - brotli_hq_enwik8_allowance;
+        const std::size_t adjusted = saturating_add(base, hq_working_set);
+        const std::size_t ceiling = saturating_add(estimate, streaming_output_allowance * 2);
+        return (std::max)((std::min)(ceiling, adjusted), std::size_t{4096});
     }
-    return (std::max)(estimate, std::size_t{4096});
+    return (std::max)(saturating_add(estimate, hq_working_set), std::size_t{4096});
 }
 
 }  // namespace
@@ -89,7 +104,6 @@ brotli_encoder_stream::brotli_encoder_stream(int window_bits, std::size_t max_me
     if (state_ == nullptr) {
         allocation_.rethrow_if_failed();
     }
-    allocation_.enable_soft_budget_fallback();
 }
 
 brotli_encoder_stream::~brotli_encoder_stream() = default;

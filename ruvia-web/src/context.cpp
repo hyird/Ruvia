@@ -804,18 +804,16 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         .apply_rate_limit_ = false,
         .verify_target_origin_ = false,
     };
+    detail::http_response_tail tail(request, {});
+    auto services = runtime_services().for_subrequest(stop);
+    tail.bind_services(services);
     http_response response;
-    // Admission borrows the input and services across suspension.
-    const detail::http_request_admission_input input{
-        .request_ = request,
-        .resolution_ = resolution,
-        .coding_ = http_response_coding_selection_for(request),
-    };
-    const auto services = runtime_services().for_subrequest(stop);
-    auto admission = co_await detail::admit_and_dispatch_buffered_request(routes, input, policy, services, response);
-    if (detail::http_response_needs_not_acceptable(admission.tail().coding_policy(), request, response) && !response.status().is_error()) {
+    const detail::http_request_admission_input input{.resolution_ = resolution};
+    co_await tail.dispatch_buffered(routes, input, policy, services, response);
+    if (detail::http_response_needs_not_acceptable(tail.coding_policy(), request, response) && !response.status().is_error()) {
         // Finish constructing the error arguments before suspension so MSVC LTCG can tail-transfer.
-        auto recovery = routes.respond_error(request, detail::http_not_acceptable_coding_error(), admission.services());
+        const auto recovery_services = tail.effective_services(services);
+        auto recovery = tail.effective_routes(routes).respond_error(request, detail::http_not_acceptable_coding_error(), recovery_services);
         response = co_await std::move(recovery);
     }
     // The error handler answers the 406 with any response shape, so the file
@@ -2122,7 +2120,7 @@ std::optional<std::string_view> context_request::cookie(std::string_view name) c
     if (const auto& cache = context_->request_storage().cookies_) {
         return cache->get(name);
     }
-    return context_->request_.cookie(name);
+    return detail::find_first_request_cookie(context_->request_, name);
 }
 
 http_unique_field_lookup context_request::unique_cookie(std::string_view name) const {

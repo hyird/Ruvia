@@ -78,8 +78,6 @@ void throw_if_abandoned(const http_client_response_state& state_value) {
     }
 }
 
-// Scheme and TLS profile are fixed for the pool. The hash only narrows the
-// candidates; serves() still checks both transport names, port and protocol.
 [[nodiscard]] std::uint64_t transport_route_hash(std::string_view dial_host, std::uint16_t port, std::string_view server_name) noexcept {
     auto hash = fnv1a_offset_basis;
     for (const char ch : server_name.empty() ? dial_host : server_name) {
@@ -91,19 +89,16 @@ void throw_if_abandoned(const http_client_response_state& state_value) {
 
 template <typename owner_type>
 [[nodiscard]] auto* find_connection_slot(std::vector<owner_type>& owners, const http_client_response_state& state_value) noexcept {
-    if (state_value.connection_index_ >= owners.size()) {
+    const auto* ex = state_value.exchange_control();
+    if (ex == nullptr || ex->connection_index_ >= owners.size()) {
         return static_cast<typename owner_type::element_type*>(nullptr);
     }
-    auto* const connection_value = owners[state_value.connection_index_].get();
-    return connection_value != nullptr && connection_value->serial() == state_value.connection_serial_ ? connection_value : nullptr;
+    auto* const connection_value = owners[ex->connection_index_].get();
+    return connection_value != nullptr && connection_value->serial() == ex->connection_serial_ ? connection_value : nullptr;
 }
 
 [[nodiscard]] bool is_primary_dial(const http_client_config_storage& config, std::string_view host, std::uint16_t port) noexcept {
     return port == config.dial_port_ && http_ascii_equals_ignore_case(host, config.dial_host_);
-}
-
-[[nodiscard]] bool is_multiplexed_connection(const http_client_connection& connection) noexcept {
-    return connection.protocol_ != http_client_connection::protocol_type::http1;
 }
 
 [[nodiscard]] std::string_view connection_dial_host(const http_client_connection& connection) noexcept {
@@ -122,15 +117,7 @@ template <typename owner_type>
     return connection.connected_ || connection.users_ != 0;
 }
 
-void close_idle_connection(http_client_connection& connection) noexcept {
-    connection.close_idle();
-}
-
 #ifdef RUVIA_ENABLE_HTTP3
-[[nodiscard]] constexpr bool is_multiplexed_connection(const http3_client_connection&) noexcept {
-    return true;
-}
-
 [[nodiscard]] std::string_view connection_dial_host(const http3_client_connection& connection) noexcept {
     return connection.route().host_;
 }
@@ -148,14 +135,8 @@ void close_idle_connection(http_client_connection& connection) noexcept {
     return connection.connection_id() != 0 || connection.users_ != 0;
 }
 
-void close_idle_connection(http3_client_connection& connection) noexcept {
-    connection.close();
-}
-
-// How long an alternative service that failed to connect stays unused.
 constexpr std::chrono::minutes alternative_service_retry_delay{5};
 
-// Borrow the usual unescaped authority. Only a quoted-pair needs decoded storage.
 [[nodiscard]] std::string_view alt_svc_authority_text(std::string_view field, std::string& decoded) {
     if (field.find('\\') == std::string_view::npos) {
         return is_http_quoted_string(field) ? field.substr(1, field.size() - 2) : std::string_view{};
@@ -191,17 +172,50 @@ constexpr std::chrono::minutes alternative_service_retry_delay{5};
     if (advertised_host.empty()) {
         return origin_dial_host;
     }
-    // A URI IP literal retains brackets in Alt-Used, not when dialing.
     return advertised_host.starts_with('[') ? advertised_host.substr(1, advertised_host.size() - 2) : advertised_host;
 }
 #endif
 }  // namespace
 
+http_client_cancellation_guard::directory_lease::directory_lease(http_client_pool& pool, http_client_cancel_entry& entry) :
+    pool_(pool),
+    ticket_(pool.register_cancellation(entry)) {}
+
+http_client_cancellation_guard::directory_lease::~directory_lease() {
+    pool_.unregister_cancellation(ticket_);
+}
+
+http_client_cancellation_guard::http_client_cancellation_guard(http_client_pool& pool, void* context, void (*on_cancel)(void*) noexcept) :
+    entry_{.context_ = context, .cancel_ = on_cancel},
+    directory_lease_(pool, entry_),
+    registration_(pool.cancellation_target(), registered_ticket_, directory_lease_.ticket_) {}
+
+http_client_cancellation_guard::~http_client_cancellation_guard() {
+    registration_.reset();
+}
+
+void http_client_cancellation_guard::arm(const stop_token& stop) {
+    registration_.arm(stop);
+}
+
+http_client_response_cancellation::http_client_response_cancellation(http_client_pool& pool, http_client_response_state& response, void* context, void (*on_cancel)(void*) noexcept) :
+    response_(response),
+    guard_(pool, context, on_cancel) {
+    if (auto* ex = response_.exchange_control()) {
+        ex->cancellation_ticket_ = guard_.ticket();
+    }
+}
+
+http_client_response_cancellation::~http_client_response_cancellation() {
+    if (auto* ex = response_.exchange_control(); ex != nullptr && ex->cancellation_ticket_ == guard_.ticket()) {
+        ex->cancellation_ticket_ = 0;
+    }
+}
+
 bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept {
     return failure == make_error_code(http_client_errc::io_error) && !response.has_output() && is_http_method_idempotent(request.method()) && !response.head_ready_ && response.informational_.empty() && !response.abandoned_;
 }
 
-// Moves a request from buffered to in flight once a connection serves it.
 struct http_client_pool::request_admission final {
     http_client_pool& pool_;
     bool in_flight_{false};
@@ -218,43 +232,6 @@ struct http_client_pool::request_admission final {
             --pool_.requests_buffered_;
         }
     }
-};
-
-// One admission wait's cancellation: a stop reaches cancel_operation_by_id(),
-// which wakes admission waiters to observe it.
-struct http_client_pool::admission_waiter final {
-    admission_waiter(http_client_pool& pool, http_client_response_state& state_value, const stop_token& stop) :
-        pool_(pool),
-        next_(pool.admission_waiters_),
-        cancellation_(pool.cancellation_target_, cancellation_id_, state_value) {
-        pool_.admission_waiters_ = this;
-        try {
-            cancellation_.arm(stop);
-        } catch (...) {
-            unlink();
-            throw;
-        }
-    }
-    admission_waiter(const admission_waiter&) = delete;
-    admission_waiter& operator=(const admission_waiter&) = delete;
-    ~admission_waiter() {
-        unlink();
-    }
-    void unlink() noexcept {
-        auto** link = &pool_.admission_waiters_;
-        while (*link != this) {
-            if (*link == nullptr) {
-                std::terminate();
-            }
-            link = &(*link)->next_;
-        }
-        *link = next_;
-    }
-
-    http_client_pool& pool_;
-    admission_waiter* next_;
-    std::uint64_t cancellation_id_{};
-    http_client_response_cancellation<http_client_cancellation_target> cancellation_;
 };
 
 http_client_pool::http_client_pool(asio::io_context& io_context, const worker_ref& worker_value, http_client_config_storage config, const http_client_worker_services& services) :
@@ -274,8 +251,6 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     admission_signal_(worker_),
     reclaim_signal_(worker_),
     dns_changed_(worker_) {
-    // Connections are created on demand; a DNS alias still needs its lookup
-    // pool from the start.
     if (!config_.dial_host_.empty()) {
         require_client_host_lookup(config_.dial_host_, worker_);
     }
@@ -375,8 +350,6 @@ void http_client_pool::install_addresses(dns_resolve_result result, dns_update_p
         if (policy == dns_update_policy::retire_missing) {
             retire_unresolved(config_.dial_host_, config_.dial_port_, dns_addresses_);
         } else {
-            // Only connections dialed through this snapshot: request routes
-            // with their own dial host keep theirs.
             for_each_connection([this](auto& connection) noexcept {
                 if (is_primary_dial(config_, connection_dial_host(connection), connection_dial_port(connection))) {
                     connection.retire_addresses();
@@ -541,8 +514,6 @@ void http_client_pool::retire_unresolved(std::string_view host, std::uint16_t po
 
 task<void> http_client_pool::background_refresh_dns() {
     try {
-        // Distinct DNS dial targets of the live connections; IP literals and
-        // routes without a connection cost no query.
         std::vector<std::pair<std::string, std::uint16_t>> targets;
         for_each_connection([&targets](const auto& connection) {
             if (!connection_is_live(connection)) {
@@ -561,7 +532,6 @@ task<void> http_client_pool::background_refresh_dns() {
             targets.emplace_back(std::string(host), port);
         });
         for (const auto& [host, port] : targets) {
-            // A worker running its bound of refreshes defers the rest to the next period.
             if (closing_ || !worker_limits_->try_begin_dns_refresh()) {
                 break;
             }
@@ -590,7 +560,6 @@ task<void> http_client_pool::background_refresh_dns() {
                     try {
                         install_addresses(std::move(result), dns_update_policy::retire_missing);
                     } catch (const http_client_error&) {
-                        // A snapshot the validator rejects leaves the previous one.
                     }
                 }
             } else {
@@ -626,12 +595,8 @@ bool http_client_pool::close_connection(std::uint64_t id) noexcept {
 }
 
 http_client_pool::~http_client_pool() {
-    // Cold construction publishes no response or worker-local connection
-    // work. A joined pool has already retired both. Only an active pool
-    // needs the worker-affine shutdown path.
-    if (response_memory_ && response_memory_->active()) {
+    if ((response_memory_ && response_memory_->active()) || !idle_lists_[0].empty() || !idle_lists_[1].empty()) {
         close_now();
-        worker_limits_->leave(*this);
     }
     cancellation_target_->detach(*this);
 }
@@ -642,8 +607,7 @@ void http_client_pool::close_now() noexcept {
     }
     dns_refresh_timer_.cancel();
     dns_stop_.request_stop();
-    // Admission waiters observe closing_; connection shutdown aborts every
-    // connect and exchange.
+    unlink_all_idle();
     admission_signal_.notify();
     reclaim_signal_.notify();
     for_each_connection([](auto& connection_value) noexcept {
@@ -657,14 +621,11 @@ task<void> http_client_pool::join() {
     }
     background_joined_ = true;
     dns_refresh_timer_.cancel();
-    worker_limits_->leave(*this);
+    unlink_all_idle();
     std::exception_ptr failure;
     try {
         co_await background_tasks_.join();
     } catch (...) {
-        // A child failure is observable only after join retired every child.
-        // If join itself could not start, its live drivers still borrow the
-        // transport owners below: this is a terminal ownership violation.
         if (background_tasks_.size() != 0) {
             std::terminate();
         }
@@ -680,12 +641,11 @@ task<void> http_client_pool::join() {
         }
     }
 #endif
-    // Consumers own their response storage independently of transport. Retire
-    // every client borrow, including completed responses, before its owners.
     response_memory_->detach_transport_bindings(*this);
     pushes_.clear();
     advertisements_.retire();
     response_memory_.reset();
+    unlink_all_idle();
     {
         auto retired_connections = std::exchange(connections_, {});
 #ifdef RUVIA_ENABLE_HTTP3
@@ -701,26 +661,36 @@ task<void> http_client_pool::join() {
 }
 
 http_client_stats http_client_pool::stats() const noexcept {
-    std::size_t idle = 0;
-    for_each_connection([&idle](const auto& connection_value) noexcept {
-        idle += connection_value.idle() ? 1U : 0U;
-    });
-    return {.buffered_requests_ = requests_buffered_, .in_flight_requests_ = requests_in_flight_, .completed_requests_ = completed_requests_, .failed_requests_ = failed_requests_, .plaintext_bytes_sent_ = wire_counters_.sent_, .plaintext_bytes_received_ = wire_counters_.received_, .idle_connections_with_pending_input_ = idle_connections_with_pending_input_, .open_connections_ = open_connections_, .idle_connections_ = idle, .dns_refreshes_ = dns_refreshes_, .dropped_advertisements_ = advertisements_.dropped(), .received_pushes_ = received_pushes_, .rejected_pushes_ = rejected_pushes_};
+    const std::size_t idle = idle_lists_[0].size() + idle_lists_[1].size();
+    return {
+        .buffered_requests_ = requests_buffered_,
+        .in_flight_requests_ = requests_in_flight_,
+        .completed_requests_ = completed_requests_,
+        .failed_requests_ = failed_requests_,
+        .plaintext_bytes_sent_ = wire_counters_.sent_,
+        .plaintext_bytes_received_ = wire_counters_.received_,
+        .idle_connections_with_pending_input_ = idle_connections_with_pending_input_,
+        .open_connections_ = open_connections_,
+        .idle_connections_ = idle,
+        .dns_refreshes_ = dns_refreshes_,
+        .dropped_advertisements_ = advertisements_.dropped(),
+        .received_pushes_ = received_pushes_,
+        .rejected_pushes_ = rejected_pushes_,
+    };
+}
+
+std::uint64_t http_client_pool::register_cancellation(http_client_cancel_entry& entry) {
+    return cancellation_directory_.insert(&entry);
+}
+
+void http_client_pool::unregister_cancellation(std::uint64_t ticket) noexcept {
+    (void)cancellation_directory_.erase(ticket);
 }
 
 void http_client_pool::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    if (cancellation_id == 0) {
-        return;
+    if (auto* const entry = cancellation_directory_.erase(cancellation_id)) {
+        entry->cancel();
     }
-    for (auto* waiter = admission_waiters_; waiter != nullptr; waiter = waiter->next_) {
-        if (waiter->cancellation_id_ == cancellation_id) {
-            admission_signal_.notify();
-            return;
-        }
-    }
-    (void)any_connection([cancellation_id](auto& connection_value) noexcept {
-        return connection_value.cancel_by_id(cancellation_id);
-    });
 }
 
 void http_client_pool::reprioritize(http_client_response_state& state_value, http_priority priority) {
@@ -762,14 +732,20 @@ std::optional<http_client_push> http_client_pool::next_push() {
 
 void http_client_pool::spawn_request(http_client_request_storage request, operation_options options, http_client_response_state& state_value) {
     state_value.buffered_limit_ = config_.max_response_bytes_;
-    state_value.max_decompression_ratio_ = config_.max_decompression_ratio_;
-    state_value.max_decompressed_response_bytes_ = config_.max_decompressed_response_bytes_;
-    state_value.effective_connect_timeout_ = detail::constrain_http_client_timeout(config_.connect_timeout_, request.options_.timeouts_.connect_);
-    state_value.effective_read_timeout_ = detail::constrain_http_client_timeout(config_.read_timeout_, request.options_.timeouts_.read_);
-    state_value.effective_write_timeout_ = detail::constrain_http_client_timeout(config_.write_timeout_, request.options_.timeouts_.write_);
-    state_value.effective_acquire_timeout_ = detail::constrain_http_client_timeout(config_.acquire_timeout_, request.options_.timeouts_.acquire_);
     state_value.decode_content_ = request.options_.decode_content_.value_or(config_.decode_content_);
-    state_value.informational_callback_ = request.informational_;
+    auto& ex = state_value.ensure_exchange_control();
+    ex.max_decompression_ratio_ = config_.max_decompression_ratio_;
+    ex.max_decompressed_response_bytes_ = config_.max_decompressed_response_bytes_;
+    const auto* tunnel = state_value.tunnel();
+    ex.timeouts_ = {
+        .connect_ = detail::constrain_http_client_timeout(config_.connect_timeout_, request.options_.timeouts_.connect_),
+        .read_ = detail::constrain_http_client_timeout(config_.read_timeout_, request.options_.timeouts_.read_),
+        .write_ = detail::constrain_http_client_timeout(config_.write_timeout_, request.options_.timeouts_.write_),
+        .acquire_ = detail::constrain_http_client_timeout(config_.acquire_timeout_, request.options_.timeouts_.acquire_),
+        .tunnel_idle_ = tunnel != nullptr ? tunnel->config_.idle_timeout_ : std::nullopt,
+        .websocket_ = request.websocket() != nullptr,
+    };
+    ex.informational_callback_ = request.informational_;
     background_tasks_.spawn(execute_into(std::move(request), std::move(options), &state_value));
 }
 
@@ -778,15 +754,10 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_p
         require_accepting();
         http_client_response response(*this);
         auto& state_value = *response.state_;
-        auto& tunnel = state_value.output_state_.emplace<http_client_tunnel_state>(state_value, config, request.udp_tunnel());
+        auto& tunnel = state_value.emplace_tunnel_mode(config, request.udp_tunnel());
         spawn_request(std::move(request), std::move(options), state_value);
         co_await state_value.await_head("CONNECT handshake failed");
         if (tunnel.accepted_) {
-#ifdef RUVIA_ENABLE_HTTP3
-            if (state_value.transport_ == http_client_response_transport::http3) {
-                tunnel.bind_native_datagrams();
-            }
-#endif
             co_return http_client_tunnel_result(http_client_tunnel(std::move(response)));
         }
         co_return http_client_tunnel_result(std::move(response));
@@ -799,7 +770,7 @@ http_client_exchange http_client_pool::open_request(http_client_request_storage 
     require_accepting();
     http_client_response response(*this);
     auto& state_value = *response.state_;
-    state_value.output_state_.emplace<http_client_upload_state>(state_value.memory_domain().worker(), upload);
+    (void)state_value.emplace_upload_mode(upload);
     spawn_request(std::move(request), std::move(options), state_value);
     return http_client_exchange(std::move(response));
 }
@@ -822,25 +793,24 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
     try {
         try {
             throw_if_abandoned(*state_value);
-            // A CONNECT method names a tunnel on every HTTP version, so reject
-            // a regular request before choosing a route or writing any bytes.
             if (!request.is_tunnel() && http_request_head_view{.method_ = request.method()}.kind() != http_request_head_kind::regular) {
                 throw http_client_error(make_error_code(http_client_errc::invalid_request), "CONNECT requires the tunnel request entry");
             }
-            // The storage is at its final address in this frame.
             request.resolve_route(config_);
         } catch (...) {
             ++failed_requests_;
             throw;
         }
-        // Response heads borrow this route only while the exchange runs.
+        auto& ex = state_value->ensure_exchange_control();
         struct route_binding final {
             http_client_response_state& state_;
             ~route_binding() {
-                state_.route_ = nullptr;
+                if (auto* current_ex = state_.exchange_control()) {
+                    current_ex->route_ = nullptr;
+                }
             }
         } route_binding_value{*state_value};
-        state_value->route_ = &request.route();
+        ex.route_ = &request.route();
         const auto timeout = operation_deadline(options.timeout_).constrained_by(config_.request_timeout_);
         if (auto* upload = state_value->upload()) {
             upload->redirect_deadline_ = timeout;
@@ -853,8 +823,9 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             linked_without_dns.emplace(options, request.host_stop());
         }
         const stop_token& cancellation = linked_with_dns ? linked_with_dns->options().stop_token_ : linked_without_dns->options().stop_token_;
-        state_value->informational_stop_ = cancellation;
-        const auto acquire_timeout = timeout.constrained_by(state_value->effective_acquire_timeout_);
+        ex.informational_stop_ = cancellation;
+        client_exchange_deadline_tracker deadlines(timeout, ex.timeouts_);
+        const auto acquire_timeout = deadlines.begin_acquire();
         if (requests_buffered_ >= config_.max_buffered_requests_) {
             ++failed_requests_;
             throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
@@ -872,9 +843,9 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             }
 #ifdef RUVIA_ENABLE_HTTP3
             const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && !alternative_services_.empty()));
-            if (!try_http3 || !co_await execute_http3(request, timeout, acquire_timeout, cancellation, *state_value, admission)) {
+            if (!try_http3 || !co_await execute_http3(request, deadlines, acquire_timeout, cancellation, *state_value, admission)) {
 #endif
-                co_await execute_tcp_request(request, timeout, acquire_timeout, cancellation, *state_value, admission);
+                co_await execute_tcp_request(request, deadlines, acquire_timeout, cancellation, *state_value, admission);
 #ifdef RUVIA_ENABLE_HTTP3
             }
 #endif
@@ -894,7 +865,6 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
                 failure = std::current_exception();
             }
         } catch (...) {
-            // Other exception types are already captured unchanged.
         }
         if (auto* upload = state_value->upload(); state_value->complete_ && upload && !state_value->failure_) {
             if (!upload->failure_) {
@@ -909,12 +879,12 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
     if (auto* output = state_value->output()) {
         output->stop();
     }
+    state_value->finish_exchange_control();
     state_value->head_signal_.notify();
     state_value->body_signal_.notify();
 }
 
 void http_client_pool::require_accepting() const {
-    // join() retires background_tasks_, which then rejects every spawn.
     if (background_joined_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is retired", std::nullopt, nullptr, false);
     }
@@ -972,13 +942,13 @@ bool http_client_pool::reclaim_connection_slots(connection_slots<connection_type
     for (std::size_t index = 0; index < owners.size(); ++index) {
         auto& owner = owners[index];
         if (owner && owner->reclaimable()) {
+            unlink_idle(owner->idle_node_);
             owner.reset();
             slots.first_free_ = (std::min)(slots.first_free_, index);
             --open_connections_;
             reclaimed = true;
         }
     }
-    // Compact once per worker turn, before releasing the trailing positions.
     if (reclaimed) {
         std::erase_if(slots.routes_, [&owners](const route_slot& slot) noexcept {
             return !owners[slot.index_];
@@ -1006,7 +976,6 @@ connection_type* http_client_pool::emplace_connection_slot(connection_slots<conn
         const auto position = std::ranges::upper_bound(slots.routes_, *reuse_hash, {}, &route_slot::hash_);
         slots.routes_.insert(position, route_slot{*reuse_hash, index});
     }
-    // Once indexed, installing the owner and charging its quota cannot throw.
     owners[index] = std::move(owner);
     slots.first_free_ = index + 1;
     ++open_connections_;
@@ -1015,11 +984,7 @@ connection_type* http_client_pool::emplace_connection_slot(connection_slots<conn
 
 template <typename connection_type>
 void http_client_pool::claim_connection(connection_type& connection_value, request_admission& admission) noexcept {
-    if (connection_value.idle_order_ != 0) {
-        auto& counter = is_multiplexed_connection(connection_value) ? idle_multiplexed_ : idle_http1_;
-        counter -= counter != 0 ? 1U : 0U;
-        connection_value.idle_order_ = 0;
-    }
+    unlink_idle(connection_value.idle_node_);
     ++connection_value.users_;
     admission.admit();
 }
@@ -1031,9 +996,6 @@ void http_client_pool::release_connection(connection_type& connection_value) noe
     }
     --connection_value.users_;
     connection_value.on_idle_if_unused();
-    if (connection_value.users_ == 0 && connection_value.idle()) {
-        mark_idle(connection_value.idle_order_, is_multiplexed_connection(connection_value));
-    }
     if (connection_value.reclaimable()) {
         connection_retired();
     } else {
@@ -1058,9 +1020,6 @@ void http_client_pool::connection_retired() noexcept {
 
 void http_client_pool::start_reclaimer() {
     if (!reclaimer_started_) {
-        worker_limits_->join(*this);
-        // Construction can happen outside the bound worker. Only a pool
-        // starting its first connection needs a worker-local refresh timer.
         if (!dns_refresh_timer_.registered()) {
             schedule_dns_refresh();
         }
@@ -1079,8 +1038,6 @@ task<void> http_client_pool::run_reclaimer() {
 }
 
 void http_client_pool::reclaim_connections() noexcept {
-    // Runs on its own worker turn, after the coroutine that retired a
-    // connection unwound: reclaimable() owners have no borrower left.
     bool reclaimed = reclaim_connection_slots(connections_);
 #ifdef RUVIA_ENABLE_HTTP3
     reclaimed = reclaim_connection_slots(http3_connections_) || reclaimed;
@@ -1090,88 +1047,74 @@ void http_client_pool::reclaim_connections() noexcept {
     }
 }
 
-void http_client_pool::mark_idle(std::uint64_t& idle_order, bool multiplexed) noexcept {
-    if (idle_order == 0) {
-        ++(multiplexed ? idle_multiplexed_ : idle_http1_);
+void http_client_pool::link_idle(http_client_idle_node& node, http_client_idle_kind kind) noexcept {
+    if (closing_) {
+        return;
     }
-    idle_order = worker_limits_->next_idle_order();
+    if (node.linked_) {
+        unlink_idle(node);
+    }
+    node.kind_ = kind;
+    node.order_ = worker_limits_->next_idle_order();
+    node.linked_ = true;
+    idle_lists_[static_cast<std::size_t>(kind)].push_back(node);
+    worker_limits_->link_idle(node);
     enforce_idle_limits();
 }
 
-std::optional<http_client_pool::idle_slot> http_client_pool::oldest_idle_slot(std::optional<bool> multiplexed) const noexcept {
-    // Only eviction needs the minimum. Reusing a connection updates its own
-    // timestamp without allocating or retaining a history of pool activity.
-    std::optional<idle_slot> oldest;
-    for_each_connection([&](const auto& owner) noexcept {
-        if (owner.idle_order_ == 0 || owner.users_ != 0 || !owner.idle() || (multiplexed && *multiplexed != is_multiplexed_connection(owner))) {
-            return;
-        }
-        if (!oldest || owner.idle_order_ < oldest->order_) {
-            constexpr bool http3 = !std::is_same_v<std::decay_t<decltype(owner)>, http_client_connection>;
-            oldest = idle_slot{.index_ = owner.index(), .order_ = owner.idle_order_, .http3_ = http3};
-        }
-    });
-    return oldest;
-}
-
-std::size_t http_client_pool::idle_count(bool multiplexed) const noexcept {
-    return multiplexed ? idle_multiplexed_ : idle_http1_;
-}
-
-std::optional<std::uint64_t> http_client_pool::least_recent_idle(bool multiplexed) const noexcept {
-    if (const auto slot = oldest_idle_slot(multiplexed)) {
-        return slot->order_;
+void http_client_pool::unlink_idle(http_client_idle_node& node) noexcept {
+    if (!node.linked_) {
+        node.order_ = 0;
+        return;
     }
-    return std::nullopt;
+    idle_lists_[static_cast<std::size_t>(node.kind_)].erase(node);
+    worker_limits_->unlink_idle(node);
+    node.linked_ = false;
+    node.order_ = 0;
+}
+
+void http_client_pool::evict_idle_node(http_client_idle_node& node) noexcept {
+    unlink_idle(node);
+    node.evict_(node.owner_);
+}
+
+void http_client_pool::unlink_all_idle() noexcept {
+    for (auto& list : idle_lists_) {
+        while (auto* node = list.oldest()) {
+            unlink_idle(*node);
+        }
+    }
 }
 
 void http_client_pool::enforce_idle_limits() noexcept {
     const auto& limits = config_.connection_limits_;
-    if (idle_http1_ > limits.max_idle_http1_ || idle_multiplexed_ > limits.max_idle_multiplexed_) {
-        recount_idle();
-        while (idle_http1_ > limits.max_idle_http1_ && close_least_recent_idle(false)) {
-        }
-        while (idle_multiplexed_ > limits.max_idle_multiplexed_ && close_least_recent_idle(true)) {
-        }
+    while (idle_lists_[0].size() > limits.max_idle_http1_) {
+        evict_idle_node(*idle_lists_[0].oldest());
+    }
+    while (idle_lists_[1].size() > limits.max_idle_multiplexed_) {
+        evict_idle_node(*idle_lists_[1].oldest());
     }
     worker_limits_->enforce_idle_limits();
 }
 
-void http_client_pool::recount_idle() noexcept {
-    // The counters are upper bounds: a connection also stops idling by
-    // closing on its own.
-    idle_http1_ = 0;
-    idle_multiplexed_ = 0;
-    for_each_connection([this](auto& owner) noexcept {
-        if (owner.idle_order_ == 0) {
-            return;
+bool http_client_pool::close_least_recent_idle(std::optional<http_client_idle_kind> kind) noexcept {
+    if (kind.has_value()) {
+        auto* const victim = idle_lists_[static_cast<std::size_t>(*kind)].oldest();
+        if (victim == nullptr) {
+            return false;
         }
-        if (!owner.idle()) {
-            owner.idle_order_ = 0;
-            return;
-        }
-        ++(is_multiplexed_connection(owner) ? idle_multiplexed_ : idle_http1_);
-    });
-}
-
-bool http_client_pool::close_least_recent_idle(std::optional<bool> multiplexed) noexcept {
-    const auto slot = oldest_idle_slot(multiplexed);
-    if (!slot) {
-        return false;
-    }
-    const auto evict = [this](auto& owner) noexcept {
-        auto& count = is_multiplexed_connection(owner) ? idle_multiplexed_ : idle_http1_;
-        --count;
-        owner.idle_order_ = 0;
-        close_idle_connection(owner);
-    };
-#ifdef RUVIA_ENABLE_HTTP3
-    if (slot->http3_) {
-        evict(*http3_connections_.owners_[slot->index_]);
+        evict_idle_node(*victim);
         return true;
     }
-#endif
-    evict(*connections_.owners_[slot->index_]);
+    auto* const oldest_http1 = idle_lists_[0].oldest();
+    auto* const oldest_mux = idle_lists_[1].oldest();
+    if (oldest_http1 == nullptr && oldest_mux == nullptr) {
+        return false;
+    }
+    auto* const victim = (oldest_http1 != nullptr && (oldest_mux == nullptr || oldest_http1->order_ < oldest_mux->order_))
+        ? oldest_http1
+        : oldest_mux;
+    evict_idle_node(*victim);
     return true;
 }
 
@@ -1180,8 +1123,6 @@ bool http_client_pool::admits_new_connection() noexcept {
     if (!max_open || open_connections_ < *max_open) {
         return true;
     }
-    // An owner nothing uses that no longer idles is closing; its reclamation
-    // frees a position, so no further idle connection is closed for it.
     const bool reclaiming = any_connection([](const auto& owner) noexcept {
         return owner.users_ == 0 && !owner.idle();
     });
@@ -1201,8 +1142,6 @@ void http_client_pool::throw_if_admission_ended(const stop_token& stop, const ht
 }
 
 task<void> http_client_pool::wait_for_admission(const operation_deadline& acquire_timeout) {
-    // A connection available at once is taken even past the bound; only
-    // waiting is bounded.
     if (acquire_timeout.expired()) {
         throw_http_client_wait_failure(wait_status::timed_out, "HTTP client connection pool acquire");
     }
@@ -1219,14 +1158,12 @@ task<void> http_client_pool::wait_for_admission(const operation_deadline& acquir
 
 client_alpn http_client_pool::tcp_offer(const http_client_request_storage& request) const noexcept {
     const auto& versions = request.route().versions_;
-    // HTTP/1.1 Upgrade never runs over h2 (RFC 9113 section 8.6).
     if (request.is_upgrade() || !versions.http2_) {
         return client_alpn::http11;
     }
     if (!versions.http1_) {
         return client_alpn::http2;
     }
-    // Plaintext offers nothing to negotiate: HTTP/1.1 is preferred to h2c.
     return config_.scheme_ == http_scheme::http || prefers_http11_ ? client_alpn::http11 : client_alpn::negotiate;
 }
 
@@ -1238,10 +1175,11 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
 #ifdef RUVIA_ENABLE_HTTP2
     const bool may_multiplex = offer == client_alpn::http2 || offer == client_alpn::negotiate;
 #endif
-    admission_waiter waiter(*this, state_value, stop);
-    // Every admission wake rescans the owners. Each candidate is classified
-    // by its use state first; only one that would change the choice pays the
-    // route comparison, so a busy HTTP/1 connection never does.
+    const auto wake_admission = +[](void* target) noexcept {
+        static_cast<http_client_pool*>(target)->admission_signal_.notify();
+    };
+    http_client_response_cancellation waiter(*this, state_value, this, wake_admission);
+    waiter.arm(stop);
     const auto serves_route = [&route, offer](const http_client_connection& candidate) noexcept {
         return candidate.serves(route.dial_host_, route.dial_port_, route.server_name_, offer);
     };
@@ -1270,13 +1208,12 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
 #endif
                 if (candidate->users_ != 0) {
 #ifdef RUVIA_ENABLE_HTTP2
-                    // A connection of this route still negotiating may offer h2.
                     negotiating = negotiating || (may_multiplex && candidate->protocol_ == http_client_connection::protocol_type::unknown && serves_route(*candidate));
 #endif
                     continue;
                 }
-                // The most recently used idle HTTP/1 connection, so the others age out.
-                if (candidate->protocol_ == http_client_connection::protocol_type::http1 && candidate->connected_ && candidate->http1_operations_ == 0 && (selected == nullptr || candidate->idle_order_ > selected->idle_order_) && serves_route(*candidate)) {
+                // Reuse the most recently idle HTTP/1 connection so older ones age out.
+                if (candidate->protocol_ == http_client_connection::protocol_type::http1 && candidate->connected_ && candidate->http1_operations_ == 0 && (selected == nullptr || candidate->idle_order() > selected->idle_order()) && serves_route(*candidate)) {
                     selected = candidate;
                 }
             }
@@ -1298,7 +1235,7 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
     }
 }
 
-task<void> http_client_pool::execute_tcp_request(const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
+task<void> http_client_pool::execute_tcp_request(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
     auto* const connection_value = co_await acquire_tcp_connection(request, acquire_timeout, stop, state_value, admission);
     struct connection_use final {
         http_client_pool& pool_;
@@ -1311,45 +1248,33 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
             pool_.release_connection(connection_);
         }
     } use{*this, *connection_value, request.options_.fresh_connection_};
-    state_value.connection_index_ = connection_value->index();
-    state_value.connection_serial_ = connection_value->serial();
+    auto& ex = state_value.ensure_exchange_control();
+    ex.connection_index_ = connection_value->index();
+    ex.connection_serial_ = connection_value->serial();
     auto& connection = *connection_value;
     std::optional<std::uint64_t> connected_http1_generation;
 #ifdef RUVIA_ENABLE_HTTP2
-    // A cancelled HTTP/1 producer still owns its SSL stream until its
-    // serialized exchange unwinds. Join that exchange before reconnecting,
-    // including when negotiated HTTP/2-capacity leases share the pool slot.
     if (connection.protocol_ == http_client_connection::protocol_type::http2) {
-        // A request-local failure must not discard a shared session. If its
-        // replacement speaks HTTP/1.1, continue with that fresh connection.
-        if (co_await connection.execute_http2(request, timeout, acquire_timeout, stop, state_value)) {
+        if (co_await connection.execute_http2(request, deadlines, acquire_timeout, stop, state_value)) {
             co_return;
         }
         connected_http1_generation = connection.generation_;
     }
 #endif
-    if (co_await execute_http1(connection, request, timeout, acquire_timeout, stop, state_value, connected_http1_generation)) {
+    if (co_await execute_http1(connection, request, deadlines, acquire_timeout, stop, state_value, connected_http1_generation)) {
         co_return;
     }
 #ifdef RUVIA_ENABLE_HTTP2
-    if (co_await connection.execute_http2(request, timeout, acquire_timeout, stop, state_value)) {
+    if (co_await connection.execute_http2(request, deadlines, acquire_timeout, stop, state_value)) {
         co_return;
     }
-    // The HTTP/2 session negotiated above ended before this request could use
-    // it and its replacement speaks HTTP/1.1. One protocol change per request,
-    // unless the origin required HTTP/1.1: then the replacement offered no h2
-    // and the change is final.
-    if (!prefers_http11() || !co_await execute_http1(connection, request, timeout, acquire_timeout, stop, state_value, connection.generation_)) {
+    if (!prefers_http11() || !co_await execute_http1(connection, request, deadlines, acquire_timeout, stop, state_value, connection.generation_)) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
     }
 #endif
 }
 
-task<bool> http_client_pool::execute_http1(http_client_connection& connection_value, const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation) {
-    // A negotiated HTTP/1 connection can have several operations that already
-    // hold outer HTTP/2-capacity slots. Waiting for this connection's single
-    // exchange slot does not own its socket: a timeout/cancellation here must
-    // not close the exchange currently using it.
+task<bool> http_client_pool::execute_http1(http_client_connection& connection_value, const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation) {
     const bool must_buffer = connection_value.http1_operations_ != 0;
     if (must_buffer && requests_buffered_ >= config_.max_buffered_requests_) {
         throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP client request buffer is full");
@@ -1396,20 +1321,11 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
     if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {
         co_return false;
     }
-    // A previous HTTP/1 exchange may have closed this connection while this
-    // request waited for the serial exchange slot. Reconnect only after
-    // acquiring that slot, so the connection cannot be replaced underneath
-    // an active HTTP/1 exchange. Every final failure below closes the
-    // connection before the slot is released; pool handoff resumes the next
-    // waiter synchronously.
     try {
-        // The HTTP/2 fallback already connected and negotiated HTTP/1.
-        // Do not idle-probe this fresh TLS stream before its first response:
-        // session tickets can look like unsolicited response bytes. A connect
-        // or exchange while waiting for this slot invalidates the snapshot.
+        client_exchange_deadline_tracker attempt_deadlines = deadlines;
         bool reused_http1 = false;
         if (!connection_value.connected_ || connected_http1_generation != connection_value.generation_) {
-            reused_http1 = co_await connection_value.ensure_connected(timeout, acquire_timeout, stop_token_value, state_value);
+            reused_http1 = co_await connection_value.ensure_connected(attempt_deadlines, acquire_timeout, stop_token_value, state_value);
         }
         if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {
             co_return false;
@@ -1420,7 +1336,7 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             try {
                 connection_value.capture_connection_info(state_value, reused_http1);
                 http1_client_exchange exchange(*this, connection_value);
-                co_await exchange.run(request, timeout, stop_token_value, state_value);
+                co_await exchange.run(request, attempt_deadlines, stop_token_value, state_value);
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -1435,7 +1351,9 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             connection_value.retain_idle_buffers();
             retried = true;
             reused_http1 = false;
-            (void)co_await connection_value.ensure_connected(timeout, acquire_timeout, stop_token_value, state_value);
+            attempt_deadlines = deadlines;
+            const auto retry_acquire = attempt_deadlines.begin_acquire();
+            (void)co_await connection_value.ensure_connected(attempt_deadlines, retry_acquire, stop_token_value, state_value);
             if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {
                 co_return false;
             }
@@ -1443,8 +1361,6 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
     } catch (...) {
         if (connection_value.protocol_ != http_client_connection::protocol_type::http2) {
             connection_value.close();
-            // exchange.run() has joined its child operations, so no I/O
-            // still borrows these failed exchange buffers.
             connection_value.retain_idle_buffers();
         }
         throw;
@@ -1457,20 +1373,19 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
     }
     state_value.abandoned_ = true;
     state_value.request_informational_stop();
+    const auto* ex = state_value.exchange_control();
     switch (state_value.transport_) {
         case http_client_response_transport::http2:
 #ifdef RUVIA_ENABLE_HTTP2
-            if (auto* const found = find_connection(state_value)) {
+            if (auto* const found = find_connection(state_value); found != nullptr && ex != nullptr) {
                 const auto error = malformed ? http2_error_code::protocol_error : http2_error_code::cancel;
                 auto& conn = *found;
-                if (conn.generation_ == state_value.connection_generation_ && error == http2_error_code::protocol_error && state_value.stream_id_ != 0) {
-                    conn.http2_.submit_reset(state_value.stream_id_, error);
+                if (conn.generation_ == ex->connection_generation_ && error == http2_error_code::protocol_error && ex->stream_id_ != 0) {
+                    conn.http2_.submit_reset(ex->stream_id_, error);
                 }
-                if (state_value.request_id_ != 0) {
-                    conn.cancel_http2_stream(state_value.request_id_, client_abort_reason::cancelled, error);
+                if (ex->http2_stream_ != nullptr && ex->http2_stream_->state_ == &state_value) {
+                    conn.cancel_http2_stream(*ex->http2_stream_, client_abort_reason::cancelled, error);
                 }
-                // A retry may be waiting for the old session without a
-                // registered stream. Wake it to observe this abandonment.
                 conn.http2_.state_signal().notify();
             }
 #endif
@@ -1479,16 +1394,15 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
 #ifdef RUVIA_ENABLE_HTTP3
             if (auto* const conn = find_http3_connection(state_value)) {
                 conn->abandon(state_value, malformed);
+            } else if (ex != nullptr && ex->cancellation_ticket_ != 0) {
+                cancel_operation_by_id(ex->cancellation_ticket_);
             }
 #endif
             break;
         case http_client_response_transport::unassigned:
         case http_client_response_transport::http1:
-            if (state_value.cancellation_id_ != 0) {
-                auto* const conn = find_connection(state_value);
-                if (conn == nullptr || !conn->cancel_by_id(state_value.cancellation_id_)) {
-                    cancel_operation_by_id(state_value.cancellation_id_);
-                }
+            if (ex != nullptr && ex->cancellation_ticket_ != 0) {
+                cancel_operation_by_id(ex->cancellation_ticket_);
             } else if (auto* const conn = find_connection(state_value); conn != nullptr && conn->http1_response_ == &state_value) {
                 conn->close();
             }
@@ -1533,16 +1447,12 @@ bool http_client_pool::can_observe_alt_svc(const http_client_route& route) const
 
 void http_client_pool::observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time) {
 #ifdef RUVIA_ENABLE_HTTP3
-    // Only TLS-authenticated responses, for requests that may use HTTP/3 beside
-    // a TCP version, advertise alternatives. Entries are keyed by the actual
-    // route, so an alias without a fixed origin learns them per destination.
     if (!can_observe_alt_svc(route)) {
         return;
     }
     const auto names_route = [&route](const alternative_service& service) noexcept {
         return service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_);
     };
-    // The route's failed alternatives stay unavailable across a re-advertisement.
     std::vector<alternative_service> previous;
     std::size_t unrelated = 0;
     bool first = true;
@@ -1553,8 +1463,6 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
             continue;
         }
         if (first) {
-            // Reserve before extraction: moving and compacting the entries
-            // cannot then fail halfway through retiring the route.
             previous.reserve(static_cast<std::size_t>(std::ranges::count_if(alternative_services_, names_route)));
             auto retained = alternative_services_.begin();
             for (auto position = alternative_services_.begin(); position != alternative_services_.end(); ++position) {
@@ -1650,7 +1558,6 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
             if (!response_age) {
                 observed_at = std::chrono::steady_clock::now();
                 response_age = 0;
-                // Only response fields carry a message age; ALTSVC frames do not.
                 if (request_time) {
                     const auto received = std::time(nullptr);
                     response_age = compute_http_cache_age(fields, *request_time, received, received);
@@ -1661,13 +1568,19 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
             }
             const auto expires = deadline_after(observed_at, std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(age - *response_age));
             if (alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
-                // RFC 7838 §3 lists alternatives in server preference order.
-                // Evict only from the prefix belonging to other routes.
                 const auto unrelated_end = alternative_services_.begin() + static_cast<std::ptrdiff_t>(unrelated);
                 alternative_services_.erase(std::ranges::min_element(alternative_services_.begin(), unrelated_end, {}, &alternative_service::used_));
                 --unrelated;
             }
-            alternative_service entry{.route_host_ = std::string(route.dial_host_), .route_port_ = route.dial_port_, .server_name_ = std::string(route.server_name_), .host_ = std::string(advertised_host), .port_ = port, .expires_ = expires, .used_ = ++alternative_clock_};
+            alternative_service entry{
+                .route_host_ = std::string(route.dial_host_),
+                .route_port_ = route.dial_port_,
+                .server_name_ = std::string(route.server_name_),
+                .host_ = std::string(advertised_host),
+                .port_ = port,
+                .expires_ = expires,
+                .used_ = ++alternative_clock_,
+            };
             for (const auto& failed : previous) {
                 if (failed.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(failed.host_, route.dial_host_), dial_host)) {
                     entry.broken_until_ = failed.broken_until_;
@@ -1689,19 +1602,14 @@ http3_client_connection* http_client_pool::find_http3_connection(const http_clie
     return find_connection_slot(http3_connections_.owners_, state_value);
 }
 
-task<bool> http_client_pool::execute_http3(const http_client_request_storage& request, const operation_deadline& timeout, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission) {
+task<bool> http_client_pool::execute_http3(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission) {
     require_open();
     const auto& route = request.route();
     const auto& versions = route.versions_;
     if (!versions.http3_) {
         co_return false;
     }
-    // HTTP/3 alone dials the route; beside a TCP version it follows only an
-    // Alt-Svc this route advertised, and Upgrade stays on HTTP/1.1.
     const bool required = !versions.http1_ && !versions.http2_;
-    // A route belongs to the owning request, but another response can replace
-    // the Alt-Svc cache across suspension. Only an advertised endpoint needs
-    // its own snapshot; TLS always verifies the route's server name.
     std::string alternative_host;
     std::string alt_used_with_port;
     std::string_view alt_used;
@@ -1744,7 +1652,11 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
     const auto reuse_hash = fresh ? std::nullopt : std::optional(transport_route_hash(host, port, route.server_name_));
     http3_client_connection* selected = nullptr;
     {
-        admission_waiter waiter(*this, state, stop);
+        const auto wake_admission = +[](void* target) noexcept {
+            static_cast<http_client_pool*>(target)->admission_signal_.notify();
+        };
+        http_client_response_cancellation waiter(*this, state, this, wake_admission);
+        waiter.arm(stop);
         for (;;) {
             throw_if_admission_ended(stop, state);
             if (reuse_hash) {
@@ -1782,10 +1694,8 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
             pool_.release_connection(connection_);
         }
     } use{*this, *selected, fresh};
-    const auto used = co_await selected->execute(request, !required, alt_used, timeout, acquire_timeout, stop, state);
+    const auto used = co_await selected->execute(request, !required, alt_used, deadlines, acquire_timeout, stop, state);
     if (!used) {
-        // RFC 7838 section 2.4: the request falls back to TCP, and the failed
-        // alternative is not tried again for a while.
         for (auto& service : alternative_services_) {
             if (service.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(service.host_, route.dial_host_), host) && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
                 service.broken_until_ = deadline_after(alternative_service_retry_delay);
@@ -1810,25 +1720,23 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
     for (;;) {
         state.release_consumed_body_prefix();
         if (state.offset_ < state.buffered_.size()) {
-            http_tunnel_input result{{}, false};
-            result.bytes_.swap(state.buffered_);
+            http_tunnel_input result{state.buffered_.take_string_from(std::exchange(state.offset_, 0)), false};
             state.shrink_body_in_flight();
-            result.bytes_.erase(0, std::exchange(state.offset_, 0));
             state.notify_producer_space();
             co_return result;
         }
-        if (!state.pending_.empty()) {
-            http_tunnel_input result{{}, false};
-            result.bytes_.swap(state.pending_);
+        if (state.pending_offset_ < state.pending_.size()) {
+            http_tunnel_input result{state.pending_.take_string_from(std::exchange(state.pending_offset_, 0)), false};
             state.shrink_body_in_flight();
             release_response_data(state);
             co_return result;
         }
-        if (state.http3_datagrams_ && !state.http3_datagrams_->empty()) {
-            http_tunnel_input result{std::move(state.http3_datagrams_->front()), true};
-            state.http3_datagram_bytes_ -= result.bytes_.size();
-            state.datagram_reservation_.shrink_to(state.http3_datagram_bytes_);
-            state.http3_datagrams_->pop_front();
+        if (auto* const tunnel = state.tunnel(); tunnel != nullptr && tunnel->http3_datagrams_ && !tunnel->http3_datagrams_->queue_.empty()) {
+            auto& datagrams = *tunnel->http3_datagrams_;
+            http_tunnel_input result{std::move(datagrams.queue_.front()), true};
+            datagrams.bytes_ -= result.bytes_.size();
+            datagrams.reservation_.shrink_to(datagrams.bytes_);
+            datagrams.queue_.pop_front();
             co_return result;
         }
         state.rethrow_response_failure();
@@ -1860,6 +1768,7 @@ task<bool> http_client_pool::send_http3_datagram(http_client_response_state& sta
         throw;
     }
 }
+
 task<tl::expected<void, http_client_failure>> http_client_pool::migrate_http3(std::shared_ptr<http_client_pool> self, ip_address local_address, std::uint16_t port, operation_options options, stop_token host_stop) {
     try {
         self->require_accepting();
@@ -1872,8 +1781,6 @@ task<tl::expected<void, http_client_failure>> http_client_pool::migrate_http3(st
         if (cancellation.stop_requested()) {
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled", std::nullopt, nullptr, false);
         }
-        // Connections may be created or reclaimed while one migrates: each is
-        // found again by position and serial.
         std::vector<std::pair<std::size_t, std::uint64_t>> active;
         const auto& owners = self->http3_connections_.owners_;
         for (std::size_t index = 0; index != owners.size(); ++index) {
@@ -1907,49 +1814,19 @@ http_client_worker_limits::http_client_worker_limits(const http_client_worker_co
     }
 }
 
-void http_client_worker_limits::join(http_client_pool& pool) {
-    if (std::ranges::find(pools_, &pool) == pools_.end()) {
-        pools_.push_back(&pool);
-    }
-}
-
-void http_client_worker_limits::leave(http_client_pool& pool) noexcept {
-    std::erase(pools_, &pool);
-}
-
 void http_client_worker_limits::enforce_idle_limits() noexcept {
-    enforce_idle_limit(false, max_idle_http1_);
-    enforce_idle_limit(true, max_idle_multiplexed_);
+    enforce_idle_limit(http_client_idle_kind::http1, max_idle_http1_);
+    enforce_idle_limit(http_client_idle_kind::multiplexed, max_idle_multiplexed_);
 }
 
-void http_client_worker_limits::enforce_idle_limit(bool multiplexed, std::size_t maximum) noexcept {
-    const auto total = [this, multiplexed] {
-        std::size_t count = 0;
-        for (const auto* pool : pools_) {
-            count += pool->idle_count(multiplexed);
-        }
-        return count;
-    };
-    if (total() <= maximum) {
-        return;
-    }
-    // Pool counters are upper bounds; recount before closing anything.
-    for (auto* pool : pools_) {
-        pool->recount_idle();
-    }
-    for (auto remaining = total(); remaining > maximum; --remaining) {
-        http_client_pool* oldest = nullptr;
-        std::optional<std::uint64_t> oldest_order;
-        for (auto* pool : pools_) {
-            const auto order = pool->least_recent_idle(multiplexed);
-            if (order && (!oldest_order || *order < *oldest_order)) {
-                oldest = pool;
-                oldest_order = order;
-            }
-        }
-        if (oldest == nullptr || !oldest->close_least_recent_idle(multiplexed)) {
+void http_client_worker_limits::enforce_idle_limit(http_client_idle_kind kind, std::size_t maximum) noexcept {
+    auto& list = idle_lists_[static_cast<std::size_t>(kind)];
+    while (list.size() > maximum) {
+        auto* const oldest = list.oldest();
+        if (oldest == nullptr) {
             return;
         }
+        oldest->pool_->evict_idle_node(*oldest);
     }
 }
 
@@ -1966,7 +1843,10 @@ void http_client_worker_limits::end_dns_refresh() noexcept {
 }
 
 http_client_worker_services make_http_client_worker_services(const http_client_worker_config& config) {
-    return {.result_budget_ = std::make_shared<http_client_result_budget_domain>(config.result_budget_), .limits_ = std::make_shared<http_client_worker_limits>(config)};
+    return {
+        .result_budget_ = std::make_shared<http_client_result_budget_domain>(config.result_budget_),
+        .limits_ = std::make_shared<http_client_worker_limits>(config),
+    };
 }
 }  // namespace ruvia::detail
 
@@ -1990,27 +1870,30 @@ void http_client_push::release() noexcept {
         if (!state_value->memory_domain().worker().is_current()) {
             std::terminate();
         }
-        state_value->push_response_.release(response_);
+        if (auto* push_mode = state_value->push()) {
+            push_mode->response_.release(response_);
+        }
     }
     response_.release();
 }
 const http2_push_request& http_client_push::request() const& {
     const auto* state_value = response_.state_;
-    if (state_value == nullptr || !state_value->promised_request_) {
+    const auto* push_mode = state_value != nullptr ? state_value->push() : nullptr;
+    if (push_mode == nullptr) {
         throw std::logic_error("push owner has moved");
     }
     if (!state_value->memory_domain().worker().is_current()) {
         throw std::logic_error("push requires its owner worker");
     }
-    return *state_value->promised_request_;
+    return push_mode->promised_request_;
 }
 task<tl::expected<http_client_response, http_client_failure>> http_client_push::response(operation_options operation) & {
     auto* state_value = response_.state_;
     (void)request();
-    // Unlike an exchange, a push admits no second receive, even a cold one.
-    if (state_value->push_response_.taken() || state_value->push_response_.has_pending_receive()) {
+    auto& push_mode = *state_value->push();
+    if (push_mode.response_.taken() || push_mode.response_.has_pending_receive()) {
         throw std::logic_error("push response has already been transferred or is active");
     }
-    return state_value->push_response_.receive(http_client_response(state_value), "HTTP push failed before its response head", std::move(operation));
+    return push_mode.response_.receive(http_client_response(state_value), "HTTP push failed before its response head", std::move(operation));
 }
 }  // namespace ruvia

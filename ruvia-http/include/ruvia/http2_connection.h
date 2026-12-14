@@ -615,12 +615,10 @@ public:
     [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;
 
 private:
+    friend struct detail::http_multiplex_progress_access;
     struct engine_options;
     http2_connection(http_connection_role role, const engine_options& options);
-    struct impl_deleter_type final {
-        void operator()(detail::http2_connection_owner_endpoint* value) const noexcept;
-    };
-    std::unique_ptr<detail::http2_connection_owner_endpoint, impl_deleter_type> impl_;
+    std::unique_ptr<detail::http2_connection_owner_endpoint> impl_;
 };
 
 // Collects HTTP/2 frame and HPACK header observations up to the end of the

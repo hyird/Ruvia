@@ -20,7 +20,10 @@ struct redisReader;
 #include <asio/io_context.hpp>
 #include <asio/ssl/context.hpp>
 
+#include "db_shared_admission.h"
+#include "indexed_waiter_directory.h"
 #include "redis_codec.h"
+#include "retained_io_access.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
@@ -131,7 +134,7 @@ public:
     }
     [[nodiscard]] bool reusable_idle() noexcept;
     void retain_dns_during_shutdown() noexcept {
-        transport_.retain_dns_during_shutdown();
+        client_transport_retained_io_access::enable_during_shutdown(transport_);
     }
 
     // Connects when closed. A connected connection whose peer closed it or
@@ -174,6 +177,7 @@ public:
     void throw_if_aborted() const;
 
 private:
+    [[nodiscard]] std::array<char, redis_read_buffer_bytes>& ensure_read_buffer();
     void ensure_reader();
     [[nodiscard]] bool step_buffered_reply(redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
     task<void> finish_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
@@ -185,7 +189,7 @@ private:
     const redis_config_storage& config_;
     client_tcp_transport transport_;
     std::string write_buffer_;
-    std::array<char, redis_read_buffer_bytes> read_buffer_;
+    std::unique_ptr<std::array<char, redis_read_buffer_bytes>> read_buffer_;
     // The reader borrows the builder and callback table, including at destruction.
     std::optional<redis_reply_builder> reply_builder_;
     std::unique_ptr<redisReader, redis_reader_deleter> reader_;
@@ -214,6 +218,7 @@ public:
     redis_pool& operator=(const redis_pool&) = delete;
 
     task<void> connect(operation_options options = {});
+    void disconnect_all() noexcept;
     void retain_dns_during_shutdown() noexcept;
     void close_now() noexcept;
     task<void> join();
@@ -293,10 +298,10 @@ private:
     void unpark_shared_member(shared_member& member) noexcept;
     bool try_join_parked_member(shared_member& member, std::size_t slot, shared_join_role role) noexcept;
     [[nodiscard]] shared_member* next_waiter() noexcept;
+    void sync_shared_slot_load(std::size_t slot) noexcept;
     void dispatch_shareable() noexcept;
     void release_slot(std::size_t slot) noexcept;
     void settle_shared_member(shared_member& member, shared_event event) noexcept;
-    void unlink_shared_member(shared_member& member) noexcept;
     void abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept;
     void retire_shared_member(shared_member& member) noexcept;
     void fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept;
@@ -327,11 +332,12 @@ private:
     // Declared after the slot pool, whose worker every transport borrows.
     std::vector<connection_owner_type> connections_;
     std::vector<std::unique_ptr<shared_slot_group>> shared_groups_;
+    pipeline_load_buckets<pipeline_depth> shared_load_buckets_;
+    indexed_waiter_directory<shared_member*> shared_cancellations_;
     std::uint64_t arrivals_{0};
     intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
     shared_member* parked_head_{nullptr};
     shared_member* parked_tail_{nullptr};
-    shared_member* shared_members_{nullptr};
     std::shared_ptr<shared_cancellation_target_type> shared_cancellation_target_;
     task_scope io_tasks_;
 };
@@ -417,6 +423,7 @@ private:
     redis_subscription_connection* previous_{nullptr};
     redis_subscription_connection* next_{nullptr};
     std::uint64_t cancellation_id_{0};
+    std::uint64_t cancellation_ticket_{0};
     bool read_active_{false};
     bool write_active_{false};
     // A SUBSCRIBE or PSUBSCRIBE command has finished writing.
@@ -455,7 +462,7 @@ private:
     operation_scope scope_;
     // Declared last: it is armed with the stop token once the connection is
     // linked and is released before any other member is destroyed.
-    worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>> cancellation_;
+    std::optional<worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>>> cancellation_;
 };
 
 // The live Pub/Sub connections of one alias on one worker. Owned by
@@ -493,7 +500,6 @@ private:
 
     void link(redis_subscription_connection& connection) noexcept;
     void unlink(redis_subscription_connection& connection) noexcept;
-    [[nodiscard]] bool has_in_flight_operations() const noexcept;
 
     asio::io_context& io_context_;
     asio::ssl::context& tls_context_;
@@ -502,7 +508,9 @@ private:
     client_wire_counters wire_counters_;
     worker_signal idle_;
     std::shared_ptr<worker_cancellation_target<redis_subscription_set>> cancellation_target_;
+    indexed_waiter_directory<redis_subscription_connection*> cancellations_;
     redis_subscription_connection* head_{nullptr};
+    std::size_t active_operations_{0};
     bool closing_{false};
 };
 
@@ -586,6 +594,7 @@ public:
     // `io_metrics` is the request's counter block, or null outside a request.
     [[nodiscard]] redis_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics) const;
     [[nodiscard]] redis_executor get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics) const;
+    [[nodiscard]] redis_client_runtime& default_runtime() const;
     [[nodiscard]] redis_client_runtime& runtime_for(std::string_view alias) const;
 
 private:
@@ -593,6 +602,35 @@ private:
 
     std::vector<entry_type> runtimes_;
     named_capability_index alias_index_;
+    bool closing_{false};
+};
+
+struct redis_executor_access final {
+    [[nodiscard]] static redis_executor make_scoped(
+        redis_client_runtime& runtime,
+        operation_scope& scope,
+        request_io_metrics* io_metrics,
+        operation_options options,
+        stop_token request_stop) noexcept;
+
+    [[nodiscard]] static redis_executor make_scoped(
+        const redis_registry& registry,
+        operation_scope& scope,
+        request_io_metrics* io_metrics,
+        const stop_token& request_stop);
+
+    [[nodiscard]] static redis_executor make_scoped(
+        const redis_registry& registry,
+        std::string_view alias,
+        operation_scope& scope,
+        request_io_metrics* io_metrics,
+        const stop_token& request_stop);
+
+    [[nodiscard]] static redis_executor make_scoped(
+        const redis_client& client,
+        operation_scope& scope,
+        request_io_metrics* io_metrics,
+        const stop_token& request_stop);
 };
 
 }  // namespace ruvia::detail

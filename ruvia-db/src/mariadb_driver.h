@@ -39,8 +39,6 @@ void finish_mariadb_statement(const st_mysql& connection, db_statement_commit* c
 void validate_mariadb_sql_length(std::size_t length);
 void validate_mariadb_parameters(std::span<const db_value> params);
 
-void free_stored_result(void* result_value) noexcept;
-
 struct mariadb_statement_classification final {
     bool exclusive_{false};
     bool calls_routine_{false};
@@ -59,9 +57,13 @@ struct mariadb_param_value final {
     signed char flag_{0};
 };
 
-// Storage of one result column between mysql_stmt_fetch() and decoding.
-struct mariadb_column final {
-    std::vector<char> buffer_;
+// Fixed-width and short-value inline storage of one result column between
+// mysql_stmt_fetch() and decoding; wider variable-length values stream directly
+// into db_rows_storage (or the cache's shared 64 KiB-capped scratch buffer).
+struct alignas(8) mariadb_column final {
+    static constexpr std::size_t inline_capacity = 64;
+
+    std::array<char, inline_capacity> inline_buffer_{};
     unsigned long length_{0};
     char null_{0};
     char error_{0};
@@ -120,7 +122,7 @@ public:
     std::vector<st_mysql_bind> binds_;
     std::vector<mariadb_param_value> values_;
     std::vector<mariadb_column> columns_;
-    std::size_t column_bytes_{0};
+    std::string column_scratch_;
 };
 
 inline constexpr std::string_view mariadb_tracked_variables =
@@ -176,9 +178,8 @@ struct mariadb_prepared_run final {
         prepare,
         execute,
         executing,
-        storing,
+        fetching,
         resetting,
-        rows,
         next_result,
         draining,
         close_transient,
@@ -190,6 +191,7 @@ struct mariadb_prepared_run final {
     std::span<const db_value> params_{};
     step step_{step::done};
     bool started_{false};
+    int fetched_{0};
     st_mysql_stmt* closing_{nullptr};
     mariadb_statement_result result_{};
     bool names_changed_{false};
@@ -200,13 +202,12 @@ struct mariadb_prepared_run final {
 
 [[nodiscard]] mariadb_prepared_run start_mariadb_prepared(mariadb_statement_cache& cache, mariadb_statement_cache::entry_ref statement, std::span<const db_value> params) noexcept;
 [[nodiscard]] mariadb_prepared_run start_mariadb_transient_prepared(mariadb_statement_cache& cache, std::string_view sql, std::span<const db_value> params);
-[[nodiscard]] int resume_mariadb_prepared(st_mysql& connection, mariadb_prepared_run& run, int ready, db_statement_commit* commit);
-void take_mariadb_prepared_rows(mariadb_prepared_run& run, db_rows* output);
+[[nodiscard]] int resume_mariadb_prepared(st_mysql& connection, mariadb_prepared_run& run, int ready, db_rows* output, db_statement_commit* commit);
 void abandon_mariadb_prepared(mariadb_prepared_run& run) noexcept;
 
 [[nodiscard]] std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, st_mysql_stmt& statement, std::span<const db_value> params);
-[[nodiscard]] st_mysql_bind* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const st_mysql_field* fields, std::size_t count, bool unbuffered);
-void append_mariadb_stmt_field(db_rows_storage& storage, st_mysql_stmt& statement, std::size_t index, const st_mysql_field& field, const st_mysql_bind& bind, const mariadb_column& column);
+[[nodiscard]] st_mysql_bind* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const st_mysql_field* fields, std::size_t count);
+void append_mariadb_stmt_field(mariadb_statement_cache& cache, db_rows_storage& storage, st_mysql_stmt& statement, std::size_t index, const st_mysql_field& field, const st_mysql_bind& bind, const mariadb_column& column);
 [[nodiscard]] db_error mariadb_stmt_error(st_mysql_stmt& statement, std::string_view operation, backend_error_code code = backend_error_code::command_failed);
 
 struct mariadb_driver;
@@ -226,7 +227,7 @@ enum class mariadb_operation : std::uint8_t {
     none,
     send,
     read,
-    store,
+    fetch_rows,
     next_result,
     prepared,
 };
@@ -248,7 +249,8 @@ struct mariadb_pipeline_io final {
         int status_{0};
         bool done_{false};
         int result_{0};
-        st_mysql_res* stored_{nullptr};
+        st_mysql_res* streaming_{nullptr};
+        char** current_row_{nullptr};
         std::size_t sent_{0};
         std::size_t bytes_in_flight_{0};
         bool batched_{false};

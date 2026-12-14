@@ -123,13 +123,12 @@ public:
 private:
     template <typename stream_type>
     friend class detail::server_connection_session;
-    using read_type = task<std::optional<std::span<const std::byte>>> (*)(void*, bool&, operation_options);
-    using write_type = task<void> (*)(void*, outbound_bytes, bool&, const bool&, operation_options);
-    using finish_type = task<void> (*)(void*, bool&, bool&, operation_options);
+    using read_type = task<std::optional<std::span<const std::byte>>> (*)(void*, operation_options);
+    using write_type = task<void> (*)(void*, outbound_bytes&&, operation_options);
+    using finish_type = task<void> (*)(void*, operation_options);
     using abort_type = void (*)(void*) noexcept;
 
-    server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value);
-    void require_active() const;
+    server_connection(const detail::server_connection_fields& fields, const ::ruvia::stop_token& stop_token_value, const worker_ref& worker_value, void* target, read_type read, write_type write, finish_type finish_value, abort_type abort_value) noexcept;
 
     connection_endpoints endpoints_;
     const worker_ref& worker_;
@@ -141,10 +140,6 @@ private:
     std::optional<tls_connection_transport> tls_;
     ::ruvia::stop_token stop_token_;
     const std::shared_ptr<void>* state_;
-    bool read_active_{false};
-    bool write_active_{false};
-    bool send_ended_{false};
-    ::ruvia::operation_scope operations_;
 };
 
 // Host-owned handler of every listener_dispatch::connection listener.
