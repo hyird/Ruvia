@@ -678,7 +678,7 @@ void http_client_connection::finish_http2_message(http_stream_id stream_id, http
         if (stream->timeout_ == nullptr) {
             std::terminate();
         }
-        finish_multiplexed_client_body(state_value, end, *stream->timeout_, pool_.config().max_response_bytes_);
+        finish_multiplexed_client_body(state_value, end, *stream->timeout_);
         stream->complete_ = true;
         stream->timer_.read_deadline_.reset();
         // Response EOF is independent of the request send half (RFC 9113 8.1).

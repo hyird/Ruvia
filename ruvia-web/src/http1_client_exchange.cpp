@@ -448,7 +448,6 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     if (plan.discards_content()) {
         body_decoder.discard_content();
     }
-    const bool content_semantics_present = framing->kind() != http1_framing_kind::no_content;
 
     // The body loop stays in this frame: one exchange costs one receive frame.
     const auto max_response_bytes = pool_.config().max_response_bytes_;
@@ -532,7 +531,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     // response. A rejected CONNECT likewise leaves subsequent ownership
     // unknown (RFC 9112 §9.6).
     const bool reusable = plan.close_policy() == http1_close_policy::allow_reuse && (!request.is_tunnel() || request.is_upgrade()) && read_buffer.empty();
-    finish_http_client_response_body(state_value, timeout, content_semantics_present, max_response_bytes);
+    check_response_decode_deadline(state_value, timeout);
     if (!reusable) {
         connection_.close();
     }

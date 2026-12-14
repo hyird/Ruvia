@@ -1878,6 +1878,38 @@ TEST(Ruvia, http_client_decode_budget_covers_intermediate_capacity_and_output_re
     }
 }
 
+TEST(Ruvia, http_client_checks_the_expansion_ratio_of_each_intermediate_representation) {
+    // Vary only the gzip filename. The final content stays tiny, but the
+    // intermediate representation crosses the 1 MiB grace boundary by one byte.
+    const auto response_for = [](std::size_t intermediate_size) {
+        auto inner = ruvia::test::gzip_compress("ok");
+        inner[3] |= 0x08;
+        inner.insert(10, std::string(intermediate_size - inner.size() - 1, 'n') + '\0');
+        const auto wire = ruvia::test::gzip_compress(inner);
+        return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip, gzip\r\nContent-Length: " + std::to_string(wire.size()) + "\r\n\r\n" + wire;
+    };
+    constexpr std::size_t grace = 1024 * 1024;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_head_peer peer(io, worker.worker_, {response_for(grace), response_for(grace + 1)});
+    const auto url = "http://127.0.0.1:" + std::to_string(peer.port());
+    ruvia::http_client client(worker.loop_, {.base_url_ = url, .max_decompression_ratio_ = 2});
+    peer.start();
+    run_operation(worker, io, [&]() -> ruvia::task<void> {
+        auto exact = unwrap_client(co_await client.ref().get("/exact").send());
+        const auto body = unwrap_client(co_await exact.bytes());
+        EXPECT_EQ(body.text(), "ok");
+        auto excess = unwrap_client(co_await client.ref().get("/excess").send());
+        const auto result = co_await excess.bytes();
+        EXPECT_FALSE(result.has_value());
+        if (!result) {
+            EXPECT_EQ(result.error().code(), ruvia::make_error_code(ruvia::http_client_errc::response_too_large));
+        }
+        co_await peer.wait();
+        co_await client.shutdown();
+    });
+}
+
 TEST(Ruvia, http_client_first_decode_failure_retains_connection_info) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);

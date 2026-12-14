@@ -2601,6 +2601,16 @@ TEST(Ruvia, http_request_content_decode_errors_own_protocol_failure_status) {
     check_protocol_error(gzip, "not-gzip", 1024, ruvia::http_status::bad_request);
     check_protocol_error(identity, "too large", 4, ruvia::http_status::content_too_large);
     check_protocol_error(invalid_coding, {}, 1024, ruvia::http_status::unsupported_media_type);
+    // The stack is unsupported independently of the outer representation,
+    // including when the native budget would not admit its first decoder.
+    constexpr std::array unknown_inner{invalid_coding.front(), http_content_coding::gzip};
+    constexpr std::array unknown_before_identity{invalid_coding.front(), http_content_coding::identity};
+    check_protocol_error(unknown_inner, "not-gzip", 1024, ruvia::http_status::unsupported_media_type);
+    check_protocol_error(unknown_before_identity, "too large", 4, ruvia::http_status::unsupported_media_type);
+    ruvia::http_codec_memory exhausted(0);
+    const auto unsupported = decode_http_content(unknown_inner, "x", {.memory_ = &exhausted});
+    ASSERT_FALSE(unsupported);
+    EXPECT_EQ(unsupported.error(), ruvia::http_content_decode_error::unsupported_coding);
 
     EXPECT_THROW((void)ruvia::http_content_decoder(http_content_coding::gzip, {.max_memory_bytes_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)decode_http_content(gzip, {}, {.max_memory_bytes_ = 0}), std::invalid_argument);

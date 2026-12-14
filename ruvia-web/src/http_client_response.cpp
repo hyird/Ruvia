@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
-#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -23,6 +22,7 @@
 
 #include <tl/expected.hpp>
 
+#include "content_decode_pipeline.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
@@ -331,240 +331,97 @@ std::optional<http_client_result_budget_lease> http_client_result_budget_lease::
     return http_client_result_budget_lease(domain, bytes_value);
 }
 
-// http_io_buffer reports its exact next allocation. The old capacity stays
-// charged until reallocation has copied it, even when both buffers belong to
-// the same stage. No reservation is released by merely consuming input.
-class http_client_decode_buffer final {
-public:
-    explicit http_client_decode_buffer(http_client_response_memory_domain& domain) noexcept :
-        reservation_(&domain) {}
-
-    void append(std::string_view bytes) {
-        const auto old = buffer_.capacity();
-        const auto next = buffer_.capacity_after_write(bytes.size());
-        if (next == old) {
-            buffer_.append(bytes);
-            return;
-        }
-        reservation_.resize_to(saturating_add(old, next));
-        try {
-            buffer_.append(bytes);
-        } catch (...) {
-            reservation_.shrink_to(old);
-            throw;
-        }
-        reservation_.shrink_to(next);
-    }
-
-    void clear(std::size_t retain) noexcept {
-        buffer_.clear_retaining_small(retain);
-        reservation_.shrink_to(buffer_.capacity());
-    }
-
-    void consume(std::size_t bytes) noexcept {
-        buffer_.consume(bytes);
-    }
-
-    [[nodiscard]] std::string_view view() const noexcept {
-        return buffer_.view();
-    }
-
-private:
-    http_client_in_flight_reservation reservation_;
-    http_io_buffer buffer_;
-};
-
 class http_client_content_decoder final {
 public:
     http_client_content_decoder(http_client_response_memory_domain& domain, std::span<const http_content_coding> codings, std::size_t max_decoded_bytes, std::size_t max_decompression_ratio) :
-        output_(domain),
-        max_decoded_bytes_(max_decoded_bytes),
-        max_decompression_ratio_(max_decompression_ratio) {
-        const http_content_decode_options options{.max_decoded_bytes_ = max_decoded_bytes_};
-        for (auto it = codings.rbegin(); it != codings.rend(); ++it) {
-            if (*it == http_content_coding::identity) {
-                continue;
-            }
-            stages_.emplace_back(domain, *it, options);
-        }
-    }
+        output_reservation_(&domain),
+        edge_reservation_(&domain),
+        pipeline_(std::in_place, codings, http_content_decode_options{.max_decoded_bytes_ = max_decoded_bytes}, max_decompression_ratio) {}
 
     [[nodiscard]] bool finished() const noexcept {
-        return finished_ || stages_.empty();
+        return !pipeline_;
     }
 
     [[nodiscard]] bool has_pending_work() const noexcept {
-        if (finished()) {
-            return false;
-        }
-        for (const auto& stage : stages_) {
-            if (stage.may_have_buffered_output_ || !stage.input_.view().empty()) {
-                return true;
-            }
-        }
-        return false;
+        return pipeline_ && pipeline_->has_pending_work();
     }
 
-    [[nodiscard]] std::string_view output() const noexcept {
+    [[nodiscard]] std::string_view output() const& noexcept RUVIA_LIFETIMEBOUND {
         return output_.view();
     }
+    std::string_view output() const&& = delete;
 
-    void clear_output(std::size_t retain) noexcept {
-        output_.clear(retain);
+    void clear_output() noexcept {
+        output_.clear_retaining_small(content_decode_pipeline::chunk_bytes);
+        output_reservation_.shrink_to(output_.capacity());
     }
 
+    // The last delivered view may still borrow output_ after a producer failure.
     void discard_stages() noexcept {
-        stages_.clear();
-        finished_ = true;
+        pipeline_.reset();
+        edge_reservation_.clear();
     }
 
-    void pump(std::string_view wire_input, bool wire_eof, std::size_t target_output_size, std::size_t& consumed_wire_bytes) {
-        consumed_wire_bytes = 0;
-        if (finished()) {
-            return;
+    void finish_input() {
+        if (const auto failure = pipeline_->finish_input()) {
+            throw_decode_failure(*failure);
         }
-        if (!wire_input.empty()) {
-            any_wire_input_ = true;
-        }
-        constexpr std::size_t stage_buffer_cap_bytes = std::size_t{16} * 1024;
-        std::array<char, stage_buffer_cap_bytes> scratch;
-        while (output().size() < target_output_size && !finished_) {
-            bool made_progress = false;
-            for (std::size_t idx = stages_.size(); idx > 0; --idx) {
-                const std::size_t stage_index = idx - 1;
-                auto& stage = stages_[stage_index];
-                if (stage.finished_) {
-                    continue;
+        discard_stages();
+    }
+
+    [[nodiscard]] std::size_t pump(std::string_view wire, bool wire_eof, std::size_t stop_at) {
+        std::array<char, content_decode_pipeline::chunk_bytes> scratch;
+        const auto initial = wire.size();
+        while (output_.size() < stop_at) {
+            if (wire.empty() && !has_pending_work()) {
+                if (wire_eof) {
+                    finish_input();
                 }
-                if (stage_index + 1 < stages_.size()) {
-                    const auto& next_stage = stages_[stage_index + 1];
-                    if (next_stage.input_.view().size() >= stage_buffer_cap_bytes) {
-                        continue;
-                    }
-                }
-                const bool is_first = stage_index == 0;
-                const bool is_last = stage_index + 1 == stages_.size();
-                const std::string_view src = is_first ? wire_input.substr(consumed_wire_bytes) : stage.input_.view();
-                const bool upstream_eof = is_first ? wire_eof : stages_[stage_index - 1].finished_;
-                if (src.empty() && !stage.may_have_buffered_output_) {
-                    if (!upstream_eof) {
-                        continue;
-                    }
-                    if (any_wire_input_ && !stage.saw_input_) {
-                        throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
-                    }
-                    const auto end = stage.decoder_.finish_input();
-                    if (const auto* failure = end.get_if<http_content_decode_failure>()) {
-                        throw_decode_failure(failure->error());
-                    }
-                    stage.finished_ = true;
-                    made_progress = true;
-                    if (is_last) {
-                        finished_ = true;
-                        break;
-                    }
-                    continue;
-                }
-                const auto room = is_last ? target_output_size - output().size() : stage_buffer_cap_bytes - stages_[stage_index + 1].input_.view().size();
-                const auto step = stage.decoder_.decode(src, std::span(scratch).first((std::min)(room, scratch.size())));
-                const std::size_t used = step.consumed_bytes();
-                if (used != 0) {
-                    stage.saw_input_ = true;
-                    if (is_first) {
-                        consumed_wire_bytes += used;
-                        total_wire_bytes_ += used;
-                    } else {
-                        stage.input_.consume(used);
-                        if (stage.input_.view().empty()) {
-                            stage.input_.clear(stage_buffer_cap_bytes);
-                        }
-                    }
-                }
-                if (const auto* decoded_chunk = step.get_if<decode_output>()) {
-                    made_progress = true;
-                    stage.may_have_buffered_output_ = true;
-                    const std::string_view chunk = decoded_chunk->text();
-                    stage.total_output_bytes_ += chunk.size();
-                    validate_decompression_bounds(stage.total_output_bytes_);
-                    if (is_last) {
-                        output_.append(chunk);
-                    } else {
-                        auto& next_stage = stages_[stage_index + 1];
-                        next_stage.input_.append(chunk);
-                        next_stage.saw_input_ = true;
-                    }
-                    if (output().size() >= target_output_size) {
-                        break;
-                    }
-                } else if (const auto* failure = step.get_if<http_content_decode_failure>()) {
-                    throw_decode_failure(failure->error());
-                } else if (step.holds<decode_complete>()) {
-                    made_progress = true;
-                    stage.may_have_buffered_output_ = false;
-                    // A coding can end before its framed input (or the previous
-                    // stage) does. Never hand that unvalidated suffix onward.
-                    if (used != src.size()) {
-                        throw_decode_failure(http_content_decode_error::invalid_content);
-                    }
-                } else {
-                    stage.may_have_buffered_output_ = false;
-                    if (used != 0 || upstream_eof) {
-                        made_progress = true;
-                    }
-                }
-            }
-            if (!made_progress) {
                 break;
             }
+            const auto spare = output_.prepare_spare();
+            const bool direct = spare.size() >= scratch.size();
+            const auto target = direct ? spare.first(scratch.size()) : std::span<char>(scratch);
+            const auto room = (std::min)(stop_at - output_.size(), target.size());
+            const auto step = pipeline_->decode(wire, target, room, edge_reservation_);
+            wire.remove_prefix(step.consumed_bytes());
+            if (const auto* chunk = step.get_if<decode_output>()) {
+                if (direct) {
+                    output_.commit(chunk->text().size());
+                } else {
+                    append_output(chunk->text());
+                }
+            } else if (const auto* failure = step.get_if<http_content_decode_failure>()) {
+                throw_decode_failure(failure->error());
+            }
         }
-        if (finished_) {
-            stages_.clear();
-        }
+        return initial - wire.size();
     }
 
 private:
-    struct stage_state final {
-        stage_state(http_client_response_memory_domain& domain, http_content_coding coding, http_content_decode_options options) :
-            decoder_(coding, options),
-            input_(domain) {}
+    void append_output(std::string_view bytes) {
+        const auto old = output_.capacity();
+        const auto next = output_.capacity_after_write(bytes.size());
+        if (next != old) {
+            // Both allocations are live until the old output has been copied.
+            output_reservation_.resize_to(saturating_add(old, next));
+        }
+        output_.append(bytes);
+        output_reservation_.shrink_to(next);
+    }
 
-        http_content_decoder decoder_;
-        http_client_decode_buffer input_;
-        std::size_t total_output_bytes_{0};
-        bool saw_input_{false};
-        bool may_have_buffered_output_{false};
-        bool finished_{false};
-    };
-
-    [[noreturn]] static void throw_decode_failure(http_content_decode_error error) {
+    [[noreturn]] void throw_decode_failure(http_content_decode_error error) const {
         if (error == http_content_decode_error::decoded_size_exceeded) {
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
+            const auto* message = pipeline_->ratio_exceeded() ? "HTTP response decompression ratio exceeds configured limit" : "HTTP response exceeds configured byte limit";
+            throw http_client_error(make_error_code(http_client_errc::response_too_large), message);
         }
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP response Content-Encoding");
     }
 
-    void validate_decompression_bounds(std::size_t decoded_bytes) const {
-        if (decoded_bytes > max_decoded_bytes_) {
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response exceeds configured byte limit");
-        }
-        constexpr std::size_t ratio_grace_bytes = std::size_t{1} << 20;
-        if (decoded_bytes <= ratio_grace_bytes || max_decompression_ratio_ == 0) {
-            return;
-        }
-        const std::size_t denominator = (std::max<std::size_t>)(1, total_wire_bytes_);
-        const std::size_t max_allowed = denominator <= (std::numeric_limits<std::size_t>::max)() / max_decompression_ratio_ ? denominator * max_decompression_ratio_ : (std::numeric_limits<std::size_t>::max)();
-        if (decoded_bytes > max_allowed) {
-            throw http_client_error(make_error_code(http_client_errc::response_too_large), "HTTP response decompression ratio exceeds configured limit");
-        }
-    }
-
-    http_client_decode_buffer output_;
-    std::size_t max_decoded_bytes_{std::size_t{64} * 1024 * 1024};
-    std::size_t max_decompression_ratio_{100};
-    std::size_t total_wire_bytes_{0};
-    std::deque<stage_state> stages_;
-    bool any_wire_input_{false};
-    bool finished_{false};
+    http_client_in_flight_reservation output_reservation_;
+    http_client_in_flight_reservation edge_reservation_;
+    http_io_buffer output_;
+    std::optional<content_decode_pipeline> pipeline_;
 };
 
 // Configures incremental Content-Encoding decoding at head arrival so
@@ -601,16 +458,9 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
         parsed_coding.codings(),
         state_value.max_decompressed_response_bytes_,
         state_value.max_decompression_ratio_);
-    if (state_value.content_decoder_->finished()) {
-        state_value.content_decoder_.reset();
-    }
     state_value.headers_.erase_if([](http_header_view field) noexcept {
         return http_ascii_equals_ignore_case(field.name(), "Content-Encoding") || http_ascii_equals_ignore_case(field.name(), "Content-Length");
     });
-}
-
-[[noreturn]] void throw_body_decoding_timeout() {
-    throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response body decoding timed out");
 }
 
 void http_client_response_state::retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal) {
@@ -718,9 +568,9 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     }
 }
 
-void finish_http_client_response_body(http_client_response_state& state_value, const operation_deadline& timeout, bool /*content_semantics_present*/, std::size_t /*max_decoded_bytes*/) {
+void check_response_decode_deadline(const http_client_response_state& state_value, const operation_deadline& timeout) {
     if (state_value.content_decoder_ != nullptr && timeout.expired()) {
-        throw_body_decoding_timeout();
+        throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response body decoding timed out");
     }
 }
 
@@ -828,7 +678,7 @@ const std::error_category& http_client_category() noexcept {
 
 namespace {
 
-constexpr std::size_t response_body_read_chunk_bytes = std::size_t{16} * 1024;
+constexpr std::size_t response_body_read_chunk_bytes = detail::content_decode_pipeline::chunk_bytes;
 
 void check_response_operation_affinity(void* target) noexcept {
     const auto& state_value = *static_cast<const detail::http_client_response_state*>(target);
@@ -1163,23 +1013,17 @@ bool detail::http_client_response_state::has_pending_decoder_work() const noexce
     return content_decoder_ != nullptr && content_decoder_->has_pending_work();
 }
 
-bool detail::http_client_response_state::finish_decoder_at_eof() {
+void detail::http_client_response_state::finish_decoder_at_eof() {
     if (content_decoder_ == nullptr || content_decoder_->finished() || failure_ || pool_closed_) {
-        return true;
+        return;
     }
     try {
-        std::size_t consumed_wire = 0;
-        content_decoder_->pump({}, true, saturating_add(offset_, response_body_read_chunk_bytes), consumed_wire);
+        content_decoder_->finish_input();
     } catch (...) {
         failure_ = std::current_exception();
-        // complete() is observational: it must not invalidate a delivered view.
+        // verify_complete() is observational: it must not invalidate a delivered view.
         content_decoder_->discard_stages();
-        if (pool_ != nullptr && !complete_ && !abandoned_) {
-            pool_->abandon_response(*this, true);
-        }
-        return true;
     }
-    return offset_ == buffered_body().size() && content_decoder_->finished();
 }
 
 void detail::http_client_response_state::release_consumed_body_prefix() {
@@ -1194,7 +1038,7 @@ void detail::http_client_response_state::release_consumed_body_prefix() {
         return;
     }
     if (content_decoder_) {
-        content_decoder_->clear_output(response_body_read_chunk_bytes);
+        content_decoder_->clear_output();
     } else {
         http_clear_string_retaining_small(buffered_, response_body_read_chunk_bytes);
         shrink_body_in_flight();
@@ -1208,91 +1052,41 @@ void detail::http_client_response_state::release_consumed_body_prefix() {
     }
 }
 
-void detail::http_client_response_state::promote_pending_body() {
-    auto& state_value = *this;
-    if (state_value.offset_ != state_value.buffered_body().size()) {
-        return;
-    }
-    state_value.release_consumed_body_prefix();
-    if (state_value.content_decoder_ == nullptr) {
-        state_value.compact_pending_body();
-        if (state_value.pending_.empty()) {
-            return;
-        }
-        if (state_value.pool_ != nullptr) {
-            state_value.pool_->release_response_data(state_value);
-        }
-        http_clear_string_retaining_small(state_value.buffered_, response_body_read_chunk_bytes);
-        state_value.shrink_body_in_flight();
-        state_value.offset_ = 0;
-        state_value.buffered_.swap(state_value.pending_);
-        state_value.notify_producer_space();
-        return;
-    }
-    if (state_value.content_decoder_->finished()) {
-        state_value.compact_pending_body();
-        return;
-    }
-    const bool wire_eof = state_value.receive_complete() && !state_value.failure_ && !state_value.pool_closed_;
-    const bool has_wire = state_value.pending_offset_ < state_value.pending_.size();
-    if (!has_wire && !state_value.content_decoder_->has_pending_work() && !wire_eof) {
-        return;
-    }
-    try {
-        std::size_t consumed_wire = 0;
-        const std::string_view wire_view = has_wire ? std::string_view(state_value.pending_).substr(state_value.pending_offset_) : std::string_view{};
-        state_value.content_decoder_->pump(wire_view, wire_eof, response_body_read_chunk_bytes, consumed_wire);
-        state_value.pending_offset_ += consumed_wire;
-        if (state_value.pending_offset_ >= state_value.pending_.size()) {
-            state_value.pending_offset_ = 0;
-            http_clear_string_retaining_small(state_value.pending_, response_body_read_chunk_bytes);
-        } else if (state_value.pending_offset_ >= response_body_read_chunk_bytes) {
-            state_value.compact_pending_body();
-        }
-        state_value.shrink_body_in_flight();
-    } catch (...) {
-        state_value.failure_ = std::current_exception();
-        state_value.discard_response_body();
-        if (state_value.pool_ != nullptr && !state_value.complete_ && !state_value.abandoned_) {
-            state_value.pool_->abandon_response(state_value, true);
-        }
-        state_value.rethrow_response_failure();
-    }
-    if (state_value.pending_offset_ == state_value.pending_.size() && !state_value.content_decoder_->has_pending_work()) {
-        if (state_value.pool_ != nullptr) {
-            state_value.pool_->release_response_data(state_value);
-        }
-        state_value.notify_producer_space();
-    }
-}
-
-void detail::http_client_response_state::promote_pending_for_collection(std::size_t limit) {
-    if (content_decoder_ == nullptr) {
-        compact_pending_body();
+void detail::http_client_response_state::promote_pending_body(std::optional<std::size_t> collection_limit) {
+    if (!collection_limit && offset_ != buffered_body().size()) {
         return;
     }
     release_consumed_body_prefix();
-    if (content_decoder_->finished() || (content_decoder_->output().size() - offset_) > limit) {
+    if (!content_decoder_) {
+        // Collection consumes both slices directly, without joining them here.
+        if (collection_limit || pending_.empty()) {
+            return;
+        }
+        if (pool_ != nullptr) {
+            pool_->release_response_data(*this);
+        }
+        buffered_.swap(pending_);
+        notify_producer_space();
+        return;
+    }
+    if (content_decoder_->finished() || (collection_limit && exceeds_body_limit(*collection_limit))) {
         return;
     }
     const bool wire_eof = receive_complete() && !failure_ && !pool_closed_;
-    const bool has_wire = pending_offset_ < pending_.size();
-    if (!has_wire && !content_decoder_->has_pending_work() && !wire_eof) {
+    const auto wire = std::string_view(pending_).substr(pending_offset_);
+    if (wire.empty() && !content_decoder_->has_pending_work() && !wire_eof) {
         return;
     }
-    const std::size_t stop_at = limit == (std::numeric_limits<std::size_t>::max)() ? limit : saturating_add(saturating_add(limit, std::size_t{1}), offset_);
+    // A collector needs one extra byte to distinguish excess output from a
+    // separate codec footer at exactly the limit. A reader stops at one chunk.
+    const auto stop_at = collection_limit ? saturating_add(saturating_add(*collection_limit, offset_), std::size_t{1}) : response_body_read_chunk_bytes;
     try {
-        std::size_t consumed_wire = 0;
-        const std::string_view wire_view = has_wire ? std::string_view(pending_).substr(pending_offset_) : std::string_view{};
-        content_decoder_->pump(wire_view, wire_eof, stop_at, consumed_wire);
-        pending_offset_ += consumed_wire;
-        if (pending_offset_ >= pending_.size()) {
+        pending_offset_ += content_decoder_->pump(wire, wire_eof, stop_at);
+        if (pending_offset_ == pending_.size()) {
             pending_offset_ = 0;
             http_clear_string_retaining_small(pending_, response_body_read_chunk_bytes);
-        } else if (pending_offset_ >= response_body_read_chunk_bytes) {
-            compact_pending_body();
+            shrink_body_in_flight();
         }
-        shrink_body_in_flight();
     } catch (...) {
         failure_ = std::current_exception();
         discard_response_body();
@@ -1301,7 +1095,7 @@ void detail::http_client_response_state::promote_pending_for_collection(std::siz
         }
         rethrow_response_failure();
     }
-    if (pending_offset_ == pending_.size() && !content_decoder_->has_pending_work()) {
+    if (pending_.empty() && !content_decoder_->has_pending_work()) {
         if (pool_ != nullptr) {
             pool_->release_response_data(*this);
         }
@@ -1314,9 +1108,7 @@ tl::expected<bool, http_client_failure> http_client_response_body::verify_comple
     if (!state_value.receive_complete() || state_value.offset_ != state_value.buffered_body().size() || state_value.pending_offset_ != state_value.pending_.size() || state_value.has_pending_decoder_work()) {
         return false;
     }
-    if (!state_value.finish_decoder_at_eof()) {
-        return false;
-    }
+    state_value.finish_decoder_at_eof();
     try {
         state_value.rethrow_response_failure();
         if (state_value.pool_closed_) {
@@ -1345,35 +1137,28 @@ task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<v
     auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     try {
         const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
-        for (;;) {
-            // Reclaim a returned borrow only at the next consumption step.
-            state_value.release_consumed_body_prefix();
-            state_value.promote_pending_body();
-            while (state_value.awaiting_body_delivery()) {
-                state_value.throw_if_read_interrupted();
-                co_await state_value.body_signal_.wait();
-                state_value.promote_pending_body();
+        promote_pending_body();
+        while (awaiting_body_delivery()) {
+            throw_if_read_interrupted();
+            co_await body_signal_.wait();
+            promote_pending_body();
+        }
+        const auto buffered = buffered_body();
+        if (offset_ == buffered.size()) {
+            rethrow_response_failure();
+            if (pool_closed_) {
+                throw make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
             }
-            state_value.promote_pending_body();
-            const auto buffered = state_value.buffered_body();
-            if (state_value.offset_ == buffered.size()) {
-                state_value.rethrow_response_failure();
-                if (state_value.pool_closed_) {
-                    throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
-                }
-                state_value.discard_response_body();
-                co_return std::optional<view>{std::nullopt};
-            }
-            const auto available = buffered.size() - state_value.offset_;
-            const auto count = (std::min)(response_body_read_chunk_bytes, available);
-            const auto chunk = buffered.substr(state_value.offset_, count);
-            state_value.offset_ += count;
-            state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(count));
-            if constexpr (std::same_as<view, std::string_view>) {
-                co_return std::optional<std::string_view>{chunk};
-            } else {
-                co_return std::optional<std::span<const std::byte>>{std::as_bytes(std::span(chunk.data(), chunk.size()))};
-            }
+            discard_response_body();
+            co_return std::optional<view>{std::nullopt};
+        }
+        const auto chunk = buffered.substr(offset_, response_body_read_chunk_bytes);
+        offset_ += chunk.size();
+        consumed_body_bytes_ = saturating_add(consumed_body_bytes_, static_cast<std::uint64_t>(chunk.size()));
+        if constexpr (std::same_as<view, std::string_view>) {
+            co_return std::optional<std::string_view>{chunk};
+        } else {
+            co_return std::optional<byte_view>{as_bytes(chunk)};
         }
     } catch (const http_client_error& error) {
         co_return tl::unexpected(http_client_failure::from_error(error));
@@ -1410,8 +1195,7 @@ tl::expected<bool, http_client_failure> http_client_response::try_parse_ready_re
         if (deadline.expired()) {
             throw_interrupted(state_value, ruvia::operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
         }
-        state_value.release_consumed_body_prefix();
-        state_value.promote_pending_for_collection(effective_limit);
+        state_value.promote_pending_body(effective_limit);
         if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
             return false;
         }
@@ -1433,7 +1217,6 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
     if (state_value.pool_closed_) {
         throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
     }
-    state_value.promote_pending_for_collection(effective_limit);
     const auto remaining = state_value.buffered_body().size() - state_value.offset_;
     if (state_value.exceeds_body_limit(effective_limit)) {
         throw state_value.make_response_error(make_error_code(http_client_errc::response_too_large), "HTTP response body exceeds its collection byte limit");
@@ -1493,9 +1276,8 @@ task<tl::expected<result_type, http_client_failure>> detail::http_client_respons
         if (deadline.expired() && !operation.stop_token_.stop_requested()) {
             throw_interrupted(state_value, operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
         }
-        state_value.release_consumed_body_prefix();
         const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
-        state_value.promote_pending_for_collection(effective_limit);
+        state_value.promote_pending_body(effective_limit);
         if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
             state_value.collection_limit_ = effective_limit;
             struct collection_limit_guard final {
@@ -1516,7 +1298,7 @@ task<tl::expected<result_type, http_client_failure>> detail::http_client_respons
                 }
                 state_value.notify_producer_space();
                 co_await state_value.body_signal_.wait();
-                state_value.promote_pending_for_collection(effective_limit);
+                state_value.promote_pending_body(effective_limit);
             }
         }
         // A ready body can reach this point before the timer callback runs.

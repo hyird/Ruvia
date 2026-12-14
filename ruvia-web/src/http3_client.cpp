@@ -633,7 +633,7 @@ public:
             item.retry_ = true;
             item.done_ = true;
         } else {
-            finish_multiplexed_client_body(response, value, item.timeout_, pool_.config().max_response_bytes_);
+            finish_multiplexed_client_body(response, value, item.timeout_);
             if (response.upload_ && !response.upload_->output_.ended_ && !item.request_end_submitted_) {
                 response.upload_->output_.stop();
             }

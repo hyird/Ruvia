@@ -345,14 +345,11 @@ private:
     std::unique_ptr<decoded_request_body_pipeline> pipeline_;
     std::string raw_encoded_;
     inbound_buffer_reservation raw_encoded_reservation_;
-    std::optional<http_content_codings> offload_coding_;
+    std::optional<http_content_coding_field_result> content_coding_;
     std::optional<std::string_view> borrowed_body_;
     std::size_t total_decoded_bytes_{0};
     stream_phase phase_{stream_phase::fresh};
     bool operation_active_{false};
-    bool initialized_{false};
-    bool identity_passthrough_{false};
-    bool in_memory_consumed_{false};
     bool eof_reached_{false};
     bool raw_encoded_eof_{false};
     bool offload_needed_{false};

@@ -1,5 +1,6 @@
 #include "ruvia/http_content_codec.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -378,42 +379,37 @@ tl::expected<std::string, http_content_decode_error> decode_http_content(std::sp
     if (options.max_memory_bytes_ == 0) {
         throw std::invalid_argument("HTTP content decoder memory budget must be positive");
     }
-    if (codings.size() > max_content_codings) {
+    // Reject an unsupported stack before any outer layer can consume input,
+    // exhaust the native budget or report a different representation error.
+    if (codings.size() > max_content_codings || std::ranges::any_of(codings, [](http_content_coding coding) {
+        return http_content_coding_token(coding).empty();
+    })) {
         return tl::unexpected(http_content_decode_error::unsupported_coding);
     }
-    // Identity stages borrow their input; enforce their limit without copying.
+    // Inner identity layers already receive bounded output from the preceding codec.
+    if ((codings.empty() || codings.back() == http_content_coding::identity) && input.size() > options.max_decoded_bytes_) {
+        return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
+    }
+    if (input.empty()) {
+        return std::string{};
+    }
     std::optional<std::string> current;
     for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
-        const std::string_view source_value = current.has_value() ? std::string_view(*current) : input;
         if (*coding == http_content_coding::identity) {
-            if (source_value.size() > options.max_decoded_bytes_) {
-                return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
-            }
             continue;
         }
-        if (http_content_coding_token(*coding).empty()) {
-            return tl::unexpected(http_content_decode_error::unsupported_coding);
-        }
-        if (source_value.empty()) {
+        if (input.empty()) {
             // Only a genuinely empty wire representation may omit coding frames.
-            if (!input.empty()) {
-                return tl::unexpected(http_content_decode_error::invalid_content);
-            }
-            continue;
+            return tl::unexpected(http_content_decode_error::invalid_content);
         }
-        auto stage = decode_content_stage(*coding, source_value, options);
+        auto stage = decode_content_stage(*coding, input, options);
         if (!stage) {
             return tl::unexpected(stage.error());
         }
         current = std::move(*stage);
+        input = *current;
     }
-    if (current.has_value()) {
-        return std::move(*current);
-    }
-    if (input.size() > options.max_decoded_bytes_) {
-        return tl::unexpected(http_content_decode_error::decoded_size_exceeded);
-    }
-    return std::string(input);
+    return current ? std::move(*current) : std::string(input);
 }
 
 }  // namespace ruvia

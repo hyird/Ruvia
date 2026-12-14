@@ -104,7 +104,6 @@ public:
         }
         check();
         try {
-            response_.release_consumed_body_prefix();
             response_.promote_pending_body();
             if (response_.offset_ == response_.buffered_.size()) {
                 response_.rethrow_response_failure();

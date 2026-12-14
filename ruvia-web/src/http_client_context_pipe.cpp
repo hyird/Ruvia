@@ -284,16 +284,13 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
             // A forward is bounded as a whole: its bound also ends it between
             // chunks that are already buffered.
             state_value.throw_if_read_interrupted();
-            // Reclaim a returned borrow only at the next consumption step. A pipe
-            // commits its cursor only after the downstream write succeeds.
-            state_value.release_consumed_body_prefix();
+            // A pipe commits its cursor only after the downstream write succeeds.
             promote_pending_body();
             while (state_value.awaiting_body_delivery()) {
                 state_value.throw_if_read_interrupted();
                 co_await state_value.body_signal_.wait();
                 promote_pending_body();
             }
-            promote_pending_body();
             const auto buffered = state_value.buffered_body();
             if (state_value.offset_ == buffered.size()) {
                 require_source();

@@ -123,9 +123,9 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 // HTTP/3) and records the negotiated subprotocol and compression on `websocket`.
 void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_field_block& headers, bool stream_ended, std::string_view error_message);
 
-// Ends a received body: finishes any remaining incremental Content-Encoding
-// state if clean EOF was reached, failing cleanly on malformed/truncated data.
-void finish_http_client_response_body(http_client_response_state& state_value, const operation_deadline& timeout, bool content_semantics_present, std::size_t max_decoded_bytes);
+// Transport EOF checks the exchange deadline. Only the consumer drains the
+// decoder and validates the final coding boundary.
+void check_response_decode_deadline(const http_client_response_state& state_value, const operation_deadline& timeout);
 
 class http_client_result_budget_domain;
 
@@ -727,21 +727,9 @@ public:
     // Raw responses borrow buffered_; encoded responses borrow decoder-owned
     // output. Compressed input is never part of the decoded representation.
     [[nodiscard]] std::string_view buffered_body() const noexcept;
-    void promote_pending_body();
-    void promote_pending_for_collection(std::size_t limit);
-    void compact_pending_body() noexcept {
-        if (pending_offset_ == 0) {
-            return;
-        }
-        if (pending_offset_ >= pending_.size()) {
-            pending_.clear();
-        } else {
-            pending_.erase(0, pending_offset_);
-        }
-        pending_offset_ = 0;
-    }
+    void promote_pending_body(std::optional<std::size_t> collection_limit = std::nullopt);
     [[nodiscard]] bool has_pending_decoder_work() const noexcept;
-    [[nodiscard]] bool finish_decoder_at_eof();
+    void finish_decoder_at_eof();
     [[nodiscard]] std::size_t unread_pending_bytes() const noexcept {
         return pending_.size() - pending_offset_;
     }
@@ -770,7 +758,10 @@ public:
         return !receive_complete() && buffered_body().size() == offset_ && pending_offset_ == pending_.size() && !has_pending_decoder_work();
     }
     [[nodiscard]] bool append_received_body(std::string_view bytes_value, std::size_t max_response_bytes) {
-        compact_pending_body();
+        // Compact only when a producer actually appends, not on each read.
+        if (pending_offset_ != 0) {
+            pending_.erase(0, std::exchange(pending_offset_, 0));
+        }
         if (collecting_wire_body()) {
             const auto retained = buffered_.size() - offset_ + pending_.size();
             if (bytes_value.size() > max_response_bytes - (std::min)(retained, max_response_bytes)) {
@@ -1002,10 +993,9 @@ enum class http_client_data_receive_status : std::uint8_t {
     return http_client_data_receive_status::waiting_for_credit;
 }
 
-inline void finish_multiplexed_client_body(http_client_response_state& response, http_stream_message_end_event& end, const operation_deadline& timeout, std::size_t max_decoded_bytes) {
-    const bool has_content = end.content_semantics() == http_message_content_semantics::content;
+inline void finish_multiplexed_client_body(http_client_response_state& response, http_stream_message_end_event& end, const operation_deadline& timeout) {
     response.set_trailers(std::move(end).take_trailers());
-    finish_http_client_response_body(response, timeout, has_content, max_decoded_bytes);
+    check_response_decode_deadline(response, timeout);
     response.complete_ = true;
 }
 
