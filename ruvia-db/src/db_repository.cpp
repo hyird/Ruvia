@@ -146,14 +146,38 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
     });
 }
 
-db_preload_node& ensure_preload_child(std::vector<db_preload_node>& children, std::string_view name) {
-    for (auto& existing : children) {
-        if (existing.relation_name_ == name) {
-            return existing;
+void db_relation_plan::append_preload_filter(db_query& query, std::string_view alias, std::span<const std::string_view> columns, std::span<const db_value> values) {
+    // Build the row-major IN list directly in its final query. A composite
+    // key contributes one tuple node on each side, a scalar no tuple at all.
+    const auto width = columns.size();
+    const auto count = values.size() / width;
+    const auto tuples = width == 1 ? 0 : count + 1;
+    auto& nodes = query.storage().nodes_;
+    nodes.reserve(nodes.size() + width + values.size() + tuples + 2 + static_cast<std::size_t>(query.has_where()));
+    const auto operand = [&query](auto fields, auto bind) {
+        if (fields.size() == 1) {
+            return bind(fields.front());
         }
+        auto tuple = query.make_node(db_node_kind::tuple);
+        tuple.args_.reserve(fields.size());
+        for (const auto& field : fields) {
+            tuple.args_.push_back(query.require_expression(bind(field)));
+        }
+        return query.push_node(std::move(tuple));
+    };
+    const auto left = operand(columns, [&](std::string_view name) {
+        return query.column(name, alias);
+    });
+    auto list = query.make_node(db_node_kind::list);
+    list.args_.reserve(count);
+    while (!values.empty()) {
+        const auto item = operand(values.first(width), [&](const db_value& value) {
+            return query.value(value);
+        });
+        list.args_.push_back(query.require_expression(item));
+        values = values.subspan(width);
     }
-    children.push_back(db_preload_node{.relation_name_ = std::string(name), .children_ = {}});
-    return children.back();
+    query.and_where(query.binary(left, db_binary_op::in, query.push_node(std::move(list))));
 }
 
 std::size_t db_relation_plan::find(std::size_t parent_value, std::size_t relation) const noexcept {
@@ -335,14 +359,14 @@ std::string db_relation_plan::unique_alias(const db_query& query, std::string_vi
     }
 }
 
-std::string db_relation_plan::unique_projection(const db_query& query) {
+std::string db_relation_plan::unique_projection(const db_query& query, std::size_t& next) {
     constexpr std::string_view prefix = "__ruvia_column_";
     std::string name;
     name.reserve(32);
     name.append(prefix);
     for (;;) {
         name.resize(prefix.size());
-        append_db_number(name, static_cast<std::uint64_t>(next_projection_++));
+        append_db_number(name, static_cast<std::uint64_t>(next++));
         if (!uses_projection_name(query, name)) {
             return name;
         }

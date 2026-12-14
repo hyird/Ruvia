@@ -174,6 +174,137 @@ TEST_P(repository_live_test, maps_projection_and_composite_parent_child_graph) {
     });
 }
 
+TEST_P(repository_live_test, select_in_rejects_cached_transactions_before_returning_a_task) {
+    exercise([](db_client& client) -> task<void> {
+        co_await client.executor().in_transaction([](db_transaction& transaction) -> task<void> {
+            auto query = transaction.repository<live_basket>().query_builder();
+            query.with<"entries">().cache({.id_ = "transaction-preload"});
+            EXPECT_THROW((void)query.get_many(), std::logic_error);
+            EXPECT_THROW((void)query.get_first(), std::logic_error);
+            EXPECT_THROW((void)query.get_raw_and_entities(), std::logic_error);
+            EXPECT_THROW((void)query.get_many_and_count(), std::logic_error);
+            co_await transaction.rollback();
+        });
+    });
+}
+
+TEST_P(repository_live_test, select_in_cancellation_releases_the_operation_and_transaction_reads_stay_local) {
+    exercise([](db_client& client) -> task<void> {
+        const auto db = client.executor();
+        stop_source stop;
+        auto pending = db.with_options({.stop_token_ = stop.token()}).repository<live_basket>().find<"entries">();
+        stop.request_stop();
+        bool cancelled = false;
+        try {
+            (void)co_await std::move(pending);
+        } catch (const db_error& error) {
+            cancelled = error.code() == backend_error_code::cancelled;
+        }
+        EXPECT_TRUE(cancelled);
+
+        co_await db.in_transaction([](db_transaction& transaction) -> task<void> {
+            (void)co_await transaction.execute("INSERT INTO repo_live_entries VALUES (1,14,2,9)");
+            const auto basket = co_await transaction.with_options({}).repository<live_basket>().find_first<"entries">({.where_ = (live_basket::column<"tenant">() == 1) && (live_basket::column<"id">() == 2)});
+            EXPECT_TRUE(basket && basket->get<"entries">().size() == 1 && basket->get<"entries">()[0].get<"id">() == 14);
+            co_await transaction.rollback();
+        });
+        EXPECT_EQ(co_await db.repository<live_entry>().count(), 6u);
+    });
+}
+
+TEST_P(repository_live_test, select_in_invalid_suffix_preserves_the_previous_graph) {
+    exercise([](db_client& client) -> task<void> {
+        auto query = client.executor().repository<live_basket>().query_builder();
+        query.where(live_basket::column<"tenant">() == 2).order_by(live_basket::column<"id">());
+        EXPECT_THROW(query.with_relations({"entries.unknown"}), std::invalid_argument);
+        const auto first = co_await query.get_first();
+        EXPECT_TRUE(first && !first->is_set<"entries">());
+
+        query.with_relations({"entries"});
+        EXPECT_THROW(query.with_relations({"entries.basket", "missing"}), std::invalid_argument);
+        auto pending = query.get_raw_and_entities();
+        query.with<"entries.basket">().limit(0);
+        const auto [baskets, raw] = co_await std::move(pending);
+        EXPECT_EQ(raw.size(), 2u);
+        EXPECT_EQ(baskets.size(), 2u);
+        if (!baskets.empty()) {
+            const auto& entries = baskets[0].get<"entries">();
+            EXPECT_EQ(entries.size(), 2u);
+            EXPECT_TRUE(!entries.empty() && !entries[0].is_set<"basket">());
+        }
+    });
+}
+
+TEST_P(repository_live_test, select_in_groups_composite_keys_across_batches_and_owns_nested_results) {
+    exercise([](db_client& client) -> task<void> {
+        const auto db = client.executor();
+        std::vector<live_basket> baskets(501);
+        std::vector<live_entry> entries(501);
+        for (std::size_t i = 0; i < baskets.size(); ++i) {
+            const auto id = static_cast<std::int64_t>(i);
+            baskets[i].set<"tenant">(3).set<"id">(id).set<"label">("batch");
+            entries[i].set<"tenant">(3).set<"id">(id).set<"basket_id">(id).set<"rank">(1);
+        }
+        (void)co_await db.repository<live_basket>().insert(baskets);
+        (void)co_await db.repository<live_entry>().insert(entries);
+        auto query = db.repository<live_entry>().query_builder();
+        query.with<"basket.entries">().order_by(live_entry::column<"tenant">()).add_order_by(live_entry::column<"id">());
+        auto [rows, count] = co_await query.get_many_and_count();
+        EXPECT_EQ(count, 507u);
+        EXPECT_EQ(rows.size(), 507u);
+        if (rows.size() != 507) {
+            co_return;
+        }
+        EXPECT_TRUE(rows[5].is_null<"basket">());
+        for (const auto& row : rows) {
+            if (row.is_null<"basket_id">()) {
+                continue;
+            }
+            const auto& owner = row.get<"basket">();
+            EXPECT_EQ(owner.get<"tenant">(), row.get<"tenant">());
+            EXPECT_EQ(owner.get<"id">(), row.get<"basket_id">());
+            const auto& children = owner.get<"entries">();
+            EXPECT_TRUE(std::ranges::any_of(children, [&](const live_entry& child) {
+                return child.get<"id">() == row.get<"id">() && child.get<"tenant">() == row.get<"tenant">();
+            }));
+        }
+        rows[0].mutable_relation<"basket">().set<"label">("changed");
+        EXPECT_TRUE(rows[1].get<"basket">().is_null<"label">());
+    });
+}
+
+using live_membership = db_join_table<"repo_live_links", db_join_columns<db_join_column<"basket_tenant", "tenant">, db_join_column<"basket_id", "id">>, db_join_columns<db_join_column<"label_id", "id">>>;
+struct tagged_basket;
+RUVIA_DB_ENTITY(live_label, "repo_live_labels", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"__ruvia_m2m_0", std::string>, db_column<"__ruvia_column_0", std::int64_t, db_column_options{.nullable_ = true, .delete_date_ = true}>, db_many_to_many<"baskets", tagged_basket, db_inverse<"labels">>);
+RUVIA_DB_ENTITY(tagged_basket, "repo_live_baskets", db_column<"tenant", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_many_to_many<"labels", live_label, live_membership>);
+
+TEST_P(repository_live_test, select_in_junction_keys_do_not_shadow_target_columns) {
+    exercise([](db_client& client) -> task<void> {
+        const auto db = client.executor();
+        (void)co_await db.execute("CREATE TEMPORARY TABLE repo_live_labels (id BIGINT PRIMARY KEY, __ruvia_m2m_0 VARCHAR(32), __ruvia_column_0 BIGINT)");
+        (void)co_await db.execute("CREATE TEMPORARY TABLE repo_live_links (basket_tenant BIGINT, basket_id BIGINT, label_id BIGINT)");
+        (void)co_await db.execute("INSERT INTO repo_live_labels VALUES (1,'active',NULL), (2,'removed',1)");
+        (void)co_await db.execute("INSERT INTO repo_live_links VALUES (1,1,2), (1,1,1), (2,1,1)");
+        auto query = db.repository<tagged_basket>().query_builder();
+        query.with<"labels.baskets">().where(tagged_basket::column<"id">() == 1).order_by(tagged_basket::column<"tenant">());
+        auto rows = co_await query.get_many();
+        EXPECT_EQ(rows.size(), 2u);
+        for (const auto& basket : rows) {
+            const auto& labels = basket.get<"labels">();
+            EXPECT_EQ(labels.size(), 1u);
+            if (!labels.empty()) {
+                EXPECT_EQ(labels[0].get<"__ruvia_m2m_0">(), "active");
+                EXPECT_EQ(labels[0].get<"baskets">().size(), 2u);
+            }
+        }
+        const auto first = co_await query.with_deleted().get_first();
+        EXPECT_TRUE(first && first->get<"labels">().size() == 2);
+        if (first && first->get<"labels">().size() == 2) {
+            EXPECT_EQ(first->get<"labels">()[1].get<"__ruvia_m2m_0">(), "removed");
+        }
+    });
+}
+
 TEST_P(repository_live_test, composite_page_sorts_by_joined_rank_and_keeps_children) {
     exercise([](db_client& client) -> task<void> {
         auto page = client.executor().repository<live_basket>().query_builder("b");

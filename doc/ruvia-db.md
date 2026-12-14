@@ -2298,7 +2298,7 @@ while (auto row = co_await stream.read()) {
 
 - **单参模板与非模板执行句柄**：`db_repository<entity_type>`、`db_query_builder<entity_type>` 与 `db_write_query_builder<entity_type>` 仅以实体类型为模板参数，内部统一持有非模板的 [`db_statement_runner`](#api-db-executor-h)。既可通过 `db_executor::repository<E>() const`、`db_transaction::repository<E>() &`（`&&` 删除）、`db_transaction_operations::repository<E>() const` 取得，也可直接由 `db_statement_runner` 构造。`E` 须由 `RUVIA_DB_ENTITY` 声明（`static_assert(db_entity<E>)`）。
 - **执行目标持有方式**：经 `db_statement_runner` 包装后，`db_executor` 与 `db_transaction_operations` 按值复制进 Repository 与 Builder；`db_transaction` 按指针借用，Repository / Builder 存活期间事务不得移动或销毁。
-- **冷任务**：所有执行入口返回 [`task<T>`](ruvia-core.md#api-operation-scope-h)，入口在返回前完成 SQL 构建与参数复制。
+- **冷任务**：所有执行入口返回 [`task<T>`](ruvia-core.md#api-operation-scope-h)。返回前编译主查询及计数查询、拥有参数并固定关系计划；事务内启用查询缓存会在调用处抛 `std::logic_error`。Select-IN 子查询在取得上一级连接键后按批生成。
 - **软删除**：实体满足 `db_soft_deletable_entity<entity_type>`（有 `delete_date_` 列）时，`find*` / `count` / `exists` 与读 Builder 的执行入口自动追加 `delete_date IS NULL`；`with_deleted_` / `with_deleted(db_soft_delete_filter::include_deleted)` 关闭该过滤。读 Builder 作为子查询、`exists`、`join`、`combine` 来源，或写 Builder（及 [`pg_write_query_builder`](#api-db-pg-h)）的 `update_from` / `delete_using` / `insert_from` 来源时同样带过滤；经 `query()` 借出的 AST 不带过滤。
 - **编译期方言隔离**：`db_query_builder` 与 `db_write_query_builder` 仅暴露双后端可移植子句；PostgreSQL 专有子句（`from_function` / `join_function` / `distinct_on` / `update_from` / `delete_using` / `FULL JOIN` / `MATERIALIZED` CTE 等）通过轻量非拥有适配器 `pg_query_builder` / `pg_write_query_builder`（[`"ruvia/db_pg.h"`](#api-db-pg-h)）提供。
 - **脏追踪增量更新与显式冲突 Upsert**：解码出的实体自动 `clear_dirty()`；`repo.update(entity)` 按全部主键生成仅含已变脏可写非键列的增量 `UPDATE`（无脏列时直接短路返 `0` 不访问数据库），`update(predicate, changes)` 与 `update_builder().set(changes)` 同样只写入 `changes` 中变脏的可写列。`upsert(...)` 强制要求显式冲突目标（单列/多列 `conflict_target`、PostgreSQL `constraint_` 或 MariaDB `any_unique_key_ = true`）。
@@ -2479,7 +2479,7 @@ auto changed = co_await w.get_first<employee_summary>();
 | `db_query_builder& inner_join_and_select(std::string_view relation, std::string_view alias, const db_predicate& condition = {})` | 同上，内连接 |
 | `template <fixed_string... paths> db_query_builder& with()` | 编译期校验点分关系路径并登记 Select-IN 批预加载（`sizeof...(paths) > 0`，每级按最多 500 键分块 `IN` 批查，遵循 `with_deleted_`；含写入 CTE 抛 `std::invalid_argument`） |
 | `template <fixed_string... paths> db_query_builder& with(db_relation_reference<entity_type, paths>...)` | 接受 `Entity::relation<"a.b">()` 关系引用的 Select-IN 批预加载重载 |
-| `db_query_builder& with_relations(argument_list<std::string_view> paths)` | 运行期路径列表版本的 Select-IN 批预加载（`db_find_options::relations_` 底层入口） |
+| `db_query_builder& with_relations(argument_list<std::string_view> paths)` | 按运行期路径列表登记 Select-IN 批预加载。整批成功后生效；路径无效抛 `std::invalid_argument`，保留原有计划，不登记有效前缀。 |
 
 **CTE 与组合**
 
