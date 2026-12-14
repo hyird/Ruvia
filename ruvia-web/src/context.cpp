@@ -1022,16 +1022,6 @@ connection_info detail::context_services::resolve_connection_info(
 
 namespace detail {
 
-std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
-    if (decoded == "true" || decoded == "1") {
-        return true;
-    }
-    if (decoded == "false" || decoded == "0") {
-        return false;
-    }
-    return std::nullopt;
-}
-
 namespace {
 
 // The request target has already been validated. Raw '&' and '=' never

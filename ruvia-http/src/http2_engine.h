@@ -1088,9 +1088,8 @@ private:
     // Sends `bytes` (already clamped to both send windows) as DATA within this
     // call; the session drain copies them into output_ before it returns.
     void send_data(std::uint32_t stream_id, std::string_view bytes, http_stream_end end_stream);
-    // Commits the local END_STREAM, then sends it as empty DATA or with the
-    // staged trailer fields.
-    void end_local_stream(http2_stream_state& stream, bool empty_data);
+    template <typename trailers_type>
+    [[nodiscard]] http_finish_status end_local_stream(http2_stream_state& stream, const trailers_type& trailers);
     [[nodiscard]] http_submit_status submit_extension_frame(http2_frame_type type, std::uint32_t stream_id, http2_extension_payload& payload);
     // nghttp2 DATA source: sizes the next frame from the submitting call's
     // bytes and selects NO_COPY, so append_data_frame copies the payload once,

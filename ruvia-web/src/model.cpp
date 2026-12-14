@@ -17,6 +17,7 @@
 
 #include <tl/expected.hpp>
 
+#include "form_url_encoding.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
@@ -170,7 +171,7 @@ void throw_model_move_source_owns_destination() {
     throw std::invalid_argument("model move source owns its destination");
 }
 
-std::optional<bool> parse_form_bool(std::string_view decoded) noexcept {
+std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
     if (decoded == "true" || decoded == "1") {
         return true;
     }
@@ -180,11 +181,50 @@ std::optional<bool> parse_form_bool(std::string_view decoded) noexcept {
     return std::nullopt;
 }
 
-std::string_view decode_form_value(std::string_view input, form_value_encoding encoding, std::string& storage) {
-    if (encoding == form_value_encoding::decoded) {
+std::optional<std::string_view> form_parse_budget::decode(std::string_view input, form_decode_buffer& buffer) {
+    constexpr auto mode = url_decode_mode::form;
+    const auto first = form_literal_prefix(input, mode);
+    if (first == input.size()) {
         return input;
     }
-    return *ruvia::decode_url_component(input, storage, url_decode_mode::form);
+
+    auto prefix = input.substr(0, first);
+    input.remove_prefix(first);
+    auto& bytes = buffer.bytes_;
+    if (first < bytes.size()) {
+        // Form mode never rejects a malformed escape. Size scratch by the
+        // decoded bytes even when the wire representation is much larger.
+        const auto size = *decode_url_chunk(input, std::span(bytes).subspan(first), mode);
+        prefix.copy(bytes.data(), first);
+        prefix = std::string_view(bytes.data(), first + size);
+        if (input.empty()) {
+            if (!can_afford_bytes(prefix.size())) {
+                return std::nullopt;
+            }
+            return prefix;
+        }
+    }
+
+    // Count markers for sizing only. Malformed escapes stay literal, so
+    // enforce the actual quota on each append as well.
+    const auto percents = static_cast<std::size_t>(std::ranges::count(input, '%'));
+    const auto minimum = prefix.size() + input.size() - 2 * (std::min)(percents, input.size() / 3);
+    if (!can_afford_bytes(minimum)) {
+        return std::nullopt;
+    }
+    auto& text = buffer.overflow_;
+    text.clear();
+    text.reserve(minimum);
+    text.append(prefix);
+    while (!input.empty()) {
+        const auto size = *decode_url_chunk(input, bytes, mode);
+        if (size > bytes_ - text.size()) {
+            exhausted_ = true;
+            return std::nullopt;
+        }
+        text.append(bytes.data(), size);
+    }
+    return text;
 }
 
 json_parse_budget::json_parse_budget(model_parse_options options, std::vector<validation_issue>* issues) :

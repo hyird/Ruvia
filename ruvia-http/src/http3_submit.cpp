@@ -165,7 +165,7 @@ std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
 }
 
 std::optional<http_response_head_error> http3_connection::impl::submit_final_response(std::int64_t stream_id, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date) {
-    field_release_guard guard{fields_};
+    detail::http3_field_list::release_guard guard{fields_};
     if (!detail::append_http_binary_response_fields(fields_, response, plan, outbound_field_limit(), generated_date)) {
         return http_response_head_error::invalid_message;
     }
@@ -264,7 +264,7 @@ http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream
     if ((role_ == http_connection_role::client && stream.is_connect_request()) || stream.tunnel_active_) {
         return http_finish_status::invalid_message;
     }
-    field_release_guard guard{fields_};
+    detail::http3_field_list::release_guard guard{fields_};
     if (!fields_.prepare_trailers(trailers, outbound_field_limit())) {
         return http_finish_status::invalid_message;
     }
@@ -292,7 +292,7 @@ http_submit_status http3_connection::impl::submit_regular_request(std::int64_t s
     if (!detail::http_binary_is_valid_outbound_regular_request_head(request, method, authority, content.indication(), length, outbound_field_limit(), request_target_policy_)) {
         return http_submit_status::invalid_message;
     }
-    field_release_guard guard{fields_};
+    detail::http3_field_list::release_guard guard{fields_};
     fields_.prepare_regular_request(request, authority, length);
     const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::client, {.ends_with_head_ = content.ends_with_head(), .content_length_ = content.declared_length()});
     if (status == http_submit_status::accepted) {
@@ -307,7 +307,7 @@ http_submit_status http3_connection::impl::submit_connect_request(std::int64_t s
     if (!detail::http_binary_is_valid_outbound_connect_request(authority, headers, source, outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
-    field_release_guard guard{fields_};
+    detail::http3_field_list::release_guard guard{fields_};
     fields_.prepare_connect_request(authority, headers);
     const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::client, {.ends_with_head_ = false});
     if (status == http_submit_status::accepted) {
@@ -330,7 +330,7 @@ http_submit_status http3_connection::impl::submit_extended_connect_request(std::
     if (!protocol) {
         return http_submit_status::invalid_message;
     }
-    field_release_guard guard{fields_};
+    detail::http3_field_list::release_guard guard{fields_};
     fields_.prepare_extended_connect_request(request, authority, *protocol);
     const auto status = submit_head(stream_id, fields_.nv(), http_connection_role::client, {.ends_with_head_ = false});
     if (status == http_submit_status::accepted) {
@@ -603,7 +603,7 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
     if (!impl_->control_streams_bound_ || !stream->received_head_ || stream->head_submitted()) {
         return http_submit_status::invalid_state;
     }
-    impl::field_release_guard guard{impl_->fields_};
+    detail::http3_field_list::release_guard guard{impl_->fields_};
     if (!detail::append_http_binary_interim_response_fields(impl_->fields_, response, impl_->outbound_field_limit())) {
         return http_submit_status::invalid_message;
     }
@@ -670,7 +670,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     const detail::binary_websocket_response_preparation preparation(request, options);
-    impl::field_release_guard guard{impl_->fields_};
+    detail::http3_field_list::release_guard guard{impl_->fields_};
     if (!detail::append_http_binary_websocket_response_fields(impl_->fields_, preparation, impl_->outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }

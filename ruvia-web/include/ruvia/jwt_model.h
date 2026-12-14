@@ -79,7 +79,7 @@ template <ruvia_model claims_type>
         return tl::unexpected(std::move(verified).error());
     }
     auto& [payload, raw_json] = *verified;
-    auto parsed = detail::parse_jwt_claims_json<claims_type>(raw_json, parse_options);
+    auto parsed = detail::parse_json_with_budget<claims_type>(raw_json, parse_options, detail::json_input_kind::jwt_claims);
     if (!parsed.has_value()) {
         auto error = std::move(parsed).error();
         std::string required_field;

@@ -1,16 +1,14 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include <tl/expected.hpp>
 
@@ -179,7 +177,7 @@ template <validation_target target>
     if (error.code() == model_parse_error::code_type::validation_failed || !error.issues().empty()) {
         return request_bind_error(validation_status, request_bind_error_code::validation_failed, "validation_failed", "request validation failed", {}, std::move(error).take_issues());
     }
-    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", invalid_format_message.empty() ? std::move(error).take_message() : std::string(invalid_format_message), {}, std::move(error).take_issues());
+    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", invalid_format_message.empty() ? std::move(error).take_message() : std::string(invalid_format_message));
 }
 
 inline void validate_request_model_parse_options(const request_model_parse_options& options) {
@@ -187,50 +185,6 @@ inline void validate_request_model_parse_options(const request_model_parse_optio
     if (!options.validation_error_status_.is_error()) {
         throw std::invalid_argument("request model validation error status must be a 4xx or 5xx HTTP status code");
     }
-}
-
-template <validation_target target, typename body_type>
-[[nodiscard]] tl::expected<body_type, request_bind_error> parse_and_validate_request_model(std::string_view body, request_model_parse_options options = {}) {
-    validate_request_model_parse_options(options);
-    if constexpr (target == validation_target::json) {
-        static_assert(is_model_json_value<body_type>, "JSON request binding requires a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
-        auto parsed = parse_json<body_type>(body, options.parse_);
-        if (!parsed) {
-            return tl::unexpected(make_request_bind_error(std::move(parsed).error(), options.validation_error_status_, "invalid json body"));
-        }
-        return std::move(*parsed);
-    } else if constexpr (target == validation_target::form) {
-        static_assert(is_model<body_type>, "form request binding requires a RUVIA_MODEL");
-        auto parsed = parse_form<body_type>(body, options.parse_);
-        if (!parsed) {
-            return tl::unexpected(make_request_bind_error(std::move(parsed).error(), options.validation_error_status_));
-        }
-        return std::move(*parsed);
-    } else {
-        static_assert(always_false<std::integral_constant<validation_target, target>>, "unsupported body validation target");
-    }
-}
-
-template <validation_target target, typename body_type>
-[[nodiscard]] tl::expected<body_type, request_bind_error> parse_and_validate_request_model(std::span<const http_header_view> fields, request_model_parse_options options = {}) {
-    static_assert(is_model<body_type>, "request parameter/header/cookie binding requires a RUVIA_MODEL");
-    static_assert(target == validation_target::query || target == validation_target::param || target == validation_target::header || target == validation_target::cookie, "unsupported field validation target");
-    validate_request_model_parse_options(options);
-    std::vector<validation_issue> issues;
-    bool had_parse_issues = false;
-    constexpr bool ignore_case = target == validation_target::header;
-    auto parsed = model_form_access::parse<body_type>(request_fields_input{.fields_ = fields, .case_insensitive_names_ = ignore_case}, options.parse_, &issues, &had_parse_issues);
-    if (!parsed) {
-        if (had_parse_issues) {
-            return tl::unexpected(make_request_bind_error(make_model_validation_error(false, std::move(issues)), options.validation_error_status_));
-        }
-        return tl::unexpected(request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", "request field quota exceeded"));
-    }
-    auto finished = finish_model_parse(std::move(*parsed), std::move(issues), had_parse_issues);
-    if (!finished) {
-        return tl::unexpected(make_request_bind_error(std::move(finished).error(), options.validation_error_status_));
-    }
-    return std::move(*finished);
 }
 
 }  // namespace detail
@@ -281,28 +235,33 @@ using strict_cookie_model = cookie_model<body_type, unknown_field_policy::reject
 
 namespace detail {
 
-template <validation_target target, typename model_type>
-[[nodiscard]] task<tl::expected<model_type, request_bind_error>> parse_required_request_model(context& context_value, operation_options operation, request_model_parse_options parse_options) {
+template <validation_target target, typename model_type, typename result_type = model_type>
+    requires(std::same_as<result_type, model_type> || std::same_as<result_type, std::optional<model_type>>)
+[[nodiscard]] task<tl::expected<result_type, request_bind_error>> read_request_model(context& context_value, operation_options operation, request_model_parse_options options) {
+    // A conditional miss must leave the body untouched for the next reader.
     if (!request_has_body_media_type<target>(context_value.request().header("Content-Type"))) {
-        co_return tl::unexpected(invalid_content_type_bind_error<target>());
+        if constexpr (std::same_as<result_type, model_type>) {
+            co_return tl::unexpected(invalid_content_type_bind_error<target>());
+        } else {
+            co_return std::nullopt;
+        }
     }
-    const auto request_body = co_await try_read_unscoped_request_body_text(context_value, std::move(operation));
-    if (!request_body) {
-        co_return tl::unexpected(request_body.error());
+    auto body = co_await try_read_unscoped_request_body_text(context_value, std::move(operation));
+    if (!body) {
+        co_return tl::unexpected(std::move(body).error());
     }
-    co_return parse_and_validate_request_model<target, model_type>(*request_body, parse_options);
-}
-
-template <validation_target target, typename model_type>
-[[nodiscard]] task<tl::expected<std::optional<model_type>, request_bind_error>> parse_optional_request_model(context& context_value, operation_options operation, request_model_parse_options parse_options) {
-    if (!request_has_body_media_type<target>(context_value.request().header("Content-Type"))) {
-        co_return std::optional<model_type>{};
-    }
-    auto parsed = co_await parse_required_request_model<target, model_type>(context_value, std::move(operation), parse_options);
+    auto parsed = [&] {
+        if constexpr (target == validation_target::json) {
+            return parse_json_with_budget<model_type>(*body, options.parse_);
+        } else {
+            return form_model_parser<model_type>::parse(*body, options.parse_);
+        }
+    }();
     if (!parsed) {
-        co_return tl::unexpected(std::move(parsed).error());
+        constexpr std::string_view message = target == validation_target::json ? "invalid json body" : "";
+        co_return tl::unexpected(make_request_bind_error(std::move(parsed).error(), options.validation_error_status_, message));
     }
-    co_return std::optional<model_type>{std::move(*parsed)};
+    co_return std::move(*parsed);
 }
 
 template <validation_target target>
@@ -324,12 +283,13 @@ template <validation_target target>
 
 template <validation_target target, typename body_type, unknown_field_policy unknown_fields, validation_error_status error_status>
 task<void> request_model_binder<target, body_type, unknown_fields, error_status>::invoke(context& c, next& next_value) {
+    static_assert(error_status.status().is_error(), "validation_error_status must be a 4xx or 5xx HTTP status code");
     const request_model_parse_options parse_options{
         .parse_ = {.reject_unknown_fields_ = unknown_fields == unknown_field_policy::reject},
         .validation_error_status_ = error_status.status(),
     };
     if constexpr (target == validation_target::json || target == validation_target::form) {
-        auto parsed = co_await detail::parse_required_request_model<target, body_type>(c, {}, parse_options);
+        auto parsed = co_await detail::read_request_model<target, body_type>(c, {}, parse_options);
         if (!parsed) {
             co_await c.respond_error(parsed.error());
             co_return;
@@ -337,9 +297,14 @@ task<void> request_model_binder<target, body_type, unknown_fields, error_status>
         auto binding = detail::bind_validated_model(c, *parsed);
         co_await next_value();
     } else {
-        auto parsed = detail::parse_and_validate_request_model<target, body_type>(detail::validation_target_fields<target>(c).entries(), parse_options);
+        const detail::request_fields_input input{
+            .fields_ = detail::validation_target_fields<target>(c).entries(),
+            .case_insensitive_names_ = target == validation_target::header,
+        };
+        auto parsed = detail::form_model_parser<body_type>::parse(input, parse_options.parse_);
         if (!parsed) {
-            co_await c.respond_error(parsed.error());
+            const auto error = detail::make_request_bind_error(std::move(parsed).error(), parse_options.validation_error_status_);
+            co_await c.respond_error(error);
             co_return;
         }
         auto binding = detail::bind_validated_model(c, *parsed);
@@ -351,28 +316,28 @@ template <typename t_type>
 task<tl::expected<t_type, request_bind_error>> context::read_json(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(model_field_type<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::parse_required_request_model<validation_target::json, t_type>(*this, std::move(operation), parse_options));
+    return operation_scope_.attach(detail::read_request_model<validation_target::json, t_type>(*this, std::move(operation), parse_options));
 }
 
 template <typename t_type>
 task<tl::expected<t_type, request_bind_error>> context::read_form(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(ruvia_model<t_type>, "form body type must use RUVIA_MODEL");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::parse_required_request_model<validation_target::form, t_type>(*this, std::move(operation), parse_options));
+    return operation_scope_.attach(detail::read_request_model<validation_target::form, t_type>(*this, std::move(operation), parse_options));
 }
 
 template <typename t_type>
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_json_if(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(model_field_type<t_type>, "JSON body type must be a RUVIA_MODEL, tagged_variant, array, json_value, or json_object");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::parse_optional_request_model<validation_target::json, t_type>(*this, std::move(operation), parse_options));
+    return operation_scope_.attach(detail::read_request_model<validation_target::json, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
 }
 
 template <typename t_type>
 task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_form_if(operation_options operation, request_model_parse_options parse_options) & {
     static_assert(ruvia_model<t_type>, "form body type must use RUVIA_MODEL");
     detail::validate_request_model_parse_options(parse_options);
-    return operation_scope_.attach(detail::parse_optional_request_model<validation_target::form, t_type>(*this, std::move(operation), parse_options));
+    return operation_scope_.attach(detail::read_request_model<validation_target::form, t_type, std::optional<t_type>>(*this, std::move(operation), parse_options));
 }
 
 }  // namespace ruvia

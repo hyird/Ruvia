@@ -708,18 +708,24 @@ TEST(Ruvia, http3_nghttp3_client_server_exchange_headers_and_stream_end) {
     http3_peers peers;
     EXPECT_TRUE(peers.bind());
 
+    const std::array fields{ruvia::http_header_view{"X-Empty", std::string_view{}}, ruvia::http_header_view{"x-literal", "one"}, ruvia::http_header_view{"X-Another-Field", "two"}};
+    auto head = get_request_head;
+    head.headers_ = fields;
     http3_event_log request;
-    EXPECT_TRUE(peers.send_request(0, get_request_head, true, request));
+    EXPECT_TRUE(peers.send_request(0, head, true, request));
     EXPECT_EQ(request.headers_.size(), std::size_t{1});
     if (request.headers_.size() != 1) {
         return;
     }
     EXPECT_EQ(request.headers_[0].stream_id_, ruvia::http_stream_id{0});
-    // The four pseudo-header fields, then the request's Host from :authority.
-    EXPECT_EQ(request.headers_[0].fields_.size(), std::size_t{5});
+    // Four pseudo-fields, Host from :authority, and the submitted fields.
+    EXPECT_EQ(request.headers_[0].fields_.size(), 5U + fields.size());
     EXPECT_TRUE(request.headers_[0].stream_ended_);
     EXPECT_TRUE(request.headers_[0].field(":path") == std::string_view("/resource"));
     EXPECT_TRUE(request.headers_[0].field("host") == std::string_view("example.test"));
+    EXPECT_EQ(request.headers_[0].field("x-empty"), "");
+    EXPECT_EQ(request.headers_[0].field("x-literal"), "one");
+    EXPECT_EQ(request.headers_[0].field("x-another-field"), "two");
     EXPECT_TRUE(request.ended(0));
     // A message without a trailer section ends with an empty one.
     EXPECT_TRUE(request.end(0) != nullptr && request.end(0)->trailers_.empty());

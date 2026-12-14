@@ -22,10 +22,8 @@ namespace ruvia::detail {
 
 // Shared outbound binary field-section builder for HTTP/2 (nghttp2_nv) and
 // HTTP/3 (nghttp3_nv). Already-lowercase names and caller-owned values are
-// borrowed; lowercased names and generated values share one contiguous buffer
-// addressed by offset so growth never invalidates descriptors. The C library
-// copies every name and value during submission, so nothing is retained past
-// that call.
+// borrowed. A null name or value marks bytes appended to owned_ in field
+// order. Resolve those pointers only when the buffer can no longer grow.
 template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t default_flag = 0>
 class http_binary_field_section final {
 public:
@@ -35,21 +33,27 @@ public:
     http_binary_field_section(http_binary_field_section&&) = delete;
     http_binary_field_section& operator=(http_binary_field_section&&) = delete;
 
-    void clear() noexcept {
-        owned_.clear();
-        entries_.clear();
-        nv_.clear();
-    }
+    // Both native libraries copy the section at submission. Start each build
+    // with this guard so even an abandoned preparation retires all borrows.
+    class release_guard final {
+    public:
+        explicit release_guard(http_binary_field_section& fields) noexcept :
+            fields_(fields) {}
+        release_guard(const release_guard&) = delete;
+        release_guard& operator=(const release_guard&) = delete;
+
+        ~release_guard() {
+            fields_.release();
+        }
+
+    private:
+        http_binary_field_section& fields_;
+    };
 
     // Keep common sections warm; return oversized storage so one large field
     // section cannot pin descriptor buffers to an idle connection.
     void release() noexcept {
         http_clear_string_retaining_small(owned_);
-        if (entries_.capacity() > http_retained_string_bytes / sizeof(entry_type)) {
-            entries_ = std::vector<entry_type>();
-        } else {
-            entries_.clear();
-        }
         if (nv_.capacity() > http_retained_string_bytes / sizeof(nv_type)) {
             nv_ = std::vector<nv_type>();
         } else {
@@ -58,8 +62,7 @@ public:
     }
 
     void reserve(std::size_t fields) {
-        entries_.reserve(entries_.size() + fields);
-        nv_.reserve(entries_.size() + fields);
+        nv_.reserve(fields);
     }
 
     // `name` must already be lowercase; both views must outlive the submission.
@@ -68,8 +71,13 @@ public:
     }
 
     void add(std::string_view name, std::string_view value, bool sensitive) {
-        reserve_geometric(entries_, entries_.size() + 1);
-        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = text_type::borrowed(value), .sensitive_ = sensitive});
+        nv_.push_back(nv_type{
+            .name = native_bytes(name),
+            .value = native_bytes(value),
+            .namelen = name.size(),
+            .valuelen = value.size(),
+            .flags = sensitive ? never_index_flag : default_flag,
+        });
     }
 
     // Copies `value`, which may be a temporary formatting buffer.
@@ -78,28 +86,31 @@ public:
     }
 
     void add_owned_value(std::string_view name, std::string_view value, bool sensitive) {
-        reserve_geometric(entries_, entries_.size() + 1);
-        const auto owned_value = own(value);
-        entries_.push_back(entry_type{.name_ = text_type::borrowed(name), .value_ = owned_value, .sensitive_ = sensitive});
+        add(name, value, sensitive);
+        if (!value.empty()) {
+            reserve_geometric(owned_, owned_.size() + value.size());
+            owned_.append(value);
+            nv_.back().value = nullptr;
+        }
     }
 
     // Binary HTTP field names are lowercase on the wire (RFC 9113 §8.2.1, RFC 9114 §4.2).
     void add_lowercase(std::string_view name, std::string_view value) {
-        reserve_geometric(entries_, entries_.size() + 1);
         const auto offset = owned_.size();
         const auto lower = http_lower_header_name(name, [this, offset](std::size_t size) {
             reserve_geometric(owned_, offset + size);
             owned_.resize(offset + size);
             return owned_.data() + offset;
         });
-        const auto entry_name = lower.data() == name.data() ? text_type::borrowed(name) : text_type{.data_ = nullptr, .offset_ = offset, .size_ = lower.size()};
-        entries_.push_back(entry_type{.name_ = entry_name, .value_ = text_type::borrowed(value), .sensitive_ = http_field_never_indexed(lower)});
+        add(lower, value);
+        if (lower.data() != name.data()) {
+            nv_.back().name = nullptr;
+        }
     }
 
     // Request validation is complete. The request and formatted length remain
     // borrowed until the native submit call copies the section.
     void prepare_regular_request(const http_request_head_view& request, std::optional<std::string_view> authority, std::string_view content_length) {
-        clear();
         const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
         reserve(request.headers_.size() + 3U + static_cast<std::size_t>(authority.has_value()) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!content_length.empty()));
         add(":method", request.method_);
@@ -118,7 +129,6 @@ public:
     }
 
     void prepare_connect_request(std::string_view authority, std::span<const http_header_view> headers) {
-        clear();
         reserve(headers.size() + 2);
         add(":method", "CONNECT");
         add(":authority", authority);
@@ -126,7 +136,6 @@ public:
     }
 
     void prepare_extended_connect_request(const http_request_head_view& request, std::string_view authority, std::string_view protocol) {
-        clear();
         reserve(request.headers_.size() + 5);
         add(":method", "CONNECT");
         add(":protocol", protocol);
@@ -151,25 +160,32 @@ public:
         });
     }
 
-    // Resolves owned offsets once every entry is final.
-    [[nodiscard]] std::span<const nv_type> nv() {
-        nv_.clear();
-        nv_.reserve(entries_.size());
-        for (const auto& entry : entries_) {
-            const auto name = resolve(entry.name_);
-            const auto value = resolve(entry.value_);
-            nv_.push_back(nv_type{
-                .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
-                .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
-                .namelen = name.size(),
-                .valuelen = value.size(),
-                .flags = static_cast<std::uint8_t>(entry.sensitive_ ? never_index_flag : default_flag),
-            });
+    // Finalize once, immediately before submission. Already-lowercase,
+    // entirely borrowed sections need no second pass.
+    [[nodiscard]] std::span<const nv_type> nv() noexcept {
+        if (!owned_.empty()) {
+            auto* cursor = owned_.data();
+            for (auto& field : nv_) {
+                if (field.name == nullptr) {
+                    field.name = reinterpret_cast<std::uint8_t*>(cursor);
+                    cursor += field.namelen;
+                }
+                if (field.value == nullptr) {
+                    field.value = reinterpret_cast<std::uint8_t*>(cursor);
+                    cursor += field.valuelen;
+                }
+            }
         }
         return nv_;
     }
 
 private:
+    // The native descriptors use mutable pointers even for copied input.
+    // An empty borrowed view must not be mistaken for an owned field.
+    [[nodiscard]] static std::uint8_t* native_bytes(std::string_view text) noexcept {
+        return reinterpret_cast<std::uint8_t*>(const_cast<char*>(text.empty() ? "" : text.data()));
+    }
+
     void add_lowercase_fields(std::span<const http_header_view> fields) {
         for (const auto& field : fields) {
             add_lowercase(field.name(), field.value());
@@ -184,41 +200,12 @@ private:
                 return false;
             }
         }
-        clear();
         reserve(trailers.size());
         add_lowercase_fields(trailers);
         return true;
     }
 
-    struct text_type final {
-        const char* data_{nullptr};
-        std::size_t offset_{0};
-        std::size_t size_{0};
-
-        [[nodiscard]] static text_type borrowed(std::string_view text) noexcept {
-            return text_type{.data_ = text.data(), .offset_ = 0, .size_ = text.size()};
-        }
-    };
-
-    struct entry_type final {
-        text_type name_;
-        text_type value_;
-        bool sensitive_{false};
-    };
-
-    [[nodiscard]] text_type own(std::string_view text) {
-        const auto offset = owned_.size();
-        reserve_geometric(owned_, offset + text.size());
-        owned_.append(text.data(), text.size());
-        return text_type{.data_ = nullptr, .offset_ = offset, .size_ = text.size()};
-    }
-
-    [[nodiscard]] std::string_view resolve(const text_type& text) const noexcept {
-        return text.data_ != nullptr ? std::string_view(text.data_, text.size_) : std::string_view(owned_).substr(text.offset_, text.size_);
-    }
-
     std::string owned_;
-    std::vector<entry_type> entries_;
     std::vector<nv_type> nv_;
 };
 

@@ -621,7 +621,7 @@ private:
     return content_semantics != http_request_content_semantics::forbidden && (request.field_source_ == http_request_field_source::forwarded || content_semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
 }
 
-// Sinks expose clear(), reserve(count), add(lowercase_name, borrowed_value),
+// Empty sinks expose reserve(count), add(lowercase_name, borrowed_value),
 // add_lowercase(name, borrowed_value), and add_owned_value(lowercase_name, value).
 // add_owned_value copies temporary formatting/date bytes; the other values must
 // outlive submission. Each sink applies http_field_never_indexed to every field.
@@ -712,7 +712,6 @@ template <typename sink_type>
     if (!validate_http_binary_interim_response_fields(response, limit)) {
         return false;
     }
-    fields.clear();
     const auto headers = response.headers();
     fields.reserve(headers.size() + 1);
     fields.add(":status", http_static_status_code_token(response.status()));
@@ -777,7 +776,6 @@ template <typename sink_type>
         return false;
     }
 
-    fields.clear();
     fields.reserve(field_count + 1);
     fields.add(":status", status_value, false);
     for (const auto& header : headers) {
@@ -884,7 +882,6 @@ template <typename sink_type>
         return false;
     }
 
-    fields.clear();
     fields.reserve(field_count + 1);
     fields.add(":status", "200");
     if (!date.empty()) {

@@ -898,49 +898,24 @@ template <typename variant_type>
     return parsed;
 }
 
-template <typename t_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(std::string_view body, model_parse_options options) {
-    std::vector<validation_issue> issues;
-    bool had_recorded_issues = false;
-    auto parsed_value = parse_complete_json_value<t_type>(body, options, &issues, &had_recorded_issues);
-    if (!parsed_value) {
-        if (had_recorded_issues) {
-            return tl::unexpected(make_model_validation_error(false, std::move(issues)));
-        }
-        constexpr const char* invalid_message = is_ruvia_json_object<t_type> ? "invalid JSON object" : "invalid JSON value";
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, invalid_message));
-    }
-    return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);
-}
+enum class json_input_kind : std::uint8_t { value,
+    jwt_claims };
 
-template <typename t_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_from_remaining_budget(std::string_view body, model_parse_options options) {
+// The caller validated the initial quotas. A nested token's remaining
+// allowance can legitimately be zero and must not be reset or revalidated.
+template <model_field_type t_type>
+[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(std::string_view body, model_parse_options options, json_input_kind kind = json_input_kind::value) {
     std::vector<validation_issue> issues;
     bool had_recorded_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options, &issues);
-    auto parsed_value = parse_complete_json_value_with_budget<t_type>(body, budget, &issues, &had_recorded_issues);
+    budget.set_exempt_top_level_jwt_claims(kind == json_input_kind::jwt_claims);
+    auto parsed_value = parse_complete_json_value<t_type>(body, budget, had_recorded_issues);
     if (!parsed_value) {
         if (had_recorded_issues) {
             return tl::unexpected(make_model_validation_error(false, std::move(issues)));
         }
-        constexpr const char* invalid_message = is_ruvia_json_object<t_type> ? "invalid JSON object" : "invalid JSON value";
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, invalid_message));
-    }
-    return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);
-}
-
-template <typename t_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_jwt_claims_json(std::string_view body, model_parse_options options) {
-    std::vector<validation_issue> issues;
-    bool had_recorded_issues = false;
-    json_parse_budget budget(options, &issues);
-    budget.set_exempt_top_level_jwt_claims();
-    auto parsed_value = parse_complete_json_value_with_budget<t_type>(body, budget, &issues, &had_recorded_issues);
-    if (!parsed_value) {
-        if (had_recorded_issues) {
-            return tl::unexpected(make_model_validation_error(false, std::move(issues)));
-        }
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON object"));
+        const bool object = is_ruvia_json_object<t_type> || kind == json_input_kind::jwt_claims;
+        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, object ? "invalid JSON object" : "invalid JSON value"));
     }
     return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);
 }
@@ -970,20 +945,21 @@ template <model_field_type t_type>
 
 template <model_field_type t_type>
 [[nodiscard]] tl::expected<t_type, model_parse_error> parse_json(std::string_view body, model_parse_options options = {}) {
+    detail::validate_model_parse_options(options);
     return detail::parse_json_with_budget<t_type>(body, options);
 }
 
 template <typename model_type, typename token_type>
     requires((ruvia_model<model_type> || ruvia_tagged_variant<model_type>) && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
 [[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value) {
-    return detail::parse_json_from_remaining_budget<model_type>(value.view(), detail::json_token_options_access::effective_options(value));
+    return detail::parse_json_with_budget<model_type>(value.view(), detail::json_token_options_access::effective_options(value));
 }
 
 template <typename model_type, typename token_type>
     requires((ruvia_model<model_type> || ruvia_tagged_variant<model_type>) && (std::same_as<token_type, json_value> || std::same_as<token_type, json_object>))
 [[nodiscard]] tl::expected<model_type, model_parse_error> from_json(const token_type& value, model_parse_options options) {
     detail::validate_model_parse_options(options);
-    return detail::parse_json_from_remaining_budget<model_type>(value.view(), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
+    return detail::parse_json_with_budget<model_type>(value.view(), detail::json_token_options_access::tighten(options, detail::json_token_options_access::effective_options(value)));
 }
 
 template <typename t_type>

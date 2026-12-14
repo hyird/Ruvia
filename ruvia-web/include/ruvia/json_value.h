@@ -115,9 +115,6 @@ template <typename t_type>
 inline constexpr bool is_model_field = model_field_value<std::remove_cvref_t<t_type>>;
 
 template <typename t_type>
-inline constexpr bool is_model_json_value = is_model_field<t_type>;
-
-template <typename t_type>
 inline constexpr bool is_schema_json_leaf = is_model<t_type> || is_ruvia_enum<t_type> || is_tagged_variant<t_type>;
 
 template <typename t_type>
@@ -1421,7 +1418,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
 }
 
 template <typename t_type>
-[[nodiscard]] std::optional<t_type> parse_complete_json_value_with_budget(std::string_view input, json_parse_budget& budget, std::vector<validation_issue>* issues = nullptr, bool* had_recorded_issues = nullptr) {
+[[nodiscard]] std::optional<t_type> parse_complete_json_value(std::string_view input, json_parse_budget& budget, bool& had_recorded_issues) {
     // Dynamic tokens charge their handle together with the document, before indexing.
     if constexpr (!is_ruvia_json_value<t_type> && !is_ruvia_json_object<t_type>) {
         if (!budget.consume_bytes(sizeof(t_type))) {
@@ -1429,31 +1426,20 @@ template <typename t_type>
         }
     }
     bool element_had_issue = false;
-    auto value = parse_json_value<t_type>(input, 0, budget, issues != nullptr ? &element_had_issue : nullptr);
+    auto value = parse_json_value<t_type>(input, 0, budget, budget.has_issue_sink() ? &element_had_issue : nullptr);
     skip_json_whitespace(input);
     if (!input.empty() || budget.exhausted()) {
         return std::nullopt;
     }
-    if (had_recorded_issues != nullptr) {
-        *had_recorded_issues = budget.unknown_rejected() || budget.has_recorded_issues() || element_had_issue;
-    }
-    if (budget.unknown_rejected() && issues == nullptr) {
-        return std::nullopt;
-    }
+    had_recorded_issues = budget.has_recorded_issues() || element_had_issue;
     return value;
-}
-
-template <typename t_type>
-[[nodiscard]] std::optional<t_type> parse_complete_json_value(std::string_view input, model_parse_options options = {}, std::vector<validation_issue>* issues = nullptr, bool* had_recorded_issues = nullptr) {
-    json_parse_budget budget(options, issues);
-    return parse_complete_json_value_with_budget<t_type>(input, budget, issues, had_recorded_issues);
 }
 
 template <typename t_type>
 [[nodiscard]] std::optional<t_type> parse_json_document_from_remaining(std::string_view input, model_parse_options options) {
     bool had_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options);
-    auto value = parse_complete_json_value_with_budget<t_type>(input, budget, nullptr, &had_issues);
+    auto value = parse_complete_json_value<t_type>(input, budget, had_issues);
     if (!value || had_issues) {
         return std::nullopt;
     }

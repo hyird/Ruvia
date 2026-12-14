@@ -134,20 +134,15 @@ template <typename visitor_type>
     return true;
 }
 
-// An output starting strictly inside input is rejected before any write.
-// In-place and leftward compaction are safe: each step reads at least as
-// many bytes as it writes. Invalid escapes or insufficient output space may
-// leave a decoded prefix.
-[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
-    if (detail::starts_inside_encoded_text(input, output.data())) {
-        return std::nullopt;
-    }
+namespace detail {
+
+// The destination is disjoint or starts at/before the source. Stop only
+// between decoded octets, leaving the next complete escape for the next chunk.
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_chunk(std::string_view& input, std::span<char> output, url_decode_mode mode) noexcept {
     const bool form = mode == url_decode_mode::form || mode == url_decode_mode::strict_form;
     std::size_t size = 0;
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        if (size == output.size()) {
-            return std::nullopt;
-        }
+    std::size_t i = 0;
+    for (; i < input.size() && size < output.size(); ++i) {
         char byte = input[i];
         if (byte == '%') {
             if (const auto decoded = decode_percent_byte(input, i)) {
@@ -164,7 +159,22 @@ template <typename visitor_type>
         }
         output[size++] = byte;
     }
+    input.remove_prefix(i);
     return size;
+}
+
+}  // namespace detail
+
+// An output starting strictly inside input is rejected before any write.
+// In-place and leftward compaction are safe: each step reads at least as
+// many bytes as it writes. Invalid escapes or insufficient output space may
+// leave a decoded prefix.
+[[nodiscard]] constexpr std::optional<std::size_t> decode_url_bytes(std::string_view input, std::span<char> output, url_decode_mode mode) noexcept {
+    if (detail::starts_inside_encoded_text(input, output.data())) {
+        return std::nullopt;
+    }
+    const auto size = detail::decode_url_chunk(input, output, mode);
+    return input.empty() ? size : std::nullopt;
 }
 
 // Decodes one URL component under `mode`. Returns `input` itself, without

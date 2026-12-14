@@ -1769,7 +1769,8 @@ TEST(Ruvia, http2_response_field_count_includes_generated_regular_fields) {
     EXPECT_EQ(hint->informational_head()->head().headers().size(), ruvia::max_http_header_fields);
 
     ruvia::http_response response;
-    response.body("hello");
+    const std::string payload(173, 'p');
+    response.body(payload);
     for (std::size_t i = 0; i < ruvia::max_http_header_fields - 2; ++i) {
         response.header("X-Note", "value", ruvia::http_response_header_mode::append);
     }
@@ -1789,11 +1790,12 @@ TEST(Ruvia, http2_response_field_count_includes_generated_regular_fields) {
     ASSERT_TRUE(final && final->response_head());
     const auto& head = final->response_head()->head();
     EXPECT_EQ(head.headers().size(), ruvia::max_http_header_fields);
+    EXPECT_EQ(head.header("x-note"), "value");
     EXPECT_EQ(head.header("date"), "Tue, 14 Nov 2023 22:13:20 GMT");
-    EXPECT_EQ(head.header("content-length"), "5");
+    EXPECT_EQ(head.header("content-length"), "173");
     const auto body = client.next_event();
     ASSERT_TRUE(body && body->data());
-    EXPECT_EQ(body->data()->text(), "hello");
+    EXPECT_EQ(body->data()->text(), payload);
     const auto end = client.next_event();
     ASSERT_TRUE(end && end->message_end());
 }

@@ -8,6 +8,7 @@
 #include <string_view>
 #include <utility>
 
+#include "form_url_encoding.h"
 #include "http_field_text.h"
 #include "http_uri_syntax.h"
 #include "ruvia/borrowed_text.h"
@@ -186,24 +187,7 @@ std::optional<std::string_view> decode_url_component(borrowed_text text, std::st
         }
         first = found;
     } else {
-        constexpr std::uint64_t ones = 0x0101010101010101ULL;
-        constexpr std::uint64_t highs = 0x8080808080808080ULL;
-        while (input.size() - first >= 8) {
-            std::uint64_t word = 0;
-            std::memcpy(&word, input.data() + first, 8);
-            const auto pct = word ^ (ones * 0x25U);
-            const auto plus = word ^ (ones * 0x2bU);
-            if ((((pct - ones) & ~pct) | ((plus - ones) & ~plus)) & highs) {
-                break;
-            }
-            first += 8;
-        }
-        for (; first < input.size(); ++first) {
-            const char c = input[first];
-            if (c == '+' || (c == '%' && (mode != url_decode_mode::form || decode_percent_byte(input, first)))) {
-                break;
-            }
-        }
+        first = detail::form_literal_prefix(input, mode);
         if (first == input.size()) {
             return input;
         }

@@ -548,13 +548,6 @@ public:
     template <typename trailers_type>
     [[nodiscard]] http_finish_status submit_trailers(http_stream_id stream_id, const trailers_type& trailers);
 
-    struct field_release_guard final {
-        detail::http3_field_list& fields_;
-        ~field_release_guard() {
-            fields_.release();
-        }
-    };
-
     http_connection_role role_;
     std::optional<detail::http_c_library_memory> owned_memory_;
     detail::http_c_library_memory* memory_{nullptr};

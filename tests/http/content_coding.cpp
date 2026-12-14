@@ -1863,6 +1863,13 @@ TEST(Ruvia, url_decode_rejects_shifted_output_before_writing_at_compile_time_and
     EXPECT_EQ(decode(5), adjacent);
 }
 
+TEST(Ruvia, url_decode_requires_room_for_every_decoded_octet) {
+    std::array<char, 2> output;
+    EXPECT_FALSE(ruvia::decode_url_bytes("%41%42+", output, mode_type::form));
+    ASSERT_EQ(ruvia::decode_url_bytes("%41%42", output, mode_type::form), 2U);
+    EXPECT_EQ(std::string_view(output.data(), output.size()), "AB");
+}
+
 TEST(Ruvia, url_decode_percent) {
     using m_type = ruvia::url_decode_mode;
     EXPECT_EQ(url_decode("hello", m_type::percent).value(), std::string("hello"));

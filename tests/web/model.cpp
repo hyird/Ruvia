@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -876,6 +877,38 @@ TEST(RuviaHttpModel, model_parse_options_zero_quotas_throw_invalid_argument) {
         EXPECT_THROW((void)ruvia::json_value::parse("[1]", bad_options), std::invalid_argument);
         EXPECT_THROW((void)ruvia::json_object::parse(R"({"title":"ok"})", bad_options), std::invalid_argument);
     }
+}
+
+TEST(RuviaHttpModel, parse_form_charges_decoded_octets_and_keeps_malformed_escapes_literal) {
+    const ruvia::model_parse_options options{.max_representation_bytes_ = sizeof(form_security_model) + 512};
+    std::string body = "%74itle=" + std::string(127, 'a') + "%E4%BD%A0";
+    for (int i = 0; i < 280; ++i) {
+        body.append("%41");
+    }
+    body.append("%%2B+%Q0%");
+    const auto parsed = ruvia::parse_form<form_security_model>(body, options);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->get<"title">().view(), std::string(127, 'a') + "\xE4\xBD\xA0" + std::string(280, 'A') + "%+ %Q0%");
+
+    // Only valid triplets shrink. A long run of literal '%' still counts
+    // against the quota, even when the component also contains a real escape.
+    const auto oversized = ruvia::parse_form<form_security_model>("title=%41" + std::string(700, '%'), options);
+    ASSERT_FALSE(oversized.has_value());
+    EXPECT_EQ(oversized.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+    EXPECT_TRUE(oversized.error().issues().empty());
+}
+
+TEST(RuviaHttpModel, parse_form_distinguishes_duplicate_scalars_from_failed_array_elements) {
+    const auto parsed = ruvia::parse_form<form_security_model>("title=%00&title=ok&a=first&a=%FF&a=last");
+    ASSERT_FALSE(parsed.has_value());
+    const auto& issues = parsed.error().issues();
+    ASSERT_EQ(issues.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(issues, [](const auto& issue) {
+        return issue.field() == "title" && issue.code() == "duplicate";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(issues, [](const auto& issue) {
+        return issue.field() == "a[1]" && issue.code() == "invalid_type";
+    }));
 }
 
 TEST(RuviaHttpModel, parse_form_decoded_byte_budget_blocks_plus_encoded_amplification) {
