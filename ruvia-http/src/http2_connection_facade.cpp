@@ -118,7 +118,7 @@ public:
             http_stream_request_head_access::refresh_content(value, stream != nullptr ? stream->request_content_indication() : http_request_content_indication::no_content);
             return ::ruvia::http2_event(std::move(value));
         } else if constexpr (std::is_same_v<value_type, detail::http2_data_record>) {
-            return ::ruvia::http2_event(detail::http_stream_event_access::make<http_stream_data_event>(value.stream_id_, value.kind_, as_bytes(value.bytes_), false, detail::http_received_data_credit_access::make(&credit_target_.target_, value.stream_id_, value.flow_control_bytes_)));
+            return ::ruvia::http2_event(detail::http_stream_event_access::make<http_stream_data_event>(value.stream_id_, value.kind_, as_bytes(value.bytes_), false, detail::http_received_data_credit_access::make(&credit_target_.target_, value.stream_id_, value.bytes_.size())));
         } else {
             return ::ruvia::http2_event(std::move(value));
         }
@@ -252,7 +252,7 @@ std::optional<http2_event> http2_connection::next_event() & {
     }
     auto result_value = std::visit([this](auto& value) {
         return impl_->materialize_public_http2_event(value);
-    }, event->value());
+    }, *event);
     connection.consume_event();
     return std::optional<http2_event>(std::move(result_value));
 }

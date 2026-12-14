@@ -14,7 +14,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -71,36 +70,13 @@ namespace ruvia::detail {
 // credit to the connection owner endpoint when the event is taken.
 // The bytes borrow the accepted feed() input until the next consuming feed().
 struct http2_data_record final {
-    http_stream_id stream_id_{0};
-    http_stream_data_kind kind_{http_stream_data_kind::message};
+    std::uint32_t stream_id_;
+    http_stream_data_kind kind_;
     std::string_view bytes_;
-    std::uint32_t flow_control_bytes_{0};
 };
 
-// One queued protocol event. Events that need no owner binding are stored in
-// their public form and moved out unchanged. There is deliberately no none
-// alternative: an empty queue is represented by peek_event() returning null.
-class http2_queued_event final {
-public:
-    using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http2_data_record, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
-
-    template <typename event_type>
-        requires(!std::is_same_v<event_type, http2_queued_event>)
-    explicit http2_queued_event(event_type event) noexcept :
-        value_(std::move(event)) {}
-    http2_queued_event(const http2_queued_event&) = delete;
-    http2_queued_event& operator=(const http2_queued_event&) = delete;
-    http2_queued_event(http2_queued_event&&) noexcept = default;
-    http2_queued_event& operator=(http2_queued_event&&) = delete;
-
-    [[nodiscard]] value_type& value() & noexcept {
-        return value_;
-    }
-    value_type& value() && = delete;
-
-private:
-    value_type value_;
-};
+// Only DATA needs a different representation before delivery to the owner.
+using http2_queued_event = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http2_data_record, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
 
 // Sole owner of HTTP/2 outbound bytes and their consumed prefix. nghttp2
 // serializes frames; the connection appends each frame it emits as one segment
@@ -109,172 +85,125 @@ private:
 // pieces, every other frame as one serialized piece.
 class http2_output_buffer final {
 public:
-    struct segment_type final {
-        // DATA payload spans [begin + http2_frame_header_bytes, end). Raw byte
-        // segments have no DATA metadata.
-        std::size_t begin_;
-        std::size_t end_;
-        std::uint32_t stream_id_;
-        bool is_data_;
+    struct data_payload final {
+        std::uint32_t stream_id_{0};
+        std::string_view bytes_;
+        std::size_t padding_{0};
     };
-    http2_output_buffer() noexcept = default;
 
     [[nodiscard]] bool wants_write() const noexcept {
         return consumed_ < bytes_.size();
     }
 
-    // Appends one complete frame (or the client connection preface), given as
-    // consecutive pieces, as a single segment. Both reservations precede the
-    // first copy, so a throwing allocation leaves the pending output unchanged.
-    void append_segment(std::span<const std::string_view> pieces, std::uint32_t stream_id, bool is_data) {
-        // Reclaim an amortizable prefix before new frames grow the live suffix.
+    // `prefix` is the complete control frame or preface, or just the DATA
+    // header. Both reservations precede the first copy.
+    void append_segment(std::string_view prefix, data_payload data) {
         compact_consumed_prefix();
-        std::size_t size = 0;
-        for (const auto piece : pieces) {
-            if (piece.size() > bytes_.max_size() - bytes_.size() - size) {
-                throw std::length_error("HTTP/2 output buffer size overflow");
+        const auto size = prefix.size() + data.bytes_.size() + data.padding_;
+        if (!std::in_range<std::uint32_t>(size) || size > bytes_.max_size() - bytes_.size()) {
+            throw std::length_error("HTTP/2 output buffer size overflow");
+        }
+        if (segments_.size() == segments_.capacity()) {
+            // Only observers borrow segment indices. Byte compaction is independent.
+            if (observer_depth_ == 0 && segment_offset_ != 0 && segment_offset_ >= segments_.size() - segment_offset_) {
+                segments_.erase(segments_.begin(), segments_.begin() + static_cast<std::ptrdiff_t>(segment_offset_));
+                segment_offset_ = 0;
+            } else {
+                reserve_geometric(segments_, segments_.size() + 1);
             }
-            size += piece.size();
         }
-        if (size == 0) {
-            return;
-        }
-        reserve_segment();
         reserve_geometric(bytes_, bytes_.size() + size);
-        const auto begin = bytes_.size();
-        for (const auto piece : pieces) {
-            bytes_.append(piece.data(), piece.size());
+        bytes_.append(prefix);
+        if (data.padding_ != 0) {
+            bytes_.push_back(static_cast<char>(data.padding_ - 1));
         }
-        segments_.push_back(segment_type{begin, bytes_.size(), stream_id, is_data});
+        if (!data.bytes_.empty()) {
+            bytes_.append(data.bytes_);
+        }
+        if (data.padding_ > 1) {
+            bytes_.append(data.padding_ - 1, '\0');
+        }
+        segments_.push_back({static_cast<std::uint32_t>(size), data.stream_id_});
     }
 
     [[nodiscard]] http2_output_batch_result drain_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
-        if (consumed_ == bytes_.size()) {
+        if (!wants_write()) {
             return {http2_output_batch_status::empty, 0};
         }
-        // Every append records a segment, and the cursor only advances by whole
-        // segments, so the first pending segment always begins at consumed_.
-        std::size_t end = consumed_;
-        std::size_t segment_count = 0;
-        for (std::size_t index = segment_offset_; index < segments_.size(); ++index) {
-            const auto& segment = segments_[index];
-            if (segment_count != 0 && segment.end_ - consumed_ > max_bytes) {
-                break;
-            }
-            end = segment.end_;
-            ++segment_count;
-            if (end - consumed_ >= max_bytes) {
-                break;
+        const auto first = segment_offset_;
+        auto last = segments_.size();
+        auto batch_bytes = bytes_.size() - consumed_;
+        if (batch_bytes > max_bytes) {
+            // Even a zero budget takes the first whole segment. Every sum is
+            // bounded by the live suffix, not by the caller's budget.
+            batch_bytes = segments_[first].wire_bytes_;
+            last = first + 1;
+            while (last < segments_.size() && batch_bytes + segments_[last].wire_bytes_ <= max_bytes) {
+                batch_bytes += segments_[last].wire_bytes_;
+                ++last;
             }
         }
-        // Only a storage handoff benefits from compacting this batch in place.
-        const auto batch_bytes = end - consumed_;
-        const bool complete_batch = end == bytes_.size();
-        const bool transferable = into.empty();
-        if (complete_batch && transferable) {
+        const bool transferable = last == segments_.size() && into.empty();
+        if (transferable) {
             compact_consumed_prefix();
         }
-        const auto first_segment = segment_offset_;
-        const bool transfer_storage = consumed_ == 0 && complete_batch && transferable;
-        if (transfer_storage) {
+        if (transferable && consumed_ == 0) {
             into.swap(bytes_);
         } else {
             into.append(bytes_.data() + consumed_, batch_bytes);
+            consumed_ += batch_bytes;
+            if (consumed_ == bytes_.size()) {
+                bytes_.clear();
+                consumed_ = 0;
+            }
         }
+        // Commit before notifying. A nested drain can consume the remainder
+        // and an append may reallocate, so keep only indices across callbacks.
+        segment_offset_ = last;
         if (observer != nullptr) {
             ++observer_depth_;
-        }
-        struct observer_depth_guard final {
-            http2_output_buffer& buffer_;
-            bool active_;
-            ~observer_depth_guard() {
-                if (!active_) {
-                    return;
-                }
-                --buffer_.observer_depth_;
-                if (buffer_.observer_depth_ == 0 && buffer_.segment_offset_ == buffer_.segments_.size()) {
-                    buffer_.segments_.clear();
-                    buffer_.segment_offset_ = 0;
+            for (auto index = first; index < last; ++index) {
+                const auto segment = segments_[index];
+                if (segment.data_stream_id_ != 0) {
+                    observer(observer_context, segment.data_stream_id_, segment.wire_bytes_ - http2_frame_header_bytes);
                 }
             }
-        } guard{*this, observer != nullptr};
-        if (transfer_storage) {
-            reset_after_drain();
-        } else {
-            consume_batch(batch_bytes, segment_count);
+            --observer_depth_;
         }
-        if (observer != nullptr) {
-            // A callback may append or drain more frames. Their vector may
-            // reallocate, so retain indices and snapshot each entry by value.
-            for (std::size_t i = 0; i < segment_count; ++i) {
-                const auto segment = segments_[first_segment + i];
-                if (segment.is_data_) {
-                    observer(observer_context, segment.stream_id_, segment.end_ - segment.begin_ - http2_frame_header_bytes);
-                }
-            }
+        if (observer_depth_ == 0 && segment_offset_ == segments_.size()) {
+            segments_.clear();
+            segment_offset_ = 0;
         }
         return {http2_output_batch_status::drained, batch_bytes};
     }
 
     [[nodiscard]] std::size_t pending_data_bytes(std::uint32_t stream_id) const noexcept {
+        if (stream_id == 0) {
+            return 0;
+        }
         std::size_t total = 0;
         for (std::size_t index = segment_offset_; index < segments_.size(); ++index) {
             const auto& segment = segments_[index];
-            if (segment.is_data_ && segment.stream_id_ == stream_id) {
-                total += segment.end_ - segment.begin_ - http2_frame_header_bytes;
+            if (segment.data_stream_id_ == stream_id) {
+                total += segment.wire_bytes_ - http2_frame_header_bytes;
             }
         }
         return total;
     }
 
 private:
-    // Advances the cursor past whole segments; the cursor always stays on a
-    // segment boundary, so no partial-segment bookkeeping exists.
-    void consume_batch(std::size_t bytes_value, std::size_t segment_count) noexcept {
-        if (bytes_value == bytes_.size() - consumed_) {
-            reset_after_drain();
-            return;
-        }
-        consumed_ += bytes_value;
-        segment_offset_ += segment_count;
-    }
-
-    void reset_after_drain() noexcept {
-        bytes_.clear();
-        if (observer_depth_ == 0) {
-            segments_.clear();
-            segment_offset_ = 0;
-        } else {
-            segment_offset_ = segments_.size();
-        }
-        consumed_ = 0;
-    }
+    // RFC 9113 §§4.1, 6.1: one 24-bit payload plus its header fits in 32 bits;
+    // stream zero can never carry DATA and marks all other segments.
+    struct segment_type final {
+        std::uint32_t wire_bytes_;
+        std::uint32_t data_stream_id_;
+    };
 
     void compact_consumed_prefix() noexcept {
-        if (observer_depth_ != 0 || consumed_ < 64 * 1024 || consumed_ < bytes_.size() - consumed_) {
-            return;
+        if (consumed_ >= 64 * 1024 && consumed_ >= bytes_.size() - consumed_) {
+            bytes_.erase(0, consumed_);
+            consumed_ = 0;
         }
-        const auto prefix = consumed_;
-        bytes_.erase(0, prefix);
-        for (std::size_t index = segment_offset_; index < segments_.size(); ++index) {
-            auto& segment = segments_[index];
-            segment.begin_ = segment.begin_ > prefix ? segment.begin_ - prefix : 0;
-            segment.end_ -= prefix;
-        }
-        segments_.erase(segments_.begin(), segments_.begin() + static_cast<std::ptrdiff_t>(segment_offset_));
-        segment_offset_ = 0;
-        consumed_ = 0;
-    }
-
-    void reserve_segment() {
-        if (observer_depth_ == 0 && segment_offset_ >= 32 && segment_offset_ >= segments_.size() - segment_offset_) {
-            const auto remaining = segments_.size() - segment_offset_;
-            std::move(segments_.begin() + static_cast<std::ptrdiff_t>(segment_offset_), segments_.end(), segments_.begin());
-            segments_.resize(remaining);
-            segment_offset_ = 0;
-        }
-        // A burst of frames shares one geometric growth policy.
-        reserve_geometric(segments_, segments_.size() + 1);
     }
 
     std::string bytes_;
@@ -780,9 +709,6 @@ private:
     [[nodiscard]] bool can_send_empty_end_stream(std::uint32_t stream_id) const noexcept;
     [[nodiscard]] std::int32_t connection_send_window() const noexcept;
     [[nodiscard]] std::uint32_t peer_setting(nghttp2_settings_id id) const noexcept;
-
-    // Appends an event into reserved capacity and counts it on every stream it names.
-    void publish_event(http2_queued_event event);
 
     // Peer-induced output is bounded without a clock; every limit ends in
     // GOAWAY(ENHANCE_YOUR_CALM). PING ACK, SETTINGS ACK and each RST_STREAM that

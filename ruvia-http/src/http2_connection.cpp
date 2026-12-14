@@ -7,9 +7,8 @@
 // feed Ruvia's message semantics (field validation, content accounting,
 // CONNECT/tunnel phases, leases) and publish typed events.
 // Every operation drains nghttp2_session_mem_send2 eagerly into the
-// frame-segmented output buffer, so the owner sees whole frames through
-// take_output_batch(). -> drain_output_batch(). The I/O loop, concurrency model and timeouts live entirely
-// in the caller.
+// frame-segmented output buffer, so drain_output_batch() delivers whole frames.
+// The I/O loop, concurrency model and timeouts live entirely in the caller.
 //
 // nghttp2 is a C library: exceptions never cross its frames. A callback that
 // throws records the exception and fails the nghttp2 call; the connection is
@@ -200,7 +199,7 @@ nghttp2_ssize http2_engine::read_outbound_data(nghttp2_session*, std::int32_t, s
 int http2_engine::append_data_frame(const nghttp2_frame& frame, std::string_view header, std::size_t payload_bytes, const nghttp2_data_source& source) {
     // RFC 9113 §6.1: nghttp2's padlen counts the Pad Length octet plus at most
     // 255 octets of zero padding.
-    static constexpr std::array<char, 255> zero_padding{};
+    static constexpr std::size_t max_padding = 256;
     auto* data = static_cast<outbound_data_type*>(source.ptr);
     if (data != nullptr && !data->borrowed_) {
         // The drain that sized this frame failed and its borrow has ended.
@@ -208,17 +207,10 @@ int http2_engine::append_data_frame(const nghttp2_frame& frame, std::string_view
     }
     const auto bytes = data != nullptr ? data->bytes_ : std::string_view{};
     const auto padding = frame.data.padlen;
-    if (payload_bytes > bytes.size() || padding > zero_padding.size() + 1) {
+    if (payload_bytes > bytes.size() || padding > max_padding) {
         throw std::logic_error("nghttp2 DATA frame does not match its source");
     }
-    const auto pad_length = static_cast<char>(padding != 0 ? padding - 1 : 0);
-    const std::array pieces{
-        header,
-        std::string_view(&pad_length, padding != 0 ? 1 : 0),
-        bytes.substr(0, payload_bytes),
-        std::string_view(zero_padding.data(), padding > 1 ? padding - 1 : 0),
-    };
-    output_.append_segment(pieces, static_cast<std::uint32_t>(frame.hd.stream_id), true);
+    output_.append_segment(header, {.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .bytes_ = bytes.substr(0, payload_bytes), .padding_ = padding});
     if (data != nullptr) {
         data->bytes_.remove_prefix(payload_bytes);
         data->finished_ = data->bytes_.empty();
@@ -410,8 +402,7 @@ void http2_engine::flush_session() {
             }
             // DATA bypasses this path through append_data_frame; every chunk
             // here is one control frame or the client connection preface.
-            const auto bytes = bytes_view(data, static_cast<std::size_t>(produced));
-            output_.append_segment(std::span<const std::string_view>(&bytes, 1), 0, false);
+            output_.append_segment(bytes_view(data, static_cast<std::size_t>(produced)), {});
         }
     } catch (...) {
         // Neither the native encoder state nor its queued bytes can roll back.
@@ -449,24 +440,14 @@ http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes
 // --- event queue --------------------------------------------------------------
 
 http2_queued_event* http2_engine::peek_event() & noexcept {
-    if (event_offset_ < events_.size()) {
-        return &events_[event_offset_];
-    }
-    events_.clear();
-    event_offset_ = 0;
-    return nullptr;
+    return events_.empty() ? nullptr : &events_[event_offset_];
 }
 
 void http2_engine::consume_event() noexcept {
-    if (event_offset_ >= events_.size()) {
-        std::terminate();
+    if (++event_offset_ == events_.size()) {
+        events_.clear();
+        event_offset_ = 0;
     }
-    ++event_offset_;
-}
-
-void http2_engine::publish_event(http2_queued_event event) {
-    reserve_geometric(events_, events_.size() + 1);
-    events_.push_back(std::move(event));
 }
 
 // --- inbound -----------------------------------------------------------------
@@ -478,7 +459,7 @@ http2_feed_status http2_engine::feed(std::string_view in) {
     }
     // An unread event may carry a zero-copy view into the previous input, so
     // accepting another span here would invalidate its bytes.
-    if (event_offset_ < events_.size()) {
+    if (!events_.empty()) {
         return http2_feed_status::events_pending;
     }
     progress_.clear();
@@ -486,8 +467,6 @@ http2_feed_status http2_engine::feed(std::string_view in) {
         progress_.mark_wake_all();
         return http2_feed_status::protocol_failure;
     }
-    events_.clear();
-    event_offset_ = 0;
     const auto error = receive_input(in);
     if (error < 0) {
         try {
@@ -743,7 +722,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
                 progress_.mark_stream(static_cast<http_stream_id>(static_cast<std::uint32_t>(frame.hd.stream_id)));
             }
             if (receive_frame_metadata_) {
-                publish_event(http2_queued_event(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)}));
+                events_.emplace_back(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
             }
             break;
         case NGHTTP2_PRIORITY_UPDATE:
@@ -774,13 +753,12 @@ void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
     if (!receive_frame_metadata_) {
         return;
     }
-    http2_received_settings settings;
+    auto& settings = std::get<http2_received_settings>(events_.emplace_back(std::in_place_type<http2_received_settings>));
     const auto count = (std::min)(frame.settings.niv, http2_received_settings::max_entries);
     for (std::size_t index = 0; index < count; ++index) {
         settings.entries_[index] = http2_setting_entry{.id_ = static_cast<http2_setting_id>(frame.settings.iv[index].settings_id), .value_ = frame.settings.iv[index].value};
     }
     settings.size_ = count;
-    publish_event(http2_queued_event(settings));
 }
 
 void http2_engine::on_ping_frame(const nghttp2_frame& frame) {
@@ -871,7 +849,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     }
     peer_goaway_ = goaway;
     progress_.mark_wake_all();
-    publish_event(http2_queued_event(goaway));
+    events_.emplace_back(goaway);
     for (const auto stream_id : unprocessed_stream_ids) {
         auto* stream = streams_.find(stream_id);
         if (role_ == http_connection_role::server) {
@@ -881,7 +859,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
         // Higher locally initiated streams were never processed and can be
         // replayed on a new connection (RFC 9113 §8.7).
         if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
-            publish_event(http2_queued_event(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id)));
+            events_.emplace_back(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
         }
     }
 }
@@ -903,7 +881,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
         }
         auto advertisement = decode_http_origin_advertisement(payload);
         if (advertisement) {
-            publish_event(http2_queued_event(std::move(*advertisement)));
+            events_.emplace_back(std::move(*advertisement));
         }
         return;
     }
@@ -917,7 +895,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
     }
     auto advertisement = decode_http2_alternative_service(stream_id, payload);
     if (advertisement) {
-        publish_event(http2_queued_event(std::move(*advertisement)));
+        events_.emplace_back(std::move(*advertisement));
     }
 }
 
@@ -964,7 +942,7 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
         return;
     }
     progress_.mark_stream(id);
-    publish_event(http2_queued_event(http_priority_update{id, (id & 1U) == 0, fields}));
+    events_.emplace_back(http_priority_update{id, (id & 1U) == 0, fields});
 }
 
 void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
@@ -978,7 +956,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     if (stream != nullptr && !http2_stream_is_closed(*stream)) {
         if (refused_request) {
             if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
-                publish_event(http2_queued_event(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id)));
+                events_.emplace_back(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
             }
         } else {
             (void)close_stream(stream, http_stream_close_source::peer, error);
@@ -1313,7 +1291,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     // aborted record alive until its debt is returned.
     retire_stream_if_complete(stream);
     if (notification == close_notification_type::emit_event) {
-        publish_event(http2_queued_event(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value)));
+        events_.emplace_back(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
     }
     return true;
 }

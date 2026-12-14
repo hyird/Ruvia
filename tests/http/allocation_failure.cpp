@@ -397,6 +397,38 @@ TEST(Ruvia, http2_cookie_completion_allocation_failure_reaches_feed) {
     EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::internal_error);
 }
 
+TEST(Ruvia, http2_full_batch_copy_failure_preserves_pending_data_and_observer) {
+    auto client = ruvia::http2_connection::client();
+    const auto request = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
+    ASSERT_TRUE(request.has_value());
+    std::string output = "prefix";
+    const std::string body(output.capacity() + 1, 'b');
+    ASSERT_EQ(client.submit_data(*request, body).consumed_bytes_, body.size());
+
+    std::size_t observations = 0;
+    const auto drain = [&] {
+        return client.drain_output_batch((std::numeric_limits<std::size_t>::max)(), output, [](void* context, ruvia::http_stream_id, std::size_t) noexcept {
+            ++*static_cast<std::size_t*>(context);
+        }, &observations);
+    };
+    EXPECT_THROW(
+        {
+            const allocation_scope fault(0);
+            (void)drain();
+        },
+        std::bad_alloc);
+    EXPECT_EQ(output, "prefix");
+    EXPECT_EQ(observations, 0U);
+    EXPECT_EQ(client.pending_data_output_bytes(0), 0U);
+    EXPECT_EQ(client.pending_data_output_bytes(*request), body.size());
+
+    ASSERT_EQ(drain().status_, ruvia::http2_output_batch_status::drained);
+    EXPECT_TRUE(std::string_view(output).substr(6).starts_with(ruvia::http2_client_preface));
+    EXPECT_TRUE(output.ends_with(body));
+    EXPECT_EQ(observations, 1U);
+    EXPECT_FALSE(client.wants_write());
+}
+
 TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_contract) {
     if (has_msvc_debug_container_proxies()) {
         GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept moves";

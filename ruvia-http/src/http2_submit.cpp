@@ -110,7 +110,7 @@ void http2_engine::commit_connect_response_head(http2_stream_state& stream, std:
     stream.begin_local_content_unbounded();
     (void)stream.open_local_connect_tunnel();
     if (terminal_remote_half) {
-        publish_event(http2_queued_event(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id())));
+        events_.emplace_back(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id()));
     }
     flush_session();
 }
