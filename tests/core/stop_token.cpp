@@ -759,6 +759,67 @@ TEST(Ruvia, stop_group_supports_many_parents_and_merges_duplicate_notifications)
     }
 }
 
+TEST(Ruvia, stop_group_keeps_distinct_parents_across_growth_and_late_cancellation) {
+    std::array<ruvia::stop_source, 160> sources;
+    std::vector<ruvia::stop_token> parents;
+    for (const auto& source : sources) {
+        parents.push_back(source.token());
+        parents.push_back(sources.front().token());
+        parents.emplace_back();
+    }
+    const auto last = sources.back().token();
+    ruvia::stop_group group(parents);
+    parents.clear();
+    int calls = 0;
+    auto registration = group.token().register_callback([&calls]() noexcept {
+        ++calls;
+    });
+    EXPECT_TRUE(sources.back().request_stop());
+    EXPECT_EQ(calls, 1);
+    for (const auto& source : sources) {
+        parents.push_back(source.token());
+    }
+    const ruvia::stop_group stopped(parents);
+    EXPECT_EQ(stopped.token(), last);
+    EXPECT_TRUE(sources.front().request_stop());
+    EXPECT_EQ(calls, 1);
+}
+
+TEST(Ruvia, stop_group_forwarding_coexists_with_rebound_callbacks_and_nested_teardown) {
+    ruvia::stop_source initial;
+    ruvia::stop_source parent;
+    ruvia::stop_source sibling;
+    ruvia::stop_source extra;
+    std::optional<ruvia::stop_group> group(std::in_place, std::initializer_list<ruvia::stop_token>{sibling.token(), extra.token(), parent.token()});
+    std::optional<ruvia::stop_registration> downstream(std::in_place);
+    int forwarded = 0;
+    group->token().register_callback(*downstream, [&group, &downstream, &forwarded]() noexcept {
+        group.reset();
+        downstream.reset();
+        ++forwarded;
+    });
+    int direct = 0;
+    auto registration = initial.token().register_callback([]() noexcept {
+        ADD_FAILURE() << "the old registration was replaced";
+    });
+    parent.token().register_callback(registration, [&direct]() noexcept {
+        ++direct;
+    });
+    ruvia::stop_token detached;
+    {
+        const ruvia::stop_group removed{parent.token(), sibling.token()};
+        detached = removed.token();
+    }
+    EXPECT_TRUE(parent.request_stop());
+    EXPECT_FALSE(detached.stop_requested());
+    EXPECT_FALSE(group);
+    EXPECT_TRUE(initial.request_stop());
+    EXPECT_TRUE(sibling.request_stop());
+    EXPECT_TRUE(extra.request_stop());
+    EXPECT_EQ(direct, 1);
+    EXPECT_EQ(forwarded, 1);
+}
+
 TEST(Ruvia, combined_stop_token_handles_single_and_pre_stopped_inputs) {
     ruvia::stop_source source;
     ruvia::stop_group single_group{{}, source.token(), source.token()};

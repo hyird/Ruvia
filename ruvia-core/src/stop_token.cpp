@@ -1,15 +1,20 @@
 #include "ruvia/stop_token.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ruvia {
@@ -111,11 +116,15 @@ bool stop_state::request_stop() noexcept {
     }
     flags_.fetch_or(requested_flag, std::memory_order_release);
     requester_ = std::this_thread::get_id();
+    const auto head_anchor = [this]() noexcept -> stop_state* {
+        const auto* registration = std::get_if<stop_registration*>(&head_->target_);
+        return registration ? (*registration)->invocation_state_.load(std::memory_order_acquire) : nullptr;
+    };
     while (head_ != nullptr) {
-        auto* const anchor = head_->registration_.invocation_state_.load(std::memory_order_acquire);
+        auto* const anchor = head_anchor();
         stop_state_ref held_anchor;
         std::unique_lock<std::mutex> anchor_lock;
-        if (anchor != this) {
+        if (anchor != nullptr && anchor != this) {
             anchor->retain();
             held_anchor = stop_state_ref(anchor);
             anchor_lock = std::unique_lock(anchor->mutex_, std::defer_lock);
@@ -123,17 +132,25 @@ bool stop_state::request_stop() noexcept {
             std::lock(lock, anchor_lock);
             // Reset may have removed the head while we acquired both locks.
             // Only the state was retained, not the original node.
-            if (head_ == nullptr || head_->registration_.invocation_state_.load(std::memory_order_acquire) != anchor) {
+            if (head_ == nullptr || head_anchor() != anchor) {
                 continue;
             }
         }
-        {
-            auto& node = *head_;
-            auto& registration = node.registration_;
+        auto& node = *head_;
+        detach_linked(node);
+        running_ = &node;
+        if (anchor == nullptr) {
+            // Downstream callbacks may destroy the group, including this link.
+            // Pin the destination under the parent lock; never revisit the node.
+            auto* const downstream = std::get<stop_state*>(node.target_);
+            downstream->retain();
+            lock.unlock();
+            const stop_state_ref held(downstream);
+            (void)held->request_stop();
+        } else {
+            auto& registration = *std::get<stop_registration*>(node.target_);
             // Record the claim before reset can observe this slot as reusable.
             stop_callback_invocation invocation(*anchor, registration, requester_);
-            detach_linked(node);
-            running_ = &node;
             // Publish the claim before moving or invoking user code. A concurrent
             // reset that already owns teardown keeps its resetting phase.
             auto expected = stop_registration_phase::registered;
@@ -165,28 +182,27 @@ bool stop_state::link(stop_callback_node& node) noexcept {
     if (flags_.load(std::memory_order_relaxed) != source_flag) {
         return false;
     }
-    auto& phase = node.registration_.phase_;
-    auto expected = stop_registration_phase::registering;
-    if (!phase.compare_exchange_strong(expected, stop_registration_phase::registered, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        if (expected != stop_registration_phase::reset_pending) {
-            std::terminate();
+    if (const auto* registration = std::get_if<stop_registration*>(&node.target_)) {
+        auto& phase = (*registration)->phase_;
+        auto expected = stop_registration_phase::registering;
+        if (!phase.compare_exchange_strong(expected, stop_registration_phase::registered, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (expected != stop_registration_phase::reset_pending) {
+                std::terminate();
+            }
+            return false;
         }
-        return false;
     }
+    node.previous_ = &head_;
     node.next_ = head_;
     if (head_ != nullptr) {
-        head_->previous_ = &node;
+        head_->previous_ = &node.next_;
     }
     head_ = &node;
     return true;
 }
 
 void stop_state::detach_linked(stop_callback_node& node) noexcept {
-    if (node.previous_ != nullptr) {
-        node.previous_->next_ = node.next_;
-    } else {
-        head_ = node.next_;
-    }
+    *node.previous_ = node.next_;
     if (node.next_ != nullptr) {
         node.next_->previous_ = node.previous_;
     }
@@ -196,7 +212,11 @@ void stop_state::detach_linked(stop_callback_node& node) noexcept {
 
 void stop_state::unlink(stop_callback_node& node) noexcept {
     std::unique_lock lock(mutex_);
-    if (head_ == &node || node.previous_ != nullptr) {
+    unlink_locked(node, lock);
+}
+
+void stop_state::unlink_locked(stop_callback_node& node, std::unique_lock<std::mutex>& lock) noexcept {
+    if (node.previous_ != nullptr) {
         detach_linked(node);
         return;
     }
@@ -324,15 +344,8 @@ void stop_registration::unlink_and_join(retirement mode) noexcept {
     const auto through = anchor->invocation_sequence_;
     const auto claim = claim_reset();
     bool already_unlinked = false;
-    if (claim == reset_claim::retire && callback_->state_.operator->() == anchor) {
-        auto& node = *callback_;
-        if (anchor->head_ == &node || node.previous_ != nullptr) {
-            anchor->detach_linked(node);
-        } else if (anchor->running_ == &node && anchor->requester_ != caller) {
-            while (anchor->running_ == &node) {
-                anchor->await_run_change(lock);
-            }
-        }
+    if (claim == reset_claim::retire && state_.operator->() == anchor) {
+        anchor->unlink_locked(node_, lock);
         already_unlinked = true;
     }
     const bool need_wait = detail::stop_callback_invocation::has_foreign_locked(*anchor, owner, through, caller);
@@ -375,19 +388,19 @@ stop_registration::reset_claim stop_registration::claim_reset() noexcept {
 bool stop_registration::retire_callback(retirement mode, bool already_unlinked) noexcept {
     // Unlink (and join a foreign invocation) before touching the target.
     if (!already_unlinked) {
-        callback_->state_->unlink(*callback_);
+        state_->unlink(node_);
     }
     if (mode == retirement::destroy) {
         // Keep the resetting phase through target destruction. Publishing
         // idle here would let a capture link this dying node into another list.
-        callback_.reset();
+        clear_callback();
         return false;
     }
     callback_actions actions(*this);
     {
         pending_callback pending;
         auto retired = take_callback(pending);
-        callback_.reset();
+        clear_callback();
         phase_.store(registration_phase_type::idle, std::memory_order_release);
         if (pending.changed_) {
             actions.reentered_ = true;
@@ -458,14 +471,15 @@ void stop_registration::register_callback(const detail::stop_state_ref& state, c
     pending_callback pending;
     {
         callback_actions actions(*this, &pending);
-        callback_.emplace(state, *this, std::move(callback_value));
+        state_ = state;
+        callback_.emplace(std::move(callback_value));
     }
-    if (!pending.changed_ && state->link(*callback_)) {
+    if (!pending.changed_ && state->link(node_)) {
         return;
     }
 
     auto callback = take_callback(pending);
-    callback_.reset();
+    clear_callback();
     const auto previous_phase = phase_.exchange(registration_phase_type::idle, std::memory_order_acq_rel);
     if (previous_phase == registration_phase_type::reset_pending) {
         return;
@@ -479,7 +493,12 @@ void stop_registration::register_callback(const detail::stop_state_ref& state, c
 
 stop_registration::callback_type stop_registration::take_callback(pending_callback& pending) noexcept {
     callback_actions actions(*this, &pending);
-    return std::move(callback_->callback_);
+    return std::move(*callback_);
+}
+
+void stop_registration::clear_callback() noexcept {
+    callback_.reset();
+    state_ = {};
 }
 
 void stop_registration::invoke_claimed() noexcept {
@@ -489,7 +508,7 @@ void stop_registration::invoke_claimed() noexcept {
         auto expected = registration_phase_type::claimed;
         if (phase_.compare_exchange_strong(expected, registration_phase_type::resetting, std::memory_order_acq_rel, std::memory_order_acquire)) {
             // The node was already detached and we are the requester.
-            callback_.reset();
+            clear_callback();
             phase_.store(registration_phase_type::idle, std::memory_order_release);
             register_callback(pending->state_, std::move(pending->callback_));
         }
@@ -559,149 +578,120 @@ namespace {
     return static_cast<std::size_t>(value);
 }
 
-[[nodiscard]] bool insert_seen_state(std::span<const detail::stop_state*> table, const detail::stop_state* state) noexcept {
-    const std::size_t mask = table.size() - 1;
-    std::size_t slot = hash_stop_state(state) & mask;
-    for (;;) {
-        const auto* const entry = table[slot];
-        if (entry == state) {
-            return false;
-        }
-        if (entry == nullptr) {
-            table[slot] = state;
-            return true;
-        }
-        slot = (slot + 1) & mask;
+}  // namespace
+
+stop_group::parent_link::~parent_link() {
+    if (state_) {
+        state_->unlink(node_);
     }
 }
 
-}  // namespace
-
 stop_group::stop_group(std::span<const stop_token> parents) {
-    const stop_token* first = nullptr;
-    const stop_token* second = nullptr;
-    while (!parents.empty()) {
-        const auto& parent = parents.front();
-        parents = parents.subspan(1);
-        if (parent.stop_requested()) {
-            output_ = parent;
-            return;
-        }
-        if (!parent.stoppable() || (first != nullptr && parent == *first)) {
-            continue;
-        }
-        if (first != nullptr) {
-            second = &parent;
-            break;
-        }
-        first = &parent;
-    }
-    if (second == nullptr) {
-        if (first != nullptr) {
-            output_ = *first;
-        }
-        return;
-    }
+    connect(parents);
+}
 
-    while (!parents.empty()) {
-        const auto& parent = parents.front();
-        if (parent.stop_requested()) {
-            output_ = parent;
-            return;
-        }
-        if (parent.stoppable() && parent != *first && parent != *second) {
-            break;
-        }
-        parents = parents.subspan(1);
-    }
+stop_group::stop_group(std::span<const stop_token* const> parents) {
+    connect(parents);
+}
 
-    for (std::size_t index = 1; index < parents.size(); ++index) {
-        if (parents[index].stop_requested()) {
-            output_ = parents[index];
-            return;
+template <typename parent_type>
+void stop_group::connect(std::span<const parent_type> parents) {
+    const auto token = [](const parent_type& entry) noexcept -> const stop_token& {
+        if constexpr (std::is_pointer_v<parent_type>) {
+            return *entry;
+        } else {
+            return entry;
         }
-    }
-
-    // Capture the state, never this: downstream callbacks may destroy the
-    // group, including the parent registration currently invoking us.
-    const auto register_parent = [this](const stop_token& parent, stop_registration& registration) {
-        parent.register_callback(registration, [state = output_.state_]() noexcept {
-            (void)state->request_stop();
-        });
     };
 
-    if (parents.empty()) {
-        source_.emplace();
-        output_ = source_->token();
-        register_parent(*first, parents_[0]);
-        register_parent(*second, parents_[1]);
+    // A stopped parent wins before deduplication or any allocation.
+    if (const auto stopped = std::ranges::find_if(parents, &stop_token::stop_requested); stopped != parents.end()) {
+        output_ = token(*stopped);
         return;
     }
 
-    if (parents.size() == 1) {
-        extra_parents_ = std::vector<stop_registration>(1);
-        source_.emplace();
-        output_ = source_->token();
-        register_parent(*first, parents_[0]);
-        register_parent(*second, parents_[1]);
-        register_parent(parents[0], extra_parents_[0]);
+    // Keep the common case dense. Repeated and retired parents consume no slots.
+    std::array<const stop_token*, 8> local;
+    std::size_t count = 0;
+    std::size_t index = 0;
+    for (; index < parents.size(); ++index) {
+        const auto& parent = token(parents[index]);
+        const auto matches = [&parent](const stop_token* seen) noexcept {
+            return *seen == parent;
+        };
+        if (std::ranges::any_of(std::span(local).first(count), matches) || !parent.stoppable()) {
+            continue;
+        }
+        if (count == local.size()) {
+            break;
+        }
+        local[count++] = &parent;
+    }
+    if (index == parents.size()) {
+        attach(std::span(local).first(count));
         return;
     }
 
-    static constexpr std::size_t inline_extra_limit = 8;
-    if (parents.size() <= inline_extra_limit) {
-        std::array<const detail::stop_state*, 32> seen{};
-        std::array<const stop_token*, inline_extra_limit> unique_extra{};
-        (void)insert_seen_state(seen, first->state_.operator->());
-        (void)insert_seen_state(seen, second->state_.operator->());
-        (void)insert_seen_state(seen, parents[0].state_.operator->());
-        unique_extra[0] = &parents[0];
-        std::size_t extra_count = 1;
-        for (std::size_t index = 1; index < parents.size(); ++index) {
-            const auto& parent = parents[index];
-            if (parent.stoppable() && insert_seen_state(seen, parent.state_.operator->())) {
-                unique_extra[extra_count++] = &parent;
+    // At most half full. The table itself becomes the list of links to install.
+    const auto insert = [](std::span<const stop_token*> table, const stop_token& parent) noexcept {
+        const auto mask = table.size() - 1;
+        auto slot = hash_stop_state(parent.state_.operator->()) & mask;
+        while (table[slot] != nullptr) {
+            if (*table[slot] == parent) {
+                return false;
             }
+            slot = (slot + 1) & mask;
         }
-        extra_parents_ = std::vector<stop_registration>(extra_count);
-        source_.emplace();
-        output_ = source_->token();
-        register_parent(*first, parents_[0]);
-        register_parent(*second, parents_[1]);
-        for (std::size_t slot = 0; slot != extra_count; ++slot) {
-            register_parent(*unique_extra[slot], extra_parents_[slot]);
+        table[slot] = &parent;
+        return true;
+    };
+    // Bound the initial scratch for large inputs with few distinct sources.
+    constexpr std::size_t max_initial_parents = 128;
+    std::vector<const stop_token*> table(2 * std::bit_ceil((std::min)(parents.size(), max_initial_parents)));
+    for (const auto* parent : local) {
+        (void)insert(table, *parent);
+    }
+    for (; index < parents.size(); ++index) {
+        const auto& parent = token(parents[index]);
+        if (!parent.stoppable() || !insert(table, parent)) {
+            continue;
+        }
+        if (++count > table.size() / 2) {
+            std::vector<const stop_token*> larger(2 * table.size());
+            for (const auto* entry : table) {
+                if (entry) {
+                    (void)insert(larger, *entry);
+                }
+            }
+            table.swap(larger);
+        }
+    }
+    std::erase(table, nullptr);
+    attach(table);
+}
+
+void stop_group::attach(std::span<const stop_token* const> distinct) {
+    if (distinct.size() < 2) {
+        if (!distinct.empty()) {
+            output_ = *distinct.front();
         }
         return;
     }
-
-    std::size_t table_size = 32;
-    const std::size_t needed = parents.size() + 2;
-    while (table_size / 2 < needed) {
-        table_size <<= 1U;
+    if (distinct.size() > parents_.size()) {
+        extra_parents_ = std::make_unique<parent_link[]>(distinct.size() - parents_.size());
     }
-    std::vector<const detail::stop_state*> seen(table_size, nullptr);
-    std::vector<const stop_token*> unique_extra;
-    unique_extra.reserve(parents.size());
-    (void)insert_seen_state(seen, first->state_.operator->());
-    (void)insert_seen_state(seen, second->state_.operator->());
-    (void)insert_seen_state(seen, parents[0].state_.operator->());
-    unique_extra.push_back(&parents[0]);
-    for (std::size_t index = 1; index < parents.size(); ++index) {
-        const auto& parent = parents[index];
-        if (parent.stoppable() && insert_seen_state(seen, parent.state_.operator->())) {
-            unique_extra.push_back(&parent);
+    output_ = source_.token();
+    for (std::size_t i = 0; i < distinct.size(); ++i) {
+        auto& link = i < parents_.size() ? parents_[i] : extra_parents_[i - parents_.size()];
+        const auto& state = distinct[i]->state_;
+        link.node_.target_ = output_.state_.operator->();
+        if (state->link(link.node_)) {
+            link.state_ = state;
+        } else if (state->stop_requested()) {
+            // A request won the race with publication of this parent link.
+            (void)source_.request_stop();
+            return;
         }
-    }
-    seen.clear();
-    seen.shrink_to_fit();
-
-    extra_parents_ = std::vector<stop_registration>(unique_extra.size());
-    source_.emplace();
-    output_ = source_->token();
-    register_parent(*first, parents_[0]);
-    register_parent(*second, parents_[1]);
-    for (std::size_t slot = 0; slot != unique_extra.size(); ++slot) {
-        register_parent(*unique_extra[slot], extra_parents_[slot]);
     }
 }
 

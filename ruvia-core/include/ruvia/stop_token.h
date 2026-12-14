@@ -5,12 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <thread>
 #include <utility>
-#include <vector>
+#include <variant>
 
 #include "ruvia/move_only_function.h"
 
@@ -19,6 +20,7 @@ namespace ruvia {
 class stop_token;
 class stop_source;
 class stop_registration;
+class stop_group;
 
 namespace detail {
 
@@ -117,7 +119,7 @@ public:
 
 private:
     friend class ::ruvia::stop_registration;
-    friend class stop_callback_node;
+    friend class ::ruvia::stop_group;
     friend class stop_callback_invocation;
 
     static constexpr std::uint8_t source_flag = 1;
@@ -133,6 +135,7 @@ private:
     // or registration was reset before linking.
     [[nodiscard]] bool link(stop_callback_node& node) noexcept;
     void unlink(stop_callback_node& node) noexcept;
+    void unlink_locked(stop_callback_node& node, std::unique_lock<std::mutex>& lock) noexcept;
     // Requires mutex_ and a node still in the list.
     void detach_linked(stop_callback_node& node) noexcept;
     // Waits for a change to running_ or invocations_ with mutex_ held.
@@ -168,13 +171,13 @@ inline stop_state_ref::~stop_state_ref() {
     }
 }
 
-// The address-stable link of one registration into one stop state.
+// Both kinds of subscription share the parent's list and running slot.
+// Only a rebindable registration needs callback storage and an invocation anchor.
 class stop_callback_node final {
 public:
-    stop_callback_node(const stop_state_ref& state_value, stop_registration& registration, move_only_function<void() noexcept>&& callback_value) noexcept :
-        state_(state_value),
-        registration_(registration),
-        callback_(std::move(callback_value)) {}
+    stop_callback_node() noexcept = default;
+    explicit stop_callback_node(stop_registration& registration) noexcept :
+        target_(&registration) {}
 
     stop_callback_node(const stop_callback_node&) = delete;
     stop_callback_node& operator=(const stop_callback_node&) = delete;
@@ -183,12 +186,12 @@ public:
 
 private:
     friend class ::ruvia::stop_registration;
+    friend class ::ruvia::stop_group;
     friend class stop_state;
 
-    stop_state_ref state_;
-    stop_registration& registration_;
-    move_only_function<void() noexcept> callback_;
-    stop_callback_node* previous_{nullptr};
+    // A group owns its downstream state until all parent links are detached.
+    std::variant<stop_registration*, stop_state*> target_{};
+    stop_callback_node** previous_{nullptr};
     stop_callback_node* next_{nullptr};
 };
 
@@ -247,6 +250,7 @@ private:
     [[nodiscard]] reset_claim claim_reset() noexcept;
     [[nodiscard]] bool retire_callback(retirement mode, bool already_unlinked = false) noexcept;
     [[nodiscard]] callback_type take_callback(pending_callback& pending) noexcept;
+    void clear_callback() noexcept;
     void invoke_claimed() noexcept;
 
     std::atomic<registration_phase_type> phase_{registration_phase_type::idle};
@@ -254,7 +258,9 @@ private:
     // Published before leaving idle; the state's mutex guards invocation_owner_.
     std::atomic<detail::stop_state*> invocation_state_{nullptr};
     std::uint64_t invocation_owner_{0};
-    std::optional<detail::stop_callback_node> callback_;
+    detail::stop_state_ref state_;
+    detail::stop_callback_node node_{*this};
+    std::optional<callback_type> callback_;
 };
 
 // A copyable reference to one cancellation state. Combining cancellation requires
@@ -377,10 +383,25 @@ public:
     stop_token token() const&& = delete;
 
 private:
-    std::optional<stop_source> source_;
+    friend class linked_operation_options;
+
+    // linked_operation_options borrows discontiguous tokens only during construction.
+    explicit stop_group(std::span<const stop_token* const> parents);
+    template <typename parent_type>
+    void connect(std::span<const parent_type> parents);
+    void attach(std::span<const stop_token* const> distinct);
+
+    struct parent_link final {
+        ~parent_link();
+
+        detail::stop_state_ref state_;
+        detail::stop_callback_node node_;
+    };
+
+    stop_source source_;
     stop_token output_;
-    std::array<stop_registration, 2> parents_;
-    std::vector<stop_registration> extra_parents_;
+    std::array<parent_link, 2> parents_;
+    std::unique_ptr<parent_link[]> extra_parents_;
 };
 
 }  // namespace ruvia

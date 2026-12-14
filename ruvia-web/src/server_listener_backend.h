@@ -476,6 +476,7 @@ private:
         }
         stops.push_back(std::move(options.stop_token_));
         const stop_group stopping(stops);
+        std::vector<stop_token>{}.swap(stops);
         const operation_options wait_options{.timeout_ = deadline.timeout(), .stop_token_ = stopping.token()};
         for (;;) {
             if (deadline.expired()) {

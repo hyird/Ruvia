@@ -5,7 +5,6 @@
 #include <chrono>
 #include <concepts>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -150,7 +149,7 @@ public:
     template <typename... extra_type>
         requires(sizeof...(extra_type) >= 1 && (std::same_as<extra_type, stop_token> && ...))
     explicit linked_operation_options(const operation_options& base, const extra_type&... extra) :
-        group_(std::span<const stop_token>(std::array<stop_token, sizeof...(extra_type) + 1>{base.stop_token_, extra...})),
+        group_(std::array<const stop_token*, sizeof...(extra_type) + 1>{&base.stop_token_, &extra...}),
         options_{.timeout_ = base.timeout_, .stop_token_ = group_.token()} {}
     linked_operation_options(const linked_operation_options&) = delete;
     linked_operation_options& operator=(const linked_operation_options&) = delete;
