@@ -30,19 +30,28 @@ class http_response_headers;
 namespace detail {
 struct http_field_block_access;
 
-[[nodiscard]] inline bool has_invalid_http_field_value_word(std::uint64_t bytes_value) noexcept {
+// The first set high bit identifies the first invalid input byte. DEL detection
+// can also mark later bytes, but never changes the position of its first match.
+[[nodiscard]] inline std::uint64_t invalid_http_field_value_mask(std::uint64_t bytes_value) noexcept {
     constexpr std::uint64_t ones = 0x0101010101010101ULL;
     constexpr std::uint64_t high_bits = ones * 0x80U;
     constexpr std::uint64_t low_bits = ones * 0x7fU;
     const auto del = bytes_value ^ low_bits;
+    // Setting each high bit prevents inter-byte borrow when testing < SP.
+    // Exclude original high-bit bytes so obs-text remains valid.
     const auto controls = ~((bytes_value | high_bits) - ones * 0x20U) & ~bytes_value;
     const auto special = (controls | ((del - ones) & ~del)) & high_bits;
     if (special == 0) {
-        return false;
+        return 0;
     }
+    // This exact HTAB mask cannot carry between bytes or hide a DEL match.
     const auto tabs = bytes_value ^ (ones * 9U);
     const auto tab_bits = ~(((tabs & low_bits) + low_bits) | tabs | low_bits);
-    return (special & ~tab_bits) != 0;
+    return special & ~tab_bits;
+}
+
+[[nodiscard]] inline bool has_invalid_http_field_value_word(std::uint64_t bytes_value) noexcept {
+    return invalid_http_field_value_mask(bytes_value) != 0;
 }
 }  // namespace detail
 

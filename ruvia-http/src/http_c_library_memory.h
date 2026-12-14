@@ -57,6 +57,7 @@ public:
         soft_budget_fallback_ = true;
     }
 
+    static void record_overflow_failure(void* context) noexcept;
     static void* allocate(std::size_t size, void* context) noexcept;
     static void deallocate(void* pointer, void* context) noexcept;
     static void* allocate_zeroed(std::size_t count, std::size_t size, void* context) noexcept;

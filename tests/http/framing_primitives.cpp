@@ -27,6 +27,8 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_priority.h"
+#include "ruvia/http_range.h"
+#include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/http_structured_field.h"
@@ -1474,4 +1476,65 @@ TEST(RuviaHttpPrimitives, borrowed_span_const_element_and_structured_parser_zero
     const std::string_view sf_input = "a=1";
     EXPECT_THROW((void)ruvia::http_structured_parser(ruvia::http_structured_text_input{sf_input}, {.max_members_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http_structured_parser(ruvia::http_structured_text_input{sf_input}, {.max_parameters_ = 0}), std::invalid_argument);
+}
+
+TEST(RuviaHttpPrimitives, connect_and_connect_udp_reject_invalid_protocol_multipart_file_and_trailer) {
+    const auto invalid_version = static_cast<ruvia::http_protocol_version>(255);
+    const ruvia::http_header_view valid_h1_headers[] = {
+        {"Connection", "Upgrade"},
+        {"Upgrade", "connect-udp"},
+        {"Capsule-Protocol", "?1"},
+    };
+    const auto req_err = ruvia::validate_http_connect_udp_request(invalid_version, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = valid_h1_headers});
+    ASSERT_FALSE(req_err.has_value());
+    EXPECT_EQ(req_err.error(), ruvia::http_connect_udp_error::invalid_request);
+
+    const auto resp_err = ruvia::validate_http_connect_udp_response(invalid_version, ruvia::http_status::ok, {});
+    ASSERT_FALSE(resp_err.has_value());
+    EXPECT_EQ(resp_err.error(), ruvia::http_connect_udp_error::invalid_response);
+
+    {
+        ruvia::http_response resp;
+        resp.status(ruvia::http_status::ok);
+        const auto prep_err = ruvia::prepare_http_connect_udp_response(std::move(resp), invalid_version);
+        ASSERT_FALSE(prep_err.has_value());
+        EXPECT_EQ(prep_err.error(), ruvia::http_connect_udp_error::invalid_response);
+    }
+
+    {
+        ruvia::http_response multipart_resp;
+        multipart_resp.status(ruvia::http_status::ok);
+        const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 10);
+        auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, "text/plain", "b");
+        multipart_resp.multipart_file_body(ruvia::http_native_path_string(8, static_cast<ruvia::http_native_path_char>('f')), 10, ruvia::http_response_file_identity::unchecked(), std::move(plan));
+
+        const auto h1_connect = ruvia::prepare_http1_connect_response_head(multipart_resp, ruvia::http_protocol_version::http11);
+        ASSERT_FALSE(h1_connect.has_value());
+        EXPECT_EQ(h1_connect.error(), ruvia::http_response_head_error::invalid_message);
+
+        const auto udp_prep = ruvia::prepare_http_connect_udp_response(std::move(multipart_resp), ruvia::http_protocol_version::http11);
+        ASSERT_FALSE(udp_prep.has_value());
+        EXPECT_EQ(udp_prep.error(), ruvia::http_connect_udp_error::invalid_response);
+    }
+
+    {
+        auto prepared_101 = ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, ruvia::http_protocol_version::http11);
+        ASSERT_TRUE(prepared_101.has_value());
+        const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 10);
+        auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, "text/plain", "b");
+        prepared_101->multipart_file_body(ruvia::http_native_path_string(8, static_cast<ruvia::http_native_path_char>('f')), 10, ruvia::http_response_file_identity::unchecked(), std::move(plan));
+
+        const auto udp_h1_head = ruvia::prepare_http1_connect_udp_response_head(*prepared_101);
+        ASSERT_FALSE(udp_h1_head.has_value());
+        EXPECT_EQ(udp_h1_head.error(), ruvia::http_response_head_error::invalid_message);
+    }
+
+    {
+        ruvia::http_response trailer_resp;
+        trailer_resp.status(ruvia::http_status::ok);
+        trailer_resp.header("Trailer", "X-Checksum");
+        const auto h1_connect = ruvia::prepare_http1_connect_response_head(trailer_resp, ruvia::http_protocol_version::http11);
+        ASSERT_FALSE(h1_connect.has_value());
+        EXPECT_EQ(h1_connect.error(), ruvia::http_response_head_error::invalid_message);
+    }
 }

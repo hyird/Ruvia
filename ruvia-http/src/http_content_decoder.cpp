@@ -30,7 +30,7 @@ struct native_decode_step final {
     std::size_t supplied = 0;
     detail::zlib_refill_input(stream, input, supplied);
     const auto output_bytes = (std::min)(output.size(), static_cast<std::size_t>((std::numeric_limits<uInt>::max)()));
-    stream.next_out = reinterpret_cast<Bytef*>(output.data());
+    stream.next_out = reinterpret_cast<Bytef*>(detail::non_null_char_data(output));
     stream.avail_out = static_cast<uInt>(output_bytes);
     const int status = inflate(&stream, Z_NO_FLUSH);
     decoder.rethrow_allocation_failure();
@@ -43,9 +43,9 @@ struct native_decode_step final {
 
 [[nodiscard]] native_decode_step decode_native(detail::brotli_decoder_stream& decoder, std::string_view input, std::span<char> output) {
     std::size_t available_input = input.size();
-    const auto* next_input = reinterpret_cast<const std::uint8_t*>(input.data());
+    const auto* next_input = reinterpret_cast<const std::uint8_t*>(detail::non_null_char_data(input));
     std::size_t available_output = output.size();
-    auto* next_output = reinterpret_cast<std::uint8_t*>(output.data());
+    auto* next_output = reinterpret_cast<std::uint8_t*>(detail::non_null_char_data(output));
     const auto status = BrotliDecoderDecompressStream(decoder.native(), &available_input, &next_input, &available_output, &next_output, nullptr);
     // Custom allocator exceptions take precedence over the protective native
     // ring-buffer cap, and never escape through the C ABI.
@@ -58,8 +58,8 @@ struct native_decode_step final {
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::zstd_decoder_stream& decoder, std::string_view input, std::span<char> output) {
-    ZSTD_inBuffer in{input.data(), input.size(), 0};
-    ZSTD_outBuffer out{output.data(), output.size(), 0};
+    ZSTD_inBuffer in{detail::non_null_char_data(input), input.size(), 0};
+    ZSTD_outBuffer out{detail::non_null_char_data(output), output.size(), 0};
     const auto status = ZSTD_decompressStream(decoder.native(), &out, &in);
     decoder.rethrow_allocation_failure();
     const bool invalid = ZSTD_isError(status) != 0;

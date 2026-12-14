@@ -23,6 +23,7 @@ voidpf zlib_allocate(voidpf opaque, uInt items, uInt size) noexcept {
     const auto item_bytes = static_cast<std::size_t>(items);
     const auto size_bytes = static_cast<std::size_t>(size);
     if (item_bytes > (std::numeric_limits<std::size_t>::max)() / size_bytes) {
+        http_c_library_memory::record_overflow_failure(opaque);
         return nullptr;
     }
     return http_c_library_memory::allocate(item_bytes * size_bytes, opaque);
@@ -94,7 +95,7 @@ zlib_encode_status zlib_deflate_stream::encode(std::string_view input, std::stri
         const bool probing = room == 0;
         const auto writable = probing ? uInt{1} : static_cast<uInt>((std::min)({scratch.size(), room, static_cast<std::size_t>((std::numeric_limits<uInt>::max)())}));
         const auto before_input = stream_.avail_in;
-        stream_.next_out = reinterpret_cast<Bytef*>(scratch.data());
+        stream_.next_out = reinterpret_cast<Bytef*>(non_null_char_data(scratch));
         stream_.avail_out = writable;
         const int status = deflate(&stream_, operation);
         allocation_.rethrow_if_failed();

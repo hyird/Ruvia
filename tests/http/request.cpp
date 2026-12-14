@@ -2619,3 +2619,14 @@ TEST(Ruvia, received_status_explicit_constructors_validate_range_and_digits) {
     EXPECT_THROW((void)ruvia::http_received_status("99"), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http_received_status("abc"), std::invalid_argument);
 }
+
+TEST(Ruvia, make_http_request_rejects_invalid_protocol_version) {
+    const auto invalid_version = static_cast<ruvia::http_protocol_version>(255);
+    const auto rejected = ruvia::make_http_request({
+        .method_ = "GET",
+        .target_ = "/",
+        .protocol_version_ = invalid_version,
+    });
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ruvia::http_parse_error::unsupported_http_version);
+}

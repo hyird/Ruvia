@@ -73,6 +73,7 @@ struct http1_client_parsed_response_head final {
     http_transfer_encoding_state transfer_encoding_;
 
     http_header_descriptor_storage<http_header_view> headers_;
+    std::size_t total_field_bytes_{0};
 };
 
 using http1_client_status_line_parse_result_type = tl::expected<http1_client_parsed_status_line, http1_client_response_parse_error>;
@@ -181,6 +182,9 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     if (state_ != codec_state::active) {
         throw std::logic_error("HTTP/1 client response parser is already terminal");
     }
+    if (buffer.size() < header_scan_offset_) {
+        throw std::logic_error("HTTP/1 client response input does not extend the previous prefix");
+    }
     const auto fail = [this](http1_client_response_parse_error error) noexcept {
         state_ = codec_state::failed;
         return http1_client_response_parse_result(0, http1_client_response_parse_failure(error));
@@ -214,7 +218,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         if (buffer.size() >= max_http_header_bytes) {
             return fail(http1_client_response_parse_error::header_too_large);
         }
-        header_scan_offset_ = buffer.size() > 3 ? buffer.size() - 3 : 0;
+        header_scan_offset_ = buffer.size();
         return http1_client_response_parse_result(0, decode_need_input{});
     }
     // A complete head holds a line feed, so its status line was validated
@@ -260,7 +264,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     const auto parsed_headers = parsed_value.headers_.view();
     if (!parsed_headers.empty()) {
         auto& headers = detail::http_client_response_head_access::headers(head);
-        headers.reserve(parsed_headers.size());
+        headers.reserve(parsed_headers.size(), parsed_value.total_field_bytes_);
         for (const auto& header_value : parsed_headers) {
             headers.append(header_value.name(), header_value.value());
         }
@@ -402,6 +406,7 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
         const auto value = field->value();
         const auto kind = classify_http_field(name);
         output.headers_.append(http_header_view{name, value});
+        output.total_field_bytes_ += name.size() + value.size();
 
         switch (kind) {
             case http_field_kind::content_length:

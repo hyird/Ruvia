@@ -128,6 +128,16 @@ void http_c_library_memory::pre_reserve(std::size_t bytes) {
     live_bytes_ += bytes;
 }
 
+void http_c_library_memory::record_overflow_failure(void* context) noexcept {
+    if (context == nullptr) {
+        return;
+    }
+    auto& self = *static_cast<http_c_library_memory*>(context);
+    if (self.throw_on_budget_exceeded_ && !self.failure_) {
+        self.failure_ = std::make_exception_ptr(std::bad_alloc{});
+    }
+}
+
 void* http_c_library_memory::allocate(std::size_t size, void* context) noexcept {
     if (context == nullptr) {
         return nullptr;
@@ -135,9 +145,7 @@ void* http_c_library_memory::allocate(std::size_t size, void* context) noexcept 
     auto& self = *static_cast<http_c_library_memory*>(context);
     const std::size_t effective_size = size == 0 ? std::size_t{1} : size;
     if (effective_size > (std::numeric_limits<std::size_t>::max)() - allocation_prefix_bytes) {
-        if (self.throw_on_budget_exceeded_ && !self.failure_) {
-            self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-        }
+        record_overflow_failure(context);
         return nullptr;
     }
     const std::size_t covered = (std::min)(effective_size, self.reserved_remaining_);
@@ -224,6 +232,7 @@ void http_c_library_memory::deallocate(void* pointer, void* context) noexcept {
 
 void* http_c_library_memory::allocate_zeroed(std::size_t count, std::size_t size, void* context) noexcept {
     if (size != 0 && count > (std::numeric_limits<std::size_t>::max)() / size) {
+        record_overflow_failure(context);
         return nullptr;
     }
     const std::size_t requested = count * size;
@@ -250,9 +259,7 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
         return pointer;
     }
     if (new_size > (std::numeric_limits<std::size_t>::max)() - allocation_prefix_bytes) {
-        if (self.throw_on_budget_exceeded_ && !self.failure_) {
-            self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-        }
+        record_overflow_failure(context);
         return nullptr;
     }
     const std::size_t new_total = new_size + allocation_prefix_bytes;

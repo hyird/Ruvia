@@ -2032,4 +2032,29 @@ TEST(Ruvia, http_client_upgrade_after_many_response_fields_validates_offered_pro
     }
 }
 
+TEST(Ruvia, http_client_response_parser_rejects_shrunk_prefix_and_handles_boundary_crlf) {
+    ruvia::http_request_head_view request;
+    request.method_ = "GET";
+    {
+        auto parser = exchange_parser(ruvia::http_origin_view::https({.host_ = "example.test"}), request);
+        const auto need = parser.parse("HTTP/1.1 200");
+        EXPECT_TRUE(need.holds<ruvia::decode_need_input>());
+        EXPECT_THROW((void)parser.parse("HTT"), std::logic_error);
+    }
+    {
+        auto parser = exchange_parser(ruvia::http_origin_view::https({.host_ = "example.test"}), request);
+        const auto need = parser.parse("HTTP/1.1 200 OK\r\nX-A: 1\r\n");
+        EXPECT_TRUE(need.holds<ruvia::decode_need_input>());
+        EXPECT_THROW((void)parser.parse("HTTP/1.1 200 OK\r\n"), std::logic_error);
+    }
+    {
+        auto parser = exchange_parser(ruvia::http_origin_view::https({.host_ = "example.test"}), request);
+        EXPECT_TRUE(parser.parse("HTTP/1.1 200 OK\r\nX-A: 1\r\n\r").holds<ruvia::decode_need_input>());
+        const auto parsed_result = parser.parse("HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n");
+        const auto* parsed = parsed_result.get_if<http1_parsed_client_response_head>();
+        ASSERT_NE(parsed, nullptr);
+        EXPECT_EQ(parsed->head().header("X-A"), "1");
+    }
+}
+
 }  // namespace client_response_tests

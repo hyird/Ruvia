@@ -360,6 +360,9 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
 namespace {
 
 [[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request_impl(borrowed_text method, borrowed_text target, http_protocol_version protocol_version, borrowed_text explicit_scheme, borrowed_text explicit_authority, borrowed_text explicit_protocol, std::span<const http_header_view> headers, borrowed_span<std::byte> body, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
+    if (!detail::is_valid_http_protocol_version(protocol_version)) {
+        return tl::unexpected(http_parse_error::unsupported_http_version);
+    }
     const auto method_view = method.view();
     const auto target_text = target.view();
     if (!is_valid_http_method_token(method_view)) {
@@ -423,7 +426,7 @@ namespace {
         if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
-        if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, http_trim_ows(header.value()), detail::http_uri_scheme_default_port(target_view.scheme_))) {
+        if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, header.value(), detail::http_uri_scheme_default_port(target_view.scheme_))) {
             return tl::unexpected(http_parse_error::invalid_host);
         }
     }

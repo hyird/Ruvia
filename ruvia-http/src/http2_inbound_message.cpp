@@ -68,6 +68,9 @@ namespace {
         return false;
     }
     saw_regular = true;
+    if (response_fields.empty()) {
+        response_fields.reserve(16, 256);
+    }
     if (status_value->status().is_informational()) {
         // These fields cannot frame a 1xx or carry over to the final response.
         if (response_fields.size() >= max_http_header_fields) {

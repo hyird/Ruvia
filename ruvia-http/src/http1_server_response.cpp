@@ -44,7 +44,7 @@ inline constexpr std::string_view content_length_name = "Content-Length";
 // Every field line was validated when it was inserted into the response
 // (name, value, per-field grammar, forbidden fields, singletons). Only the
 // rules that span several lines or depend on this head's framing remain.
-[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view name, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols) noexcept {
+[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, http_upgrade_protocols& upgrade_protocols) noexcept {
     switch (known_bit) {
         case response_header_trailer:
             return trailer_header_allowed || http_trim_ows(value).empty();
@@ -52,8 +52,6 @@ inline constexpr std::string_view content_length_name = "Content-Length";
             return connection_options.parse_field(value, http_connection_field_role::sender) == http_field_list_parse_status::ok;
         case response_header_upgrade:
             return upgrade_protocols.parse_field(value, http_field_list_role::sender) == http_field_list_parse_status::ok;
-        case 0:
-            return !(name.size() == 2 && http_ascii_equals_ignore_case(name, "TE"));
         default:
             return true;
     }
@@ -166,11 +164,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
         if (known_bit == detail::response_header_transfer_encoding || known_bit == detail::response_header_content_length) {
             continue;
         }
-        if (check_control_headers) {
-            if (!detail::is_valid_http1_emitted_response_header(known_bit, header.name(), header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols)) {
-                return tl::unexpected(http_response_head_error::invalid_message);
-            }
-        } else if (known_bit == 0 && header.name().size() == 2 && http_ascii_equals_ignore_case(header.name(), "TE")) {
+        if (check_control_headers && !detail::is_valid_http1_emitted_response_header(known_bit, header.value(), emit_chunked_transfer_encoding, connection_options, upgrade_protocols)) {
             return tl::unexpected(http_response_head_error::invalid_message);
         }
         if (!head_budget.add_field(header.name(), header.value())) {
@@ -442,7 +436,7 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
     if (!http1_request_offers_upgrade(request)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (response.file_body() || response.has_multipart_file_body() || !response.body_bytes().empty() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
+    if (response.has_file_representation() || !response.body_bytes().empty() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
@@ -666,10 +660,10 @@ std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_
 }
 
 tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept {
-    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || response.file_body() || !response.body_bytes().empty()) {
+    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || response.has_file_representation() || !response.body_bytes().empty()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
+    if (detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto body = plan_http_response_body(http_known_method::connect, response.status());

@@ -236,8 +236,7 @@ struct http_binary_streaming_response_head final {
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
 // §9.3.6); any other outcome must take the generic final-response path.
 [[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) noexcept {
-    const auto& body = http_response_body_access::body(response);
-    if (!response.status().is_successful() || body.size() != 0 || body.file().has_value() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding)) {
+    if (!response.status().is_successful() || response.has_file_representation() || !response.body_bytes().empty() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http_framed_response_head_plan::omit(plan_http_response_body(http_known_method::connect, response.status()));

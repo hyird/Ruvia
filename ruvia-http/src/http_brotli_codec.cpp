@@ -107,7 +107,7 @@ bool brotli_encoder_stream::encode(std::string_view input, std::string& output, 
         }
     }
     std::size_t available_input = input.size();
-    const auto* next_input = reinterpret_cast<const std::uint8_t*>(input.data());
+    const auto* next_input = reinterpret_cast<const std::uint8_t*>(non_null_char_data(input));
     for (;;) {
         const auto before_input = available_input;
         std::size_t available_output = 0;

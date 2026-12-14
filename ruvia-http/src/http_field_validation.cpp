@@ -305,11 +305,12 @@ bool is_forbidden_http_response_trailer_field_name(std::string_view name) noexce
     // 8.8.3) and Accept-Ranges (section 14.3) from that set in trailers; every
     // other known field lacks trailer permission or controls framing,
     // representation handling, caching, routing, cookies, methods, or CORS.
-    if (const auto known = detail::classify_response_header_name(name); known != 0 && known != detail::response_header_etag && known != detail::response_header_accept_ranges) {
+    const auto field = detail::classify_http_field_name(name);
+    if (field.response_bit_ != 0 && field.response_bit_ != detail::response_header_etag && field.response_bit_ != detail::response_header_accept_ranges) {
         return true;
     }
 
-    if (detail::is_forbidden_trailer_name_in_either_direction(name, detail::classify_http_field(name))) {
+    if (detail::is_forbidden_trailer_name_in_either_direction(name, field.kind_)) {
         return true;
     }
 

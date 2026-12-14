@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
 
 namespace ruvia::detail {
 
@@ -227,6 +228,17 @@ inline constexpr auto binary_field_name_char_table = [] {
         ++index;
     }
     return true;
+}
+
+[[nodiscard]] constexpr bool is_valid_http_protocol_version(http_protocol_version version) noexcept {
+    switch (version) {
+        case http_protocol_version::http10:
+        case http_protocol_version::http11:
+        case http_protocol_version::http2:
+        case http_protocol_version::http3:
+            return true;
+    }
+    return false;
 }
 
 }  // namespace ruvia::detail

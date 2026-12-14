@@ -77,7 +77,7 @@ bool zstd_encoder_stream::encode(std::string_view input, std::string& output, ZS
         }
         frame_started_ = true;
     }
-    ZSTD_inBuffer input_buffer{input.data(), input.size(), 0};
+    ZSTD_inBuffer input_buffer{non_null_char_data(input), input.size(), 0};
     // Uninitialized scratch: only the bytes zstd produced are copied out.
     std::array<char, 16384> buffer;
     for (;;) {

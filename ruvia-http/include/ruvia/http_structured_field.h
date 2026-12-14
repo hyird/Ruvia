@@ -179,23 +179,47 @@ public:
         if (!has_escapes()) {
             return raw;
         }
-        std::string unescaped;
-        unescaped.reserve(raw.size());
-        for (std::size_t index = 0; index < raw.size(); ++index) {
-            if (raw[index] == '\\' && index + 1 < raw.size()) {
-                ++index;
+        const auto unescape_into = [](std::string_view source, std::string& target) {
+            target.clear();
+            target.reserve(source.size());
+            std::size_t cursor = 0;
+            while (cursor < source.size()) {
+                const auto slash = source.find('\\', cursor);
+                if (slash == std::string_view::npos) {
+                    target.append(source.substr(cursor));
+                    break;
+                }
+                target.append(source.substr(cursor, slash - cursor));
+                if (slash + 1 < source.size()) {
+                    target.push_back(source[slash + 1]);
+                    cursor = slash + 2;
+                } else {
+                    target.push_back('\\');
+                    cursor = slash + 1;
+                }
             }
-            unescaped.push_back(raw[index]);
+        };
+        const char* const storage_begin = storage.data();
+        const char* const storage_end = storage_begin + storage.size();
+        const bool aliased = !raw.empty() && !std::less<const char*>{}(raw.data(), storage_begin) && std::less<const char*>{}(raw.data(), storage_end);
+        if (aliased) {
+            std::string unescaped;
+            unescape_into(raw, unescaped);
+            storage = std::move(unescaped);
+        } else {
+            unescape_into(raw, storage);
         }
-        storage = std::move(unescaped);
         return storage;
     }
     std::string_view unescape(std::string&) const&& = delete;
 
     [[nodiscard]] std::string unescaped_string() const {
+        if (!has_escapes()) {
+            return std::string(text());
+        }
         std::string storage;
-        const auto view = unescape(storage);
-        return has_escapes() ? std::move(storage) : std::string(view);
+        (void)unescape(storage);
+        return storage;
     }
 
     [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {

@@ -90,16 +90,35 @@ inline constexpr int zlib_default_mem_level = 8;
 inline constexpr int zlib_gzip_window_bits = 15 + 16;
 inline constexpr int zlib_deflate_window_bits = 15;
 
+[[nodiscard]] inline char* non_null_empty_char_sentinel() noexcept {
+    static char sentinel = 0;
+    return &sentinel;
+}
+
+[[nodiscard]] inline const char* non_null_char_data(std::string_view view) noexcept {
+    return view.empty() ? non_null_empty_char_sentinel() : view.data();
+}
+
+[[nodiscard]] inline char* non_null_char_data(std::span<char> span) noexcept {
+    return span.empty() ? non_null_empty_char_sentinel() : span.data();
+}
+
 // Supplies the next window of `input` once zlib has consumed the previous
 // one: inputs can exceed zlib's 32-bit avail_in, so they are handed over in
 // windows instead of truncated. `supplied` counts the bytes handed over so far.
 inline void zlib_refill_input(z_stream& stream, std::string_view input, std::size_t& supplied) noexcept {
-    if (stream.avail_in != 0 || supplied == input.size()) {
+    if (stream.avail_in != 0) {
+        return;
+    }
+    if (supplied == input.size()) {
+        if (stream.next_in == nullptr) {
+            stream.next_in = reinterpret_cast<Bytef*>(non_null_empty_char_sentinel());
+        }
         return;
     }
     const auto count = static_cast<uInt>((std::min<std::size_t>)(input.size() - supplied, (std::numeric_limits<uInt>::max)()));
     // The legacy API advances next_in but does not write the input bytes.
-    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data() + supplied));
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(non_null_char_data(input) + supplied));
     stream.avail_in = count;
     supplied += count;
 }
