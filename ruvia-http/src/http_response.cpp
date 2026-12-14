@@ -44,8 +44,7 @@ public:
 
     // Each staged field must be a distinct known header.
     void stage(std::string_view name, std::string_view value, std::uint32_t known_bit) {
-        const auto builtin = make_static_header(name, value, known_bit);
-        prepared_[count_] = builtin ? *builtin : owner_.make_owned_header(name, value, known_bit);
+        prepared_[count_] = owner_.make_header(name, value, known_bit);
         ++count_;
     }
 

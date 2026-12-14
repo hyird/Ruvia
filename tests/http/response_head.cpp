@@ -1332,6 +1332,84 @@ TEST(Ruvia, response_header_transfer_appends_disjoint_fields_with_their_rules) {
     EXPECT_EQ(applied.headers().size(), std::size_t{2});
 }
 
+TEST(Ruvia, response_header_transfer_to_self_preserves_cookie_order_and_opaque_lines) {
+    ruvia::http_response_headers fields;
+    fields.header("Set-Cookie", "a=first; Path=/");
+    fields.header("Vary", "Origin");
+    fields.header("Set-Cookie", "opaque", ruvia::http_response_header_mode::append);
+    fields.header("X-End", "tail");
+    for (const auto mode : {ruvia::http_response_header_transfer::merge, ruvia::http_response_header_transfer::assign, ruvia::http_response_header_transfer::apply}) {
+        fields.transfer_from(fields, mode);
+        ASSERT_EQ(fields.size(), 4U);
+        EXPECT_EQ(fields.begin()[0].value(), "a=first; Path=/");
+        EXPECT_EQ(fields.begin()[1].value(), "Origin");
+        EXPECT_EQ(fields.begin()[2].value(), "opaque");
+        EXPECT_EQ(fields.begin()[3].value(), "tail");
+    }
+    EXPECT_THROW(fields.transfer_from(fields, static_cast<ruvia::http_response_header_transfer>(255)), std::invalid_argument);
+}
+
+TEST(Ruvia, response_header_transfer_pairs_occurrences_across_cookie_removal_and_replacement) {
+    using enum ruvia::http_response_header_mode;
+    ruvia::http_response_headers destination;
+    destination.header("Set-Cookie", "a=old");
+    destination.header("Link", "first", append);
+    destination.header("X-Tag", "one");
+    destination.header("Link", "second", append);
+    destination.header("Set-Cookie", "b=old", append);
+    destination.header("Vary", "Origin");
+
+    ruvia::http_response_headers source;
+    source.header("link", "final");
+    source.header("Set-Cookie", "c=new");
+    source.header("x-tag", "one", append);
+    source.header("X-Tag", "One", append);
+    source.header("Vary", "Origin", append);
+    source.header("X-Tag", "one", append);
+    source.header("Vary", "Accept", append);
+    destination.transfer_from(source, ruvia::http_response_header_transfer::assign);
+
+    constexpr std::array<std::string_view, 7> expected{"final", "one", "Origin", "c=new", "One", "one", "Accept"};
+    ASSERT_EQ(destination.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(destination.begin()[i].value(), expected[i]);
+    }
+    EXPECT_EQ(destination.header("Set-Cookie"), "c=new");
+    EXPECT_EQ(destination.header("Vary"), "Origin");
+    destination.header("X-Tag", "single");
+    destination.header("Vary", "Cookie");
+    EXPECT_EQ(destination.size(), 4U);
+    EXPECT_EQ(destination.header("Vary"), "Cookie");
+    EXPECT_EQ(destination.header("X-Tag"), "single");
+}
+
+TEST(Ruvia, response_header_transfer_replaces_only_matching_cookie_scopes_in_place) {
+    const auto append = ruvia::http_response_header_mode::append;
+    for (const auto mode : {ruvia::http_response_header_transfer::merge, ruvia::http_response_header_transfer::apply}) {
+        ruvia::http_response_headers destination;
+        destination.header("Set-Cookie", "sid2=long; Path=/");
+        destination.header("Set-Cookie", "sid =old; Path=/", append);
+        destination.header("Set-Cookie", "sid=local; Path=/shop", append);
+        destination.header("Set-Cookie", "sid=prior; Domain=.EXAMPLE.test", append);
+        ruvia::http_response_headers source;
+        source.header("Set-Cookie", "sid=fresh; Path=/");
+        source.header("Set-Cookie", "sid=next; Domain=example.test", append);
+        source.header("Set-Cookie", "sid=separate; Path=/; Secure; Partitioned", append);
+        destination.transfer_from(source, mode);
+        source.remove_header("Set-Cookie");
+
+        ASSERT_EQ(destination.size(), 5U);
+        EXPECT_EQ(destination.begin()[0].value(), "sid2=long; Path=/");
+        EXPECT_EQ(destination.begin()[1].value(), "sid=fresh; Path=/");
+        EXPECT_EQ(destination.begin()[2].value(), "sid=local; Path=/shop");
+        EXPECT_EQ(destination.begin()[3].value(), "sid=next; Domain=example.test");
+        EXPECT_EQ(destination.begin()[4].value(), "sid=separate; Path=/; Secure; Partitioned");
+        destination.header("Set-Cookie", "single=value");
+        ASSERT_EQ(destination.size(), 1U);
+        EXPECT_EQ(destination.header("Set-Cookie"), "single=value");
+    }
+}
+
 TEST(Ruvia, response_header_transfer_rejects_unknown_modes_without_mutation) {
     for (const std::string_view source_name : {"X-Added", "X-Existing", ""}) {
         SCOPED_TRACE(source_name);

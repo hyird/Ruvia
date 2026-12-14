@@ -3322,7 +3322,7 @@ public:
 | `content_range_unsatisfied(total)` | 写出 `416` 用的 `Content-Range: bytes */total`。 |
 | `add_vary_token(token)` | 把一个字段名 token 或 `*` 合并进 `Vary`：跨行去重（大小写不敏感），已含该成员或已有通配 `*` 时不变且不分配；新增 `*` 复用静态描述符。合并直接写入最终字段存储，完成前保留旧字段，因此 `token` 可借用当前首部、分配失败后可重试。非法 token 抛 `std::invalid_argument`，超长抛 `std::length_error`。 |
 | `reserve(count)` | 预留至少 `count` 个字段行；容量足够时不分配。扩容先切换到新描述符表再释放旧表，不复制字段字节；分配失败保留原表。 |
-| `transfer_from(source, mode)` | 按 `http_response_header_transfer` 规则复制 `source` 的字段。仅接受 `merge` / `assign` / `apply`，其他值在任何变更之前抛 `std::invalid_argument`（`source` 为空也一样）。与现有字段无交集时原地追加；否则在暂存克隆上解析后发布，失败时本块不变。库常量共享，拥有字节被复制。 |
+| `transfer_from(source, mode)` | 按 `http_response_header_transfer` 规则复制字段。仅接受 `merge` / `assign` / `apply`，其他值抛 `std::invalid_argument`（即使源为空或为自身）。合法模式下向自身转移不改变顺序或行数。追加字段按大小写无关的名称与逐字节相同的值逐次配对，缺少的行按源顺序补齐。库常量共享，源与目标可独立修改。失败时本块、已有迭代器及视图均不变。 |
 | `clone(additional_headers = 0) const` | 生成独立副本并为额外 `additional_headers` 个字段预留；库常量共享，拥有字节被复制。字段总数无法容纳时在克隆前抛 `std::length_error`。克隆可用作首部事务，编辑后以 `http_response::commit_headers` 无分配发布。 |
 
 ```cpp

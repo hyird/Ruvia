@@ -727,6 +727,55 @@ TEST(Ruvia, response_header_assignment_does_not_reserve_for_source_content_type)
     }
 }
 
+TEST(Ruvia, response_header_transfer_failure_preserves_iterators_and_allows_retry) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate inside noexcept container constructors";
+    }
+    for (const std::size_t count : {8U, 16U, 40U}) {
+        ruvia::http_response_headers original;
+        original.header("Vary", "Origin");
+        for (std::size_t i = 1; i < count; ++i) {
+            original.header("X-" + std::to_string(i), "preserved");
+        }
+        ruvia::http_response_headers source;
+        const bool overlap = count == 40;
+        if (overlap) {
+            source.header("x-1", "replaced!");
+            source.header("Vary", "Accept", ruvia::http_response_header_mode::append);
+            for (std::size_t i = 0; i < 8; ++i) {
+                source.header("X-Extra-" + std::to_string(i), "added");
+            }
+        }
+        source.header("X-New", "first");
+        source.header("X-Other", "second");
+        for (std::size_t failure = 0;; ++failure) {
+            auto destination = original.clone();
+            const auto* const first = destination.begin();
+            const auto before = live_allocations.load();
+            try {
+                const allocation_scope scope(failure);
+                destination.transfer_from(source, ruvia::http_response_header_transfer::apply);
+            } catch (const std::bad_alloc&) {
+                EXPECT_EQ(live_allocations.load(), before);
+                ASSERT_EQ(destination.begin(), first);
+                EXPECT_EQ(first->value(), "Origin");
+                EXPECT_EQ(destination.header("X-1"), "preserved");
+                EXPECT_EQ(destination.size(), original.size());
+                EXPECT_FALSE(destination.header("X-New"));
+                EXPECT_FALSE(destination.header("X-Other"));
+                destination.transfer_from(source, ruvia::http_response_header_transfer::apply);
+                EXPECT_EQ(destination.header("X-Other"), "second");
+                EXPECT_EQ(destination.header("X-1"), overlap ? "replaced!" : "preserved");
+                continue;
+            }
+            EXPECT_EQ(destination.header("X-New"), "first");
+            EXPECT_EQ(destination.header("X-1"), overlap ? "replaced!" : "preserved");
+            EXPECT_EQ(destination.header("Vary"), "Origin");
+            break;
+        }
+    }
+}
+
 TEST(Ruvia, response_header_growth_failure_releases_unpublished_text_and_allows_retry) {
     ruvia::http_response response;
     response.header("Content-Type", "application/vnd.ruvia+json");

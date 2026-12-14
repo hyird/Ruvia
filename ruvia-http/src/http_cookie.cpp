@@ -277,27 +277,22 @@ std::string_view set_cookie_plan::write(std::span<char> output) const {
     if (detail::http_text_overlaps(target, name_) || detail::http_text_overlaps(target, value_) || detail::http_text_overlaps(target, path_) || detail::http_text_overlaps(target, domain_)) {
         throw std::invalid_argument("Set-Cookie output buffer overlaps borrowed input");
     }
-    (void)write_fields(output.data());
+    write_fields(output.data());
     return target;
 }
 
-set_cookie_plan::written_fields set_cookie_plan::write_fields(char* cursor_value) const noexcept {
-    written_fields fields;
+void set_cookie_plan::write_fields(char* cursor_value) const noexcept {
     detail::http_raw_wire_sink sink(cursor_value);
-    const auto* const name_begin = sink.position();
     sink.append(prefix_text_);
     sink.append(name_);
-    fields.wire_name_ = {name_begin, static_cast<std::size_t>(sink.position() - name_begin)};
     sink.append('=');
     sink.append(value_);
     if (!path_.empty()) {
         sink.append("; Path=");
-        fields.path_ = {sink.position(), path_.size()};
         sink.append(path_);
     }
     if (!domain_.empty()) {
         sink.append("; Domain=");
-        fields.domain_ = {sink.position(), domain_.size()};
         sink.append(domain_);
     }
     if (max_age_value_ != 0) {
@@ -326,7 +321,6 @@ set_cookie_plan::written_fields set_cookie_plan::write_fields(char* cursor_value
     if (partitioned_) {
         sink.append("; Partitioned");
     }
-    return fields;
 }
 
 namespace {

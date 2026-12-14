@@ -217,12 +217,7 @@ public:
 
 private:
     friend class http_response_headers;
-    struct written_fields final {
-        std::string_view wire_name_;
-        std::string_view path_;
-        std::string_view domain_;
-    };
-    [[nodiscard]] written_fields write_fields(char* output) const noexcept;
+    void write_fields(char* output) const noexcept;
     std::array<char, 32> expires_buffer_{};
     std::string_view name_;
     std::string_view value_;

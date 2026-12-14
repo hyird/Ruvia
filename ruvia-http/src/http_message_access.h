@@ -243,14 +243,6 @@ struct http_response_header_access final {
     [[nodiscard]] static std::uint32_t known_bit(const http_response_header& header_value) noexcept {
         return header_value.known_bit_;
     }
-
-    [[nodiscard]] static bool append(const http_response_header& header_value) noexcept {
-        return header_value.append_;
-    }
-
-    static void set_append(http_response_header& header_value) noexcept {
-        header_value.append_ = true;
-    }
 };
 
 [[nodiscard]] inline std::uint32_t response_known_header_bits(const http_response& response) noexcept {

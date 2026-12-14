@@ -139,6 +139,7 @@ public:
     void content_range_unsatisfied(http_content_length total);
     void add_vary_token(std::string_view token);
     void reserve(std::size_t count);
+    // Self-transfer is a no-op. Failure preserves existing iterators and views.
     void transfer_from(const http_response_headers& source, http_response_header_transfer mode);
     // Owned bytes are copied so either block may change or be destroyed;
     // library constants are shared. Reserves room for additional_headers more fields.
@@ -173,9 +174,6 @@ private:
 
     // Header-only transaction publication. `staged` is left empty and independent.
     void commit(http_response_headers&& staged) noexcept;
-    // Appends the source's fields in place when none can interact with an
-    // existing field. Returns false, leaving this block unchanged, otherwise.
-    [[nodiscard]] bool try_append_disjoint(const http_response_headers& source, http_response_header_transfer mode);
     // Replaces the field's line with `prepared`, or appends it; ownership of
     // `prepared` transfers either way.
     void publish_header(http_response_header prepared);
@@ -192,28 +190,24 @@ private:
     template <typename mutation_type>
     http_response_header& upsert_header(std::string_view key, std::uint32_t known_bit, mutation_type&& mutate);
     http_response_header& prepare_header_value_storage(std::string_view key, std::size_t value_size, std::uint32_t known_bit);
-    void set_header_validated(std::string_view key, std::string_view value, std::uint32_t known_bit);
-    void append_header_validated(std::string_view key, std::string_view value, std::uint32_t known_bit);
-    http_response_header& append_header_uninitialized_value(std::string_view key, std::size_t value_size, std::uint32_t known_bit);
+    void append_occurrence(http_response_header prepared);
     [[nodiscard]] http_response_header& collapse_response_headers(http_response_header& retained, std::uint32_t known_bit) noexcept;
     bool remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept;
     bool remove_known_headers(std::uint32_t bits) noexcept;
     void remove_headers_if(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept;
     template <typename predicate_type>
     bool erase_headers_if(iterator first, predicate_type matches) noexcept;
-    void upsert_set_cookie_header_validated(std::string_view value);
     struct set_cookie_storage_key;
     [[nodiscard]] http_response_header* find_set_cookie_header(const set_cookie_storage_key& key) noexcept;
-    void erase_later_set_cookie_headers(http_response_header& retained, const set_cookie_storage_key& key) noexcept;
+    [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view value) noexcept;
     // Descriptor storage.
     [[nodiscard]] http_response_header* data() noexcept;
     [[nodiscard]] const http_response_header* data() const noexcept;
+    [[nodiscard]] http_response_header make_header(std::string_view name, std::string_view value, std::uint32_t known_bit);
     [[nodiscard]] http_response_header make_owned_header(std::string_view name, std::string_view value, std::uint32_t known_bit);
     [[nodiscard]] http_response_header make_uninitialized_header(std::string_view name, std::size_t value_size, std::uint32_t known_bit);
     [[nodiscard]] static std::optional<http_response_header> make_static_header(std::string_view name, std::string_view value, std::uint32_t known_bit) noexcept;
     http_response_header& append_header(http_response_header header);
-    http_response_header& add_uninitialized_value(std::string_view name, std::size_t value_size, std::uint32_t known_bit);
-    http_response_header& add(std::string_view name, std::string_view value, std::uint32_t known_bit);
     void assign(http_response_header& header, std::string_view name, std::string_view value, std::uint32_t known_bit);
     http_response_header& assign_uninitialized_value(http_response_header& header, std::string_view name, std::size_t value_size, std::uint32_t known_bit);
     void release_header(http_response_header& header) noexcept;
@@ -222,7 +216,6 @@ private:
     void truncate(iterator new_end) noexcept;
     http_response_header& append_prepared_header(http_response_header header) noexcept;
     void clear() noexcept;
-    void spill(std::size_t min_capacity);
     void move_from(http_response_headers&& other) noexcept;
 
     std::vector<http_response_header> heap_;
