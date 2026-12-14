@@ -49,39 +49,6 @@ namespace ruvia::detail {
 
 using http2_field_list = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NONE>;
 
-// Request TE values are validated with the other request-field semantics
-// (validate_request_field: only "trailers", RFC 9113 Section 8.2.2).
-[[nodiscard]] inline bool http2_is_valid_regular_header(std::string_view name, std::string_view value) noexcept {
-    return is_valid_binary_field_name(name) && is_valid_http_header_value(value) && !is_forbidden_http_binary_connection_field(name);
-}
-
-struct http2_header_decode_context final {
-    http2_header_decode_context(http2_stream_state* stream_value, std::size_t max_header_list_size = max_http_header_bytes) noexcept :
-        stream_(stream_value),
-        decoded_header_list_size_(max_header_list_size) {}
-
-    http2_stream_state* stream_;
-    binary_field_section_size decoded_header_list_size_;
-    http_field_section_budget trailer_budget_{http_trailer_section_budget()};
-};
-
-[[nodiscard]] inline bool http2_on_decoded_trailer(http2_header_decode_context& context_value, http_field_block& trailers, http_connection_role receiver, std::string_view name, std::string_view value) {
-    if (!context_value.decoded_header_list_size_.add(name, value)) {
-        return false;
-    }
-
-    switch (classify_received_binary_trailer(context_value.trailer_budget_, receiver, name, value)) {
-        case binary_trailer_field_disposition::retain:
-            trailers.append(name, value);
-            return true;
-        case binary_trailer_field_disposition::discard:
-            return true;
-        case binary_trailer_field_disposition::reject:
-            return false;
-    }
-    return false;
-}
-
 [[nodiscard]] inline bool http2_is_pending_websocket_connect(const http2_stream_state& stream) noexcept {
     const auto* pending = stream.tunnel().pending();
     return pending != nullptr && pending->form() == http2_connect_form::extended && stream.protocol_is_websocket();
@@ -689,27 +656,17 @@ private:
         }
     };
 
-    // The field block nghttp2 is currently delivering through on_header.
-    enum class header_block_kind : std::uint8_t {
-        request,
-        response,
-        request_trailers,
-        response_trailers,
-        push_promise,
-    };
+    // A PUSH_PROMISE has no bound stream until the entire block is accepted.
     struct header_block_type final {
-        header_block_type(header_block_kind kind, http2_stream_state* stream, std::size_t max_header_list_size) noexcept :
-            kind_(kind),
-            context_(stream, max_header_list_size) {}
+        header_block_type(http2_stream_state* stream, std::size_t max_header_list_size) noexcept :
+            stream_(stream),
+            decoded_size_(max_header_list_size) {}
 
-        header_block_kind kind_;
-        http2_header_decode_context context_;
-        std::optional<binary_request_head_decoder> request_decoder_;
-        std::optional<binary_response_head_decoder> response_decoder_;
-        // Request or response trailer fields.
-        http_field_block fields_;
-        std::uint32_t push_promised_stream_id_{0};
-        // PUSH_PROMISE on a connected tunnel (RFC 9113 §8.5): decoded, then refused.
+        http2_stream_state* stream_;
+        binary_field_section_size decoded_size_;
+        binary_header_decoder decoder_;
+        std::uint32_t associated_stream_id_{0};
+        std::uint32_t promised_stream_id_{0};
         bool reject_connected_tunnel_{false};
     };
 
@@ -765,13 +722,11 @@ private:
     int begin_request_headers(const nghttp2_frame& frame);
     int begin_response_headers(const nghttp2_frame& frame);
     int begin_push_promise(const nghttp2_frame& frame);
-    // Validates one decoded field against the active block; false is malformed.
-    [[nodiscard]] bool accept_header_field(std::string_view name, std::string_view value);
-    void finish_header_block(const nghttp2_frame& frame);
-    [[nodiscard]] bool finish_request_head(http2_stream_state& stream, header_block_type& block);
-    [[nodiscard]] bool finish_response_head(http2_stream_state& stream, header_block_type& block);
-    [[nodiscard]] bool finish_trailers(http2_stream_state& stream, header_block_type& block);
-    void finish_push_promise(const nghttp2_frame& frame, header_block_type& block);
+    void finish_header_block();
+    [[nodiscard]] bool finish_request_head(http2_stream_state& stream, binary_request_head_decoder& decoder);
+    [[nodiscard]] bool finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder);
+    [[nodiscard]] bool finish_trailers(http2_stream_state& stream, binary_trailer_decoder& decoder);
+    void finish_push_promise(header_block_type& block);
     // nghttp2 discards a PUSH_PROMISE whose associated stream closes before the
     // block ends; the promised stream it already reserved is cancelled here.
     void cancel_push_promise_on(std::uint32_t associated_stream_id);
@@ -787,7 +742,7 @@ private:
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 
     // Emit message_head (and message_end when the peer already ended the stream).
-    void emit_request_headers(http2_stream_state& stream, header_block_type& block);
+    void emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event);
     void emit_final_response_head(http2_stream_state& stream, http_client_response_head head);
 
     // --- stream lifecycle -------------------------------------------------------
@@ -881,7 +836,6 @@ private:
     std::vector<std::uint32_t> owner_resets_;
     std::string extension_payload_;
     std::optional<header_block_type> header_block_;
-    std::uint32_t push_associated_stream_id_{0};
     std::exception_ptr callback_failure_;
 
     http2_local_connection_state local_connection_state_;

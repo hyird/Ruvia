@@ -225,17 +225,10 @@ public:
         bool fin_committed_{false};
     };
 
-    struct trailer_section_decoder final {
-        http_field_block fields_;
-        http_field_section_budget budget_{http_trailer_section_budget()};
-    };
-
     // Transient field-section decoding storage kept out of resident stream_state
     // so established streams do not retain cold decoder buffers.
     struct active_header_block final {
-        using decoder_variant = std::variant<std::monostate, detail::binary_request_head_decoder, detail::binary_response_head_decoder, trailer_section_decoder>;
-
-        decoder_variant decoder_;
+        detail::binary_header_decoder decoder_;
         bool inline_slot_{false};
     };
 
@@ -663,7 +656,7 @@ public:
     void reject_received_message(std::int64_t stream_id, stream_state& stream);
     void report_unprocessed(std::int64_t stream_id, stream_state& stream, open_stream_halves open_halves);
     [[nodiscard]] bool publish_received_response_head(std::int64_t stream_id, stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
-    void finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder decoder, bool stream_ended);
+    void finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder& decoder, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
 

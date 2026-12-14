@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nghttp2/nghttp2.h>
@@ -79,8 +80,8 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
         if (end_stream) {
             (void)stream->record_remote_head_end_stream();
         }
-        auto& block = header_block_.emplace(header_block_kind::request, stream, local_settings_.max_header_list_size_);
-        block.request_decoder_.emplace(static_cast<http_stream_id>(stream_id), http_protocol_version::http2, end_stream, false);
+        auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
+        block.decoder_.emplace<binary_request_head_decoder>(stream_id, http_protocol_version::http2);
         return 0;
     }
 
@@ -95,7 +96,7 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
-    header_block_.emplace(header_block_kind::request_trailers, stream, local_settings_.max_header_list_size_);
+    header_block_.emplace(stream, local_settings_.max_header_list_size_).decoder_.emplace<binary_trailer_decoder>();
     return 0;
 }
 
@@ -112,15 +113,15 @@ int http2_engine::begin_response_headers(const nghttp2_frame& frame) {
         if (end_stream) {
             (void)stream->record_remote_head_end_stream();
         }
-        auto& block = header_block_.emplace(header_block_kind::response, stream, local_settings_.max_header_list_size_);
-        block.response_decoder_.emplace(http_protocol_version::http2, stream->request_known_method());
+        auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
+        block.decoder_.emplace<binary_response_head_decoder>(http_protocol_version::http2, stream->request_known_method());
         return 0;
     }
     if (stream->tunnel().open() != nullptr || stream->remote_receive().content_open() == nullptr || !end_stream) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
-    header_block_.emplace(header_block_kind::response_trailers, stream, local_settings_.max_header_list_size_);
+    header_block_.emplace(stream, local_settings_.max_header_list_size_).decoder_.emplace<binary_trailer_decoder>();
     return 0;
 }
 
@@ -135,10 +136,10 @@ int http2_engine::begin_push_promise(const nghttp2_frame& frame) {
     last_peer_stream_id_ = promised_id;
     highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, promised_id);
     const auto* parent = streams_.find(associated_id);
-    push_associated_stream_id_ = associated_id;
-    auto& block = header_block_.emplace(header_block_kind::push_promise, nullptr, local_settings_.max_header_list_size_);
-    block.push_promised_stream_id_ = promised_id;
-    block.request_decoder_.emplace(static_cast<http_stream_id>(promised_id), http_protocol_version::http2, true, false);
+    auto& block = header_block_.emplace(nullptr, local_settings_.max_header_list_size_);
+    block.associated_stream_id_ = associated_id;
+    block.promised_stream_id_ = promised_id;
+    block.decoder_.emplace<binary_request_head_decoder>(promised_id, http_protocol_version::http2);
     block.reject_connected_tunnel_ = parent != nullptr && parent->tunnel().open() != nullptr;
     return 0;
 }
@@ -148,38 +149,21 @@ int http2_engine::on_header(const nghttp2_frame& frame, std::string_view name, s
         return 0;
     }
     observe_header(http2_header_observation_phase::field, name, value);
-    if (accept_header_field(name, value)) {
+    auto& block = *header_block_;
+    if (block.decoded_size_.add(name, value) && accept_binary_header(block.decoder_, role_, name, value, request_target_policy_)) {
         return 0;
     }
     // Malformed: reset now; nghttp2 decodes the rest of the block for HPACK
     // without further callbacks.
-    const auto kind = header_block_->kind_;
+    const auto promised_id = block.promised_stream_id_;
+    const bool request_head = std::holds_alternative<binary_request_head_decoder>(block.decoder_);
     header_block_.reset();
-    if (kind == header_block_kind::push_promise) {
-        reset_stream_for_peer_error(static_cast<std::uint32_t>(frame.push_promise.promised_stream_id), http2_error_code::protocol_error);
+    if (promised_id != 0) {
+        reset_stream_for_peer_error(promised_id, http2_error_code::protocol_error);
     } else {
-        reject_header_block(static_cast<std::uint32_t>(frame.hd.stream_id), kind == header_block_kind::request);
+        reject_header_block(static_cast<std::uint32_t>(frame.hd.stream_id), request_head);
     }
     return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-}
-
-bool http2_engine::accept_header_field(std::string_view name, std::string_view value) {
-    auto& block = *header_block_;
-    switch (block.kind_) {
-        case header_block_kind::request:
-        case header_block_kind::push_promise:
-            if (!block.context_.decoded_header_list_size_.add(name, value)) {
-                return false;
-            }
-            return block.request_decoder_->accept_header(name, value, request_target_policy_);
-        case header_block_kind::request_trailers:
-            return http2_on_decoded_trailer(block.context_, block.fields_, http_connection_role::server, name, value);
-        case header_block_kind::response:
-            return block.context_.decoded_header_list_size_.add(name, value) && block.response_decoder_->accept_header(name, value);
-        case header_block_kind::response_trailers:
-            return http2_on_decoded_trailer(block.context_, block.fields_, http_connection_role::client, name, value);
-    }
-    return false;
 }
 
 void http2_engine::reject_header_block(std::uint32_t stream_id, bool malformed_request_head) {
@@ -195,72 +179,62 @@ void http2_engine::reject_header_block(std::uint32_t stream_id, bool malformed_r
     }
 }
 
-void http2_engine::finish_header_block(const nghttp2_frame& frame) {
+void http2_engine::finish_header_block() {
     observe_header(http2_header_observation_phase::end);
     if (!header_block_.has_value()) {
         return;
     }
+    // Detach before any stream transition can close or reset the owner.
     auto block = std::move(*header_block_);
     header_block_.reset();
-    if (block.kind_ == header_block_kind::push_promise) {
-        finish_push_promise(frame, block);
+    if (block.stream_ == nullptr) {
+        finish_push_promise(block);
         return;
     }
-    auto& stream = *block.context_.stream_;
-    switch (block.kind_) {
-        case header_block_kind::request:
-            if (!finish_request_head(stream, block)) {
-                reject_header_block(stream.id(), true);
-                return;
-            }
-            ++received_stream_progress_;
-            refund_non_progress_frames(0);
-            emit_request_headers(stream, block);
-            return;
-        case header_block_kind::response: {
-            const bool informational = block.response_decoder_->is_informational();
-            if (!finish_response_head(stream, block)) {
-                reject_header_block(stream.id(), false);
-                return;
-            }
-            ++received_stream_progress_;
-            if (!informational) {
-                refund_non_progress_frames(0);
-            }
+    auto& stream = *block.stream_;
+    if (auto* request = std::get_if<binary_request_head_decoder>(&block.decoder_)) {
+        if (!finish_request_head(stream, *request)) {
+            reject_header_block(stream.id(), true);
             return;
         }
-        case header_block_kind::request_trailers:
-        case header_block_kind::response_trailers:
-            if (!finish_trailers(stream, block)) {
-                reject_header_block(stream.id(), false);
-                return;
-            }
-            ++received_stream_progress_;
-            refund_non_progress_frames(0);
-            return;
-        case header_block_kind::push_promise:
-            return;
+        ++received_stream_progress_;
+        refund_non_progress_frames(0);
+        emit_request_headers(stream, std::move(*request).take_event());
+        return;
     }
+    if (auto* response = std::get_if<binary_response_head_decoder>(&block.decoder_)) {
+        if (!finish_response_head(stream, *response)) {
+            reject_header_block(stream.id(), false);
+            return;
+        }
+        ++received_stream_progress_;
+        if (!response->is_informational()) {
+            refund_non_progress_frames(0);
+        }
+        return;
+    }
+    if (!finish_trailers(stream, std::get<binary_trailer_decoder>(block.decoder_))) {
+        reject_header_block(stream.id(), false);
+        return;
+    }
+    ++received_stream_progress_;
+    refund_non_progress_frames(0);
 }
 
-bool http2_engine::finish_request_head(http2_stream_state& stream, header_block_type& block) {
-    auto& decoder = *block.request_decoder_;
-    const binary_request_head_decoder::completion_options completion{
-        .enable_connect_protocol_ = local_settings_.enable_connect_protocol_ != 0,
-        .peer_settings_known_ = peer_settings_.has_value(),
-    };
-    if (!decoder.finalize(completion, request_target_policy_)) {
+bool http2_engine::finish_request_head(http2_stream_state& stream, binary_request_head_decoder& decoder) {
+    if (!decoder.finalize({.stream_ended_ = stream.remote_receive().head_end_stream_pending() != nullptr, .enable_connect_protocol_ = local_settings_.enable_connect_protocol_ != 0 && peer_settings_.has_value()})) {
         return false;
     }
+    const auto& head = decoder.head();
     stream.set_request_known_method(decoder.known_method());
-    stream.set_websocket_requested(decoder.websocket_requested());
-    if (decoder.connect()) {
-        const bool connected = decoder.extended_connect() ? stream.begin_extended_connect() : stream.begin_standard_connect();
+    stream.set_websocket_requested(head.connect_protocol() == "websocket");
+    if (head.connect()) {
+        const bool connected = head.protocol().empty() ? stream.begin_standard_connect() : stream.begin_extended_connect();
         if (!connected || !stream.finalize_remote_connect_head()) {
             return false;
         }
     } else {
-        if (const auto length = decoder.declared_content_length(); length && !stream.declare_remote_content_length(*length)) {
+        if (const auto length = head.declared_content_length(); length && !stream.declare_remote_content_length(*length)) {
             return false;
         }
         if (!stream.finalize_remote_content_head()) {
@@ -270,8 +244,7 @@ bool http2_engine::finish_request_head(http2_stream_state& stream, header_block_
     return !http2_remote_peer_half_closed(stream) || stream.remote_content().terminal_length_valid();
 }
 
-bool http2_engine::finish_response_head(http2_stream_state& stream, header_block_type& block) {
-    auto& decoder = *block.response_decoder_;
+bool http2_engine::finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder) {
     const bool head_ended = stream.remote_receive().head_end_stream_pending() != nullptr;
     if (decoder.is_informational()) {
         // A 1xx cannot carry END_STREAM. The remote state stays head-pending so
@@ -332,34 +305,28 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, header_block
     return true;
 }
 
-bool http2_engine::finish_trailers(http2_stream_state& stream, header_block_type& block) {
+bool http2_engine::finish_trailers(http2_stream_state& stream, binary_trailer_decoder& decoder) {
     if (!stream.remote_content().terminal_length_valid() || !stream.finish_remote_content()) {
         return false;
     }
     const auto stream_id = stream.id();
-    publish_event(http2_queued_event(http_stream_event_access::make<http_stream_message_end_event>(stream_id, std::move(block.fields_), stream.remote_content().message_content_semantics(), block.context_.trailer_budget_)));
+    publish_event(http2_queued_event(http_stream_event_access::make<http_stream_message_end_event>(stream_id, std::move(decoder.fields_), stream.remote_content().message_content_semantics(), decoder.budget_)));
     retire_stream_if_complete(&stream);
     return true;
 }
 
-void http2_engine::finish_push_promise(const nghttp2_frame& frame, header_block_type& block) {
-    const auto promised_id = static_cast<std::uint32_t>(frame.push_promise.promised_stream_id);
-    const auto associated_id = push_associated_stream_id_;
-    auto& decoder = *block.request_decoder_;
+void http2_engine::finish_push_promise(header_block_type& block) {
+    const auto promised_id = block.promised_stream_id_;
+    const auto associated_id = block.associated_stream_id_;
+    auto& decoder = std::get<binary_request_head_decoder>(block.decoder_);
     std::optional<http2_error_code> refusal;
     if (block.reject_connected_tunnel_) {
         // RFC 9113 §8.5: on a connected stream only DATA, RST_STREAM,
         // WINDOW_UPDATE and PRIORITY are allowed. The promised stream is
         // reserved by the frame (§6.6), so it is cancelled explicitly.
         refusal = http2_error_code::cancel;
-    } else {
-        const binary_request_head_decoder::completion_options completion{
-            .enable_connect_protocol_ = false,
-            .peer_settings_known_ = peer_settings_.has_value(),
-        };
-        if (!decoder.finalize(completion, request_target_policy_) || (decoder.method() != "GET" && decoder.method() != "HEAD")) {
-            refusal = http2_error_code::protocol_error;
-        }
+    } else if (!decoder.finalize({.stream_ended_ = true, .enable_connect_protocol_ = false}) || (decoder.known_method() != http_known_method::get && decoder.known_method() != http_known_method::head)) {
+        refusal = http2_error_code::protocol_error;
     }
     auto* stream = refusal ? nullptr : create_stream(promised_id);
     if (stream == nullptr) {
@@ -369,11 +336,12 @@ void http2_engine::finish_push_promise(const nghttp2_frame& frame, header_block_
         check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(promised_id), static_cast<std::uint32_t>(refusal.value_or(http2_error_code::enhance_your_calm))));
         return;
     }
+    const auto& head = decoder.head();
     http2_push_request request;
-    request.method_ = decoder.method();
-    request.scheme_ = decoder.scheme();
-    request.authority_ = decoder.authority();
-    request.target_ = decoder.path();
+    request.method_ = head.method();
+    request.scheme_ = head.scheme();
+    request.authority_ = http_stream_request_head_access::raw_authority(head);
+    request.target_ = head.path();
     request.headers_ = decoder.extract_push_headers();
     stream->set_request_known_method(decoder.known_method());
     stream->begin_local_content_forbidden();
@@ -385,19 +353,18 @@ void http2_engine::finish_push_promise(const nghttp2_frame& frame, header_block_
 }
 
 void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
-    if (!header_block_.has_value() || header_block_->kind_ != header_block_kind::push_promise || push_associated_stream_id_ != associated_stream_id) {
+    if (!header_block_ || header_block_->stream_ != nullptr || header_block_->associated_stream_id_ != associated_stream_id) {
         return;
     }
-    const auto promised_id = header_block_->push_promised_stream_id_;
+    const auto promised_id = header_block_->promised_stream_id_;
     header_block_.reset();
     // RFC 9113 §8.4: a client may cancel a promise it will not use.
     submit_owner_reset(promised_id, http2_error_code::cancel);
 }
 
-void http2_engine::emit_request_headers(http2_stream_state& stream, header_block_type& block) {
+void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event) {
     const auto stream_id = stream.id();
     const bool remote_closed = http2_remote_peer_half_closed(stream);
-    auto head_event = std::move(*block.request_decoder_).take_event();
     if (!priorities_.empty()) {
         const auto priority = std::ranges::find_if(priorities_, [stream_id](const auto& entry_value) noexcept {
             return entry_value.stream_id_ == stream_id;

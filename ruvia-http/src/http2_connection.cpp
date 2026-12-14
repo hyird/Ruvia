@@ -720,7 +720,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
         }
         case NGHTTP2_HEADERS:
         case NGHTTP2_PUSH_PROMISE:
-            finish_header_block(frame);
+            finish_header_block();
             break;
         case NGHTTP2_RST_STREAM:
             on_rst_stream_frame(frame);
@@ -999,7 +999,7 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
     }
     auto* stream = streams_.find(stream_id);
     // PUSH_PROMISE blocks are decoded without a bound stream.
-    if (stream != nullptr && header_block_.has_value() && header_block_->context_.stream_ == stream) {
+    if (stream != nullptr && header_block_.has_value() && header_block_->stream_ == stream) {
         header_block_.reset();
     }
     // After a connection error the owner learns of every stream's end from
@@ -1303,7 +1303,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     if (stream == nullptr || stream->is_aborted()) {
         return false;
     }
-    if (header_block_.has_value() && header_block_->context_.stream_ == stream) {
+    if (header_block_.has_value() && header_block_->stream_ == stream) {
         header_block_.reset();
     }
     const auto stream_id = stream->id();

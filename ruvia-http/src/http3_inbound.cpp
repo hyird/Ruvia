@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nghttp3/nghttp3.h>
@@ -229,9 +230,9 @@ int http3_connection::impl::begin_section(impl& self, nghttp3_conn* connection, 
         }
         auto& active = self.acquire_header_block(stream);
         if (trailers) {
-            active.decoder_.emplace<trailer_section_decoder>();
+            active.decoder_.emplace<detail::binary_trailer_decoder>();
         } else if (self.role_ == http_connection_role::server) {
-            active.decoder_.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, false, stream.early_data_, true);
+            active.decoder_.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, stream.early_data_);
         } else {
             active.decoder_.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream.request_method_);
         }
@@ -268,43 +269,14 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
         return 0;
     }
     return callback_guard(self, [&] {
-        auto& active = *stream->building_header_;
-        if (auto* trailer_decoder = std::get_if<trailer_section_decoder>(&active.decoder_)) {
-            switch (detail::classify_received_binary_trailer(trailer_decoder->budget_, self.role_, name_view, value_view)) {
-                case detail::binary_trailer_field_disposition::retain:
-                    trailer_decoder->fields_.append(name_view, value_view);
-                    break;
-                case detail::binary_trailer_field_disposition::discard:
-                    break;
-                case detail::binary_trailer_field_disposition::reject:
-                    self.reject_received_message(stream_id, *stream);
-                    break;
-            }
-            return;
-        }
-        if (auto* request_decoder = std::get_if<detail::binary_request_head_decoder>(&active.decoder_)) {
-            if (!request_decoder->accept_header(name_view, value_view, self.request_target_policy_)) {
-                self.reject_received_message(stream_id, *stream);
-            }
-            return;
-        }
-        auto* response_decoder = std::get_if<detail::binary_response_head_decoder>(&active.decoder_);
-        if (response_decoder == nullptr || !response_decoder->accept_header(name_view, value_view)) {
+        if (!detail::accept_binary_header(stream->building_header_->decoder_, self.role_, name_view, value_view, self.request_target_policy_)) {
             self.reject_received_message(stream_id, *stream);
         }
     });
 }
 
-void http3_connection::impl::finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder decoder, bool stream_ended) {
-    if (stream.read_aborted_) {
-        return;
-    }
-    const detail::binary_request_head_decoder::completion_options completion{
-        .enable_connect_protocol_ = enable_connect_protocol_,
-        .peer_settings_known_ = true,
-        .stream_ended_ = stream_ended,
-    };
-    if (!decoder.finalize(completion, request_target_policy_)) {
+void http3_connection::impl::finalize_request_head_section(std::int64_t stream_id, stream_state& stream, detail::binary_request_head_decoder& decoder, bool stream_ended) {
+    if (!decoder.finalize({.stream_ended_ = stream_ended, .enable_connect_protocol_ = enable_connect_protocol_})) {
         reject_received_message(stream_id, stream);
         return;
     }
@@ -314,7 +286,7 @@ void http3_connection::impl::finalize_request_head_section(std::int64_t stream_i
     stream.tunnel_active_ = stream.is_connect_request();
     // RFC 9220 uses the extended CONNECT request in place of the HTTP/1
     // key exchange.
-    stream.websocket_bootstrap_ = decoder.websocket_requested() && !stream_ended;
+    stream.websocket_bootstrap_ = !stream_ended && decoder.head().connect_protocol() == "websocket";
     if (decoder.saw_priority_field()) {
         progress_.mark_stream(static_cast<http_stream_id>(stream_id));
     }
@@ -341,10 +313,10 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         auto decoder_variant = std::move(stream->building_header_->decoder_);
         self.abandon_header_block(*stream);
         if (auto* request_decoder = std::get_if<detail::binary_request_head_decoder>(&decoder_variant)) {
-            self.finalize_request_head_section(stream_id, *stream, std::move(*request_decoder), fin != 0);
+            self.finalize_request_head_section(stream_id, *stream, *request_decoder, fin != 0);
             return;
         }
-        if (auto* trailer_decoder = std::get_if<trailer_section_decoder>(&decoder_variant)) {
+        if (auto* trailer_decoder = std::get_if<detail::binary_trailer_decoder>(&decoder_variant)) {
             // A failed CONNECT can have a normal response body; the successful
             // tunnel and the CONNECT request itself cannot carry trailers.
             if (!stream->received_head_ || stream->tunnel_active_ || (self.role_ == http_connection_role::server && stream->is_connect_request()) || (self.role_ == http_connection_role::client && !stream->remote_content_.terminal_length_valid())) {
@@ -356,8 +328,8 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
             ++self.received_stream_progress_;
             return;
         }
-        auto* response_decoder = std::get_if<detail::binary_response_head_decoder>(&decoder_variant);
-        if (response_decoder == nullptr || !self.publish_received_response_head(stream_id, *stream, *response_decoder, fin != 0)) {
+        auto& response_decoder = std::get<detail::binary_response_head_decoder>(decoder_variant);
+        if (!self.publish_received_response_head(stream_id, *stream, response_decoder, fin != 0)) {
             self.reject_received_message(stream_id, *stream);
             return;
         }

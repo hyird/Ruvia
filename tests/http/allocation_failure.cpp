@@ -371,7 +371,8 @@ TEST(Ruvia, http2_cookie_completion_allocation_failure_reaches_feed) {
     });
     auto client = ruvia::http2_connection::client({});
     const std::string second = "b=" + std::string(1024, 'c');
-    const std::array fields{ruvia::http_header_view{"cookie", "a=1"}, ruvia::http_header_view{"cookie", second}};
+    // An intervening regular field defers the join to section completion.
+    const std::array fields{ruvia::http_header_view{"cookie", "a=1"}, ruvia::http_header_view{"x-tag", "kept"}, ruvia::http_header_view{"cookie", second}};
     ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test", .headers_ = fields}).has_value());
     std::string wire;
     (void)client.drain_output_batch((std::numeric_limits<std::size_t>::max)(), wire);

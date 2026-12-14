@@ -156,10 +156,8 @@ struct http_request_access final {
         request.body_ = {};
     }
 
-    static bool add_header(http_request& request, http_header_view header_value, http_field_kind kind) {
-        if (request.headers_.size() == (std::numeric_limits<std::uint16_t>::max)()) {
-            return false;
-        }
+    // The section budget and reservation already cover every field in this pass.
+    static void add_header(http_request& request, http_header_view header_value, http_field_kind kind) {
         const auto known_slot = known_header_slot(kind);
         request.headers_.append(header_value, known_slot < cached_header_slots ? kind : http_field_kind::other);
         if (known_slot < cached_header_slots) {
@@ -170,7 +168,6 @@ struct http_request_access final {
                 request.cached_headers_[known_slot] = static_cast<std::uint16_t>(request.headers_.size());
             }
         }
-        return true;
     }
 
     [[nodiscard]] static http_field_kind header_kind(const http_request& request, std::size_t index) noexcept {

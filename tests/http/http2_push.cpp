@@ -51,10 +51,11 @@ TEST(Ruvia, http2_push_head_preserves_origin_and_repeated_fields_without_sending
 
     const std::array fields{
         ruvia::http_header_view{"Accept", "text/css"},
-        ruvia::http_header_view{"Accept", "text/plain;q=0.5"},
-        ruvia::http_header_view{"Host", "EXAMPLE.TEST"},
         ruvia::http_header_view{"Cookie", "a=1"},
-        ruvia::http_header_view{"Cookie", "b=2"},
+        ruvia::http_header_view{"Accept", "text/plain;q=0.5"},
+        ruvia::http_header_view{"cookie", ""},
+        ruvia::http_header_view{"Host", "EXAMPLE.TEST"},
+        ruvia::http_header_view{"CoOkIe", "b=2"},
     };
     const auto pushed = server.submit_push_request(parent_id, {.method_ = "HEAD", .scheme_ = "http", .authority_ = "example.test:80", .target_ = "/asset?version=1", .headers_ = fields});
     ASSERT_TRUE(pushed.has_value());

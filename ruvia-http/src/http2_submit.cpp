@@ -623,7 +623,7 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_engi
         (void)stream->record_remote_head_end_stream();
         (void)stream->finalize_remote_content_head();
         stream->reserve_push(http2_push_reservation::local);
-        head_event.emplace(http_stream_request_head_access::build_outbound_push(promised_id, request, authority));
+        head_event.emplace(http_stream_request_head_access::build_outbound_push(promised_id, request, known_method, authority));
         http2_field_list::release_guard guard{fields_};
         fields_.prepare_regular_request(request, authority, {});
         const auto fields = fields_.nv();

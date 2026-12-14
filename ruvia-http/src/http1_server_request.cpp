@@ -334,9 +334,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
         if (host_header_index >= 0 && i == static_cast<std::size_t>(host_header_index)) {
             value = bound_host_field_value(target_view, value);
         }
-        if (!http_request_access::add_header(request_, http_header_view{header_value.name_.bind(buffer), value}, header_value.kind_)) {
-            return fail(http_parse_error::header_too_large);
-        }
+        http_request_access::add_header(request_, http_header_view{header_value.name_.bind(buffer), value}, header_value.kind_);
     }
 
     auto expectations = block.expectations_;
@@ -444,9 +442,7 @@ namespace {
         if (kind == detail::http_field_kind::host && rebind_host) {
             field = http_header_view{field.name(), target_view.authority_};
         }
-        if (!http_request_access::add_header(request, field, kind)) {
-            return tl::unexpected(http_parse_error::header_too_large);
-        }
+        http_request_access::add_header(request, field, kind);
     }
     http_request_access::set_body(request, body.view());
     return request;

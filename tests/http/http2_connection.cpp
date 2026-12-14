@@ -327,6 +327,38 @@ TEST(Ruvia, http2_public_server_request_joins_cookie_crumbs_without_empty_member
     }
 }
 
+TEST(Ruvia, http2_interleaved_cookies_preserve_host_fallback_and_regular_field_order) {
+    auto server = ruvia::http2_connection::server({});
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":method", "GET");
+    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
+    ruvia::hpack_encoder::encode_header(block, ":path", "/items?q=1");
+    ruvia::hpack_encoder::encode_header(block, "x-tag", "before");
+    ruvia::hpack_encoder::encode_header(block, "cookie", "a=1");
+    ruvia::hpack_encoder::encode_header(block, "cookie", "b=2");
+    ruvia::hpack_encoder::encode_header(block, "host", "example.test");
+    const std::string session = "session=" + std::string(256, 'x');
+    ruvia::hpack_encoder::encode_header(block, "cookie", session);
+    ruvia::hpack_encoder::encode_header(block, "x-tag", "after");
+    ruvia::hpack_encoder::encode_header(block, "cookie", "c=3");
+    std::string wire(ruvia::http2_client_preface);
+    append_peer_settings(wire);
+    append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
+    ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+    auto event = server.next_event();
+    ASSERT_TRUE(event && event->request_head());
+    const auto& head = *event->request_head();
+    EXPECT_EQ(head.authority(), "example.test");
+    const auto request = head.build_request();
+    EXPECT_EQ(request.header("host"), "example.test");
+    EXPECT_EQ(request.header("cookie"), "a=1; b=2; " + session + "; c=3");
+    const auto headers = request.headers();
+    ASSERT_EQ(headers.size(), 4u);
+    EXPECT_EQ(headers[0].value(), "before");
+    EXPECT_EQ(headers[2].name(), "x-tag");
+    EXPECT_EQ(headers[2].value(), "after");
+}
+
 TEST(Ruvia, http2_public_server_release_preserves_outstanding_data_credit) {
     auto server = ruvia::http2_connection::server({});
     (void)ruvia::test::drain_output(server);
