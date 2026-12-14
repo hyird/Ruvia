@@ -4,7 +4,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <ctime>
 #include <exception>
 #include <limits>
@@ -578,17 +577,6 @@ void check_response_decode_deadline(const http_client_response_state& state_valu
 
 namespace ruvia {
 
-http_client_response_bytes::http_client_response_bytes(std::span<const char> buffered, std::span<const char> pending, detail::http_client_result_budget_lease&& lease_value) :
-    lease_(std::move(lease_value)),
-    data_(std::make_unique_for_overwrite<char[]>(lease_.size())) {
-    if (!buffered.empty()) {
-        std::memcpy(data_.get(), buffered.data(), buffered.size());
-    }
-    if (!pending.empty()) {
-        std::memcpy(data_.get() + buffered.size(), pending.data(), pending.size());
-    }
-}
-
 http_client_response_bytes::http_client_response_bytes(http_client_response_bytes&&) noexcept = default;
 
 http_client_response_bytes& http_client_response_bytes::operator=(http_client_response_bytes&& other) noexcept {
@@ -602,29 +590,13 @@ http_client_response_bytes& http_client_response_bytes::operator=(http_client_re
 http_client_response_bytes::~http_client_response_bytes() = default;
 
 std::vector<std::byte> http_client_response_bytes::take_bytes() && {
-    const auto count = size();
-    if (count == 0) {
-        data_.reset();
-        lease_ = {};
-        return {};
-    }
-    const auto view = bytes();
-    std::vector<std::byte> owned(view.begin(), view.end());
-    data_.reset();
     lease_ = {};
-    return owned;
+    return std::exchange(data_, {});
 }
 
 std::string http_client_response_bytes::take_text() && {
-    const auto count = size();
-    if (count == 0) {
-        data_.reset();
-        lease_ = {};
-        return {};
-    }
-    std::string owned(data_.get(), count);
-    data_.reset();
-    lease_ = {};
+    std::string owned(text());
+    *this = http_client_response_bytes{};
     return owned;
 }
 
@@ -1031,6 +1003,12 @@ void detail::http_client_response_state::finish_decoder_at_eof() {
     }
 }
 
+void detail::http_client_response_state::recycle_body_buffer(http_client_body_buffer& buffer) noexcept {
+    // QUIC supplies the next DATA allocation; only borrowed input can reuse ours.
+    buffer.clear_retaining_small(protocol_version_ == http_protocol_version::http3 ? 0 : response_body_read_chunk_bytes);
+    shrink_body_in_flight();
+}
+
 void detail::http_client_response_state::release_consumed_body_prefix() {
     const auto size = buffered_body().size();
     if (offset_ > size) {
@@ -1044,15 +1022,9 @@ void detail::http_client_response_state::release_consumed_body_prefix() {
     }
     if (content_decoder_) {
         content_decoder_->clear_output();
-    } else if (buffered_.holds_vector()) {
-        // An owned HTTP/3 DATA buffer came from its codec event; release it so
-        // the next owned DATA event can be adopted without copying.
-        buffered_.discard();
-        shrink_body_in_flight();
     } else {
-        buffered_.clear_retaining_small(response_body_read_chunk_bytes);
-        shrink_body_in_flight();
-        if (pending_.empty() && pending_offset_ == 0 && !pending_.holds_vector() && buffered_.capacity() > pending_.capacity()) {
+        recycle_body_buffer(buffered_);
+        if (pending_.empty() && buffered_.capacity() > pending_.capacity()) {
             pending_.swap(buffered_);
         }
     }
@@ -1094,12 +1066,7 @@ void detail::http_client_response_state::promote_pending_body(std::optional<std:
         pending_offset_ += content_decoder_->pump(wire, wire_eof, stop_at);
         if (pending_offset_ == pending_.size()) {
             pending_offset_ = 0;
-            if (pending_.holds_vector()) {
-                pending_.discard();
-            } else {
-                pending_.clear_retaining_small(response_body_read_chunk_bytes);
-            }
-            shrink_body_in_flight();
+            recycle_body_buffer(pending_);
         }
     } catch (...) {
         failure_ = std::current_exception();
@@ -1235,8 +1202,7 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
     if (state_value.exceeds_body_limit(effective_limit)) {
         throw state_value.make_response_error(make_error_code(http_client_errc::response_too_large), "HTTP response body exceeds its collection byte limit");
     }
-    const auto unread_pending = state_value.pending_.size() - state_value.pending_offset_;
-    const auto total_remaining = remaining + unread_pending;
+    const auto total_remaining = remaining + unread_pending_bytes();
     if (total_remaining == 0) {
         state_value.discard_response_body();
         if constexpr (std::is_void_v<result_type>) {
@@ -1251,21 +1217,19 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
         throw make_response_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client retained result byte budget is exhausted");
     }
     const auto buffered = buffered_body().substr(offset_);
-    const auto pending = pending_.view().substr(pending_offset_);
     const auto consume = [this, total_remaining]() noexcept {
         consumed_body_bytes_ = saturating_add(consumed_body_bytes_, static_cast<std::uint64_t>(total_remaining));
         discard_response_body();
     };
     if constexpr (std::is_void_v<result_type>) {
         // The parser borrows a contiguous slice; only split input needs joining.
+        const auto pending = pending_.view().substr(pending_offset_);
         try {
             if (buffered.empty() || pending.empty()) {
                 parse(buffered.empty() ? pending : buffered, std::move(*reservation));
             } else {
-                std::string joined;
-                joined.reserve(total_remaining);
-                joined.append(buffered).append(pending);
-                parse(joined, std::move(*reservation));
+                const auto joined = std::move(pending_).collect(buffered, pending_offset_);
+                parse(as_chars(joined), std::move(*reservation));
             }
         } catch (...) {
             consume();
@@ -1273,7 +1237,7 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
         }
         consume();
     } else {
-        http_client_response_bytes result_value{std::span(buffered), std::span(pending), std::move(*reservation)};
+        http_client_response_bytes result_value{std::move(pending_).collect(buffered, pending_offset_), std::move(*reservation)};
         consume();
         return result_value;
     }

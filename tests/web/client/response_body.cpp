@@ -2780,16 +2780,21 @@ TEST(Ruvia, client_body_result_uses_pool_budget_after_client_and_worker_teardown
 TEST(Ruvia, client_moved_body_keeps_its_budget_until_the_owner_is_destroyed) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
-    loopback_response_server server(io, worker.worker_, {"bytes", "bytes"});
+    std::string payload(96 * 1024 + 13, 'x');
+    payload.front() = '\0';
+    payload.back() = '\xff';
+    loopback_response_server server(io, worker.worker_, {payload, payload});
     server.start();
     auto operation = [&]() -> ruvia::task<void> {
         const std::string url = "http://127.0.0.1:" + std::to_string(server.port());
-        ruvia::http_client client(worker.attachment_.loop(), local_http_client_config(url), {.result_budget_ = {.max_retained_bytes_ = 5}});
+        ruvia::http_client client(worker.attachment_.loop(), local_http_client_config(url), {.result_budget_ = {.max_retained_bytes_ = payload.size()}});
         auto response = unwrap_client(co_await client.ref().get("/first").send());
         auto body = unwrap_client(co_await response.bytes());
+        const auto view = body.text();
         std::optional retained(std::move(body));
         EXPECT_TRUE(body.empty());
-        EXPECT_EQ(retained->text(), "bytes");
+        EXPECT_EQ(view.data(), retained->text().data());
+        EXPECT_EQ(view, payload);
         auto blocked = unwrap_client(co_await client.ref().get("/blocked").send());
         bool exceeded = false;
         try {
@@ -2799,8 +2804,15 @@ TEST(Ruvia, client_moved_body_keeps_its_budget_until_the_owner_is_destroyed) {
         }
         EXPECT_TRUE(exceeded);
         retained.reset();
-        const auto collected = unwrap_client(co_await blocked.bytes());
-        EXPECT_EQ(collected.text(), "bytes");
+        // The failed collection must leave both streaming and collection
+        // available, without returning the consumed prefix a second time.
+        const auto prefix = unwrap_client(co_await blocked.body().read_text()).value();
+        const auto remaining = std::string_view(payload).substr(prefix.size());
+        EXPECT_EQ(prefix, std::string_view(payload).substr(0, prefix.size()));
+        auto collected = unwrap_client(co_await blocked.bytes(remaining.size()));
+        const auto suffix = std::move(collected).take_bytes();
+        EXPECT_TRUE(std::ranges::equal(suffix, std::as_bytes(std::span(remaining))));
+        EXPECT_TRUE(unwrap_client(blocked.body().verify_complete()));
         co_await client.shutdown();
         co_await server.wait();
     };

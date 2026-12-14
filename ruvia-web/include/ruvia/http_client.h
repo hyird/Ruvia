@@ -17,6 +17,7 @@
 #include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http2_push.h"
@@ -131,11 +132,11 @@ public:
         return size() == 0;
     }
     [[nodiscard]] std::span<const std::byte> bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::as_bytes(std::span<const char>(data_.get(), size()));
+        return {data_.data(), size()};
     }
     std::span<const std::byte> bytes() const&& = delete;
     [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {data_.get(), size()};
+        return as_chars(bytes());
     }
     std::string_view text() const&& = delete;
     [[nodiscard]] std::vector<std::byte> take_bytes() &&;
@@ -150,11 +151,13 @@ public:
 private:
     friend class detail::http_client_response_state;
 
-    http_client_response_bytes(std::span<const char> buffered, std::span<const char> pending, detail::http_client_result_budget_lease&& lease_value);
+    http_client_response_bytes(std::vector<std::byte>&& bytes_value, detail::http_client_result_budget_lease&& lease_value) noexcept :
+        lease_(std::move(lease_value)),
+        data_(std::move(bytes_value)) {}
     http_client_response_bytes() noexcept = default;
 
     detail::http_client_result_budget_lease lease_;
-    std::unique_ptr<char[]> data_{};
+    std::vector<std::byte> data_;
 };
 
 // The decoded model and its reservation for the collected JSON body travel

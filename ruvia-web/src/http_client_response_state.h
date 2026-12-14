@@ -864,22 +864,22 @@ struct http_client_exchange_control_state final {
     bool informational_stop_requested_{false};
 };
 
-// Dual-representation response body buffer: uses std::string by default for
-// SSO and borrowed-slice appends, and adopts owned std::vector<std::byte>
-// payloads from HTTP/3 DATA events without copying bytes.
+// Short fragments stay in the empty string's inline capacity. Once they
+// spill, all protocols use the same byte vector as owned DATA and bytes().
 class http_client_body_buffer final {
-public:
-    http_client_body_buffer() noexcept = default;
+    using byte_storage = std::vector<std::byte>;
 
-    [[nodiscard]] bool holds_vector() const noexcept {
-        return std::holds_alternative<std::vector<std::byte>>(storage_);
+public:
+    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        if (const auto* text = std::get_if<std::string>(&storage_)) {
+            return *text;
+        }
+        return as_chars(std::get<byte_storage>(storage_));
     }
+    std::string_view view() const&& = delete;
 
     [[nodiscard]] std::size_t size() const noexcept {
-        if (const auto* text = std::get_if<std::string>(&storage_)) {
-            return text->size();
-        }
-        return std::get<std::vector<std::byte>>(storage_).size();
+        return view().size();
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -890,78 +890,55 @@ public:
         if (const auto* text = std::get_if<std::string>(&storage_)) {
             return text->capacity();
         }
-        return std::get<std::vector<std::byte>>(storage_).capacity();
-    }
-
-    [[nodiscard]] std::size_t max_size() const noexcept {
-        if (const auto* text = std::get_if<std::string>(&storage_)) {
-            return text->max_size();
-        }
-        return std::get<std::vector<std::byte>>(storage_).max_size();
+        return std::get<byte_storage>(storage_).capacity();
     }
 
     [[nodiscard]] std::size_t heap_bytes() const noexcept {
-        if (const auto* text = std::get_if<std::string>(&storage_)) {
-            static const std::size_t sso_capacity = std::string{}.capacity();
-            return text->capacity() > sso_capacity ? text->capacity() : 0;
-        }
-        return std::get<std::vector<std::byte>>(storage_).capacity();
+        const auto* bytes = std::get_if<byte_storage>(&storage_);
+        return bytes ? bytes->capacity() : 0;
     }
 
-    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (const auto* text = std::get_if<std::string>(&storage_)) {
-            return *text;
-        }
-        return as_chars(byte_view(std::get<std::vector<std::byte>>(storage_)));
-    }
-    std::string_view view() const&& = delete;
-
-    void adopt(std::vector<std::byte>&& bytes) noexcept {
-        storage_.emplace<std::vector<std::byte>>(std::move(bytes));
+    void adopt(byte_storage&& bytes) noexcept {
+        storage_.emplace<byte_storage>(std::move(bytes));
     }
 
     void reserve(std::size_t target) {
-        if (auto* text = std::get_if<std::string>(&storage_)) {
-            text->reserve(target);
+        if (auto* bytes = std::get_if<byte_storage>(&storage_)) {
+            bytes->reserve(target);
             return;
         }
-        std::get<std::vector<std::byte>>(storage_).reserve(target);
+        const auto prefix = as_bytes(view());
+        byte_storage bytes;
+        bytes.reserve(target);
+        bytes.insert(bytes.end(), prefix.begin(), prefix.end());
+        adopt(std::move(bytes));
     }
 
-    void append(std::string_view bytes_value) {
-        if (bytes_value.empty()) {
-            return;
-        }
+    // The response has already reserved room and charged its capacity.
+    void append(std::string_view chunk) {
         if (auto* text = std::get_if<std::string>(&storage_)) {
-            text->append(bytes_value);
+            text->append(chunk);
             return;
         }
-        auto& vec = std::get<std::vector<std::byte>>(storage_);
-        const auto raw = as_bytes(bytes_value);
-        vec.insert(vec.end(), raw.begin(), raw.end());
+        auto& bytes = std::get<byte_storage>(storage_);
+        const auto raw = as_bytes(chunk);
+        bytes.insert(bytes.end(), raw.begin(), raw.end());
     }
 
     void erase_prefix(std::size_t count) noexcept {
-        if (count == 0) {
-            return;
-        }
         if (auto* text = std::get_if<std::string>(&storage_)) {
             text->erase(0, count);
             return;
         }
-        auto& vec = std::get<std::vector<std::byte>>(storage_);
-        vec.erase(vec.begin(), vec.begin() + static_cast<std::ptrdiff_t>(count));
+        auto& bytes = std::get<byte_storage>(storage_);
+        bytes.erase(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(count));
     }
 
     void clear_retaining_small(std::size_t retained_bytes) noexcept {
-        if (auto* text = std::get_if<std::string>(&storage_)) {
-            http_clear_string_retaining_small(*text, retained_bytes);
-            return;
-        }
-        auto& vec = std::get<std::vector<std::byte>>(storage_);
-        vec.clear();
-        if (vec.capacity() > retained_bytes) {
-            storage_.emplace<std::string>();
+        if (auto* bytes = std::get_if<byte_storage>(&storage_); bytes && bytes->capacity() <= retained_bytes) {
+            bytes->clear();
+        } else {
+            discard();
         }
     }
 
@@ -969,18 +946,29 @@ public:
         storage_.emplace<std::string>();
     }
 
-    [[nodiscard]] std::string take_string_from(std::size_t offset = 0) {
-        if (auto* text = std::get_if<std::string>(&storage_)) {
-            std::string result;
-            result.swap(*text);
-            if (offset != 0) {
-                result.erase(0, offset);
+    [[nodiscard]] std::string take_string_from(std::size_t offset) {
+        std::string result(view().substr(offset));
+        discard();
+        return result;
+    }
+
+    [[nodiscard]] byte_storage collect(std::string_view prefix, std::size_t offset) && {
+        const auto tail = as_bytes(view().substr(offset));
+        // The retained lease covers only unread bytes, never a consumed
+        // prefix or unused growth capacity from the in-flight reservation.
+        if (prefix.empty()) {
+            if (auto* bytes = std::get_if<byte_storage>(&storage_); bytes && bytes->capacity() == tail.size()) {
+                return std::move(*bytes);
             }
-            return result;
+            return {tail.begin(), tail.end()};
         }
-        const std::string_view slice = view().substr(offset);
-        std::string result(slice);
-        storage_.emplace<std::string>();
+        const auto first = as_bytes(prefix);
+        byte_storage result;
+        result.reserve(first.size() + tail.size());
+        result.insert(result.end(), first.begin(), first.end());
+        if (!tail.empty()) {
+            result.insert(result.end(), tail.begin(), tail.end());
+        }
         return result;
     }
 
@@ -989,7 +977,7 @@ public:
     }
 
 private:
-    std::variant<std::string, std::vector<std::byte>> storage_{std::in_place_type<std::string>};
+    std::variant<std::string, byte_storage> storage_;
 };
 
 struct http_client_forwarded_response final {
@@ -1109,45 +1097,39 @@ public:
         body_reservation_.shrink_to(saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
     }
 
-    void append_in_flight_body(std::string_view bytes_value) {
-        if (bytes_value.empty()) {
+    void append_in_flight_body(std::string_view chunk) {
+        if (chunk.empty()) {
             return;
         }
-        if (bytes_value.size() > pending_.max_size() - pending_.size()) {
-            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+        if (pending_offset_ != 0 && chunk.size() > pending_.capacity() - pending_.size()) {
+            pending_.erase_prefix(std::exchange(pending_offset_, 0));
         }
-        const auto needed = pending_.size() + bytes_value.size();
-        if (needed > pending_.capacity()) {
-            const auto doubled = pending_.capacity() > pending_.max_size() / 2 ? pending_.max_size() : pending_.capacity() * 2;
-            const auto target = (std::max)(needed, doubled);
-            static const std::size_t sso_capacity = std::string{}.capacity();
-            const auto buffered_heap = buffered_.heap_bytes();
-            const auto next_pending_heap = pending_.holds_vector() ? target : (target > sso_capacity ? target : std::size_t{0});
-            if (next_pending_heap > (std::numeric_limits<std::size_t>::max)() - buffered_heap) {
+        const auto capacity = pending_.capacity();
+        const auto size = pending_.size();
+        if (chunk.size() > capacity - size) {
+            constexpr auto max_size = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+            if (chunk.size() > max_size - size) {
                 throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
             }
-            body_reservation_.resize_to(buffered_heap + next_pending_heap);
+            const auto needed = size + chunk.size();
+            auto target = (std::max)(needed, (std::min)(max_size, saturating_mul(pending_.heap_bytes(), 2)));
+            // A declared length may cap geometric growth, never trigger it.
+            if (!content_decoder_ && content_length_ && *content_length_ >= needed && *content_length_ < target) {
+                target = static_cast<std::size_t>(*content_length_);
+            }
+            const auto buffered_heap = buffered_.heap_bytes();
+            body_reservation_.resize_to(saturating_add(buffered_heap, target));
             try {
                 pending_.reserve(target);
             } catch (...) {
                 shrink_body_in_flight();
                 throw;
             }
+            if (pending_.heap_bytes() != target) {
+                body_reservation_.resize_to(saturating_add(buffered_heap, pending_.heap_bytes()));
+            }
         }
-        pending_.append(bytes_value);
-        body_reservation_.resize_to(saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
-    }
-
-    void adopt_in_flight_body(std::vector<std::byte>&& owned) {
-        if (owned.empty()) {
-            return;
-        }
-        const auto buffered_heap = buffered_.heap_bytes();
-        if (owned.capacity() > (std::numeric_limits<std::size_t>::max)() - buffered_heap) {
-            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
-        }
-        body_reservation_.resize_to(buffered_heap + owned.capacity());
-        pending_.adopt(std::move(owned));
+        pending_.append(chunk);
     }
 
     void set_headers(http_field_block&& fields) {
@@ -1175,6 +1157,7 @@ public:
 #ifdef RUVIA_ENABLE_HTTP3
     void note_alt_svc_request_start() noexcept;
 #endif
+    void recycle_body_buffer(http_client_body_buffer& buffer) noexcept;
     void release_consumed_body_prefix();
     [[nodiscard]] std::string_view buffered_body() const noexcept;
     void promote_pending_body(std::optional<std::size_t> collection_limit = std::nullopt);
@@ -1205,44 +1188,38 @@ public:
     [[nodiscard]] bool awaiting_body_delivery() const noexcept {
         return !receive_complete() && buffered_body().size() == offset_ && pending_offset_ == pending_.size() && !has_pending_decoder_work();
     }
-    [[nodiscard]] bool append_received_body(std::string_view bytes_value, std::size_t max_response_bytes) {
-        if (pending_offset_ != 0) {
-            pending_.erase_prefix(std::exchange(pending_offset_, 0));
-        }
+    [[nodiscard]] bool admit_body_bytes(std::size_t count, std::size_t max_response_bytes) {
         if (collecting_wire_body()) {
-            const auto retained = buffered_.size() - offset_ + pending_.size();
-            if (bytes_value.size() > max_response_bytes - (std::min)(retained, max_response_bytes)) {
+            const auto retained = buffered_.size() - offset_ + unread_pending_bytes();
+            if (count > max_response_bytes - (std::min)(retained, max_response_bytes)) {
                 discard_response_body();
                 return false;
             }
         }
-        append_in_flight_body(bytes_value);
+        return true;
+    }
+    [[nodiscard]] bool append_received_body(std::string_view chunk, std::size_t max_response_bytes) {
+        if (!admit_body_bytes(chunk.size(), max_response_bytes)) {
+            return false;
+        }
+        append_in_flight_body(chunk);
         body_signal_.notify();
         return true;
     }
     [[nodiscard]] bool append_received_data_event(http_stream_data_event& event, std::size_t max_response_bytes) {
-        if (!event.owns_bytes()) {
-            return append_received_body(event.text(), max_response_bytes);
-        }
-        if (pending_offset_ != 0) {
-            pending_.erase_prefix(std::exchange(pending_offset_, 0));
-        }
-        const auto incoming_size = event.bytes().size();
-        if (collecting_wire_body()) {
-            const auto retained = buffered_.size() - offset_ + pending_.size();
-            if (incoming_size > max_response_bytes - (std::min)(retained, max_response_bytes)) {
-                discard_response_body();
-                return false;
-            }
-        }
-        if (incoming_size == 0) {
+        const auto incoming = event.bytes();
+        if (incoming.empty()) {
             return true;
         }
-        if (pending_.empty()) {
-            adopt_in_flight_body(std::move(event).take_bytes());
-        } else {
-            append_in_flight_body(event.text());
+        if (!event.owns_bytes() || !pending_.empty()) {
+            return append_received_body(as_chars(incoming), max_response_bytes);
         }
+        if (!admit_body_bytes(incoming.size(), max_response_bytes)) {
+            return false;
+        }
+        auto owned = std::move(event).take_bytes();
+        body_reservation_.resize_to(saturating_add(buffered_.heap_bytes(), owned.capacity()));
+        pending_.adopt(std::move(owned));
         body_signal_.notify();
         return true;
     }

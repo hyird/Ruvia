@@ -1720,13 +1720,15 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
     for (;;) {
         state.release_consumed_body_prefix();
         if (state.offset_ < state.buffered_.size()) {
-            http_tunnel_input result{state.buffered_.take_string_from(std::exchange(state.offset_, 0)), false};
+            http_tunnel_input result{state.buffered_.take_string_from(state.offset_), false};
+            state.offset_ = 0;
             state.shrink_body_in_flight();
             state.notify_producer_space();
             co_return result;
         }
         if (state.pending_offset_ < state.pending_.size()) {
-            http_tunnel_input result{state.pending_.take_string_from(std::exchange(state.pending_offset_, 0)), false};
+            http_tunnel_input result{state.pending_.take_string_from(state.pending_offset_), false};
+            state.pending_offset_ = 0;
             state.shrink_body_in_flight();
             release_response_data(state);
             co_return result;
