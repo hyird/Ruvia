@@ -271,8 +271,8 @@ private:
     void consume_http2_data(http_stream_data_event& event);
     void finish_http2_message(http_stream_id stream_id, http_stream_message_end_event& end);
     [[nodiscard]] task<bool> send_http2_request_data(http2_stream& stream, std::string_view bytes, http_stream_end end_stream, const http_client_output_queue* upload = nullptr);
-    [[nodiscard]] task<bool> finish_http2_upload(const http_client_request_storage& request, http2_stream& stream, const http_client_output_queue& upload);
-    [[nodiscard]] task<void> stream_http2_upload(const http_client_request_storage& request, http2_stream& stream, http_client_output_queue& upload);
+    [[nodiscard]] task<bool> finish_http2_upload(http2_stream& stream, const http_client_output_queue& output);
+    [[nodiscard]] task<void> stream_http2_upload(http2_stream& stream, http_client_output_queue& output);
     // The one wait for a previous HTTP/2 generation to retire: its session and
     // every stream that borrows its transport.
     [[nodiscard]] task<void> wait_for_http2_session_stop(const operation_deadline& timeout, stop_token stop_token_value, http_client_response_state& response);

@@ -26,9 +26,7 @@
 namespace ruvia::detail {
 
 class http_client_pool;
-class http_client_tunnel_state;
 class http_client_upload_state;
-class http_client_output_queue;
 struct http_client_config_storage;
 
 // A builder either owns the entire batch in input order or keeps its old fields.
@@ -82,11 +80,6 @@ struct http_client_websocket_handshake final {
     websocket_compression compression_{};
 };
 
-// A buffered request body as request content: borrowed bytes, or none.
-[[nodiscard]] inline http_request_content_plan buffered_http_client_content(bool has_body, std::string_view body) noexcept {
-    return has_body ? http_request_content_plan::bytes(body) : http_request_content_plan::none();
-}
-
 class http_client_request_storage final {
 public:
     http_client_request_storage(std::string method, std::string target, std::vector<http_header> headers) noexcept;
@@ -117,22 +110,17 @@ public:
     [[nodiscard]] http_client_websocket_handshake* websocket() const noexcept {
         return websocket_.get();
     }
-    void bind_tunnel(http_client_tunnel_state& tunnel) noexcept {
-        tunnel_ = &tunnel;
-    }
-    [[nodiscard]] http_client_tunnel_state* tunnel() const noexcept {
-        return tunnel_;
-    }
-    [[nodiscard]] http_client_output_queue* output() const noexcept;
     [[nodiscard]] bool is_tunnel() const noexcept {
-        return is_tunnel_;
+        return mode_ != request_mode::regular;
+    }
+    [[nodiscard]] bool is_connect() const noexcept {
+        return mode_ == request_mode::connect;
     }
     void set_upgrade() noexcept {
-        is_upgrade_ = true;
-        is_tunnel_ = true;
+        mode_ = request_mode::upgrade;
     }
     [[nodiscard]] bool is_upgrade() const noexcept {
-        return is_upgrade_;
+        return mode_ == request_mode::upgrade;
     }
     [[nodiscard]] std::string_view tunnel_authority() const& noexcept {
         return tunnel_authority_;
@@ -142,12 +130,6 @@ public:
         return tunnel_protocol_;
     }
     std::string_view tunnel_protocol() const&& = delete;
-    void bind_upload(http_client_upload_state& upload) noexcept {
-        upload_ = &upload;
-    }
-    [[nodiscard]] http_client_upload_state* upload() const noexcept {
-        return upload_;
-    }
     [[nodiscard]] std::string_view method() const& noexcept {
         return method_;
     }
@@ -170,11 +152,6 @@ public:
     [[nodiscard]] bool has_body() const noexcept {
         return !std::holds_alternative<std::monostate>(body_);
     }
-    // The one request content mapping every protocol consumes: an upload
-    // streams, a buffered body is borrowed bytes, otherwise none.
-    [[nodiscard]] http_request_content_plan content() const& noexcept;
-    http_request_content_plan content() const&& = delete;
-    [[nodiscard]] http_client_request_expectation expectation() const noexcept;
     [[nodiscard]] const std::vector<http_header>& headers() const noexcept {
         return headers_;
     }
@@ -203,10 +180,10 @@ private:
     std::string tunnel_protocol_;
     std::shared_ptr<http_client_websocket_handshake> websocket_;
     stop_token host_stop_;
-    bool is_tunnel_{};
-    bool is_upgrade_{false};
-    http_client_tunnel_state* tunnel_{};
-    http_client_upload_state* upload_{};
+    enum class request_mode { regular,
+        connect,
+        upgrade };
+    request_mode mode_{request_mode::regular};
     // The normalized authority override that route() views.
     std::string route_authority_;
     std::optional<http_client_route> route_;
@@ -229,7 +206,7 @@ public:
     explicit client_request_policy(const http_client_config_storage& config);
     // The complete view borrows the request, policy text, scratch and any
     // automatic Alt-Used value; keep these alive through serialization.
-    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
+    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, const http_client_upload_state* upload, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
     // Stored and configured cookies belong to the fixed origin: false for a
     // request whose authority override or tunnel authority names another
     // host or port. Requires a resolved request route.

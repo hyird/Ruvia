@@ -234,11 +234,8 @@ void http_client_response_state::require_owner_worker(const char* message) const
 }
 
 void http_client_response_state::detach_transport_bindings() noexcept {
-    if (tunnel_) {
-        tunnel_->output_.stop();
-    }
-    if (upload_) {
-        upload_->output_.stop();
+    if (auto* queue = output()) {
+        queue->stop();
     }
     data_credit_.reset();
     connection_index_ = 0;
@@ -498,9 +495,9 @@ void http_client_response_state::retain_informational(http_client_response_head&
     informational_.push_back(std::move(head));
     informational_budget_ = budget;
     informational_heap_ = heap;
-    if (upload_ && request_content_signal == http_client_request_content_signal::continue_) {
-        upload_->content_released_ = true;
-        upload_->output_.notify_chunk();
+    if (auto* value = upload(); value && request_content_signal == http_client_request_content_signal::continue_) {
+        value->content_released_ = true;
+        value->output_.notify_chunk();
     }
 }
 
@@ -519,13 +516,13 @@ void http_client_response_state::note_alt_svc_request_start() noexcept {
 
 void publish_http_client_final_head(http_client_response_state& state_value, client_request_policy& policy, const http_client_final_head& head, bool notify_head) {
     const auto status = head.status_.status();
-    if (state_value.upload_ && !state_value.upload_->output_.ended_) {
-        const bool rewrite_upload_redirect = state_value.upload_->redirect_request_ != nullptr && (status == http_status::see_other || ((status == http_status::moved_permanently || status == http_status::found) && state_value.request_method_ == http_known_method::post));
+    if (auto* upload = state_value.upload(); upload && !upload->output_.ended_) {
+        const bool rewrite_upload_redirect = upload->redirect_request_ != nullptr && (status == http_status::see_other || ((status == http_status::moved_permanently || status == http_status::found) && state_value.request_method_ == http_known_method::post));
         if (head.request_content_signal_ == http_client_request_content_signal::exchange_complete || rewrite_upload_redirect) {
             if (rewrite_upload_redirect) {
-                state_value.upload_->abandoned_ = true;
+                upload->abandoned_ = true;
             }
-            state_value.upload_->output_.stop();
+            upload->output_.stop();
         }
     }
     state_value.status_ = head.status_;
@@ -549,7 +546,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         state_value.pool_->observe_alt_svc(*state_value.route_, state_value.headers_, state_value.alt_svc_request_time_);
     }
 #endif
-    auto* const tunnel = state_value.tunnel_ ? &*state_value.tunnel_ : nullptr;
+    auto* const tunnel = state_value.tunnel();
     if (tunnel != nullptr) {
         if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(state_value.protocol_version_, status, state_value.headers_).has_value()) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");

@@ -13,10 +13,12 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
@@ -41,6 +43,7 @@
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -285,7 +288,7 @@ inline std::uint64_t next_nonzero_id(std::uint64_t& value) noexcept {
 // protocol cursor commits it. Terminal wakeups never free a pending SSL span.
 class http_client_output_queue final {
 public:
-    http_client_output_queue(const worker_ref& worker_value) :
+    explicit http_client_output_queue(const worker_ref& worker_value) :
         chunk_signal_(worker_value),
         space_(worker_value),
         output_scope_(worker_value) {}
@@ -295,6 +298,38 @@ public:
             wake_(wake_target_);
         }
     }
+    [[nodiscard]] bool chunk_ready() const noexcept {
+        return !std::holds_alternative<std::monostate>(chunk_);
+    }
+    void publish_chunk(outbound_bytes&& bytes) {
+        require_space();
+        chunk_.emplace<outbound_bytes>(std::move(bytes));
+        notify_chunk();
+    }
+
+    // A relay or WebSocket writer must keep its source alive even after stop()
+    // until the wire driver releases its last borrow.
+    class borrowed_chunk final {
+    public:
+        borrowed_chunk(http_client_output_queue& output, std::string_view bytes) :
+            output_(output) {
+            output_.require_space();
+            output_.chunk_.emplace<std::string_view>(bytes);
+            output_.notify_chunk();
+        }
+        borrowed_chunk(const borrowed_chunk&) = delete;
+        borrowed_chunk& operator=(const borrowed_chunk&) = delete;
+        ~borrowed_chunk() {
+            output_.chunk_.emplace<std::monostate>();
+        }
+        [[nodiscard]] bool pending() const noexcept {
+            return output_.chunk_ready() && (!output_.stopped_ || output_.chunk_in_flight_);
+        }
+
+    private:
+        http_client_output_queue& output_;
+    };
+
     // Drivers may suspend with this view in a socket write or a flow-control
     // wait. Stopping the queue does not release that borrow.
     class chunk_lease final {
@@ -307,12 +342,15 @@ public:
         chunk_lease& operator=(const chunk_lease&) = delete;
         ~chunk_lease() {
             output_.chunk_in_flight_ = false;
-            if (output_.borrowed_chunk_ && output_.stopped_) {
+            if (output_.stopped_ && std::holds_alternative<std::string_view>(output_.chunk_)) {
                 output_.space_.notify();
             }
         }
         [[nodiscard]] std::string_view view() const noexcept {
-            return output_.borrowed_chunk_.value_or(std::string_view(output_.chunk_));
+            if (const auto* owned = std::get_if<outbound_bytes>(&output_.chunk_)) {
+                return owned->text();
+            }
+            return std::get<std::string_view>(output_.chunk_);
         }
 
     private:
@@ -320,13 +358,11 @@ public:
     };
 
     void acknowledge_chunk() noexcept {
-        chunk_ready_ = false;
-        http_clear_string_retaining_small(chunk_, http_body_buffer_bytes);
+        chunk_.emplace<std::monostate>();
         space_.notify();
     }
     void finish() noexcept {
         ended_ = true;
-        std::string(chunk_.get_allocator()).swap(chunk_);
         space_.notify();
     }
     void stop() noexcept {
@@ -344,16 +380,24 @@ public:
     void (*wake_)(void*) noexcept {};
     worker_signal chunk_signal_;
     worker_signal space_;
-    std::string chunk_;
-    std::optional<std::string_view> borrowed_chunk_;
     stop_source* relay_stop_{};
-    bool chunk_in_flight_{};
-    bool chunk_ready_{};
     bool end_requested_{};
     bool completion_pending_{};
     bool ended_{};
     bool stopped_{};
     bool operation_active_{};
+
+private:
+    void require_space() const {
+        if (chunk_ready()) {
+            throw std::logic_error("HTTP client output queue still owns a chunk");
+        }
+    }
+
+    std::variant<std::monostate, outbound_bytes, std::string_view> chunk_;
+    bool chunk_in_flight_{};
+
+public:
     operation_scope output_scope_;
 };
 
@@ -417,7 +461,7 @@ private:
     //   pins the response state for its whole duration.
     static task<std::optional<std::span<const std::byte>>> read(void* target, operation_options operation);
     static task<std::optional<std::span<const std::byte>>> read_pinned(http_client_response pin, operation_options operation);
-    static task<void> write(void* target, std::string&& bytes, operation_options operation);
+    static task<void> write(void* target, outbound_bytes&& bytes, operation_options operation);
     static task<void> finish(void* target, operation_options operation);
     static void abort(void* target, bool malformed) noexcept;
 #ifdef RUVIA_ENABLE_HTTP3
@@ -431,12 +475,13 @@ public:
     http_client_upload_state(const worker_ref& worker_value, http_client_upload_config config) :
         output_(worker_value),
         config_(config),
+        content_released_(config.expectation_ == http_client_request_expectation::none),
         response_(worker_value) {}
     http_client_upload_state(worker_ref&&, http_client_upload_config) = delete;
     http_client_upload_state(const worker_ref&&, http_client_upload_config) = delete;
     http_client_output_queue output_;
     http_client_upload_config config_;
-    std::vector<http_header> trailers_;
+    http_field_block trailers_;
     // The caller stopped sending through abandon(); the response stays valid.
     bool abandoned_{};
     // Upload-only failures belong to the writer, not to an otherwise valid
@@ -532,55 +577,6 @@ struct http_client_stream_timer final {
     void schedule_with_retry(const worker_ref&, timeout_source_type&&, expired_type, error_type) = delete;
 };
 
-template <typename wake_fn_type, typename stop_predicate_type, typename release_fn_type, typename send_chunk_fn_type, typename finish_fn_type>
-[[nodiscard]] task<void> run_multiplexed_client_upload(const worker_ref& worker, const http_client_request_storage& request, http_client_output_queue& upload, worker_signal& stream_signal, wake_fn_type wake_fn, stop_predicate_type stop_predicate, release_fn_type release_content, send_chunk_fn_type send_chunk, finish_fn_type finish_upload) {
-    upload.wake_target_ = &wake_fn;
-    upload.wake_ = [](void* target) noexcept {
-        (*static_cast<std::remove_reference_t<wake_fn_type>*>(target))();
-    };
-    struct upload_wake_guard final {
-        http_client_output_queue& upload_;
-        ~upload_wake_guard() {
-            upload_.wake_ = nullptr;
-            upload_.wake_target_ = nullptr;
-        }
-    } wake_guard{upload};
-    worker_timer_registration continue_timer;
-    if (request.upload() != nullptr && !request.upload()->content_released_) {
-        (void)continue_timer.schedule(worker, deadline_after(request.upload()->config_.continue_timeout_.value()), [&upload, policy = request.upload()](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired && !upload.stopped_) {
-                policy->content_released_ = true;
-                upload.notify_chunk();
-            }
-        });
-    }
-    while (!upload.ended_ && !upload.stopped_ && !stop_predicate()) {
-        if (request.is_tunnel() ? !request.tunnel()->accepted_ : !request.upload()->content_released_) {
-            co_await stream_signal.wait();
-            continue;
-        }
-        continue_timer.cancel();
-        if (!release_content()) {
-            break;
-        }
-        if (upload.chunk_ready_) {
-            const http_client_output_queue::chunk_lease chunk(upload);
-            if (co_await send_chunk(chunk.view())) {
-                upload.acknowledge_chunk();
-            }
-        } else if (upload.end_requested_) {
-            if (!(co_await finish_upload())) {
-                break;
-            }
-            if (!stop_predicate() && !upload.stopped_ && !upload.ended_) {
-                upload.finish();
-            }
-        } else {
-            co_await stream_signal.wait();
-        }
-    }
-}
-
 class http_client_content_decoder;
 
 enum class http_client_response_transport : std::uint8_t {
@@ -604,6 +600,11 @@ struct http_client_response_output final {
 // Address-stable response storage. Network stream registration and connection
 // leases are added here rather than to the movable public response wrapper.
 class http_client_response_state final {
+    // The pool selects at most one output mode before publishing the exchange.
+    // It never changes while drivers or cold operations borrow this storage.
+    friend class http_client_pool;
+    std::variant<std::monostate, http_client_tunnel_state, http_client_upload_state> output_state_;
+
 public:
     explicit http_client_response_state(http_client_response_memory_domain& memory_domain);
     ~http_client_response_state();
@@ -801,14 +802,33 @@ public:
 
     void retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal);
 
+    [[nodiscard]] http_client_upload_state* upload() noexcept {
+        return std::get_if<http_client_upload_state>(&output_state_);
+    }
+    [[nodiscard]] http_client_tunnel_state* tunnel() noexcept {
+        return std::get_if<http_client_tunnel_state>(&output_state_);
+    }
+    [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept {
+        auto* value = tunnel();
+        return value && value->accepted_ ? value : nullptr;
+    }
+    [[nodiscard]] bool has_output() const noexcept {
+        return !std::holds_alternative<std::monostate>(output_state_);
+    }
     [[nodiscard]] http_client_output_queue* output() noexcept {
-        return tunnel_ ? &tunnel_->output_ : (upload_ ? &upload_->output_ : nullptr);
+        if (auto* value = tunnel()) {
+            return &value->output_;
+        }
+        auto* value = upload();
+        return value ? &value->output_ : nullptr;
+    }
+    [[nodiscard]] bool tunnel_receive_ended() const noexcept {
+        const auto* value = std::get_if<http_client_tunnel_state>(&output_state_);
+        return value && value->accepted_ && value->receive_ended_;
     }
     [[nodiscard]] bool receive_complete() const noexcept {
-        return complete_ || (tunnel_ && tunnel_->accepted_ && tunnel_->receive_ended_);
+        return complete_ || tunnel_receive_ended();
     }
-    std::optional<http_client_tunnel_state> tunnel_;
-    std::optional<http_client_upload_state> upload_;
     worker_signal head_signal_;
     worker_signal body_signal_;
     worker_signal space_signal_;
@@ -913,6 +933,61 @@ private:
 
     friend class http_client_response_memory_domain;
 };
+
+template <typename wake_fn_type, typename stop_predicate_type, typename release_fn_type, typename send_chunk_fn_type, typename finish_fn_type>
+[[nodiscard]] task<void> run_multiplexed_client_upload(http_client_response_state& response, worker_signal& stream_signal, wake_fn_type wake_fn, stop_predicate_type stop_predicate, release_fn_type release_content, send_chunk_fn_type send_chunk, finish_fn_type finish_upload) {
+    auto& output = *response.output();
+    output.wake_target_ = &wake_fn;
+    output.wake_ = [](void* target) noexcept {
+        (*static_cast<wake_fn_type*>(target))();
+    };
+    struct upload_wake_guard final {
+        http_client_output_queue& output_;
+        ~upload_wake_guard() {
+            output_.wake_ = nullptr;
+            output_.wake_target_ = nullptr;
+        }
+    } wake_guard{output};
+    auto* const upload = response.upload();
+    const bool& ready = upload ? upload->content_released_ : response.tunnel()->accepted_;
+    const auto stopped = [&output, &stop_predicate] {
+        return output.ended_ || output.stopped_ || stop_predicate();
+    };
+    // Continue and tunnel acceptance are one-way gates, not per-chunk checks.
+    if (!ready) {
+        worker_timer_registration continue_timer;
+        if (upload) {
+            (void)continue_timer.schedule(response.memory_domain().worker(), deadline_after(upload->config_.continue_timeout_.value()), [upload](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::expired && !upload->output_.stopped_) {
+                    upload->content_released_ = true;
+                    upload->output_.notify_chunk();
+                }
+            });
+        }
+        while (!ready && !stopped()) {
+            co_await stream_signal.wait();
+        }
+    }
+    if (stopped() || (upload && !release_content())) {
+        co_return;
+    }
+    do {
+        if (output.chunk_ready()) {
+            const http_client_output_queue::chunk_lease chunk(output);
+            if (!(co_await send_chunk(chunk.view()))) {
+                co_return;
+            }
+            output.acknowledge_chunk();
+        } else if (output.end_requested_) {
+            if (co_await finish_upload() && !stopped()) {
+                output.finish();
+            }
+            co_return;
+        } else {
+            co_await stream_signal.wait();
+        }
+    } while (!stopped());
+}
 
 // task_scope::spawn starts its child immediately. Yield before running user
 // code so informational callbacks cannot reenter the transport's event pump.

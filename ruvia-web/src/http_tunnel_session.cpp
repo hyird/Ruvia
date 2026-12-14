@@ -31,6 +31,7 @@
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -333,7 +334,7 @@ task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_t
     return owner_value.operations_.attach(owner_value.read_chunk(std::move(operation)));
 }
 
-task<void> http_tunnel_session_core::write_thunk(void* raw, std::string&& bytes_value, operation_options operation) {
+task<void> http_tunnel_session_core::write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.require_active();
     if (owner_value.ended_) {
@@ -406,14 +407,14 @@ task<std::optional<std::span<const std::byte>>> http_tunnel_session_core::read_c
     co_return std::nullopt;
 }
 
-task<void> http_tunnel_session_core::write_chunk(std::string bytes_value, operation_options operation) {
+task<void> http_tunnel_session_core::write_chunk(outbound_bytes bytes_value, operation_options operation) {
     auto lease = acquire_operation_lane(write_active_, tunnel_lane_in_progress);
     if (ended_) {
         throw std::logic_error("HTTP tunnel send direction has ended");
     }
     operation_interrupt interrupt(interrupts_, worker_, operation, this, &abort_thunk_default, "HTTP tunnel write");
     const write_activity activity(*this);
-    const auto error = co_await transport_.write_bytes(bytes_value, http_stream_end::keep_open);
+    const auto error = co_await transport_.write_bytes(bytes_value.text(), http_stream_end::keep_open);
     interrupt.throw_if_interrupted();
     if (error) {
         throw inbound_transport_error(error, "HTTP tunnel write");

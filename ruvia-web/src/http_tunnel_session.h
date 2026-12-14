@@ -33,6 +33,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
@@ -269,7 +270,7 @@ private:
     static void abort_thunk_default(void* raw) noexcept;
 
     [[nodiscard]] static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation);
-    [[nodiscard]] static task<void> write_thunk(void* raw, std::string&& bytes_value, operation_options operation);
+    [[nodiscard]] static task<void> write_thunk(void* raw, outbound_bytes&& bytes_value, operation_options operation);
     [[nodiscard]] static task<void> finish_thunk(void* raw, operation_options operation);
     static void abort_thunk(void* raw, bool malformed) noexcept;
     [[nodiscard]] static task<std::optional<http_tunnel_input>> read_datagram_thunk(void* raw, operation_options operation);
@@ -278,7 +279,7 @@ private:
     void require_active() const;
     [[nodiscard]] task<bool> read_some();
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation);
-    [[nodiscard]] task<void> write_chunk(std::string bytes_value, operation_options operation);
+    [[nodiscard]] task<void> write_chunk(outbound_bytes bytes_value, operation_options operation);
     [[nodiscard]] task<void> finish_output(operation_options operation);
     [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(operation_options operation);
     [[nodiscard]] task<bool> write_datagram(std::string_view bytes, operation_options operation);

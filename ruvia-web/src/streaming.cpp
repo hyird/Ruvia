@@ -27,6 +27,7 @@
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/middleware.h"
 #include "ruvia/operation_interrupt.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -153,8 +154,8 @@ task<stream_commit_result> sse_writer::commit(operation_options operation) & {
 
 task<void> response_stream_writer::write(outbound_bytes chunk, operation_options operation) & {
     require_output();
-    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [write = write_, chunk = std::move(chunk).take_text()](void* target) {
-        return write(target, chunk);
+    return operation_scope_.attach(run_response_stream_output({target_, output_active_, *interrupts_, *worker_, context_}, std::move(operation), "response stream write", [write = write_, chunk = std::move(chunk)](void* target) {
+        return write(target, chunk.text());
     }));
 }
 

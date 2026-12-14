@@ -138,7 +138,7 @@ void http_client_connection::retire_addresses() noexcept {
     if (http2_.running()) {
         http2_.mark_draining();
         for (auto* stream : http2_streams_) {
-            if (stream->state_->tunnel_) {
+            if (stream->state_->tunnel()) {
                 cancel_http2_stream(stream->request_id_, client_abort_reason::closing);
             }
         }
@@ -148,7 +148,7 @@ void http_client_connection::retire_addresses() noexcept {
         return;
     }
 #endif
-    if ((users_ == 0 && http1_operations_ == 0 && http1_response_ == nullptr) || (http1_response_ != nullptr && http1_response_->tunnel_)) {
+    if ((users_ == 0 && http1_operations_ == 0 && http1_response_ == nullptr) || (http1_response_ != nullptr && http1_response_->tunnel())) {
         close();
     }
 }

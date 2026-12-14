@@ -273,7 +273,7 @@ private:
     // validation, lanes and operation scope: the entries validate when called
     // and return cold operations.
     using read_type = task<std::optional<std::span<const std::byte>>> (*)(void*, operation_options);
-    using write_type = task<void> (*)(void*, std::string&&, operation_options);
+    using write_type = task<void> (*)(void*, outbound_bytes&&, operation_options);
     using finish_type = task<void> (*)(void*, operation_options);
     // malformed: the received tunnel data is malformed (RFC 9297 section 3.3).
     using abort_type = void (*)(void*, bool malformed) noexcept;

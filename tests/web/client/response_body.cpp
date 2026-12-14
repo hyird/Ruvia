@@ -2924,7 +2924,7 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_cont
             EXPECT_TRUE(too_large);
             std::string input{"abc"};
             auto first = exchange_value.body().write(input);
-            auto second = exchange_value.body().write("def");
+            auto second = exchange_value.body().write(std::vector<std::byte>{std::byte{'d'}, std::byte{0}, std::byte{0xff}});
             input.assign("xxx");
             std::string trailer_value{"retained"};
             if (mode == upload_peer::mode_type::chunked) {
@@ -3000,7 +3000,7 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_and_trailers_and_drives_cont
                 EXPECT_EQ(informational.back().status().value(), std::uint16_t{100});
             }
             co_await peer.wait();
-            EXPECT_EQ(peer.body_, "abcdef");
+            EXPECT_EQ(peer.body_, std::string("abcd\0\xff", 6));
             const auto received_trailer = peer.trailers_.field(trailer_name);
             if (mode == upload_peer::mode_type::chunked) {
                 const auto value = received_trailer.value_or("");

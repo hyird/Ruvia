@@ -22,6 +22,7 @@
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_scope.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -112,14 +113,14 @@ private:
         owner.entry_.touch();
         co_return owner.read_buffer_.bytes();
     }
-    static task<void> write_thunk(void* raw, std::string bytes, bool& write_active, const bool& send_ended, operation_options operation) {
+    static task<void> write_thunk(void* raw, outbound_bytes bytes, bool& write_active, const bool& send_ended, operation_options operation) {
         auto lease = acquire_operation_lane(write_active, lane_in_progress);
         if (send_ended) {
             throw std::logic_error("server connection send direction has ended");
         }
         auto& owner = *static_cast<server_connection_session*>(raw);
         operation_interrupt interrupt(owner.interrupts_, owner.worker_, operation, raw, &abort_thunk, "server connection write");
-        const auto error = co_await owner.transport_.write_bytes(bytes, http_stream_end::keep_open);
+        const auto error = co_await owner.transport_.write_bytes(bytes.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
             throw inbound_transport_error(error, "server connection write");
@@ -189,7 +190,7 @@ task<void> server_connection::write(outbound_bytes bytes, operation_options oper
     if (send_ended_) {
         throw std::logic_error("server connection send direction has ended");
     }
-    return operations_.attach(write_(target_, std::move(bytes).take_text(), write_active_, send_ended_, std::move(operation)));
+    return operations_.attach(write_(target_, std::move(bytes), write_active_, send_ended_, std::move(operation)));
 }
 
 task<void> server_connection::finish(operation_options operation) & {

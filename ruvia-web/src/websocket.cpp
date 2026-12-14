@@ -13,6 +13,7 @@
 
 #include "ruvia/byte_view.h"
 #include "ruvia/operation_interrupt.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/task_scope.h"
@@ -21,9 +22,9 @@
 #include "websocket_session.h"
 namespace {
 // The final fragment releases the data lane of its fragmented message.
-ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_session_core& core, ruvia::websocket_opcode opcode, std::string payload_value, bool& write_active, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, bool& fragmented_message_active) {
+ruvia::task<void> write_websocket_payload(ruvia::detail::websocket_session_core& core, ruvia::websocket_opcode opcode, ruvia::outbound_bytes payload_value, bool& write_active, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, bool& fragmented_message_active) {
     auto lease = ruvia::acquire_operation_lane(write_active, "concurrent websocket output operations are not supported");
-    co_await core.write(opcode, payload_value, compress, extent, std::move(operation));
+    co_await core.write(opcode, payload_value.text(), compress, extent, std::move(operation));
     if (extent == ruvia::detail::websocket_write_extent::final_fragment) {
         fragmented_message_active = false;
     }
@@ -252,7 +253,7 @@ task<void> detail::websocket_state::write(websocket_opcode opcode, outbound_byte
         throw std::logic_error("a fragmented websocket message is in progress");
     }
     operation = override_operation_options(defaults_, std::move(operation));
-    return operation_scope_.attach(write_websocket_payload(core_, opcode, std::move(payload_value).take_text(), write_active_, compress, extent, std::move(operation), fragmented_message_active_));
+    return operation_scope_.attach(write_websocket_payload(core_, opcode, std::move(payload_value), write_active_, compress, extent, std::move(operation), fragmented_message_active_));
 }
 
 websocket_message_writer detail::websocket_state::begin_text(websocket_send_options options) & {

@@ -1263,50 +1263,25 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             return std::nullopt;
         }
         auto remaining = input;
-        if constexpr (is_ruvia_string<field_type>) {
-            if (const auto literal = detail::try_consume_json_literal_string(remaining)) {
-                if (!budget.consume_owned_text(literal->size(), 1)) {
-                    return std::nullopt;
-                }
-                input = remaining;
-                return field_type(*literal);
-            }
-            std::string decoded;
-            bool started = false;
-            const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-                const bool first = !std::exchange(started, true);
-                return budget.consume_owned_text_chunk(chunk_bytes, 2, first);
-            });
-            if (!token.has_value()) {
+        if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
+            // The scanner creates scratch only after charging the first escape.
+            std::optional<std::string> decoded;
+            const auto token = parse_json_string_with_budget(remaining, nullptr, [&](std::size_t chunk_bytes) noexcept {
+                return budget.consume_owned_text_chunk(chunk_bytes, 2, !decoded);
+            }, &decoded);
+            if (!token || (!decoded && !budget.consume_owned_text(token->raw().size()))) {
                 return std::nullopt;
             }
-            if (token->encoding() == json_string_encoding::escaped) {
+            if constexpr (is_ruvia_string<field_type>) {
                 input = remaining;
-                field_type value;
-                value.assign(std::move(decoded));
+                return decoded ? std::make_optional<field_type>(std::move(*decoded)) : std::make_optional<field_type>(token->raw());
+            } else {
+                auto value = decode_model_binary(decoded ? std::string_view(*decoded) : token->raw(), bin_encoding);
+                if (value) {
+                    input = remaining;
+                }
                 return value;
             }
-            if (!budget.consume_owned_text(token->raw().size(), 1)) {
-                return std::nullopt;
-            }
-            input = remaining;
-            return field_type(token->raw());
-        } else if constexpr (is_ruvia_bytes<field_type>) {
-            std::string decoded;
-            bool started = false;
-            const auto token = parse_json_string(remaining, &decoded, [&](std::size_t chunk_bytes) noexcept {
-                const bool first = !std::exchange(started, true);
-                return budget.consume_owned_text_chunk(chunk_bytes, 2, first);
-            });
-            if (!token || (token->encoding() == json_string_encoding::literal && !budget.consume_owned_text(token->raw().size(), 1))) {
-                return std::nullopt;
-            }
-            auto value = decode_model_binary(json_string_text(*token, decoded), bin_encoding);
-            if (!value) {
-                return std::nullopt;
-            }
-            input = remaining;
-            return value;
         } else if constexpr (is_ruvia_uuid<field_type>) {
             const auto parsed = parse_json_string_as(remaining, budget, 2, [](std::string_view text) noexcept {
                 return uuid::try_parse(text);

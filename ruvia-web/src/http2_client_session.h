@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -183,7 +182,7 @@ public:
     // send_data(). Rejected when the stream no longer sends (std::logic_error),
     // the content is incomplete or a trailer is invalid (invalid_message).
     template <typename stop_type>
-    [[nodiscard]] task<http2_client_data_status> finish_request(http_stream_id stream_id, std::span<const http_header> trailers, stop_type stop) {
+    [[nodiscard]] task<http2_client_data_status> finish_request(http_stream_id stream_id, const http_field_block& trailers, stop_type stop) {
         const auto generation = generation_;
         for (;;) {
             if (ended(generation) || stop()) {
@@ -233,7 +232,7 @@ private:
     static constexpr std::size_t write_batch_bytes = 4 * http2_default_max_frame_size + 4096;
 
     [[nodiscard]] bool ended(std::uint64_t generation) const noexcept;
-    [[nodiscard]] http_finish_status submit_request_finish(http_stream_id stream_id, std::span<const http_header> trailers);
+    [[nodiscard]] http_finish_status submit_request_finish(http_stream_id stream_id, const http_field_block& trailers);
 
     // WINDOW_UPDATE and SETTINGS can unblock a send without a stream event.
     template <typename stop_type>

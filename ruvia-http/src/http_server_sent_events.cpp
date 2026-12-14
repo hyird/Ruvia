@@ -1,6 +1,7 @@
 #include "ruvia/http_server_sent_events.h"
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,49 +21,56 @@
 namespace ruvia {
 namespace {
 
-void validate_sse_line_value(std::string_view value, bool is_id) {
+enum class sse_field {
+    event,
+    id,
+    data,
+};
+
+struct sse_field_size final {
+    std::size_t lines_;
+    std::size_t content_bytes_;
+    std::size_t first_break_{std::string_view::npos};
+};
+
+// CR, LF and CRLF separate data lines but are not part of their values.
+sse_field_size validate_sse_field(std::string_view value, sse_field field) {
+    sse_field_size size{1, value.size()};
     for (std::size_t index = 0; index < value.size();) {
         const auto byte = static_cast<unsigned char>(value[index]);
         if (byte == '\r' || byte == '\n') {
-            throw std::invalid_argument("SSE event and id must not contain CR or LF");
-        }
-        if (is_id && byte == '\0') {
-            throw std::invalid_argument("SSE id must not contain a NUL character");
-        }
-        if (byte < 0x80) {
-            ++index;
-            continue;
-        }
-        const auto sequence = scan_utf8_sequence(value, index);
-        if (!sequence.well_formed_) {
-            throw std::invalid_argument("SSE fields must be valid UTF-8");
-        }
-        index += sequence.length_;
-    }
-}
-
-struct sse_data_size final {
-    std::size_t lines_;
-    std::size_t content_bytes_;
-};
-
-// Validate UTF-8 and measure SSE data lines in one pass. CR, LF and CRLF
-// separate lines but are not copied into the field values.
-[[nodiscard]] sse_data_size validate_and_measure_sse_data(std::string_view data) {
-    sse_data_size size{1, data.size()};
-    for (std::size_t index = 0; index < data.size();) {
-        const auto byte = static_cast<unsigned char>(data[index]);
-        if (byte == '\r' || byte == '\n') {
+            if (field != sse_field::data) {
+                throw std::invalid_argument("SSE event and id must not contain CR or LF");
+            }
+            if (size.lines_ == 1) {
+                size.first_break_ = index;
+            }
             const auto line_end = index++;
-            if (byte == '\r' && index < data.size() && data[index] == '\n') {
+            if (byte == '\r' && index < value.size() && value[index] == '\n') {
                 ++index;
             }
             ++size.lines_;
             size.content_bytes_ -= index - line_end;
         } else if (byte < 0x80) {
+            if (field == sse_field::id && byte == '\0') {
+                throw std::invalid_argument("SSE id must not contain a NUL character");
+            }
             ++index;
+            // Skip ASCII runs above CR, not the start of every UTF-8 sequence.
+            // A borrow can only mark bytes after the first match.
+            while (value.size() - index >= sizeof(std::uint64_t)) {
+                constexpr std::uint64_t above_cr = 0x0e0e0e0e0e0e0e0eULL;
+                constexpr std::uint64_t high_bits = 0x8080808080808080ULL;
+                const auto word = detail::load_http_field_value_word(value.data() + index);
+                const auto special = (word | (word - above_cr)) & high_bits;
+                if (special != 0) {
+                    index += static_cast<std::size_t>(std::countr_zero(special)) / 8;
+                    break;
+                }
+                index += sizeof(word);
+            }
         } else {
-            const auto sequence = scan_utf8_sequence(data, index);
+            const auto sequence = scan_utf8_sequence(value, index);
             if (!sequence.well_formed_) {
                 throw std::invalid_argument("SSE fields must be valid UTF-8");
             }
@@ -72,24 +80,25 @@ struct sse_data_size final {
     return size;
 }
 
-void append_sse_data_lines(const detail::http_append_text_source& data, std::string& frame) {
+void append_sse_data_lines(const detail::http_append_text_source& data, const sse_field_size& size, std::string& frame) {
     std::size_t begin = 0;
-    for (;;) {
+    auto newline = size.first_break_;
+    frame.append("data: ");
+    // Validation guarantees a separator for each non-final line.
+    for (std::size_t line = 1; line < size.lines_; ++line) {
         const auto bytes = data.prefix(frame);
-        const auto newline = bytes.find_first_of("\r\n", begin);
-        if (newline == std::string_view::npos) {
-            break;
+        while (bytes[newline] != '\r' && bytes[newline] != '\n') {
+            ++newline;
         }
         auto next = newline + 1;
         if (bytes[newline] == '\r' && next < bytes.size() && bytes[next] == '\n') {
             ++next;
         }
-        frame.append("data: ");
         data.append(frame, begin, newline - begin);
-        frame.push_back('\n');
+        frame.append("\ndata: ");
         begin = next;
+        newline = next;
     }
-    frame.append("data: ");
     data.append(frame, begin);
     frame.push_back('\n');
 }
@@ -433,14 +442,16 @@ void sse_parser::fail() noexcept {
 }
 
 void append_sse_message(std::string& output, const sse_message& message) {
-    validate_sse_line_value(message.event_.view(), false);
+    if (!message.event_.empty()) {
+        validate_sse_field(message.event_.view(), sse_field::event);
+    }
     if (message.id_.has_value()) {
-        validate_sse_line_value(message.id_->view(), true);
+        validate_sse_field(message.id_->view(), sse_field::id);
     }
     if (message.retry_.has_value() && message.retry_->count() < 0) {
         throw std::invalid_argument("SSE retry delay must not be negative");
     }
-    const auto [data_lines, data_bytes] = message.data_.has_value() ? validate_and_measure_sse_data(message.data_->view()) : sse_data_size{};
+    const auto data_size = message.data_ ? validate_sse_field(message.data_->view(), sse_field::data) : sse_field_size{};
 
     std::array<char, max_decimal_size> retry_buffer{};
     std::string_view retry_digits{};
@@ -471,11 +482,11 @@ void append_sse_message(std::string& output, const sse_message& message) {
         add_size(1U);
     }
     if (message.data_.has_value()) {
-        add_size(data_bytes);
-        if (data_lines > (output.max_size() - total_size) / 7U) {
+        add_size(data_size.content_bytes_);
+        if (data_size.lines_ > (output.max_size() - total_size) / 7U) {
             throw std::length_error("SSE frame exceeds string capacity");
         }
-        total_size += data_lines * 7U;
+        total_size += data_size.lines_ * 7U;
     }
     if (total_size > output.max_size() - output.size()) {
         throw std::length_error("SSE frame exceeds string capacity");
@@ -510,7 +521,7 @@ void append_sse_message(std::string& output, const sse_message& message) {
             output.push_back('\n');
         }
         if (message.data_) {
-            append_sse_data_lines(data, output);
+            append_sse_data_lines(data, data_size, output);
         }
         output.push_back('\n');
     } catch (...) {

@@ -126,9 +126,10 @@ public:
     task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end) {
         try {
             if (!bytes.empty()) {
-                auto& output = response_.tunnel_->output_;
+                auto& tunnel = *response_.tunnel();
+                auto& output = tunnel.output_;
                 const auto require_open = [&] {
-                    if (!response_.tunnel_ || response_.pool_ == nullptr || output.stopped_ || output.end_requested_ || output.ended_ || !response_.tunnel_->accepted_ || response_.abandoned_ || response_.failure_ || response_.pool_closed_) {
+                    if (response_.pool_ == nullptr || output.stopped_ || output.end_requested_ || output.ended_ || !tunnel.accepted_ || response_.abandoned_ || response_.failure_ || response_.pool_closed_) {
                         if (response_.failure_) {
                             std::rethrow_exception(response_.failure_);
                         }
@@ -140,27 +141,14 @@ public:
                 };
                 require_open();
                 auto lane = acquire_operation_lane(output.operation_active_, "HTTP client output operation is already active");
-                struct borrowed_reset final {
-                    http_client_output_queue& output_;
-                    ~borrowed_reset() {
-                        output_.borrowed_chunk_.reset();
-                    }
-                };
-                const auto max_chunk = response_.tunnel_->config_.max_chunk_bytes_;
                 while (!bytes.empty()) {
                     require_open();
-                    if (output.chunk_ready_) {
-                        throw std::logic_error("HTTP client output queue still owns a chunk");
-                    }
-                    const auto chunk = bytes.substr(0, max_chunk);
-                    output.borrowed_chunk_ = chunk;
-                    output.chunk_ready_ = true;
-                    const borrowed_reset guard{output};
-                    output.notify_chunk();
-                    while (output.chunk_ready_ && (!output.stopped_ || output.chunk_in_flight_)) {
+                    const auto chunk = bytes.substr(0, tunnel.config_.max_chunk_bytes_);
+                    const http_client_output_queue::borrowed_chunk pending(output, chunk);
+                    while (pending.pending()) {
                         co_await output.space_.wait();
                     }
-                    if (output.chunk_ready_) {
+                    if (output.chunk_ready()) {
                         require_open();
                     }
                     last_active_ms_ = steady_stamp_ms();
@@ -179,7 +167,7 @@ public:
         throw http_client_error(make_error_code(http_client_errc::websocket_eof_before_close), "WebSocket EOF before Close");
     }
     void abort() noexcept {
-        response_.tunnel_->stream_.abort();
+        response_.tunnel()->stream_.abort();
         response_.body_signal_.notify();
     }
     http_client_response_state& response() noexcept {

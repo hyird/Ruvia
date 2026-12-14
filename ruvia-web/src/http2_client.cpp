@@ -256,7 +256,7 @@ void http2_client_session::submit_reset(http_stream_id stream_id, http2_error_co
     }
 }
 
-http_finish_status http2_client_session::submit_request_finish(http_stream_id stream_id, std::span<const http_header> trailers) {
+http_finish_status http2_client_session::submit_request_finish(http_stream_id stream_id, const http_field_block& trailers) {
     if (trailers.empty()) {
         return connection_->finish_request(stream_id);
     }
@@ -510,13 +510,14 @@ void http_client_connection::restart_http2_stream_read(http2_stream& stream) {
         return;
     }
     // An accepted tunnel is bounded by its own idle timeout, not read_timeout_.
-    const auto& read_timeout = stream.state_->tunnel_ && stream.state_->tunnel_->accepted_ ? stream.state_->tunnel_->config_.idle_timeout_ : stream.state_->effective_read_timeout_;
-    if (!read_timeout && stream.state_->tunnel_ && stream.state_->tunnel_->accepted_) {
+    const auto* tunnel = stream.state_->accepted_tunnel();
+    const auto& read_timeout = tunnel ? tunnel->config_.idle_timeout_ : stream.state_->effective_read_timeout_;
+    if (!read_timeout && tunnel) {
         stream.timer_.read_deadline_.reset();
         schedule_http2_stream_timer(stream);
         return;
     }
-    if (!read_timeout || stream.complete_ || stream.state_->informational_active() || (stream.state_->tunnel_ && stream.state_->tunnel_->receive_ended_)) {
+    if (!read_timeout || stream.complete_ || stream.state_->informational_active() || (tunnel && tunnel->receive_ended_)) {
         return;
     }
     stream.timer_.read_deadline_ = deadline_after(read_timeout->value());
@@ -559,7 +560,7 @@ void http_client_connection::register_http2_stream(http2_stream& stream) {
 }
 
 bool http_client_connection::http2_exchange_complete(const http2_stream& stream) noexcept {
-    if (stream.state_->tunnel_ && stream.state_->tunnel_->accepted_ && stream.state_->tunnel_->receive_ended_ && stream.state_->tunnel_->output_.ended_) {
+    if (stream.state_->tunnel_receive_ended() && stream.state_->tunnel()->output_.ended_) {
         return true;
     }
     if (!stream.complete_) {
@@ -633,7 +634,7 @@ void http_client_connection::publish_http2_head(http2_stream& stream, http_strea
             .origin_target_ = stream.addresses_origin_ ? std::optional(stream.request_target_) : std::nullopt,
             // RFC 9110 section 9.3.6 and RFC 8441 section 5: a 2xx to CONNECT,
             // plain or extended, opens the tunnel.
-            .opens_tunnel_ = state_value.tunnel_.has_value() && received_status.status().is_successful()});
+            .opens_tunnel_ = state_value.tunnel() != nullptr && received_status.status().is_successful()});
     // The upload loop waits for tunnel acceptance.
     stream.signal_.notify();
     restart_http2_stream_read(stream);
@@ -764,11 +765,11 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (const auto* tunnel_end = event.tunnel_end()) {
         if (auto* stream = find_http2_stream(tunnel_end->stream_id()); stream != nullptr && !stream->failed()) {
             auto& state_value = *stream->state_;
-            if (!state_value.tunnel_ || !state_value.tunnel_->accepted_) {
-                stream->error_ = make_error_code(http_client_errc::protocol_error);
-            } else {
-                state_value.tunnel_->receive_ended_ = true;
+            if (auto* tunnel = state_value.accepted_tunnel()) {
+                tunnel->receive_ended_ = true;
                 state_value.body_signal_.notify();
+            } else {
+                stream->error_ = make_error_code(http_client_errc::protocol_error);
             }
             stream->timer_.read_deadline_.reset();
             stream->signal_.notify();
@@ -797,7 +798,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                     http2_.mark_draining();
                 }
                 stream->signal_.notify();
-            } else if (stream->websocket_ && state_value.tunnel_->accepted_ && state_value.tunnel_->receive_ended_ && closed->source() == http_stream_close_source::peer && close_error == http2_error_code::no_error) {
+            } else if (stream->websocket_ && state_value.tunnel_receive_ended() && closed->source() == http_stream_close_source::peer && close_error == http2_error_code::no_error) {
                 // A server can retire its half-open request lease immediately
                 // after Close + END_STREAM. Keep the buffered Close for the
                 // WebSocket parser; NO_ERROR alone is never a close handshake.
@@ -805,12 +806,13 @@ void http_client_connection::on_http2_event(http2_event& event) {
                 // borrowed by the upload coroutine before it resumes.
                 stream->complete_ = true;
                 state_value.complete_ = true;
-                state_value.tunnel_->output_.ended_ = true;
-                state_value.tunnel_->output_.notify_chunk();
-                state_value.tunnel_->output_.space_.notify();
+                auto& output = state_value.tunnel()->output_;
+                output.ended_ = true;
+                output.notify_chunk();
+                output.space_.notify();
                 state_value.body_signal_.notify();
                 stream->signal_.notify();
-            } else if (!state_value.tunnel_ || !state_value.tunnel_->accepted_ || !state_value.tunnel_->receive_ended_ || !state_value.tunnel_->output_.end_requested_ || close_error != http2_error_code::no_error) {
+            } else if (!state_value.tunnel_receive_ended() || !state_value.tunnel()->output_.end_requested_ || close_error != http2_error_code::no_error) {
                 stream->error_ = make_error_code(http_client_errc::protocol_error);
                 stream->signal_.notify();
             }
@@ -850,10 +852,10 @@ void http_client_connection::on_http2_failure(const client_transport_result& tra
     }
     for (auto* stream : http2_streams_) {
         stream->state_->request_informational_stop();
-        if (transport.status_ == client_transport_status::eof && failure == nullptr && !stream->failed() && !stream->retryable_ && stream->tunnel_end_submitted_ && http2_.output_flushed() && stream->state_->tunnel_->receive_ended_) {
+        if (transport.status_ == client_transport_status::eof && failure == nullptr && !stream->failed() && !stream->retryable_ && stream->tunnel_end_submitted_ && http2_.output_flushed() && stream->state_->tunnel_receive_ended()) {
             // Both wire halves finished, even if the upload driver is still
             // queued behind this read callback. EOF cannot invalidate them.
-            stream->state_->tunnel_->output_.finish();
+            stream->state_->tunnel()->output_.finish();
             stream->complete_ = true;
         }
         if (!http2_exchange_complete(*stream) && !stream->failed() && !stream->retryable_) {
@@ -902,7 +904,8 @@ void http_client_connection::remove_http2_stream(http2_stream& stream) noexcept 
     }
     // The core decides whether a half is still open. In particular a successful
     // early response does not retire an abandoned or Continue-cancelled upload.
-    const bool both_halves_closed = stream.complete_ && !stream.failed() && (stream.state_->output() != nullptr ? stream.state_->output()->ended_ : !stream.request_body_pending_);
+    const auto* output = stream.state_->output();
+    const bool both_halves_closed = stream.complete_ && !stream.failed() && (output ? output->ended_ : !stream.request_body_pending_);
     // Once the complete response arrived, only the unfinished sending half
     // ends, without error (RFC 9113 section 8.1), whether the caller abandoned
     // its upload or the response made it unnecessary.
@@ -991,9 +994,6 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
     if (request.is_upgrade()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
     }
-    const auto& config = pool_.config();
-    const std::string_view scheme = config.scheme_ == http_scheme::https ? "https" : "http";
-
     for (int attempt_value = 0; attempt_value < 2; ++attempt_value) {
         // Each attempt acquires its stream like a connection slot: the slot's
         // reconnect and the wait for request-stream capacity both end at
@@ -1042,8 +1042,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
             // Retain the same head across admission waits, but not across
             // writes or response waits once the codec owns the head.
             client_prepared_request_scratch scratch;
-            const auto source_value = pool_.policy().prepare_request(request, scratch);
-            const auto headers = static_cast<std::span<const http_header_view>>(source_value.headers_);
+            const auto head = pool_.policy().prepare_request(request, state_value.upload(), scratch);
             for (;;) {
                 if (stream.failed()) {
                     break;
@@ -1052,13 +1051,9 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
                     stream.error_ = std::make_error_code(std::errc::timed_out);
                     break;
                 }
-                const auto submitted = request.websocket() != nullptr
-                    ? connection.submit_websocket_request_head(request.websocket()->negotiation_, scheme, request.tunnel_authority(), source_value.target_.view(), headers, request.options_.field_source_)
-                    : !request.is_tunnel()
-                    ? connection.submit_request_head(::ruvia::http_request_head_view{.method_ = source_value.method_, .scheme_ = scheme, .authority_ = borrowed_text(request.route().authority_), .target_ = source_value.target_, .headers_ = headers, .content_ = source_value.content_, .expectation_ = request.expectation(), .field_source_ = request.options_.field_source_})
-                    : request.tunnel_protocol().empty()
-                    ? connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_})
-                    : connection.submit_request_head(http_request_head_view{.method_ = "CONNECT", .protocol_ = borrowed_text(request.tunnel_protocol()), .scheme_ = scheme, .authority_ = borrowed_text(request.tunnel_authority()), .target_ = source_value.target_, .headers_ = headers, .field_source_ = request.options_.field_source_});
+                const auto submitted = stream.websocket_
+                    ? connection.submit_websocket_request_head(stream.websocket_->negotiation_, head.scheme_, *head.authority_, head.target_, head.headers_, head.field_source_)
+                    : connection.submit_request_head(head);
                 if (submitted) {
                     stream.stream_id_ = *submitted;
                     break;
@@ -1113,11 +1108,11 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
             restart_http2_stream_read(stream);
         }
 
-        if (auto* upload = request.output(); upload != nullptr && stream.stream_id_ != 0 && !stream.failed() && !stream.retryable_) {
-            co_await stream_http2_upload(request, stream, *upload);
+        if (auto* output = state_value.output(); output && stream.stream_id_ != 0 && !stream.failed() && !stream.retryable_) {
+            co_await stream_http2_upload(stream, *output);
         }
         while ((state_value.informational_active() || (!stream.complete_ && !stream.retryable_)) && !stream.failed()) {
-            if (request.tunnel() != nullptr && request.tunnel()->accepted_ && request.tunnel()->receive_ended_ && request.tunnel()->output_.ended_ && !state_value.informational_active()) {
+            if (state_value.tunnel_receive_ended() && state_value.tunnel()->output_.ended_ && !state_value.informational_active()) {
                 stream.complete_ = true;
                 break;
             }
@@ -1133,7 +1128,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
             // RFC 9113 section 7 (Pingora downgrades and retries): the
             // retry reconnects this slot offering only http/1.1, once the
             // drained session retired.
-            if (alpn_ == client_alpn::negotiate && pool_.prefers_http11() && request.output() == nullptr && may_retry) {
+            if (alpn_ == client_alpn::negotiate && pool_.prefers_http11() && !state_value.has_output() && may_retry) {
                 continue;
             }
             throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream requires HTTP/1.1 for this request");
@@ -1149,7 +1144,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         if (stream.stream_id_ != 0 && reused_session && may_retry && can_retry_reused_connection_request(failure != nullptr ? http_client_failure_code(failure) : error, request, state_value)) {
             continue;
         }
-        if (retryable && (request.output() == nullptr || stream.stream_id_ == 0) && attempt_value == 0 && !timeout.expired()) {
+        if (retryable && (!state_value.has_output() || stream.stream_id_ == 0) && attempt_value == 0 && !timeout.expired()) {
             state_value.reset_for_retry();
             continue;
         }
@@ -1181,7 +1176,7 @@ task<bool> http_client_connection::send_http2_request_data(http2_stream& stream,
     // Until the response head, and through an accepted tunnel, sending
     // progress also proves the exchange alive: an origin may read the whole
     // request before it answers.
-    if (status == http2_client_data_status::submitted && stream.timer_.read_deadline_ && (!stream.state_->head_ready_ || (stream.state_->tunnel_ && stream.state_->tunnel_->accepted_))) {
+    if (status == http2_client_data_status::submitted && stream.timer_.read_deadline_ && (!stream.state_->head_ready_ || stream.state_->accepted_tunnel())) {
         restart_http2_stream_read(stream);
     }
     // A complete response may close the stream before its buffered request
@@ -1193,17 +1188,17 @@ task<bool> http_client_connection::send_http2_request_data(http2_stream& stream,
     co_return status == http2_client_data_status::submitted && !stopped();
 }
 
-task<bool> http_client_connection::finish_http2_upload(const http_client_request_storage& request, http2_stream& stream, const http_client_output_queue& upload) {
-    const auto stopped = [&stream, &upload]() noexcept {
-        return stream.failed() || stream.retryable_ || upload.stopped_;
+task<bool> http_client_connection::finish_http2_upload(http2_stream& stream, const http_client_output_queue& output) {
+    const auto stopped = [&stream, &output]() noexcept {
+        return stream.failed() || stream.retryable_ || output.stopped_;
     };
     worker_timer_registration write_timer;
     arm_http2_write_timer(write_timer, stream);
     http2_client_data_status finished{};
-    if (request.is_tunnel()) {
-        finished = co_await http2_.send_data(stream.stream_id_, {}, http_stream_end::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
+    if (const auto* upload = stream.state_->upload()) {
+        finished = co_await http2_.finish_request(stream.stream_id_, upload->trailers_, stopped);
     } else {
-        finished = co_await http2_.finish_request(stream.stream_id_, request.upload()->trailers_, stopped);
+        finished = co_await http2_.send_data(stream.stream_id_, {}, http_stream_end::end_stream, 0, stopped, &stream.tunnel_end_submitted_);
     }
     if (finished == http2_client_data_status::rejected) {
         stream.error_ = make_error_code(http_client_errc::invalid_request);
@@ -1213,19 +1208,18 @@ task<bool> http_client_connection::finish_http2_upload(const http_client_request
     co_return finished == http2_client_data_status::submitted && !stopped();
 }
 
-task<void> http_client_connection::stream_http2_upload(const http_client_request_storage& request, http2_stream& stream, http_client_output_queue& upload) {
-    auto& connection = http2_.connection();
-    co_await run_multiplexed_client_upload(pool_.worker(), request, upload, stream.signal_, [&stream, &state_signal = http2_.state_signal()]() noexcept {
+task<void> http_client_connection::stream_http2_upload(http2_stream& stream, http_client_output_queue& output) {
+    return run_multiplexed_client_upload(*stream.state_, stream.signal_, [&stream, &state_signal = http2_.state_signal()]() noexcept {
         stream.signal_.notify();
         state_signal.notify();
     }, [&stream]() noexcept {
         return stream.failed() || stream.retryable_;
-    }, [&]() noexcept {
-        return request.is_tunnel() || connection.release_request_content(stream.stream_id_) != http_request_content_release_status::closed;
-    }, [&](std::string_view chunk) {
-        return send_http2_request_data(stream, chunk, http_stream_end::keep_open, &upload);
-    }, [&]() {
-        return finish_http2_upload(request, stream, upload);
+    }, [&stream, &connection = http2_.connection()]() noexcept {
+        return connection.release_request_content(stream.stream_id_) != http_request_content_release_status::closed;
+    }, [this, &stream, &output](std::string_view chunk) {
+        return send_http2_request_data(stream, chunk, http_stream_end::keep_open, &output);
+    }, [this, &stream, &output] {
+        return finish_http2_upload(stream, output);
     });
 }
 

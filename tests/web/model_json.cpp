@@ -960,6 +960,12 @@ TEST(Ruvia, json_representation_budget_bounds_scalar_and_owned_string_results) {
     EXPECT_TRUE(ruvia::parse_json<ruvia::string>(text, {.max_representation_bytes_ = single_copy_budget}).has_value());
     const std::string escaped("\"\\n" + std::string(4094, 'x') + "\"");
     EXPECT_FALSE(ruvia::parse_json<ruvia::string>(escaped, {.max_representation_bytes_ = single_copy_budget}).has_value());
+    const std::string prefix(4094, 'x');
+    const auto late_escape = "\"" + prefix + "é\\u0000\\n\"";
+    EXPECT_FALSE(ruvia::parse_json<ruvia::string>(late_escape, {.max_representation_bytes_ = single_copy_budget}).has_value());
+    const auto decoded = ruvia::parse_json<ruvia::string>(late_escape);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->view(), prefix + std::string("é\0\n", 4));
 }
 
 TEST(Ruvia, json_representation_budget_includes_decoded_field_names) {

@@ -120,53 +120,62 @@ std::size_t find_json_string_token_byte(std::string_view input, std::size_t offs
     }
 
 #if defined(RUVIA_JSON_SCAN_SSE2)
-    if (offset + 16 <= input.size()) {
-        const auto quote = _mm_set1_epi8('"');
-        const auto backslash = _mm_set1_epi8('\\');
-        const auto sign_bit = _mm_set1_epi8(static_cast<char>(-128));
-        const auto control_limit = _mm_set1_epi8(static_cast<char>(-96));
+    const auto token_mask = [](const char* data) noexcept {
+        const auto bytes_value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data));
+        const auto quote = _mm_cmpeq_epi8(bytes_value, _mm_set1_epi8('"'));
+        const auto backslash = _mm_cmpeq_epi8(bytes_value, _mm_set1_epi8('\\'));
+        // Signed bytes below SP include controls and all non-ASCII bytes.
+        const auto special = _mm_cmplt_epi8(bytes_value, _mm_set1_epi8(' '));
+        return static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(special, _mm_or_si128(quote, backslash))));
+    };
+    if (input.size() - offset >= 32) {
+        const auto last = input.size() - 32;
         do {
-            const auto bytes_value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.data() + offset));
-            const auto unsigned_bytes = _mm_xor_si128(bytes_value, sign_bit);
-            auto special = _mm_or_si128(_mm_cmpeq_epi8(bytes_value, quote), _mm_cmpeq_epi8(bytes_value, backslash));
-            special = _mm_or_si128(special, _mm_cmplt_epi8(unsigned_bytes, control_limit));
-            const auto mask = static_cast<unsigned>(_mm_movemask_epi8(special)) | static_cast<unsigned>(_mm_movemask_epi8(bytes_value));
-            if (mask != 0) {
-                return offset + std::countr_zero(mask);
+            const auto* data = input.data() + offset;
+            if (const auto mask = token_mask(data); mask != 0) {
+                return offset + static_cast<std::size_t>(std::countr_zero(mask));
             }
-            offset += 16;
-        } while (offset + 16 <= input.size());
+            if (const auto mask = token_mask(data + 16); mask != 0) {
+                return offset + 16 + static_cast<std::size_t>(std::countr_zero(mask));
+            }
+            offset += 32;
+        } while (offset <= last);
+    }
+    if (input.size() - offset >= 16) {
+        if (const auto mask = token_mask(input.data() + offset); mask != 0) {
+            return offset + static_cast<std::size_t>(std::countr_zero(mask));
+        }
+        offset += 16;
     }
 #elif defined(RUVIA_JSON_SCAN_NEON)
-    if (offset + 16 <= input.size()) {
+    if (input.size() - offset >= 16) {
+        const auto last = input.size() - 16;
         const auto quote = vdupq_n_u8(static_cast<std::uint8_t>('"'));
         const auto backslash = vdupq_n_u8(static_cast<std::uint8_t>('\\'));
-        const auto control_limit = vdupq_n_u8(0x20);
-        const auto high_bit_limit = vdupq_n_u8(0x80);
+        const auto space = vdupq_n_s8(' ');
         do {
             const auto bytes_value = vld1q_u8(reinterpret_cast<const std::uint8_t*>(input.data() + offset));
             auto special = vorrq_u8(vceqq_u8(bytes_value, quote), vceqq_u8(bytes_value, backslash));
-            special = vorrq_u8(special, vcltq_u8(bytes_value, control_limit));
-            special = vorrq_u8(special, vcgeq_u8(bytes_value, high_bit_limit));
+            special = vorrq_u8(special, vcltq_s8(vreinterpretq_s8_u8(bytes_value), space));
             const uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
             const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
             if (mask != 0) {
                 return offset + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
             }
             offset += 16;
-        } while (offset + 16 <= input.size());
+        } while (offset <= last);
     }
 #endif
 
     if constexpr (std::endian::native == std::endian::little) {
-        while (offset + 8 <= input.size()) {
+        while (input.size() - offset >= 8) {
             std::uint64_t word = 0;
             std::memcpy(&word, input.data() + offset, 8);
             constexpr std::uint64_t ones = 0x0101010101010101ULL;
             constexpr std::uint64_t high_bits = 0x8080808080808080ULL;
             const std::uint64_t quotes = word ^ (ones * static_cast<unsigned char>('"'));
             const std::uint64_t slashes = word ^ (ones * static_cast<unsigned char>('\\'));
-            const std::uint64_t hits = (word | ~((word | high_bits) - (ones * 0x20U)) | ((quotes - ones) & ~quotes) | ((slashes - ones) & ~slashes)) & high_bits;
+            const std::uint64_t hits = (word | (word - ones * 0x20U) | ((quotes - ones) & ~quotes) | ((slashes - ones) & ~slashes)) & high_bits;
             if (hits != 0) {
                 return offset + (static_cast<std::size_t>(std::countr_zero(hits)) >> 3);
             }
@@ -199,6 +208,53 @@ bool read_json_hex4(std::string_view input, std::uint32_t& value) noexcept {
 }
 
 namespace detail {
+namespace {
+
+struct json_escape final {
+    std::uint32_t code_point_;
+    std::size_t length_;
+};
+
+// Input starts at the backslash. A surrogate pair is one scalar and one charge.
+[[nodiscard]] std::optional<json_escape> read_json_escape(std::string_view input) noexcept {
+    if (input.size() < 2) {
+        return std::nullopt;
+    }
+    switch (const char escape = input[1]) {
+        case '"':
+        case '\\':
+        case '/':
+            return json_escape{static_cast<unsigned char>(escape), 2};
+        case 'b':
+            return json_escape{'\b', 2};
+        case 'f':
+            return json_escape{'\f', 2};
+        case 'n':
+            return json_escape{'\n', 2};
+        case 'r':
+            return json_escape{'\r', 2};
+        case 't':
+            return json_escape{'\t', 2};
+        case 'u':
+            break;
+        default:
+            return std::nullopt;
+    }
+    std::uint32_t code_point = 0;
+    if (!read_json_hex4(input.substr(2), code_point) || is_json_low_surrogate(code_point)) {
+        return std::nullopt;
+    }
+    if (!is_json_high_surrogate(code_point)) {
+        return json_escape{code_point, 6};
+    }
+    std::uint32_t low = 0;
+    if (!input.substr(6).starts_with("\\u") || !read_json_hex4(input.substr(8), low) || !is_json_low_surrogate(low)) {
+        return std::nullopt;
+    }
+    return json_escape{0x10000U + (((code_point - 0xD800U) << 10) | (low - 0xDC00U)), 12};
+}
+
+}  // namespace
 
 std::optional<json_string_token> parse_json_string_impl(std::string_view& input, std::string* decoded, bool (*consume_escaped_bytes)(void*, std::size_t), void* context, std::optional<std::string>* deferred) {
     auto remaining = input;
@@ -207,89 +263,41 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
         return std::nullopt;
     }
     remaining.remove_prefix(1);
-    const auto first_special = find_json_string_token_byte(remaining, 0);
-    if (first_special == std::string_view::npos) {
+    auto i = find_json_string_token_byte(remaining, 0);
+    if (i == std::string_view::npos) {
         return std::nullopt;
     }
-    if (remaining[first_special] == '"') {
-        const json_string_token token(remaining.substr(0, first_special), json_string_encoding::literal);
-        remaining.remove_prefix(first_special + 1);
+    const auto commit = [&input, &remaining](std::size_t end, json_string_encoding encoding) {
+        const json_string_token token(remaining.substr(0, end), encoding);
+        remaining.remove_prefix(end + 1);
         input = remaining;
         return token;
+    };
+    if (remaining[i] == '"') {
+        return commit(i, json_string_encoding::literal);
     }
 
-    auto encoding = json_string_encoding::literal;
     std::size_t decoded_until = 0;
-    for (std::size_t i = first_special; i < remaining.size();) {
-        if (i != first_special) {
-            i = find_json_string_token_byte(remaining, i);
-            if (i == std::string_view::npos) {
-                return std::nullopt;
-            }
-        }
-        const char c = remaining[i];
-        if (c == '\\') {
-            if (encoding == json_string_encoding::literal && decoded != nullptr) {
+    do {
+        if (remaining[i] == '\\') {
+            if (decoded_until == 0 && decoded != nullptr) {
                 // The returned raw token and remaining cursor must still borrow input.
                 if (json_text_aliases_string(input, *decoded)) {
                     throw std::invalid_argument("escaped JSON input overlaps its decoding scratch");
                 }
                 decoded->clear();
             }
-            encoding = json_string_encoding::escaped;
-            if (i + 1 >= remaining.size()) {
+            const auto escape = read_json_escape(remaining.substr(i));
+            if (!escape) {
                 return std::nullopt;
             }
-            std::uint32_t code_point = 0;
-            std::size_t escape_length = 2;
-            switch (const char escape = remaining[i + 1]) {
-                case '"':
-                case '\\':
-                case '/':
-                    code_point = static_cast<unsigned char>(escape);
-                    break;
-                case 'b':
-                    code_point = '\b';
-                    break;
-                case 'f':
-                    code_point = '\f';
-                    break;
-                case 'n':
-                    code_point = '\n';
-                    break;
-                case 'r':
-                    code_point = '\r';
-                    break;
-                case 't':
-                    code_point = '\t';
-                    break;
-                case 'u': {
-                    if (i + 5 >= remaining.size() || !read_json_hex4(remaining.substr(i + 2), code_point)) {
-                        return std::nullopt;
-                    }
-                    escape_length = 6;
-                    if (is_json_high_surrogate(code_point)) {
-                        std::uint32_t low = 0;
-                        if (i + 11 >= remaining.size() || remaining[i + 6] != '\\' || remaining[i + 7] != 'u' || !read_json_hex4(remaining.substr(i + 8), low) || !is_json_low_surrogate(low)) {
-                            return std::nullopt;
-                        }
-                        code_point = 0x10000 + (((code_point - 0xD800) << 10) | (low - 0xDC00));
-                        escape_length = 12;
-                    } else if (is_json_low_surrogate(code_point)) {
-                        return std::nullopt;
-                    }
-                    break;
-                }
-                default:
-                    return std::nullopt;
-            }
-            const auto next_until = i + escape_length;
+            const auto next_until = i + escape->length_;
             if (decoded != nullptr || deferred != nullptr) {
                 if (consume_escaped_bytes != nullptr && !consume_escaped_bytes(context, next_until - decoded_until)) {
                     return std::nullopt;
                 }
                 if (decoded == nullptr) {
-                    // Literal keys never need scratch, even when the STL
+                    // Literal strings never need scratch, even when the STL
                     // allocates a debug iterator proxy for an empty string.
                     if (!*deferred) {
                         deferred->emplace(std::string_view{});
@@ -297,56 +305,41 @@ std::optional<json_string_token> parse_json_string_impl(std::string_view& input,
                     decoded = &**deferred;
                     decoded->clear();
                 }
+                // A long literal prefix and its first escape share one allocation.
+                // Only the input through this escape has been charged so far.
+                if (decoded_until == 0 && i > decoded->capacity()) {
+                    decoded->reserve(next_until);
+                }
                 decoded->append(remaining.data() + decoded_until, i - decoded_until);
-                append_json_utf8(*decoded, code_point);
+                append_json_utf8(*decoded, escape->code_point_);
             }
             i = next_until;
             decoded_until = i;
-            continue;
-        }
-        const auto uc = static_cast<unsigned char>(c);
-        if (uc < 0x20) {
-            return std::nullopt;
-        }
-        if (c == '"') {
-            if (encoding == json_string_encoding::escaped && decoded != nullptr) {
-                if (consume_escaped_bytes != nullptr && !consume_escaped_bytes(context, i - decoded_until)) {
+        } else if (static_cast<unsigned char>(remaining[i]) >= 0x80) {
+            // Do not restart the ASCII scanner between adjacent UTF-8 sequences.
+            do {
+                const auto sequence = ::ruvia::scan_utf8_sequence(remaining, i);
+                if (!sequence.well_formed_) {
                     return std::nullopt;
                 }
-                decoded->append(remaining.data() + decoded_until, i - decoded_until);
-            }
-            const json_string_token token(remaining.substr(0, i), encoding);
-            remaining.remove_prefix(i + 1);
-            input = remaining;
-            return token;
+                i += sequence.length_;
+            } while (i < remaining.size() && static_cast<unsigned char>(remaining[i]) >= 0x80);
+        } else {
+            return std::nullopt;
         }
-        if (uc >= 0x80) {
-            const auto sequence = ::ruvia::scan_utf8_sequence(remaining, i);
-            if (!sequence.well_formed_) {
-                return std::nullopt;
-            }
-            i += sequence.length_;
-            continue;
+        i = find_json_string_token_byte(remaining, i);
+        if (i == std::string_view::npos) {
+            return std::nullopt;
         }
-        ++i;
-    }
+    } while (remaining[i] != '"');
 
-    return std::nullopt;
-}
-
-std::optional<std::string_view> try_consume_json_literal_string(std::string_view& input) noexcept {
-    auto remaining = input;
-    skip_json_whitespace(remaining);
-    if (remaining.empty() || remaining.front() != '"') {
-        return std::nullopt;
+    if (decoded_until != 0 && decoded != nullptr) {
+        if (consume_escaped_bytes != nullptr && !consume_escaped_bytes(context, i - decoded_until)) {
+            return std::nullopt;
+        }
+        decoded->append(remaining.data() + decoded_until, i - decoded_until);
     }
-    const auto end = find_json_string_token_byte(remaining, 1);
-    if (end == std::string_view::npos || remaining[end] != '"') {
-        return std::nullopt;
-    }
-    const auto literal = remaining.substr(1, end - 1);
-    input = remaining.substr(end + 1);
-    return literal;
+    return commit(i, decoded_until == 0 ? json_string_encoding::literal : json_string_encoding::escaped);
 }
 
 bool skip_json_array_impl(std::string_view& input, std::size_t depth, bool (*consume_element)(void*) noexcept, bool (*consume_token)(void*) noexcept, void* context) noexcept {

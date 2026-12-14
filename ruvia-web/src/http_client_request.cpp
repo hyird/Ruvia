@@ -53,10 +53,6 @@
 namespace ruvia {
 namespace detail {
 
-http_client_output_queue* http_client_request_storage::output() const noexcept {
-    return tunnel_ != nullptr ? &tunnel_->output_ : (upload_ != nullptr ? &upload_->output_ : nullptr);
-}
-
 void append_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
     const auto old_size = headers.size();
     const auto available = headers.max_size() - old_size;
@@ -96,10 +92,7 @@ http_client_request_storage::http_client_request_storage(http_client_request_sto
     tunnel_protocol_(std::move(other.tunnel_protocol_)),
     websocket_(std::move(other.websocket_)),
     host_stop_(std::move(other.host_stop_)),
-    is_tunnel_(other.is_tunnel_),
-    is_upgrade_(other.is_upgrade_),
-    tunnel_(std::exchange(other.tunnel_, nullptr)),
-    upload_(std::exchange(other.upload_, nullptr)),
+    mode_(other.mode_),
     route_authority_(std::move(other.route_authority_)) {
     static_assert(std::is_nothrow_move_constructible_v<decltype(method_)>);
     static_assert(std::is_nothrow_move_constructible_v<decltype(target_)>);
@@ -110,15 +103,7 @@ http_client_request_storage::http_client_request_storage(http_client_request_sto
 void http_client_request_storage::set_tunnel(std::string authority, std::string protocol) noexcept {
     tunnel_authority_ = std::move(authority);
     tunnel_protocol_ = std::move(protocol);
-    is_tunnel_ = true;
-}
-
-http_request_content_plan http_client_request_storage::content() const& noexcept {
-    return upload_ != nullptr ? http_request_content_plan::streaming(upload_->config_.content_length_) : buffered_http_client_content(has_body(), body());
-}
-
-http_client_request_expectation http_client_request_storage::expectation() const noexcept {
-    return upload_ != nullptr ? upload_->config_.expectation_ : http_client_request_expectation::none;
+    mode_ = request_mode::connect;
 }
 
 namespace {
@@ -222,7 +207,7 @@ void http_client_request_storage::resolve_route(const http_client_config_storage
     if (authority_origin) {
         route.alias_origin_ = config.fixed_origin_ && http_authorities_equal(borrowed_text(route.authority_), borrowed_text(std::string_view(config.authority_)), default_port);
     }
-    if (is_tunnel_ && !is_upgrade_ && options_.authority_) {
+    if (is_connect() && options_.authority_) {
         if (websocket_ != nullptr) {
             // The alias authority named by the WebSocket handshake follows the override.
             tunnel_authority_.assign(route.authority_);
@@ -254,10 +239,10 @@ client_request_policy::client_request_policy(const http_client_config_storage& c
 }
 
 bool client_request_policy::addresses_origin(const http_client_request_storage& request) const noexcept {
-    return (!request.is_tunnel() || request.is_upgrade()) && request.route().alias_origin_;
+    return !request.is_connect() && request.route().alias_origin_;
 }
 
-http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, client_prepared_request_scratch& scratch, std::string_view alt_used) {
+http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, const http_client_upload_state* upload, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     const auto& input_headers = request.headers();
     auto& prepared = scratch.headers_;
     prepared.clear();
@@ -335,12 +320,29 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     if (!alt_used.empty()) {
         prepared.push_back(http_header_view{"alt-used", alt_used});
     }
-    http_request_head_view result;
-    result.method_ = request.method();
-    result.target_ = request.target();
-    result.headers_ = prepared.view();
-    result.content_ = request.content();
-    return result;
+    http_request_head_view head{
+        .method_ = request.method(),
+        .scheme_ = config_.scheme_ == http_scheme::https ? "https" : "http",
+        .target_ = request.target(),
+        .headers_ = prepared.view(),
+        .field_source_ = request.options_.field_source_,
+    };
+    if (request.is_connect()) {
+        head.method_ = "CONNECT";
+        head.authority_.emplace(request.tunnel_authority());
+        if (!request.tunnel_protocol().empty()) {
+            head.protocol_.emplace(request.tunnel_protocol());
+        }
+    } else {
+        head.authority_.emplace(request.route().authority_);
+        if (upload) {
+            head.content_ = http_request_content_plan::streaming(upload->config_.content_length_);
+            head.expectation_ = upload->config_.expectation_;
+        } else if (request.has_body()) {
+            head.content_ = http_request_content_plan::bytes(request.body());
+        }
+    }
+    return head;
 }
 
 void client_request_policy::retain_response_cookies(std::string_view request_target, const http_header_range_view& headers) {
@@ -702,9 +704,10 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 }
             }
 
-            if (upload_initial_hop && redirects == 0 && response.state_ != nullptr && response.state_->upload_) {
-                response.state_->upload_->abandoned_ = true;
-                response.state_->upload_->output_.stop();
+            if (upload_initial_hop && redirects == 0) {
+                auto& upload = *response.state_->upload();
+                upload.abandoned_ = true;
+                upload.output_.stop();
             }
 
             if (action == http_client_redirect_request_action::get_without_content) {
@@ -760,8 +763,8 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
         storage.pool_owner_ = request.client_.pool_owner_;
         storage.set_host_stop(request.client_.host_stop_token_);
         auto exchange = request.client_.pool_->open_request(std::move(storage), config, request.client_.options_);
-        if (replay && exchange.body().state_ != nullptr && exchange.body().state_->upload_) {
-            exchange.body().state_->upload_->redirect_request_ = std::make_unique<http_client_request>(std::move(request));
+        if (replay) {
+            exchange.body().state_->upload()->redirect_request_ = std::make_unique<http_client_request>(std::move(request));
         }
         co_return exchange;
     } catch (const http_client_error& error) {

@@ -348,12 +348,6 @@ template <typename escaped_budget_type>
 
 [[nodiscard]] std::optional<json_string_token> parse_json_string(std::string_view& input, std::string* decoded = nullptr);
 
-namespace detail {
-
-[[nodiscard]] std::optional<std::string_view> try_consume_json_literal_string(std::string_view& input) noexcept;
-
-}  // namespace detail
-
 [[nodiscard]] inline std::string_view json_string_text(const json_string_token& token, const std::string& decoded RUVIA_LIFETIMEBOUND) noexcept {
     return token.encoding() == json_string_encoding::literal ? token.raw() : std::string_view(decoded);
 }

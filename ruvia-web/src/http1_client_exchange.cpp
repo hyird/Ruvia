@@ -74,15 +74,14 @@ template <typename prepare_type>
 
 // The returned plan borrows only the request body and the output buffer, not
 // the temporary header descriptors or the assembled Cookie field.
-[[nodiscard]] auto prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, http_io_buffer& write_buffer) {
+[[nodiscard]] http1_client_request_prepare_result prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, const http_client_upload_state* upload, http_io_buffer& write_buffer) {
     client_prepared_request_scratch scratch;
-    auto source = pool.policy().prepare_request(request, scratch);
-    const auto headers = static_cast<std::span<const http_header_view>>(source.headers_);
-    // Host comes from the request route (its authority override, else the alias).
+    auto head = pool.policy().prepare_request(request, upload, scratch);
+    // HTTP/1 carries CONNECT-UDP as a GET Upgrade to the tunnel authority.
     auto origin = request.route().origin_;
-    const bool connect_udp = request.udp_tunnel();
-    if (connect_udp) {
-        const auto authority = parse_http_authority(borrowed_text(request.tunnel_authority()));
+    if (request.udp_tunnel()) {
+        head.method_ = "GET";
+        const auto authority = parse_http_authority(*head.authority_);
         if (!authority) {
             throw http_client_error(make_error_code(http_client_errc::invalid_request), "invalid CONNECT-UDP authority");
         }
@@ -93,15 +92,9 @@ template <typename prepare_type>
     // One preparation entry; the head's method and protocol select the kind.
     const auto prepare = [&](std::span<char> buffer) {
         if (const auto* websocket = request.websocket()) {
-            return prepare_http1_websocket_client_request(origin, source.target_.view(), websocket->key_, websocket->negotiation_, headers, buffer, request.options_.field_source_, target_policy);
+            return prepare_http1_websocket_client_request(origin, head.target_, websocket->key_, websocket->negotiation_, head.headers_, buffer, head.field_source_, target_policy);
         }
-        if (connect_udp) {
-            return prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = source.target_, .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer, {.request_target_policy_ = target_policy});
-        }
-        if (request.is_tunnel() && !request.is_upgrade()) {
-            return prepare_http1_client_request(origin, {.method_ = "CONNECT", .authority_ = borrowed_text(request.tunnel_authority()), .headers_ = headers, .field_source_ = request.options_.field_source_}, buffer);
-        }
-        return prepare_http1_client_request(origin, {.method_ = source.method_, .target_ = source.target_, .headers_ = headers, .content_ = source.content_, .expectation_ = request.expectation(), .field_source_ = request.options_.field_source_}, buffer, {.request_target_policy_ = target_policy});
+        return prepare_http1_client_request(origin, head, buffer, {.request_target_policy_ = target_policy});
     };
     return prepare_http1_request_head(write_buffer, max_client_request_head_bytes, prepare);
 }
@@ -236,11 +229,11 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     state_value.request_method_ = classify_http_method(request.method());
     cancellation.arm(stop_token_value);
 
-    auto* const upload = state_value.upload_ ? &*state_value.upload_ : nullptr;
+    auto* const upload = state_value.upload();
     // The head is written into the connection's retained, uninitialized buffer.
     auto& write_buffer = connection_.write_buffer_;
     write_buffer.clear();
-    auto prepared_result = prepare_client_head(pool_, request, write_buffer);
+    auto prepared_result = prepare_client_head(pool_, request, upload, write_buffer);
     auto* prepared = std::get_if<prepared_http1_client_request>(&prepared_result);
     if (!prepared) {
         const auto* failure = std::get_if<http1_client_request_prepare_error>(&prepared_result);
@@ -428,7 +421,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             state_value.head_signal_.notify();
         }
     };
-    if (tunnel_opened || (state_value.upload_ && !state_value.upload_->output_.ended_)) {
+    if (const auto* upload = state_value.upload(); tunnel_opened || (upload && !upload->output_.ended_)) {
         notify_head_once();
     }
     if (tunnel_opened) {
@@ -530,7 +523,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     // transport so those bytes are discarded rather than parsed as a future
     // response. A rejected CONNECT likewise leaves subsequent ownership
     // unknown (RFC 9112 §9.6).
-    const bool reusable = plan.close_policy() == http1_close_policy::allow_reuse && (!request.is_tunnel() || request.is_upgrade()) && read_buffer.empty();
+    const bool reusable = plan.close_policy() == http1_close_policy::allow_reuse && !request.is_connect() && read_buffer.empty();
     check_response_decode_deadline(state_value, timeout);
     if (!reusable) {
         connection_.close();
@@ -576,7 +569,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
     const bool secure = connection_.transport_.secure();
     try {
         while (!output.ended_ && !output.stopped_) {
-            if (!output.chunk_ready_ && !output.end_requested_) {
+            if (!output.chunk_ready() && !output.end_requested_) {
                 co_await output.chunk_signal_.wait();
                 continue;
             }
@@ -593,12 +586,12 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
                     }
                 });
             }
-            const auto ending = output.end_requested_ && !output.chunk_ready_ ? http_stream_end::end_stream : http_stream_end::keep_open;
+            const auto ending = output.end_requested_ && !output.chunk_ready() ? http_stream_end::end_stream : http_stream_end::keep_open;
             std::size_t completed_bytes = 0;
             std::error_code error;
             {
                 const http_client_output_queue::chunk_lease chunk(output);
-                const auto bytes_value = output.chunk_ready_ ? chunk.view() : std::string_view{};
+                const auto bytes_value = output.chunk_ready() ? chunk.view() : std::string_view{};
                 error = co_await tunnel.write_bytes(bytes_value, ending, completed_bytes);
             }
             pool_.wire_counters().sent_ += completed_bytes;
@@ -623,7 +616,8 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
 
 task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_value, const operation_deadline& timeout, bool websocket) {
     auto& connection = connection_;
-    auto& output = state_value.tunnel_->output_;
+    auto& tunnel_state = *state_value.tunnel();
+    auto& output = tunnel_state.output_;
     const auto max_response_bytes = pool_.config().max_response_bytes_;
     // Everything that can throw after the TLS writer starts runs inside the
     // receive try below, so the started writer is always joined before the
@@ -645,7 +639,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
                 }
             });
         }
-        inactivity_bound_ = websocket ? std::nullopt : state_value.tunnel_->config_.idle_timeout_;
+        inactivity_bound_ = websocket ? std::nullopt : tunnel_state.config_.idle_timeout_;
         restart_inactivity();
         writers.spawn(write_tunnel_output(output, timeout, tunnel, writer_failure));
         auto& read_buffer = connection.read_buffer_;
@@ -685,7 +679,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
                 if (read.error_ == asio::ssl::error::stream_truncated) {
                     throw http_client_error(make_error_code(http_client_errc::io_error), "upstream closed the TLS connection without close_notify");
                 }
-                state_value.tunnel_->receive_ended_ = true;
+                tunnel_state.receive_ended_ = true;
                 state_value.body_signal_.notify();
                 break;
             }
@@ -732,7 +726,7 @@ task<void> http1_client_exchange::write_immediate(std::span<const asio::const_bu
 }
 
 task<void> http1_client_exchange::write_upload(http_client_response_state& state_value, const operation_deadline& timeout, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure) {
-    auto& upload = *state_value.upload_;
+    auto& upload = *state_value.upload();
     worker_timer_registration continue_timer;
     if (!upload.content_released_) {
         (void)continue_timer.schedule(pool_.worker(), deadline_after(upload.config_.continue_timeout_.value()), [&upload, &parser](worker_timer_status outcome) noexcept {
@@ -753,13 +747,13 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             if (timeout.expired()) {
                 throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP upload timed out");
             }
-            if (!upload.content_released_ || (!upload.output_.chunk_ready_ && !upload.output_.end_requested_)) {
+            if (!upload.content_released_ || (!upload.output_.chunk_ready() && !upload.output_.end_requested_)) {
                 co_await upload.output_.chunk_signal_.wait();
                 continue;
             }
             writer.release_content();
             continue_timer.cancel();
-            if (upload.output_.chunk_ready_) {
+            if (upload.output_.chunk_ready()) {
                 const http_client_output_queue::chunk_lease payload(upload.output_);
                 const auto bytes = payload.view();
                 const auto chunk = writer.plan_chunk(std::span<const char>(bytes.data(), bytes.size()));
@@ -781,10 +775,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 continue;
             }
             // finish() admitted these owned fields against the trailer section budget.
-            auto required_bytes = http1_last_chunk_prefix.size() + http1_trailer_section_terminator.size();
-            for (const auto& field : upload.trailers_) {
-                required_bytes += field.name().size() + field.value().size() + http_field_line_overhead;
-            }
+            const auto required_bytes = http1_last_chunk_prefix.size() + http1_trailer_section_terminator.size() + upload.trailers_.storage_bytes() + upload.trailers_.size() * http_field_line_overhead;
             // Keep the last-chunk line and small trailer sections in this
             // operation; larger trailer sections allocate only their exact wire size.
             constexpr std::size_t inline_ending_bytes = 256;

@@ -46,7 +46,7 @@ public:
     // scope) or whose pool has shut down: the pinned response state keeps
     // results and the borrowed input readable, the transport is gone.
     [[nodiscard]] bool client_closed() const noexcept {
-        return memory_pin_ && (memory_pin_->state_->pool_ == nullptr || !memory_pin_->state_->tunnel_->output_.output_scope_.active());
+        return memory_pin_ && (memory_pin_->state_->pool_ == nullptr || !memory_pin_->state_->tunnel()->output_.output_scope_.active());
     }
     void require() const {
         if (closed_ || client_closed()) {
@@ -200,12 +200,12 @@ public:
     [[nodiscard]] task<bool> send_datagram(std::string_view bytes, const operation_steps& steps) {
         return tunnel_->write_datagram_(tunnel_->target_, bytes, next_step(steps, "capsule write"));
     }
-    [[nodiscard]] task<void> write_raw(std::string bytes, const operation_steps& steps) {
+    [[nodiscard]] task<void> write_raw(outbound_bytes bytes, const operation_steps& steps) {
         return tunnel_->write_(tunnel_->target_, std::move(bytes), next_step(steps, "capsule write"));
     }
     [[nodiscard]] std::size_t write_limit(std::size_t bytes) const noexcept {
         // A client tunnel bounds each write; the server can send the whole frame.
-        return memory_pin_ ? memory_pin_->state_->tunnel_->config_.max_chunk_bytes_ : bytes;
+        return memory_pin_ ? memory_pin_->state_->tunnel()->config_.max_chunk_bytes_ : bytes;
     }
     [[nodiscard]] task<void> finish_output(operation_options operation) {
         return tunnel_->finish_(tunnel_->target_, std::move(operation));
@@ -302,7 +302,7 @@ task<std::optional<std::string_view>> http_tunnel::read_text(operation_options o
 }
 task<void> http_tunnel::write(outbound_bytes bytes_value, operation_options operation) & {
     require_unadapted();
-    return write_(target_, std::move(bytes_value).take_text(), std::move(operation));
+    return write_(target_, std::move(bytes_value), std::move(operation));
 }
 task<void> http_tunnel::finish(operation_options operation) & {
     return finish_(target_, std::move(operation));
@@ -475,7 +475,7 @@ namespace {
             std::string_view remaining = input.bytes_;
             while (!remaining.empty()) {
                 const auto chunk = remaining.substr(0, limit);
-                co_await state_value.write_raw(std::string(chunk), steps);
+                co_await state_value.write_raw(chunk, steps);
                 remaining.remove_prefix(chunk.size());
             }
         }

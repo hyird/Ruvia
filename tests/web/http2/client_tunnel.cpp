@@ -164,7 +164,9 @@ TEST(Ruvia, http2_client_tunnel_owns_cold_input_half_closes_and_preserves_siblin
                 std::string payload_value(100003, 't');
                 for (std::size_t offset = 0; offset != payload_value.size();) {
                     const auto count = (std::min<std::size_t>)(16384, payload_value.size() - offset);
-                    auto output = tunnel.stream().write(std::string_view(payload_value).substr(offset, count));
+                    auto output = offset == 0
+                        ? tunnel.stream().write(std::vector<std::byte>(count, std::byte{'t'}))
+                        : tunnel.stream().write(std::string_view(payload_value).substr(offset, count));
                     {
                         // Discarding a cold finish does not claim the write lane.
                         auto unused_finish = tunnel.stream().finish();

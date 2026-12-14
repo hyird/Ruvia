@@ -198,7 +198,7 @@ constexpr std::chrono::minutes alternative_service_retry_delay{5};
 }  // namespace
 
 bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept {
-    return failure == make_error_code(http_client_errc::io_error) && request.upload() == nullptr && !request.is_tunnel() && is_http_method_idempotent(request.method()) && !response.head_ready_ && response.informational_.empty() && !response.abandoned_;
+    return failure == make_error_code(http_client_errc::io_error) && !response.has_output() && is_http_method_idempotent(request.method()) && !response.head_ready_ && response.informational_.empty() && !response.abandoned_;
 }
 
 // Moves a request from buffered to in flight once a connection serves it.
@@ -770,12 +770,6 @@ void http_client_pool::spawn_request(http_client_request_storage request, operat
     state_value.effective_acquire_timeout_ = detail::constrain_http_client_timeout(config_.acquire_timeout_, request.options_.timeouts_.acquire_);
     state_value.decode_content_ = request.options_.decode_content_.value_or(config_.decode_content_);
     state_value.informational_callback_ = request.informational_;
-    if (state_value.tunnel_) {
-        request.bind_tunnel(*state_value.tunnel_);
-    }
-    if (state_value.upload_) {
-        request.bind_upload(*state_value.upload_);
-    }
     background_tasks_.spawn(execute_into(std::move(request), std::move(options), &state_value));
 }
 
@@ -784,13 +778,13 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_p
         require_accepting();
         http_client_response response(*this);
         auto& state_value = *response.state_;
-        state_value.tunnel_.emplace(state_value, config, request.udp_tunnel());
+        auto& tunnel = state_value.output_state_.emplace<http_client_tunnel_state>(state_value, config, request.udp_tunnel());
         spawn_request(std::move(request), std::move(options), state_value);
         co_await state_value.await_head("CONNECT handshake failed");
-        if (state_value.tunnel_->accepted_) {
+        if (tunnel.accepted_) {
 #ifdef RUVIA_ENABLE_HTTP3
             if (state_value.transport_ == http_client_response_transport::http3) {
-                state_value.tunnel_->bind_native_datagrams();
+                tunnel.bind_native_datagrams();
             }
 #endif
             co_return http_client_tunnel_result(http_client_tunnel(std::move(response)));
@@ -805,8 +799,7 @@ http_client_exchange http_client_pool::open_request(http_client_request_storage 
     require_accepting();
     http_client_response response(*this);
     auto& state_value = *response.state_;
-    state_value.upload_.emplace(state_value.memory_domain().worker(), upload);
-    state_value.upload_->content_released_ = upload.expectation_ == http_client_request_expectation::none;
+    state_value.output_state_.emplace<http_client_upload_state>(state_value.memory_domain().worker(), upload);
     spawn_request(std::move(request), std::move(options), state_value);
     return http_client_exchange(std::move(response));
 }
@@ -849,8 +842,8 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         } route_binding_value{*state_value};
         state_value->route_ = &request.route();
         const auto timeout = operation_deadline(options.timeout_).constrained_by(config_.request_timeout_);
-        if (state_value->upload_) {
-            state_value->upload_->redirect_deadline_ = timeout;
+        if (auto* upload = state_value->upload()) {
+            upload->redirect_deadline_ = timeout;
         }
         std::optional<linked_operation_options> linked_without_dns;
         std::optional<linked_operation_options> linked_with_dns;
@@ -903,9 +896,9 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         } catch (...) {
             // Other exception types are already captured unchanged.
         }
-        if (state_value->complete_ && state_value->upload_ && !state_value->failure_) {
-            if (!state_value->upload_->failure_) {
-                state_value->upload_->failure_ = failure;
+        if (auto* upload = state_value->upload(); state_value->complete_ && upload && !state_value->failure_) {
+            if (!upload->failure_) {
+                upload->failure_ = failure;
             }
         } else {
             state_value->discard_failed_encoded_response();
@@ -1851,11 +1844,12 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
 }
 
 task<bool> http_client_pool::send_http3_datagram(http_client_response_state& state, std::string_view payload, operation_options operation) {
-    auto* const connection_value = state.tunnel_ && state.transport_ == http_client_response_transport::http3 ? find_http3_connection(state) : nullptr;
+    auto* const tunnel = state.tunnel();
+    auto* const connection_value = tunnel && state.transport_ == http_client_response_transport::http3 ? find_http3_connection(state) : nullptr;
     if (connection_value == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
     }
-    auto lane = acquire_operation_lane(state.tunnel_->output_.operation_active_, "HTTP/3 tunnel output is already active");
+    auto lane = acquire_operation_lane(tunnel->output_.operation_active_, "HTTP/3 tunnel output is already active");
     const http_client_operation_interruption interruption(state, http_client_operation_lane::output, operation);
     try {
         const bool sent = co_await connection_value->send_datagram(state, std::as_bytes(std::span(payload.data(), payload.size())));

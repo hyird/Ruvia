@@ -124,7 +124,7 @@ private:
     template <typename stream_type>
     friend class detail::server_connection_session;
     using read_type = task<std::optional<std::span<const std::byte>>> (*)(void*, bool&, operation_options);
-    using write_type = task<void> (*)(void*, std::string, bool&, const bool&, operation_options);
+    using write_type = task<void> (*)(void*, outbound_bytes, bool&, const bool&, operation_options);
     using finish_type = task<void> (*)(void*, bool&, bool&, operation_options);
     using abort_type = void (*)(void*) noexcept;
 
