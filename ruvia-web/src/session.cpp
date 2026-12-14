@@ -1,22 +1,22 @@
 #include "ruvia/session.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdint>
+#include <cstddef>
 #include <exception>
-#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
-#include <variant>
+#include <vector>
 
 #include "context_access.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
@@ -34,32 +34,8 @@ namespace ruvia::detail {
 
 class context_session_state final {
 public:
-    struct untouched_state final {};
-
-    struct unrecognized_state final {
-        std::string id_;
-    };
-
-    struct loaded_state final {
-        std::string id_;
-        std::string payload_;
-    };
-
-    struct persist_new_state final {
-        std::string payload_;
-    };
-
-    struct rotate_state final {
-        std::string old_id_;
-        std::string payload_;
-    };
-
-    struct clear_state final {
-        std::optional<std::string> old_id_;
-    };
-
     context_session_state(const session_cookie_policy& policy, session_store_resolver resolve_store) noexcept :
-        policy_(&policy),
+        policy_(policy),
         resolve_store_(std::move(resolve_store)),
         session_(*this) {}
 
@@ -68,9 +44,6 @@ public:
 
     [[nodiscard]] request_session& session() noexcept {
         return session_;
-    }
-    [[nodiscard]] const session_cookie_policy* policy() const noexcept {
-        return policy_;
     }
     [[nodiscard]] session_store& store(context& c) {
         if (cached_store_ == nullptr) {
@@ -87,77 +60,77 @@ public:
     [[nodiscard]] bool failure_already_answered(const context& c) const noexcept {
         return phase_ == phase_type::failed && c.exception() == failure_ && context_access::has_response(c);
     }
-    void observe_presented_id(std::string_view id);
-    void load_recognized(std::string_view payload);
-    void load_recognized(std::string&& payload);
-    void set(std::string_view payload);
-    void set(std::string&& payload);
-    void set_entry(std::string_view key, std::string_view value);
-    void set_entry(std::string_view key, std::string&& value);
+    void load_recognized(std::string_view id, std::string&& payload);
+
+    template <typename text_type>
+    void set(text_type&& payload);
+    template <typename text_type>
+    void set_entry(std::string_view key, text_type&& value);
     bool remove_entry(std::string_view key);
     void clear();
     void regenerate();
 
-    [[nodiscard]] std::string_view id() const& noexcept;
+    [[nodiscard]] std::string_view id() const& noexcept {
+        return change_ == change::clear ? std::string_view{} : loaded_id_;
+    }
     [[nodiscard]] std::optional<std::string_view> get_entry(std::string_view key) const&;
     [[nodiscard]] std::size_t entry_count() const;
-    [[nodiscard]] bool is_empty() const noexcept;
-    [[nodiscard]] std::string_view payload() const&;
-    [[nodiscard]] std::string_view payload() const&& = delete;
-    void sync_serialized_payload();
-
-    [[nodiscard]] const untouched_state* untouched() const& noexcept {
-        return std::get_if<untouched_state>(&value_);
+    [[nodiscard]] bool is_empty() const noexcept {
+        return raw_.empty() && entries_.empty();
     }
-    [[nodiscard]] const untouched_state* untouched() const&& = delete;
-
-    [[nodiscard]] const unrecognized_state* unrecognized() const& noexcept {
-        return std::get_if<unrecognized_state>(&value_);
-    }
-    [[nodiscard]] const unrecognized_state* unrecognized() const&& = delete;
-
-    [[nodiscard]] const loaded_state* loaded() const& noexcept {
-        return std::get_if<loaded_state>(&value_);
-    }
-    [[nodiscard]] const loaded_state* loaded() const&& = delete;
-
-    [[nodiscard]] const persist_new_state* persist_new() const& noexcept {
-        return std::get_if<persist_new_state>(&value_);
-    }
-    [[nodiscard]] const persist_new_state* persist_new() const&& = delete;
-
-    [[nodiscard]] const rotate_state* rotate() const& noexcept {
-        return std::get_if<rotate_state>(&value_);
-    }
-    [[nodiscard]] const rotate_state* rotate() const&& = delete;
-
-    [[nodiscard]] const clear_state* cleared() const& noexcept {
-        return std::get_if<clear_state>(&value_);
-    }
-    [[nodiscard]] const clear_state* cleared() const&& = delete;
+    [[nodiscard]] const std::string& payload() const&;
+    const std::string& payload() const&& = delete;
 
 private:
+    friend struct session_access;
+
     enum class phase_type : unsigned char {
         active,
         committing,
         committed,
         failed
     };
+    enum class change : unsigned char {
+        none,
+        write,
+        clear
+    };
+    enum class payload_form : unsigned char {
+        raw,
+        parsed,
+        dirty,
+        serialized
+    };
+
+    // Literal fields borrow raw_. Only escaped or edited fields need stable
+    // storage: sorting and inserting other keys must not move their SSO bytes.
+    struct owned_text final {
+        std::string key_;
+        std::string value_;
+    };
+    struct entry final {
+        std::string_view key_;
+        std::string_view value_;
+        std::unique_ptr<owned_text> owned_;
+    };
+
     void require_mutable() const;
     void ensure_entries_parsed() const;
-    void ensure_mutable_write_state();
-    [[nodiscard]] std::string_view active_raw_payload() const noexcept;
-    void write_serialized_payload() const;
+    void clear_payload() noexcept;
 
-    const session_cookie_policy* policy_{nullptr};
+    const session_cookie_policy& policy_;
     session_store_resolver resolve_store_;
     session_store* cached_store_{nullptr};
     phase_type phase_{phase_type::active};
     std::exception_ptr failure_;
-    mutable std::variant<untouched_state, unrecognized_state, loaded_state, persist_new_state, rotate_state, clear_state> value_;
-    mutable std::map<std::string, std::string, std::less<>> entries_;
-    mutable bool entries_parsed_{false};
-    mutable bool raw_dirty_{false};
+    // Borrows the request cookie for the duration of run_session. Only a
+    // successful load grants authority to rotate or destroy this ID.
+    std::string_view loaded_id_;
+    change change_{change::none};
+    std::string raw_;
+    mutable payload_form form_{payload_form::raw};
+    mutable std::vector<entry> entries_;
+    mutable std::string serialized_;
     request_session session_;
 };
 
@@ -176,14 +149,6 @@ private:
     request_state_binding<session_state_binding> state_guard_;
 };
 
-namespace {
-
-void set_session_cookie(http_response_headers& headers, std::string_view cookie_name, std::string_view value, const cookie_options& options) {
-    headers.set_cookie(set_cookie_plan(cookie_name, value, options));
-}
-
-}  // namespace
-
 void context_session_state::require_mutable() const {
     if (phase_ != phase_type::active) {
         throw std::logic_error("session cannot change after response commit begins");
@@ -198,7 +163,7 @@ bool context_session_state::try_commit_sync() {
         std::rethrow_exception(failure_);
     }
     require_mutable();
-    if (untouched() != nullptr || unrecognized() != nullptr || loaded() != nullptr) {
+    if (change_ == change::none) {
         phase_ = phase_type::committed;
         return true;
     }
@@ -222,216 +187,96 @@ void context_session_state::fail_commit(std::exception_ptr exception) noexcept {
     phase_ = phase_type::failed;
 }
 
-void context_session_state::observe_presented_id(std::string_view id) {
+void context_session_state::load_recognized(std::string_view id, std::string&& payload) {
     require_mutable();
-    value_.template emplace<unrecognized_state>(std::string(id));
-}
-
-namespace {
-
-template <typename payload_type>
-void load_recognized_session(std::variant<context_session_state::untouched_state, context_session_state::unrecognized_state, context_session_state::loaded_state, context_session_state::persist_new_state, context_session_state::rotate_state, context_session_state::clear_state>& value, payload_type&& payload) {
-    auto* presented = std::get_if<context_session_state::unrecognized_state>(&value);
-    if (presented == nullptr) {
-        throw std::logic_error("recognized session requires a presented id");
+    if (change_ != change::none) {
+        throw std::logic_error("session changed during store load");
     }
-    std::string owned_payload(std::forward<payload_type>(payload));
-    auto id = std::move(presented->id_);
-    value.template emplace<context_session_state::loaded_state>(std::move(id), std::move(owned_payload));
-}
-
-template <typename payload_type>
-void assign_session_payload(std::variant<context_session_state::untouched_state, context_session_state::unrecognized_state, context_session_state::loaded_state, context_session_state::persist_new_state, context_session_state::rotate_state, context_session_state::clear_state>& value, payload_type&& payload) {
-    if (auto* loaded_state = std::get_if<context_session_state::loaded_state>(&value)) {
-        std::string owned_payload(std::forward<payload_type>(payload));
-        auto id = std::move(loaded_state->id_);
-        value.template emplace<context_session_state::rotate_state>(std::move(id), std::move(owned_payload));
-        return;
-    }
-    if (auto* rotated = std::get_if<context_session_state::rotate_state>(&value)) {
-        if constexpr (std::is_same_v<payload_type&&, std::string&&>) {
-            rotated->payload_ = std::move(payload);
-        } else {
-            rotated->payload_.assign(payload);
-        }
-        return;
-    }
-    if (auto* fresh = std::get_if<context_session_state::persist_new_state>(&value)) {
-        if constexpr (std::is_same_v<payload_type&&, std::string&&>) {
-            fresh->payload_ = std::move(payload);
-        } else {
-            fresh->payload_.assign(payload);
-        }
-        return;
-    }
-    if (auto* cleared = std::get_if<context_session_state::clear_state>(&value)) {
-        if (!cleared->old_id_.has_value()) {
-            value.template emplace<context_session_state::persist_new_state>(std::string(std::forward<payload_type>(payload)));
-            return;
-        }
-        std::string owned_payload(std::forward<payload_type>(payload));
-        auto old_id = std::move(*cleared->old_id_);
-        value.template emplace<context_session_state::rotate_state>(std::move(old_id), std::move(owned_payload));
-        return;
-    }
-    value.template emplace<context_session_state::persist_new_state>(std::string(std::forward<payload_type>(payload)));
-}
-
-[[nodiscard]] context_response_state& require_unbound_session_response_state(context& context_value) {
-    if (try_session(context_value) != nullptr) {
-        throw std::logic_error("session middleware is already bound");
-    }
-    return context_access::response_state(context_value);
-}
-
-void serialize_session_entries(const std::map<std::string, std::string, std::less<>>& entries, std::string& output) {
-    output.clear();
-    output.push_back('{');
-    bool first = true;
-    for (const auto& [key, value] : entries) {
-        if (!first) {
-            output.push_back(',');
-        }
-        first = false;
-        append_json_string(output, key);
-        output.push_back(':');
-        append_json_string(output, value);
-    }
-    output.push_back('}');
-}
-
-}  // namespace
-
-std::string_view context_session_state::active_raw_payload() const noexcept {
-    if (const auto* state = std::get_if<loaded_state>(&value_)) {
-        return state->payload_;
-    }
-    if (const auto* state = std::get_if<persist_new_state>(&value_)) {
-        return state->payload_;
-    }
-    if (const auto* state = std::get_if<rotate_state>(&value_)) {
-        return state->payload_;
-    }
-    return {};
+    loaded_id_ = id;
+    raw_ = std::move(payload);
 }
 
 void context_session_state::ensure_entries_parsed() const {
-    if (entries_parsed_) {
+    if (form_ != payload_form::raw) {
         return;
     }
-    std::map<std::string, std::string, std::less<>> parsed;
-    const auto raw = active_raw_payload();
-    if (!raw.empty()) {
-        std::string_view input = raw;
-        std::string decoded_key;
-        std::string decoded_val;
-        const bool ok = consume_json_object_members(input, 0, &decoded_key, [&](const json_string_token& key_tok, std::string_view& val_input) {
-            const auto key_text = json_string_text(key_tok, decoded_key);
-            if (key_text.empty()) {
-                return false;
-            }
-            const auto val_tok = parse_json_string(val_input, &decoded_val);
-            if (!val_tok.has_value()) {
-                return false;
-            }
-            const auto val_text = json_string_text(*val_tok, decoded_val);
-            if (!parsed.emplace(std::string(key_text), std::string(val_text)).second) {
-                return false;
-            }
-            return true;
-        });
-        skip_json_whitespace(input);
-        if (!ok || !input.empty()) {
-            throw std::logic_error("session payload is not a valid JSON string map");
+    if (raw_.empty()) {
+        form_ = payload_form::parsed;
+        return;
+    }
+
+    // Publish only a fully validated dictionary. Reuse capacity across raw
+    // replacements, but never expose a partial parse after an exception.
+    std::vector<entry> parsed;
+    parsed.swap(entries_);
+    std::string_view input = raw_;
+    std::string decoded_key;
+    std::string decoded_value;
+    bool ordered = true;
+    bool valid = consume_json_object_members(input, 0, &decoded_key, [&](const json_string_token& key, std::string_view& remaining) {
+        if (key.raw().empty()) {
+            return false;
         }
-    }
-    entries_ = std::move(parsed);
-    entries_parsed_ = true;
-}
-
-void context_session_state::ensure_mutable_write_state() {
-    if (auto* loaded_val = std::get_if<loaded_state>(&value_)) {
-        auto id = std::move(loaded_val->id_);
-        auto existing_payload = std::move(loaded_val->payload_);
-        value_.template emplace<rotate_state>(std::move(id), std::move(existing_payload));
-        return;
-    }
-    if (auto* cleared_val = std::get_if<clear_state>(&value_)) {
-        if (cleared_val->old_id_.has_value()) {
-            auto old_id = std::move(*cleared_val->old_id_);
-            value_.template emplace<rotate_state>(std::move(old_id), std::string{});
-        } else {
-            value_.template emplace<persist_new_state>(std::string{});
+        const auto value = parse_json_string(remaining, &decoded_value);
+        if (!value) {
+            return false;
         }
-        return;
+        entry item{key.raw(), value->raw(), nullptr};
+        if (key.encoding() == json_string_encoding::escaped || value->encoding() == json_string_encoding::escaped) {
+            item.owned_ = std::make_unique<owned_text>();
+            if (key.encoding() == json_string_encoding::escaped) {
+                item.owned_->key_ = std::move(decoded_key);
+                item.key_ = item.owned_->key_;
+            }
+            if (value->encoding() == json_string_encoding::escaped) {
+                item.owned_->value_ = std::move(decoded_value);
+                item.value_ = item.owned_->value_;
+            }
+        }
+        ordered = ordered && (parsed.empty() || parsed.back().key_ < item.key_);
+        parsed.push_back(std::move(item));
+        return true;
+    });
+    skip_json_whitespace(input);
+    // Our own serialized maps are already in strict byte order.
+    if (valid && !ordered) {
+        std::ranges::sort(parsed, {}, &entry::key_);
+        valid = std::ranges::adjacent_find(parsed, {}, &entry::key_) == parsed.end();
     }
-    if (std::holds_alternative<untouched_state>(value_) || std::holds_alternative<unrecognized_state>(value_)) {
-        value_.template emplace<persist_new_state>(std::string{});
+    if (!valid || !input.empty()) {
+        throw std::logic_error("session payload is not a valid JSON string map");
     }
+    entries_.swap(parsed);
+    form_ = payload_form::parsed;
 }
 
-void context_session_state::write_serialized_payload() const {
-    if (!raw_dirty_) {
-        return;
-    }
-    std::string serialized;
-    serialize_session_entries(entries_, serialized);
-    if (auto* loaded_val = std::get_if<loaded_state>(&value_)) {
-        loaded_val->payload_ = std::move(serialized);
-    } else if (auto* fresh = std::get_if<persist_new_state>(&value_)) {
-        fresh->payload_ = std::move(serialized);
-    } else if (auto* rotated = std::get_if<rotate_state>(&value_)) {
-        rotated->payload_ = std::move(serialized);
-    }
-    raw_dirty_ = false;
+void context_session_state::clear_payload() noexcept {
+    // A stream can outlive its response head. Release the old payload now,
+    // but retain the loaded ID for destruction or a later replacement.
+    std::vector<entry>().swap(entries_);
+    std::string().swap(raw_);
+    std::string().swap(serialized_);
+    form_ = payload_form::raw;
+    change_ = change::clear;
 }
 
-void context_session_state::sync_serialized_payload() {
-    write_serialized_payload();
-}
-
-void context_session_state::load_recognized(std::string_view payload) {
-    require_mutable();
-    entries_.clear();
-    entries_parsed_ = false;
-    raw_dirty_ = false;
-    load_recognized_session(value_, payload);
-}
-
-void context_session_state::load_recognized(std::string&& payload) {
-    require_mutable();
-    entries_.clear();
-    entries_parsed_ = false;
-    raw_dirty_ = false;
-    load_recognized_session(value_, std::move(payload));
-}
-
-void context_session_state::set(std::string_view payload) {
+template <typename text_type>
+void context_session_state::set(text_type&& payload) {
     require_mutable();
     if (payload.empty()) {
-        clear();
+        clear_payload();
         return;
     }
-    // payload may be a view into entries_ returned by get().
-    assign_session_payload(value_, payload);
+    // The input can be a slice of raw_, an edited value, or serialized_.
+    raw_.assign(std::forward<text_type>(payload));
     entries_.clear();
-    entries_parsed_ = false;
-    raw_dirty_ = false;
+    serialized_.clear();
+    form_ = payload_form::raw;
+    change_ = change::write;
 }
 
-void context_session_state::set(std::string&& payload) {
-    require_mutable();
-    if (payload.empty()) {
-        clear();
-        return;
-    }
-    assign_session_payload(value_, std::move(payload));
-    entries_.clear();
-    entries_parsed_ = false;
-    raw_dirty_ = false;
-}
-
-void context_session_state::set_entry(std::string_view key, std::string_view value) {
+template <typename text_type>
+void context_session_state::set_entry(std::string_view key, text_type&& value) {
     require_mutable();
     if (key.empty() || !::ruvia::is_valid_utf8(key)) {
         throw std::invalid_argument("session key must be non-empty valid UTF-8");
@@ -440,31 +285,26 @@ void context_session_state::set_entry(std::string_view key, std::string_view val
         throw std::invalid_argument("session value must be valid UTF-8");
     }
     ensure_entries_parsed();
-    if (const auto it = entries_.find(key); it != entries_.end()) {
-        it->second.assign(value);
-    } else {
-        entries_.emplace(std::string(key), std::string(value));
+    const auto it = std::ranges::lower_bound(entries_, key, {}, &entry::key_);
+    if (it == entries_.end() || it->key_ != key) {
+        entry item;
+        item.owned_ = std::make_unique<owned_text>();
+        // key may borrow the string being transferred as value.
+        item.owned_->key_.assign(key);
+        item.owned_->value_.assign(std::forward<text_type>(value));
+        item.key_ = item.owned_->key_;
+        item.value_ = item.owned_->value_;
+        entries_.insert(it, std::move(item));
+    } else if (it->value_ != value) {
+        if (!it->owned_) {
+            it->owned_ = std::make_unique<owned_text>();
+        }
+        it->owned_->value_.assign(std::forward<text_type>(value));
+        it->value_ = it->owned_->value_;
     }
-    ensure_mutable_write_state();
-    raw_dirty_ = true;
-}
-
-void context_session_state::set_entry(std::string_view key, std::string&& value) {
-    require_mutable();
-    if (key.empty() || !::ruvia::is_valid_utf8(key)) {
-        throw std::invalid_argument("session key must be non-empty valid UTF-8");
-    }
-    if (!::ruvia::is_valid_utf8(value)) {
-        throw std::invalid_argument("session value must be valid UTF-8");
-    }
-    ensure_entries_parsed();
-    if (const auto it = entries_.find(key); it != entries_.end()) {
-        it->second = std::move(value);
-    } else {
-        entries_.emplace(std::string(key), std::move(value));
-    }
-    ensure_mutable_write_state();
-    raw_dirty_ = true;
+    // Even an equal-value write rotates the ID and requests map serialization.
+    change_ = change::write;
+    form_ = payload_form::dirty;
 }
 
 bool context_session_state::remove_entry(std::string_view key) {
@@ -473,65 +313,30 @@ bool context_session_state::remove_entry(std::string_view key) {
         return false;
     }
     ensure_entries_parsed();
-    const auto it = entries_.find(key);
-    if (it == entries_.end()) {
+    const auto it = std::ranges::lower_bound(entries_, key, {}, &entry::key_);
+    if (it == entries_.end() || it->key_ != key) {
         return false;
     }
-    ensure_mutable_write_state();
-    entries_.erase(it);
-    if (entries_.empty()) {
-        clear();
+    if (entries_.size() == 1) {
+        clear_payload();
     } else {
-        raw_dirty_ = true;
+        entries_.erase(it);
+        change_ = change::write;
+        form_ = payload_form::dirty;
     }
     return true;
 }
 
 void context_session_state::clear() {
     require_mutable();
-    entries_.clear();
-    entries_parsed_ = false;
-    raw_dirty_ = false;
-    if (std::get_if<clear_state>(&value_) != nullptr) {
-        return;
-    }
-    if (auto* state = std::get_if<loaded_state>(&value_)) {
-        std::optional<std::string> id(std::move(state->id_));
-        value_.template emplace<clear_state>(std::move(id));
-        return;
-    }
-    if (auto* rotated = std::get_if<rotate_state>(&value_)) {
-        std::optional<std::string> id(std::move(rotated->old_id_));
-        value_.template emplace<clear_state>(std::move(id));
-        return;
-    }
-    value_.template emplace<clear_state>(std::nullopt);
+    clear_payload();
 }
 
 void context_session_state::regenerate() {
     require_mutable();
-    auto* state = std::get_if<loaded_state>(&value_);
-    if (state == nullptr) {
-        return;
+    if (change_ == change::none && !loaded_id_.empty()) {
+        change_ = raw_.empty() ? change::clear : change::write;
     }
-    write_serialized_payload();
-    auto old_id = std::move(state->id_);
-    auto payload = std::move(state->payload_);
-    if (payload.empty()) {
-        value_.template emplace<clear_state>(std::optional<std::string>(std::move(old_id)));
-    } else {
-        value_.template emplace<rotate_state>(std::move(old_id), std::move(payload));
-    }
-}
-
-std::string_view context_session_state::id() const& noexcept {
-    if (const auto* state = std::get_if<loaded_state>(&value_)) {
-        return state->id_;
-    }
-    if (const auto* rotated = std::get_if<rotate_state>(&value_)) {
-        return rotated->old_id_;
-    }
-    return {};
 }
 
 std::optional<std::string_view> context_session_state::get_entry(std::string_view key) const& {
@@ -539,11 +344,11 @@ std::optional<std::string_view> context_session_state::get_entry(std::string_vie
         return std::nullopt;
     }
     ensure_entries_parsed();
-    const auto it = entries_.find(key);
-    if (it == entries_.end()) {
+    const auto it = std::ranges::lower_bound(entries_, key, {}, &entry::key_);
+    if (it == entries_.end() || it->key_ != key) {
         return std::nullopt;
     }
-    return std::string_view(it->second);
+    return it->value_;
 }
 
 std::size_t context_session_state::entry_count() const {
@@ -554,15 +359,41 @@ std::size_t context_session_state::entry_count() const {
     return entries_.size();
 }
 
-bool context_session_state::is_empty() const noexcept {
-    // Even an empty entry map serializes as "{}", not as an empty payload.
-    return !raw_dirty_ && active_raw_payload().empty();
+const std::string& context_session_state::payload() const& {
+    if (form_ == payload_form::dirty) {
+        // Leave raw_ intact: unchanged keys and values still point into it.
+        // Six punctuation bytes per pair, plus the final closing brace.
+        std::size_t size = 1;
+        for (const auto& item : entries_) {
+            size = saturating_add(saturating_add(size, std::size_t{6}), saturating_add(item.key_.size(), item.value_.size()));
+        }
+        serialized_.clear();
+        serialized_.reserve(size);
+        serialized_.push_back('{');
+        for (const auto& item : entries_) {
+            if (serialized_.size() != 1) {
+                serialized_.push_back(',');
+            }
+            append_json_string(serialized_, item.key_);
+            serialized_.push_back(':');
+            append_json_string(serialized_, item.value_);
+        }
+        serialized_.push_back('}');
+        form_ = payload_form::serialized;
+    }
+    return form_ == payload_form::serialized ? serialized_ : raw_;
 }
 
-std::string_view context_session_state::payload() const& {
-    write_serialized_payload();
-    return active_raw_payload();
+namespace {
+
+[[nodiscard]] context_response_state& require_unbound_session_response_state(context& context_value) {
+    if (try_session(context_value) != nullptr) {
+        throw std::logic_error("session middleware is already bound");
+    }
+    return context_access::response_state(context_value);
 }
+
+}  // namespace
 
 session_access::binding_guard::binding_guard(context& context_value, context_session_state& state_value) :
     before_commit_(require_unbound_session_response_state(context_value), &state_value, &session_access::try_commit_sync, &session_access::commit),
@@ -752,10 +583,9 @@ const session_config& validate_cookie_config(const session_config& source_value)
     const auto cookie = c.request().unique_cookie(policy.cookie_name());
     if (cookie.status_ == unique_lookup_status::found) {
         if (const auto verified_id = policy.verify_cookie_id(cookie.value_)) {
-            state_value.observe_presented_id(*verified_id);
             auto stored = co_await state_value.store(c).load(std::string(*verified_id), {.stop_token_ = c.stop_token()});
             if (stored) {
-                state_value.load_recognized(std::move(*stored));
+                state_value.load_recognized(*verified_id, std::move(*stored));
             }
         }
     }
@@ -844,43 +674,41 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
         co_return;
     }
     try {
-        if (const auto* policy_ptr = state_value.policy()) {
-            const auto& policy = *policy_ptr;
-            const auto scheme = context_value.connection().scheme();
-            const operation_options store_options{.stop_token_ = context_value.stop_token()};
-            // Session Cookie 属于明确的跨替换响应策略，只在最终交付/流提交时应用。
-            // 存储成功后通过无分配移动发布完整字段，既有 commit guard 保证只持久化一次。
-            auto& response = detail::context_access::response_policy(context_value);
-            auto staged = response.headers().clone(1);
-            // Build and validate the cookie for this transport before changing the store.
-            // A failed cookie plan (e.g. SameSite=None over plain HTTP) must not revoke the old ID.
-            const auto cookie_name = policy.cookie_name();
-            state_value.sync_serialized_payload();
-            if (const auto* cleared = state_value.cleared()) {
-                detail::set_session_cookie(staged, cookie_name, "", policy.deletion_cookie_attributes(scheme));
-                if (cleared->old_id_.has_value()) {
-                    (void)(co_await state_value.store(context_value).destroy(*cleared->old_id_, store_options));
-                }
-            } else {
-                auto new_id = session_cookie_policy::generate_id();
-                detail::set_session_cookie(staged, cookie_name, policy.format_cookie_value(new_id), policy.cookie_attributes(scheme));
-                const auto* rotated = state_value.rotate();
-                auto& store = state_value.store(context_value);
-                auto operation = rotated != nullptr ? store.rotate(rotated->old_id_, std::move(new_id), rotated->payload_, policy.ttl(), store_options) : store.save(std::move(new_id), state_value.persist_new()->payload_, policy.ttl(), store_options);
-                if (!(co_await std::move(operation))) {
-                    const http_protocol_error conflict(http_status::conflict, static_text{"session_conflict"}, "session expired or was revoked; retry with a new session");
-                    if (target == commit_target::stream_or_upgrade_head) {
-                        // The head transaction may proceed only on success. Its
-                        // dispatch boundary renders the error before any bytes go out.
-                        throw conflict;
-                    }
-                    co_await context_value.respond_error(http_error_view{.status_ = conflict.status(), .code_ = conflict.code(), .message_ = std::string_view(conflict.what())});
-                    state_value.finish_commit();
-                    co_return;
-                }
+        const auto& policy = state_value.policy_;
+        const auto loaded_id = state_value.loaded_id_;
+        const auto scheme = context_value.connection().scheme();
+        const operation_options store_options{.stop_token_ = context_value.stop_token()};
+        // Validate the cookie before changing the store. Publish its headers
+        // only after the store accepts the write.
+        auto& response = detail::context_access::response_policy(context_value);
+        auto staged = response.headers().clone(1);
+        const auto cookie_name = policy.cookie_name();
+        if (state_value.change_ == context_session_state::change::clear) {
+            staged.set_cookie(set_cookie_plan(cookie_name, "", policy.deletion_cookie_attributes(scheme)));
+            if (!loaded_id.empty()) {
+                (void)(co_await state_value.store(context_value).destroy(std::string(loaded_id), store_options));
             }
-            response.commit_headers(std::move(staged));
+        } else {
+            const auto& payload = state_value.payload();
+            auto new_id = session_cookie_policy::generate_id();
+            {
+                const auto cookie = policy.format_cookie_value(new_id);
+                staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
+            }
+            auto& store = state_value.store(context_value);
+            auto operation = loaded_id.empty() ? store.save(std::move(new_id), payload, policy.ttl(), store_options) : store.rotate(std::string(loaded_id), std::move(new_id), payload, policy.ttl(), store_options);
+            if (!(co_await std::move(operation))) {
+                const http_protocol_error conflict(http_status::conflict, static_text{"session_conflict"}, "session expired or was revoked; retry with a new session");
+                if (target == commit_target::stream_or_upgrade_head) {
+                    // Let the head transaction render the failure before sending bytes.
+                    throw conflict;
+                }
+                co_await context_value.respond_error(http_error_view{.status_ = conflict.status(), .code_ = conflict.code(), .message_ = std::string_view(conflict.what())});
+                state_value.finish_commit();
+                co_return;
+            }
         }
+        response.commit_headers(std::move(staged));
         state_value.finish_commit();
     } catch (...) {
         state_value.fail_commit(std::current_exception());

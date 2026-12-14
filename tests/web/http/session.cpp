@@ -294,6 +294,15 @@ private:
     return std::nullopt;
 }
 
+template <typename callback_type>
+[[nodiscard]] ruvia::dispatch_response with_loaded_session(std::shared_ptr<memory_session_store> store, std::string_view id, callback_type& callback) {
+    ruvia::test_app app;
+    app.controllers<memory_session_controller>();
+    app.use<ruvia::session_middleware>(std::move(store), ruvia::session_config{});
+    app.use<ruvia::test::context_callback<callback_type>>(&callback);
+    return app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("sid", id));
+}
+
 }  // namespace memory_session_test
 
 TEST(Ruvia, session_middleware_custom_memory_store_lifecycle_and_csrf) {
@@ -463,6 +472,78 @@ TEST(Ruvia, session_raw_payload_can_borrow_a_parsed_entry) {
     ASSERT_TRUE(rotated.has_value());
     const auto fetched = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("sid", *rotated));
     EXPECT_EQ(fetched.body(), payload);
+}
+
+TEST(Ruvia, session_edits_keep_unmodified_fields_and_rotate_once_after_clear) {
+    const auto store = std::make_shared<memory_session_test::memory_session_store>();
+    const auto id = ruvia::session_cookie_policy::generate_id();
+    store->entries_.emplace(id, R"({"z":"literal","\u0062":"one\ntwo","a":"old"})");
+    auto edit = [&id](ruvia::context& c) -> ruvia::task<void> {
+        auto& current = ruvia::session(c);
+        EXPECT_EQ(current.get("b"), "one\ntwo");
+        current.set("a", current.get("z").value());
+        const std::string first(current.payload());
+        current.set("c", current.get("b").value());
+        EXPECT_TRUE(current.remove("a"));
+        EXPECT_EQ(current.get("z"), "literal");
+        current.set_raw_payload(current.payload());
+        EXPECT_EQ(current.get("c"), "one\ntwo");
+        EXPECT_FALSE(current.contains("a"));
+        current.set_raw_payload(first);
+        EXPECT_EQ(current.get("a"), "literal");
+        EXPECT_FALSE(current.contains("c"));
+        current.clear();
+        EXPECT_TRUE(current.id().empty());
+        std::string value = "key and a transferred value longer than inline storage";
+        const auto key = std::string_view(value).substr(0, 3);
+        current.set(key, std::move(value));
+        current.regenerate();
+        EXPECT_EQ(current.id(), id);
+        c.respond(c.text("edited"));
+        co_return;
+    };
+    const auto response = memory_session_test::with_loaded_session(store, id, edit);
+    ASSERT_EQ(response.body(), "edited");
+    const auto rotated = memory_session_test::find_set_cookie_value(response, "sid");
+    ASSERT_TRUE(rotated);
+    EXPECT_FALSE(store->entries_.contains(id));
+    EXPECT_EQ(store->rotate_count_, 1U);
+    EXPECT_EQ(store->entries_.at(*rotated), R"({"key":"key and a transferred value longer than inline storage"})");
+}
+
+TEST(Ruvia, session_writing_the_loaded_value_still_replaces_the_id) {
+    const auto store = std::make_shared<memory_session_test::memory_session_store>();
+    const auto id = ruvia::session_cookie_policy::generate_id();
+    store->entries_.emplace(id, R"({"user":"alice"})");
+    auto rewrite = [](ruvia::context& c) -> ruvia::task<void> {
+        auto& current = ruvia::session(c);
+        current.set("user", current.get("user").value());
+        c.respond(c.text("ok"));
+        co_return;
+    };
+    const auto response = memory_session_test::with_loaded_session(store, id, rewrite);
+    const auto rotated = memory_session_test::find_set_cookie_value(response, "sid");
+    ASSERT_TRUE(rotated);
+    EXPECT_FALSE(store->entries_.contains(id));
+    EXPECT_EQ(store->entries_.at(*rotated), R"({"user":"alice"})");
+}
+
+TEST(Ruvia, session_duplicate_decoded_keys_never_expose_or_commit_a_partial_dictionary) {
+    const auto store = std::make_shared<memory_session_test::memory_session_store>();
+    const auto id = ruvia::session_cookie_policy::generate_id();
+    constexpr std::string_view invalid = R"({"z":"first","a":"other","\u007a":"second"})";
+    store->entries_.emplace(id, invalid);
+    auto inspect = [](ruvia::context& c) -> ruvia::task<void> {
+        auto& current = ruvia::session(c);
+        EXPECT_THROW((void)current.get("a"), std::logic_error);
+        EXPECT_THROW(current.set("new", "value"), std::logic_error);
+        c.respond(c.text(current.payload()));
+        co_return;
+    };
+    const auto response = memory_session_test::with_loaded_session(store, id, inspect);
+    EXPECT_EQ(response.body(), invalid);
+    EXPECT_FALSE(response.header("Set-Cookie"));
+    EXPECT_EQ(store->entries_.at(id), invalid);
 }
 
 TEST(Ruvia, session_empty_reports_payload_emptiness_after_entry_access) {
