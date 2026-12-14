@@ -1462,6 +1462,10 @@ TEST(Ruvia, http_accept_match_calendar_ranges_match_all_repeated_values) {
     ruvia::http_accept_match status;
     status.update_media_type(R"(text/calendar;optinfo="declined";q=0.7, text/calendar;optinfo=accepted;OptInfo="declined";q=0.4)", "text/calendar;optinfo=declined;optinfo=accepted");
     EXPECT_EQ(status.quality(), 400);
+
+    ruvia::http_accept_match plain;
+    plain.update_media_type("text/*;component=event;component=event;q=0, */*;q=0.6", "text/plain;component=event");
+    EXPECT_EQ(plain.quality(), 600);
 }
 
 TEST(Ruvia, http_accept_match_calendar_uses_default_utf8_charset) {

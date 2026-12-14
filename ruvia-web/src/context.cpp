@@ -30,6 +30,7 @@
 #include "http_request_admission.h"
 #include "inline_storage.h"
 #include "request_cookie.h"
+#include "request_negotiation.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/binary_text_encoding.h"
@@ -1320,87 +1321,87 @@ enum class query_lookup { first,
     return result;
 }
 
-enum class route_param_cache_mode {
-    decoded_only,
-    field_list,
-};
-
-// A scalar lookup can borrow directly when no capture needs decoding.
-// Otherwise, record encoded captures while sizing their shared storage.
-[[nodiscard]] const request_name_value_list* try_ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage, route_param_cache_mode mode, bool& invalid_out) {
-    invalid_out = false;
-    auto& cache = request_storage.route_params_;
-    if (cache) {
-        return &*cache;
-    }
-    if (request_storage.route_params_invalid_) {
-        invalid_out = true;
-        return nullptr;
-    }
-    if (request_storage.route_params_unencoded_ && mode == route_param_cache_mode::decoded_only) {
-        return nullptr;
-    }
-    std::size_t decoded_capacity = 0;
+// Validate all captures together, including a wildcard not selected by the
+// caller. Only multiple escaped values need descriptors to delimit their bytes.
+[[nodiscard]] bool decode_route_params(std::span<const std::string_view> names, std::span<const std::string_view> values, detail::context_request_storage& storage) {
+    auto& cache = storage.route_params_;
     std::bitset<detail::max_route_params> encoded;
-    if (!request_storage.route_params_unencoded_) {
-        for (std::size_t i = 0; i < param_count; ++i) {
-            if (has_url_encoding(param_values[i], url_decode_mode::percent)) {
-                encoded[i] = true;
-                decoded_capacity += param_values[i].size();
-            }
-        }
-        request_storage.route_params_unencoded_ = decoded_capacity == 0;
-        if (request_storage.route_params_unencoded_ && mode == route_param_cache_mode::decoded_only) {
-            return nullptr;
+    std::size_t capacity = 0;
+    std::size_t decoded_index = values.size();
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (has_url_encoding(values[i], url_decode_mode::percent)) {
+            encoded.set(i);
+            decoded_index = i;
+            // Captures are disjoint slices of the same request path.
+            capacity += values[i].size();
         }
     }
-    auto& decoded_bytes = request_storage.decoded_route_params_;
-    decoded_bytes.clear();
-    decoded_bytes.resize(decoded_capacity);
+    if (capacity == 0) {
+        cache.emplace<std::size_t>(values.size());
+        return true;
+    }
+    const bool multiple = encoded.count() > 1;
+    auto fields = detail::request_name_value_list_access::make();
+    if (multiple) {
+        detail::request_name_value_list_access::reserve(fields, values.size());
+    }
+    auto& bytes = storage.decoded_route_params_;
+    bytes.resize(capacity);
     std::size_t cursor = 0;
-    auto params = detail::request_name_value_list_access::make();
-    detail::request_name_value_list_access::reserve(params, param_count);
-    for (std::size_t i = 0; i < param_count; ++i) {
-        std::string_view decoded_value = param_values[i];
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        auto value = values[i];
         if (encoded[i]) {
-            char* const out = decoded_bytes.data() + cursor;
-            const auto size = decode_url_bytes(decoded_value, std::span<char>(out, decoded_bytes.size() - cursor), param_names[i] == "*" ? url_decode_mode::path : url_decode_mode::percent);
+            const auto out = std::span<char>(bytes).subspan(cursor);
+            const auto size = decode_url_bytes(value, out, names[i] == "*" ? url_decode_mode::path : url_decode_mode::percent);
             if (!size) {
-                decoded_bytes.clear();
-                request_storage.route_params_invalid_ = true;
-                invalid_out = true;
-                return nullptr;
+                bytes.clear();
+                cache.emplace<detail::route_param_status>(detail::route_param_status::invalid);
+                return false;
             }
-            decoded_value = std::string_view(out, *size);
+            value = std::string_view(out.data(), *size);
             cursor += *size;
         }
-        detail::request_name_value_list_access::push_back(params, http_header_view{param_names[i], decoded_value});
+        if (multiple) {
+            detail::request_name_value_list_access::push_back(fields, http_header_view{names[i], value});
+        }
     }
-    return &cache.emplace(std::move(params));
+    if (multiple) {
+        cache.emplace<request_name_value_list>(std::move(fields));
+    } else {
+        bytes.resize(cursor);
+        cache.emplace<std::size_t>(decoded_index);
+    }
+    return true;
 }
 
-[[nodiscard]] const request_name_value_list* ensure_route_params(const std::string_view* param_names, const std::string_view* param_values, std::size_t param_count, detail::context_request_storage& request_storage, route_param_cache_mode mode) {
-    bool invalid = false;
-    const auto* list = try_ensure_route_params(param_names, param_values, param_count, request_storage, mode, invalid);
-    if (invalid) {
-        throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
-    }
-    return list;
-}
+// The route binding supplies two parallel spans. Keep the current binding
+// separate from the request-owned bytes that survive materialization.
+struct route_param_view final {
+    std::span<const std::string_view> names_;
+    std::span<const std::string_view> values_;
+    detail::context_request_storage& storage_;
 
-[[nodiscard]] std::string_view negotiation_header_name(context_request::negotiable_field field) noexcept {
-    switch (field) {
-        case context_request::negotiable_field::language:
-            return "Accept-Language";
-        case context_request::negotiable_field::encoding:
-            return "Accept-Encoding";
-        case context_request::negotiable_field::charset:
-            return "Accept-Charset";
-        case context_request::negotiable_field::media_type:
-            break;
+    [[nodiscard]] bool prepare() const {
+        const auto* status = std::get_if<detail::route_param_status>(&storage_.route_params_);
+        return !status || (*status == detail::route_param_status::unread && decode_route_params(names_, values_, storage_));
     }
-    return "Accept";
-}
+
+    [[nodiscard]] std::string_view value_at(std::size_t index) const noexcept {
+        if (const auto* decoded = std::get_if<std::size_t>(&storage_.route_params_)) {
+            return index == *decoded ? std::string_view(storage_.decoded_route_params_) : values_[index];
+        }
+        return std::get<request_name_value_list>(storage_.route_params_)[index].value();
+    }
+
+    [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const noexcept {
+        for (std::size_t i = 0; i < names_.size(); ++i) {
+            if (names_[i] == name) {
+                return value_at(i);
+            }
+        }
+        return std::nullopt;
+    }
+};
 
 [[nodiscard]] multipart_boundary get_multipart_boundary(const http_request& request) {
     const auto boundary = parse_multipart_boundary(request.header("Content-Type").value_or(std::string_view{}));
@@ -2147,108 +2148,48 @@ const request_name_value_list& context_request::param_fields() const {
     if (context_->param_count_ == 0) {
         return empty_request_fields();
     }
-    return *ensure_route_params(context_->param_names_, context_->param_values_, context_->param_count_, context_->request_storage(), route_param_cache_mode::field_list);
+    auto& storage = context_->request_storage();
+    const route_param_view params{{context_->param_names_, context_->param_count_}, {context_->param_values_, context_->param_count_}, storage};
+    if (!params.prepare()) {
+        throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
+    }
+    if (const auto* fields = std::get_if<request_name_value_list>(&storage.route_params_)) {
+        return *fields;
+    }
+    auto fields = detail::request_name_value_list_access::make();
+    detail::request_name_value_list_access::reserve(fields, params.values_.size());
+    for (std::size_t i = 0; i < params.values_.size(); ++i) {
+        detail::request_name_value_list_access::push_back(fields, http_header_view{params.names_[i], params.value_at(i)});
+    }
+    return storage.route_params_.emplace<request_name_value_list>(std::move(fields));
 }
 
 std::optional<std::string_view> context_request::param(std::string_view name) const {
     if (context_->param_count_ == 0) {
         return std::nullopt;
     }
-    if (const auto* fields = ensure_route_params(context_->param_names_, context_->param_values_, context_->param_count_, context_->request_storage(), route_param_cache_mode::decoded_only)) {
-        return fields->get(name);
+    const route_param_view params{{context_->param_names_, context_->param_count_}, {context_->param_values_, context_->param_count_}, context_->request_storage()};
+    if (!params.prepare()) {
+        throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
     }
-    for (std::size_t i = context_->param_count_; i > 0; --i) {
-        if (context_->param_names_[i - 1] == name) {
-            return context_->param_values_[i - 1];
-        }
-    }
-    return std::nullopt;
+    return params.get(name);
 }
-
-namespace {
-
-template <typename offer_type>
-std::optional<std::string_view> select_offer(context_request::negotiable_field field, std::span<const offer_type> supported, std::span<const http_header_view> headers) noexcept {
-    using negotiable_field = context_request::negotiable_field;
-    if (supported.empty()) {
-        return std::nullopt;
-    }
-
-    const bool media_type = field == negotiable_field::media_type;
-    const bool encoding = field == negotiable_field::encoding;
-    const auto header_name = negotiation_header_name(field);
-    const auto token_mode = field == negotiable_field::language ? http_accept_token_match_mode::language_prefix : http_accept_token_match_mode::charset;
-
-    static constexpr std::size_t inline_value_capacity = 8;
-    std::array<std::string_view, inline_value_capacity> inline_values{};
-    std::size_t matching_count = 0;
-    bool saw_header = false;
-    for (const auto& header_field : headers) {
-        if (!http_ascii_equals_ignore_case(header_field.name(), header_name)) {
-            continue;
-        }
-        saw_header = true;
-        if (header_field.value().empty()) {
-            continue;
-        }
-        if (matching_count < inline_values.size()) {
-            inline_values[matching_count] = header_field.value();
-        }
-        ++matching_count;
-    }
-    if (!saw_header) {
-        return supported.front();
-    }
-    if (matching_count == 0 && !encoding) {
-        return std::nullopt;
-    }
-    std::optional<std::string_view> best;
-    int best_quality = 0;
-    const bool use_inline_values = matching_count <= inline_values.size();
-    for (const std::string_view offered : supported) {
-        http_accept_match match;
-        http_accepted_encoding_quality encoding_quality;
-        const auto accumulate = [&](std::string_view field_value) noexcept {
-            if (media_type) {
-                match.update_media_type(field_value, offered);
-            } else if (encoding) {
-                encoding_quality.update(field_value, offered);
-            } else {
-                match.update_token(field_value, offered, token_mode);
-            }
-        };
-        if (use_inline_values) {
-            for (std::size_t i = 0; i < matching_count; ++i) {
-                accumulate(inline_values[i]);
-            }
-        } else {
-            for (const auto& header_field : headers) {
-                if (http_ascii_equals_ignore_case(header_field.name(), header_name) && !header_field.value().empty()) {
-                    accumulate(header_field.value());
-                }
-            }
-        }
-        const auto quality = encoding ? encoding_quality.quality(http_ascii_equals_ignore_case(offered, "identity")) : match.quality();
-        if (quality == 0) {
-            continue;
-        }
-        // Strictly greater, so `supported` order breaks the client's ties and
-        // reads as the server's own preference.
-        if (quality > best_quality) {
-            best_quality = quality;
-            best = offered;
-        }
-    }
-
-    // An empty Accept-Encoding accepts identity; other empty negotiation fields
-    // match no representation.
-    return best;
-}
-
-}  // namespace
 
 std::optional<std::string_view> context_request::negotiate(negotiable_field field, argument_list<std::string_view> offers) const noexcept {
-    return select_offer(field, offers.span(), context_->request_.headers());
+    if (offers.empty()) {
+        return std::nullopt;
+    }
+    switch (field) {
+        case negotiable_field::media_type:
+            return detail::negotiate_request_media_type(context_->request_, offers.span());
+        case negotiable_field::encoding:
+            return detail::negotiate_request_encoding(context_->request_, offers.span());
+        case negotiable_field::language:
+            return detail::negotiate_request_token(context_->request_, offers.span(), http_accept_token_match_mode::language_prefix);
+        case negotiable_field::charset:
+            return detail::negotiate_request_token(context_->request_, offers.span(), http_accept_token_match_mode::charset);
+    }
+    return std::nullopt;
 }
 
 namespace detail {
@@ -2257,19 +2198,11 @@ tl::expected<std::optional<std::string_view>, request_param_error> try_request_p
     if (context_value.param_count_ == 0) {
         return std::optional<std::string_view>{};
     }
-    bool invalid = false;
-    if (const auto* fields = try_ensure_route_params(context_value.param_names_, context_value.param_values_, context_value.param_count_, context_value.request_storage(), route_param_cache_mode::decoded_only, invalid)) {
-        return fields->get(name);
-    }
-    if (invalid) {
+    const route_param_view params{{context_value.param_names_, context_value.param_count_}, {context_value.param_values_, context_value.param_count_}, context_value.request_storage()};
+    if (!params.prepare()) {
         return tl::unexpected(request_param_error(request_param_error_code::invalid_value, std::string(name), "invalid_param", "invalid route parameter"));
     }
-    for (std::size_t i = context_value.param_count_; i > 0; --i) {
-        if (context_value.param_names_[i - 1] == name) {
-            return std::optional<std::string_view>{context_value.param_values_[i - 1]};
-        }
-    }
-    return std::optional<std::string_view>{};
+    return params.get(name);
 }
 
 task<tl::expected<std::string_view, request_bind_error>> try_read_unscoped_request_body_text(context& context_value, operation_options operation) {

@@ -514,6 +514,38 @@ TEST(Ruvia, context_request_negotiate_applies_a_late_media_range_to_only_its_var
     });
 }
 
+TEST(Ruvia, context_request_negotiate_applies_the_parameter_limit_per_offer) {
+    std::string full = "text/plain";
+    for (int i = 0; i < 64; ++i) {
+        full.append(";p").append(std::to_string(i)).append("=v");
+    }
+    const auto excessive = full + ";extra=v";
+    auto request = make_request("/", {http_header_view{"Accept", "text/plain;p63=v, */*;q=0.2"}});
+    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        constexpr auto field = ruvia::context_request::negotiable_field::media_type;
+        EXPECT_EQ(context_value.request().negotiate(field, {"text/plain;a=b", excessive, full}), full);
+        EXPECT_EQ(context_value.request().negotiate(field, {excessive, "text/plain;a=b", full}), full);
+        co_return;
+    });
+}
+
+TEST(Ruvia, context_request_negotiate_ranks_late_offers_after_explicit_exclusions) {
+    auto request = make_request("/", {
+                                         http_header_view{"Accept-Encoding", "*;q=0.9, br;q=0.4, zstd;q=0.8"},
+                                         http_header_view{"Accept-Encoding", "x-gzip;q=0, compress;q=0, identity;q=0"},
+                                         http_header_view{"Accept-Language", "en;q=0.9, fr;q=0.7, de;q=0.7"},
+                                         http_header_view{"Accept-Language", "en-GB;q=0"},
+                                     });
+    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        using field = ruvia::context_request::negotiable_field;
+        const auto view = context_value.request();
+        EXPECT_EQ(view.negotiate(field::encoding, {"GZIP", "br", "x-compress", "identity", "x-gzip", "compress", "gzip", "BR", "ZSTD"}), "ZSTD");
+        EXPECT_EQ(view.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "de-DE"}), "fr-CA");
+        EXPECT_EQ(view.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "en-US"}), "en-US");
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_negotiate_reports_no_acceptable_representation) {
     auto request = make_request("/", {http_header_view{"Accept", "image/png"}});
 

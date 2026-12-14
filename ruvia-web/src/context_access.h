@@ -392,6 +392,9 @@ private:
     void index_remaining_values(std::size_t skip);
 };
 
+enum class route_param_status : std::uint8_t { unread,
+    invalid };
+
 // Owns every request-local context value that is not a borrowed pointer: lazy
 // caches, response state, typed bindings, and incremental decoded request body.
 // Synchronous construction borrows the input view, then retains one services
@@ -419,12 +422,11 @@ public:
     std::optional<request_query_cache> query_;
     std::optional<request_name_value_list> cookies_;
     std::string decoded_route_params_;
-    // Views borrow route storage, the request path, or decoded_route_params_.
-    std::optional<request_name_value_list> route_params_;
+    // A scalar cache stores the sole decoded index, or the end index for
+    // literal captures. A list borrows the same bytes and the original path.
+    std::variant<route_param_status, std::size_t, request_name_value_list> route_params_;
     upgraded_context* active_websocket_context_{nullptr};
     upgraded_context* active_tunnel_context_{nullptr};
-    bool route_params_invalid_{false};
-    bool route_params_unencoded_{false};
 };
 
 class context_websocket_binding;

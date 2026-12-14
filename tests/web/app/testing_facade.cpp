@@ -307,6 +307,7 @@ public:
     RUVIA_GET("/sub-refused-file", sub_refused_file);
     RUVIA_GET("/typed/:id/:active", typed_inputs);
     RUVIA_GET("/captures/:literal/:escaped/:tail", captures);
+    RUVIA_GET("/repeated/:id/:id", repeated_captures);
     RUVIA_POST("/json-array", json_array);
     RUVIA_GET("/const-handler", const_handler, testing_facade_const_middleware);
     RUVIA_GET("/conn-info", conn_info_handler);
@@ -374,6 +375,22 @@ private:
             body.append(field.name()).append("=").append(field.value()).append(";");
         }
         body.append(request.param("escaped").value_or("?"));
+        co_return c.text(std::move(body));
+    }
+
+    ruvia::task<ruvia::http_response> repeated_captures(ruvia::context& c) {
+        const auto request = c.request();
+        const auto first = request.param("id");
+        const auto typed = request.param<int>("id");
+        const auto& fields = request.param_fields();
+        EXPECT_EQ(first, "12");
+        EXPECT_EQ(typed.value(), 12);
+        EXPECT_EQ(fields.get("id"), first);
+        EXPECT_EQ(request.param("id"), first);
+        std::string body;
+        for (const auto& field : fields) {
+            body.append(field.name()).append("=").append(field.value()).append(";");
+        }
         co_return c.text(std::move(body));
     }
 
@@ -1701,6 +1718,17 @@ TEST(Ruvia, testing_facade_decodes_mixed_captures_regardless_of_lookup_order) {
             EXPECT_EQ(response.status(), ruvia::http_status::ok);
             EXPECT_EQ(response.body(), capture == "a-b" ? "literal=plain;escaped=a-b;tail=end;a-b" : "literal=plain;escaped=a/b;tail=end;a/b");
         }
+    }
+}
+
+TEST(Ruvia, testing_facade_repeated_route_parameters_keep_the_first_capture_across_lookups) {
+    ruvia::test_app app;
+    app.controllers<testing_facade_controller>();
+    for (const auto* target : {"/t/repeated/12/34", "/t/repeated/%31%32/34", "/t/repeated/12/%33%34", "/t/repeated/%31%32/%33%34"}) {
+        SCOPED_TRACE(target);
+        const auto response = app.dispatch(ruvia::test_request::get(target));
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        EXPECT_EQ(response.body(), "id=12;id=34;");
     }
 }
 

@@ -2026,7 +2026,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `http_unique_field_lookup unique_query(std::string_view name) const` | 唯一查询参数查找 |
 | `http_unique_field_lookup unique_cookie(std::string_view name) const` | 唯一 Cookie 查找（跨全部 `Cookie` 行） |
 | `http_unique_field_lookup unique_header(std::string_view name) const` | 唯一头查找 |
-| `std::optional<std::string_view> param(std::string_view name) const` | 已解码路径参数 |
+| `std::optional<std::string_view> param(std::string_view name) const` | 首个同名路径参数（已解码）；`param<T>` 也只转换首个值，不受 `param_fields()` 调用顺序影响 |
 | `template <request_integer t_type> tl::expected<std::optional<t_type>, request_param_error> query(std::string_view name) const` | 整数查询参数；非法或越界返回 `request_param_error`（400） |
 | `template <std::same_as<bool> t_type> tl::expected<std::optional<bool>, request_param_error> query(std::string_view name) const` | 布尔查询参数；非法返回 `request_param_error` |
 | `template <std::floating_point t_type> requires std::same_as<t_type, std::remove_cv_t<t_type>> tl::expected<std::optional<t_type>, request_param_error> query(std::string_view name) const` | 非 cv 限定浮点查询参数；非法或非有限值返回 `request_param_error` |
@@ -2036,7 +2036,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `const request_name_value_list& header_fields() const` | 全部请求头（一次物化，保留拼写与重复） |
 | `const request_name_value_list& query_fields() const` | 全部查询参数 |
 | `const request_name_value_list& cookie_fields() const` | 全部 Cookie（名称区分大小写） |
-| `const request_name_value_list& param_fields() const` | 全部路径参数 |
+| `const request_name_value_list& param_fields() const` | 按路径顺序列出全部已解码参数，保留同名项 |
 | `std::optional<std::string_view> signed_cookie(signed_cookie_lookup_options options) const` | 按 `unique_cookie` 查找并常量时间验证 HMAC，返回原值视图：当本地传入 `options.secret_` 为空/超过 `hmac_max_input_size`，或 `options.name_` 非合法 HTTP header token（或超过 64 KiB）时**同步抛 `std::invalid_argument`**；仅当请求缺失该 Cookie、出现同名重复 Cookie、Cookie 值超过 64 KiB、格式非 `<value>.<sig>` 或 HMAC 不匹配时返回 `std::nullopt` |
 
 #### 7.1.6 `ruvia::request_exchange<host_type>`
