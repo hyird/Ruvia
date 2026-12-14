@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -355,26 +356,42 @@ private:
     bool offload_needed_{false};
 };
 
-// Field views borrow the request query string or decoded_bytes_. Build in
-// place so even inline decoded bytes stay at their published addresses.
+// Decoded views stay valid through the request, including when a scalar
+// lookup is followed by enumeration. Never move the inline bytes.
 class request_query_cache final {
 public:
-    explicit request_query_cache(std::string_view raw_query);
+    request_query_cache() = default;
     request_query_cache(const request_query_cache&) = delete;
     request_query_cache& operator=(const request_query_cache&) = delete;
 
-    [[nodiscard]] const request_name_value_list& fields() const& noexcept {
-        return fields_;
+    [[nodiscard]] const request_name_value_list* materialized() const& noexcept RUVIA_LIFETIMEBOUND {
+        const auto* expanded = std::get_if<expanded_fields>(&fields_);
+        return expanded ? &expanded->list_ : nullptr;
     }
-    const request_name_value_list& fields() const&& = delete;
-
-    [[nodiscard]] std::span<const std::string_view> values(std::string_view name) & RUVIA_LIFETIMEBOUND;
-    std::span<const std::string_view> values(std::string_view) && = delete;
+    const request_name_value_list* materialized() const&& = delete;
+    [[nodiscard]] std::string_view decode_value(std::string_view raw_query, std::size_t index, std::string_view value) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const request_name_value_list& fields(std::string_view raw_query) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] std::span<const std::string_view> values(std::string_view raw_query, std::string_view name) & RUVIA_LIFETIMEBOUND;
 
 private:
-    std::string decoded_bytes_;
-    request_name_value_list fields_;
-    // A first miss records fields_.size(), so the next lookup indexes every key.
+    // The decoded scalar and the first singleton group may be different keys.
+    // The group name borrows the query, never the caller's lookup argument.
+    struct sparse_fields final {
+        std::size_t decoded_index_{std::string_view::npos};
+        std::string_view decoded_value_;
+        std::string_view first_name_;
+    };
+    struct expanded_fields final {
+        std::unique_ptr<char[]> bytes_;
+        request_name_value_list list_;
+        // The remaining values are sorted by name. Sorted input needs no permutation.
+        std::unique_ptr<std::size_t[]> order_;
+        std::unique_ptr<std::string_view[]> values_;
+    };
+    // Scalar and list can share the inline space, but must spill independently.
+    std::array<char, 16> inline_bytes_;
+    std::unique_ptr<char[]> scalar_bytes_;
+    std::variant<sparse_fields, expanded_fields> fields_{sparse_fields{}};
     std::size_t first_field_{0};
     // A published first result never moves when later lookups build the index.
     struct repeated_values final {
@@ -382,14 +399,11 @@ private:
         std::size_t size_;
     };
     std::variant<std::monostate, std::string_view, repeated_values> first_;
-    // The remaining values are sorted by name. Sorted input needs no permutation.
-    std::unique_ptr<std::size_t[]> order_;
-    std::unique_ptr<std::string_view[]> values_;
 
     [[nodiscard]] static repeated_values collect_repeated(std::string_view first_value, std::span<const http_header_view> from_second);
     [[nodiscard]] std::span<const std::string_view> first_values() const& noexcept RUVIA_LIFETIMEBOUND;
     std::span<const std::string_view> first_values() const&& = delete;
-    void index_remaining_values(std::size_t skip);
+    void index_remaining_values(expanded_fields& expanded, std::size_t skip);
 };
 
 enum class route_param_status : std::uint8_t { unread,

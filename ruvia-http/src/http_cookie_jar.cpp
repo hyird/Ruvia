@@ -14,11 +14,8 @@
 #include <utility>
 #include <vector>
 
-#include "http_field_kind.h"
 #include "http_field_text.h"
-#include "http_message_access.h"
 #include "http_uri_syntax.h"
-#include "request_cookie.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
@@ -554,34 +551,5 @@ std::string http_cookie_jar::format_cookie_header(std::string_view request_targe
     }
     return output;
 }
-
-namespace detail {
-
-bool scan_request_cookies(const http_request& request, void* context, bool (*visit)(void* context, http_header_view cookie)) {
-    return http_request_access::visit_known_headers(request, http_field_kind::cookie, [context, visit](std::string_view field) {
-        while (const auto pair = next_cookie_pair(field)) {
-            if (!visit(context, *pair)) {
-                return false;
-            }
-        }
-        return true;
-    });
-}
-
-std::optional<std::string_view> find_first_request_cookie(const http_request& request, std::string_view name) noexcept {
-    std::optional<std::string_view> found;
-    (void)http_request_access::visit_known_headers(request, http_field_kind::cookie, [name, &found](std::string_view field) noexcept {
-        while (const auto pair = next_cookie_pair(field)) {
-            if (pair->name() == name) {
-                found = pair->value();
-                return false;
-            }
-        }
-        return true;
-    });
-    return found;
-}
-
-}  // namespace detail
 
 }  // namespace ruvia
