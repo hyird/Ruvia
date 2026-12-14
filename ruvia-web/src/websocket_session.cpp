@@ -746,7 +746,11 @@ task<std::optional<websocket_message>> websocket_session_core::read(operation_op
                         write_guard_type write_guard(*this, write_boundary::writer);
                         protocol_.notify_transport_eof();
                         co_await flush_protocol_output_now();
-                        close_stream();
+                        // Multiplexed transports already submitted END_STREAM.
+                        // Aborting here can replace the pending FIN with a reset.
+                        if (transport_.traits().native_stream_) {
+                            close_stream();
+                        }
                         break;
                     }
                     touch_activity();

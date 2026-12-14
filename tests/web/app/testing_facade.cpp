@@ -1104,11 +1104,19 @@ TEST(Ruvia, testing_facade_snapshots_fallback_prefix_before_moving_the_handler) 
 
     std::string prefix = "/t/";
     const fallback handler(prefix);
+    // Construct the parameter from a prvalue. MSVC can otherwise move the
+    // inline target while forming the argument, before registration starts.
+    const auto not_found_options = [&]() -> ruvia::scoped_not_found_handler_options {
+        return {.prefix_ = prefix, .handler_ = handler};
+    };
+    const auto error_options = [&]() -> ruvia::scoped_error_handler_options {
+        return {.prefix_ = prefix, .handler_ = handler};
+    };
     ruvia::test_app app;
     app.controllers<testing_facade_controller>();
-    app.on_not_found({.prefix_ = prefix, .handler_ = handler});
+    app.on_not_found(not_found_options());
     prefix = "/t/";
-    app.on_error({.prefix_ = prefix, .handler_ = handler});
+    app.on_error(error_options());
     prefix.clear();
 
     const auto missed = app.dispatch(ruvia::test_request::get("/t/missing"));

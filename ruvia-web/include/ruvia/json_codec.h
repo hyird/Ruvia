@@ -244,19 +244,21 @@ constexpr bool append_json_text(output_type& output, std::string_view value) {
             output.resize(initial_size);
             return false;
         }
-    } else if constexpr (role == json_string_role::value) {
-        return append_quoted_json_string<role>(output, value);
     }
 
-    // Stage aliased input and keys for sinks that cannot retract a rejected prefix.
-    std::string staged;
-    constexpr std::size_t punctuation = role == json_string_role::member_key ? 2 : 0;
-    staged.reserve(json_string_size_hint(value) + punctuation);
-    if (!append_quoted_json_string<role>(staged, value)) {
-        return false;
+    if constexpr (std::same_as<output_type, std::string> || role == json_string_role::member_key) {
+        // Stage aliased input and keys for sinks that cannot retract a rejected prefix.
+        std::string staged;
+        constexpr std::size_t punctuation = role == json_string_role::member_key ? 2 : 0;
+        staged.reserve(json_string_size_hint(value) + punctuation);
+        if (!append_quoted_json_string<role>(staged, value)) {
+            return false;
+        }
+        output.append(std::string_view(staged));
+        return true;
+    } else {
+        return append_quoted_json_string<role>(output, value);
     }
-    output.append(std::string_view(staged));
-    return true;
 }
 
 }  // namespace detail

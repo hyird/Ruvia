@@ -116,6 +116,14 @@ struct allocation_scope final {
     }
 };
 
+// MSVC debug strings allocate an iterator proxy even for an empty string.
+// Measure it outside fault injection: the default constructor is noexcept.
+[[nodiscard]] std::size_t empty_string_allocations() {
+    const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+    const std::string empty;
+    return allocation_index;
+}
+
 #if defined(RUVIA_ENABLE_HTTP2)
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -625,18 +633,14 @@ TEST(Ruvia, http_origin_short_port_needs_no_extra_allocation) {
     expected.append(suffix);
     const auto origin = ruvia::http_origin_view::http({.host_ = std::string_view(expected).substr(0, host_size), .port_ = 81});
 
-    std::size_t allocation_budget = 0;
-    const auto reference = [&] {
-        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
-        std::string authority{std::string_view(expected)};
-        allocation_budget = allocation_index;
-        return authority;
-    }();
+    // Allow a local string and its non-elided return move.
+    const auto allocation_budget = 2 * empty_string_allocations();
     const auto formatted = [&] {
-        const allocation_scope scope(allocation_budget);
+        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
         return ruvia::format_http_origin_authority(origin);
     }();
-    EXPECT_EQ(formatted, reference);
+    EXPECT_LE(allocation_index, allocation_budget);
+    EXPECT_EQ(formatted, expected);
 }
 
 TEST(Ruvia, connect_udp_rejects_an_oversized_encoded_port_without_allocating) {
@@ -661,13 +665,8 @@ TEST(Ruvia, cache_control_removed_max_age_does_not_allocate_output_storage) {
     response.header("Age", "30");
     response.header("cache-control", "Max-Age=1", ruvia::http_response_header_mode::append);
 
-    std::size_t allocation_budget = 0;
-    const auto empty = [&] {
-        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
-        std::string text;
-        allocation_budget = allocation_index;
-        return text;
-    }();
+    // The rewrite scratch string and the returned field need no payload allocation.
+    const auto allocation_budget = 2 * empty_string_allocations();
     const auto field = [&] {
         const allocation_scope scope(allocation_budget);
         return ruvia::rewrite_http_cache_control_max_age(age, std::nullopt);
@@ -676,8 +675,8 @@ TEST(Ruvia, cache_control_removed_max_age_does_not_allocate_output_storage) {
         const allocation_scope scope(allocation_budget);
         return ruvia::rewrite_http_cache_control_max_age(response.headers(), std::nullopt);
     }();
-    EXPECT_EQ(field, empty);
-    EXPECT_EQ(fields, empty);
+    EXPECT_TRUE(field.empty());
+    EXPECT_TRUE(fields.empty());
 }
 
 TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {
@@ -1012,7 +1011,7 @@ TEST(Ruvia, url_encoding_reuses_storage_when_only_the_suffix_can_expand) {
     input.append(" +");
     expected.append("%20%2B");
     {
-        const allocation_scope scope(0);
+        const allocation_scope scope(empty_string_allocations());
         (void)ruvia::percent_encode_url_component(input, storage);
     }
     EXPECT_EQ(storage, expected);
@@ -1023,7 +1022,7 @@ TEST(Ruvia, uri_reference_encoding_preserves_aliased_input_on_allocation_failure
     storage.resize(storage.capacity(), ' ');
     const auto original = storage;
     const auto encode = [&] {
-        const allocation_scope scope(0);
+        const allocation_scope scope(empty_string_allocations());
         (void)ruvia::percent_encode_uri_reference(storage, storage);
     };
     EXPECT_THROW(encode(), std::bad_alloc);

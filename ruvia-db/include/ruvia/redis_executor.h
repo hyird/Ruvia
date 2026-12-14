@@ -1059,12 +1059,14 @@ template <redis_direct_element element_type>
     if (const auto* text = std::get_if<std::string_view>(&token)) {
         if constexpr (std::same_as<scalar_type, std::string>) {
             return element_type(*text);
-        } else if constexpr (std::floating_point<scalar_type>) {
-            if (const auto special = redis_special_float<scalar_type>(*text)) {
-                return element_type(*special);
+        } else {
+            if constexpr (std::floating_point<scalar_type>) {
+                if (const auto special = redis_special_float<scalar_type>(*text)) {
+                    return element_type(*special);
+                }
             }
+            return element_type(convert_text<scalar_type>(*text));
         }
-        return element_type(convert_text<scalar_type>(*text));
     }
     const auto convert = [](auto number) -> element_type {
         auto parsed = try_redis_number<scalar_type>(number);
