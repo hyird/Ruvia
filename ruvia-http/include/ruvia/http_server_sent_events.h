@@ -134,32 +134,31 @@ public:
     }
 
 private:
-    enum class line_phase : std::uint8_t {
-        name,
-        // After the colon: one leading space is still to be skipped.
-        value_start,
-        value,
-        comment,
-    };
     enum class field_kind : std::uint8_t {
+        name,
         ignored,
+        retry,
         data,
         event,
         id,
-        retry,
     };
 
-    [[nodiscard]] std::size_t buffered_bytes() const noexcept;
-    void append_name(std::string_view bytes) noexcept;
-    void classify_field() noexcept;
-    // False when the bytes would exceed the event limit.
-    [[nodiscard]] bool append_value(std::string_view bytes);
+    enum class data_phase : std::uint8_t {
+        collecting,
+        // The last data line's LF is charged but not yet a separator.
+        pending_lf,
+        // The returned event still borrows data_ and event_type_.
+        published,
+    };
+
+    [[nodiscard]] std::size_t remaining_event_bytes() const noexcept;
+    void begin_field(std::string_view name);
+    [[nodiscard]] std::size_t consume_retry(std::string_view bytes) noexcept;
     [[nodiscard]] bool end_line();
-    // False when UTF-8 repair would exceed the event limit.
     [[nodiscard]] bool dispatch();
     void reset_line() noexcept;
     void release_event_buffers() noexcept;
-    void fail() noexcept;
+    void discard_pending(codec_state next) noexcept;
 
     std::string data_;
     std::string event_type_;
@@ -169,25 +168,22 @@ private:
     std::string last_event_id_buffer_;
     std::string last_event_id_;
     std::optional<std::chrono::milliseconds> reconnection_time_{};
-    protocol_byte_limit event_limit_;
+    std::size_t event_limit_;
     std::uint64_t retry_value_{0};
-    // Field name bytes, kept only up to the longest field name; longer names
-    // name no field.
+    // Only names split across chunks need storage.
     std::array<char, 5> name_{};
     std::uint8_t name_size_{0};
-    bool name_overflow_{false};
     bool retry_digits_{false};
-    bool retry_valid_{true};
     bool event_id_pending_{false};
-    // The views of the last returned event still borrow data_ and event_type_.
-    bool event_published_{false};
-    // The last line ended in CR: a following LF belongs to that same line.
-    bool skip_line_feed_{false};
+    bool data_non_ascii_{false};
+    bool value_non_ascii_{false};
+    data_phase data_phase_{data_phase::collecting};
+    // An optional space after ':' or LF after CR straddles the chunk boundary.
+    char optional_byte_{};
     // Leading BOM bytes matched so far while the stream start is unsettled.
     std::uint8_t bom_matched_{0};
     bool bom_settled_{false};
-    line_phase phase_{line_phase::name};
-    field_kind field_{field_kind::ignored};
+    field_kind field_{field_kind::name};
     codec_state state_{codec_state::active};
 };
 }  // namespace ruvia

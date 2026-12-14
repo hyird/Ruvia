@@ -1247,6 +1247,19 @@ TEST(Ruvia, sse_parser_releases_large_discarded_field_storage_before_the_next_ev
     }
 }
 
+TEST(Ruvia, sse_parser_dispatches_buffered_data_without_growing_for_the_final_lf) {
+    const std::string payload(128 * 1024, 'x');
+    ruvia::sse_parser parser;
+    ASSERT_TRUE(parser.parse("data: " + payload).holds<ruvia::decode_need_input>());
+    const auto dispatched = [&] {
+        const allocation_scope scope(0);
+        return parser.parse("\r\n\r\n");
+    }();
+    const auto* event = dispatched.get_if<ruvia::sse_event>();
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->data(), payload);
+}
+
 TEST(Ruvia, sse_parser_repairs_equal_width_invalid_utf8_without_allocating) {
     const std::string prefix(512, 'x');
     const auto line = "data: " + prefix + "\xF0\x9F\x92\n";

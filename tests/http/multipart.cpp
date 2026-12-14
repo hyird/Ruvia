@@ -2811,6 +2811,29 @@ TEST(Ruvia, sse_parser_bounds_utf8_replacement_in_buffered_fields) {
     EXPECT_EQ(parse_chunks(parser, {"data: \xFF\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD", ""}}));
 }
 
+TEST(Ruvia, sse_parser_keeps_the_last_data_lf_in_the_budget_across_interleaved_fields) {
+    constexpr std::string_view wire = "data: abcdefgh\r\nevent: \xff\r\ndata\r\n\r\n";
+    const std::vector<parsed_event> expected{{"\xef\xbf\xbd", "abcdefgh\n", ""}};
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        SCOPED_TRACE(split);
+        ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(13)});
+        EXPECT_EQ(parse_chunks(parser, {wire.substr(0, split), wire.substr(split)}), expected);
+    }
+
+    ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(11)});
+    const auto failed = parser.parse(wire);
+    ASSERT_TRUE(failed.holds<ruvia::sse_parse_failure>());
+    EXPECT_EQ(failed.consumed_bytes(), wire.find("\r\ndata") + 1);
+}
+
+TEST(Ruvia, sse_parser_move_preserves_empty_lines_and_pending_utf8_repair) {
+    const std::vector<parsed_event> expected{{"message", "\n01234567\xef\xbf\xbd\n", "old"}};
+    ruvia::sse_parser parser;
+    ASSERT_TRUE(parser.parse("id: old\ndata\ndata: 01234567\xff\r").holds<ruvia::decode_need_input>());
+    ruvia::sse_parser moved(std::move(parser));
+    EXPECT_EQ(parse_chunks(moved, {"\ndata:\n\n"}), expected);
+}
+
 TEST(Ruvia, sse_parser_finish_discards_an_incomplete_event) {
     ruvia::sse_parser parser;
     EXPECT_EQ(parse_chunks(parser, {"id: 9\n\nretry: 50\ndata: pending\n", "id: 10\nretry: 60"}), std::vector<parsed_event>{});
