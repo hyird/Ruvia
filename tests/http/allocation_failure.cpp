@@ -2002,6 +2002,28 @@ bool stub_get_new_cid(ruvia::quic_cid& cid, ruvia::http3_quic_stateless_reset_to
 
 }  // namespace
 
+TEST(Ruvia, http3_body_growth_failure_preserves_queued_bytes_and_allows_retry_with_fin) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept container constructors";
+    }
+    const std::string suffix(1024, 'x');
+    const auto size = 3U + suffix.size();
+    auto client = ruvia::http3_connection::client({.max_stream_output_bytes_ = size});
+    ASSERT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/", .content_ = ruvia::http_request_content_plan::known_length(size)}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(client.submit_data(0, "abc").consumed_bytes_, 3U);
+    EXPECT_THROW({
+        const allocation_scope fault(0);
+        (void)client.submit_data(0, suffix, ruvia::http_stream_end::end_stream);
+    },
+        std::bad_alloc);
+    EXPECT_EQ(client.unacknowledged_data_bytes(0), 3U);
+    EXPECT_EQ(client.available_output_bytes(0), suffix.size());
+    ASSERT_EQ(client.submit_data(0, suffix, ruvia::http_stream_end::end_stream).consumed_bytes_, suffix.size());
+    EXPECT_EQ(client.unacknowledged_data_bytes(0), size);
+    EXPECT_THROW((void)client.finish_stream(0), std::logic_error);
+}
+
 TEST(Ruvia, http3_server_bind_control_streams_propagates_bad_alloc_on_peer_goaway) {
     const auto baseline_live = live_allocations.load(std::memory_order_relaxed);
     std::size_t allocation_failures = 0;

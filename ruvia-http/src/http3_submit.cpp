@@ -45,33 +45,107 @@ using http3_field_list = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_N
 
 }  // namespace
 
+byte_view http3_connection::impl::body_output::view(const chunk& value) noexcept {
+    if (const auto* owned = std::get_if<outbound_bytes>(&value)) {
+        return owned->bytes();
+    }
+    if (const auto* run = std::get_if<inline_run>(&value)) {
+        return {run->bytes_.data(), run->size_};
+    }
+    return std::get<std::vector<std::byte>>(value);
+}
+
+void http3_connection::impl::body_output::append_copy(byte_view bytes) {
+    // Bound the prefix retained by a partial ACK. Never grow a chunk after
+    // read_body_callback supplied its address, even before QUIC commits it.
+    constexpr std::size_t max_run_bytes = 4096;
+    if (bytes.size() < max_run_bytes && chunks_.has_unprovided()) {
+        auto& tail = chunks_.back();
+        if (auto* run = std::get_if<inline_run>(&tail); run && run->size_ <= max_run_bytes - bytes.size()) {
+            const auto total = run->size_ + bytes.size();
+            if (total <= run->bytes_.size()) {
+                std::ranges::copy(bytes, run->bytes_.data() + run->size_);
+                run->size_ = total;
+            } else {
+                // Publish only after both the old prefix and new bytes are safe.
+                std::vector<std::byte> joined;
+                joined.reserve((std::max)(total, inline_capacity * 4U));
+                joined.insert(joined.end(), run->bytes_.data(), run->bytes_.data() + run->size_);
+                joined.insert(joined.end(), bytes.begin(), bytes.end());
+                tail.emplace<std::vector<std::byte>>(std::move(joined));
+            }
+            return;
+        }
+        if (auto* run = std::get_if<std::vector<std::byte>>(&tail); run && run->size() <= max_run_bytes - bytes.size()) {
+            run->insert(run->end(), bytes.begin(), bytes.end());
+            return;
+        }
+    }
+
+    if (bytes.size() <= inline_capacity) {
+        auto& run = std::get<inline_run>(chunks_.emplace_back(std::in_place_type<inline_run>));
+        std::ranges::copy(bytes, run.bytes_.data());
+        run.size_ = bytes.size();
+    } else {
+        chunks_.emplace_back(std::in_place_type<std::vector<std::byte>>, bytes.begin(), bytes.end());
+    }
+}
+
+void http3_connection::impl::body_output::append(byte_view bytes, outbound_bytes* owner) {
+    const auto count = bytes.size();
+    if (owner != nullptr) {
+        chunks_.emplace_back(std::in_place_type<outbound_bytes>, std::move(*owner));
+    } else {
+        append_copy(bytes);
+    }
+    pending_bytes_ += count;
+}
+
+void http3_connection::impl::body_output::discard_unprovided(outbound_bytes* restore) noexcept {
+    while (chunks_.has_unprovided()) {
+        auto& last = chunks_.back();
+        pending_bytes_ -= view(last).size();
+        // A failed resume has exactly one new chunk: the reader had stalled
+        // for lack of data. Give an adopted payload back before unlinking it.
+        if (restore != nullptr) {
+            *restore = std::move(std::get<outbound_bytes>(last));
+        }
+        chunks_.pop_back();
+    }
+}
+
+byte_view http3_connection::impl::body_output::provide() & noexcept {
+    const auto bytes = view(chunks_.next_to_provide());
+    chunks_.advance_provide_cursor();
+    return bytes;
+}
+
+void http3_connection::impl::body_output::acknowledge(std::uint64_t bytes) {
+    const auto released = bytes;
+    while (bytes != 0) {
+        if (!chunks_.has_provided()) {
+            throw std::logic_error(chunks_.has_unprovided() ? "nghttp3 acknowledged unprovided body data" : "nghttp3 acknowledged excess body data");
+        }
+        const auto remaining = view(chunks_.front()).size() - ack_offset_;
+        if (bytes < remaining) {
+            ack_offset_ += static_cast<std::size_t>(bytes);
+            break;
+        }
+        bytes -= remaining;
+        chunks_.pop_front();
+        ack_offset_ = 0;
+    }
+    pending_bytes_ -= static_cast<std::size_t>(released);
+}
+
 int http3_connection::impl::acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
         auto* stream_ptr = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-        if (stream_ptr == nullptr) {
+        if (stream_ptr == nullptr || bytes == 0) {
             return;
         }
-        auto& stream = *stream_ptr;
-        auto& chunks = stream.body_;
-        if (bytes == 0) {
-            return;
-        }
-        const auto released = bytes;
-        while (bytes != 0) {
-            if (!chunks.has_provided()) {
-                throw std::logic_error(chunks.has_unprovided() ? "nghttp3 acknowledged unprovided body data" : "nghttp3 acknowledged excess body data");
-            }
-            const auto remaining = chunks.front().size() - stream.body_ack_offset_;
-            if (bytes < remaining) {
-                stream.body_ack_offset_ += static_cast<std::size_t>(bytes);
-                break;
-            }
-            bytes -= remaining;
-            chunks.pop_front();
-            stream.body_ack_offset_ = 0;
-        }
-        stream.pending_bytes_ -= static_cast<std::size_t>(released);
+        stream_ptr->body_.acknowledge(bytes);
         self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
     });
 }
@@ -83,12 +157,11 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
     }
     std::size_t count = 0;
     while (count < vector_count && stream.body_.has_unprovided()) {
-        const auto bytes = stream.body_.next_to_provide().bytes();
+        const auto bytes = stream.body_.provide();
         vectors[count++] = {
             const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(bytes.data())),
             bytes.size(),
         };
-        stream.body_.advance_provide_cursor();
     }
     if (stream.body_finished() && !stream.body_.has_unprovided()) {
         *flags |= NGHTTP3_DATA_FLAG_EOF;
@@ -97,6 +170,7 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
         }
     }
     if (count == 0 && !stream.body_finished()) {
+        stream.body_reader_blocked_ = true;
         return NGHTTP3_ERR_WOULDBLOCK;
     }
     return static_cast<nghttp3_ssize>(count);
@@ -230,14 +304,22 @@ http_finish_status http3_connection::impl::finish_status_from(int result) noexce
     return transport_status_from(result) == http3_transport_status::accepted ? http_finish_status::accepted : http_finish_status::closed;
 }
 
-int http3_connection::impl::resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept {
-    const int result = nghttp3_conn_resume_stream(connection_.get(), stream_id);
-    if (result == 0 && stream.transport_write_blocked_) {
-        // nghttp3 can schedule queued frames when the body reader resumes,
-        // even without transport credit. Leave the queue intact for unblock.
+int http3_connection::impl::resume_body_stream(std::int64_t stream_id, stream_state& stream) noexcept {
+    // Only NGHTTP3_ERR_WOULDBLOCK suspends the pull source. An active reader
+    // will see further DATA and EOF on its next pull without a scheduler hit.
+    if (stream.body_reader_blocked_) {
+        const int result = nghttp3_conn_resume_stream(connection_.get(), stream_id);
+        if (result != 0) {
+            return result;
+        }
+        stream.body_reader_blocked_ = false;
+    }
+    if (stream.transport_write_blocked_) {
+        // Both a resume and a trailer submission can schedule frames without
+        // transport credit. Leave them queued until unblock_stream().
         nghttp3_conn_block_stream(connection_.get(), stream_id);
     }
-    return result;
+    return 0;
 }
 
 http_finish_status http3_connection::impl::end_body_stream(std::int64_t stream_id, stream_state& stream) {
@@ -417,40 +499,27 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
             throw std::logic_error("HTTP/3 stream content is not allowed");
     }
     const auto limit = impl_->max_stream_output_bytes_;
-    const auto budget = limit - (std::min)(limit, stream->pending_bytes_);
+    const auto budget = limit - stream->body_.pending_bytes();
     const auto accepted = (std::min)(bytes.size(), budget);
     if (accepted == 0) {
         return {.status_ = http_data_submit_status::backpressured};
     }
     const bool complete = accepted == bytes.size();
-    const bool moved = owned_bytes != nullptr && complete;
-    if (moved) {
-        stream->body_.emplace_back(std::move(*owned_bytes));
-    } else if (accepted <= std::string{}.capacity()) {
-        stream->body_.emplace_back(bytes.first(accepted));
-    } else {
-        // A trailing NUL would push a full size-class payload into the next one.
-        const auto prefix = bytes.first(accepted);
-        stream->body_.emplace_back(std::vector<std::byte>(prefix.begin(), prefix.end()));
+    auto* owner = complete ? owned_bytes : nullptr;
+    stream->body_.append(bytes.first(accepted), owner);
+    if (stream->body_reader_blocked_) {
+        const int result = impl_->resume_body_stream(*native_id, *stream);
+        if (result != 0) {
+            stream->body_.discard_unprovided(owner);
+            impl_->throw_if_no_memory(result);
+            (void)impl_->transport_status_from(result);
+            return {.status_ = http_data_submit_status::closed};
+        }
+        impl_->throw_if_no_memory(result);
     }
-    stream->pending_bytes_ += accepted;
-    const auto previous_phase = stream->send_phase_;
     if (complete && ending) {
         stream->send_phase_ = impl::send_phase::body_ended;
     }
-    const int result = impl_->resume_body_stream(*native_id, *stream);
-    if (result != 0) {
-        stream->send_phase_ = previous_phase;
-        if (moved) {
-            *owned_bytes = std::move(stream->body_.back());
-        }
-        stream->body_.pop_back();
-        stream->pending_bytes_ -= accepted;
-        impl_->throw_if_no_memory(result);
-        (void)impl_->transport_status_from(result);
-        return {.status_ = http_data_submit_status::closed};
-    }
-    impl_->throw_if_no_memory(result);
     stream->local_content_.commit(accepted);
     return {.consumed_bytes_ = accepted, .status_ = complete ? http_data_submit_status::complete : http_data_submit_status::backpressured};
 }
@@ -488,7 +557,7 @@ std::size_t http3_connection::unacknowledged_data_bytes(http_stream_id stream_id
         return 0;
     }
     const auto* stream = impl_->find_stream(*native_id);
-    return stream == nullptr ? 0 : stream->pending_bytes_;
+    return stream == nullptr ? 0 : stream->body_.pending_bytes();
 }
 
 bool http3_connection::output_flushed(http_stream_id stream_id) const noexcept {
@@ -521,8 +590,7 @@ std::size_t http3_connection::available_output_bytes(http_stream_id stream_id) c
     if (impl_->connection_error_ || stream == nullptr || !stream->body_open() || stream->local_content_.forbidden() != nullptr || !stream->request_continue_gate_.open()) {
         return 0;
     }
-    const auto limit = impl_->max_stream_output_bytes_;
-    return limit - (std::min)(limit, stream->pending_bytes_);
+    return impl_->max_stream_output_bytes_ - stream->body_.pending_bytes();
 }
 
 http_finish_status http3_connection::finish_stream(http_stream_id stream_id) {

@@ -3574,6 +3574,48 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
     EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), std::size_t{0});
 }
 
+TEST(Ruvia, http3_appending_during_an_output_offer_preserves_the_borrow_and_fin) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
+
+    auto& client = peers.client_;
+    const std::string prefix(80, 'a');
+    ASSERT_EQ(client.submit_data(0, "abc").consumed_bytes_, 3U);
+    ASSERT_EQ(client.submit_data(0, prefix).consumed_bytes_, prefix.size());
+    ruvia::http3_stream_output offer;
+    ASSERT_EQ(client.peek_output(1024, offer).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(offer.stream_id_, 0U);
+    ASSERT_FALSE(offer.fin_);
+
+    // QUIC has not committed this offer. Subsequent writes must not extend
+    // it in place or invalidate its buffers, including on a storage spill.
+    const std::string middle(256, 'b');
+    ASSERT_EQ(client.submit_data(0, middle).consumed_bytes_, middle.size());
+    ASSERT_EQ(client.submit_data(0, std::string("c\0d", 3)).consumed_bytes_, 3U);
+    const std::string tail(4096, 'e');
+    constexpr std::size_t write_size = 16;
+    for (std::size_t offset = 0; offset < tail.size(); offset += write_size) {
+        const auto end = offset + write_size == tail.size() ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open;
+        ASSERT_EQ(client.submit_data(0, std::string_view(tail).substr(offset, write_size), end).consumed_bytes_, write_size);
+    }
+
+    const auto offered = offer.byte_size();
+    ASSERT_EQ(client.commit_output(0, offered), ruvia::http3_transport_status::accepted);
+    for (std::size_t i = 0; i < offer.buffer_count_; ++i) {
+        ASSERT_EQ(peers.server_.read_stream(0, offer.buffers_[i], ruvia::http_stream_end::keep_open, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+        while (auto event = peers.server_.next_event()) {
+            server(*event);
+        }
+    }
+    ASSERT_EQ(client.acknowledge_output(0, offered), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(relay_http3(client, peers.server_, server, peers.timestamp_, nullptr, 97));
+    EXPECT_EQ(server.data(0), "abc" + prefix + middle + std::string("c\0d", 3) + tail);
+    EXPECT_TRUE(server.ended(0));
+    EXPECT_EQ(client.unacknowledged_data_bytes(0), 0U);
+}
+
 TEST(Ruvia, http3_partial_body_ack_preserves_later_chunks_and_reset_discards_only_unsent_data) {
     http3_peers peers({}, {.max_stream_output_bytes_ = 8});
     ASSERT_TRUE(peers.bind());

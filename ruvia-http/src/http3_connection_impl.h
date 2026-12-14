@@ -117,20 +117,48 @@ public:
         bool inline_slot_{false};
     };
 
+    // The reader pins whole chunks, but ACKs return the stream budget by byte.
+    class body_output final {
+    public:
+        void append(byte_view bytes, outbound_bytes* owner);
+        void discard_unprovided(outbound_bytes* restore = nullptr) noexcept;
+        void acknowledge(std::uint64_t bytes);
+
+        [[nodiscard]] byte_view provide() & noexcept RUVIA_LIFETIMEBOUND;
+        [[nodiscard]] bool has_unprovided() const noexcept {
+            return chunks_.has_unprovided();
+        }
+        [[nodiscard]] std::size_t pending_bytes() const noexcept {
+            return pending_bytes_;
+        }
+
+    private:
+        // Use the space already needed by an adopted buffer for short copies.
+        static constexpr std::size_t inline_capacity = sizeof(outbound_bytes) - sizeof(std::size_t);
+        struct inline_run final {
+            std::array<std::byte, inline_capacity> bytes_;
+            std::size_t size_{0};
+        };
+        using chunk = std::variant<outbound_bytes, inline_run, std::vector<std::byte>>;
+        [[nodiscard]] static byte_view view(const chunk& value RUVIA_LIFETIMEBOUND) noexcept;
+        void append_copy(byte_view bytes);
+
+        detail::http3_output_queue<chunk> chunks_;
+        std::size_t ack_offset_{0};
+        std::size_t pending_bytes_{0};
+    };
+
     struct stream_state final {
         stream_state() noexcept :
             building_header_size_(0) {}
 
-        detail::http3_output_queue<outbound_bytes> body_;
-        std::size_t body_ack_offset_{0};
+        body_output body_;
         active_header_block* building_header_{nullptr};
         std::size_t building_field_count_{0};
         detail::binary_field_section_size building_header_size_;
         // The received trailer section and its charged budget, published with message_end.
         http_field_block received_trailers_;
         http_field_section_budget received_trailer_budget_{http_trailer_section_budget()};
-        // Submitted DATA payload not yet acknowledged by the peer.
-        std::size_t pending_bytes_{0};
         send_progress progress_;
         detail::http_local_content_state local_content_;
         detail::http_remote_content_state remote_content_;
@@ -154,6 +182,7 @@ public:
         bool read_aborted_{false};
         bool write_aborted_{false};
         bool transport_write_blocked_{false};
+        bool body_reader_blocked_{false};
         // Client: reported as http_stream_request_unprocessed_event; no later
         // event names the stream.
         bool unprocessed_{false};
@@ -486,10 +515,7 @@ public:
         stream.write_aborted_ = true;
         // QUIC can still own buffers published before the reset request.
         // Only discard DATA that has never been handed to nghttp3.
-        while (stream.body_.has_unprovided()) {
-            stream.pending_bytes_ -= stream.body_.back().size();
-            stream.body_.pop_back();
-        }
+        stream.body_.discard_unprovided();
         nghttp3_conn_shutdown_stream_write(connection_.get(), stream_id);
     }
     void abort_stream_read(std::int64_t stream_id, stream_state& stream);
@@ -590,7 +616,7 @@ public:
     [[nodiscard]] tl::expected<stream_state*, content_submission_block> content_submission_stream(std::int64_t stream_id);
     [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
     [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
-    [[nodiscard]] int resume_body_stream(std::int64_t stream_id, const stream_state& stream) noexcept;
+    [[nodiscard]] int resume_body_stream(std::int64_t stream_id, stream_state& stream) noexcept;
     [[nodiscard]] http_finish_status end_body_stream(std::int64_t stream_id, stream_state& stream);
     template <typename trailers_type>
     [[nodiscard]] http_finish_status submit_trailers(http_stream_id stream_id, const trailers_type& trailers);

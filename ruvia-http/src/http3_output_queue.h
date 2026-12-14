@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -13,15 +14,15 @@ namespace ruvia::detail {
 template <typename chunk_type>
 class http3_output_queue final {
 public:
-    template <typename value_type>
-    chunk_type& emplace_back(value_type&& value) {
+    template <typename... args_type>
+    chunk_type& emplace_back(args_type&&... args) {
         if (!first_ && !has_overflow()) {
-            return first_.emplace(std::forward<value_type>(value));
+            return first_.emplace(std::forward<args_type>(args)...);
         }
         if (!overflow_) {
-            overflow_.emplace();
+            overflow_ = std::make_unique<std::deque<chunk_type>>();
         }
-        return overflow_->emplace_back(std::forward<value_type>(value));
+        return overflow_->emplace_back(std::forward<args_type>(args)...);
     }
 
     [[nodiscard]] bool has_unprovided() const noexcept {
@@ -74,7 +75,8 @@ private:
     }
 
     std::optional<chunk_type> first_;
-    std::optional<std::deque<chunk_type>> overflow_;
+    // A stream with no backlog does not carry a deque's map and iterators.
+    std::unique_ptr<std::deque<chunk_type>> overflow_;
     std::size_t provided_{0};
 };
 
