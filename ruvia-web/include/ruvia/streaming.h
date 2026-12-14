@@ -12,7 +12,6 @@
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/function_ref.h"
@@ -34,6 +33,7 @@ class context;
 class http_client_request_body_writer;
 
 namespace detail {
+class http_field_snapshot;
 struct streaming_access;
 }  // namespace detail
 
@@ -149,7 +149,7 @@ private:
 
     using commit_type = task<stream_commit_result> (*)(void*);
     using write_type = task<void> (*)(void*, std::string_view);
-    using end_type = task<void> (*)(void*, std::vector<http_header>&&);
+    using end_type = task<void> (*)(void*, detail::http_field_snapshot&&);
     using sleep_type = task<sleep_status> (*)(void*, timeout_duration, const stop_token&);
     using bind_context_type = void (*)(void*, context*);
     using release_context_type = void (*)(void*) noexcept;

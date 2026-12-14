@@ -27,6 +27,7 @@
 #include "connection_lifecycle.h"
 #include "content_decode_pipeline.h"
 #include "context_access.h"
+#include "http_field_snapshot.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
 #include "request_cookie.h"
@@ -57,6 +58,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
@@ -707,20 +709,14 @@ task<void> http_interim_response_output::inform(const http_interim_response_head
     if (final_committed_) {
         throw std::logic_error("the final response has already started");
     }
-    std::vector<http_header> owned;
-    owned.reserve(response.headers().size());
-    for (const auto& field : response.headers()) {
-        owned.emplace_back(field.name(), field.value());
-    }
-    return scope_.attach(write_owned(response.status(), std::move(owned), std::move(operation), context_value));
+    return scope_.attach(write_owned(response.status(), http_field_snapshot::interim(response.headers()), std::move(operation), context_value));
 }
-task<void> http_interim_response_output::write_owned(http_status_code status, std::vector<http_header> fields_value, operation_options operation, context& context_value) {
+task<void> http_interim_response_output::write_owned(http_status_code status, http_field_snapshot fields, operation_options operation, context& context_value) {
     auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
     if (final_committed_) {
         throw std::logic_error("the final response has already started");
     }
-    const detail::inline_http_header_views<16> active_views(fields_value);
-    const http_interim_response_head head(status, active_views.view());
+    const http_interim_response_head head(status, fields.view());
     operation_interrupt interrupt(interrupts_, context_value.worker(), operation, &context_value, &context_access::reset_interrupted_request, "interim response write");
     if (write_sync_ != nullptr) {
         interrupt.throw_if_interrupted();
@@ -776,44 +772,22 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     if (options.method_.size() > max_subrequest_header_bytes || options.target_.size() > max_subrequest_header_bytes - options.method_.size()) {
         throw std::invalid_argument("subrequest headers exceed the configured limit");
     }
-    std::size_t header_bytes = options.method_.size() + options.target_.size();
-    for (const auto& header : options.headers_) {
-        if (!is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value())) {
-            throw std::invalid_argument("invalid subrequest header");
-        }
-        if (is_http_protocol_managed_request_field(header.name())) {
-            throw std::invalid_argument("subrequest framing headers are owned by dispatch");
-        }
-        if (header.name().size() > max_subrequest_header_bytes - header_bytes || header.value().size() > max_subrequest_header_bytes - header_bytes - header.name().size()) {
-            throw std::invalid_argument("subrequest headers exceed the configured limit");
-        }
-        header_bytes += header.name().size() + header.value().size();
-    }
-    // The operation is lazy and the options borrow caller storage: take owned
-    // copies now. The subrequest is built directly as a parsed request; it
-    // never round-trips through a wire format.
+    // Freeze all borrowed slices before moving the body they may refer to.
+    const auto field_limit = max_subrequest_header_bytes - options.method_.size() - options.target_.size();
+    auto headers = detail::http_field_snapshot::subrequest(options.headers_.view(), field_limit);
     std::string method(options.method_);
     std::string target(options.target_);
-    std::string body(std::move(options.body_).take_text());
-    std::vector<http_header> headers;
-    if (!options.headers_.empty()) {
-        headers.reserve(options.headers_.size());
-        for (const auto& header : options.headers_) {
-            headers.emplace_back(header.name(), header.value());
-        }
-    }
-    return operation_scope_.attach(dispatch_task(std::move(method), std::move(target), std::move(body), std::move(headers), std::move(options.stop_token_)));
+    return operation_scope_.attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), std::move(options.stop_token_)));
 }
 
-task<dispatch_response> context::dispatch_task(std::string method, std::string target, std::string body_storage, std::vector<http_header> headers, ::ruvia::stop_token stop_token_value) {
+task<dispatch_response> context::dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, ::ruvia::stop_token stop_token_value) {
     std::array<char, max_decimal_size> content_length_text;
     const auto parsed = [&] {
-        const std::string_view body = body_storage;
         const auto content_length = format_decimal(content_length_text, body.size());
-        detail::inline_http_header_views<16> active_headers(2U + headers.size());
+        detail::inline_http_header_views<16> active_headers(2U + headers.view().size());
         active_headers.push_back(http_header_view("Host", "localhost"));
-        for (const auto& header : headers) {
-            active_headers.push_back(http_header_view(header.name(), header.value()));
+        for (const auto& header : headers.view()) {
+            active_headers.push_back(header);
         }
         active_headers.push_back(http_header_view("Content-Length", content_length));
         // The parsed request stores its own descriptors but borrows the bytes.
@@ -821,7 +795,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
             .method_ = method,
             .target_ = target,
             .headers_ = active_headers.view(),
-            .body_ = std::as_bytes(std::span(body.data(), body.size())),
+            .body_ = body.bytes(),
             .request_target_policy_ = runtime_services().request_target_policy(),
         });
     }();
@@ -870,7 +844,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     {
         const auto discarded_method = std::move(method);
         const auto discarded_target = std::move(target);
-        const auto discarded_body = std::move(body_storage);
+        const auto discarded_body = std::move(body);
         const auto discarded_headers = std::move(headers);
     }
     const auto response_status = response.status();

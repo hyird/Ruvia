@@ -26,6 +26,7 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
@@ -299,6 +300,7 @@ public:
     RUVIA_GET("/worker", worker);
     RUVIA_GET("/partial", partial);
     RUVIA_GET("/subrequest", subrequest);
+    RUVIA_GET("/sub-json", sub_json);
     RUVIA_GET("/sub-file", sub_file);
     RUVIA_GET("/sub-static", sub_static);
     RUVIA_GET("/sub-static/:name", sub_static_named);
@@ -348,6 +350,23 @@ private:
             EXPECT_EQ(reinterpret_cast<std::uintptr_t>(response.body().data()), address);
         }
         co_return response;
+    }
+
+    ruvia::task<ruvia::http_response> sub_json(ruvia::context& c) {
+        auto pending = [&c] {
+            const std::string name("X-Test-Independent");
+            const std::string value("retained");
+            const std::array fields{
+                ruvia::http_header_view{name, value},
+                ruvia::http_header_view{"X-Empty", {}},
+                ruvia::http_header_view{"Content-Type", "application/json"},
+            };
+            const auto json = ruvia::as_bytes(R"({"value":"from byte storage"})");
+            return c.dispatch({.method_ = "POST", .target_ = "/t/echo", .headers_ = fields, .body_ = std::vector<std::byte>(json.begin(), json.end())});
+        }();
+        auto child = co_await std::move(pending);
+        const auto status = child.status();
+        co_return c.body(std::move(child).take_body(), {.status_ = status});
     }
 
     // A representation-specific answer whose metadata describes only its own body.
@@ -1490,6 +1509,9 @@ TEST(Ruvia, testing_facade_subrequest_answers_like_a_network_request) {
     EXPECT_TRUE(head.body().empty());
     const auto get = app.dispatch(ruvia::test_request::get("/t/subrequest?target=/t/hello"));
     EXPECT_EQ(get.body(), std::string_view("hello"));
+    const auto json = app.dispatch(ruvia::test_request::get("/t/sub-json"));
+    EXPECT_EQ(json.status(), ruvia::http_status::ok);
+    EXPECT_EQ(json.body(), "retained/from byte storage");
     const auto large = app.dispatch(ruvia::test_request::get("/t/subrequest?target=/t/large"));
     EXPECT_EQ(large.status(), ruvia::http_status::ok);
     EXPECT_EQ(large.body(), std::string(1024 * 1024, 'x'));

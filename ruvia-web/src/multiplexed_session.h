@@ -24,9 +24,9 @@
 #include "connection_scanner.h"
 #include "context_access.h"
 #include "http_exchange_dispatch.h"
+#include "http_field_snapshot.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
-#include "inline_storage.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "response_stream_state.h"
@@ -1111,10 +1111,10 @@ public:
         co_return result;
     }
 
-    task<void> end(std::vector<http_header> trailers) {
+    task<void> end(http_field_snapshot trailers) {
         // An empty terminal call is idempotent once the content ended.
         if (state_.ended()) {
-            if (!trailers.empty()) {
+            if (!trailers.view().empty()) {
                 throw std::logic_error("response stream is already ended");
             }
             co_return;
@@ -1122,8 +1122,7 @@ public:
         throw_if_terminated();
         throw_if_body_failed();
 
-        const inline_http_header_views views(trailers);
-        const auto trailer_section = validate_http_response_trailers(views.view());
+        const auto trailer_section = validate_http_response_trailers(trailers.view());
         const auto trailer_intent = response_trailer_intent(trailer_section);
         if (!state_.committed()) {
             co_await commit_head(trailer_intent);

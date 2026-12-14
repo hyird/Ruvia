@@ -12,7 +12,6 @@
 #include <string_view>
 #include <system_error>
 #include <variant>
-#include <vector>
 
 #include <asio/error.hpp>
 
@@ -54,6 +53,7 @@ class env;
 namespace detail {
 
 class context_response_output;
+class http_field_snapshot;
 class rate_limiter;
 class http_interim_response_output;
 class route_table;
@@ -292,7 +292,7 @@ public:
     }
 
 private:
-    [[nodiscard]] task<void> write_owned(http_status_code status, std::vector<http_header> fields, operation_options operation, context& context_value);
+    [[nodiscard]] task<void> write_owned(http_status_code status, http_field_snapshot fields, operation_options operation, context& context_value);
     void* target_;
     write_type write_{nullptr};
     sync_write_type write_sync_{nullptr};

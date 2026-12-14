@@ -23,6 +23,7 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "context_access.h"
+#include "http_field_snapshot.h"
 #include "http_tunnel_session.h"
 #include "inline_storage.h"
 #include "response_coding_policy.h"
@@ -79,7 +80,7 @@ task<void> response_stream_write_thunk(void* target, std::string_view chunk) {
 }
 
 template <typename sink>
-task<void> response_stream_end_thunk(void* target, std::vector<http_header>&& trailers) {
+task<void> response_stream_end_thunk(void* target, http_field_snapshot&& trailers) {
     return static_cast<sink*>(target)->end(std::move(trailers));
 }
 

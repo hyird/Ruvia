@@ -11,17 +11,16 @@
 #include <system_error>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "context_access.h"
 #include "duplex_byte_lane.h"
+#include "http_field_snapshot.h"
 #include "route_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
-#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
@@ -161,19 +160,8 @@ task<sleep_status> response_stream_writer::sleep(timeout_duration duration, stop
 
 task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) & {
     require_output();
-    const auto trailer_span = trailers.span();
-    auto budget = http_trailer_section_budget();
-    for (const auto& trailer : trailer_span) {
-        if (!budget.add_field(trailer.name(), trailer.value())) {
-            throw std::invalid_argument("HTTP response trailer section exceeds its budget");
-        }
-    }
-    std::vector<http_header> owned_trailers_value;
-    owned_trailers_value.reserve(trailer_span.size());
-    for (const auto& header : trailer_span) {
-        owned_trailers_value.emplace_back(header.name(), header.value());
-    }
-    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream end", [target = target_, end = end_, fields = std::move(owned_trailers_value)]() mutable {
+    auto owned = detail::http_field_snapshot::response_trailers(trailers.span());
+    return operation_scope_.attach(detail::run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, *interrupts_, *worker_, std::move(operation), context_, &detail::context_access::reset_interrupted_request, "response stream end", [target = target_, end = end_, fields = std::move(owned)]() mutable {
         return end(target, std::move(fields));
     }));
 }

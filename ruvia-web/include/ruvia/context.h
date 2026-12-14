@@ -78,6 +78,7 @@ struct route_model_arguments;
 class context_request_storage;
 class context_response_output;
 class context_response_state;
+class http_field_snapshot;
 template <typename t_type>
 [[nodiscard]] request_state_binding<t_type> bind_validated_model(context& context_value, const t_type& model);
 template <typename t_type>
@@ -1004,7 +1005,7 @@ private:
     void stage_stream_head(const response_stream_writer& writer, const response_options& head);
 
     [[nodiscard]] task<http_response> not_found_task();
-    [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, std::string body, std::vector<http_header> headers, ::ruvia::stop_token stop);
+    [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, ::ruvia::stop_token stop);
 
     [[nodiscard]] detail::context_request_storage& request_storage() const noexcept;
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
