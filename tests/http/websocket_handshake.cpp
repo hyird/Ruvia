@@ -2628,6 +2628,25 @@ TEST(Ruvia, ws_public_masking_round_trips_over_odd_lengths_and_offsets) {
     }
 }
 
+TEST(Ruvia, ws_submission_copies_a_slice_of_partially_sent_output) {
+    const auto payload = window_probe_prefix(512);
+    // A short acknowledgement forces growth; a long one permits compaction.
+    for (const auto acknowledged : {16U, 384U}) {
+        websocket_connection sender;
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(sender.consume_output(acknowledged), websocket_output_consume_status::pending);
+        const auto queued = sender.output_plan().frame_text();
+        const auto slice = queued.substr(9, 64);
+        std::string expected(queued);
+        expected.append("\x82\x40").append(slice);
+
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(slice)), websocket_frame_submit_status::accepted);
+        const auto plan = sender.output_plan();
+        EXPECT_TRUE(plan.borrowed_payload_text().empty());
+        EXPECT_EQ(plan.frame_text(), expected);
+    }
+}
+
 TEST(Ruvia, ws_server_borrowed_frame_follows_pending_output_until_drained) {
     http_io_buffer input;
     websocket_connection protocol(input, {.message_limit_ = protocol_byte_limit::unlimited()});

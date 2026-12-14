@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -11,8 +12,7 @@
 #include <string_view>
 #include <utility>
 
-#include "http_field_text.h"
-#include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
@@ -104,7 +104,7 @@ public:
 
 private:
     std::array<char, 4> pending_{};
-    std::size_t pending_size_{0};
+    std::uint8_t pending_size_{0};
 };
 
 // The data message being submitted as fragments.
@@ -113,8 +113,8 @@ struct websocket_outbound_fragments final {
     // RSV1 went out on the first frame: every fragment continues one
     // permessage-deflate stream.
     bool compressed_;
-    std::size_t size_;
     websocket_utf8_fragments utf8_;
+    std::size_t size_;
 };
 
 }  // namespace
@@ -141,15 +141,15 @@ public:
     };
 
     // A null `input` gives the connection an input buffer of its own.
-    impl_type(http_io_buffer* input, websocket_connection_options options) :
-        input_(input != nullptr ? input : &owned_input_.emplace()),
+    impl_type(http_io_buffer* input, const websocket_connection_options& options) :
+        input_(input != nullptr ? *input : owned_input_),
         max_buffered_input_bytes_(options.max_buffered_input_bytes_),
         message_limit_(options.message_limit_),
         receive_message_limit_(options.receive_message_limit_.read_ceiling() < options.message_limit_.read_ceiling() ? options.receive_message_limit_ : options.message_limit_),
         receive_storage_(options.receive_storage_),
-        role_(options.role_),
         mask_key_generator_(options.mask_key_generator_),
-        mask_key_context_(options.mask_key_context_) {
+        mask_key_context_(options.mask_key_context_),
+        role_(options.role_) {
         initialize_codecs(options);
     }
 
@@ -188,12 +188,7 @@ public:
     }
 
     [[nodiscard]] std::size_t pending_input_bytes() const noexcept {
-        return input_->size() - pending_consume_;
-    }
-
-    void release_consumed_input() noexcept {
-        // Keep the storage: the caller may append bytes that alias the released frame.
-        input_->consume(std::exchange(pending_consume_, 0));
+        return input_.size() - pending_consume_;
     }
 
     [[nodiscard]] bool can_read_frames() const noexcept {
@@ -222,54 +217,60 @@ public:
     }
 
     void append_frame(websocket_opcode opcode, std::string_view payload_value, bool rsv1 = false, websocket_payload_storage storage = websocket_payload_storage::copy, websocket_fragment_position position = websocket_fragment_position::whole) {
-        std::optional<std::string> owned_payload;
-        if (detail::http_text_overlaps(payload_value, out_buffer_.view())) {
-            // A plan may be its own append source. Snapshot it before prepare()
-            // can move storage, and never borrow the temporary snapshot.
-            payload_value = owned_payload.emplace(payload_value);
-            storage = websocket_payload_storage::copy;
-        }
-        websocket_frame_header_bytes header{};
         const bool masked = role_ == websocket_connection_role::client;
+        const auto queued = out_buffer_.view();
+        auto offset = std::string_view::npos;
+        std::optional<std::string> snapshot;
+        if (!payload_value.empty() && detail::address_within_range(payload_value.data(), queued.data(), queued.size())) {
+            // Only the readable window is exposed. Its offsets survive prepare(),
+            // but a client must preserve the bytes across the mask callback.
+            if (masked) {
+                payload_value = snapshot.emplace(payload_value);
+            } else {
+                offset = static_cast<std::size_t>(payload_value.data() - queued.data());
+            }
+        }
         websocket_mask_key mask{};
         if (masked && !mask_key_generator_(mask_key_context_, mask)) {
             throw std::runtime_error("failed to generate WebSocket client mask key");
         }
-        const bool borrow = storage == websocket_payload_storage::borrow && !masked;
+        const bool borrow = !masked && storage == websocket_payload_storage::borrow && offset == std::string_view::npos;
         const bool continuation = position == websocket_fragment_position::middle || position == websocket_fragment_position::last;
-        const bool final = position == websocket_fragment_position::whole || position == websocket_fragment_position::last;
-        const auto header_size = encode_websocket_frame_header(header, continuation ? std::uint8_t{0} : static_cast<std::uint8_t>(opcode), payload_value.size(), {
-                                                                                                                                                                     .final_ = final,
-                                                                                                                                                                     .rsv1_ = rsv1,
-                                                                                                                                                                     .masking_ = masked ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
-                                                                                                                                                                 });
-        const auto mask_size = masked ? mask.size() : std::size_t{0};
-        std::size_t additional_size = 0;
-        for (const auto size : {borrowed_output_.size(), header_size, mask_size, borrow ? 0 : payload_value.size()}) {
+        const websocket_frame_header_options options{
+            .final_ = position == websocket_fragment_position::whole || position == websocket_fragment_position::last,
+            .rsv1_ = rsv1,
+            .masking_ = masked ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
+        };
+        websocket_frame_header_bytes header{};
+        const auto header_size = encode_websocket_frame_header(header, continuation ? std::uint8_t{0} : static_cast<std::uint8_t>(opcode), payload_value.size(), options);
+        const auto copied_size = borrow ? 0 : payload_value.size();
+        auto additional_size = header_size + (masked ? mask.size() : 0);
+        for (const auto size : {borrowed_output_.size(), copied_size}) {
             if (size > (std::numeric_limits<std::size_t>::max)() - additional_size) {
                 throw std::length_error("WebSocket output frame size overflow");
             }
             additional_size += size;
         }
-        // Prepare every byte before publishing anything. The appends below
-        // then fit without allocation, so a failure cannot orphan a wire header.
-        (void)out_buffer_.prepare(additional_size);
-        // An earlier borrowed payload precedes this frame on the wire.
-        out_buffer_.append(borrowed_output_);
-        borrowed_output_ = {};
-        out_buffer_.append(byte_view(header.data(), header_size));
-        if (masked) {
-            out_buffer_.append(byte_view(mask));
-            if (!payload_value.empty()) {
-                const auto dst = out_buffer_.prepare_bytes(payload_value.size());
-                detail::mask_websocket_payload_to(dst.data(), reinterpret_cast<const std::byte*>(payload_value.data()), payload_value.size(), mask);
-                out_buffer_.commit(payload_value.size());
-            }
-        } else if (borrow) {
-            borrowed_output_ = payload_value;
-        } else {
-            out_buffer_.append(payload_value);
+
+        // Publish the previous borrowed tail and the new frame in one commit.
+        auto* cursor = out_buffer_.prepare_bytes(additional_size).data();
+        if (!borrowed_output_.empty()) {
+            std::memcpy(cursor, borrowed_output_.data(), borrowed_output_.size());
+            cursor += borrowed_output_.size();
         }
+        std::memcpy(cursor, header.data(), header_size);
+        cursor += header_size;
+        if (masked) {
+            std::memcpy(cursor, mask.data(), mask.size());
+            if (copied_size != 0) {
+                detail::mask_websocket_payload_to(cursor + mask.size(), as_bytes(payload_value).data(), copied_size, mask);
+            }
+        } else if (copied_size != 0) {
+            const auto* const source = offset == std::string_view::npos ? payload_value.data() : out_buffer_.data() + offset;
+            std::memcpy(cursor, source, copied_size);
+        }
+        out_buffer_.commit(additional_size);
+        borrowed_output_ = borrow ? payload_value : std::string_view{};
     }
 
     void fail(websocket_close_code code) {
@@ -404,7 +405,7 @@ public:
         if (final) {
             outbound_fragments_.reset();
         } else if (first) {
-            outbound_fragments_.emplace(websocket_outbound_fragments{opcode, compressed, uncompressed_size, utf8});
+            outbound_fragments_.emplace(websocket_outbound_fragments{.opcode_ = opcode, .compressed_ = compressed, .utf8_ = utf8, .size_ = uncompressed_size});
         } else {
             outbound_fragments_->size_ = sent + uncompressed_size;
             outbound_fragments_->utf8_ = utf8;
@@ -412,8 +413,8 @@ public:
         return websocket_frame_submit_status::accepted;
     }
 
-    std::optional<http_io_buffer> owned_input_;
-    http_io_buffer* input_;
+    http_io_buffer owned_input_;
+    http_io_buffer& input_;
     const std::size_t max_buffered_input_bytes_;
     protocol_byte_limit message_limit_;
     protocol_byte_limit receive_message_limit_;
@@ -437,10 +438,10 @@ public:
     std::string outbound_deflated_;
     std::optional<websocket_outbound_fragments> outbound_fragments_;
 
-    websocket_connection_role role_{websocket_connection_role::server};
     websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
 
+    const websocket_connection_role role_;
     close_phase_type close_phase_{close_phase_type::open};
     bool eof_received_{false};
     websocket_termination termination_{websocket_termination::none};
@@ -468,16 +469,19 @@ websocket_feed_status websocket_connection::feed(std::string_view input) & {
         // reading only to observe the server's EOF.
         return websocket_feed_status::accepted;
     }
-    if (impl_->input_->size() > impl_->max_buffered_input_bytes_ || input.size() > impl_->max_buffered_input_bytes_ - impl_->input_->size()) {
-        if (impl_->pending_input_bytes() > impl_->max_buffered_input_bytes_ || input.size() > impl_->max_buffered_input_bytes_ - impl_->pending_input_bytes()) {
+    if (input.size() > impl_->max_buffered_input_bytes_) {
+        return websocket_feed_status::backpressured;
+    }
+    const auto remaining = impl_->max_buffered_input_bytes_ - input.size();
+    if (impl_->input_.size() > remaining) {
+        if (impl_->pending_input_bytes() > remaining) {
             return websocket_feed_status::backpressured;
         }
-        // The bound covers bytes awaiting next_event(), not the frame already
-        // returned; otherwise a frame that fits could never arrive. append()
-        // copies an `input` aliasing the buffer before it moves any byte.
-        impl_->release_consumed_input();
+        // Only unread bytes count. consume() keeps a previous event's payload
+        // valid until append() has copied it, even across compaction.
+        impl_->input_.consume(std::exchange(impl_->pending_consume_, 0));
     }
-    impl_->input_->append(input);
+    impl_->input_.append(input);
     return websocket_feed_status::accepted;
 }
 
@@ -506,7 +510,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         if (impl_->close_phase_ == close_phase_type::awaiting_peer_eof) {
             release_receive_buffers();
             impl_->pending_consume_ = 0;
-            impl_->input_->clear_retaining_small(websocket_retained_buffer_bytes);
+            impl_->input_.clear_retaining_small(websocket_retained_buffer_bytes);
             return std::nullopt;
         }
 
@@ -524,7 +528,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
             .masking_ = impl_->role_ == websocket_connection_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
         };
         for (;;) {
-            const auto read = websocket_try_read_frame(*impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
+            const auto read = websocket_try_read_frame(impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
                 if (impl_->eof_received_) {
                     impl_->finish_at_eof();
