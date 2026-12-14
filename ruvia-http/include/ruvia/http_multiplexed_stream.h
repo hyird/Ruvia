@@ -171,12 +171,9 @@ struct http_fingerprint_options final {
     std::size_t max_bytes_{16384};
 };
 
-class http_received_data_credit;
-
 namespace detail {
 
 class http_received_data_target;
-struct http_received_data_credit_access;
 
 }  // namespace detail
 
@@ -202,21 +199,15 @@ public:
     }
 
 private:
-    friend struct detail::http_received_data_credit_access;
-    http_received_data_credit(detail::http_received_data_target* target, http_stream_id stream_id, std::size_t bytes) noexcept;
+    friend class http_stream_data_event;
+    http_received_data_credit(detail::http_received_data_target& target, http_stream_id stream_id, std::size_t bytes) noexcept;
+    void swap(http_received_data_credit& other) noexcept;
     detail::http_received_data_target* target_{nullptr};
     http_stream_id stream_id_{0};
     std::size_t bytes_{0};
 };
 
 namespace detail {
-
-struct http_received_data_credit_access final {
-    [[nodiscard]] static http_received_data_credit make(http_received_data_target* target, http_stream_id stream_id, std::size_t bytes) noexcept {
-        return http_received_data_credit(target, stream_id, bytes);
-    }
-    static void swap(http_received_data_credit& left, http_received_data_credit& right) noexcept;
-};
 
 // Stream events are produced by the stream engines only.
 struct http_stream_event_access final {
@@ -581,7 +572,7 @@ public:
         stream_id_ = other.stream_id_;
         kind_ = other.kind_;
         http_received_data_credit incoming(std::move(other.credit_));
-        detail::http_received_data_credit_access::swap(credit_, incoming);
+        credit_.swap(incoming);
         return *this;
     }
 
@@ -629,11 +620,16 @@ public:
 private:
     friend struct detail::http_stream_event_access;
     using payload_type = std::variant<byte_view, std::vector<std::byte>>;
-    http_stream_data_event(http_stream_id stream_id, http_stream_data_kind kind, byte_view payload, bool own_bytes, http_received_data_credit credit) :
+    http_stream_data_event(http_stream_id stream_id, http_stream_data_kind kind, byte_view payload, bool own_bytes, detail::http_received_data_target& target) :
         stream_id_(stream_id),
         kind_(kind),
-        payload_(own_bytes ? payload_type(std::vector<std::byte>(payload.begin(), payload.end())) : payload_type(payload)),
-        credit_(std::move(credit)) {}
+        payload_(payload),
+        credit_(target, stream_id, payload.size()) {
+        // Bind the credit first so a failed owned copy returns it exactly once.
+        if (own_bytes) {
+            payload_.emplace<std::vector<std::byte>>(payload.begin(), payload.end());
+        }
+    }
     http_stream_id stream_id_;
     http_stream_data_kind kind_;
     payload_type payload_;

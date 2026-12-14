@@ -218,13 +218,6 @@ void http3_connection::impl::abort_stream_read(std::int64_t stream_id, stream_st
     }
 }
 
-void http3_connection::impl::reset_drained_events(bool preserve_packet_events) noexcept {
-    if (event_offset_ >= events_.size() && (!preserve_packet_events || !packet_input_)) {
-        events_.clear();
-        event_offset_ = 0;
-    }
-}
-
 http3_connection::http3_connection(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory) :
     impl_(std::make_unique<impl>(role, options, initial_client_stream_limit, shared_memory)) {}
 
@@ -327,8 +320,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
         throw std::invalid_argument("invalid HTTP/3 stream end");
     }
-    const bool pending_events = impl_->event_offset_ < impl_->events_.size();
-    if (pending_events && !impl_->packet_input_) {
+    if (events_pending() && !impl_->packet_input_) {
         return {.status_ = http3_transport_status::events_pending};
     }
     if (impl_->connection_error_) {
@@ -338,7 +330,6 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = http3_transport_status::invalid_state};
     }
-    impl_->reset_drained_events();
     impl_->observe_frames(*native_id, bytes);
     if (impl_->role_ == http_connection_role::server) {
         impl_->priority_scanner_.scan(*native_id, bytes, impl_->progress_);
@@ -386,10 +377,9 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
 }
 
 std::optional<http3_event> http3_connection::next_event() & {
-    if (impl_->event_offset_ == impl_->events_.size()) {
-        return std::nullopt;
-    }
-    return std::move(impl_->events_[impl_->event_offset_++]);
+    return impl_->events_.next([](http_stream_data_event& chunk) noexcept {
+        return http3_event(std::move(chunk));
+    });
 }
 
 void http3_connection::rethrow_if_failed() {
@@ -600,7 +590,6 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     if (events_pending() && !impl_->packet_input_) {
         return {.status_ = http3_transport_status::events_pending};
     }
-    impl_->reset_drained_events();
     const auto parsed = decode_quic_varint(payload);
     if (!impl_->enable_h3_datagram_ || !parsed || parsed->value_ > ((std::uint64_t{1} << 60) - 1)) {
         impl_->connection_error_ = http3_error_code::datagram_error;
@@ -647,7 +636,6 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     if (!native_id) {
         return native_id.error();
     }
-    impl_->reset_drained_events(true);
     impl_->discard_output_offer(*native_id);
     std::uint32_t flags = 0;
     if (receive_error) {
@@ -766,7 +754,7 @@ void http3_connection::end_packet_input() noexcept {
 }
 
 bool http3_connection::events_pending() const noexcept {
-    return impl_->event_offset_ < impl_->events_.size();
+    return !impl_->events_.empty();
 }
 
 http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdown(std::int64_t stream_id) {

@@ -859,6 +859,38 @@ TEST(Ruvia, http3_received_data_credit_returns_once_when_released) {
     EXPECT_EQ(sink.returned_[0], (std::pair<ruvia::http_stream_id, std::size_t>{0, 5}));
 }
 
+TEST(Ruvia, http3_peer_stop_during_delivery_follows_all_queued_owned_data) {
+    http3_credit_sink sink;
+    http3_peers peers({.own_data_events_ = true, .received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink});
+    ASSERT_TRUE(peers.bind());
+    http3_event_log log;
+    ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test"}, false, log));
+    auto& server = peers.server_;
+    std::string wire;
+    append_http3_wire_frame(wire, 0, "one");
+    append_http3_wire_frame(wire, 0, "two");
+    append_http3_wire_frame(wire, 0, "three");
+    ASSERT_EQ(server.read_stream(0, http3_bytes(wire), ruvia::http_stream_end::keep_open, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+    std::ranges::fill(wire, 'x');
+    auto held = server.next_event();
+    ASSERT_TRUE(held && held->data());
+    EXPECT_EQ(held->data()->text(), "one");
+    ASSERT_EQ(server.shutdown_stream_write(0, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    for (const auto expected : {"two", "three"}) {
+        const auto chunk = server.next_event();
+        ASSERT_TRUE(chunk && chunk->data());
+        EXPECT_EQ(chunk->data()->text(), expected);
+    }
+    EXPECT_EQ(sink.total(0), 8U);
+    const auto stop = server.next_event();
+    ASSERT_TRUE(stop && stop->transport_action());
+    EXPECT_EQ(stop->transport_action()->action(), ruvia::http3_transport_action::stop_sending);
+    EXPECT_EQ(stop->transport_action()->origin(), ruvia::http3_transport_action_origin::peer);
+    EXPECT_FALSE(server.next_event());
+    held.reset();
+    EXPECT_EQ(sink.total(0), 11U);
+}
+
 TEST(Ruvia, http3_received_data_credits_of_different_streams_do_not_merge) {
     http3_credit_sink sink;
     std::optional<ruvia::http_received_data_credit> first;

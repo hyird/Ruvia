@@ -41,9 +41,11 @@
 #include "http_advertisement_payload.h"
 #include "http_c_library_memory.h"
 #include "http_field_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_io_buffer.h"
+#include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
 
@@ -439,15 +441,19 @@ http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes
 
 // --- event queue --------------------------------------------------------------
 
-http2_queued_event* http2_engine::peek_event() & noexcept {
-    return events_.empty() ? nullptr : &events_[event_offset_];
-}
-
-void http2_engine::consume_event() noexcept {
-    if (++event_offset_ == events_.size()) {
-        events_.clear();
-        event_offset_ = 0;
+std::optional<http2_event> http2_engine::next_event(http_received_data_target& credit_target) & {
+    auto event = events_.next([&credit_target](const http2_data_record& record) {
+        return http2_event(http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, as_bytes(record.bytes_), false, credit_target));
+    });
+    // DATA in the same feed can satisfy the upload before the owner sees HEADERS.
+    auto* head = event ? event->request_head() : nullptr;
+    if (head != nullptr && head->content() == http_request_content_indication::will_follow) {
+        const auto* stream = streams_.find(static_cast<std::uint32_t>(head->stream_id()));
+        if (stream == nullptr || !stream->request_content_pending()) {
+            http_stream_request_head_access::mark_content_complete(*head);
+        }
     }
+    return event;
 }
 
 // --- inbound -----------------------------------------------------------------
@@ -722,7 +728,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
                 progress_.mark_stream(static_cast<http_stream_id>(static_cast<std::uint32_t>(frame.hd.stream_id)));
             }
             if (receive_frame_metadata_) {
-                events_.emplace_back(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
+                publish(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
             }
             break;
         case NGHTTP2_PRIORITY_UPDATE:
@@ -753,12 +759,13 @@ void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
     if (!receive_frame_metadata_) {
         return;
     }
-    auto& settings = std::get<http2_received_settings>(events_.emplace_back(std::in_place_type<http2_received_settings>));
+    http2_received_settings settings;
     const auto count = (std::min)(frame.settings.niv, http2_received_settings::max_entries);
     for (std::size_t index = 0; index < count; ++index) {
         settings.entries_[index] = http2_setting_entry{.id_ = static_cast<http2_setting_id>(frame.settings.iv[index].settings_id), .value_ = frame.settings.iv[index].value};
     }
     settings.size_ = count;
+    publish(std::move(settings));
 }
 
 void http2_engine::on_ping_frame(const nghttp2_frame& frame) {
@@ -849,7 +856,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     }
     peer_goaway_ = goaway;
     progress_.mark_wake_all();
-    events_.emplace_back(goaway);
+    publish(goaway);
     for (const auto stream_id : unprocessed_stream_ids) {
         auto* stream = streams_.find(stream_id);
         if (role_ == http_connection_role::server) {
@@ -859,7 +866,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
         // Higher locally initiated streams were never processed and can be
         // replayed on a new connection (RFC 9113 §8.7).
         if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
-            events_.emplace_back(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
+            publish(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
         }
     }
 }
@@ -881,7 +888,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
         }
         auto advertisement = decode_http_origin_advertisement(payload);
         if (advertisement) {
-            events_.emplace_back(std::move(*advertisement));
+            publish(std::move(*advertisement));
         }
         return;
     }
@@ -895,7 +902,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
     }
     auto advertisement = decode_http2_alternative_service(stream_id, payload);
     if (advertisement) {
-        events_.emplace_back(std::move(*advertisement));
+        publish(std::move(*advertisement));
     }
 }
 
@@ -942,7 +949,7 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
         return;
     }
     progress_.mark_stream(id);
-    events_.emplace_back(http_priority_update{id, (id & 1U) == 0, fields});
+    publish(http_priority_update{id, (id & 1U) == 0, fields});
 }
 
 void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
@@ -956,7 +963,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     if (stream != nullptr && !http2_stream_is_closed(*stream)) {
         if (refused_request) {
             if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
-                events_.emplace_back(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
+                publish(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
             }
         } else {
             (void)close_stream(stream, http_stream_close_source::peer, error);
@@ -1291,7 +1298,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     // aborted record alive until its debt is returned.
     retire_stream_if_complete(stream);
     if (notification == close_notification_type::emit_event) {
-        events_.emplace_back(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
+        publish(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
     }
     return true;
 }

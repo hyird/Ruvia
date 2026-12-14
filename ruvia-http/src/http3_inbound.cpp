@@ -198,11 +198,10 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
             }
         }
         const auto data_kind = stream->tunnel_active_ ? http_stream_data_kind::tunnel : http_stream_data_kind::message;
-        auto credit = detail::http_received_data_credit_access::make(&self.credit_ledger_.ledger_, public_stream_id, size);
         // DATA delivered while reading the QPACK encoder stream comes from
         // nghttp3's buffered request input, which it frees before returning.
         const bool own_payload = self.own_data_events_ || self.input_stream_id_ != stream_id;
-        self.publish(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, byte_view(reinterpret_cast<const std::byte*>(data), size), own_payload, std::move(credit)));
+        self.events_.push_data(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, byte_view(reinterpret_cast<const std::byte*>(data), size), own_payload, self.credit_ledger_.ledger_));
     });
 }
 
@@ -514,7 +513,6 @@ http3_transport_status http3_connection::impl::publish_peer_termination(std::int
     if (!peer_error.has_value()) {
         return http3_transport_status::accepted;
     }
-    reset_drained_events(true);
     try {
         auto* stream = find_stream(stream_id);
         if (stream != nullptr && stream->unprocessed_) {

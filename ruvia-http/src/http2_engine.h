@@ -28,6 +28,7 @@
 #include "http_field_validation.h"
 #include "http_message_framing_fields.h"
 #include "http_response_framing.h"
+#include "http_stream_event_queue.h"
 #include "indexed_stream_table.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http2_connection.h"
@@ -69,9 +70,6 @@ struct http2_data_record final {
     http_stream_data_kind kind_;
     std::string_view bytes_;
 };
-
-// Only DATA needs a different representation before delivery to the owner.
-using http2_queued_event = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http2_data_record, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
 
 // Sole owner of HTTP/2 outbound bytes and their consumed prefix. nghttp2
 // serializes frames; the connection appends each frame it emits as one segment
@@ -450,17 +448,13 @@ public:
     // --- inbound ---------------------------------------------------------------
     // Feed raw bytes read from the peer. nghttp2 consumes the whole span and
     // buffers any incomplete frame itself. Calling while events remain returns
-    // events_pending and consumes nothing; drain peek_event()/consume_event()
-    // first. protocol_failure is terminal. DATA events borrow the accepted span
+    // events_pending and consumes nothing; drain next_event() first.
+    // protocol_failure is terminal. DATA events borrow the accepted span
     // until the next consuming feed().
     [[nodiscard]] http2_feed_status feed(std::string_view in);
     template <http_temporary_owning_char_string input_type>
     http2_feed_status feed(input_type&&) = delete;
-    // The owner materializes the front event before consuming it, so an exception
-    // never consumes the only protocol notification for a stream.
-    [[nodiscard]] http2_queued_event* peek_event() & noexcept;
-    [[nodiscard]] http2_queued_event* peek_event() && = delete;
-    void consume_event() noexcept;
+    [[nodiscard]] std::optional<http2_event> next_event(http_received_data_target& credit_target) &;
 
     // Access a tracked stream for validation or snapshot refresh.
     [[nodiscard]] http2_stream_state* stream(std::uint32_t stream_id) & noexcept;
@@ -659,6 +653,11 @@ private:
     // request-head budget for a server's initial head.
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 
+    template <typename event_type>
+    void publish(event_type&& event) {
+        events_.push(http2_event(std::forward<event_type>(event)));
+    }
+
     // Emit message_head (and message_end when the peer already ended the stream).
     void emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event);
     void emit_final_response_head(http2_stream_state& stream, http_client_response_head head);
@@ -744,8 +743,7 @@ private:
         http_priority_fields fields_{};
     };
     std::vector<idle_priority_entry> priorities_;
-    std::vector<http2_queued_event> events_;
-    std::size_t event_offset_{0};
+    http_stream_event_queue<http2_event, http2_data_record> events_;
     std::vector<std::uint32_t> owner_resets_;
     std::string extension_payload_;
     std::optional<header_block_type> header_block_;

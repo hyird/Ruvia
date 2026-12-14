@@ -2015,6 +2015,33 @@ bool stub_get_new_cid(ruvia::quic_cid& cid, ruvia::http3_quic_stateless_reset_to
 
 }  // namespace
 
+TEST(Ruvia, http3_failed_owned_data_copy_returns_credit_without_publishing_the_chunk) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept container constructors";
+    }
+    std::size_t returned = 0;
+    const auto return_credit = [](void* context, ruvia::http_stream_id, std::size_t bytes) noexcept {
+        *static_cast<std::size_t*>(context) += bytes;
+    };
+    auto client = ruvia::http3_connection::client({.own_data_events_ = true, .received_data_credit_sink_ = return_credit, .received_data_credit_context_ = &returned});
+    ASSERT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.submit_request_head(0, {.authority_ = "example.test"}), ruvia::http_submit_status::accepted);
+    // HEADERS (:status 200, QPACK static index 25), then the DATA frame header.
+    constexpr std::string_view prefix{"\x01\x03\x00\x00\xd9\x00\x03", 7};
+    ASSERT_EQ(client.read_stream(0, ruvia::as_bytes(prefix), ruvia::http_stream_end::keep_open, 1).status_, ruvia::http3_transport_status::accepted);
+    const auto head = client.next_event();
+    ASSERT_TRUE(head && head->response_head());
+    constexpr std::string_view body{"abc"};
+    EXPECT_THROW({
+        const allocation_scope fault(0);
+        (void)client.read_stream(0, ruvia::as_bytes(body), ruvia::http_stream_end::keep_open, 2);
+    },
+        std::bad_alloc);
+    EXPECT_EQ(client.connection_error(), ruvia::http3_error_code::internal_error);
+    EXPECT_FALSE(client.next_event());
+    EXPECT_EQ(returned, body.size());
+}
+
 TEST(Ruvia, http3_body_growth_failure_preserves_queued_bytes_and_allows_retry_with_fin) {
     if (has_msvc_debug_container_proxies()) {
         GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept container constructors";

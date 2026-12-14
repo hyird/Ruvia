@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -250,12 +251,12 @@ public:
     const http2_push_promise_event* push_promise() const&& = delete;
 
 private:
-    friend class http2_connection;
-    friend class detail::http2_connection_owner_endpoint;
+    friend class detail::http2_engine;
     using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
     template <typename event_type>
-    explicit http2_event(event_type event) noexcept :
-        value_(std::move(event)) {}
+        requires(!std::same_as<std::remove_cvref_t<event_type>, http2_event>)
+    explicit http2_event(event_type&& event) noexcept(std::is_nothrow_constructible_v<value_type, event_type&&>) :
+        value_(std::forward<event_type>(event)) {}
     value_type value_;
 };
 

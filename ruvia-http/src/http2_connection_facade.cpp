@@ -7,9 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
-#include <variant>
 
 #include "http2_engine.h"
 #include "http2_stream_state.h"
@@ -107,26 +105,6 @@ public:
 
     void detach_credit_target() noexcept {
         credit_target_.target_.detach();
-    }
-
-    template <typename event_record_type>
-    [[nodiscard]] ::ruvia::http2_event materialize_public_http2_event(event_record_type& value) {
-        using value_type = std::decay_t<event_record_type>;
-        if constexpr (std::is_same_v<value_type, http_stream_request_head_event>) {
-            // DATA in the same feed can satisfy an upload before the owner
-            // sees HEADERS. An initially bodyless request needs no stream lookup.
-            if (value.content() == http_request_content_indication::will_follow) {
-                const auto* stream = connection_.stream(static_cast<std::uint32_t>(value.stream_id()));
-                if (stream == nullptr || !stream->request_content_pending()) {
-                    http_stream_request_head_access::mark_content_complete(value);
-                }
-            }
-            return ::ruvia::http2_event(std::move(value));
-        } else if constexpr (std::is_same_v<value_type, detail::http2_data_record>) {
-            return ::ruvia::http2_event(detail::http_stream_event_access::make<http_stream_data_event>(value.stream_id_, value.kind_, as_bytes(value.bytes_), false, detail::http_received_data_credit_access::make(&credit_target_.target_, value.stream_id_, value.bytes_.size())));
-        } else {
-            return ::ruvia::http2_event(std::move(value));
-        }
     }
 
     detail::http2_engine connection_;
@@ -250,16 +228,7 @@ http2_feed_status http2_connection::feed(borrowed_text input) & {
 }
 
 std::optional<http2_event> http2_connection::next_event() & {
-    auto& connection = impl_->connection_;
-    auto* event = connection.peek_event();
-    if (event == nullptr) {
-        return std::nullopt;
-    }
-    auto result_value = std::visit([this](auto& value) {
-        return impl_->materialize_public_http2_event(value);
-    }, *event);
-    connection.consume_event();
-    return std::optional<http2_event>(std::move(result_value));
+    return impl_->connection_.next_event(impl_->credit_target_.target_);
 }
 
 http2_output_batch_result http2_connection::drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer, void* observer_context) {

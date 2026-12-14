@@ -342,6 +342,40 @@ TEST(Ruvia, http2_public_server_request_snapshot_body_open_survives_batched_cont
     }
 }
 
+TEST(Ruvia, http2_interleaved_uploads_keep_wire_order_and_gate_input_until_the_last_chunk) {
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
+    const ruvia::http_request_head_view upload{.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()};
+    const auto first = client.submit_request_head(upload);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(client.submit_data(*first, "a").consumed_bytes_, 1U);
+    const auto second = client.submit_request_head(upload);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(client.submit_data(*second, "b", ruvia::http_stream_end::end_stream).consumed_bytes_, 1U);
+    ASSERT_EQ(client.submit_data(*first, "c").consumed_bytes_, 1U);
+    const auto wire = ruvia::test::drain_output(client);
+    ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
+
+    const auto head = server.next_event();
+    ASSERT_TRUE(head && head->request_head());
+    EXPECT_EQ(head->request_head()->stream_id(), *first);
+    std::optional<ruvia::http_received_data_credit> first_credit;
+    take_upload_data(server, *first, "a", ruvia::http_stream_end::keep_open, first_credit);
+    const auto sibling = server.next_event();
+    ASSERT_TRUE(sibling && sibling->request_head());
+    EXPECT_EQ(sibling->request_head()->stream_id(), *second);
+    std::optional<ruvia::http_received_data_credit> second_credit;
+    take_upload_data(server, *second, "b", ruvia::http_stream_end::end_stream, second_credit);
+
+    ASSERT_EQ(client.submit_data(*first, "d", ruvia::http_stream_end::end_stream).consumed_bytes_, 1U);
+    const auto tail = ruvia::test::drain_output(client);
+    EXPECT_EQ(server.feed(tail), ruvia::http2_feed_status::events_pending);
+    take_upload_data(server, *first, "c", ruvia::http_stream_end::keep_open, first_credit);
+    ASSERT_EQ(server.feed(tail), ruvia::http2_feed_status::accepted);
+    take_upload_data(server, *first, "d", ruvia::http_stream_end::end_stream, first_credit);
+    EXPECT_FALSE(server.next_event());
+}
+
 TEST(Ruvia, http2_public_client_reset_before_terminal_events_drain_keeps_events_readable) {
     auto client = ruvia::http2_connection::client({});
     const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .scheme_ = "https", .authority_ = "example.test", .target_ = "/", .content_ = ruvia::http_request_content_plan::streaming()});

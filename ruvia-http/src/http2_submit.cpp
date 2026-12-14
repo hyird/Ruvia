@@ -100,7 +100,7 @@ void http2_engine::commit_connect_response_head(http2_stream_state& stream, std:
     const bool terminal_remote_half = http2_remote_peer_half_closed(stream);
     if (terminal_remote_half) {
         // Acceptance must not commit without being able to publish the peer's already received FIN.
-        reserve_geometric(events_, events_.size() + 1);
+        events_.reserve_event();
     }
     if (headers != nullptr) {
         apply_response_priority(stream, *headers);
@@ -109,7 +109,7 @@ void http2_engine::commit_connect_response_head(http2_stream_state& stream, std:
     (void)stream.accept_connect();
     (void)stream.open_local_connect_tunnel();
     if (terminal_remote_half) {
-        events_.emplace_back(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id()));
+        publish(http_stream_event_access::make<http_stream_tunnel_end_event>(stream.id()));
     }
     flush_session();
 }

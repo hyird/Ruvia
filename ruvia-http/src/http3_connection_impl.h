@@ -21,6 +21,7 @@
 #include "http_c_library_memory.h"
 #include "http_received_data_target.h"
 #include "http_response_framing.h"
+#include "http_stream_event_queue.h"
 #include "indexed_stream_table.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
@@ -571,8 +572,8 @@ public:
     }
 
     template <typename event_type>
-    void publish(event_type event) {
-        events_.push_back(http3_event(std::move(event)));
+    void publish(event_type&& event) {
+        events_.push(http3_event(std::forward<event_type>(event)));
     }
 
     void publish_action(std::int64_t stream_id, http3_transport_action action, http3_error_code error, http3_transport_action_origin origin) {
@@ -593,7 +594,6 @@ public:
 
     void abandon_header_block(stream_state& stream) noexcept;
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
-    void reset_drained_events(bool preserve_packet_events = false) noexcept;
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
     struct open_stream_halves final {
@@ -676,8 +676,7 @@ public:
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
     std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
-    std::vector<http3_event> events_;
-    std::size_t event_offset_{0};
+    detail::http_stream_event_queue<http3_event, http_stream_data_event> events_;
     // The borrowed slots outlive all streams, including on connection failure.
     std::optional<detail::binary_header_decoder> inline_header_;
     std::optional<detail::binary_trailer_decoder> inline_trailers_;
