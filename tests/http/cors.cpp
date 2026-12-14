@@ -3,7 +3,9 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -301,6 +303,70 @@ TEST(RuviaHttpPublicApi, cors_preflight_matches_the_exact_method_token) {
         EXPECT_EQ(policy.apply_response_headers(request, response), allowed);
         EXPECT_EQ(response.header("Access-Control-Allow-Methods"), allowed ? std::optional<std::string_view>("Report") : std::nullopt);
     }
+}
+
+TEST(RuviaHttpPublicApi, cors_policy_owns_lookup_keys_without_reordering_grants) {
+    const auto policy = [] {
+        const ruvia::http_cors_policy_options config{
+            .allowed_origins_ = {"https://z.example", "https://a.example", "null"},
+            .allowed_methods_ = {"PUT", "Get", "GET"},
+            .allowed_headers_ = {"X-Zone", "Content-Type", "x-Alfa", "X-ALFA"},
+        };
+        const ruvia::http_cors_policy original(config);
+        auto copy = original;
+        return ruvia::http_cors_policy(std::move(copy));
+    }();
+    EXPECT_TRUE(policy.allows_origin("https://a.example"));
+    EXPECT_TRUE(policy.allows_origin("https://z.example"));
+    EXPECT_FALSE(policy.allows_origin("https://b.example"));
+    EXPECT_TRUE(policy.allows_method("GET"));
+    EXPECT_FALSE(policy.allows_method("get"));
+    EXPECT_FALSE(policy.allows_request_header("X-Beta"));
+    const auto result = policy.evaluate_preflight({
+        .origin_ = "null",
+        .access_control_request_method_ = "Get",
+        .access_control_request_headers_ = "x-zone, X-aLfA, content-type",
+    });
+    ASSERT_TRUE(result);
+    EXPECT_EQ(ruvia::find_first_http_header(result.headers(), "Access-Control-Allow-Methods"), "PUT, Get, GET");
+    EXPECT_EQ(ruvia::find_first_http_header(result.headers(), "Access-Control-Allow-Headers"), "X-Zone, Content-Type, x-Alfa, X-ALFA");
+}
+
+TEST(RuviaHttpPublicApi, cors_reflection_validates_all_lines_even_with_a_route_grant) {
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allowed_headers_ = {"X-A", "*"}});
+    const std::array fields{
+        ruvia::http_header_view{"Access-Control-Request-Headers", "X-A,\t, "},
+        ruvia::http_header_view{"Origin", "https://example.org"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "GET"},
+        ruvia::http_header_view{"access-control-request-headers", " X-B , X-A"},
+    };
+    const auto result = policy.evaluate_preflight("OPTIONS", fields, 5);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(ruvia::find_first_http_header(result.headers(), "Access-Control-Allow-Headers"), "X-A, X-B, X-A");
+    EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", fields, 4));
+    for (const auto invalid : {"X-B X-C", "X-B, *", ", ,"}) {
+        auto raw = fields;
+        raw.back() = ruvia::http_header_view{"Access-Control-Request-Headers", invalid};
+        EXPECT_FALSE(policy.evaluate_preflight("OPTIONS", raw));
+    }
+    const std::array request_fields{
+        ruvia::http_header_view{"Origin", "https://example.org"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "GET"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", "X-A"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", "X-B, *"},
+    };
+    const auto request = ruvia::make_http_request("OPTIONS", "/", request_fields, {}).value();
+    ruvia::http_response response;
+    response.header("Access-Control-Allow-Headers", "X-Route");
+    EXPECT_FALSE(policy.apply_response_headers(request, response));
+    EXPECT_EQ(response.header("Access-Control-Allow-Headers"), "X-Route");
+    EXPECT_FALSE(response.header("Access-Control-Allow-Origin"));
+    EXPECT_EQ(response.header("Vary"), "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+}
+
+TEST(RuviaHttpPublicApi, cors_wildcards_do_not_mask_invalid_configuration) {
+    EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allowed_methods_ = {"*", "bad method"}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cors_policy(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allowed_headers_ = {"*", "bad name"}}), std::invalid_argument);
 }
 
 TEST(RuviaHttpPublicApi, cors_preflight_wildcard_supersedes_explicit_methods) {

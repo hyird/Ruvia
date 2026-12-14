@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -12,7 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include "fnv1a.h"
+#include "http_field_kind.h"
 #include "http_field_text.h"
+#include "http_message_access.h"
 #include "http_uri_syntax.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
@@ -28,24 +32,24 @@ namespace {
     return origin == "null" || is_valid_http_serialized_origin(origin);
 }
 
+constexpr std::string_view list_separator = ", ";
+
 [[nodiscard]] std::string join_tokens(std::span<const std::string> items) {
     std::string output;
-    if (items.empty()) {
-        return output;
-    }
     std::size_t total = 0;
-    for (std::size_t index = 0; index < items.size(); ++index) {
-        if (index != 0) {
-            total += 2U;
+    for (const auto& item : items) {
+        const auto separator = total == 0 ? 0U : list_separator.size();
+        if (separator > output.max_size() - total || item.size() > output.max_size() - total - separator) {
+            throw std::length_error("CORS list exceeds string capacity");
         }
-        total += items[index].size();
+        total += separator + item.size();
     }
     output.reserve(total);
-    for (std::size_t index = 0; index < items.size(); ++index) {
-        if (index != 0) {
-            output.append(", ");
+    for (const auto& item : items) {
+        if (!output.empty()) {
+            output.append(list_separator);
         }
-        output.append(items[index]);
+        output.append(item);
     }
     return output;
 }
@@ -61,6 +65,9 @@ consteval auto make_cors_header_bytes(const char (&name)[name_length], const cha
     }
     return bytes;
 }
+
+constexpr char preflight_vary[] = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+constexpr auto preflight_vary_bytes = make_cors_header_bytes("Vary", preflight_vary);
 
 }  // namespace
 
@@ -180,12 +187,74 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
     merge_http_vary_tokens(headers, std::span<const std::string_view>(&token, 1));
 }
 
+template <http_cors_policy::token_kind kind>
+http_cors_policy::allow_list<kind>::allow_list(std::span<const std::string> tokens) :
+    text_(join_tokens(tokens)) {
+    if (tokens.size() < 2) {
+        return;
+    }
+    index_.reserve(tokens.size());
+    std::size_t offset = 0;
+    for (const auto& token : tokens) {
+        if (offset != 0) {
+            offset += list_separator.size();
+        }
+        index_.push_back({token_hash(token), offset, token.size()});
+        offset += token.size();
+    }
+    std::ranges::sort(index_, {}, &slice::hash_);
+}
+
+template <http_cors_policy::token_kind kind>
+std::uint64_t http_cors_policy::allow_list<kind>::token_hash(std::string_view token) noexcept {
+    auto hash = detail::fnv1a_offset_basis;
+    if constexpr (kind == token_kind::method) {
+        return detail::fnv1a_accumulate(hash, token);
+    } else {
+        for (const char byte : token) {
+            hash = detail::fnv1a_accumulate_byte(hash, http_ascii_to_lower(static_cast<unsigned char>(byte)));
+        }
+        return hash;
+    }
+}
+
+template <http_cors_policy::token_kind kind>
+bool http_cors_policy::allow_list<kind>::contains(std::string_view token) const noexcept {
+    const auto matches = [token](std::string_view candidate) noexcept {
+        if constexpr (kind == token_kind::method) {
+            return candidate == token;
+        } else {
+            return http_ascii_equals_ignore_case(candidate, token);
+        }
+    };
+    if (index_.empty()) {
+        return !text_.empty() && matches(text_);
+    }
+    // Hash once even for long common prefixes. A hash hit never authorizes a token.
+    const auto hash = token_hash(token);
+    auto it = std::ranges::lower_bound(index_, hash, {}, &slice::hash_);
+    for (; it != index_.end() && it->hash_ == hash; ++it) {
+        if (matches({text_.data() + it->offset_, it->size_})) {
+            return true;
+        }
+    }
+    return false;
+}
+
 http_cors_policy::http_cors_policy(const http_cors_policy_options& config) {
     initialize(config);
 }
 
 http_cors_policy::http_cors_policy(http_cors_policy_options&& config) {
     initialize(std::move(config));
+}
+
+http_cors_policy& http_cors_policy::operator=(const http_cors_policy& other) {
+    // A failed copy must not pair one policy's grants with another's index.
+    if (this != &other) {
+        *this = http_cors_policy(other);
+    }
+    return *this;
 }
 
 template <typename config_type>
@@ -202,10 +271,13 @@ void http_cors_policy::initialize(config_type&& config) {
         auto rest = pattern;
         if (const auto scheme_pos = rest.find("://"); scheme_pos != std::string_view::npos) {
             const auto scheme = rest.substr(0, scheme_pos);
-            if (!http_ascii_equals_ignore_case(scheme, "http") && !http_ascii_equals_ignore_case(scheme, "https")) {
+            if (http_ascii_equals_ignore_case(scheme, "http")) {
+                rule.scheme_ = http_scheme::http;
+            } else if (http_ascii_equals_ignore_case(scheme, "https")) {
+                rule.scheme_ = http_scheme::https;
+            } else {
                 throw std::invalid_argument("CORS origin suffix scheme must be http or https");
             }
-            rule.scheme_ = http_ascii_lowercase(scheme);
             rest = rest.substr(scheme_pos + 3U);
         }
         if (rest.starts_with("*.")) {
@@ -255,42 +327,29 @@ void http_cors_policy::initialize(config_type&& config) {
     if (allow_any_origin_ && allow_credentials_) {
         throw std::invalid_argument("CORS credentials require an explicit allowed origin list");
     }
-    allow_any_method_ = config.allowed_methods_.empty();
+    // Preserve multiplicity: the no-Origin fallback requires exactly one entry.
+    std::ranges::sort(exact_origins_);
+
+    bool any_method = config.allowed_methods_.empty();
     for (const auto& method : config.allowed_methods_) {
-        const std::string_view view(method);
-        if (view == "*") {
-            allow_any_method_ = true;
-            continue;
-        }
-        if (!is_valid_http_method_token(view)) {
+        if (!is_valid_http_method_token(method)) {
             throw std::invalid_argument("CORS allowed method must be a valid HTTP method token");
         }
+        any_method = any_method || method == "*";
     }
-    if (!allow_any_method_) {
-        if constexpr (move_owned) {
-            allowed_methods_ = std::move(config.allowed_methods_);
-        } else {
-            allowed_methods_ = config.allowed_methods_;
-        }
-        joined_allowed_methods_ = join_tokens(allowed_methods_);
+    if (!any_method) {
+        allowed_methods_ = allow_list<token_kind::method>(config.allowed_methods_);
     }
 
-    for (auto& header_name : config.allowed_headers_) {
-        const std::string_view view(header_name);
-        if (view == "*") {
-            reflect_request_headers_ = true;
-            continue;
-        }
-        if (!is_valid_http_header_name(view)) {
+    for (const auto& name : config.allowed_headers_) {
+        if (!is_valid_http_header_name(name)) {
             throw std::invalid_argument("CORS allowed header must be a valid HTTP field name");
         }
-        if constexpr (move_owned) {
-            allowed_headers_.push_back(std::move(header_name));
-        } else {
-            allowed_headers_.emplace_back(view);
-        }
+        reflect_request_headers_ = reflect_request_headers_ || name == "*";
     }
-    joined_allowed_headers_ = join_tokens(allowed_headers_);
+    if (!reflect_request_headers_) {
+        allowed_headers_ = allow_list<token_kind::field_name>(config.allowed_headers_);
+    }
     for (const auto& expose_name : config.expose_headers_) {
         if (!is_valid_http_header_name(expose_name)) {
             throw std::invalid_argument("CORS exposed header must be a valid HTTP field name");
@@ -311,7 +370,7 @@ void http_cors_policy::initialize(config_type&& config) {
 bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
     // Exact entries were validated at construction and are already in
     // canonical serialized form, including the special "null" value.
-    if (std::ranges::find(exact_origins_, origin) != exact_origins_.end()) {
+    if (exact_origins_.size() == 1 ? exact_origins_.front() == origin : std::ranges::binary_search(exact_origins_, origin)) {
         return true;
     }
     if (origin == "null") {
@@ -336,7 +395,7 @@ bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
     const auto effective_port = parsed->port_.value_or(detail::http_uri_scheme_default_port(scheme));
 
     for (const auto& rule : suffix_rules_) {
-        if (!rule.scheme_.empty() && !http_ascii_equals_ignore_case(scheme, rule.scheme_)) {
+        if (rule.scheme_ && scheme != (*rule.scheme_ == http_scheme::https ? "https" : "http")) {
             continue;
         }
         if (rule.port_.has_value() && effective_port != rule.port_->value()) {
@@ -354,67 +413,58 @@ bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
 }
 
 bool http_cors_policy::allows_method(std::string_view method) const noexcept {
-    if (!is_valid_http_method_token(method)) {
-        return false;
-    }
-    if (allow_any_method_) {
-        return true;
-    }
-    // HTTP method tokens are case-sensitive (RFC 9110 §9.1).
-    return std::ranges::find(allowed_methods_, method) != allowed_methods_.end();
+    // Fixed lists contain only valid tokens. Methods are case-sensitive (RFC 9110 §9.1).
+    return allowed_methods_.text().empty() ? is_valid_http_method_token(method) : allowed_methods_.contains(method);
 }
 
 bool http_cors_policy::allows_request_header(std::string_view name) const noexcept {
-    if (!is_valid_http_header_name(name)) {
-        return false;
-    }
-    if (reflect_request_headers_) {
-        return true;
-    }
-    return std::ranges::any_of(allowed_headers_, [name](std::string_view allowed) noexcept {
-        return http_ascii_equals_ignore_case(allowed, name);
-    });
+    return reflect_request_headers_ ? is_valid_http_header_name(name) : allowed_headers_.contains(name);
 }
 
-bool http_cors_policy::collect_requested_headers(const http_header_range_view& fields, std::size_t maximum, std::string* reflected) const {
-    std::size_t count = 0;
-    for (const auto field : fields) {
-        if (!http_ascii_equals_ignore_case(field.name(), "Access-Control-Request-Headers")) {
-            continue;
-        }
-        auto remaining = field.value();
+namespace {
+
+template <typename source_type>
+[[nodiscard]] bool collect_requested_headers(const http_cors_policy& policy, const source_type& fields, std::size_t maximum, detail::http_field_list_text* reflected) {
+    const auto consume = [&](std::string_view remaining) {
         bool saw_name = false;
-        while (true) {
-            const auto separator = remaining.find(',');
-            const auto member = remaining.substr(0, separator);
-            const auto name = http_trim_ows(member);
-            if (count == maximum) {
+        for (;;) {
+            // Charge empty members too, including the one after a trailing comma.
+            if (maximum == 0) {
                 return false;
             }
-            ++count;
+            --maximum;
+            const auto member = detail::read_http_field_name_member(remaining);
+            if (!member.name_) {
+                return false;
+            }
+            const auto name = *member.name_;
             if (!name.empty()) {
-                if (name == "*" || !allows_request_header(name)) {
+                if (name == "*" || (!policy.reflect_request_headers() && !policy.allows_request_header(name))) {
                     return false;
                 }
                 saw_name = true;
                 if (reflected != nullptr) {
-                    if (!reflected->empty()) {
-                        reflected->append(", ");
-                    }
-                    reflected->append(name);
+                    reflected->append_member(name);
                 }
             }
-            if (separator == std::string_view::npos) {
-                break;
+            if (!member.has_more_) {
+                return saw_name;
             }
-            remaining.remove_prefix(separator + 1);
         }
-        if (!saw_name) {
-            return false;
+    };
+    if constexpr (std::same_as<source_type, http_request>) {
+        return detail::http_request_access::visit_known_headers(fields, detail::http_field_kind::access_control_request_headers, consume);
+    } else {
+        for (const auto field : fields) {
+            if (http_ascii_equals_ignore_case(field.name(), "Access-Control-Request-Headers") && !consume(field.value())) {
+                return false;
+            }
         }
+        return true;
     }
-    return true;
 }
+
+}  // namespace
 
 http_cors_preflight_result http_cors_policy::evaluate_preflight(http_cors_preflight_input input, std::size_t max_requested_headers) const {
     const std::array fields{
@@ -441,27 +491,28 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight(borrowed_text me
     return evaluate_preflight_fields(preflight, fields, max_requested_headers);
 }
 
-http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const preflight_fields& preflight, const http_header_range_view& fields, std::size_t max_requested_headers) const {
+template <typename source_type>
+http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const preflight_fields& preflight, const source_type& fields, std::size_t max_requested_headers) const {
     if (preflight.origin_.status_ != unique_lookup_status::found || preflight.requested_method_.status_ != unique_lookup_status::found) {
         return {};
     }
     const auto origin = http_trim_ows(preflight.origin_.value_);
     const auto requested_method = http_trim_ows(preflight.requested_method_.value_);
-    if (origin.empty() || !allows_origin(origin) || requested_method.empty() || !allows_method(requested_method)) {
+    if (!allows_origin(origin) || !allows_method(requested_method)) {
         return {};
     }
 
-    std::string reflected_headers;
-    if (!collect_requested_headers(fields, max_requested_headers, reflect_request_headers_ ? &reflected_headers : nullptr)) {
+    detail::http_field_list_text reflected_headers;
+    if (!collect_requested_headers(*this, fields, max_requested_headers, reflect_request_headers_ ? &reflected_headers : nullptr)) {
         return {};
     }
 
     static constexpr auto allow_origin_any_bytes = make_cors_header_bytes("Access-Control-Allow-Origin", "*");
     static constexpr auto allow_credentials_true_bytes = make_cors_header_bytes("Access-Control-Allow-Credentials", "true");
-    static constexpr auto preflight_vary_bytes = make_cors_header_bytes("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
 
+    const auto allow_headers = reflect_request_headers_ ? reflected_headers.view() : allowed_headers_.text();
     std::vector<http_header> headers;
-    headers.reserve(6);
+    headers.reserve(3U + static_cast<unsigned>(allow_credentials_) + static_cast<unsigned>(!allow_headers.empty()) + static_cast<unsigned>(!max_age_.empty()));
     if (allow_any_origin_) {
         headers.push_back(http_header(allow_origin_any_bytes.data(), 27U, 1U));
     } else {
@@ -470,19 +521,14 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const pre
     if (allow_credentials_) {
         headers.push_back(http_header(allow_credentials_true_bytes.data(), 32U, 4U));
     }
-    const std::string_view allow_methods = !joined_allowed_methods_.empty() ? std::string_view(joined_allowed_methods_) : requested_method;
-    headers.emplace_back("Access-Control-Allow-Methods", allow_methods);
-    if (reflect_request_headers_) {
-        if (!reflected_headers.empty()) {
-            headers.emplace_back("Access-Control-Allow-Headers", reflected_headers);
-        }
-    } else if (!joined_allowed_headers_.empty()) {
-        headers.emplace_back("Access-Control-Allow-Headers", joined_allowed_headers_);
+    headers.emplace_back("Access-Control-Allow-Methods", allowed_methods_.text().empty() ? requested_method : allowed_methods_.text());
+    if (!allow_headers.empty()) {
+        headers.emplace_back("Access-Control-Allow-Headers", allow_headers);
     }
     if (!max_age_.empty()) {
         headers.emplace_back("Access-Control-Max-Age", max_age_);
     }
-    headers.push_back(http_header(preflight_vary_bytes.data(), 4U, 69U));
+    headers.push_back(http_header(preflight_vary_bytes.data(), 4U, sizeof(preflight_vary) - 1));
 
     return http_cors_preflight_result(true, std::move(headers));
 }
@@ -495,7 +541,7 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight(const http_reque
         .origin_ = request.unique_header("Origin"),
         .requested_method_ = request.unique_header("Access-Control-Request-Method"),
     };
-    return evaluate_preflight_fields(preflight, request.headers(), max_requested_headers);
+    return evaluate_preflight_fields(preflight, request, max_requested_headers);
 }
 
 bool http_cors_policy::rewrite_response_headers(borrowed_text request_origin, editable_http_headers response_headers) const {
@@ -530,7 +576,12 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
         "Access-Control-Request-Method",
         "Access-Control-Request-Headers",
     };
-    merge_http_vary_tokens(response, std::span(vary_tokens).first(options ? vary_tokens.size() : 1U));
+    const auto existing = detail::response_known_header_bits(response);
+    if ((existing & detail::response_header_vary) == 0) {
+        response.header("Vary", options ? std::string_view(preflight_vary) : vary_tokens.front());
+    } else {
+        merge_http_vary_tokens(response, std::span(vary_tokens).first(options ? vary_tokens.size() : 1U));
+    }
 
     const auto origin_field = request.unique_header("Origin");
     if (origin_field.status_ == unique_lookup_status::repeated) {
@@ -549,12 +600,9 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
         return false;
     }
     const bool preflight = options && origin.has_value() && requested_method.has_value();
-    const auto has_header = [&response](std::string_view name) noexcept {
-        return response.header(name).has_value();
-    };
-    const bool add_allow_headers = preflight && !has_header("Access-Control-Allow-Headers");
-    std::string reflected_headers;
-    if (options && !collect_requested_headers(request.headers(), max_http_header_fields, add_allow_headers && reflect_request_headers_ ? &reflected_headers : nullptr)) {
+    const bool add_allow_headers = preflight && (existing & detail::response_header_access_control_allow_headers) == 0;
+    detail::http_field_list_text reflected_headers;
+    if (options && !collect_requested_headers(*this, request, max_http_header_fields, add_allow_headers && reflect_request_headers_ ? &reflected_headers : nullptr)) {
         return false;
     }
 
@@ -563,7 +611,7 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
     const auto add = [&additions, &count](std::string_view name, std::string_view value) noexcept {
         additions[count++] = http_header_view(name, value);
     };
-    bool has_allow_origin = has_header("Access-Control-Allow-Origin");
+    bool has_allow_origin = (existing & detail::response_header_access_control_allow_origin) != 0;
     if (!has_allow_origin) {
         if (allow_any_origin_) {
             add("Access-Control-Allow-Origin", "*");
@@ -576,30 +624,30 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
             has_allow_origin = true;
         }
     }
-    if (has_allow_origin && allow_credentials_ && !has_header("Access-Control-Allow-Credentials")) {
+    if (has_allow_origin && allow_credentials_ && (existing & detail::response_header_access_control_allow_credentials) == 0) {
         add("Access-Control-Allow-Credentials", "true");
     }
 
     if (preflight) {
-        if (!has_header("Access-Control-Allow-Methods")) {
-            if (!joined_allowed_methods_.empty()) {
-                add("Access-Control-Allow-Methods", joined_allowed_methods_);
-            } else if (const auto allow = response.header("Allow"); allow.has_value() && !allow->empty()) {
-                add("Access-Control-Allow-Methods", *allow);
+        if ((existing & detail::response_header_access_control_allow_methods) == 0) {
+            if (!allowed_methods_.text().empty()) {
+                add("Access-Control-Allow-Methods", allowed_methods_.text());
+            } else if (const auto allow = detail::http_response_header_state_access::known_header_value(response.headers(), detail::response_header_allow); !allow.empty()) {
+                add("Access-Control-Allow-Methods", allow);
             } else {
                 add("Access-Control-Allow-Methods", *requested_method);
             }
         }
         if (add_allow_headers) {
-            const std::string_view allowed = reflect_request_headers_ ? reflected_headers : joined_allowed_headers_;
+            const auto allowed = reflect_request_headers_ ? reflected_headers.view() : allowed_headers_.text();
             if (!allowed.empty()) {
                 add("Access-Control-Allow-Headers", allowed);
             }
         }
-        if (!max_age_.empty() && !has_header("Access-Control-Max-Age")) {
+        if (!max_age_.empty() && (existing & detail::response_header_access_control_max_age) == 0) {
             add("Access-Control-Max-Age", max_age_);
         }
-    } else if (has_allow_origin && !joined_expose_headers_.empty() && !has_header("Access-Control-Expose-Headers")) {
+    } else if (has_allow_origin && !joined_expose_headers_.empty() && (existing & detail::response_header_access_control_expose_headers) == 0) {
         add("Access-Control-Expose-Headers", joined_expose_headers_);
     }
 

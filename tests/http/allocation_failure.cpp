@@ -45,6 +45,7 @@
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
+#include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
@@ -701,6 +702,48 @@ TEST(Ruvia, cache_ttl_rewrite_preserves_expiry_and_all_lines_on_allocation_failu
     EXPECT_EQ(response.header("Cache-Control"), "public, s-maxage=90, max-age=60");
     EXPECT_FALSE(response.header("Expires"));
     EXPECT_EQ(response.headers().size(), 1U);
+}
+
+TEST(Ruvia, cors_policy_assignment_never_mixes_grants_on_allocation_failure) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug containers allocate in noexcept operations";
+    }
+    ruvia::http_cors_policy current(ruvia::http_cors_policy_options{
+        .allowed_origins_ = {"https://old.example"},
+        .allowed_methods_ = {"GET", "HEAD"},
+        .allowed_headers_ = {"X-Old", "X-Trace"},
+    });
+    const ruvia::http_cors_policy next(ruvia::http_cors_policy_options{
+        .allowed_origins_ = {"https://new.example", "https://second.example"},
+        .allowed_methods_ = {"PUT", "PATCH"},
+        .allowed_headers_ = {"X-New", "X-Request-Identifier"},
+    });
+    std::size_t allocations = 0;
+    {
+        auto probe = current;
+        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
+        probe = next;
+        allocations = allocation_index;
+    }
+    ASSERT_GT(allocations, 0U);
+    for (std::size_t failure = 0; failure < allocations; ++failure) {
+        EXPECT_THROW(
+            {
+                const allocation_scope scope(failure);
+                current = next;
+            },
+            std::bad_alloc);
+        EXPECT_TRUE(current.allows_origin("https://old.example"));
+        EXPECT_FALSE(current.allows_origin("https://new.example"));
+        EXPECT_TRUE(current.allows_method("HEAD"));
+        EXPECT_FALSE(current.allows_method("PATCH"));
+        EXPECT_TRUE(current.allows_request_header("x-old"));
+        EXPECT_FALSE(current.allows_request_header("x-new"));
+    }
+    current = next;
+    EXPECT_TRUE(current.allows_origin("https://new.example"));
+    EXPECT_TRUE(current.allows_method("PATCH"));
+    EXPECT_TRUE(current.allows_request_header("x-new"));
 }
 
 TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {

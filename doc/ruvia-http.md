@@ -6345,7 +6345,7 @@ public:
 ### 9.6 `"ruvia/http_cors.h"`
 <a id="api-http-cors-h"></a>
 
-无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`、`editable_http_headers`）、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
+无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`、`editable_http_headers`）、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
 
 #### 9.6.1 `struct http_cors_policy_options`
 
@@ -6433,7 +6433,9 @@ public:
 };
 ```
 
-构造后不可变，所有成员为 `const`，可在多线程间共享只读使用。构造函数复制（或右值移入）并校验配置，失败抛出 `std::invalid_argument`：未显式配置任何有效源规则且 `!allow_any_origin_`；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负；任意 Origin 与 `allow_credentials_` 同时生效（Fetch 禁止 `*` 搭配凭据，策略在构造时失败而不是反射任意 Origin）。
+策略独立拥有配置，可复制、移动和跨线程共享只读使用。拷贝赋值时若分配失败，目标策略保持不变。固定方法和首部列表按配置的顺序和拼写写入响应。
+
+构造时校验全部配置，通配符不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：未显式配置任何有效源规则且 `!allow_any_origin_`；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负；任意 Origin 与 `allow_credentials_` 同时生效（Fetch 禁止 `*` 搭配凭据，策略在构造时失败而不是反射任意 Origin）。
 
 | 成员 | 语义 |
 | --- | --- |

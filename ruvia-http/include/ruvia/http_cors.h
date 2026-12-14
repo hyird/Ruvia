@@ -2,7 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
-#include <limits>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,6 +13,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"
 
@@ -93,6 +94,10 @@ class http_cors_policy final {
 public:
     explicit http_cors_policy(const http_cors_policy_options& config);
     explicit http_cors_policy(http_cors_policy_options&& config);
+    http_cors_policy(const http_cors_policy&) = default;
+    http_cors_policy(http_cors_policy&&) noexcept = default;
+    http_cors_policy& operator=(const http_cors_policy& other);
+    http_cors_policy& operator=(http_cors_policy&&) noexcept = default;
 
     [[nodiscard]] bool allow_any_origin() const noexcept {
         return allow_any_origin_;
@@ -130,26 +135,52 @@ private:
         http_unique_field_lookup origin_;
         http_unique_field_lookup requested_method_;
     };
-    [[nodiscard]] http_cors_preflight_result evaluate_preflight_fields(const preflight_fields& preflight, const http_header_range_view& fields, std::size_t max_requested_headers) const;
-    [[nodiscard]] bool collect_requested_headers(const http_header_range_view& fields, std::size_t maximum, std::string* reflected) const;
+    template <typename source_type>
+    [[nodiscard]] http_cors_preflight_result evaluate_preflight_fields(const preflight_fields& preflight, const source_type& fields, std::size_t max_requested_headers) const;
 
     struct suffix_rule final {
-        std::string scheme_;
         std::string host_suffix_;
         std::optional<port_number> port_{};
+        std::optional<http_scheme> scheme_{};
         bool subdomain_only_{false};
+    };
+
+    enum class token_kind : std::uint8_t { method,
+        field_name };
+
+    // The wire value owns the only copy of each token. The index uses offsets
+    // so copies and moves of inline strings cannot invalidate it.
+    template <token_kind kind>
+    class allow_list final {
+    public:
+        allow_list() = default;
+        explicit allow_list(std::span<const std::string> tokens);
+
+        [[nodiscard]] bool contains(std::string_view token) const noexcept;
+        [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
+            return text_;
+        }
+        std::string_view text() const&& = delete;
+
+    private:
+        struct slice final {
+            std::uint64_t hash_;
+            std::size_t offset_;
+            std::size_t size_;
+        };
+        [[nodiscard]] static std::uint64_t token_hash(std::string_view token) noexcept;
+
+        std::string text_;
+        std::vector<slice> index_;
     };
 
     std::vector<std::string> exact_origins_;
     std::vector<suffix_rule> suffix_rules_;
-    std::vector<std::string> allowed_methods_;
-    std::string joined_allowed_methods_;
-    std::vector<std::string> allowed_headers_;
-    std::string joined_allowed_headers_;
+    allow_list<token_kind::method> allowed_methods_;
+    allow_list<token_kind::field_name> allowed_headers_;
     std::string joined_expose_headers_;
     std::string max_age_;
     bool allow_any_origin_{false};
-    bool allow_any_method_{false};
     bool reflect_request_headers_{false};
     bool allow_credentials_{false};
 };
