@@ -140,6 +140,74 @@ struct range_decimal final {
     return left.size() > right.size() || (left.size() == right.size() && left > right);
 }
 
+// A missing result invalidates the field. A zero-length result is a valid
+// but unsatisfiable member and does not consume a retained range slot.
+[[nodiscard]] std::optional<http_byte_range> consume_byte_range(std::string_view& input, std::uint64_t length) noexcept {
+    const auto first = consume_range_decimal(input);
+    if (!input.starts_with('-')) {
+        return std::nullopt;
+    }
+    input.remove_prefix(1);
+    const auto last = consume_range_decimal(input);
+    input = http_trim_ows(input);
+    if (!input.empty() && input.front() != ',') {
+        return std::nullopt;
+    }
+    if (!first.has_digits_) {
+        // RFC 9110 §14.1.2: a nonzero suffix is satisfiable even for an
+        // empty representation, but there are no octets to send. Ignore Range.
+        if (!last.has_digits_ || (length == 0 && last.value_ != 0)) {
+            return std::nullopt;
+        }
+        const auto size = (std::min)(last.value_, length);
+        return http_byte_range{length - size, size};
+    }
+    if (last.has_digits_ && range_bound_greater(first, last)) {
+        return std::nullopt;
+    }
+    if (first.value_ >= length) {
+        return http_byte_range{};
+    }
+    const auto end = last.has_digits_ ? (std::min)(last.value_, length - 1) : length - 1;
+    return http_byte_range{first.value_, end - first.value_ + 1};
+}
+
+// Retained ranges are disjoint and non-adjacent, but in request order.
+// Merge into the first match and compact only after a second match opens
+// a gap. Zero means the caller must append a new range.
+[[nodiscard]] std::size_t coalesce_byte_range(std::span<http_byte_range> ranges, http_byte_range incoming) noexcept {
+    const auto incoming_end = incoming.offset_ + incoming.length_;
+    // A retained range cannot touch another retained range. Extending the
+    // incoming interval therefore cannot create any additional matches.
+    const auto touches = [start = incoming.offset_, incoming_end](const http_byte_range& range) noexcept {
+        return range.offset_ <= incoming_end && start <= range.offset_ + range.length_;
+    };
+    const auto target = std::ranges::find_if(ranges, touches);
+    if (target == ranges.end()) {
+        return 0;
+    }
+    const auto target_end = target->offset_ + target->length_;
+    if (target->offset_ <= incoming.offset_ && incoming_end <= target_end) {
+        return ranges.size();
+    }
+    auto start = (std::min)(incoming.offset_, target->offset_);
+    auto end = (std::max)(incoming_end, target_end);
+    auto write = target + 1;
+    for (auto current = write; current != ranges.end(); ++current) {
+        if (touches(*current)) {
+            start = (std::min)(start, current->offset_);
+            end = (std::max)(end, current->offset_ + current->length_);
+        } else {
+            if (write != current) {
+                *write = *current;
+            }
+            ++write;
+        }
+    }
+    *target = {start, end - start};
+    return static_cast<std::size_t>(write - ranges.begin());
+}
+
 }  // namespace
 
 http_byte_range_set::http_byte_range_set(http_byte_range_set&& other) noexcept {
@@ -242,64 +310,35 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     }
 
     const bool strict = options.order_policy_ == http_byte_range_order_policy::strict_ascending_disjoint;
+    std::uint64_t earliest_start = representation_length;
     std::uint64_t furthest_end = 0;
-    const auto add_range = [&](std::uint64_t offset, std::uint64_t length) -> bool {
-        if (strict) {
-            if (result.count_ > 0) {
-                const auto prev = result[result.count_ - 1];
-                if (offset < prev.offset_ + prev.length_) {
-                    return false;
-                }
-            }
-            if (result.count_ == options.max_ranges_) {
-                return false;
-            }
-            result.append_slot({offset, length});
-            return true;
+    const auto retain = [&](http_byte_range range) {
+        const auto end = range.offset_ + range.length_;
+        if (strict && range.offset_ < furthest_end) {
+            return false;
         }
-        auto end = offset + length;
-        // Retained ranges are in request order, so the last one need not end furthest right.
-        if (result.count_ == 0 || offset > furthest_end) {
-            if (result.count_ == options.max_ranges_) {
-                return false;
-            }
-            result.append_slot({offset, length});
-            furthest_end = end;
-            return true;
-        }
-        auto start = offset;
-        auto target = result.count_;
-        std::size_t kept = 0;
-        for (std::size_t index = 0; index < result.count_; ++index) {
-            const auto current = result[index];
-            const auto current_end = current.offset_ + current.length_;
-            if (current.offset_ <= end && start <= current_end) {
-                start = (std::min)(start, current.offset_);
-                end = (std::max)(end, current_end);
-                if (target == result.count_) {
-                    target = kept++;
-                }
-                continue;
-            }
-            result.mutable_at(kept++) = current;
-        }
-        if (target == result.count_) {
-            if (result.count_ == options.max_ranges_) {
-                return false;
-            }
-            result.append_slot({start, end - start});
-        } else {
-            result.resize_slots(kept);
-            result.mutable_at(target) = {start, end - start};
-        }
+        // The envelope also makes descending disjoint requests linear.
+        const bool may_merge = !strict && result.count_ != 0 && range.offset_ <= furthest_end && end >= earliest_start;
+        earliest_start = (std::min)(earliest_start, range.offset_);
         furthest_end = (std::max)(furthest_end, end);
+        if (may_merge) {
+            const auto kept = coalesce_byte_range({&result.mutable_at(0), result.count_}, range);
+            if (kept != 0) {
+                if (kept != result.count_) {
+                    result.resize_slots(kept);
+                }
+                return true;
+            }
+        }
+        if (result.count_ == options.max_ranges_) {
+            return false;
+        }
+        result.append_slot(range);
         return true;
     };
 
     auto specs = field_value.substr(unit_prefix.size());
-    result.ignored_ = false;
     std::size_t empty_members = 0;
-    bool saw_range_spec = false;
     for (;;) {
         specs = http_trim_ows(specs);
         if (specs.empty() || specs.front() == ',') {
@@ -307,52 +346,23 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
                 return {};
             }
         } else {
-            const auto first = consume_range_decimal(specs);
-            if (!specs.starts_with('-')) {
+            const auto range = consume_byte_range(specs, representation_length);
+            if (!range || (range->length_ != 0 && !retain(*range))) {
                 return {};
             }
-            specs.remove_prefix(1);
-            const auto last = consume_range_decimal(specs);
-            specs = http_trim_ows(specs);
-            if (!specs.empty() && specs.front() != ',') {
-                return {};
-            }
-
-            saw_range_spec = true;
-            if (!first.has_digits_) {
-                if (!last.has_digits_) {
-                    return {};
-                }
-                if (last.value_ != 0) {
-                    // RFC 9110 §14.1.2: an empty representation has no octets to send.
-                    if (representation_length == 0) {
-                        return {};
-                    }
-                    const auto length = (std::min)(last.value_, representation_length);
-                    if (!add_range(representation_length - length, length)) {
-                        return {};
-                    }
-                }
-            } else {
-                if (last.has_digits_ && range_bound_greater(first, last)) {
-                    return {};
-                }
-                if (first.value_ < representation_length) {
-                    const auto limit = representation_length - 1;
-                    const auto end = last.has_digits_ ? (std::min)(last.value_, limit) : limit;
-                    if (!add_range(first.value_, end - first.value_ + 1)) {
-                        return {};
-                    }
-                }
-            }
+            result.ignored_ = false;
         }
         if (specs.empty()) {
             break;
         }
         specs.remove_prefix(1);
     }
-    if (!saw_range_spec) {
-        return {};
+
+    // Reuse spill storage throughout parsing, but never pin it to a result
+    // that a later bridge reduced to the inline capacity.
+    if (result.count_ <= http_byte_range_set::capacity && !result.overflow_.empty()) {
+        std::ranges::copy(result.overflow_, result.ranges_.begin());
+        std::vector<http_byte_range>{}.swap(result.overflow_);
     }
     return result;
 }

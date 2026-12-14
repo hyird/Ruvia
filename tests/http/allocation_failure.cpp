@@ -900,6 +900,30 @@ TEST(Ruvia, cookie_request_pair_preserves_both_long_aliased_inputs_on_failure_an
     EXPECT_EQ(output, name + "=" + value);
 }
 
+TEST(Ruvia, coalesced_byte_ranges_return_to_inline_storage_in_request_order) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterators allocate a proxy for the copied vector";
+    }
+    constexpr auto count = ruvia::http_byte_range_set::capacity + 1;
+    std::string field = "bytes=100-100";
+    for (auto index = count; index != 0; --index) {
+        const auto offset = std::to_string((index - 1) * 2);
+        field.append(",").append(offset).append("-").append(offset);
+    }
+    constexpr auto highest = (count - 1) * 2;
+    field.append(",0-").append(std::to_string(highest - 1)).append(",200-200");
+    const auto ranges = ruvia::resolve_http_byte_range_set(field, 256, {.max_ranges_ = count + 1});
+    const auto copy = [&ranges] {
+        const allocation_scope scope(0);
+        return ranges;
+    }();
+    ASSERT_EQ(copy.size(), 3U);
+    EXPECT_EQ(copy[0].offset(), 100U);
+    EXPECT_EQ(copy[1].offset(), 0U);
+    EXPECT_EQ(copy[1].length(), highest + 1);
+    EXPECT_EQ(copy[2].offset(), 200U);
+}
+
 TEST(Ruvia, multipart_range_slicer_can_retry_after_an_allocation_failure) {
     const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 6);
     ruvia::http_byte_range_slicer slicer(ranges, 6, "text/plain", "parts");
@@ -1180,6 +1204,34 @@ TEST(Ruvia, multipart_part_assignment_preserves_both_parts_when_copying_owned_me
     EXPECT_EQ(target.filename(), source.filename());
     EXPECT_NE(target.filename().data(), source.filename().data());
     EXPECT_EQ(target.body(), "second");
+}
+
+TEST(Ruvia, multipart_feed_reuses_delivered_body_space_and_preserves_alias_on_failure) {
+    const std::string payload = "first:" + std::string(8192, 'x') + ":last";
+    const std::string larger(payload.size() * 2, 'y');
+    ruvia::multipart_parser parser({.boundary_ = ruvia::multipart_boundary("b")});
+    parser.feed("--b\r\nContent-Disposition: form-data; name=original\r\n\r\n" + payload + "\r\n--b\r\nContent-Disposition: form-data; name=copy\r\n\r\n");
+    const auto first = parser.poll();
+    const auto* part = first.get_if<ruvia::multipart_stream_part>();
+    ASSERT_NE(part, nullptr);
+    const auto borrowed = part->body();
+    EXPECT_THROW({
+        const allocation_scope scope(0);
+        parser.feed(larger);
+    },
+        std::bad_alloc);
+    EXPECT_EQ(borrowed, payload);
+    {
+        const allocation_scope scope(0);
+        parser.feed(borrowed);
+        parser.feed("\r\n--b--\r\n");
+    }
+    const auto second = parser.poll();
+    part = second.get_if<ruvia::multipart_stream_part>();
+    ASSERT_NE(part, nullptr);
+    EXPECT_EQ(part->name(), "copy");
+    EXPECT_EQ(part->body(), payload);
+    EXPECT_TRUE(parser.poll().holds<ruvia::decode_complete>());
 }
 
 TEST(Ruvia, multipart_parser_releases_oversized_buffers_at_terminal_poll_and_reset) {
