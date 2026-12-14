@@ -926,14 +926,7 @@ namespace ruvia {
 
 template <model_field_type t_type>
 inline void append_json(std::string& output, const t_type& value) {
-    if constexpr (detail::is_model_scalar<t_type> || detail::is_ruvia_bytes<t_type> || detail::is_ruvia_uuid<t_type> || detail::is_ruvia_decimal<t_type> || detail::is_chrono_timestamp<t_type> || detail::is_civil_date<t_type>) {
-        detail::append_json_value(output, value);
-    } else if (!output.empty()) {
-        std::string staged = to_json(value);
-        output.append(staged);
-    } else {
-        output = to_json(value);
-    }
+    detail::append_json_value(output, value);
 }
 
 template <model_field_type t_type>

@@ -1592,3 +1592,26 @@ TEST(Ruvia, http_client_dns_resolution_keeps_the_tighter_of_relative_and_absolut
     });
     lookups.join();
 }
+
+TEST(Ruvia, http_client_origin_ref_resolve_dns_off_worker_throws_logic_error) {
+    ruvia::blocking_pool lookups({.thread_count_ = 1});
+    decltype(auto) io1 = ruvia::test::new_test_io_context();
+    decltype(auto) io2 = ruvia::test::new_test_io_context();
+    auto attachment1 = ruvia::event_loop_attachment(io1, {.blocking_pool_ = &lookups});
+    auto attachment2 = ruvia::event_loop_attachment(io2, {.blocking_pool_ = &lookups});
+    ruvia::http_client client(attachment1.loop(), {.base_url_ = "http://127.0.0.1:8089"});
+    auto origin_ref = client.ref();
+
+    const auto off_worker = [&origin_ref]() -> ruvia::task<void> {
+        bool threw = false;
+        try {
+            (void)co_await origin_ref.resolve_dns("localhost");
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    };
+    ruvia::test::run_worker_tasks(attachment2, off_worker());
+    ruvia::test::run_worker_tasks(attachment1, client.shutdown());
+    lookups.join();
+}

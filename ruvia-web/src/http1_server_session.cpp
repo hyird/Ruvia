@@ -595,6 +595,7 @@ task<http_connection_close> worker_connections::run_stream(http_server_session_c
         .timeout_ = options_.server_.write_timeout_,
     };
     inbound_buffer_account connection_buffers(*options_.inbound_budget_, options_.server_.max_inbound_buffer_bytes_per_connection_);
+    const adopted_prefix_account_scope prefix_scope(stream, connection_buffers);
     base_route_services = base_route_services.with_inbound_buffers(connection_buffers);
     base_route_services.bind_routes(routes_);
     http1_request_sequence request_sequence(options_.server_.max_requests_per_connection_, state_);

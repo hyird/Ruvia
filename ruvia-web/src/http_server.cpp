@@ -1392,11 +1392,22 @@ private:
             failure_observed_ = true;
         }
         for (const auto& worker : workers_) {
-            std::lock_guard lock(worker->failure_mutex_);
-            if (!worker->failure_observed_ && !failure) {
-                failure = worker->failure_;
+            std::exception_ptr unobserved;
+            {
+                std::lock_guard lock(worker->failure_mutex_);
+                if (!worker->failure_observed_) {
+                    unobserved = worker->failure_;
+                }
+                worker->failure_observed_ = true;
             }
-            worker->failure_observed_ = true;
+            if (!unobserved) {
+                continue;
+            }
+            if (!failure) {
+                failure = std::move(unobserved);
+            } else if (!equivalent_failures(unobserved, failure)) {
+                report_unhandled_failure("HTTP server", std::move(unobserved));
+            }
         }
         return failure;
     }

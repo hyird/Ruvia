@@ -818,26 +818,47 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
         tls_close_ready_ = false;
         co_return client_transport_result{};
     }
+    struct bio_deleter final {
+        void operator()(BIO* bio) const noexcept {
+            if (bio != nullptr) {
+                ::BIO_free(bio);
+            }
+        }
+    };
+    using bio_ptr = std::unique_ptr<BIO, bio_deleter>;
+
     BIO* const previous_wbio = SSL_get_wbio(native);
     if (previous_wbio == nullptr || BIO_up_ref(previous_wbio) != 1) {
         ::ERR_clear_error();
         tls_close_ready_ = false;
         throw std::bad_alloc();
     }
-    BIO* const capture = BIO_new(BIO_s_mem());
-    if (capture == nullptr) {
+    bio_ptr owned_previous(previous_wbio);
+    bio_ptr capture(BIO_new(BIO_s_mem()));
+    if (!capture) {
         ::ERR_clear_error();
-        BIO_free(previous_wbio);
         tls_close_ready_ = false;
         throw std::bad_alloc();
     }
-    SSL_set0_wbio(native, capture);
     std::array<char, 128> inline_alert{};
     std::size_t alert_size = 0;
     std::string heap_alert;
     int shutdown_rc = -1;
     unsigned long ssl_err = 0;
-    try {
+    {
+        struct restore_wbio_guard final {
+            SSL* native_;
+            bio_ptr previous_;
+            bool& tls_close_ready_;
+            ~restore_wbio_guard() noexcept {
+                SSL_set0_wbio(native_, previous_.release());
+                tls_close_ready_ = false;
+            }
+        };
+        BIO* const capture_raw = capture.release();
+        SSL_set0_wbio(native, capture_raw);
+        const restore_wbio_guard restore{native, std::move(owned_previous), tls_close_ready_};
+
         ::ERR_clear_error();
         shutdown_rc = ::SSL_shutdown(native);
         if (shutdown_rc < 0) {
@@ -845,7 +866,7 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
             ::ERR_clear_error();
         } else {
             char* alert_ptr = nullptr;
-            const long len = BIO_get_mem_data(capture, &alert_ptr);
+            const long len = BIO_get_mem_data(capture_raw, &alert_ptr);
             if (len < 0 || (len > 0 && alert_ptr == nullptr)) {
                 ::ERR_clear_error();
                 shutdown_rc = -1;
@@ -858,13 +879,7 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
                 }
             }
         }
-    } catch (...) {
-        SSL_set0_wbio(native, previous_wbio);
-        tls_close_ready_ = false;
-        throw;
     }
-    SSL_set0_wbio(native, previous_wbio);
-    tls_close_ready_ = false;
     if (shutdown_rc < 0) {
         const auto code = ssl_err == 0 ? std::make_error_code(std::errc::protocol_error) : std::error_code(static_cast<int>(ssl_err), asio::error::get_ssl_category());
         co_return client_transport_result{.status_ = client_transport_status::tls_failed, .error_ = code};

@@ -140,9 +140,41 @@ public:
         state_.reset();
     }
 
+    // Moves the remaining unconsumed prefix reservation onto `target` (or back
+    // to this prefix's own standalone account when `target` is null), returning
+    // the previously charged account. Releasing the prior reservation before
+    // acquiring the next preserves the worker-wide inbound budget without
+    // double-charging or throwing when rebinding within the same worker.
+    [[nodiscard]] inbound_buffer_account* rebind_account(inbound_buffer_account* target) {
+        if (empty() || state_->active_account_ == nullptr) {
+            return nullptr;
+        }
+        inbound_buffer_account* const previous = state_->active_account_;
+        inbound_buffer_account* const effective = target != nullptr ? target : (state_->account_ ? &*state_->account_ : nullptr);
+        if (effective == nullptr || effective == previous) {
+            return previous;
+        }
+        const auto remaining = size();
+        state_->reservation_ = {};
+        state_->active_account_ = effective;
+        try {
+            state_->reservation_ = effective->reserve(remaining);
+        } catch (...) {
+            state_->active_account_ = previous;
+            try {
+                state_->reservation_ = previous->reserve(remaining);
+            } catch (...) {
+                std::terminate();
+            }
+            throw;
+        }
+        return previous;
+    }
+
 private:
     struct state final {
         std::optional<inbound_buffer_account> account_;
+        inbound_buffer_account* active_account_{nullptr};
         inbound_buffer_reservation reservation_;
         std::vector<std::byte> bytes_;
         std::size_t offset_{0};
@@ -150,7 +182,8 @@ private:
         state(inbound_buffer_budget* budget, std::size_t connection_limit, std::span<const std::byte> data) {
             if (budget != nullptr) {
                 account_.emplace(*budget, connection_limit);
-                reservation_ = account_->reserve(data.size());
+                active_account_ = &*account_;
+                reservation_ = active_account_->reserve(data.size());
             }
             bytes_.assign(data.begin(), data.end());
         }
@@ -183,6 +216,10 @@ public:
 
     [[nodiscard]] adopted_prefix take_prefix() noexcept {
         return std::move(prefix_);
+    }
+
+    [[nodiscard]] inbound_buffer_account* rebind_prefix_account(inbound_buffer_account* target) {
+        return prefix_.rebind_account(target);
     }
 
     inbound_socket_stream(const inbound_socket_stream&) = delete;
@@ -468,6 +505,10 @@ public:
         return socket_.immediate_executor();
     }
 
+    [[nodiscard]] inbound_buffer_account* rebind_prefix_account(inbound_buffer_account* target) {
+        return socket_.rebind_prefix_account(target);
+    }
+
     template <typename buffers_type, typename handler_type>
     auto async_write_some(const buffers_type& buffers, handler_type&& handler) {
         return socket_.async_write_some(buffers, asio::bind_cancellation_slot(asio::cancellation_slot{}, std::forward<handler_type>(handler)));
@@ -486,6 +527,10 @@ class server_tls_stream final : public asio::ssl::stream<tls_socket_transport> {
 public:
     using base_type = asio::ssl::stream<tls_socket_transport>;
     using base_type::base_type;
+
+    [[nodiscard]] inbound_buffer_account* rebind_prefix_account(inbound_buffer_account* target) {
+        return next_layer().rebind_prefix_account(target);
+    }
 
     // Drains decrypted plaintext already buffered inside OpenSSL without
     // performing socket I/O. Stops when no pending bytes remain, `prepare()`
@@ -602,6 +647,10 @@ public:
         return is_tls() ? tls().next_layer().immediate_executor() : plain().immediate_executor();
     }
 
+    [[nodiscard]] inbound_buffer_account* rebind_prefix_account(inbound_buffer_account* target) const {
+        return is_tls() ? tls().rebind_prefix_account(target) : plain().rebind_prefix_account(target);
+    }
+
     void close() noexcept {
         std::error_code ignored;
         raw_socket().close(ignored);
@@ -653,6 +702,28 @@ public:
 private:
     std::variant<inbound_socket_stream*, server_tls_stream*> stream_;
 };
+
+// Transfers any still-unread adopted_prefix reservation onto a session's
+// inbound_buffer_account for the session's lifetime and restores the prior
+// account before the session's inbound_buffer_account is destroyed.
+template <typename stream_type>
+class adopted_prefix_account_scope final {
+public:
+    adopted_prefix_account_scope(stream_type& stream, inbound_buffer_account& account) :
+        stream_(stream),
+        previous_(stream_.rebind_prefix_account(&account)) {}
+    ~adopted_prefix_account_scope() {
+        (void)stream_.rebind_prefix_account(previous_);
+    }
+    adopted_prefix_account_scope(const adopted_prefix_account_scope&) = delete;
+    adopted_prefix_account_scope& operator=(const adopted_prefix_account_scope&) = delete;
+
+private:
+    stream_type& stream_;
+    inbound_buffer_account* previous_{nullptr};
+};
+template <typename stream_type>
+adopted_prefix_account_scope(stream_type&, inbound_buffer_account&) -> adopted_prefix_account_scope<stream_type>;
 
 // How a TCP connection session ended, which decides how its socket closes.
 // A stopping worker closes every connection immediately, whatever its mode.

@@ -24,11 +24,9 @@
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop.h"
-#include "ruvia/http_client_types.h"
 #include "ruvia/operation_interrupt.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/operation_scope.h"
-#include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
@@ -203,7 +201,7 @@ public:
         lifecycle_->require_ready();
         return lifecycle_->operation_scope().attach(read_owned(shared_from_this(), std::move(options)));
     }
-    [[nodiscard]] task<void> write(std::string bytes, operation_options options) {
+    [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options options) {
         lifecycle_->require_ready();
         return lifecycle_->operation_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
     }
@@ -262,7 +260,7 @@ private:
             throw;
         }
     }
-    [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, std::string bytes, operation_options options) {
+    [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, outbound_bytes bytes, operation_options options) {
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
         auto lease = acquire_operation_lane(backend.write_active_, "TCP client write already in progress");
@@ -273,7 +271,7 @@ private:
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
             cancellation.arm(options.stop_token_);
-            const auto result = co_await backend.transport_.write(bytes, timeout);
+            const auto result = co_await backend.transport_.write(bytes.text(), timeout);
             if (!result.ok()) {
                 throw_transport_error(result);
             }
@@ -348,7 +346,7 @@ task<std::optional<std::string_view>> tcp_client::read_text(operation_options op
 }
 
 task<void> tcp_client::write(outbound_bytes bytes, operation_options operation) & {
-    return state_->write(std::move(bytes).take_text(), std::move(operation));
+    return state_->write(std::move(bytes), std::move(operation));
 }
 
 task<void> tcp_client::write(argument_list<byte_view> chunks, operation_options operation) & {
@@ -368,7 +366,7 @@ task<void> tcp_client::write(argument_list<byte_view> chunks, operation_options 
             offset += chunk.size();
         }
     }
-    return state_->write(std::move(owned), std::move(operation));
+    return state_->write(outbound_bytes(std::move(owned)), std::move(operation));
 }
 
 task<void> tcp_client::finish(operation_options operation) & {

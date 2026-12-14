@@ -10,6 +10,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/suspend_race.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
 
@@ -77,6 +78,25 @@ public:
 private:
     initiate_type initiate_;
     worker_io_completion completion_;
+};
+
+// Defers the awaiting coroutine to a subsequent turn on `worker_`.
+struct worker_turn final {
+    explicit worker_turn(const worker_ref& worker_value) noexcept :
+        worker_(worker_value) {}
+    worker_turn(worker_ref&&) = delete;
+    const worker_turn* operator&() const = delete;
+    worker_turn* operator&() = delete;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return false;
+    }
+    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
+        worker_.defer_resume(continuation);
+    }
+    void await_resume() const noexcept {}
+
+    const worker_ref& worker_;
 };
 
 }  // namespace ruvia::detail

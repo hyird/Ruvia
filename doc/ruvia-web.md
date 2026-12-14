@@ -3839,8 +3839,8 @@ ruvia::app().http_client({
 
 | 声明 | 说明 |
 | --- | --- |
-| `http_client_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0)` | 构造；连接信息被复制为自有 `shared_ptr<const http_client_connection_info>` 快照 |
-| `http_client_error(const http_client_error&) noexcept = default`<br>`http_client_error(http_client_error&&) noexcept = default`<br>`http_client_error& operator=(const http_client_error&) noexcept = default`<br>`http_client_error& operator=(http_client_error&&) noexcept = default` | `noexcept` 复制与移动（共享不可变连接快照） |
+| `http_client_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0)` | 构造；连接信息按值拷贝为内联 `std::optional<http_client_connection_info>` 快照 |
+| `http_client_error(const http_client_error&) noexcept = default`<br>`http_client_error(http_client_error&&) noexcept = default`<br>`http_client_error& operator=(const http_client_error&) noexcept = default`<br>`http_client_error& operator=(http_client_error&&) noexcept = default` | `noexcept` 复制与移动（内联值语义连接快照） |
 | `std::optional<http_status_code> status() const noexcept` | 相关 HTTP 状态（如 `handshake_rejected`） |
 | `const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND` | 已建立连接的失败保留快照；拨号尚未建连时为空（`const&& = delete`） |
 | `bool request_written() const noexcept` | `false` 保证尚未向传输提交任何字节（排队、拨号、TLS 阶段）；`true` 表示可能已有字节到达对端，超时与取消同样保留；HTTP/2 REFUSED_STREAM / GOAWAY 与 HTTP/3 request_unprocessed 只保证未处理，不抹去写出进度 |

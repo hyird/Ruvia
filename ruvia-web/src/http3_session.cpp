@@ -1550,10 +1550,6 @@ bool http3_buffered_response_writer::stream_ended(http_stream_id stream_id) noex
     return http3_stream_ended(session_, stream_id);
 }
 
-task<multiplexed_buffered_response_write_result> http3_buffered_response_writer::write_file_body(http_stream_id stream_id, multiplexed_stream_signal& signal, response_file_source& source, http_status_code committed_status) {
-    return write_multiplexed_file_body(http3_buffered_response_adapter{session_, stream_id, &signal}, file_reads_, source, committed_status);
-}
-
 bool http3_buffered_response_writer::try_write_prepared_sync(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
     return try_write_multiplexed_prepared_sync(http3_buffered_response_adapter{session_, stream_id}, response, std::move(write_plan), remaining_body, committed_status);
 }

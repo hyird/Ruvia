@@ -789,4 +789,81 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
 }
 #endif
 
+TEST(Ruvia, proxy_adopted_prefix_shares_connection_inbound_budget_and_releases_on_close) {
+    decltype(auto) server_io = ruvia::test::new_test_io_context();
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto attachment = ruvia::event_loop_attachment(server_io);
+    auto loop = attachment.loop();
+    std::jthread server_thread([&] {
+        attachment.run();
+    });
+    struct stop_loop final {
+        ruvia::event_loop_attachment& attachment_;
+        ~stop_loop() {
+            attachment_.request_stop();
+        }
+    } stop_guard{attachment};
+
+    ruvia::test::tcp_port_reservation port(io);
+    std::unique_ptr<ruvia::http_server> server;
+
+    const auto setup = [&]() -> ruvia::task<void> {
+        auto routes = std::make_shared<ruvia::router>(loop.worker());
+        routes->add("GET", "/", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
+            co_return context.text("ok");
+        });
+        routes->freeze();
+        server = std::make_unique<ruvia::http_server>(
+            loop,
+            ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& stream) {
+            return routes->dispatch(stream);
+        }},
+            ruvia::server_config{
+                .connection_scan_interval_ = scan_interval,
+                .max_inbound_buffer_bytes_per_worker_ = 10240,
+                .max_inbound_buffer_bytes_per_connection_ = 6144,
+            });
+        server->listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
+        co_await server->start();
+    };
+    loop.submit(setup()).take_value().take_value();
+
+    const std::string proxy_header = "PROXY TCP4 203.0.113.10 127.0.0.1 4567 " + std::to_string(port.endpoint().port()) + "\r\n";
+
+    // A partial prefix sent with the PROXY header must be accounted for on close so
+    // the worker budget recovers completely for subsequent connections.
+    {
+        test_client aborted(io, port.endpoint());
+        aborted.send(proxy_header + "GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + std::string(4000, 'a'));
+        aborted.finish_sending();
+        (void)aborted.read_to_end();
+        aborted.close();
+    }
+
+    // Adopted prefix bytes plus subsequent header bytes on the same connection
+    // share max_inbound_buffer_bytes_per_connection_ (6144) and reject with 503.
+    {
+        test_client over_limit(io, port.endpoint());
+        over_limit.send(proxy_header + "GET / HTTP/1.1\r\nHost: localhost\r\nX-Part1: " + std::string(4200, 'b'));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        over_limit.send(std::string(2600, 'c') + "\r\n\r\n");
+        const auto response = over_limit.read_to_end();
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 503 "));
+        EXPECT_NE(response.find("inbound_buffer_limit"), std::string::npos);
+        over_limit.close();
+    }
+
+    // After closing both connections, a normal proxied request succeeds.
+    {
+        test_client clean(io, port.endpoint());
+        clean.send(proxy_header + "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Part1: " + std::string(3500, 'd') + "\r\n\r\n");
+        const auto response = clean.read_to_end();
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
+        EXPECT_TRUE(response.ends_with("\r\n\r\nok"));
+        clean.close();
+    }
+
+    loop.submit(server->shutdown()).take_value().take_value();
+}
+
 }  // namespace inbound_memory_tests

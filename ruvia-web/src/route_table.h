@@ -8,7 +8,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -657,10 +656,12 @@ private:
 };
 
 struct middleware_chain final {
+    using terminal_variant = std::variant<std::monostate, route_handler, route_stream_handler>;
+
     const route_table& table_;
     std::span<const route_middleware> frames_;
     std::span<const std::string_view> scopes_;
-    route_stream_handler terminal_;
+    terminal_variant terminal_;
 };
 
 [[nodiscard]] task<void> run_chain(const middleware_chain& chain, context& context_value);

@@ -90,12 +90,12 @@ public:
     connection_count& operator=(const connection_count&) = delete;
 
     [[nodiscard]] std::size_t active() const noexcept {
-        return active_.load(std::memory_order_relaxed);
+        return active_.load(std::memory_order_acquire);
     }
 
     // Worker thread: one admitted connection.
     void acquire() noexcept {
-        active_.fetch_add(1, std::memory_order_relaxed);
+        active_.fetch_add(1, std::memory_order_acq_rel);
         if (parent_) {
             parent_->acquire();
         }
@@ -155,13 +155,13 @@ public:
             parent_->release();
         }
         if (parent_ == nullptr || active() != 1) {
-            if (active_.fetch_sub(1, std::memory_order_relaxed) == 0) {
+            if (active_.fetch_sub(1, std::memory_order_acq_rel) == 0) {
                 std::terminate();
             }
             return;
         }
         std::unique_lock lock(mutex_);
-        active_.store(0, std::memory_order_relaxed);
+        active_.store(0, std::memory_order_release);
         while (waiters_ != nullptr) {
             {
                 auto& waiter = *waiters_;

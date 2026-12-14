@@ -19,6 +19,7 @@
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
+#include "worker_io_completion.h"
 
 namespace ruvia::detail {
 
@@ -43,24 +44,6 @@ inline constexpr std::size_t http3_max_udp_payload_bytes = 65527;
 #endif
     return error == asio::error::connection_refused || error == asio::error::connection_reset || error == asio::error::message_size || error == asio::error::network_unreachable || error == asio::error::host_unreachable;
 }
-
-struct worker_turn final {
-    explicit worker_turn(const worker_ref& worker_value) noexcept :
-        worker_(worker_value) {}
-    worker_turn(worker_ref&&) = delete;
-    const worker_turn* operator&() const = delete;
-    worker_turn* operator&() = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
-        worker_.defer_resume(continuation);
-    }
-    void await_resume() const noexcept {}
-
-    const worker_ref& worker_;
-};
 
 [[nodiscard]] inline quic_timestamp http3_quic_now() noexcept {
     return static_cast<quic_timestamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());

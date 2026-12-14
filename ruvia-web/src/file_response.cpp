@@ -575,22 +575,15 @@ void apply_file_response_state(const http_response& head, const file_response_so
     co_return std::move(*built);
 }
 
-// static_file once its representation is selected. `state_owner` pins the
-// immutable snapshot so moving or destroying the caller's `static_root` after
-// creating the cold task cannot dangle `served` or `base_entry`.
-[[nodiscard]] task<http_response> serve_static_file(context& context_value, std::shared_ptr<const detail::static_root_state> state_owner, detail::static_file_representation served, detail::static_root_entry_view base_entry, std::string content_type, http_response head) {
+[[nodiscard]] file_response_source make_static_file_source(const detail::static_file_representation& served, const detail::static_root_entry_view& base_entry, std::string_view content_type, bool file_backed) {
     const auto& served_entry = served.entry();
     const auto* const memory_variant = served.memory_variant();
-    // A document-root snapshot keeps small files' bytes; they describe exactly
-    // the indexed metadata, so the response is framed and sent from memory.
-    const auto* const resident_bytes = memory_variant == nullptr ? served_entry.resident_bytes() : &memory_variant->bytes_owner();
-    const bool file_backed = resident_bytes == nullptr;
-    const file_response_source source_value{
+    return {
         .size_ = memory_variant == nullptr ? served_entry.size() : memory_variant->size(),
         .modified_token_ = memory_variant == nullptr ? served_entry.modified_token() : memory_variant->modified_token(),
         .modified_seconds_ = memory_variant == nullptr ? served_entry.modified_seconds() : memory_variant->modified_seconds(),
         .identity_ = file_backed ? served_entry.identity() : http_response_file_identity::unchecked(),
-        .content_type_ = content_type.empty() ? base_entry.content_type() : std::string_view(content_type),
+        .content_type_ = content_type.empty() ? base_entry.content_type() : content_type,
         .cache_control_ = base_entry.get_cache_control(),
         .range_requests_ = base_entry.range_requests(),
         .response_validators_ = base_entry.response_validators(),
@@ -600,26 +593,32 @@ void apply_file_response_state(const http_response& head, const file_response_so
         // static_file negotiates the representation by Accept-Encoding.
         .negotiates_encoding_ = true,
     };
+}
+
+[[nodiscard]] task<http_response> ready_file_response(http_response response) {
+    co_return response;
+}
+
+// static_file once its representation is selected. `state_owner` pins the
+// immutable snapshot so moving or destroying the caller's `static_root` after
+// creating the cold task cannot dangle `served` or `base_entry`.
+[[nodiscard]] task<http_response> serve_static_file(context& context_value, std::shared_ptr<const detail::static_root_state> state_owner, detail::static_file_representation served, detail::static_root_entry_view base_entry, std::string content_type, http_response head) {
+    const auto& served_entry = served.entry();
+    const file_response_source source_value = make_static_file_source(served, base_entry, content_type, /*file_backed=*/true);
     const file_response_plan planned(context_value, source_value, head);
 
     // The indexed file is opened beneath its root on the blocking pool. One
     // that cannot be opened is gone or no longer where the index found it,
     // and its path is never resolved another way. A response that sends none
     // of its bytes checks the opened handle against the index there too.
-    http_response_file_descriptor opened;
-    if (file_backed) {
-        auto opening = run_file_open(context_value, detail::static_root_access::entry_open(*state_owner, served_entry, !planned.sends_file_bytes()));
-        auto opened_file = co_await std::move(opening);
-        auto open_result = take_file_open(context_value, std::move(opened_file));
-        if (!open_result || !*open_result) {
-            auto recovery = detail::context_access::make_error_response(context_value, open_result ? static_file_changed_error() : open_result.error());
-            co_return co_await std::move(recovery);
-        }
-        opened = std::move(*open_result);
+    auto opening = run_file_open(context_value, detail::static_root_access::entry_open(*state_owner, served_entry, !planned.sends_file_bytes()));
+    auto opened_file = co_await std::move(opening);
+    auto open_result = take_file_open(context_value, std::move(opened_file));
+    if (!open_result || !*open_result) {
+        auto recovery = detail::context_access::make_error_response(context_value, open_result ? static_file_changed_error() : open_result.error());
+        co_return co_await std::move(recovery);
     }
-    auto body = resident_bytes != nullptr
-        ? file_response_body_source::bytes_value(*resident_bytes)
-        : file_response_body_source::file(file_response_path(http_native_path_view(served_entry.file_path()), served_entry.identity(), std::move(opened)));
+    auto body = file_response_body_source::file(file_response_path(http_native_path_view(served_entry.file_path()), served_entry.identity(), std::move(*open_result)));
     auto built = make_file_response(head, source_value, body, planned);
     if (!built) {
         auto recovery = detail::context_access::make_error_response(context_value, built.error());
@@ -671,8 +670,7 @@ task<http_response> detail::context_access::static_file(context& context_value, 
 }
 
 task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root& root, std::string_view relative, std::string_view content_type_value, detail::static_root_entry_view base_entry, detail::static_file_selection_mode mode, http_response head) {
-    auto state_owner = detail::static_root_access::state_owner(root);
-    if (!state_owner) {
+    if (!root.valid()) {
         throw std::logic_error("static_root is empty");
     }
     // Serve a precompressed variant when the client accepts one; the bytes and
@@ -690,6 +688,25 @@ task<http_response> detail::context_access::static_file_resolved(context& contex
     }();
     if (!served.has_value()) {
         return make_error_response(context_value, detail::http_not_acceptable_coding_error());
+    }
+    const auto& served_entry = served->entry();
+    const auto* const memory_variant = served->memory_variant();
+    // A document-root snapshot keeps small files' bytes; they describe exactly
+    // the indexed metadata, so the response is framed and sent from memory.
+    const auto* const resident_bytes = memory_variant == nullptr ? served_entry.resident_bytes() : &memory_variant->bytes_owner();
+    if (resident_bytes != nullptr) {
+        const auto source_value = make_static_file_source(*served, base_entry, content_type_value, /*file_backed=*/false);
+        const file_response_plan planned(context_value, source_value, head);
+        auto body = file_response_body_source::bytes_value(*resident_bytes);
+        auto built = make_file_response(head, source_value, body, planned);
+        if (!built) {
+            return make_error_response(context_value, built.error());
+        }
+        return ready_file_response(std::move(*built));
+    }
+    auto state_owner = detail::static_root_access::state_owner(root);
+    if (!state_owner) {
+        throw std::logic_error("static_root is empty");
     }
     return serve_static_file(context_value, std::move(state_owner), *served, base_entry, std::string(content_type_value), std::move(head));
 }

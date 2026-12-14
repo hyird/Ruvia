@@ -882,6 +882,9 @@ task<tl::expected<void, http_client_failure>> http_client_ref::migrate(ip_addres
 namespace {
 
 [[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns_owned(worker_ref worker, std::string host, operation_options options, std::shared_ptr<detail::http_client_pool> pool = nullptr, stop_token call_stop = {}, stop_token host_stop = {}) {
+    if (!worker.is_current()) {
+        throw std::logic_error("DNS resolution must run on its bound worker");
+    }
     try {
         const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
         const auto& stop = linked.options().stop_token_;
@@ -894,7 +897,10 @@ namespace {
         }
         dns_resolver resolver(worker);
         const auto validator = pool ? pool->config().address_validator_ : nullptr;
-        const port_number validator_port(pool ? pool->config().dial_port_ : static_cast<std::uint16_t>(80));
+        const std::uint16_t raw_port = pool
+            ? (pool->config().dial_port_ != 0 ? pool->config().dial_port_ : (pool->config().scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}))
+            : std::uint16_t{80};
+        const port_number validator_port(raw_port);
         auto pending = resolver.resolve(std::move(host), validator_port, timeout, stop);
         dns_resolve_result result;
         if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {

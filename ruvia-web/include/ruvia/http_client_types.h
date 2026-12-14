@@ -444,7 +444,7 @@ public:
     }
     /// 已建立连接的失败保留快照；拨号尚未建立连接时为空。
     [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return connection_.get();
+        return connection_ ? &*connection_ : nullptr;
     }
     const http_client_connection_info* connection_info() const&& = delete;
     /// false 保证本请求尚未向 transport 提交任何字节（排队、拨号、TLS 阶段）。
@@ -462,16 +462,15 @@ public:
     }
 
 private:
-    void capture_connection(const http_client_connection_info* connection) {
+    void capture_connection(const http_client_connection_info* connection) noexcept {
         if (connection == nullptr) {
             connection_.reset();
             return;
         }
-        // 错误可比 response 存活更久，文本独立拥有。
-        connection_ = std::make_shared<const http_client_connection_info>(*connection);
+        connection_.emplace(*connection);
     }
     std::optional<http_status_code> status_;
-    std::shared_ptr<const http_client_connection_info> connection_;
+    std::optional<http_client_connection_info> connection_{};
     std::size_t redirect_hops_{0};
     bool request_written_;
 };

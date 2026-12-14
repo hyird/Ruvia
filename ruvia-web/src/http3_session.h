@@ -224,7 +224,6 @@ public:
     [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan);
 
 private:
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write_file_body(http_stream_id stream_id, multiplexed_stream_signal& signal, response_file_source& source, http_status_code committed_status);
     [[nodiscard]] bool stream_ended(http_stream_id stream_id) noexcept;
 
     http3_session& session_;

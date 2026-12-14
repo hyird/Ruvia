@@ -259,7 +259,11 @@ task<void> run_chain(const middleware_chain& chain, context& context_value) {
             }
         } else if (phase == pipeline_phase::terminal) {
             try {
-                co_await chain.terminal_(context_value);
+                if (const auto* buffered = std::get_if<route_handler>(&chain.terminal_)) {
+                    detail::context_access::set_response(context_value, co_await (*buffered)(context_value));
+                } else if (const auto* stream = std::get_if<route_stream_handler>(&chain.terminal_)) {
+                    co_await (*stream)(context_value);
+                }
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -343,10 +347,6 @@ task<http_response> mark_explicit_head_route_response(task<http_response> operat
     co_return response;
 }
 
-task<void> invoke_buffered_terminal(route_handler terminal, context& terminal_context) {
-    detail::context_access::set_response(terminal_context, co_await terminal(terminal_context));
-}
-
 }  // namespace
 
 task<http_response> detail::route_table::invoke_route(const resolved_route& resolved, context& context_value) const {
@@ -365,10 +365,7 @@ task<http_response> detail::route_table::invoke_route(const resolved_route& reso
 }
 
 task<http_response> detail::route_table::respond_through_chain(middleware_chain chain, context& context_value, route_handler terminal) const {
-    auto respond = [terminal](context& terminal_context) {
-        return invoke_buffered_terminal(terminal, terminal_context);
-    };
-    chain.terminal_ = route_stream_handler(respond);
+    chain.terminal_ = terminal;
     co_await run_chain(chain, context_value);
     if (detail::context_access::has_response(context_value)) {
         co_return detail::context_access::take_response(context_value);

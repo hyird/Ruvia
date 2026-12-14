@@ -1,5 +1,6 @@
 #include "ruvia/security_middleware.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -81,22 +82,27 @@ struct csrf_token_binding final {
     return true;
 }
 
-[[nodiscard]] std::string compute_csrf_mac_b64url(byte_view key, std::string_view timestamp_text, std::string_view nonce_hex) {
+[[nodiscard]] std::string_view compute_csrf_mac_b64url(byte_view key, std::string_view timestamp_text, std::string_view nonce_hex, std::array<char, csrf_mac_b64url_size>& out) {
     // Domain-separated message binds the token version, issue timestamp, and nonce.
-    std::string message;
-    message.reserve(32 + timestamp_text.size() + nonce_hex.size());
-    message.append("ruvia-csrf-v1|a|");
-    message.append(timestamp_text);
-    message.push_back('|');
-    message.append(nonce_hex);
+    constexpr std::string_view prefix = "ruvia-csrf-v1|a|";
+    const std::size_t message_size = prefix.size() + timestamp_text.size() + 1U + nonce_hex.size();
+    std::array<char, 128> stack_message{};
+    std::string heap_message;
+    char* target = stack_message.data();
+    if (message_size > stack_message.size()) {
+        heap_message.resize(message_size);
+        target = heap_message.data();
+    }
+    char* cursor = std::copy_n(prefix.data(), prefix.size(), target);
+    cursor = std::copy_n(timestamp_text.data(), timestamp_text.size(), cursor);
+    *cursor++ = '|';
+    std::copy_n(nonce_hex.data(), nonce_hex.size(), cursor);
 
     std::array<std::byte, hmac_digest_size(hmac_digest::sha256)> mac{};
-    if (!compute_hmac(hmac_digest::sha256, key, as_bytes(message), mac)) {
+    if (!compute_hmac(hmac_digest::sha256, key, as_bytes(std::string_view(target, message_size)), mac)) {
         throw std::runtime_error("CSRF HMAC computation failed");
     }
-    std::array<char, csrf_mac_b64url_size> encoded{};
-    const auto view = base64_encode(encoded, mac, base64_charset::url_safe, base64_padding::forbidden);
-    return std::string(view);
+    return base64_encode(out, mac, base64_charset::url_safe, base64_padding::forbidden);
 }
 
 [[nodiscard]] std::string mint_csrf_token(byte_view key) {
@@ -110,7 +116,8 @@ struct csrf_token_binding final {
     }
     std::array<char, csrf_nonce_hex_size> nonce_buf{};
     const auto nonce_hex = encode_lower_hex(nonce_buf, nonce_raw);
-    const auto mac = compute_csrf_mac_b64url(key, ts_text, nonce_hex);
+    std::array<char, csrf_mac_b64url_size> mac_buf{};
+    const auto mac = compute_csrf_mac_b64url(key, ts_text, nonce_hex, mac_buf);
 
     std::string token;
     token.reserve(3 + ts_text.size() + 1 + nonce_hex.size() + 1 + mac.size());
@@ -168,19 +175,20 @@ struct csrf_token_binding final {
         return false;
     }
 
-    const auto expected_primary = compute_csrf_mac_b64url(primary_key, ts_text, nonce_hex);
+    std::array<char, csrf_mac_b64url_size> expected_buf{};
+    const auto expected_primary = compute_csrf_mac_b64url(primary_key, ts_text, nonce_hex, expected_buf);
     if (constant_time_bytes_equal(provided_mac, expected_primary)) {
         return true;
     }
     if (!previous_key.empty()) {
-        const auto expected_prev = compute_csrf_mac_b64url(previous_key, ts_text, nonce_hex);
+        const auto expected_prev = compute_csrf_mac_b64url(previous_key, ts_text, nonce_hex, expected_buf);
         return constant_time_bytes_equal(provided_mac, expected_prev);
     }
     return false;
 }
 
 [[nodiscard]] task<void> reject_csrf(context& c, std::string_view code, std::string_view message) {
-    co_await c.respond_error(http_error_view{.status_ = http_status::forbidden, .code_ = code, .message_ = message});
+    return c.respond_error(http_error_view{.status_ = http_status::forbidden, .code_ = code, .message_ = message});
 }
 
 }  // namespace

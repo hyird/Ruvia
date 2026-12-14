@@ -14,6 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1884,4 +1885,46 @@ TEST(Ruvia, http_client_expired_ref_refresh_dns_throws_logic_error) {
         EXPECT_THROW((void)outlived->refresh_dns(), std::logic_error);
     };
     ruvia::test::run_worker_tasks(attachment, run());
+}
+
+TEST(Ruvia, http_client_error_captures_and_preserves_inline_connection_info) {
+    static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
+    static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
+    static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
+
+    ruvia::http_client_connection_info info{
+        .id_ = 42,
+        .remote_ = ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), 8443),
+        .reused_ = true,
+        .connect_duration_ = std::chrono::milliseconds(15),
+        .tls_duration_ = std::chrono::milliseconds(25),
+    };
+    const ruvia::http_client_error original(
+        make_error_code(ruvia::http_client_errc::io_error),
+        "connection dropped",
+        ruvia::http_status::bad_gateway,
+        &info,
+        true,
+        2);
+    info.id_ = 999;
+    info.reused_ = false;
+
+    ASSERT_NE(original.connection_info(), nullptr);
+    EXPECT_EQ(original.connection_info()->id_, std::uint64_t{42});
+    EXPECT_TRUE(original.connection_info()->reused_);
+    EXPECT_EQ(original.connection_info()->remote_.port(), std::uint16_t{8443});
+    EXPECT_EQ(original.connection_info()->connect_duration_, std::chrono::milliseconds(15));
+    EXPECT_EQ(original.connection_info()->tls_duration_, std::chrono::milliseconds(25));
+
+    const ruvia::http_client_error copied(original);
+    ASSERT_NE(copied.connection_info(), nullptr);
+    EXPECT_NE(copied.connection_info(), original.connection_info());
+    EXPECT_EQ(copied.connection_info()->id_, std::uint64_t{42});
+    EXPECT_EQ(copied.connection_info()->remote_.port(), std::uint16_t{8443});
+
+    const ruvia::http_client_error moved(std::move(copied));
+    ASSERT_NE(moved.connection_info(), nullptr);
+    EXPECT_EQ(moved.connection_info()->id_, std::uint64_t{42});
+    EXPECT_TRUE(moved.connection_info()->reused_);
 }

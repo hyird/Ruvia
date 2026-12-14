@@ -685,6 +685,9 @@ public:
     [[nodiscard]] connection_scanner::entry& scanner_entry() const noexcept {
         return session_.scanner_entry();
     }
+    [[nodiscard]] inbound_buffer_account& inbound_buffers() noexcept {
+        return inbound_buffers_;
+    }
     void wake_writer() noexcept;
     void terminate(std::error_code error) noexcept;
     // The one way a stream is reset outside the protocol's own event
@@ -1802,6 +1805,7 @@ template <typename stream_type>
 task<http_connection_close> run_http2_sans_io_session_impl(stream_type& stream, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value, std::string_view initial_bytes) {
     auto executor = asio::any_io_executor(stream.get_executor());
     http2_sans_io_session_engine engine(executor, socket, routes_value, std::move(session_value));
+    const adopted_prefix_account_scope prefix_scope(stream, engine.inbound_buffers());
 
     engine.writer_submitting();
     try {
