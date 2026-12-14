@@ -36,19 +36,10 @@ std::size_t http3_stream_output::byte_size() const noexcept {
 
 namespace {
 
-[[nodiscard]] detail::http3_received_data_ledger& create_checked_credit_ledger(http_connection_role role, const detail::http3_engine_options& options) {
+[[nodiscard]] detail::http3_received_data_ledger& create_checked_credit_ledger(const detail::http3_engine_options& options) {
     constexpr auto max_qpack_setting = (std::min)(quic_varint_max, static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()));
     if (options.max_field_section_size_ == 0 || options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.max_native_memory_bytes_ == 0 || options.max_field_section_size_ > quic_varint_max || options.qpack_max_dtable_capacity_ > max_qpack_setting || options.qpack_blocked_streams_ > max_qpack_setting || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/3 connection options");
-    }
-    if (!options.origins_.empty()) {
-        if (role != http_connection_role::server) {
-            throw std::invalid_argument("HTTP/3 client cannot advertise origins");
-        }
-        const auto payload_size = http_origin_payload_size(options.origins_, 16384);
-        if (!payload_size) {
-            throw std::invalid_argument("invalid HTTP/3 initial ORIGIN advertisement");
-        }
     }
     return *detail::http_received_data_target::create<detail::http3_received_data_ledger>(options.received_data_credit_sink_, options.received_data_credit_context_);
 }
@@ -66,7 +57,7 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
     frame_observer_(options.frame_observer_),
     field_observer_(options.field_observer_),
     observer_context_(options.observer_context_),
-    credit_ledger_(create_checked_credit_ledger(role, options)) {
+    credit_ledger_(create_checked_credit_ledger(options)) {
     if (shared_memory != nullptr) {
         memory_ = shared_memory;
     } else {
@@ -74,15 +65,6 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
         memory_ = &*owned_memory_;
     }
     memory_table_ = detail::make_c_library_mem_table<nghttp3_mem>(*memory_);
-    if (!options.origins_.empty()) {
-        const auto payload_size = http_origin_payload_size(options.origins_, 16384);
-        initial_origin_payload_.resize(*payload_size);
-        (void)encode_http_origin_payload(as_writable_bytes(std::span<char>(initial_origin_payload_)), options.origins_);
-        initial_origin_vec_ = {
-            .base = reinterpret_cast<std::uint8_t*>(initial_origin_payload_.data()),
-            .len = initial_origin_payload_.size(),
-        };
-    }
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks value{};
         value.acked_stream_data = acked_stream_data_callback;
@@ -113,8 +95,16 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
     settings.qpack_blocked_streams = static_cast<std::size_t>(options.qpack_blocked_streams_);
     settings.enable_connect_protocol = options.enable_connect_protocol_ ? 1 : 0;
     settings.h3_datagram = options.enable_h3_datagram_ ? 1 : 0;
+    nghttp3_vec origin_list{};
     if (!options.origins_.empty()) {
-        settings.origin_list = &initial_origin_vec_;
+        const auto size = http_origin_payload_size(options.origins_);
+        if (!size) {
+            throw std::invalid_argument("invalid HTTP/3 initial ORIGIN advertisement");
+        }
+        initial_origin_payload_ = std::make_unique_for_overwrite<std::uint8_t[]>(*size);
+        detail::write_http_origin_payload(as_mutable_bytes(std::span(initial_origin_payload_.get(), *size)), options.origins_);
+        origin_list = {.base = initial_origin_payload_.get(), .len = *size};
+        settings.origin_list = &origin_list;
     }
 
     nghttp3_conn* raw_connection = nullptr;
@@ -440,19 +430,26 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
         for (const auto candidate_id : impl_->bare_fins_.stream_ids()) {
             const auto* candidate = impl_->find_stream(candidate_id);
             if (candidate != nullptr && candidate->bare_fin_offered_ && !candidate->transport_write_blocked_) {
-                impl_->output_offer_.emplace(candidate_id, 0, true);
+                impl_->output_offer_.emplace(candidate_id, 0, impl::output_kind::native_fin);
                 output.stream_id_ = static_cast<http_stream_id>(candidate_id);
                 output.fin_ = true;
                 return {};
             }
         }
     }
-    if (impl_->control_stream_id_) {
-        if (const auto result = impl_->control_output_.peek(impl_->connection_.get(), *impl_->control_stream_id_, max_bytes, output)) {
-            if (result->status_ == http3_transport_status::accepted) {
-                impl_->output_offer_.emplace(*impl_->control_stream_id_, output.byte_size(), false);
+    if (!impl_->control_output_.flushed()) {
+        const auto control_id = *impl_->control_stream_id_;
+        const auto bytes = impl_->control_output_.peek(impl_->connection_.get(), control_id);
+        if (!bytes.empty()) {
+            if (max_bytes == 0) {
+                return {.status_ = http3_transport_status::would_block};
             }
-            return *result;
+            const auto offered = (std::min)(bytes.size(), max_bytes);
+            output.stream_id_ = static_cast<http_stream_id>(control_id);
+            output.buffers_[0] = bytes.first(offered);
+            output.buffer_count_ = 1;
+            impl_->output_offer_.emplace(control_id, offered, impl::output_kind::origin);
+            return {};
         }
     }
 
@@ -491,7 +488,7 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
     }
     output.stream_id_ = static_cast<http_stream_id>(stream_id);
     output.fin_ = fin != 0 && offered == available;
-    impl_->output_offer_.emplace(stream_id, offered, output.fin_);
+    impl_->output_offer_.emplace(stream_id, offered, output.fin_ ? impl::output_kind::native_fin : impl::output_kind::native);
     if (output.fin_ && offered == 0) {
         // nghttp3 unschedules an empty FIN as soon as writev exposes it.
         // Keep it eligible for another peek until QUIC accepts it.
@@ -513,31 +510,27 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
         return http3_transport_status::invalid_state;
     }
     const auto offer = *std::exchange(impl_->output_offer_, std::nullopt);
-    int result = 0;
-    try {
-        if (impl_->control_stream_id_ == *native_id) {
-            result = impl_->control_output_.commit(impl_->connection_.get(), *native_id, bytes);
-        } else {
-            result = nghttp3_conn_add_write_offset(impl_->connection_.get(), *native_id, bytes);
+    if (offer.kind_ != impl::output_kind::origin) {
+        const int result = nghttp3_conn_add_write_offset(impl_->connection_.get(), *native_id, bytes);
+        impl_->rethrow_callback_error();
+        impl_->throw_if_no_memory(result);
+        if (result != 0) {
+            return impl_->transport_status_from(result);
         }
-    } catch (...) {
-        impl_->connection_error_ = http3_error_code::internal_error;
-        throw;
     }
-    impl_->rethrow_callback_error();
-    impl_->throw_if_no_memory(result);
-    if (result == 0) {
-        if (auto* progress = impl_->find_send_progress(*native_id)) {
-            progress->committed_unacked_ += bytes;
-            if (offer.fin_ && bytes == offer.bytes_) {
-                progress->fin_committed_ = true;
-                if (auto* stream = impl_->find_stream(*native_id)) {
-                    impl_->forget_bare_fin(*native_id, *stream);
-                }
+    if (auto* progress = impl_->find_send_progress(*native_id)) {
+        if (offer.kind_ == impl::output_kind::origin) {
+            impl_->control_output_.commit(bytes, progress->committed_unacked_);
+        }
+        progress->committed_unacked_ += bytes;
+        if (offer.kind_ == impl::output_kind::native_fin && bytes == offer.bytes_) {
+            progress->fin_committed_ = true;
+            if (auto* stream = impl_->find_stream(*native_id)) {
+                impl_->forget_bare_fin(*native_id, *stream);
             }
         }
     }
-    return impl_->transport_status_from(result);
+    return http3_transport_status::accepted;
 }
 
 http3_transport_status http3_connection::acknowledge_output(http_stream_id stream_id, std::uint64_t bytes) {

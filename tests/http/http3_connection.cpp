@@ -1648,6 +1648,7 @@ TEST(Ruvia, http3_origin_frame_advertises_initial_and_dynamic_origins) {
     EXPECT_TRUE(peers.server_.submit_origin_advertisement(dynamic_origins) == ruvia::http_submit_status::accepted);
     EXPECT_TRUE(peers.server_.submit_origin_advertisement(std::span<const std::string_view>{}) == ruvia::http_submit_status::accepted);
     constexpr std::array<std::string_view, 1> invalid_origin{"not-an-origin"};
+    EXPECT_THROW((void)ruvia::http3_connection::server({.origins_ = invalid_origin}), std::invalid_argument);
     EXPECT_TRUE(peers.server_.submit_origin_advertisement(invalid_origin) == ruvia::http_submit_status::invalid_message);
 
     client_log.clear();
@@ -1701,6 +1702,47 @@ TEST(Ruvia, http3_fragmented_origin_frames_share_control_ack_budget) {
     client_log.clear();
     ASSERT_TRUE(peers.to_client(client_log));
     EXPECT_EQ(client_log.origins_, (std::vector<std::vector<std::string>>{dynamic}));
+}
+
+TEST(Ruvia, http3_origin_ack_skips_a_goaway_between_advertisements) {
+    constexpr ruvia::http_stream_id control = 3;
+    http3_peers peers({.max_stream_output_bytes_ = 3});
+    ASSERT_TRUE(peers.bind());
+    http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+
+    // ACK the type byte before the rest of this empty ORIGIN is even written.
+    ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
+    ruvia::http3_stream_output output;
+    ASSERT_EQ(peers.server_.peek_output(1, output).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(output.stream_id_, control);
+    ASSERT_EQ(peers.server_.commit_output(control, 1), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.client_.read_stream(control, output.buffers_[0], ruvia::http_stream_end::keep_open, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.acknowledge_output(control, 1), ruvia::http3_transport_status::accepted);
+
+    std::vector<http3_withheld_acknowledgement> withheld;
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    ASSERT_EQ(peers.server_.begin_drain(), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+    ASSERT_EQ(client.origins_.size(), 2U);
+    ASSERT_EQ(client.goaways_.size(), 1U);
+
+    std::size_t bytes = 0;
+    for (const auto& ack : withheld) {
+        ASSERT_EQ(ack.stream_id_, control);
+        bytes += ack.bytes_;
+    }
+    // Through GOAWAY there is only one free byte. The next ORIGIN byte
+    // releases just enough budget for another two-byte frame.
+    ASSERT_GT(bytes, 3U);
+    ASSERT_EQ(peers.server_.acknowledge_output(control, bytes - 2), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::backpressured);
+    ASSERT_EQ(peers.server_.acknowledge_output(control, 1), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.server_.acknowledge_output(control, 1), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_EQ(client.origins_.size(), 3U);
 }
 
 TEST(Ruvia, http3_origin_drain_waits_for_queued_control_output) {
@@ -3525,6 +3567,42 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
     EXPECT_EQ(client.data(0), std::string(payload));
     EXPECT_TRUE(client.ended(0));
     EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), std::size_t{0});
+}
+
+TEST(Ruvia, http3_partial_body_ack_preserves_later_chunks_and_reset_discards_only_unsent_data) {
+    http3_peers peers({}, {.max_stream_output_bytes_ = 8});
+    ASSERT_TRUE(peers.bind());
+    http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
+
+    std::string prefix("a\0b", 3);
+    ASSERT_EQ(peers.client_.submit_data(0, prefix).consumed_bytes_, 3U);
+    prefix.assign("xxx");
+    ASSERT_EQ(peers.client_.submit_data(0, std::string("cdefg")).consumed_bytes_, 5U);
+    std::vector<http3_withheld_acknowledgement> withheld;
+    ASSERT_TRUE(relay_http3(peers.client_, peers.server_, server, peers.timestamp_, &withheld));
+    ASSERT_EQ(server.data(0), std::string("a\0bcdefg", 8));
+
+    std::size_t wire_bytes = 0;
+    for (const auto& ack : withheld) {
+        ASSERT_EQ(ack.stream_id_, 0U);
+        wire_bytes += ack.bytes_;
+    }
+    // Leave two bytes of the second chunk in flight while queuing a third.
+    ASSERT_GE(wire_bytes, 8U);
+    ASSERT_EQ(peers.client_.acknowledge_output(0, wire_bytes - 2), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(peers.client_.available_output_bytes(0), 6U);
+    ASSERT_EQ(peers.client_.submit_data(0, "hij").consumed_bytes_, 3U);
+    ASSERT_EQ(peers.client_.acknowledge_output(0, 2), ruvia::http3_transport_status::accepted);
+    withheld.clear();
+    ASSERT_TRUE(relay_http3(peers.client_, peers.server_, server, peers.timestamp_, &withheld));
+    EXPECT_EQ(server.data(0), std::string("a\0bcdefghij", 11));
+
+    ASSERT_EQ(peers.client_.submit_data(0, "kl").consumed_bytes_, 2U);
+    ASSERT_EQ(peers.client_.shutdown_stream_write(0), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(peers.client_.unacknowledged_data_bytes(0), 3U);
+    ASSERT_TRUE(acknowledge_http3(peers.client_, withheld));
+    EXPECT_EQ(peers.client_.unacknowledged_data_bytes(0), 0U);
 }
 
 TEST(Ruvia, http3_transport_backpressure_preserves_data_trailers_and_fin) {

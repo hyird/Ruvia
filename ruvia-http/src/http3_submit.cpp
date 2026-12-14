@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <nghttp3/nghttp3.h>
 
@@ -47,27 +48,25 @@ int http3_connection::impl::acked_stream_data_callback(nghttp3_conn*, std::int64
         }
         auto& stream = *stream_ptr;
         auto& chunks = stream.body_;
-        const bool released = bytes != 0;
-        while (bytes != 0 && !chunks.empty()) {
-            if (!chunks.front_is_provided()) {
-                throw std::logic_error("nghttp3 acknowledged unprovided body data");
+        if (bytes == 0) {
+            return;
+        }
+        const auto released = bytes;
+        while (bytes != 0) {
+            if (!chunks.has_provided()) {
+                throw std::logic_error(chunks.has_unprovided() ? "nghttp3 acknowledged unprovided body data" : "nghttp3 acknowledged excess body data");
             }
-            auto& chunk = chunks.front_unacked();
-            const auto remaining = chunk.bytes_.size() - chunk.acknowledged_;
-            const auto consumed = static_cast<std::size_t>((std::min)(bytes, static_cast<std::uint64_t>(remaining)));
-            chunk.acknowledged_ += consumed;
-            stream.pending_bytes_ -= consumed;
-            bytes -= consumed;
-            if (chunk.acknowledged_ == chunk.bytes_.size()) {
-                chunks.advance_ack_cursor();
+            const auto remaining = chunks.front().size() - stream.body_ack_offset_;
+            if (bytes < remaining) {
+                stream.body_ack_offset_ += static_cast<std::size_t>(bytes);
+                break;
             }
+            bytes -= remaining;
+            chunks.pop_front();
+            stream.body_ack_offset_ = 0;
         }
-        if (bytes != 0) {
-            throw std::logic_error("nghttp3 acknowledged excess body data");
-        }
-        if (released) {
-            self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
-        }
+        stream.pending_bytes_ -= static_cast<std::size_t>(released);
+        self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
     });
 }
 
@@ -78,15 +77,14 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
     }
     std::size_t count = 0;
     while (count < vector_count && stream.body_.has_unprovided()) {
-        auto& chunk = stream.body_.next_to_provide();
+        const auto bytes = stream.body_.next_to_provide().bytes();
         vectors[count++] = {
-            const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(chunk.bytes_.bytes().data())),
-            chunk.bytes_.size(),
+            const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(bytes.data())),
+            bytes.size(),
         };
         stream.body_.advance_provide_cursor();
     }
-    const bool all_provided = !stream.body_.has_unprovided();
-    if (stream.body_finished() && all_provided) {
+    if (stream.body_finished() && !stream.body_.has_unprovided()) {
         *flags |= NGHTTP3_DATA_FLAG_EOF;
         if (stream.send_phase_ == send_phase::trailers_ended) {
             *flags |= NGHTTP3_DATA_FLAG_NO_END_STREAM;
@@ -422,8 +420,12 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     const bool moved = owned_bytes != nullptr && complete;
     if (moved) {
         stream->body_.emplace_back(std::move(*owned_bytes));
+    } else if (accepted <= std::string{}.capacity()) {
+        stream->body_.emplace_back(bytes.first(accepted));
     } else {
-        stream->body_.emplace_back(bytes.subspan(0, accepted));
+        // A trailing NUL would push a full size-class payload into the next one.
+        const auto prefix = bytes.first(accepted);
+        stream->body_.emplace_back(std::vector<std::byte>(prefix.begin(), prefix.end()));
     }
     stream->pending_bytes_ += accepted;
     const auto previous_phase = stream->send_phase_;
@@ -434,9 +436,9 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     if (result != 0) {
         stream->send_phase_ = previous_phase;
         if (moved) {
-            *owned_bytes = std::move(stream->body_.back_unprovided().bytes_);
+            *owned_bytes = std::move(stream->body_.back());
         }
-        stream->body_.pop_unprovided_back();
+        stream->body_.pop_back();
         stream->pending_bytes_ -= accepted;
         impl_->throw_if_no_memory(result);
         (void)impl_->transport_status_from(result);

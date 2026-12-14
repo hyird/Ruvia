@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <string_view>
 
@@ -16,142 +15,67 @@
 namespace ruvia::detail {
 
 http_submit_status http3_control_extension_output::queue(std::span<const std::string_view> origins, std::size_t limit) {
-    const auto payload_size = http_origin_payload_size(origins, 16384);
+    const auto payload_size = http_origin_payload_size(origins);
     if (!payload_size) {
         return http_submit_status::invalid_message;
     }
     const auto length = *payload_size;
     const auto length_varint_bytes = quic_varint_size(length);
     const auto total_bytes = 1 + length_varint_bytes + length;
-    if (total_bytes > limit - (std::min)(limit, pending_bytes_)) {
+    if (total_bytes > limit - pending_bytes_) {
         return http_submit_status::backpressured;
     }
 
     // All allocation precedes publication of counters. Appending never
     // relocates another frame's bytes already borrowed by QUIC.
-    auto& queued = frames_.emplace_back(total_bytes);
-    auto* const dst = queued.bytes_.data();
+    const auto dst = frames_.emplace_back(total_bytes).bytes();
     dst[0] = std::byte{0x0c};
-    (void)encode_quic_varint(mutable_byte_view(dst + 1, length_varint_bytes), length);
-    (void)encode_http_origin_payload(mutable_byte_view(dst + 1 + length_varint_bytes, length), origins);
+    (void)encode_quic_varint(dst.subspan(1, length_varint_bytes), length);
+    write_http_origin_payload(dst.subspan(1 + length_varint_bytes), origins);
     pending_bytes_ += total_bytes;
-    unwritten_bytes_ += total_bytes;
     return http_submit_status::accepted;
 }
 
-std::optional<http3_transport_result> http3_control_extension_output::peek(nghttp3_conn* connection, std::int64_t control_id, std::size_t max_bytes, http3_stream_output& output) noexcept {
-    peeked_ = false;
-    if (blocked_ || unwritten_bytes_ == 0 || (!frame_in_progress_ && nghttp3_conn_is_stream_flushed(connection, control_id) == 0)) {
-        return std::nullopt;
+byte_view http3_control_extension_output::peek(const nghttp3_conn* connection, std::int64_t control_id) noexcept {
+    if (blocked_ || (!writing_batch_ && nghttp3_conn_is_stream_flushed(connection, control_id) == 0)) {
+        return {};
     }
-    if (max_bytes == 0) {
-        return http3_transport_result{.status_ = http3_transport_status::would_block};
-    }
-    const auto& current = frames_[write_frame_];
-    const auto offered = (std::min)(current.bytes_.size() - current.written_, max_bytes);
-    output.stream_id_ = static_cast<http_stream_id>(control_id);
-    output.buffers_[0] = {current.bytes_.data() + current.written_, offered};
-    output.buffer_count_ = 1;
-    output.fin_ = false;
-    peeked_ = true;
-    return http3_transport_result{};
+    return frames_.next_to_provide().bytes().subspan(written_);
 }
 
-int http3_control_extension_output::commit(nghttp3_conn* connection, std::int64_t id, std::size_t bytes) {
-    const bool from_nghttp3 = !peeked_;
-    peeked_ = false;
-    if (!from_nghttp3) {
-        if (bytes > unwritten_bytes_) {
-            return NGHTTP3_ERR_INVALID_ARGUMENT;
-        }
-        if (bytes != 0) {
-            if (!segments_.empty() && !segments_.back().nghttp3_) {
-                segments_.back().bytes_ += bytes;
-            } else {
-                segments_.push_back({false, bytes});
-            }
-        }
-        auto remaining = bytes;
-        while (remaining != 0) {
-            auto& current = frames_[write_frame_];
-            const auto step = (std::min)(remaining, current.bytes_.size() - current.written_);
-            current.written_ += step;
-            remaining -= step;
-            if (current.written_ == current.bytes_.size()) {
-                ++write_frame_;
-            }
-        }
-        unwritten_bytes_ -= bytes;
-        frame_in_progress_ = unwritten_bytes_ != 0;
-        return 0;
+void http3_control_extension_output::commit(std::size_t bytes, std::uint64_t committed_unacked) noexcept {
+    auto& current = frames_.next_to_provide();
+    if (written_ == 0) {
+        current.wire_begin_ = ack_offset_ + committed_unacked;
     }
-
-    const bool extend_last = bytes != 0 && !segments_.empty() && segments_.back().nghttp3_;
-    if (bytes != 0 && !extend_last) {
-        segments_.push_back({true, 0});
+    written_ += bytes;
+    if (written_ == current.size_) {
+        frames_.advance_provide_cursor();
+        written_ = 0;
     }
-    const int result = nghttp3_conn_add_write_offset(connection, id, bytes);
-    if (result != 0) {
-        if (bytes != 0 && !extend_last) {
-            segments_.pop_back();
-        }
-        return result;
-    }
-    if (bytes != 0) {
-        segments_.back().bytes_ += bytes;
-    }
-    return 0;
+    writing_batch_ = frames_.has_unprovided();
 }
 
 int http3_control_extension_output::acknowledge(nghttp3_conn* connection, std::int64_t id, std::uint64_t bytes) noexcept {
-    if (!segments_.empty()) {
-        while (bytes != 0 && !segments_.empty()) {
-            auto& current = segments_.front();
-            const auto step = static_cast<std::size_t>((std::min)(bytes, static_cast<std::uint64_t>(current.bytes_)));
-            if (current.nghttp3_) {
-                const int result = nghttp3_conn_add_ack_offset(connection, id, step);
-                if (result != 0) {
-                    return result;
-                }
-            } else {
-                acknowledge_frames((std::min)(step, pending_bytes_ - unwritten_bytes_));
-            }
-            current.bytes_ -= step;
-            bytes -= step;
-            if (current.bytes_ == 0) {
-                segments_.pop_front();
-            }
+    // QUIC offsets fit in 62 bits (RFC 9000 §19.8). The caller already
+    // bounded the ACK by committed bytes, including any partial last frame.
+    const auto end = ack_offset_ + bytes;
+    while (frames_.has_provided() || written_ != 0) {
+        const auto& current = frames_.front();
+        if (current.wire_begin_ >= end) {
+            break;
         }
-        if (bytes == 0) {
-            return 0;
+        const auto frame_end = current.wire_begin_ + current.size_;
+        const auto covered = (std::min)(frame_end, end) - (std::max)(current.wire_begin_, ack_offset_);
+        pending_bytes_ -= static_cast<std::size_t>(covered);
+        bytes -= covered;
+        if (frame_end > end) {
+            break;
         }
+        frames_.pop_front();
     }
-    return nghttp3_conn_add_ack_offset(connection, id, bytes);
-}
-
-void http3_control_extension_output::acknowledge_frames(std::size_t bytes) noexcept {
-    while (bytes != 0) {
-        auto& current = frames_.front();
-        const auto step = (std::min)(bytes, current.written_ - current.acknowledged_);
-        current.acknowledged_ += step;
-        pending_bytes_ -= step;
-        bytes -= step;
-        if (current.acknowledged_ == current.bytes_.size()) {
-            frames_.pop_front();
-            --write_frame_;
-        }
-    }
-    if (pending_bytes_ == 0) {
-        reset();
-    }
-}
-
-void http3_control_extension_output::reset() noexcept {
-    frames_.clear();
-    pending_bytes_ = 0;
-    unwritten_bytes_ = 0;
-    write_frame_ = 0;
-    frame_in_progress_ = false;
+    ack_offset_ = end;
+    return bytes == 0 ? 0 : nghttp3_conn_add_ack_offset(connection, id, bytes);
 }
 
 }  // namespace ruvia::detail

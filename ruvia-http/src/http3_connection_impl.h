@@ -4,7 +4,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -17,6 +16,7 @@
 #include <nghttp3/nghttp3.h>
 
 #include "http3_control_extension.h"
+#include "http3_output_queue.h"
 #include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
@@ -100,118 +100,6 @@ namespace ruvia {
 
 class http3_connection::impl final {
 public:
-    struct body_chunk final {
-        explicit body_chunk(byte_view bytes) :
-            bytes_(std::vector<std::byte>(bytes.begin(), bytes.end())) {}
-        explicit body_chunk(outbound_bytes&& bytes) noexcept :
-            bytes_(std::move(bytes)) {}
-
-        outbound_bytes bytes_;
-        std::size_t acknowledged_{0};
-    };
-
-    // Dual-cursor address-stable body queue: one inline slot covers the common
-    // single-chunk buffered response with zero heap allocation; additional
-    // chunks spill to std::deque without relocating already-provided chunks
-    // (nghttp3 retains pointers into them until acked_stream_data_callback).
-    // provide_cursor_ and ack_cursor_ advance independently in O(1) so read
-    // callbacks never re-walk already-provided unacknowledged chunks.
-    class body_chunk_queue final {
-    public:
-        [[nodiscard]] bool empty() const noexcept {
-            return ack_cursor_ == write_cursor_;
-        }
-
-        [[nodiscard]] bool has_unprovided() const noexcept {
-            return provide_cursor_ < write_cursor_;
-        }
-
-        [[nodiscard]] bool front_is_provided() const noexcept {
-            return ack_cursor_ < provide_cursor_;
-        }
-
-        [[nodiscard]] body_chunk& front_unacked() noexcept {
-            return chunk_at(ack_cursor_);
-        }
-
-        [[nodiscard]] body_chunk& next_to_provide() noexcept {
-            return chunk_at(provide_cursor_);
-        }
-
-        [[nodiscard]] body_chunk& back_unprovided() noexcept {
-            return chunk_at(write_cursor_ - 1);
-        }
-
-        template <typename... args_type>
-        void emplace_back(args_type&&... args) {
-            if (ack_cursor_ == write_cursor_) {
-                inline_chunk_.emplace(std::forward<args_type>(args)...);
-                write_cursor_ = 1;
-                return;
-            }
-            if (!overflow_.has_value()) {
-                overflow_.emplace();
-            }
-            overflow_->emplace_back(std::forward<args_type>(args)...);
-            ++write_cursor_;
-        }
-
-        void advance_provide_cursor() noexcept {
-            ++provide_cursor_;
-        }
-
-        void advance_ack_cursor() noexcept {
-            if (ack_cursor_ == 0) {
-                inline_chunk_.reset();
-            } else {
-                overflow_->pop_front();
-                ++overflow_base_;
-            }
-            ++ack_cursor_;
-            if (ack_cursor_ == write_cursor_) {
-                reset_cursors();
-            }
-        }
-
-        void pop_unprovided_back() noexcept {
-            --write_cursor_;
-            if (write_cursor_ == 0) {
-                inline_chunk_.reset();
-            } else {
-                overflow_->pop_back();
-            }
-            if (ack_cursor_ == write_cursor_) {
-                reset_cursors();
-            }
-        }
-
-        void discard_unprovided(std::size_t& pending_bytes) noexcept {
-            while (provide_cursor_ < write_cursor_) {
-                pending_bytes -= back_unprovided().bytes_.size();
-                pop_unprovided_back();
-            }
-        }
-
-    private:
-        [[nodiscard]] body_chunk& chunk_at(std::size_t cursor) noexcept {
-            return cursor == 0 ? *inline_chunk_ : (*overflow_)[cursor - overflow_base_];
-        }
-
-        void reset_cursors() noexcept {
-            ack_cursor_ = 0;
-            provide_cursor_ = 0;
-            write_cursor_ = 0;
-            overflow_base_ = 1;
-        }
-
-        std::optional<body_chunk> inline_chunk_;
-        std::optional<std::deque<body_chunk>> overflow_;
-        std::size_t ack_cursor_{0};
-        std::size_t provide_cursor_{0};
-        std::size_t write_cursor_{0};
-        std::size_t overflow_base_{1};
-    };
-
     enum class send_phase : std::uint8_t {
         head_pending,
         head_ended,
@@ -236,7 +124,8 @@ public:
         stream_state() noexcept :
             building_header_size_(0) {}
 
-        body_chunk_queue body_;
+        detail::http3_output_queue<outbound_bytes> body_;
+        std::size_t body_ack_offset_{0};
         active_header_block* building_header_{nullptr};
         std::size_t building_field_count_{0};
         detail::binary_field_section_size building_header_size_;
@@ -600,7 +489,10 @@ public:
         stream.write_aborted_ = true;
         // QUIC can still own buffers published before the reset request.
         // Only discard DATA that has never been handed to nghttp3.
-        stream.body_.discard_unprovided(stream.pending_bytes_);
+        while (stream.body_.has_unprovided()) {
+            stream.pending_bytes_ -= stream.body_.back().size();
+            stream.body_.pop_back();
+        }
         nghttp3_conn_shutdown_stream_write(connection_.get(), stream_id);
     }
     void abort_stream_read(std::int64_t stream_id, stream_state& stream);
@@ -723,6 +615,8 @@ public:
     credit_ledger_reference credit_ledger_;
     std::optional<http3_peer_settings> peer_settings_;
     std::optional<http3_peer_settings> remembered_settings_;
+    // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
+    std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
     detail::http3_field_list fields_;
     std::vector<http3_event> events_;
@@ -735,18 +629,21 @@ public:
     };
     std::vector<stream_frame_scanner> frame_scanners_;
     std::uint64_t frame_observation_sequence_{0};
-    std::vector<char> initial_origin_payload_;
-    nghttp3_vec initial_origin_vec_{};
     std::optional<std::int64_t> control_stream_id_;
     struct local_unidirectional_output final {
         std::int64_t id_{-1};
         send_progress progress_;
     };
     std::array<local_unidirectional_output, 3> local_unidirectional_output_{};
+    enum class output_kind : std::uint8_t {
+        native,
+        native_fin,
+        origin,
+    };
     struct output_offer final {
         std::int64_t id_;
         std::size_t bytes_;
-        bool fin_;
+        output_kind kind_;
     };
     std::optional<output_offer> output_offer_;
     bare_fin_tracker bare_fins_;
