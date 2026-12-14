@@ -57,62 +57,56 @@ jobs:
           printf '%s\0' "${files[@]}" | xargs -0 -n 80 clang-format --dry-run --Werror
 
   cleanup:
-    name: Prune automatic CI history
-    needs: style
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    name: Keep the latest successful Build run
+    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     permissions:
       actions: write
-      contents: read
     steps:
-      - name: Prune older automatic runs
+      - name: Prune completed runs
         uses: actions/github-script@v9.0.0
         with:
           script: |
-            const {data: current} = await github.rest.actions.getWorkflowRun({
+            const actions = github.rest.actions;
+            const {data: current} = await actions.getWorkflowRun({
               ...context.repo,
               run_id: context.runId,
             });
-            const keep = 10;
+            // Snapshot all pages before deleting runs so pagination cannot skip entries.
+            const runs = await github.paginate(actions.listWorkflowRuns, {
+              ...context.repo,
+              workflow_id: current.workflow_id,
+              per_page: 100,
+            });
+            const completed = runs.filter(run => run.status === 'completed' && run.id !== context.runId);
+            completed.sort((a, b) => b.run_number - a.run_number);
+            const keep = completed.find(run => run.conclusion === 'success');
             let removed = 0;
-            // A dispatched candidate review retains its logs and artifacts under repository policy.
-            for (const event of ['push', 'pull_request']) {
-              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-                ...context.repo,
-                workflow_id: current.workflow_id,
-                event,
-                status: 'completed',
-                per_page: 100,
-              });
-              runs.sort((a, b) => b.run_number - a.run_number);
-              for (const run of runs.slice(keep)) {
-                if (run.run_number >= current.run_number) {
+            for (const run of completed) {
+              if (run.id === keep?.id) {
+                continue;
+              }
+              const params = {...context.repo, run_id: run.id};
+              try {
+                const {data: latest} = await actions.getWorkflowRun(params);
+                if (latest.status !== 'completed' || latest.run_attempt !== run.run_attempt) {
                   continue;
                 }
-                try {
-                  const {data: latest} = await github.rest.actions.getWorkflowRun({
-                    ...context.repo,
-                    run_id: run.id,
-                  });
-                  if (latest.status !== 'completed' || latest.run_attempt !== run.run_attempt) {
-                    continue;
-                  }
-                  await github.rest.actions.deleteWorkflowRun({
-                    ...context.repo,
-                    run_id: run.id,
-                  });
-                  ++removed;
-                } catch (error) {
-                  // Another finishing job may delete the run, or a rerun may make it active.
-                  if (error.status !== 404 && error.status !== 409) {
-                    throw error;
-                  }
+                await actions.deleteWorkflowRun(params);
+                ++removed;
+              } catch (error) {
+                // Concurrent cleanup or a rerun can invalidate the snapshot.
+                if (error.status !== 404 && error.status !== 409) {
+                  throw error;
                 }
               }
             }
-            core.notice(`Deleted ${removed} older automatic runs; manual candidate reviews were excluded.`);
+            core.notice(`Deleted ${removed} completed runs. Latest successful run: ${keep?.id ?? 'none'}.`);
 
   resolve_toolchain:
+    needs: cleanup
+    # Read-only PRs and cleanup failures must not prevent validation.
+    if: ${{ !cancelled() }}
     name: Record candidate and resolve dependencies
     runs-on: ubuntu-24.04
     outputs:
