@@ -257,8 +257,8 @@ void encode_cell(const db_field& field, output_type& out) {
             out.push_back(static_cast<char>(cache_cell_tag::decimal));
             const auto& slot = db_result_access::cell_slot(field);
             const auto& dec = db_result_access::cell_storage(field).decimals_.at(static_cast<std::size_t>(slot.primary_));
-            const auto text = dec.to_string();
-            cache_text(out, text);
+            std::array<char, decimal::max_text_size> text_buf{};
+            cache_text(out, dec.format_to(text_buf));
             return;
         }
     }
@@ -1724,9 +1724,11 @@ std::string db_cache_key(std::string_view prefix, std::string_view id, db_cache_
                 digest_bytes(input, uuid_value.bytes());
                 break;
             }
-            case db_value_type::decimal:
-                digest_text(input, value.decimal_value().to_string());
+            case db_value_type::decimal: {
+                std::array<char, decimal::max_text_size> text_buf{};
+                digest_text(input, value.decimal_value().format_to(text_buf));
                 break;
+            }
         }
     }
     result_value.append(sql_entry_prefix);

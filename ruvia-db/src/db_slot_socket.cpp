@@ -101,6 +101,14 @@ std::error_code db_slot_socket::attach(native_socket_type driver_socket) noexcep
     // association made below covers the driver's handle too. The drivers only
     // issue synchronous, non-overlapped calls on it, which post no completion
     // packets.
+    int socket_type = 0;
+    int socket_type_len = sizeof(socket_type);
+    if (::getsockopt(static_cast<SOCKET>(driver_socket), SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&socket_type), &socket_type_len) != 0) {
+        return std::error_code(::WSAGetLastError(), std::system_category());
+    }
+    if (socket_type != SOCK_STREAM) {
+        return std::make_error_code(std::errc::address_family_not_supported);
+    }
     WSAPROTOCOL_INFOW protocol_info{};
     if (::WSADuplicateSocketW(static_cast<SOCKET>(driver_socket), ::GetCurrentProcessId(), &protocol_info) != 0) {
         return std::error_code(::WSAGetLastError(), std::system_category());

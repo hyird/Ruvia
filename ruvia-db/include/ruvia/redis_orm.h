@@ -155,12 +155,8 @@ template <typename t_type>
     } else if constexpr (std::is_same_v<scalar_type, uuid>) {
         return value.format_to(std::span<char, uuid::text_size>(scratch.data(), uuid::text_size));
     } else if constexpr (std::is_same_v<scalar_type, decimal>) {
-        std::string rendered = value.to_string();
-        if (rendered.size() > scratch.size()) {
-            throw_invalid_redis_scalar("decimal Redis scalar exceeds scratch size");
-        }
-        rendered.copy(scratch.data(), rendered.size());
-        return {scratch.data(), rendered.size()};
+        static_assert(redis_scalar_scratch_size >= decimal::max_text_size);
+        return value.format_to(std::span<char, decimal::max_text_size>(scratch.data(), decimal::max_text_size));
     } else if constexpr (is_civil_date<scalar_type>) {
         std::string rendered;
         rendered.reserve(16);

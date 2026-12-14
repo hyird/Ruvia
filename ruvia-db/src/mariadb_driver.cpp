@@ -1517,6 +1517,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
                 } else {
                     (void)mysql_stmt_close(stmt_);
                 }
+                cache_.release_wide_column_buffers();
             }
         }
 

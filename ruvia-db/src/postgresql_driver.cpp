@@ -389,7 +389,8 @@ void populate_postgresql_column_names(std::vector<std::string>& column_names, PG
     return true;
 }
 
-void append_four_digit_group(std::string& out, std::uint16_t digit, bool trim_leading_zeros) {
+template <typename sink_type>
+void append_four_digit_group(sink_type& out, std::uint16_t digit, bool trim_leading_zeros) {
     const std::array<char, 4> chars{
         static_cast<char>('0' + (digit / 1000U) % 10U),
         static_cast<char>('0' + (digit / 100U) % 10U),
@@ -407,7 +408,14 @@ void append_four_digit_group(std::string& out, std::uint16_t digit, bool trim_le
     }
 }
 
-[[nodiscard]] std::string format_pg_binary_numeric_text(const std::byte* data, std::size_t len) {
+struct pg_binary_numeric_header final {
+    std::uint16_t ndigits_{0};
+    std::int16_t weight_{0};
+    std::uint16_t sign_{0};
+    std::uint16_t dscale_{0};
+};
+
+[[nodiscard]] pg_binary_numeric_header parse_pg_binary_numeric_header(const std::byte* data, std::size_t len) {
     if (len < 8U || (len & 1U) != 0U) {
         throw postgresql_protocol_failure("PostgreSQL binary numeric has invalid length");
     }
@@ -418,54 +426,48 @@ void append_four_digit_group(std::string& out, std::uint16_t digit, bool trim_le
     if (len != 8U + static_cast<std::size_t>(ndigits) * 2U) {
         throw postgresql_protocol_failure("PostgreSQL binary numeric digit count mismatch");
     }
-    if (sign == 0xC000U) {
-        return "NaN";
-    }
-    if (sign == 0xD000U) {
-        return "Infinity";
-    }
-    if (sign == 0xF000U) {
-        return "-Infinity";
-    }
-    if (sign != 0x0000U && sign != 0x4000U) {
+    if (sign != 0x0000U && sign != 0x4000U && sign != 0xC000U && sign != 0xD000U && sign != 0xF000U) {
         throw postgresql_protocol_failure("PostgreSQL binary numeric has unsupported sign");
     }
+    return {ndigits, weight, sign, dscale};
+}
 
-    std::string out;
-    if (sign == 0x4000U && ndigits > 0) {
+template <typename sink_type>
+void format_pg_binary_numeric_digits(const std::byte* data, pg_binary_numeric_header header, sink_type& out) {
+    if (header.sign_ == 0x4000U && header.ndigits_ > 0) {
         out.push_back('-');
     }
 
     std::size_t idx = 0;
-    if (weight < 0) {
+    if (header.weight_ < 0) {
         out.push_back('0');
     } else {
-        for (std::int16_t w = weight; w >= 0; --w) {
+        for (std::int16_t w = header.weight_; w >= 0; --w) {
             std::uint16_t d = 0;
-            if (idx < ndigits) {
+            if (idx < header.ndigits_) {
                 d = read_be_u16(data + 8U + idx * 2U);
                 if (d >= 10000U) {
                     throw postgresql_protocol_failure("PostgreSQL binary numeric digit out of range");
                 }
                 ++idx;
             }
-            append_four_digit_group(out, d, w == weight);
+            append_four_digit_group(out, d, w == header.weight_);
         }
     }
 
-    if (dscale > 0) {
+    if (header.dscale_ > 0) {
         out.push_back('.');
         std::size_t frac_written = 0;
-        std::int16_t leading_zero_groups = weight < -1 ? static_cast<std::int16_t>(-weight - 1) : 0;
-        while (leading_zero_groups > 0 && frac_written < dscale) {
-            const auto take = static_cast<std::size_t>((std::min<std::size_t>)(4U, dscale - frac_written));
+        std::int16_t leading_zero_groups = header.weight_ < -1 ? static_cast<std::int16_t>(-header.weight_ - 1) : 0;
+        while (leading_zero_groups > 0 && frac_written < header.dscale_) {
+            const auto take = static_cast<std::size_t>((std::min<std::size_t>)(4U, header.dscale_ - frac_written));
             out.append(take, '0');
             frac_written += take;
             --leading_zero_groups;
         }
-        while (frac_written < dscale) {
+        while (frac_written < header.dscale_) {
             std::uint16_t d = 0;
-            if (idx < ndigits) {
+            if (idx < header.ndigits_) {
                 d = read_be_u16(data + 8U + idx * 2U);
                 if (d >= 10000U) {
                     throw postgresql_protocol_failure("PostgreSQL binary numeric digit out of range");
@@ -478,12 +480,94 @@ void append_four_digit_group(std::string& out, std::uint16_t digit, bool trim_le
                 static_cast<char>('0' + (d / 10U) % 10U),
                 static_cast<char>('0' + d % 10U),
             };
-            const auto take = static_cast<std::size_t>((std::min<std::size_t>)(4U, dscale - frac_written));
+            const auto take = static_cast<std::size_t>((std::min<std::size_t>)(4U, header.dscale_ - frac_written));
             out.append(group.data(), take);
             frac_written += take;
         }
     }
+}
+
+[[nodiscard]] std::string format_pg_binary_numeric_text(const std::byte* data, std::size_t len) {
+    const auto header = parse_pg_binary_numeric_header(data, len);
+    if (header.sign_ == 0xC000U) {
+        return "NaN";
+    }
+    if (header.sign_ == 0xD000U) {
+        return "Infinity";
+    }
+    if (header.sign_ == 0xF000U) {
+        return "-Infinity";
+    }
+    std::string out;
+    format_pg_binary_numeric_digits(data, header, out);
     return out;
+}
+
+void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* data, std::size_t len) {
+    const auto header = parse_pg_binary_numeric_header(data, len);
+    if (header.sign_ == 0xC000U) {
+        db_result_access::append_text(storage, "NaN");
+        return;
+    }
+    if (header.sign_ == 0xD000U) {
+        db_result_access::append_text(storage, "Infinity");
+        return;
+    }
+    if (header.sign_ == 0xF000U) {
+        db_result_access::append_text(storage, "-Infinity");
+        return;
+    }
+    struct stack_numeric_sink final {
+        std::array<char, 64> buf_{};
+        std::size_t size_{0};
+        bool overflow_{false};
+
+        void push_back(char ch) noexcept {
+            if (size_ < buf_.size()) {
+                buf_[size_++] = ch;
+            } else {
+                overflow_ = true;
+            }
+        }
+        void append(const char* ptr, std::size_t count) noexcept {
+            if (count <= buf_.size() - size_) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    buf_[size_++] = ptr[i];
+                }
+            } else {
+                overflow_ = true;
+            }
+        }
+        void append(std::size_t count, char ch) noexcept {
+            if (count <= buf_.size() - size_) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    buf_[size_++] = ch;
+                }
+            } else {
+                overflow_ = true;
+            }
+        }
+        [[nodiscard]] std::string_view view() const noexcept {
+            return {buf_.data(), size_};
+        }
+    } stack_out;
+    format_pg_binary_numeric_digits(data, header, stack_out);
+    if (!stack_out.overflow_) {
+        const auto text = stack_out.view();
+        if (const auto parsed = decimal::try_parse(text); parsed.has_value()) {
+            db_result_access::append_decimal(storage, *parsed);
+        } else {
+            db_result_access::append_text(storage, text);
+        }
+        return;
+    }
+    std::string formatted;
+    format_pg_binary_numeric_digits(data, header, formatted);
+    if (const auto parsed = decimal::try_parse(formatted); parsed.has_value()) {
+        db_result_access::append_decimal(storage, *parsed);
+    } else {
+        db_result_access::append_text(storage, formatted);
+    }
 }
 
 [[nodiscard]] std::optional<civil_date> parse_pg_date(std::string_view text) noexcept {
@@ -1073,15 +1157,9 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 }
             }
             return;
-        case pg_numeric_oid: {
-            const std::string formatted = format_pg_binary_numeric_text(bytes, len);
-            if (const auto parsed = decimal::try_parse(formatted); parsed.has_value()) {
-                db_result_access::append_decimal(storage, *parsed);
-            } else {
-                db_result_access::append_text(storage, formatted);
-            }
+        case pg_numeric_oid:
+            append_pg_binary_numeric_field(storage, bytes, len);
             return;
-        }
         case pg_jsonb_oid:
             if (len == 0U || std::to_integer<std::uint8_t>(bytes[0]) != 1U) {
                 throw postgresql_protocol_failure("PostgreSQL binary jsonb version unsupported");

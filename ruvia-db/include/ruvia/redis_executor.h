@@ -1351,6 +1351,7 @@ concept redis_direct_unpackable = detail::redis_direct_unpackable<t_type>;
 
 template <typename fn_type>
 concept redis_watched_callback =
+    std::move_constructible<fn_type> &&
     std::invocable<fn_type&, redis_watched_transaction&> &&
     requires {
         typename detail::redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watched_transaction&>>::outer_result_type;

@@ -508,14 +508,10 @@ private:
             // is no transaction to put them in and the two-statement window
             // stands.
             if (driver == db_driver::postgresql && migration.atomicity() == db_migration_atomicity::transactional) {
-                const auto migration_sql = migration.sql();
-                const auto run_tx = [](std::string_view sql_step, std::string_view insert_step, const std::array<db_value, 2>& params, db_transaction& transaction) -> task<void> {
-                    (void)co_await transaction.execute(sql_step);
-                    (void)co_await transaction.execute(insert_step, std::span<const db_value>(params));
+                co_await executor.in_transaction([migration_sql = migration.sql(), insert_step = std::string_view(insert_sql), params = std::span<const db_value>(insert_params)](db_transaction& transaction) -> task<void> {
+                    (void)co_await transaction.execute(migration_sql);
+                    (void)co_await transaction.execute(insert_step, params);
                     co_await transaction.commit();
-                };
-                co_await executor.in_transaction([migration_sql, &insert_sql, &insert_params, &run_tx](db_transaction& transaction) -> task<void> {
-                    return run_tx(migration_sql, insert_sql, insert_params, transaction);
                 });
             } else {
                 (void)co_await executor.execute(migration.sql());

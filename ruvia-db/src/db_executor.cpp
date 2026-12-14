@@ -351,8 +351,8 @@ db_pipeline& db_pipeline::add_command_owned(std::string_view sql, std::span<db_v
 
 db_pipeline& db_pipeline::query(const db_query& q, std::optional<db_statement_policy> policy) & RUVIA_LIFETIMEBOUND {
     registration_.require_active();
-    if (std::holds_alternative<std::weak_ptr<db_transaction::state_type>>(target_) && q.cache_enabled().value_or(false)) {
-        throw std::logic_error("database query cache cannot be used inside a transaction");
+    if (q.cache_enabled().value_or(false)) {
+        throw std::logic_error(std::holds_alternative<std::weak_ptr<db_transaction::state_type>>(target_) ? "database query cache cannot be used inside a transaction" : "database query cache cannot be used in a pipeline");
     }
     auto statement = q.compile(driver_);
     if (!statement.returns_rows()) {

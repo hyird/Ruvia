@@ -3268,6 +3268,10 @@ TEST(Ruvia, db_transaction_explicitly_rejects_cached_queries_and_repository_opti
     db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
     test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        db_query pooled_cached;
+        pooled_cached.select(db_expr::column("v")).from("records").cache({.id_ = "pipe-rejected"});
+        EXPECT_THROW((void)db.pipeline().query(pooled_cached), std::logic_error);
+
         co_await db.in_transaction([](db_transaction& tx) -> task<void> {
             db_query cached_q;
             cached_q.select(db_expr::column("v")).from("records").cache({.id_ = "tx-rejected"});

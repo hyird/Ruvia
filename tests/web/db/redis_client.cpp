@@ -5153,3 +5153,27 @@ TEST(Ruvia, redis_resp3_handshake_try_as_direct_unpack_and_protocol_validation) 
     EXPECT_EQ(peer.commands()[1], (std::vector<std::string>{"HELLO", "3"}));
     EXPECT_EQ(peer.commands()[2], (std::vector<std::string>{"SELECT", "2"}));
 }
+
+namespace {
+
+struct non_movable_watched_cb final {
+    non_movable_watched_cb() = default;
+    non_movable_watched_cb(non_movable_watched_cb&&) = delete;
+    ruvia::task<void> operator()(ruvia::redis_watched_transaction&) {
+        co_return;
+    }
+};
+
+struct move_only_watched_cb final {
+    move_only_watched_cb() = default;
+    move_only_watched_cb(move_only_watched_cb&&) = default;
+    move_only_watched_cb(const move_only_watched_cb&) = delete;
+    ruvia::task<int> operator()(ruvia::redis_watched_transaction&) {
+        co_return 1;
+    }
+};
+
+static_assert(!ruvia::redis_watched_callback<non_movable_watched_cb>);
+static_assert(ruvia::redis_watched_callback<move_only_watched_cb>);
+
+}  // namespace

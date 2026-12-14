@@ -366,7 +366,7 @@ task<void> db_pool<driver_type>::ensure_tls_prepared(std::size_t index, const op
         tls_preparing_ = true;
         try {
             operation_options tls_options;
-            tls_options.timeout_ = deadline.remaining();
+            tls_options.timeout_ = deadline.timeout();
             tls_options.stop_token_ = slot(index).startup_stop_ ? slot(index).startup_stop_->token() : shutdown_stop_.token();
             auto prepared = co_await prepare_client_tls_config(worker_, config_.tls_, tls_options);
             tls_storage_ = std::move(prepared);

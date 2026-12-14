@@ -671,7 +671,7 @@ void append_select_in_key_part(std::string& key, const val_type& value) {
         key.append(as_chars(bv));
     } else if constexpr (std::is_same_v<type, uuid>) {
         key.push_back('u');
-        key.append(value.to_string());
+        key.append(as_chars(value.bytes()));
     } else if constexpr (std::is_same_v<type, decimal>) {
         key.push_back('d');
         value.append_to(key);
