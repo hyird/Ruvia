@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
@@ -476,7 +477,13 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
         return;
     }
     if (timers_.capacity() > capacity_) {
-        std::vector<timer_entry>().swap(timers_);
+        try {
+            std::vector<timer_entry> baseline;
+            baseline.reserve(capacity_);
+            timers_.swap(baseline);
+        } catch (...) {
+            std::vector<timer_entry>().swap(timers_);
+        }
     }
     if (timer_slots_.size() <= capacity_ || timer_slots_in_use_ != 0) {
         return;
@@ -484,6 +491,10 @@ void worker_dispatcher::release_drained_timer_heap() noexcept {
     {
         const std::scoped_lock lock(mutex_);
         timer_slots_.resize(capacity_);
+        try {
+            timer_slots_.shrink_to_fit();
+        } catch (...) {
+        }
     }
     free_timer_slot_ = no_timer_slot;
     for (std::size_t index = capacity_; index-- > 0;) {
@@ -549,13 +560,15 @@ void worker_dispatcher::arm_timer() {
     timer_armed_ = false;
     armed_deadline_ = timers_.front().deadline_;
     timer_->expires_at(armed_deadline_);
-    timer_->async_wait([self = shared_from_this(), generation](const std::error_code& error) {
+    timer_->async_wait(asio::bind_allocator(
+        single_slot_allocator<std::byte>(timer_wait_slot_),
+        [self = shared_from_this(), generation](const std::error_code& error) {
         if (error || generation != self->timer_generation_) {
             return;
         }
         self->timer_armed_ = false;
         self->fire_timers();
-    });
+    }));
     // Initiation may allocate and throw; only a successful wait is armed.
     timer_armed_ = true;
 }

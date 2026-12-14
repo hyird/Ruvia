@@ -2350,3 +2350,46 @@ TEST(RuviaDeathTest, operation_scope_join_terminates_when_destroyed_before_await
         },
         ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
+
+TEST(Ruvia, task_valid_concurrent_during_scope_retirement) {
+    using namespace ruvia::test::scoped_operation_tests;
+    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 64});
+    pool.start();
+    const auto loop = pool.loop(0);
+    const auto worker = loop.worker();
+
+    for (int iteration = 0; iteration < 200; ++iteration) {
+        std::optional<ruvia::operation_scope> scope;
+        std::optional<ruvia::task<void>> attached;
+        std::promise<void> attached_ready;
+        ASSERT_TRUE(worker.post([&] {
+            scope.emplace(worker);
+            attached.emplace(scope->attach(complete_immediately()));
+            attached_ready.set_value();
+        }).accepted());
+        attached_ready.get_future().wait();
+
+        std::promise<void> retired;
+        ASSERT_TRUE(worker.post([&] {
+            scope->close();
+            retired.set_value();
+        }).accepted());
+
+        bool saw_invalid = false;
+        while (attached->valid()) {
+            std::this_thread::yield();
+        }
+        saw_invalid = !attached->valid();
+        EXPECT_TRUE(saw_invalid);
+        retired.get_future().wait();
+
+        std::promise<void> cleaned;
+        ASSERT_TRUE(worker.post([&] {
+            attached.reset();
+            scope.reset();
+            cleaned.set_value();
+        }).accepted());
+        cleaned.get_future().wait();
+    }
+    pool.join();
+}

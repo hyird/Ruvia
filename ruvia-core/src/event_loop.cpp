@@ -462,7 +462,7 @@ event_loop_state::event_loop_state(std::size_t queue_capacity, worker_io_policy 
     worker_(owned_runtime().worker()) {}
 
 event_loop_state::event_loop_state(worker_runtime& runtime) :
-    context_ownership_(std::in_place_type<borrowed_runtime>, runtime),
+    context_ownership_(std::in_place_type<borrowed_runtime>, runtime.impl_),
     io_context_(asio_context(runtime)),
     executor_(io_context_.get_executor()),
     dispatcher_(runtime.dispatcher()),
@@ -511,10 +511,15 @@ void event_loop_state::attach(const std::shared_ptr<event_loop_state>& self) {
 }
 
 void event_loop_state::track_stop_listener(const std::shared_ptr<event_loop_stop_listener>& listener) {
+    if (!std::holds_alternative<attached_context>(context_ownership_)) {
+        return;
+    }
     const std::lock_guard lock(stop_listeners_mutex_);
-    std::erase_if(stop_listeners_, [](const std::weak_ptr<event_loop_stop_listener>& entry) noexcept {
-        return entry.expired();
-    });
+    if (stop_listeners_.size() == stop_listeners_.capacity()) {
+        std::erase_if(stop_listeners_, [](const std::weak_ptr<event_loop_stop_listener>& entry) noexcept {
+            return entry.expired();
+        });
+    }
     stop_listeners_.emplace_back(listener);
 }
 
@@ -605,7 +610,7 @@ void event_loop_state::stop() noexcept {
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.request_stop();
     } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        borrowed->runtime_.request_stop();
+        worker_runtime::request_stop(borrowed->impl_);
     } else {
         owned_runtime().request_stop();
     }
@@ -654,7 +659,7 @@ void event_loop_state::finalize_stop() noexcept {
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.finalize();
     } else if (auto* borrowed = std::get_if<borrowed_runtime>(&context_ownership_)) {
-        borrowed->runtime_.finish_loop_stop_admission();
+        worker_runtime::finish_loop_stop_admission(borrowed->impl_);
     } else {
         owned_runtime().finalize();
     }

@@ -367,7 +367,7 @@ void scoped_task_node::retire_from_scope() noexcept {
     // Pin the node across frame destruction in case a cold coroutine local's
     // destructor reentrantly destroys the owning task<T> handle.
     inc_ref();
-    phase_.store(scope_phase::retiring, std::memory_order_relaxed);
+    phase_.store(scope_phase::retiring, std::memory_order_release);
     destroy_coroutine_frame();
     leave_scope(scope_phase::expired);
     dec_ref();

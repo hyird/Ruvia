@@ -156,13 +156,13 @@ void task_scope::resume_join_if_idle() noexcept {
 }
 
 void task_scope::child_complete(void* raw) noexcept {
-    auto* node = static_cast<detail::task_frame_control::scope_completion_node*>(raw);
+    auto* node = static_cast<detail::task_scope_completion_node*>(raw);
     const worker_ref worker_value = node->scope_->worker_;
     worker_value.enqueue_completion_or_terminate(*node);
 }
 
 void task_scope::run_child_completion(worker_completion_node* raw) noexcept {
-    auto* node = static_cast<detail::task_frame_control::scope_completion_node*>(raw);
+    auto* node = static_cast<detail::task_scope_completion_node*>(raw);
     auto* scope = node->scope_;
     task<void> completed(node->task_raw_);
     node->task_raw_ = 0;

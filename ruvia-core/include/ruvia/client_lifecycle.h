@@ -466,11 +466,11 @@ private:
     const worker_ref& worker_;
     stop_source stop_;
     worker_signal close_signal_;
-    bool close_started_{};
     std::exception_ptr close_failure_;
-    bool close_failure_observed_{};
     std::size_t caller_close_waiters_{0};
     std::atomic<lifecycle_state> phase_;
+    bool close_started_{};
+    bool close_failure_observed_{};
     bool connecting_{};
     // Destroy stop registration first to unlink callbacks before invalidating
     // cold operations in operations_.

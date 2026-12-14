@@ -51,6 +51,9 @@ public:
     void release(std::size_t slot) noexcept;
     [[nodiscard]] bool close() noexcept;
     [[nodiscard]] bool closed() const noexcept;
+    [[nodiscard]] std::size_t leased_count() const noexcept {
+        return leased_count_;
+    }
 
 private:
     friend class pool_lease_acquire_operation;

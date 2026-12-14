@@ -80,7 +80,7 @@ public:
 
     ~slot_pool() {
         cancellation_target_->detach(*this);
-        if (leased_count_ != 0) {
+        if (scheduler_.leased_count() != 0) {
             std::terminate();
         }
     }
@@ -112,7 +112,6 @@ public:
         [[nodiscard]] std::size_t await_resume() {
             const auto result_value = acquire_.await_resume();
             if (result_value.has_value()) {
-                ++pool_.leased_count_;
                 return result_value.value();
             }
             const auto raise = [&] {
@@ -154,11 +153,7 @@ public:
     // or the pool is closing. A free slot is exactly what acquire() leases
     // without suspending.
     [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept {
-        const auto slot = scheduler_.try_acquire();
-        if (slot.has_value()) {
-            ++leased_count_;
-        }
-        return slot;
+        return scheduler_.try_acquire();
     }
 
     // A release that names no live lease is a caller bug and cannot be
@@ -166,10 +161,6 @@ public:
     void release(std::size_t slot) noexcept {
         (void)clear_deadline(slot);
         scheduler_.release(slot);
-        if (leased_count_ == 0) {
-            std::terminate();
-        }
-        --leased_count_;
     }
 
     // Refuses new leases and marks every slot without an abort reason as
@@ -393,7 +384,6 @@ private:
     std::vector<slot_state> slots_;
     pool_lease_scheduler scheduler_;
     std::shared_ptr<cancellation_target_type> cancellation_target_;
-    std::size_t leased_count_{0};
     std::uint64_t next_cancellation_generation_{0};
 };
 

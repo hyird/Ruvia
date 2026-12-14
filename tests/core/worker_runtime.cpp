@@ -28,6 +28,7 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_ref.h"
@@ -1765,6 +1766,61 @@ TEST(Ruvia, worker_io_policy_dispatches_tasks_with_both_concurrency_hints) {
                         .take_value();
         EXPECT_EQ(std::move(root).take_value(), 7);
         loops.join();
+    }
+}
+
+TEST(Ruvia, worker_runtime_failure_hook_and_retained_loop_handle_lifetime_safe) {
+    // 1. Destroying worker_runtime synchronously inside failure_ hook keeps impl_type alive.
+    {
+        auto runtime = std::make_unique<ruvia::worker_runtime>();
+        std::atomic<int> hook_calls{0};
+        runtime->configure({
+            .startup_ = [rt = runtime.get()]() {
+            rt->mark_ready();
+        },
+            .failure_ = [&runtime, &hook_calls](std::exception_ptr) noexcept {
+            ++hook_calls;
+            runtime.reset();
+        },
+        });
+        ASSERT_TRUE(runtime->start());
+        ASSERT_TRUE(runtime->wait_until_ready());
+        EXPECT_TRUE(runtime->fail(std::make_exception_ptr(std::runtime_error("hook self-destruct"))));
+        EXPECT_EQ(hook_calls.load(), 1);
+        EXPECT_EQ(runtime, nullptr);
+    }
+
+    // 2. A retained event_loop handle calling report_failure after worker_runtime
+    // destruction routes the late failure safely via report_unhandled_failure.
+    {
+        static std::atomic<int> late_reports{0};
+        const auto previous_sink = ruvia::set_unhandled_failure_sink([](std::string_view context, std::string_view) noexcept {
+            if (context == "worker runtime") {
+                ++late_reports;
+            }
+        });
+        struct sink_restorer final {
+            ruvia::unhandled_failure_sink prev_;
+            ~sink_restorer() {
+                ruvia::set_unhandled_failure_sink(prev_);
+            }
+        } restore{previous_sink};
+
+        late_reports.store(0);
+        auto runtime = std::make_unique<ruvia::worker_runtime>();
+        runtime->configure({
+            .startup_ = [rt = runtime.get()]() {
+            rt->mark_ready();
+        },
+        });
+        ruvia::event_loop loop = runtime->loop();
+        ASSERT_TRUE(runtime->start());
+        ASSERT_TRUE(runtime->wait_until_ready());
+        runtime.reset();
+
+        EXPECT_EQ(late_reports.load(), 0);
+        loop.report_failure(std::make_exception_ptr(std::runtime_error("late loop failure")));
+        EXPECT_EQ(late_reports.load(), 1);
     }
 }
 

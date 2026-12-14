@@ -76,6 +76,11 @@ public:
         return coroutine_address_;
     }
 
+    [[nodiscard]] bool has_live_frame() const noexcept {
+        const auto phase = phase_.load(std::memory_order_acquire);
+        return phase == scope_phase::cold || phase == scope_phase::running || phase == scope_phase::completing;
+    }
+
     [[nodiscard]] bool started() const noexcept {
         return started_;
     }
@@ -129,15 +134,18 @@ static_assert(alignof(scoped_task_node) >= 2);
 [[nodiscard]] void* task_frame_allocate(std::size_t bytes_value, std::size_t alignment);
 void task_frame_deallocate(void* pointer) noexcept;
 
+struct task_scope_completion_node final : worker_completion_node {
+    task_scope* scope_{nullptr};
+    std::uintptr_t task_raw_{0};
+};
+
+struct empty_task_scope_completion final {};
+
 // The frame is linear: cold frames may be discarded, started frames must finish.
 // Both promise signatures compose this exact control state; it never moves.
+template <bool allow_scope_spawn>
 class task_frame_control final {
 public:
-    struct scope_completion_node final : worker_completion_node {
-        task_scope* scope_{nullptr};
-        std::uintptr_t task_raw_{0};
-    };
-
     task_frame_control() noexcept = default;
     task_frame_control(const task_frame_control&) = delete;
     task_frame_control& operator=(const task_frame_control&) = delete;
@@ -155,7 +163,9 @@ public:
         started_ = true;
     }
 
-    [[nodiscard]] scope_completion_node& scope_completion() noexcept {
+    [[nodiscard]] task_scope_completion_node& scope_completion() noexcept
+        requires(allow_scope_spawn)
+    {
         return scope_completion_;
     }
 
@@ -181,12 +191,15 @@ public:
     }
 
 private:
+    using scope_completion_storage_type = std::conditional_t<allow_scope_spawn, task_scope_completion_node, empty_task_scope_completion>;
+
     std::coroutine_handle<> continuation_{std::noop_coroutine()};
     void* completion_state_{nullptr};
     void (*completion_)(void*) noexcept {nullptr};
-    scope_completion_node scope_completion_{};
     bool started_{false};
+    [[no_unique_address]] scope_completion_storage_type scope_completion_{};
 };
+static_assert(sizeof(task_frame_control<false>) == 4 * sizeof(void*));
 
 struct task_final_awaiter final {
     [[nodiscard]] bool await_ready() const noexcept {
@@ -346,7 +359,7 @@ private:
         return this->state_.take_value();
     }
 
-    task_frame_control control_;
+    task_frame_control<std::is_void_v<t_type>> control_;
 };
 
 }  // namespace detail
@@ -388,7 +401,7 @@ public:
             return false;
         }
         if (is_scoped()) {
-            return scoped_node()->coroutine_address() != nullptr;
+            return scoped_node()->has_live_frame();
         }
         return true;
     }
@@ -459,7 +472,7 @@ private:
         return coroutine_type::from_address(address);
     }
 
-    [[nodiscard]] detail::task_frame_control& control() const noexcept {
+    [[nodiscard]] detail::task_frame_control<std::is_void_v<t_type>>& control() const noexcept {
         return coroutine().promise().control_;
     }
 

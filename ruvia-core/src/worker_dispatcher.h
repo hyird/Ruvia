@@ -148,30 +148,46 @@ public:
         return count_ == 0;
     }
 
-    [[nodiscard]] bool try_push_back(std::coroutine_handle<> continuation) noexcept {
-        if (count_ == ring_.size()) {
+    [[nodiscard]] bool try_push_back(std::coroutine_handle<> continuation, std::vector<std::coroutine_handle<>>& retired_storage) noexcept {
+        std::size_t capacity = ring_.size();
+        if (count_ == capacity) {
+            const std::size_t max_size = ring_.max_size();
+            if (capacity >= max_size) {
+                return false;
+            }
+            const std::size_t next_capacity = capacity > max_size / 2 ? max_size : (capacity == 0 ? std::size_t{1} : capacity * 2);
+            if (next_capacity <= capacity) {
+                return false;
+            }
             std::vector<std::coroutine_handle<>> next;
             try {
-                next.resize(ring_.size() * 2);
+                next.resize(next_capacity);
             } catch (const std::bad_alloc&) {
                 return false;
             } catch (const std::length_error&) {
                 return false;
             }
             for (std::size_t i = 0; i < count_; ++i) {
-                next[i] = ring_[(head_ + i) % ring_.size()];
+                const std::size_t source = head_ + i;
+                next[i] = ring_[source >= capacity ? source - capacity : source];
             }
+            retired_storage = std::move(ring_);
             ring_ = std::move(next);
             head_ = 0;
+            capacity = next_capacity;
         }
-        ring_[(head_ + count_) % ring_.size()] = continuation;
+        const std::size_t tail = head_ + count_;
+        ring_[tail >= capacity ? tail - capacity : tail] = continuation;
         ++count_;
         return true;
     }
 
     [[nodiscard]] std::coroutine_handle<> pop_front() noexcept {
         const auto continuation = ring_[head_];
-        head_ = (head_ + 1) % ring_.size();
+        ++head_;
+        if (head_ == ring_.size()) {
+            head_ = 0;
+        }
         --count_;
         return continuation;
     }
@@ -386,6 +402,7 @@ private:
     single_slot_storage completion_wakeup_slot_{};
     single_slot_storage drain_wakeup_slot_{};
     single_slot_storage task_release_slot_{};
+    single_slot_storage timer_wait_slot_{};
     // Runner-only tracking of early yields to work posted directly to Asio.
     bool draining_completions_{false};
     bool defer_posted_during_drain_{false};

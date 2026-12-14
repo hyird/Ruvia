@@ -124,9 +124,8 @@ public:
             return false;
         } else {
             if (auto* ready = std::get_if<ready_before_suspend_type>(&state_)) {
-                std::optional<t_type> extracted(std::move(ready->value_));
-                state_.template emplace<consumed_type>();
-                return extracted;
+                const mark_consumed consumed{state_};
+                return std::optional<t_type>(std::move(ready->value_));
             }
             return std::optional<t_type>{};
         }
@@ -180,18 +179,20 @@ private:
         std::terminate();
     }
 
+    struct mark_consumed final {
+        explicit mark_consumed(state_type& state) noexcept :
+            state_(state) {}
+        mark_consumed(const mark_consumed&) = delete;
+        mark_consumed& operator=(const mark_consumed&) = delete;
+        ~mark_consumed() {
+            state_.template emplace<consumed_type>();
+        }
+        state_type& state_;
+    };
+
     // Marks the state consumed once the return value is constructed.
     t_type consume([[maybe_unused]] storage_type& value) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
-        struct mark_consumed final {
-            explicit mark_consumed(state_type& state) noexcept :
-                state_(state) {}
-            mark_consumed(const mark_consumed&) = delete;
-            mark_consumed& operator=(const mark_consumed&) = delete;
-            ~mark_consumed() {
-                state_.template emplace<consumed_type>();
-            }
-            state_type& state_;
-        } consumed{state_};
+        const mark_consumed consumed{state_};
         if constexpr (!std::is_void_v<t_type>) {
             return t_type(std::move(value));
         }

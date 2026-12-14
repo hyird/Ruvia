@@ -32,6 +32,7 @@ class event_loop;
 class worker_group;
 
 namespace detail {
+struct borrowed_runtime;
 struct event_loop_state;
 class worker_dispatcher;
 }  // namespace detail
@@ -152,8 +153,11 @@ public:
 
 private:
     friend class worker_group;
+    friend struct detail::borrowed_runtime;
     friend struct detail::event_loop_state;
     friend asio::io_context& asio_context(worker_runtime& runtime) noexcept;
+    static void request_stop(const std::shared_ptr<impl_type>& impl) noexcept;
+    static void finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept;
     [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
     // The first failure without taking ownership of it, for comparisons.
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;

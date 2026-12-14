@@ -81,6 +81,11 @@ public:
         return complete_;
     }
 
+    [[nodiscard]] bool valid_and_ready() const noexcept {
+        const std::lock_guard lock(mutex_);
+        return owner_alive_ && complete_;
+    }
+
     void wait() const {
         require_foreign_thread();
         std::unique_lock lock(mutex_);
@@ -167,9 +172,10 @@ public:
     [[nodiscard]] std::exception_ptr take_failure() {
         std::unique_lock lock(mutex_);
         if (!complete_) {
-            lock.unlock();
-            wait();
-            lock.lock();
+            require_foreign_thread();
+            completed_.wait(lock, [this] {
+                return complete_;
+            });
         }
         if (!owner_alive_) {
             throw std::logic_error("root task result was already consumed");
@@ -206,7 +212,7 @@ private:
 struct root_task_void_result final {};
 
 template <typename t_type>
-class root_task_state final {
+class root_task_state final : private worker_completion_node {
 public:
     root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept :
         completion_(std::move(worker_value), std::move(loop_value)) {}
@@ -312,16 +318,20 @@ private:
     static void on_complete(void* raw) noexcept {
         auto* state = static_cast<root_task_state*>(raw);
         const worker_ref bound_worker = state->completion_.worker();
+        state->run_ = &root_task_state::run_completion;
+        bound_worker.enqueue_completion_or_terminate(*state);
+    }
+
+    static void run_completion(worker_completion_node* node) noexcept {
+        auto* const state = static_cast<root_task_state*>(node);
         auto self = std::move(state->self_pin_);
-        // Deliver in a subsequent event-loop turn so frame teardown never runs
-        // inside final_suspend. A single shared_ptr capture fits inline SBO.
-        // Hold the retirement lease past state_value.reset() so an abandoned
-        // result destructor running on the worker can still schedule cleanup.
-        worker_ref_access::defer_or_terminate(bound_worker, [state_value = std::move(self)]() mutable {
-            auto lease = std::move(state_value->retirement_lease_);
-            state_value->deliver_and_retire();
-            state_value.reset();
-        });
+        // Hold the retirement lease past state->self_pin_ release and deliver
+        // in a subsequent event-loop turn so frame teardown never runs inside
+        // final_suspend and an abandoned result destructor on the worker can
+        // still schedule cleanup.
+        auto lease = std::move(self->retirement_lease_);
+        self->deliver_and_retire();
+        self.reset();
     }
 
     void deliver_and_retire() noexcept {
@@ -383,7 +393,7 @@ public:
 
     // True once the task has completed and its result has not been consumed.
     [[nodiscard]] bool ready() const noexcept {
-        return state_ && state_->completion().valid() && state_->completion().ready();
+        return state_ && state_->completion().valid_and_ready();
     }
 
     // Blocks a thread other than the loop's own until completion.

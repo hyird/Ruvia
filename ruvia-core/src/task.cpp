@@ -82,7 +82,7 @@ void scoped_task_node::retire_owner() noexcept {
         if (dispatcher == nullptr || !dispatcher->is_current()) [[unlikely]] {
             terminate_contract_violation();
         }
-        phase_.store(scope_phase::retiring, std::memory_order_relaxed);
+        phase_.store(scope_phase::retiring, std::memory_order_release);
         destroy_coroutine_frame();
         leave_scope(scope_phase::expired);
     }

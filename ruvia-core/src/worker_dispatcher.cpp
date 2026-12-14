@@ -1050,12 +1050,13 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
     }
     bool post_wakeup = false;
     bool track_defer = false;
+    std::vector<std::coroutine_handle<>> retired_resumes;
     {
         std::lock_guard lock(mutex_);
         if (!context_attached_) {
             return false;
         }
-        if (!resumes_.try_push_back(continuation)) {
+        if (!resumes_.try_push_back(continuation, retired_resumes)) {
             return false;
         }
         post_wakeup = schedule_completion_wakeup_locked(track_defer);

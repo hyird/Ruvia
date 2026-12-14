@@ -44,7 +44,7 @@ namespace {
 
 }  // namespace
 
-class worker_runtime::impl_type final {
+class worker_runtime::impl_type final : public std::enable_shared_from_this<worker_runtime::impl_type> {
 public:
     enum class phase_type : std::uint8_t { pending,
         reached,
@@ -81,9 +81,15 @@ public:
     }
 
     // Returns true for the winning failure.
-    [[nodiscard]] bool record_failure(std::exception_ptr failure, failure_delivery delivery) noexcept {
+    [[nodiscard]] bool record_failure(std::exception_ptr failure, failure_delivery delivery, bool* owner_retired = nullptr) noexcept {
         {
             const std::lock_guard lock(mutex_);
+            if (owner_retired_) {
+                if (owner_retired != nullptr) {
+                    *owner_retired = true;
+                }
+                return false;
+            }
             if (failure_ || (group_ != nullptr && group_->failure_admission_closed_.load(std::memory_order_acquire))) {
                 return false;
             }
@@ -147,7 +153,13 @@ public:
         if (!failure) {
             return false;
         }
-        const bool first = record_failure(failure, failure_delivery::notify_hook);
+        const auto self = shared_from_this();
+        bool retired = false;
+        const bool first = record_failure(failure, failure_delivery::notify_hook, &retired);
+        if (retired) {
+            report_unhandled_failure("worker runtime", std::move(failure));
+            return false;
+        }
         request_stop();
         if (first) {
             // The reporting thread can destroy the runtime from inside the hook.
@@ -158,8 +170,9 @@ public:
         return first;
     }
 
-    [[nodiscard]] std::exception_ptr unobserved_failure() noexcept {
+    [[nodiscard]] std::exception_ptr retire_owner() noexcept {
         const std::lock_guard lock(mutex_);
+        owner_retired_ = true;
         return failure_observed_ ? nullptr : std::exchange(failure_, nullptr);
     }
 
@@ -198,6 +211,7 @@ public:
     }
 
     void finish_loop_stop_admission() noexcept {
+        const auto self = shared_from_this();
         {
             const std::lock_guard lock(mutex_);
             if (!std::exchange(stop_admission_delegated_, false)) {
@@ -223,8 +237,10 @@ public:
             }
         }
         auto created = std::make_shared<detail::event_loop_state>(owner);
-        created->failure_sink_ = [&owner](std::exception_ptr failure) noexcept {
-            (void)owner.fail(std::move(failure));
+        created->failure_sink_ = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
+            if (const auto self = weak.lock()) {
+                (void)self->fail(std::move(failure));
+            }
         };
         {
             const std::lock_guard lock(mutex_);
@@ -346,6 +362,7 @@ public:
     }
 
     void request_stop() noexcept {
+        const auto self = shared_from_this();
         bool dispatch = false;
         {
             const std::lock_guard lock(mutex_);
@@ -621,6 +638,7 @@ public:
     detail::runtime_thread thread_;
     std::exception_ptr failure_;
     bool failure_observed_{};
+    bool owner_retired_{};
     phase_type ready_{phase_type::pending};
     phase_type serving_{phase_type::pending};
     bool serve_requested_{};
@@ -644,68 +662,82 @@ worker_runtime::worker_runtime(worker_runtime_options options) :
     impl_(std::make_shared<impl_type>(detail::worker_queue_capacity(options.queue_capacity_), options.io_policy_, options.blocking_pool_)) {}
 
 worker_runtime::~worker_runtime() {
-    impl_->request_stop();
+    const auto impl = impl_;
+    impl->request_stop();
     try {
-        impl_->join();
+        impl->join();
     } catch (...) {
         // An owner cannot safely detach a running thread to recover self-join.
         std::terminate();
     }
-    if (const auto failure = impl_->unobserved_failure()) {
+    if (const auto failure = impl->retire_owner()) {
         report_unhandled_failure("worker runtime", failure);
     }
 }
 
 void worker_runtime::configure(worker_runtime_hooks hooks) {
-    impl_->configure(std::move(hooks));
+    const auto impl = impl_;
+    impl->configure(std::move(hooks));
 }
 
 void worker_runtime::bind_group(worker_group& group) {
-    impl_->bind_group(group, *this);
+    const auto impl = impl_;
+    impl->bind_group(group, *this);
 }
 
 void worker_runtime::unbind_group(worker_group& group) noexcept {
-    impl_->unbind_group(group);
+    const auto impl = impl_;
+    impl->unbind_group(group);
 }
 
 bool worker_runtime::start() {
-    return impl_->start();
+    const auto impl = impl_;
+    return impl->start();
 }
 
 void worker_runtime::mark_ready() noexcept {
-    impl_->mark_ready();
+    const auto impl = impl_;
+    impl->mark_ready();
 }
 
 bool worker_runtime::wait_until_ready() {
-    return impl_->wait_for(impl_->ready_);
+    const auto impl = impl_;
+    return impl->wait_for(impl->ready_);
 }
 
 void worker_runtime::request_serve() {
-    impl_->request_serve();
+    const auto impl = impl_;
+    impl->request_serve();
 }
 
 bool worker_runtime::wait_until_serving() {
-    return impl_->wait_for(impl_->serving_);
+    const auto impl = impl_;
+    return impl->wait_for(impl->serving_);
 }
 
 void worker_runtime::request_stop() noexcept {
-    impl_->request_stop();
+    const auto impl = impl_;
+    impl->request_stop();
 }
 
 bool worker_runtime::fail(std::exception_ptr failure) noexcept {
-    return impl_->fail(std::move(failure));
+    const auto impl = impl_;
+    return impl->fail(std::move(failure));
 }
 
 bool worker_runtime::post_control(move_only_function<void()> control) noexcept {
-    return impl_->post_control(std::move(control));
+    const auto impl = impl_;
+    return impl->post_control(std::move(control));
 }
 
 void worker_runtime::finalize() noexcept {
-    impl_->finalize();
+    const auto impl = impl_;
+    impl->finalize();
 }
 
 void worker_runtime::join() {
-    impl_->join();
+    const auto impl = impl_;
+    impl->join();
 }
 
 task<void> worker_runtime::async_join(const worker_ref& caller) & {
@@ -713,18 +745,21 @@ task<void> worker_runtime::async_join(const worker_ref& caller) & {
 }
 
 std::exception_ptr worker_runtime::observe_failure() noexcept {
-    const std::lock_guard lock(impl_->mutex_);
-    impl_->failure_observed_ = true;
-    return impl_->failure_;
+    const auto impl = impl_;
+    const std::lock_guard lock(impl->mutex_);
+    impl->failure_observed_ = true;
+    return impl->failure_;
 }
 
 std::exception_ptr worker_runtime::recorded_failure() const noexcept {
-    const std::lock_guard lock(impl_->mutex_);
-    return impl_->failure_;
+    const auto impl = impl_;
+    const std::lock_guard lock(impl->mutex_);
+    return impl->failure_;
 }
 
 worker_runtime_state worker_runtime::state() const noexcept {
-    return impl_->state();
+    const auto impl = impl_;
+    return impl->state();
 }
 
 asio::io_context& asio_context(worker_runtime& runtime) noexcept {
@@ -736,11 +771,21 @@ const worker_ref& worker_runtime::worker() const& noexcept {
 }
 
 event_loop worker_runtime::loop() & {
-    return event_loop(impl_->loop(*this));
+    const auto impl = impl_;
+    return event_loop(impl->loop(*this));
 }
 
 void worker_runtime::finish_loop_stop_admission() noexcept {
-    impl_->finish_loop_stop_admission();
+    const auto impl = impl_;
+    impl->finish_loop_stop_admission();
+}
+
+void worker_runtime::request_stop(const std::shared_ptr<impl_type>& impl) noexcept {
+    impl->request_stop();
+}
+
+void worker_runtime::finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept {
+    impl->finish_loop_stop_admission();
 }
 
 detail::worker_dispatcher& worker_runtime::dispatcher() & noexcept {
