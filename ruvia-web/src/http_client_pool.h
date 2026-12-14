@@ -344,7 +344,7 @@ public:
         prefers_http11_ = true;
     }
 #ifdef RUVIA_ENABLE_HTTP2
-    void accept_http2_push(http_client_connection& connection, const http2_push_promise_event& promise);
+    void accept_http2_push(http_client_connection& connection, http2_push_promise_event&& promise);
 #endif
 
 private:

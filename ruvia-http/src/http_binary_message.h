@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -121,7 +122,8 @@ struct binary_trailer_decoder final {
         }
         const bool discard = receiver == http_connection_role::server ? is_forbidden_http_request_trailer_field_name(name) : is_forbidden_http_response_trailer_field_name(name);
         if (!discard) {
-            fields_.append(name, value);
+            http_field_block_access::reserve_append(fields_, 1, name.size() + value.size());
+            http_field_block_access::append_reserved(fields_, name, value);
         }
         return true;
     }
@@ -807,9 +809,11 @@ public:
             return false;
         }
         if (fields_.empty()) {
-            fields_.reserve(16, 256);
+            fields_.reserve(16, (std::max)(std::size_t{256}, name.size() + value.size()));
+        } else {
+            http_field_block_access::reserve_append(fields_, 1, name.size() + value.size());
         }
-        fields_.append(name, value);
+        http_field_block_access::append_reserved(fields_, name, value);
         return true;
     }
 

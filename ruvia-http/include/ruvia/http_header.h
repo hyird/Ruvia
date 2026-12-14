@@ -63,11 +63,8 @@ struct http_field_block_access;
     return text.size() >= suffix.size() && http_ascii_equals_ignore_case(text.substr(text.size() - suffix.size()), suffix);
 }
 
-// Owning copy of `text` with ASCII letters lowercased; other bytes are kept.
-[[nodiscard]] inline std::string http_ascii_lowercase(std::string_view text) {
-    std::string result(text);
-    char* const out = result.data();
-    const std::size_t size = result.size();
+namespace detail {
+inline void http_ascii_lowercase_in_place(char* out, std::size_t size) noexcept {
     std::size_t i = 0;
     for (; i + 8 <= size; i += 8) {
         std::uint64_t w = 0;
@@ -82,6 +79,13 @@ struct http_field_block_access;
     for (; i < size; ++i) {
         out[i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(out[i])));
     }
+}
+}  // namespace detail
+
+// Owning copy of `text` with ASCII letters lowercased; other bytes are kept.
+[[nodiscard]] inline std::string http_ascii_lowercase(std::string_view text) {
+    std::string result(text);
+    detail::http_ascii_lowercase_in_place(result.data(), result.size());
     return result;
 }
 
@@ -888,30 +892,39 @@ public:
     [[nodiscard]] std::size_t heap_bytes() const noexcept {
         static const auto inline_capacity = std::string{}.capacity();
         const auto bytes = storage_.capacity() > inline_capacity ? storage_.capacity() : 0;
-        const auto entries = entries_.capacity() * sizeof(entry);
+        const auto entries = entries_.capacity() * sizeof(field_ends);
         return bytes > (std::numeric_limits<std::size_t>::max)() - entries ? (std::numeric_limits<std::size_t>::max)() : bytes + entries;
     }
     // Compact both the field directory and its byte store without reallocating.
     template <typename predicate>
         requires std::is_nothrow_invocable_r_v<bool, predicate&, http_header_view>
     void erase_if(predicate remove) noexcept {
-        std::size_t kept = 0, bytes = 0;
+        std::size_t kept = 0, start = 0, removed = 0, run = 0;
+        // Move each uninterrupted run of retained fields just once.
+        const auto compact_run = [&]() noexcept {
+            if (removed != 0 && run != start) {
+                std::memmove(storage_.data() + (run - removed), storage_.data() + run, start - run);
+            }
+        };
         for (std::size_t i = 0; i < size(); ++i) {
-            if (remove((*this)[i])) {
-                continue;
+            const auto ends = entries_[i];
+            if (remove(field_view(start, ends))) {
+                compact_run();
+                removed += ends.value_end_ - start;
+                run = ends.value_end_;
+            } else {
+                if (kept != i) {
+                    entries_[kept] = {ends.name_end_ - removed, ends.value_end_ - removed};
+                }
+                ++kept;
             }
-            auto item = entries_[i];
-            const auto length = item.name_length_ + item.value_length_;
-            if (bytes != item.name_offset_) {
-                std::memmove(storage_.data() + bytes, storage_.data() + item.name_offset_, length);
-            }
-            item.name_offset_ = bytes;
-            item.value_offset_ = bytes + item.name_length_;
-            entries_[kept++] = item;
-            bytes += length;
+            start = ends.value_end_;
         }
-        entries_.resize(kept);
-        storage_.resize(bytes);
+        if (kept != size()) {
+            compact_run();
+            entries_.resize(kept);
+            storage_.resize(start - removed);
+        }
     }
     [[nodiscard]] std::string_view storage_view() const& noexcept RUVIA_LIFETIMEBOUND {
         return storage_;
@@ -919,11 +932,7 @@ public:
     std::string_view storage_view() const&& = delete;
 
     [[nodiscard]] http_header_view operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
-        const auto& item = entries_[index];
-        return {
-            std::string_view(storage_.data() + item.name_offset_, item.name_length_),
-            std::string_view(storage_.data() + item.value_offset_, item.value_length_),
-        };
+        return field_view(index == 0 ? 0 : entries_[index - 1].value_end_, entries_[index]);
     }
     http_header_view operator[](std::size_t) const&& = delete;
 
@@ -978,10 +987,24 @@ public:
 
 private:
     friend struct detail::http_field_block_access;
-    void append_field(std::string_view name, std::string_view value, bool lowercase_name);
+
+    // Text is packed without gaps: the previous value ends where this name begins.
+    struct field_ends final {
+        std::size_t name_end_;
+        std::size_t value_end_;
+
+        bool operator==(const field_ends&) const noexcept = default;
+    };
+
+    [[nodiscard]] http_header_view field_view(std::size_t start, field_ends ends) const noexcept {
+        return {
+            std::string_view(storage_.data() + start, ends.name_end_ - start),
+            std::string_view(storage_.data() + ends.name_end_, ends.value_end_ - ends.name_end_),
+        };
+    }
 
     std::string storage_;
-    std::vector<entry> entries_;
+    std::vector<field_ends> entries_;
 };
 
 inline http_header_view http_field_block::const_iterator::operator*() const noexcept {

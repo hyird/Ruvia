@@ -581,6 +581,34 @@ TEST(Ruvia, hpack_bulk_encoding_of_one_field_needs_no_extra_allocation) {
 }
 #endif
 
+TEST(Ruvia, http_field_block_growth_failure_preserves_borrowed_text_and_heap_charge) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate inside noexcept container constructors";
+    }
+    const std::string value(512, 'v');
+    for (std::size_t failure = 0;; ++failure) {
+        ruvia::http_field_block block;
+        block.append("X-Id", "one");
+        const auto name = block.front().name();
+        const auto charge = block.heap_bytes();
+        try {
+            const allocation_scope scope(failure);
+            block.append_lowercase(name, value);
+        } catch (const std::bad_alloc&) {
+            ASSERT_EQ(block.size(), 1U);
+            EXPECT_EQ(block.heap_bytes(), charge);
+            ASSERT_EQ(block.front().name().data(), name.data());
+            EXPECT_EQ(name, "X-Id");
+            EXPECT_EQ(block.front().value(), "one");
+            continue;
+        }
+        ASSERT_EQ(block.size(), 2U);
+        EXPECT_EQ(block.back().name(), "x-id");
+        EXPECT_EQ(block.back().value(), value);
+        break;
+    }
+}
+
 TEST(Ruvia, http_field_block_incremental_append_has_bounded_allocations) {
     for (const bool lowercase : {false, true}) {
         ruvia::http_field_block block;

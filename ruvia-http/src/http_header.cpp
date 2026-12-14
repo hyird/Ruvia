@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +17,7 @@
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_message_access.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http_response.h"
 
 namespace ruvia::detail {
@@ -303,58 +305,51 @@ void http_field_block::reserve(std::size_t entry_count) {
 }
 
 void http_field_block::reserve(std::size_t entry_count, std::size_t storage_bytes_capacity) {
-    entries_.reserve(entry_count);
-    storage_.reserve(storage_bytes_capacity);
+    // When both allocations can fail, keep the old directory (including
+    // its charge) and borrowed text intact until the second one succeeds.
+    if (entry_count > entries_.capacity() && storage_bytes_capacity > storage_.capacity()) {
+        std::vector<field_ends> grown;
+        grown.reserve(entry_count);
+        grown.assign(entries_.begin(), entries_.end());
+        storage_.reserve(storage_bytes_capacity);
+        entries_.swap(grown);
+    } else {
+        entries_.reserve(entry_count);
+        storage_.reserve(storage_bytes_capacity);
+    }
 }
 
 void http_field_block::append(std::string_view name, std::string_view value) {
-    append_field(name, value, false);
+    const auto remaining = storage_.max_size() - storage_.size();
+    if (name.size() > remaining || value.size() > remaining - name.size()) {
+        throw std::length_error("HTTP field block exceeds storage limit");
+    }
+    const auto name_end = storage_.size() + name.size();
+    const auto added = name.size() + value.size();
+    if (!detail::address_within_closed_range(name.data(), storage_.data(), storage_.size()) && !detail::address_within_closed_range(value.data(), storage_.data(), storage_.size())) {
+        detail::http_field_block_access::reserve_append(*this, 1, added);
+        detail::http_field_block_access::append_reserved(*this, name, value);
+        return;
+    }
+
+    // Either slice can include the old terminator, overwritten by the first append.
+    const detail::http_append_text_source name_source(name, storage_);
+    const detail::http_append_text_source value_source(value, storage_);
+    detail::http_field_block_access::reserve_append(*this, 1, added);
+    name_source.append(storage_);
+    value_source.append(storage_);
+    entries_.push_back({name_end, storage_.size()});
 }
 
 void http_field_block::append_lowercase(std::string_view name, std::string_view value) {
-    append_field(name, value, true);
-}
-
-void http_field_block::append_field(std::string_view name, std::string_view value, bool lowercase_name) {
-    const auto name_size = name.size();
-    const auto value_size = value.size();
-    if (name_size > storage_.max_size() - storage_.size() || value_size > storage_.max_size() - storage_.size() - name_size) {
-        throw std::length_error("HTTP field block exceeds storage limit");
-    }
-    const auto total_added = name_size + value_size;
-    const detail::http_append_text_source name_source(name, storage_);
-    const detail::http_append_text_source value_source(value, storage_);
-
-    detail::reserve_geometric(entries_, entries_.size() + 1);
-    detail::reserve_geometric(storage_, storage_.size() + total_added);
-
-    const auto name_offset = storage_.size();
-    if (lowercase_name) {
-        storage_.resize(name_offset + name_size);
-        const auto prefix = name_source.prefix(storage_);
-        for (std::size_t i = 0; i < prefix.size(); ++i) {
-            storage_[name_offset + i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(prefix[i])));
-        }
-    } else {
-        name_source.append(storage_);
-    }
-    const auto value_offset = storage_.size();
-    value_source.append(storage_);
-    entries_.push_back({name_offset, name_size, value_offset, value_size});
+    const auto start = storage_.size();
+    const auto length = name.size();
+    append(name, value);
+    detail::http_ascii_lowercase_in_place(storage_.data() + start, length);
 }
 
 bool operator==(const http_field_block& left, const http_field_block& right) noexcept {
-    if (left.size() != right.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        const auto a = left[i];
-        const auto b = right[i];
-        if (a.name() != b.name() || a.value() != b.value()) {
-            return false;
-        }
-    }
-    return true;
+    return left.entries_ == right.entries_ && left.storage_ == right.storage_;
 }
 
 }  // namespace ruvia

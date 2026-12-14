@@ -8,7 +8,6 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <vector>
 
 #include "http_field_kind.h"
 #include "http_field_text.h"
@@ -292,19 +291,39 @@ inline void validate_response_header_storage_size(std::size_t name_size, std::si
 }
 
 struct http_field_block_access final {
-    [[nodiscard]] static http_field_block make(std::string storage, std::vector<http_field_block::entry> entries) noexcept {
-        http_field_block block;
-        block.storage_ = std::move(storage);
-        block.entries_ = std::move(entries);
-        return block;
+    // The caller has bounded the additions, either by a section budget or
+    // against the block's storage limit. Grow both stores before publishing.
+    static void reserve_append(http_field_block& block, std::size_t count, std::size_t bytes) {
+        const auto entries = block.size() + count;
+        const auto total = block.storage_bytes() + bytes;
+        if (entries > block.entries_.capacity() || total > block.storage_.capacity()) {
+            block.reserve(geometric_capacity(block.entries_, entries), geometric_capacity(block.storage_, total));
+        }
     }
 
-    [[nodiscard]] static std::string& storage(http_field_block& block) noexcept {
-        return block.storage_;
+    // Both stores are reserved and the slices do not borrow the destination.
+    static void append_reserved(http_field_block& block, std::string_view name, std::string_view value) {
+        block.storage_.append(name).append(value);
+        block.entries_.push_back({block.storage_.size() - value.size(), block.storage_.size()});
     }
 
-    [[nodiscard]] static std::vector<http_field_block::entry>& entries(http_field_block& block) noexcept {
-        return block.entries_;
+    static void append_lowercase_reserved(http_field_block& block, std::string_view name, std::string_view value) {
+        const auto start = block.storage_bytes();
+        append_reserved(block, name, value);
+        http_ascii_lowercase_in_place(block.storage_.data() + start, name.size());
+    }
+
+    // The whole block is already normalized. Capture the old count because
+    // source and destination may be the same block.
+    static void append_block(http_field_block& block, const http_field_block& source) {
+        const auto base = block.storage_bytes();
+        const auto count = source.size();
+        reserve_append(block, count, source.storage_bytes());
+        block.storage_.append(source.storage_);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto ends = source.entries_[i];
+            block.entries_.push_back({base + ends.name_end_, base + ends.value_end_});
+        }
     }
 };
 

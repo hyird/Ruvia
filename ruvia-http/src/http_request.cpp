@@ -1,6 +1,5 @@
 #include "ruvia/http_request.h"
 
-#include <algorithm>
 #include <bitset>
 #include <concepts>
 #include <cstddef>
@@ -151,62 +150,21 @@ std::vector<http_header_view> detail::request_cookie_fields(const http_request& 
 
 namespace {
 
-// Stage the directory only when both allocations must grow: if the arena
-// then fails to grow, neither its published views nor heap_bytes() change.
-void reserve_trailer_batch(http_field_block& block, std::size_t count, std::size_t bytes) {
-    auto& entries = detail::http_field_block_access::entries(block);
-    auto& storage = detail::http_field_block_access::storage(block);
-    const auto required_entries = entries.size() + count;
-    const auto required_bytes = storage.size() + bytes;
-    if (required_entries > entries.capacity() && required_bytes > storage.capacity()) {
-        std::vector<http_field_block::entry> grown;
-        // The charged field-count limit bounds both terms here.
-        grown.reserve((std::max)(required_entries, entries.capacity() * 2));
-        grown.assign(entries.begin(), entries.end());
-        detail::reserve_geometric(storage, required_bytes);
-        entries.swap(grown);
-    } else {
-        detail::reserve_geometric(entries, required_entries);
-        detail::reserve_geometric(storage, required_bytes);
+// Freeze only descriptors, not the strings, before a batch can invalidate
+// later slices of the same arena. Trailer validation has excluded NUL.
+void append_aliased_trailers(http_field_block& retained, std::span<const http_header_view> fields, std::size_t bytes) {
+    struct field_source final {
+        detail::http_append_text_source name_;
+        detail::http_append_text_source value_;
+    };
+    detail::http_header_descriptor_storage<field_source, 16> sources;
+    sources.reserve(fields.size());
+    for (const auto& field : fields) {
+        sources.append({{field.name(), retained.storage_view()}, {field.value(), retained.storage_view()}});
     }
-}
-
-template <typename range_type>
-void append_trailer_copies(http_field_block& retained, const range_type& fields, std::size_t additional_bytes) {
-    const std::size_t source_count = fields.size();
-    if (source_count == 0) {
-        return;
-    }
-    if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
-        const auto existing_storage = retained.storage_view();
-        const auto& storage = detail::http_field_block_access::storage(retained);
-        if (additional_bytes > storage.capacity() - storage.size() &&
-            std::ranges::any_of(fields, [existing_storage](const http_header_view& item) noexcept {
-            return detail::http_text_overlaps(existing_storage, item.name()) || detail::http_text_overlaps(existing_storage, item.value());
-        })) {
-            if (source_count == 1) {
-                // Validation excludes NUL, so both slices can be rebased in full.
-                const detail::http_append_text_source name(fields.front().name(), storage);
-                const detail::http_append_text_source value(fields.front().value(), storage);
-                reserve_trailer_batch(retained, 1, additional_bytes);
-                retained.append_lowercase(name.prefix(storage), value.prefix(storage));
-                return;
-            }
-            // Freeze the incoming batch while every view still points at live storage.
-            http_field_block staged;
-            staged.reserve(source_count, additional_bytes);
-            for (const auto& field : fields) {
-                staged.append(field.name(), field.value());
-            }
-            append_trailer_copies(retained, staged, additional_bytes);
-            return;
-        }
-    }
-
-    reserve_trailer_batch(retained, source_count, additional_bytes);
-    for (std::size_t i = 0; i < source_count; ++i) {
-        const auto& field = fields[i];
-        retained.append_lowercase(field.name(), field.value());
+    detail::http_field_block_access::reserve_append(retained, fields.size(), bytes);
+    for (const auto& source : sources.view()) {
+        retained.append_lowercase(source.name_.prefix(retained.storage_view()), source.value_.prefix(retained.storage_view()));
     }
 }
 
@@ -214,13 +172,37 @@ template <typename range_type>
 [[nodiscard]] http_request_trailer_status append_trailer_fields(http_field_block& retained, http_field_section_budget& retained_budget, const range_type& fields) {
     auto budget = retained_budget;
     std::size_t added_bytes = 0;
+    bool aliases = false;
+    if constexpr (std::same_as<range_type, http_field_block>) {
+        aliases = &fields == &retained;
+    }
     for (const auto& field : fields) {
         if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return status;
         }
         added_bytes += field.name().size() + field.value().size();
+        if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
+            if (!aliases && !retained.empty()) {
+                const auto storage = retained.storage_view();
+                aliases = detail::http_text_overlaps(storage, field.name()) || detail::http_text_overlaps(storage, field.value());
+            }
+        }
     }
-    append_trailer_copies(retained, fields, added_bytes);
+
+    if (!aliases) {
+        detail::http_field_block_access::reserve_append(retained, fields.size(), added_bytes);
+        for (const auto& field : fields) {
+            detail::http_field_block_access::append_lowercase_reserved(retained, field.name(), field.value());
+        }
+    } else if constexpr (std::same_as<range_type, http_field_block>) {
+        detail::http_field_block_access::append_block(retained, fields);
+    } else if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
+        if (fields.size() == 1) {
+            retained.append_lowercase(fields.front().name(), fields.front().value());
+        } else {
+            append_aliased_trailers(retained, fields, added_bytes);
+        }
+    }
     retained_budget = budget;
     return http_request_trailer_status::accepted;
 }
@@ -276,11 +258,15 @@ http_request_trailer_status http_request_trailers::append_received(http_field_bl
         }
         fields_ = std::move(fields);
     } else {
-        // Reserve before consuming any input or committing the section budget.
-        reserve_trailer_batch(fields_, retained_count, retained_bytes);
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            if (!discarded[i]) {
-                fields_.append(fields[i]);
+        if (retained_count == fields.size()) {
+            detail::http_field_block_access::append_block(fields_, fields);
+        } else {
+            detail::http_field_block_access::reserve_append(fields_, retained_count, retained_bytes);
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                if (!discarded[i]) {
+                    const auto field = fields[i];
+                    detail::http_field_block_access::append_reserved(fields_, field.name(), field.value());
+                }
             }
         }
         fields.clear();
@@ -306,26 +292,18 @@ http_request_trailer_status detail::http_validated_trailers_access::adopt_valida
     }
 
     auto combined = target.budget_;
-    std::size_t retained_bytes = 0;
-    std::size_t retained_line_bytes = 0;
-    for (std::size_t i = 0; i < fields.size(); ++i) {
-        const auto field = fields[i];
+    for (const auto field : fields) {
         if (!combined.add_field(field.name(), field.value())) {
             return http_request_trailer_status::section_too_large;
         }
-        const std::size_t field_bytes = field.name().size() + field.value().size();
-        retained_bytes += field_bytes;
-        retained_line_bytes += field_bytes + http_field_line_overhead;
     }
+    const auto retained_line_bytes = fields.storage_bytes() + fields.size() * http_field_line_overhead;
     const std::size_t section_delta = budget.bytes() > initial_budget.bytes() ? budget.bytes() - initial_budget.bytes() : 0;
     if (section_delta > retained_line_bytes && !combined.add(section_delta - retained_line_bytes)) {
         return http_request_trailer_status::section_too_large;
     }
     if (!fields.empty()) {
-        reserve_trailer_batch(target.fields_, fields.size(), retained_bytes);
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            target.fields_.append(fields[i]);
-        }
+        http_field_block_access::append_block(target.fields_, fields);
         fields.clear();
     }
     target.budget_ = combined;

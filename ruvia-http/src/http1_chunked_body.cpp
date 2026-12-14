@@ -13,6 +13,7 @@
 
 #include "http1_head.h"
 #include "http_field_validation.h"
+#include "http_message_access.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/http1_message_body.h"
 #include "ruvia/http_header.h"
@@ -207,7 +208,8 @@ void clear_chunk_trailer_block(http_field_block& trailers) noexcept {
                 return http1_chunk_decode_error::framing_limit_exceeded;
             }
             if (!discard) {
-                out.append_lowercase(name, value);
+                detail::http_field_block_access::reserve_append(out, 1, name.size() + value.size());
+                detail::http_field_block_access::append_lowercase_reserved(out, name, value);
             }
         }
         return std::nullopt;

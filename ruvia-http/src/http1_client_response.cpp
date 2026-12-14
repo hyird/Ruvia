@@ -376,14 +376,10 @@ void http1_client_parsed_response_head::copy_fields(std::string_view section, ht
     // The fresh block cannot alias either source. The validated slices give
     // both reservations exactly, so no per-field rebasing or growth is needed.
     headers.reserve(fields.size(), total_field_bytes_);
-    auto& storage = http_field_block_access::storage(headers);
-    auto& entries = http_field_block_access::entries(headers);
     for (const auto& field : fields) {
         const auto name = field.name_.bind(section);
         const auto value = field.value_.bind(field.unfolded_ ? std::string_view(*unfolded_) : section);
-        const auto start = storage.size();
-        storage.append(name).append(value);
-        entries.push_back({start, name.size(), start + name.size(), value.size()});
+        http_field_block_access::append_reserved(headers, name, value);
     }
 }
 

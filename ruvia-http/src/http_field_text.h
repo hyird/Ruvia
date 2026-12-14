@@ -48,21 +48,26 @@ struct http_field_name_member final {
     return {name, true};
 }
 
-// Ensures capacity for `required` elements before a mutation that must not
-// reallocate. Growth at least doubles the current capacity because an exact
-// reserve(n) (libc++) would turn a sequence of small appends into quadratic copying.
+// An exact reserve(n) (libc++) would turn small appends into quadratic copying.
 template <typename container_type>
-void reserve_geometric(container_type& container, std::size_t required) {
+[[nodiscard]] std::size_t geometric_capacity(const container_type& container, std::size_t required) {
     const auto capacity = container.capacity();
     if (required <= capacity) {
-        return;
+        return capacity;
     }
     const auto max_size = container.max_size();
     if (required > max_size) {
         throw std::length_error("container capacity overflow");
     }
     const auto doubled = capacity > max_size / 2 ? max_size : capacity * 2;
-    container.reserve((std::max)(required, doubled));
+    return (std::max)(required, doubled);
+}
+
+template <typename container_type>
+void reserve_geometric(container_type& container, std::size_t required) {
+    if (required > container.capacity()) {
+        container.reserve(geometric_capacity(container, required));
+    }
 }
 
 // Builds comma-separated field text without allocating for short values.
@@ -126,14 +131,16 @@ private:
 // Store an offset into its original prefix and remember the old NUL separately.
 class http_append_text_source final {
 public:
-    http_append_text_source(std::string_view text, const std::string& output) noexcept :
+    http_append_text_source() noexcept = default;
+
+    http_append_text_source(std::string_view text, std::string_view output) noexcept :
         prefix_size_(text.size()) {
         if (text.empty()) {
             return;
         }
         if (address_within_closed_range(text.data(), output.data(), output.size())) {
             offset_ = static_cast<std::size_t>(text.data() - output.data());
-            if (text.size() - 1 == output.size() - *offset_) {
+            if (text.size() - 1 == output.size() - offset_) {
                 --prefix_size_;
                 trailing_nul_ = true;
             }
@@ -143,11 +150,11 @@ public:
     }
 
     // Excludes the saved terminator. Reacquire this view after appending.
-    [[nodiscard]] std::string_view prefix(const std::string& output) const noexcept {
+    [[nodiscard]] std::string_view prefix(std::string_view output) const noexcept {
         if (prefix_size_ == 0) {
             return {};
         }
-        return {offset_ ? output.data() + *offset_ : external_, prefix_size_};
+        return {external_ ? external_ : output.data() + offset_, prefix_size_};
     }
 
     // `begin` is at most the prefix size. A slice reaching the original
@@ -171,8 +178,8 @@ public:
 
 private:
     const char* external_{nullptr};
-    std::size_t prefix_size_;
-    std::optional<std::size_t> offset_;
+    std::size_t prefix_size_{0};
+    std::size_t offset_{0};
     bool trailing_nul_{false};
 };
 

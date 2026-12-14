@@ -573,6 +573,42 @@ TEST(RuviaHttpPublicApi, http_field_block_stores_contiguous_arena_and_handles_al
     EXPECT_TRUE(block.empty());
 }
 
+TEST(RuviaHttpPublicApi, http_field_block_compaction_preserves_empty_fields_and_distinct_boundaries) {
+    ruvia::http_field_block block;
+    block.append("drop", "first");
+    block.append("ab", "");
+    block.append("", "");
+    block.append("drop", "middle");
+    block.append("", "cd");
+    block.append("drop", "last");
+    const auto charge = block.heap_bytes();
+    block.erase_if([](ruvia::http_header_view field) noexcept {
+        return field.name() == "drop";
+    });
+    ASSERT_EQ(block.size(), 3U);
+    EXPECT_EQ(block.heap_bytes(), charge);
+    EXPECT_EQ(block.storage_view(), "abcd");
+    EXPECT_EQ(block.front().name(), "ab");
+    EXPECT_TRUE(block.front().value().empty());
+    EXPECT_TRUE(block[1].name().empty());
+    EXPECT_TRUE(block[1].value().empty());
+    EXPECT_TRUE(block.back().name().empty());
+    EXPECT_EQ(block.back().value(), "cd");
+
+    ruvia::http_field_block other;
+    other.append("a", "b");
+    other.append("", "");
+    other.append("", "cd");
+    EXPECT_NE(block, other);
+    block.erase_if([](ruvia::http_header_view field) noexcept {
+        return field.name().empty() && field.value().empty();
+    });
+    block.append(block.front().name(), block.back().value());
+    ASSERT_EQ(block.size(), 3U);
+    EXPECT_EQ(block.back().name(), "ab");
+    EXPECT_EQ(block.back().value(), "cd");
+}
+
 TEST(RuviaHttpPublicApi, header_view_normalizes_typed_null_pointers_and_editable_headers_transact_atomically) {
     const char* null_name = nullptr;
     const char* null_value = nullptr;

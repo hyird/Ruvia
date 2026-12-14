@@ -760,8 +760,8 @@ void http_client_connection::on_http2_event(http2_event& event) {
             pool_.observe_alt_svc(http_client_route{.origin_ = pool_.config().origin(), .authority_ = pool_.config().authority_, .dial_host_ = pool_.config().dial_host_, .dial_port_ = pool_.config().dial_port_, .server_name_ = pool_.config().tls_.tls_host(pool_.config().host_), .alias_origin_ = true, .alias_transport_ = true, .versions_ = pool_.config().versions_}, std::span<const http_header_view>(&field, 1));
         }
     }
-    if (const auto* push = event.push_promise()) {
-        pool_.accept_http2_push(*this, *push);
+    if (auto* push = event.push_promise()) {
+        pool_.accept_http2_push(*this, std::move(*push));
     } else if (auto* interim = event.informational_head()) {
         auto* stream = find_http2_stream(interim->stream_id());
         if (stream == nullptr || stream->complete_ || stream->failed()) {
@@ -1253,7 +1253,7 @@ struct http_client_pool::http2_push_driver final {
     bool registered_{false};
 };
 
-void http_client_pool::accept_http2_push(http_client_connection& connection, const http2_push_promise_event& promise) {
+void http_client_pool::accept_http2_push(http_client_connection& connection, http2_push_promise_event&& promise) {
     const bool https = config_.scheme_ == http_scheme::https;
     if (!config_.push_.enabled_ || !connection.alias_route() || pushes_.size() >= config_.push_.max_queued_pushes_ || active_pushes_ >= config_.push_.max_concurrent_pushes_ || !http_ascii_equals_ignore_case(promise.request_.scheme_, https ? "https" : "http") || !http_authorities_equal(borrowed_text(promise.request_.authority_), borrowed_text(std::string_view(config_.authority_)), https ? 443 : 80)) {
         ++rejected_pushes_;
@@ -1274,18 +1274,9 @@ void http_client_pool::accept_http2_push(http_client_connection& connection, con
         ex.connection_generation_ = connection.generation_;
         ex.stream_id_ = promise.promised_stream_id_;
         ex.request_id_ = connection.next_http2_request_id();
-        auto& push_mode = state_value.emplace_push_mode();
-        auto& request = push_mode.promised_request_;
-        request.method_ = promise.request_.method_;
-        request.scheme_ = promise.request_.scheme_;
-        request.authority_ = promise.request_.authority_;
-        request.target_ = promise.request_.target_;
-        request.headers_.reserve(promise.request_.headers_.size());
-        for (const auto& field : promise.request_.headers_) {
-            request.headers_.append(field.name(), field.value());
-        }
+        const auto& push_mode = state_value.emplace_push_mode(std::move(promise.request_));
         auto driver = std::make_unique<http2_push_driver>(*this, connection, http_client_response(response.state_), state_value);
-        driver->stream_.request_target_ = request.target_;
+        driver->stream_.request_target_ = push_mode.promised_request_.target_;
         driver->stream_.request_id_ = ex.request_id_;
         driver->stream_.stream_id_ = promise.promised_stream_id_;
         driver->stream_.input_mark_ = connection.http2_.input_reads();

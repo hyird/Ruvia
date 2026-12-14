@@ -813,12 +813,13 @@ public:
 
 // Optional heavy mode for accepted HTTP/2 server pushes.
 struct http_client_push_state final {
-    explicit http_client_push_state(const worker_ref& worker_value) noexcept :
+    http_client_push_state(const worker_ref& worker_value, http2_push_request&& request) noexcept :
+        promised_request_(std::move(request)),
         response_(worker_value) {}
-    http_client_push_state(worker_ref&&) = delete;
-    http_client_push_state(const worker_ref&&) = delete;
+    http_client_push_state(worker_ref&&, http2_push_request&&) = delete;
+    http_client_push_state(const worker_ref&&, http2_push_request&&) = delete;
 
-    http2_push_request promised_request_{};
+    http2_push_request promised_request_;
     http_client_response_handoff response_;
 };
 
@@ -1064,8 +1065,8 @@ public:
         auto& box = mode_.emplace<http_client_charged_box<http_client_upload_state>>(memory_domain_, memory_domain_.worker(), config);
         return *box;
     }
-    [[nodiscard]] http_client_push_state& emplace_push_mode() {
-        auto& box = mode_.emplace<http_client_charged_box<http_client_push_state>>(memory_domain_, memory_domain_.worker());
+    [[nodiscard]] http_client_push_state& emplace_push_mode(http2_push_request&& request) {
+        auto& box = mode_.emplace<http_client_charged_box<http_client_push_state>>(memory_domain_, memory_domain_.worker(), std::move(request));
         return *box;
     }
 

@@ -447,12 +447,12 @@ http_field_block binary_request_head_decoder::extract_push_headers() const {
     http_field_block block;
     block.reserve(event_.headers_.size() + static_cast<std::size_t>(!cookie_value.empty()), total_bytes);
     for (const auto& header : event_.headers_) {
-        block.append(
+        http_field_block_access::append_reserved(block,
             std::string_view(event_.storage_).substr(header.name_offset_, header.name_size_),
             std::string_view(event_.storage_).substr(header.value_offset_, header.value_size_));
     }
     if (!cookie_value.empty()) {
-        block.append("cookie", cookie_value);
+        http_field_block_access::append_reserved(block, "cookie", cookie_value);
     }
     return block;
 }
