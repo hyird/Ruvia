@@ -228,7 +228,9 @@ public:
             grow();
         }
         auto* destination = overflow_ != nullptr ? overflow_ : inline_.data();
-        destination[size_++] = field;
+        // allocate() starts the array lifetime, not that of its unused slots.
+        std::construct_at(destination + size_, field);
+        ++size_;
     }
 
     void clear() noexcept {

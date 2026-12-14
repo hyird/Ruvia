@@ -399,10 +399,14 @@ void context::stage_stream_head(const response_stream_writer& writer, const resp
     if (writer.committed()) {
         throw std::logic_error("response headers are already committed");
     }
-    const auto candidate = detail::make_response(head);
+    auto candidate = detail::make_response(head);
     auto& staged = stream_head();
     if (!candidate.headers().empty()) {
-        staged.transfer_headers_from(candidate, http_response_header_transfer::apply);
+        if (staged.headers().empty()) {
+            staged.commit_headers(std::move(candidate).take_headers());
+        } else {
+            staged.transfer_headers_from(candidate, http_response_header_transfer::apply);
+        }
     }
     if (head.status_) {
         staged.status(*head.status_);

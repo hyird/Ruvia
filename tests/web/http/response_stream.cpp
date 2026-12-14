@@ -266,6 +266,7 @@ class stream_lane_routes final {
 
     // stream_text() fills Content-Type and X-Content-Type-Options only when absent.
     ruvia::task<void> typed_head(ruvia::context& context_value) {
+        (void)context_value.stream({.status_ = ruvia::http_status::created});
         const std::array headers{
             ruvia::http_header_view{"Content-Type", "text/csv"},
             ruvia::http_header_view{"X-Content-Type-Options", "nosniff"},
@@ -696,6 +697,7 @@ TEST(Ruvia, stream_text_keeps_an_application_content_type) {
     const auto head_end = response->find("\r\n\r\n");
     ASSERT_NE(head_end, std::string::npos);
     const std::string_view head = std::string_view(*response).substr(0, head_end + 4);
+    EXPECT_TRUE(head.starts_with("HTTP/1.1 201 "));
     EXPECT_NE(head.find("Content-Type: text/csv\r\n"), std::string_view::npos);
     EXPECT_EQ(head.find("text/plain"), std::string_view::npos);
     const auto nosniff = head.find("X-Content-Type-Options: nosniff\r\n");
