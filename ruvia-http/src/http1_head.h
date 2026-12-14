@@ -3,30 +3,48 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "http_field_text.h"
 #include "http_message_framing_fields.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 
-// HTTP/1 head wire scanning shared by the server request parser and the client
-// response parser: field-line scanning, head boundaries, version and framing
-// field accumulation. Binary (HTTP/2, HTTP/3) paths never include this header.
+// HTTP/1 head and trailer scanning. Binary paths never include this header.
 namespace ruvia::detail {
 
-// Scan one complete RFC 9112 section 5 field line, including its CRLF.
-// The caller excludes the final empty line and unfolds response obs-fold first.
-// Views borrow buffer; only a successful scan advances cursor_value.
-[[nodiscard]] inline std::optional<http_header_view> scan_http1_field_line(std::string_view buffer, std::size_t& cursor_value) noexcept {
-    const auto name_start = cursor_value;
-    auto position = cursor_value + http_token_prefix_size(buffer.substr(cursor_value));
-    if (position == name_start || position >= buffer.size() || buffer[position] != ':') {
-        return std::nullopt;
+// A head includes its final CRLF. Every slice, even an empty value just
+// before a line's CRLF, starts and ends strictly below the byte cap.
+// Unfolding only shortens the input. Keep cursors and sums at full width.
+static_assert(max_http_header_bytes - 1 <= (std::numeric_limits<std::uint16_t>::max)());
+
+struct http1_field_slice final {
+    std::uint16_t offset_;
+    std::uint16_t length_;
+
+    // Compact only retained views. Even an empty piece points into source.
+    [[nodiscard]] static constexpr http1_field_slice from(std::string_view source, std::string_view piece) noexcept {
+        return {static_cast<std::uint16_t>(piece.data() - source.data()), static_cast<std::uint16_t>(piece.size())};
     }
-    const auto name = buffer.substr(name_start, position - name_start);
-    ++position;
+
+    [[nodiscard]] std::string_view bind(borrowed_text source RUVIA_LIFETIMEBOUND) const noexcept {
+        return {source.view().data() + offset_, length_};
+    }
+};
+
+// Two slices and a per-recipient tag keep 64 inline slots within 640 bytes.
+// Unused slots require no initialization.
+inline constexpr std::size_t http1_inline_field_count = 64;
+
+// Scan one physical value through CRLF, starting after ':' or at the
+// whitespace introducing a continuation. Views borrow buffer and only a
+// successful scan advances the cursor.
+[[nodiscard]] inline std::optional<std::string_view> scan_http1_field_value(std::string_view buffer, std::size_t& cursor_value) noexcept {
+    auto position = cursor_value;
     while (position < buffer.size() && is_http_ows_char(buffer[position])) {
         ++position;
     }
@@ -41,7 +59,54 @@ namespace ruvia::detail {
         --value_end;
     }
     cursor_value = position + 2;
-    return http_header_view{name, buffer.substr(value_start, value_end - value_start)};
+    return std::string_view(buffer.data() + value_start, value_end - value_start);
+}
+
+// RFC 9112 §5. The caller excludes the final empty line and consumes
+// continuations only where its recipient policy allows obs-fold.
+[[nodiscard]] inline std::optional<http_header_view> scan_http1_field_line(std::string_view buffer, std::size_t& cursor_value) noexcept {
+    const auto name_size = http_token_prefix_size(buffer.substr(cursor_value));
+    const auto colon = cursor_value + name_size;
+    if (name_size == 0 || colon == buffer.size() || buffer[colon] != ':') {
+        return std::nullopt;
+    }
+    auto position = colon + 1;
+    const auto value = scan_http1_field_value(buffer, position);
+    if (!value) {
+        return std::nullopt;
+    }
+    const std::string_view name(buffer.data() + cursor_value, name_size);
+    cursor_value = position;
+    return http_header_view{name, *value};
+}
+
+// RFC 9112 §5.2. The next line starts with OWS. Count a space per fold
+// between nonempty pieces, never for outer OWS. Discarded trailers still
+// need syntax validation and a budget charge but no storage.
+[[nodiscard]] inline std::optional<std::size_t> unfold_http1_field_value(std::string_view section, std::size_t& cursor, std::string_view first, std::string* storage) {
+    auto length = first.size();
+    if (storage != nullptr) {
+        storage->append(first);
+    }
+    std::size_t separators = 0;
+    do {
+        const auto piece = scan_http1_field_value(section, cursor);
+        if (!piece) {
+            return std::nullopt;
+        }
+        if (length != 0) {
+            ++separators;
+        }
+        if (!piece->empty()) {
+            if (storage != nullptr) {
+                storage->append(separators, ' ');
+                storage->append(*piece);
+            }
+            length += separators + piece->size();
+            separators = 0;
+        }
+    } while (cursor < section.size() && is_http_ows_char(section[cursor]));
+    return length;
 }
 
 [[nodiscard]] inline std::size_t find_http_header_end(std::string_view buffer, std::size_t search_offset) noexcept {

@@ -1338,6 +1338,24 @@ TEST(Ruvia, http1_parse_caps_header_field_count) {
     }
 }
 
+TEST(Ruvia, http1_parse_binds_late_host_to_absolute_target_at_byte_limit) {
+    std::string wire = "GET http://origin.test/path HTTP/1.1\r\nX-Pad: ";
+    constexpr std::string_view tail = "\r\nHost: proxy.test\r\nX-End: yes\r\n\r\n";
+    const auto padding = ruvia::max_http_header_bytes - wire.size() - tail.size();
+    wire.append(padding, 'p').append(tail).append("NEXT");
+    http1_server_request_parser parser;
+    ASSERT_TRUE(parser.parse(std::string_view(wire).substr(0, ruvia::max_http_header_bytes - 1)).holds<ruvia::decode_need_input>());
+    const auto result = parser.parse(wire);
+    ASSERT_TRUE(result.holds<ruvia::decode_complete>());
+    EXPECT_EQ(std::string_view(wire).substr(result.consumed_bytes()), "NEXT");
+    const auto& request = parser.request();
+    ASSERT_EQ(request.headers().size(), 3U);
+    EXPECT_EQ(request.headers()[0].value(), std::string(padding, 'p'));
+    EXPECT_EQ(request.headers()[1].value(), "origin.test");
+    EXPECT_EQ(request.header("host"), "origin.test");
+    EXPECT_EQ(request.header("x-end"), "yes");
+}
+
 TEST(Ruvia, http1_parse_request_target_reaching_head_cap_is_uri_too_long) {
     // The cap hit inside the request-target is 414, not 431 (RFC 9112 section 3).
     std::string request = "\r\nGET /";

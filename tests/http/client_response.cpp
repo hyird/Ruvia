@@ -22,6 +22,7 @@
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
 
 namespace client_response_tests {
@@ -747,6 +748,29 @@ TEST(Ruvia, http_client_response_unfolds_fields_before_framing_and_owns_values) 
         EXPECT_EQ(headers[1].name(), "X-Trace");
         EXPECT_EQ(headers[1].value(), "one two");
     }
+}
+
+TEST(Ruvia, http_client_response_keeps_mixed_fields_at_the_wire_limit) {
+    std::string wire = "HTTP/1.1 200 OK\r\nX-First: a \t\r\n \t\r\n b\r\nX-Pad: ";
+    const std::string long_piece(512, 'c');
+    const std::string tail = "\r\nX-Next:\r\n " + long_piece + "\r\n\td\r\nX-Empty:\t\r\n \r\nContent-Length: 2,\r\n 2\r\n\r\n";
+    const auto padding = ruvia::max_http_header_bytes - wire.size() - tail.size();
+    wire.append(padding, 'p').append(tail).append("okNEXT");
+
+    const auto result = parse_wire("GET", wire);
+    const auto* parsed = result.get_if<http1_parsed_client_response_head>();
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(std::string_view(wire).substr(result.consumed_bytes()), "okNEXT");
+    EXPECT_EQ(require_known_length(parsed->plan()).content_length(), 2U);
+    wire.assign(wire.size(), 'x');
+    const auto& fields = parsed->head().headers();
+    ASSERT_EQ(fields.size(), 5U);
+    EXPECT_EQ(fields[0].value(), "a  b");
+    EXPECT_EQ(fields[1].value(), std::string(padding, 'p'));
+    EXPECT_EQ(fields[2].value(), long_piece + " d");
+    EXPECT_EQ(fields[3].name(), "X-Empty");
+    EXPECT_TRUE(fields[3].value().empty());
+    EXPECT_EQ(fields[4].value(), "2, 2");
 }
 
 TEST(Ruvia, http_client_response_unfolding_preserves_framing_validation) {

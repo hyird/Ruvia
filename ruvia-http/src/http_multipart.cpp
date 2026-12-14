@@ -326,7 +326,16 @@ struct mime_field final {
         if (!folded()) {
             return http_trim_ows(value_);
         }
-        copy_unfolded_field_lines(value_, first_line_size_, field_line_folding_policy::mime, scratch);
+        // read_mime_field proved every CRLF continues this value. MIME
+        // removes only the CRLF, retaining the following whitespace.
+        scratch.clear();
+        scratch.reserve(value_.size() - 2);
+        std::size_t begin = 0;
+        for (auto end = first_line_size_; end != std::string_view::npos; end = value_.find('\r', begin)) {
+            scratch.append(value_.substr(begin, end - begin));
+            begin = end + 2;
+        }
+        scratch.append(value_.substr(begin));
         return http_trim_ows(scratch);
     }
 };

@@ -8,8 +8,6 @@
 #include <utility>
 #include <variant>
 
-#include <tl/expected.hpp>
-
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
@@ -162,14 +160,6 @@ private:
         trailers,
         complete,
     };
-    enum class delimiter_status : std::uint8_t { incomplete,
-        consumed,
-        invalid };
-
-    [[nodiscard]] http1_chunk_decode_result fail(std::size_t consumed_bytes, http1_chunk_decode_error error) noexcept;
-    [[nodiscard]] static delimiter_status consume_delimiter(std::string_view available, std::size_t& cursor) noexcept;
-    [[nodiscard]] tl::expected<void, http1_chunk_decode_error> publish_trailers(std::string_view trailers);
-    void clear_trailers() noexcept;
 
     protocol_byte_limit body_limit_;
     http1_trailer_obs_fold obs_fold_;

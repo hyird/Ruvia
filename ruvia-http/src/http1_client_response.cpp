@@ -58,13 +58,23 @@ struct http1_client_exchange_state_access final {
 
 namespace {
 
+struct parsed_response_field final {
+    http1_field_slice name_;
+    http1_field_slice value_;
+    bool unfolded_;
+};
+
 struct http1_client_parsed_response_head final {
-    explicit http1_client_parsed_response_head(const http1_client_parsed_status_line& status_line) noexcept;
+    http1_client_parsed_response_head(const http1_client_parsed_status_line& status_line, http_known_method method) noexcept;
+
+    [[nodiscard]] std::optional<http1_client_response_parse_error> parse_fields(std::string_view section, const http1_client_exchange_state& exchange_state);
+    void copy_fields(std::string_view section, http_field_block& headers) const;
 
     http_received_status received_status_;
     // The status the response is processed as (received_status_.status()).
     http_status_code status_code_;
     http_protocol_version protocol_version_;
+    http_response_content_semantics content_semantics_;
     bool saw_transfer_encoding_{false};
     bool all_upgrade_protocols_offered_{true};
     http_connection_options connection_options_;
@@ -72,21 +82,16 @@ struct http1_client_parsed_response_head final {
     http_content_length_state content_length_;
     http_transfer_encoding_state transfer_encoding_;
 
-    http_header_descriptor_storage<http_header_view> headers_;
+    http_header_descriptor_storage<parsed_response_field, http1_inline_field_count> headers_;
+    std::optional<std::string> unfolded_;
     std::size_t total_field_bytes_{0};
 };
 
 using http1_client_status_line_parse_result_type = tl::expected<http1_client_parsed_status_line, http1_client_response_parse_error>;
-using http1_client_response_head_parse_result_type = tl::expected<http1_client_parsed_response_head, http1_client_response_parse_error>;
 using http1_client_response_planning_result_type = tl::expected<http1_client_response_plan, http1_client_response_parse_error>;
 
 // Parse a status line, excluding its CRLF.
 [[nodiscard]] http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept;
-
-// Parse the field lines following a validated status line, each retaining its
-// CRLF but excluding the final empty line. Response obs-fold has already been
-// unfolded.
-[[nodiscard]] http1_client_response_head_parse_result_type parse_http1_client_response_head_fields(const http1_client_parsed_status_line& status_line, std::string_view field_section, const http1_client_exchange_state& exchange_state);
 
 // Decide the response plan a parsed head implies for this request.
 [[nodiscard]] http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing = false);
@@ -235,20 +240,11 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
 
     // Exclude only the final empty line: every field keeps its CRLF, matching
     // the request scanner even when the head contains no fields.
-    auto field_section = buffer.substr(fields_begin, header_bytes - 2 - fields_begin);
-    std::optional<std::string> unfolded_fields;
-    // The status line is not a field: its following whitespace cannot be
-    // folded into the reason phrase. Only normalize within the field block.
-    if (const auto first_fold = detail::find_field_line_fold(field_section); first_fold != std::string_view::npos) {
-        unfolded_fields.emplace();
-        detail::copy_unfolded_field_lines(field_section, first_fold, detail::field_line_folding_policy::http, *unfolded_fields);
-        field_section = *unfolded_fields;
+    const auto field_section = buffer.substr(fields_begin, header_bytes - 2 - fields_begin);
+    detail::http1_client_parsed_response_head parsed_value(status_line, detail::http1_client_exchange_state_access::method(exchange_state_));
+    if (const auto error = parsed_value.parse_fields(field_section, exchange_state_)) {
+        return fail(*error);
     }
-    auto parsed_head = detail::parse_http1_client_response_head_fields(status_line, field_section, exchange_state_);
-    if (!parsed_head) {
-        return fail(parsed_head.error());
-    }
-    const auto& parsed_value = *parsed_head;
 
     auto planning = detail::plan_http1_client_response(exchange_state_, parsed_value, request_content_phase_, interim_faulty_framing_);
     if (!planning) {
@@ -256,19 +252,11 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     }
     auto plan = std::move(*planning);
 
-    // No owning response head is observable until the entire head and framing
-    // plan have validated. Field views borrow the input or unfolded_head until
-    // they are copied below; neither failure nor allocation commits the exchange.
+    // Allocate the owning head only after framing succeeds. An allocation
+    // failure must not advance the exchange, even for an interim response.
     auto head = detail::http_client_response_head_access::make(parsed_value.received_status_, parsed_value.protocol_version_);
     detail::http_client_response_head_access::content_length(head, parsed_value.content_length_.value());
-    const auto parsed_headers = parsed_value.headers_.view();
-    if (!parsed_headers.empty()) {
-        auto& headers = detail::http_client_response_head_access::headers(head);
-        headers.reserve(parsed_headers.size(), parsed_value.total_field_bytes_);
-        for (const auto& header_value : parsed_headers) {
-            headers.append(header_value.name(), header_value.value());
-        }
-    }
+    parsed_value.copy_fields(field_section, detail::http_client_response_head_access::headers(head));
 
     auto result_value = detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(plan), header_bytes);
     if (parsed_value.status_code_.is_informational() && parsed_value.protocol_version_ == http_protocol_version::http10 && parsed_value.saw_transfer_encoding_) {
@@ -374,39 +362,71 @@ http1_client_status_line_parse_result_type parse_http1_client_status_line(std::s
     return http1_client_parsed_status_line{.received_status_ = *parsed_status, .protocol_version_ = version == http1_version_parse_result::http10 ? http_protocol_version::http10 : http_protocol_version::http11};
 }
 
-http1_client_parsed_response_head::http1_client_parsed_response_head(const http1_client_parsed_status_line& status_line) noexcept :
+http1_client_parsed_response_head::http1_client_parsed_response_head(const http1_client_parsed_status_line& status_line, http_known_method method) noexcept :
     received_status_(status_line.received_status_),
     status_code_(status_line.received_status_.status()),
-    protocol_version_(status_line.protocol_version_) {}
+    protocol_version_(status_line.protocol_version_),
+    content_semantics_(classify_http_response_content_semantics(method, status_code_)) {}
 
-http1_client_response_head_parse_result_type parse_http1_client_response_head_fields(const http1_client_parsed_status_line& status_line, std::string_view field_section, const http1_client_exchange_state& exchange_state) {
-    http1_client_parsed_response_head output(status_line);
+void http1_client_parsed_response_head::copy_fields(std::string_view section, http_field_block& headers) const {
+    const auto fields = headers_.view();
+    if (fields.empty()) {
+        return;
+    }
+    // The fresh block cannot alias either source. The validated slices give
+    // both reservations exactly, so no per-field rebasing or growth is needed.
+    headers.reserve(fields.size(), total_field_bytes_);
+    auto& storage = http_field_block_access::storage(headers);
+    auto& entries = http_field_block_access::entries(headers);
+    for (const auto& field : fields) {
+        const auto name = field.name_.bind(section);
+        const auto value = field.value_.bind(field.unfolded_ ? std::string_view(*unfolded_) : section);
+        const auto start = storage.size();
+        storage.append(name).append(value);
+        entries.push_back({start, name.size(), start + name.size(), value.size()});
+    }
+}
 
-    const auto content_semantics = classify_http_response_content_semantics(http1_client_exchange_state_access::method(exchange_state), output.status_code_);
+std::optional<http1_client_response_parse_error> http1_client_parsed_response_head::parse_fields(std::string_view field_section, const http1_client_exchange_state& exchange_state) {
     // RFC 9112 section 6.3 rule 1 ends 1xx, 204, 304 and HEAD responses at the
     // header section whatever framing fields they carry, and rule 1 precedes
     // the rule 5 Content-Length check. A recipient therefore ignores their
     // framing fields, even invalid ones, rather than rejecting a message it can
     // still delimit exactly; HEAD and 304 Content-Length remains a retained
     // field describing the selected representation.
-    const bool framing_fields_apply = content_semantics == http_response_content_semantics::with_content;
-    bool parse_length_metadata = content_semantics == http_response_content_semantics::without_content && output.status_code_ != http_status::no_content && (http1_client_exchange_state_access::method(exchange_state) == http_known_method::head || output.status_code_ == http_status::not_modified);
+    const bool framing_fields_apply = content_semantics_ == http_response_content_semantics::with_content;
+    bool parse_length_metadata = content_semantics_ == http_response_content_semantics::without_content && status_code_ != http_status::no_content && (http1_client_exchange_state_access::method(exchange_state) == http_known_method::head || status_code_ == http_status::not_modified);
 
     std::size_t cursor_value = 0;
     while (cursor_value < field_section.size()) {
         // The field-count rule of http_field_section_budget.
-        if (output.headers_.size() == max_http_header_fields) {
-            return tl::unexpected(http1_client_response_parse_error::header_too_large);
+        if (headers_.size() == max_http_header_fields) {
+            return http1_client_response_parse_error::header_too_large;
         }
         const auto field = scan_http1_field_line(field_section, cursor_value);
         if (!field) {
-            return tl::unexpected(http1_client_response_parse_error::invalid_header);
+            return http1_client_response_parse_error::invalid_header;
         }
         const auto name = field->name();
-        const auto value = field->value();
+        auto value = field->value();
+        auto value_source = field_section;
+        const bool folded = cursor_value < field_section.size() && is_http_ows_char(field_section[cursor_value]);
+        if (folded) {
+            if (!unfolded_) {
+                unfolded_.emplace();
+            }
+            // Earlier values keep offsets, not pointers into growing storage.
+            const auto start = unfolded_->size();
+            const auto size = unfold_http1_field_value(field_section, cursor_value, value, &*unfolded_);
+            if (!size) {
+                return http1_client_response_parse_error::invalid_header;
+            }
+            value_source = *unfolded_;
+            value = value_source.substr(start, *size);
+        }
         const auto kind = classify_http_field(name);
-        output.headers_.append(http_header_view{name, value});
-        output.total_field_bytes_ += name.size() + value.size();
+        headers_.append({http1_field_slice::from(field_section, name), http1_field_slice::from(value_source, value), folded});
+        total_field_bytes_ += name.size() + value.size();
 
         switch (kind) {
             case http_field_kind::content_length:
@@ -414,39 +434,39 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
                 // and HEAD responses end at the first empty line regardless of
                 // framing fields; successful CONNECT becomes a tunnel.
                 if (framing_fields_apply || parse_length_metadata) {
-                    if (const auto error = parse_http1_content_length_field<http1_client_response_parse_error>(value, output.content_length_)) {
+                    if (const auto error = parse_http1_content_length_field<http1_client_response_parse_error>(value, content_length_)) {
                         if (framing_fields_apply) {
-                            return tl::unexpected(*error);
+                            return error;
                         }
                         // 无正文优先级不变；不一致的表示元数据只是不再提供已知长度。
-                        output.content_length_ = {};
+                        content_length_ = {};
                         parse_length_metadata = false;
                     }
                 }
                 break;
             case http_field_kind::connection:
-                if (output.connection_options_.parse_field(value, http_connection_field_role::response_recipient) != http_field_list_parse_status::ok) {
-                    return tl::unexpected(http1_client_response_parse_error::invalid_connection);
+                if (connection_options_.parse_field(value, http_connection_field_role::response_recipient) != http_field_list_parse_status::ok) {
+                    return http1_client_response_parse_error::invalid_connection;
                 }
                 break;
             case http_field_kind::transfer_encoding:
-                output.saw_transfer_encoding_ = true;
+                saw_transfer_encoding_ = true;
                 // Only a response with content is framed by Transfer-Encoding;
                 // successful CONNECT is ignored by client-side rule.
-                if (framing_fields_apply && output.protocol_version_ == http_protocol_version::http11) {
-                    if (const auto error = parse_http1_transfer_encoding_field<http1_client_response_parse_error>(value, output.transfer_encoding_)) {
-                        return tl::unexpected(*error);
+                if (framing_fields_apply && protocol_version_ == http_protocol_version::http11) {
+                    if (const auto error = parse_http1_transfer_encoding_field<http1_client_response_parse_error>(value, transfer_encoding_)) {
+                        return error;
                     }
                 }
                 break;
             case http_field_kind::upgrade:
-                if (output.upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [&exchange_state, &output, check_offered = content_semantics == http_response_content_semantics::protocol_switch](const http_upgrade_protocol& selected) noexcept {
-                    if (check_offered && output.all_upgrade_protocols_offered_ && !request_offers_protocol(exchange_state, selected)) {
-                        output.all_upgrade_protocols_offered_ = false;
+                if (upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [this, &exchange_state](const http_upgrade_protocol& selected) noexcept {
+                    if (content_semantics_ == http_response_content_semantics::protocol_switch && all_upgrade_protocols_offered_ && !request_offers_protocol(exchange_state, selected)) {
+                        all_upgrade_protocols_offered_ = false;
                     }
                     return true;
                 }) != http_field_list_parse_status::ok) {
-                    return tl::unexpected(http1_client_response_parse_error::invalid_upgrade);
+                    return http1_client_response_parse_error::invalid_upgrade;
                 }
                 break;
             default:
@@ -454,14 +474,14 @@ http1_client_response_head_parse_result_type parse_http1_client_response_head_fi
         }
     }
 
-    if (output.transfer_encoding_.unsupported()) {
-        return tl::unexpected(http1_client_response_parse_error::unsupported_transfer_encoding);
+    if (transfer_encoding_.unsupported()) {
+        return http1_client_response_parse_error::unsupported_transfer_encoding;
     }
     // RFC 9112 section 6.1: an HTTP/1.0 message carrying Transfer-Encoding is
     // treated as if its framing were faulty and the connection closes after it.
     // The transfer codings stay unparsed; the plan ignores Transfer-Encoding and
     // falls back to Content-Length or close delimiting.
-    return output;
+    return std::nullopt;
 }
 
 }  // namespace
@@ -554,7 +574,7 @@ struct http1_client_response_plan_access final {
 namespace {
 
 http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase, bool interim_faulty_framing) {
-    const auto content_semantics = classify_http_response_content_semantics(http1_client_exchange_state_access::method(exchange_state), response.status_code_);
+    const auto content_semantics = response.content_semantics_;
 
     if (content_semantics == http_response_content_semantics::protocol_switch) {
         if (response.protocol_version_ != http_protocol_version::http11 || !request_allows_protocol_switch(exchange_state, response, request_content_phase, interim_faulty_framing)) {

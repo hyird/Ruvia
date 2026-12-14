@@ -25,8 +25,10 @@
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_client_request.h"
+#include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_message_body.h"
+#include "ruvia/http1_server_request.h"
 #include "ruvia/http1_server_response.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
@@ -116,6 +118,20 @@ struct allocation_scope final {
         counting = false;
     }
 };
+
+// Fail successive allocations on the same prefix, including those that
+// publish owned fields after the framing decision.
+template <typename parser_type>
+[[nodiscard]] auto retry_http1_head(parser_type& parser, std::string_view wire) {
+    for (std::size_t failure = 0;; ++failure) {
+        try {
+            const allocation_scope scope(failure);
+            return parser.parse(wire);
+        } catch (const std::bad_alloc&) {
+            EXPECT_EQ(parser.state(), ruvia::codec_state::active);
+        }
+    }
+}
 
 // MSVC debug strings allocate an iterator proxy even for an empty string.
 // Measure it outside fault injection: the default constructor is noexcept.
@@ -1440,6 +1456,74 @@ TEST(Ruvia, cookie_jar_releases_storage_when_a_large_value_is_replaced) {
 
     EXPECT_EQ(jar.format_cookie_header("/", true, now), "id=b");
     EXPECT_EQ(replaced, small);
+}
+
+TEST(Ruvia, http1_request_retry_preserves_the_head_boundary_and_plans) {
+    std::string wire = "\r\nPOST /upload HTTP/1.0\r\nConnection: keep-alive\r\n";
+    for (std::size_t i = 0; i < 100; ++i) {
+        wire.append("X-Trace: trace\r\n");
+    }
+    wire.append("Content-Length: 3\r\n\r\nabc");
+    ruvia::http1_server_request_parser parser;
+    ASSERT_TRUE(parser.parse(std::string_view(wire).substr(0, wire.size() - 4)).holds<ruvia::decode_need_input>());
+    const auto result = retry_http1_head(parser, wire);
+    ASSERT_TRUE(result.holds<ruvia::decode_complete>());
+    EXPECT_EQ(std::string_view(wire).substr(result.consumed_bytes()), "abc");
+    EXPECT_EQ(parser.request().path(), "/upload");
+    EXPECT_EQ(parser.request().headers().size(), 102U);
+    EXPECT_EQ(parser.connection_plan().close_policy(), ruvia::http1_close_policy::allow_reuse);
+    ASSERT_EQ(parser.body_plan().framing().kind(), ruvia::http1_framing_kind::known_length);
+    EXPECT_EQ(parser.body_plan().framing().content_length(), 3U);
+}
+
+TEST(Ruvia, http1_interim_response_retry_releases_the_content_gate_once) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate inside noexcept container constructors";
+    }
+    const ruvia::http_request_head_view request{.method_ = "POST", .content_ = ruvia::http_request_content_plan::bytes("x"), .expectation_ = ruvia::http_client_request_expectation::continue_};
+    std::string wire = "HTTP/1.1 100 Continue\r\nX-First: one\r\n two\r\n";
+    for (std::size_t i = 0; i < 100; ++i) {
+        wire.append("X-Trace: trace\r\n");
+    }
+    wire.append("X-Last: a-long-value\r\n continued\r\n\r\n");
+    auto parser = ruvia::test::exchange_parser(ruvia::http_origin_view::https({.host_ = "example.test"}), request);
+    ASSERT_TRUE(parser.parse(std::string_view(wire).substr(0, wire.size() - 1)).holds<ruvia::decode_need_input>());
+    const auto result = retry_http1_head(parser, wire);
+    const auto* interim = result.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(interim, nullptr);
+    EXPECT_EQ(result.consumed_bytes(), wire.size());
+    EXPECT_EQ(interim->head().header("x-first"), "one two");
+    EXPECT_EQ(interim->head().header("x-last"), "a-long-value continued");
+    EXPECT_EQ(interim->plan().request_content_signal(), ruvia::http_client_request_content_signal::continue_);
+    const auto duplicate = parser.parse("HTTP/1.1 100 Continue\r\n\r\n");
+    const auto* second = duplicate.get_if<ruvia::http1_parsed_client_response_head>();
+    ASSERT_NE(second, nullptr);
+    EXPECT_FALSE(second->plan().request_content_signal());
+}
+
+TEST(Ruvia, chunked_decoder_validates_discarded_folds_without_storing_them) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate inside noexcept container constructors";
+    }
+    const std::string prefix = "0\r\nContent-Length: ignored\r\n " + std::string(4096, 'x');
+    for (const bool malformed : {false, true}) {
+        const auto wire = prefix + (malformed ? "\x01\r\n\r\n" : "\r\n\r\n");
+        ruvia::http1_chunked_body_decoder decoder({.obs_fold_ = ruvia::http1_trailer_obs_fold::accept, .trailer_message_ = ruvia::http1_trailer_message::response});
+        const auto result = [&] {
+            allocation_scope scope(0);
+            return decoder.decode(wire);
+        }();
+        if (malformed) {
+            const auto* failure = result.get_if<ruvia::http1_chunk_decode_failure>();
+            ASSERT_NE(failure, nullptr);
+            EXPECT_EQ(failure->error(), ruvia::http1_chunk_decode_error::invalid_framing);
+        } else {
+            const auto* complete = result.get_if<ruvia::http1_chunk_decode_complete>();
+            ASSERT_NE(complete, nullptr);
+            EXPECT_TRUE(complete->trailers().empty());
+            EXPECT_EQ(result.consumed_bytes(), wire.size());
+        }
+    }
 }
 
 TEST(Ruvia, chunked_decoder_retries_trailers_from_the_same_input_after_allocation_failure) {
