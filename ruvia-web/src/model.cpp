@@ -325,8 +325,8 @@ bool json_index_stack<entry_type>::publish(std::uint32_t count, std::vector<entr
     if (budget && !reserve_json_entries(entries, count, *budget)) {
         return false;
     }
-    // Each non-root node contributes at most one member and one offset.
-    // Both tables are therefore bounded by the last checked node index.
+    // Each offset names one child; a wide object's extra base word fits
+    // within the same 32-bit wire bound as its member names and separators.
     begin = static_cast<std::uint32_t>(entries.size());
     const auto spilled = (std::min)(overflow_.size(), static_cast<std::size_t>(count));
     const auto local = count - spilled;
@@ -364,13 +364,7 @@ namespace {
     return out;
 }
 
-[[nodiscard]] bool link_array_child(json_index_node& node, std::uint32_t child, json_index_stack<std::uint32_t>& children, json_parse_budget* budget) {
-    if (node.child_count_ == 0) {
-        node.child_begin_ = child;
-        node.child_count_ = 1;
-        return true;
-    }
-    const auto offset = child - node.child_begin_;
+[[nodiscard]] bool link_array_child(json_index_node& node, std::uint32_t offset, json_index_stack<std::uint32_t>& children, json_parse_budget* budget) {
     // Preorder makes a sequence of equal-sized subtrees directly addressable.
     // A wider or irregular stride materializes the prefix exactly once.
     if (node.child_count_ == 1 && std::in_range<std::uint8_t>(offset)) {
@@ -393,6 +387,15 @@ namespace {
     return true;
 }
 
+// Keep the sort and pointer lookup in unsigned byte order, without calling
+// the full string comparison when the first byte already decides the order.
+[[nodiscard]] std::strong_ordering compare_json_keys(std::string_view left, std::string_view right) noexcept {
+    if (!left.empty() && !right.empty() && left.front() != right.front()) {
+        return static_cast<unsigned char>(left.front()) <=> static_cast<unsigned char>(right.front());
+    }
+    return left <=> right;
+}
+
 [[nodiscard]] bool publish_object(json_document& doc, json_index_node& node, json_index_stack<json_index_member>& members, const char* wire, json_parse_budget* budget) {
     if (!members.publish(node.child_count_, doc.members_, node.child_begin_, budget)) {
         return false;
@@ -405,28 +408,75 @@ namespace {
     const auto key = [wire, decoded = doc.decoded_keys_.data()](const json_index_member& member) noexcept {
         return member.key(wire, decoded);
     };
-    if (std::ranges::is_sorted(fields, {}, key)) {
+    const auto less = [](std::string_view left, std::string_view right) noexcept {
+        return compare_json_keys(left, right) < 0;
+    };
+    if (std::ranges::is_sorted(fields, less, key)) {
         return true;
     }
     auto& offsets = doc.child_offsets_;
+    const auto words = fields.size() + 1;
     if (budget) {
-        if (!reserve_json_entries(offsets, node.child_count_, *budget)) {
+        if (!reserve_json_entries(offsets, words, *budget)) {
             return false;
         }
     } else if (offsets.empty()) {
         // Size the first block once; subsequent blocks grow geometrically.
-        offsets.reserve(node.child_count_);
+        offsets.reserve(words);
     }
+    const auto first = static_cast<std::uint32_t>(offsets.size());
+    offsets.push_back(node.child_begin_);
     node.child_stride_ = 0;
-    node.index_begin_ = static_cast<std::uint32_t>(offsets.size());
+    node.child_begin_ = first;
     for (std::uint32_t i = 0; i < node.child_count_; ++i) {
         offsets.push_back(i);
     }
-    std::ranges::sort(std::span(offsets).last(node.child_count_), [&](std::uint32_t left, std::uint32_t right) noexcept {
-        const auto order = key(fields[left]) <=> key(fields[right]);
-        return order < 0 || (order == 0 && left < right);
+    // Only the lookup permutation is sorted. Equal keys are always reported
+    // as repeated; traversal uses the original member order.
+    std::ranges::sort(std::span(offsets).last(node.child_count_), less, [&](std::uint32_t position) noexcept {
+        return key(fields[position]);
     });
     return true;
+}
+
+// With whitespace already consumed, scalar tokens have no children to
+// stage and their destination cannot move while the token is scanned.
+[[nodiscard]] bool index_scalar(std::string_view& input, json_index_node& node) {
+    const auto before = input.size();
+    switch (input.front()) {
+        case '"': {
+            const auto token = parse_json_string(input);
+            if (!token) {
+                return false;
+            }
+            node.kind_ = json_node_kind::string;
+            node.escaped_ = token->encoding() == json_string_encoding::escaped;
+            break;
+        }
+        case 't':
+        case 'f':
+            node.kind_ = json_node_kind::boolean;
+            if (!consume_json_literal(input, input.front() == 't' ? "true" : "false")) {
+                return false;
+            }
+            break;
+        case 'n':
+            if (!consume_json_literal(input, "null")) {
+                return false;
+            }
+            break;
+        default: {
+            const auto number = scan_json_number_token(input);
+            if (number.length_ == 0) {
+                return false;
+            }
+            node.kind_ = json_node_kind::number;
+            node.nonzero_significand_ = number.nonzero_significand_;
+            input.remove_prefix(number.length_);
+            break;
+        }
+    }
+    return to_u32_checked(before - input.size(), node.length_);
 }
 
 class json_index_builder final {
@@ -434,6 +484,55 @@ public:
     json_index_builder(json_document& doc, json_parse_budget& budget) :
         doc_(doc),
         budget_(budget) {}
+    json_index_builder(const json_index_builder&) = delete;
+    json_index_builder& operator=(const json_index_builder&) = delete;
+
+    [[nodiscard]] bool build(std::string_view& input, std::size_t depth) {
+        if (!index_container(input, depth, 0)) {
+            return false;
+        }
+        if (doc_.nodes_.empty()) {
+            if (!budget_.consume_bytes(nodes_.size_bytes())) {
+                return false;
+            }
+            doc_.nodes_.assign(nodes_.begin(), nodes_.end());
+        }
+        return true;
+    }
+
+private:
+    // Small documents need one exact allocation. Larger documents spill
+    // once and continue directly in the final, geometrically grown table.
+    [[nodiscard]] bool append_node() {
+        if (nodes_.size() < prefix_.size()) {
+            nodes_ = std::span(prefix_).first(nodes_.size() + 1);
+            return true;
+        }
+        auto& table = doc_.nodes_;
+        if (table.size() == table.capacity()) {
+            if (!reserve_json_entries(table, table.empty() ? 2 * prefix_.size() : 1, budget_)) {
+                return false;
+            }
+            if (table.empty()) {
+                table.assign(prefix_.begin(), prefix_.end());
+            }
+        }
+        table.emplace_back();
+        nodes_ = table;
+        return true;
+    }
+
+    [[nodiscard]] bool index_container(std::string_view& input, std::size_t depth, std::uint32_t index) {
+        const auto before = input.size();
+        const bool object = input.front() == '{';
+        if (!(object ? index_object(input, depth, index) : index_array(input, depth, index))) {
+            return false;
+        }
+        // Recursion can relocate the node table.
+        auto& node = nodes_[index];
+        node.kind_ = object ? json_node_kind::object : json_node_kind::array;
+        return to_u32_checked(before - input.size(), node.length_);
+    }
 
     // The caller has already skipped whitespace before this value.
     [[nodiscard]] std::optional<std::uint32_t> index_node(std::string_view& input, std::size_t depth) {
@@ -442,75 +541,27 @@ public:
         }
         std::uint32_t index = 0;
         std::uint32_t offset = 0;
-        if (!to_u32_checked(doc_.nodes_.size(), index) || !to_u32_checked(static_cast<std::size_t>(input.data() - doc_.base_ptr_), offset) ||
-            !reserve_json_entries(doc_.nodes_, 1, budget_)) {
+        if (!to_u32_checked(nodes_.size(), index) || !to_u32_checked(static_cast<std::size_t>(input.data() - doc_.base_ptr_), offset) || !append_node()) {
             return std::nullopt;
         }
-        const auto before = input.size();
-        doc_.nodes_.emplace_back();
-        auto kind = json_node_kind::null;
-        bool escaped = false;
-        bool nonzero_significand = false;
-        bool consumed = false;
-        switch (input.front()) {
-            case '{':
-                kind = json_node_kind::object;
-                consumed = index_object(input, depth, index);
-                break;
-            case '[':
-                kind = json_node_kind::array;
-                consumed = index_array(input, depth, index);
-                break;
-            case '"':
-                kind = json_node_kind::string;
-                if (const auto str_tok = parse_json_string(input)) {
-                    consumed = true;
-                    escaped = str_tok->encoding() == json_string_encoding::escaped;
-                }
-                break;
-            case 't':
-                kind = json_node_kind::boolean;
-                consumed = consume_json_literal(input, "true");
-                break;
-            case 'f':
-                kind = json_node_kind::boolean;
-                consumed = consume_json_literal(input, "false");
-                break;
-            case 'n':
-                consumed = consume_json_literal(input, "null");
-                break;
-            default:
-                kind = json_node_kind::number;
-                if (const auto num_tok = scan_json_number_token(input); num_tok.length_ != 0) {
-                    input.remove_prefix(num_tok.length_);
-                    consumed = true;
-                    nonzero_significand = num_tok.nonzero_significand_;
-                }
-                break;
-        }
-        // Recursion can relocate the node table.
-        auto& node = doc_.nodes_[index];
-        if (!consumed || !to_u32_checked(before - input.size(), node.length_)) {
+        nodes_[index].offset_ = offset;
+        const bool container = input.front() == '{' || input.front() == '[';
+        if (!(container ? index_container(input, depth, index) : index_scalar(input, nodes_[index]))) {
             return std::nullopt;
         }
-        node.offset_ = offset;
-        node.kind_ = kind;
-        node.escaped_ = escaped;
-        node.nonzero_significand_ = nonzero_significand;
         return index;
     }
 
-private:
     [[nodiscard]] bool index_array(std::string_view& input, std::size_t depth, std::uint32_t index) {
         const bool complete = consume_json_array_elements(input, depth, [&](std::string_view& element) {
             if (!budget_.consume_element()) {
                 return false;
             }
             const auto child = index_node(element, depth + 1);
-            return child && link_array_child(doc_.nodes_[index], *child, children_, &budget_);
+            return child && link_array_child(nodes_[index], *child - index - 1, children_, &budget_);
         });
-        auto& node = doc_.nodes_[index];
-        return complete && (node.child_stride_ != 0 || children_.publish(node.child_count_, doc_.child_offsets_, node.index_begin_, &budget_));
+        auto& node = nodes_[index];
+        return complete && (node.child_stride_ != 0 || children_.publish(node.child_count_, doc_.child_offsets_, node.child_begin_, &budget_));
     }
 
     [[nodiscard]] std::optional<json_string_token> parse_key(std::string_view& input) {
@@ -525,6 +576,7 @@ private:
     }
 
     [[nodiscard]] bool index_object(std::string_view& input, std::size_t depth, std::uint32_t index) {
+        std::uint32_t count = 0;
         const bool complete = consume_json_members(input, depth, [&](const json_string_token& key, std::string_view& value) {
             json_index_member member;
             member.key_escaped_ = key.encoding() == json_string_encoding::escaped;
@@ -543,16 +595,23 @@ private:
                 return false;
             }
             member.value_node_ = *child;
-            ++doc_.nodes_[index].child_count_;
+            ++count;
             return members_.push(member, &budget_);
         }, [this](std::string_view& key_input) {
             return parse_key(key_input);
         });
-        return complete && publish_object(doc_, doc_.nodes_[index], members_, doc_.base_ptr_, &budget_);
+        if (!complete) {
+            return false;
+        }
+        auto& node = nodes_[index];
+        node.child_count_ = count;
+        return publish_object(doc_, node, members_, doc_.base_ptr_, &budget_);
     }
 
     json_document& doc_;
     json_parse_budget& budget_;
+    std::array<json_index_node, json_document::small_object_limit> prefix_;
+    std::span<json_index_node> nodes_{prefix_.data(), 1};
     json_index_stack<json_index_member> members_;
     json_index_stack<std::uint32_t> children_;
     std::optional<std::string> decoded_key_;
@@ -621,10 +680,10 @@ struct json_subtree_index final {
         }
         for (const auto& node : nodes_) {
             if (node.kind_ == json_node_kind::object) {
-                members_.include(node.child_begin_, node.child_count_);
+                members_.include(source.member_begin(node), node.child_count_);
             }
             if (node.child_stride_ == 0) {
-                offsets_.include(node.index_begin_, node.child_count_);
+                offsets_.include(node.child_begin_, node.child_count_ + static_cast<std::uint32_t>(node.kind_ == json_node_kind::object));
             }
         }
         for (const auto& member : std::span(source.members_).subspan(members_.first_, members_.count_)) {
@@ -680,11 +739,12 @@ struct json_subtree_index final {
         const auto old_offset = nodes_.front().offset_;
         for (auto& node : std::span(target.nodes_).subspan(node_base)) {
             node.offset_ = node.offset_ - old_offset + wire_offset;
-            if (node.child_count_ != 0) {
-                node.child_begin_ = node.kind_ == json_node_kind::array ? node.child_begin_ - root_ + node_base : node.child_begin_ - members_.first_ + member_base;
-            }
             if (node.child_stride_ == 0) {
-                node.index_begin_ = node.index_begin_ - offsets_.first_ + offset_base;
+                node.child_begin_ = node.child_begin_ - offsets_.first_ + offset_base;
+            }
+            if (node.kind_ == json_node_kind::object && node.child_count_ != 0) {
+                auto& first = node.child_stride_ == 0 ? target.child_offsets_[node.child_begin_] : node.child_begin_;
+                first = first - members_.first_ + member_base;
             }
         }
         for (auto& member : std::span(target.members_).subspan(member_base)) {
@@ -706,7 +766,7 @@ struct json_subtree_index final {
 
 [[nodiscard]] std::strong_ordering compare_pointer_segment_to_key(std::string_view key, std::string_view segment, std::size_t first_escape) noexcept {
     if (first_escape == std::string_view::npos) {
-        return key <=> segment;
+        return compare_json_keys(key, segment);
     }
     std::size_t key_idx = 0;
     std::size_t seg_idx = 0;
@@ -728,14 +788,12 @@ struct json_subtree_index final {
 }
 
 [[nodiscard]] unique_lookup<std::uint32_t> lookup_json_member(const json_document& doc, const json_index_node& node, std::string_view segment, std::size_t first_escape) noexcept {
-    const auto compare = [&](const json_index_member& member) noexcept {
-        return compare_pointer_segment_to_key(doc.member_key(member), segment, first_escape);
-    };
+    const auto fields = doc.object_members(node);
     unique_lookup<std::uint32_t> match;
     if (node.child_count_ <= json_document::small_object_limit) {
-        for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-            const auto& member = doc.members_[node.child_begin_ + i];
-            if (compare(member) == 0) {
+        for (const auto& member : fields) {
+            const auto key = doc.member_key(member);
+            if (first_escape == std::string_view::npos ? key == segment : compare_pointer_segment_to_key(key, segment, first_escape) == 0) {
                 match.add_occurrence(member.value_node_);
                 if (match.status_ == unique_lookup_status::repeated) {
                     return match;
@@ -745,8 +803,11 @@ struct json_subtree_index final {
         return match;
     }
 
+    const auto compare = [&](const json_index_member& member) noexcept {
+        return compare_pointer_segment_to_key(doc.member_key(member), segment, first_escape);
+    };
     const auto member_at = [&](std::uint32_t position) noexcept -> const json_index_member& {
-        return doc.members_[doc.child_index(node, position)];
+        return fields[node.child_stride_ == 0 ? doc.child_offsets_[node.child_begin_ + 1 + position] : position];
     };
     std::uint32_t first = 0;
     auto last = node.child_count_;
@@ -769,17 +830,21 @@ struct json_subtree_index final {
 
 [[nodiscard]] std::shared_ptr<json_document> index_json_document(std::string_view& input, std::size_t depth, std::size_t token_struct_size, bool require_object, json_parse_budget& budget) {
     skip_json_whitespace(input);
-    if (input.empty() || (require_object && input.front() != '{')) {
+    if (depth > max_json_depth || input.empty() || (require_object && input.front() != '{')) {
         return nullptr;
     }
     const auto options = budget.effective_options();
-    if (!budget.consume_bytes(token_struct_size + sizeof(json_document))) {
+    if (!budget.consume_scanned_token() || !budget.consume_bytes(token_struct_size + sizeof(json_document))) {
         return nullptr;
     }
     auto doc = std::make_shared<json_document>();
     doc->options_ = options;
     doc->base_ptr_ = input.data();
-    if (!json_index_builder(*doc, budget).index_node(input, depth)) {
+    if (input.front() == '{' || input.front() == '[') {
+        if (!json_index_builder(*doc, budget).build(input, depth)) {
+            return nullptr;
+        }
+    } else if (!budget.consume_bytes(sizeof(json_index_node)) || !index_scalar(input, doc->nodes_.emplace_back())) {
         return nullptr;
     }
     return doc;
@@ -951,7 +1016,8 @@ void json_indexing_wire_sink::link_child_node(std::uint32_t node_index) {
     if (depth_ == 0) {
         return;
     }
-    auto& parent = doc_->nodes_[open_nodes_[depth_ - 1]];
+    const auto parent_index = open_nodes_[depth_ - 1];
+    auto& parent = doc_->nodes_[parent_index];
     if (pending_member_.active_) {
         pending_member_.active_ = false;
         ++parent.child_count_;
@@ -963,7 +1029,7 @@ void json_indexing_wire_sink::link_child_node(std::uint32_t node_index) {
         };
         (void)members_.push(member, nullptr);
     } else {
-        (void)link_array_child(parent, node_index, children_, nullptr);
+        (void)link_array_child(parent, node_index - parent_index - 1, children_, nullptr);
     }
 }
 
@@ -999,7 +1065,7 @@ void json_indexing_wire_sink::end_array() {
     auto& node = doc_->nodes_[open_nodes_[--depth_]];
     node.length_ = require_u32_index(wire_.size() - node.offset_);
     if (node.child_stride_ == 0) {
-        (void)children_.publish(node.child_count_, doc_->child_offsets_, node.index_begin_, nullptr);
+        (void)children_.publish(node.child_count_, doc_->child_offsets_, node.child_begin_, nullptr);
     }
 }
 
@@ -1222,7 +1288,7 @@ std::optional<std::uint32_t> find_json_document_pointer(const json_document& doc
             if (!index || *index >= node.child_count_) {
                 return std::nullopt;
             }
-            current = doc.child_index(node, static_cast<std::uint32_t>(*index));
+            current = doc.array_element(current, static_cast<std::uint32_t>(*index));
         } else {
             return std::nullopt;
         }

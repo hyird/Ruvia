@@ -300,9 +300,7 @@ private:
         json_parse_states<model_type> states{};
         if (cursor.doc_ != nullptr) {
             const auto& doc = *cursor.doc_;
-            const auto& node = cursor.node();
-            for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-                const auto& member = doc.members_[node.child_begin_ + i];
+            for (const auto& member : doc.object_members(cursor.node())) {
                 if (!visit_indexed_json_field(value, states, doc.member_key(member), cursor.child(member.value_node_), depth, budget, discriminator)) {
                     return false;
                 }
@@ -865,9 +863,7 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
             auto alt = model::model_access::empty<alt_type>();
             model_parse_access::json_parse_states<alt_type> states{};
             const auto& doc = *cursor.doc_;
-            const auto& node = cursor.node();
-            for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-                const auto& member = doc.members_[node.child_begin_ + i];
+            for (const auto& member : doc.object_members(cursor.node())) {
                 if (!model_parse_access::visit_indexed_json_field(alt, states, doc.member_key(member), cursor.child(member.value_node_), depth, budget, name, false)) {
                     return std::nullopt;
                 }
@@ -919,8 +915,8 @@ template <typename variant_type>
     }
 
     const auto skip_all_member_values = [&]() noexcept -> bool {
-        for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-            if (!skip_indexed_json_subtree_with_budget(cursor.child(doc.members_[node.child_begin_ + i].value_node_), budget)) {
+        for (const auto& member : doc.object_members(node)) {
+            if (!skip_indexed_json_subtree_with_budget(cursor.child(member.value_node_), budget)) {
                 return false;
             }
         }

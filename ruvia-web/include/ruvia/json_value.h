@@ -465,13 +465,13 @@ private:
 struct json_index_node final {
     std::uint32_t offset_{0};
     std::uint32_t length_{0};
+    // Direct objects start in members_; direct arrays start after this node.
+    // A zero stride makes child_begin_ an index into child_offsets_ instead.
     std::uint32_t child_begin_{0};
     std::uint32_t child_count_{0};
-    std::uint32_t index_begin_{0};
     json_node_kind kind_{json_node_kind::null};
     bool escaped_{false};
     bool nonzero_significand_{false};
-    // A zero stride selects the relative offset table at index_begin_.
     std::uint8_t child_stride_{1};
 };
 
@@ -497,14 +497,24 @@ struct json_document final {
     std::string decoded_keys_;
     std::vector<json_index_node> nodes_;
     std::vector<json_index_member> members_;
-    // Irregular array positions and permutations of wide object keys share
-    // one table. Relative offsets survive relocation of the whole subtree.
+    // Irregular arrays store relative node offsets. Unsorted wide objects
+    // store the first wire-order member followed by its lookup permutation.
     std::vector<std::uint32_t> child_offsets_;
 
-    [[nodiscard]] std::uint32_t child_index(const json_index_node& node, std::uint32_t position) const noexcept {
-        const auto offset = node.child_stride_ == 0 ? child_offsets_[node.index_begin_ + position] : position * node.child_stride_;
-        return node.child_begin_ + offset;
+    [[nodiscard]] std::uint32_t array_element(std::uint32_t array, std::uint32_t position) const noexcept {
+        const auto& node = nodes_[array];
+        const auto offset = node.child_stride_ == 0 ? child_offsets_[node.child_begin_ + position] : position * node.child_stride_;
+        return array + 1 + offset;
     }
+
+    [[nodiscard]] std::uint32_t member_begin(const json_index_node& node) const noexcept {
+        return node.child_stride_ == 0 ? child_offsets_[node.child_begin_] : node.child_begin_;
+    }
+
+    [[nodiscard]] std::span<const json_index_member> object_members(const json_index_node& node) const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::span(members_).subspan(member_begin(node), node.child_count_);
+    }
+    std::span<const json_index_member> object_members(const json_index_node&) const&& = delete;
 
     [[nodiscard]] std::string_view node_slice(const json_index_node& node) const noexcept {
         return {base_ptr_ + node.offset_, node.length_};
@@ -1123,13 +1133,14 @@ template <typename visitor_type>
         return false;
     }
     const auto doc = doc_;
-    const auto& node = doc->nodes_[node_index_];
+    const auto array = node_index_;
+    const auto& node = doc->nodes_[array];
     if (node.kind_ != kind_type::array) {
         return false;
     }
     auto& visitor_ref = visitor;
     for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-        const auto child_idx = doc->child_index(node, i);
+        const auto child_idx = doc->array_element(array, i);
         const json_value element(doc, child_idx, doc->node_slice(doc->nodes_[child_idx]));
         if (!static_cast<bool>(visitor_ref(element))) {
             return false;
@@ -1270,8 +1281,7 @@ template <typename visitor_type>
         return false;
     }
     auto& visitor_ref = visitor;
-    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-        const auto& member = doc->members_[node.child_begin_ + i];
+    for (const auto& member : doc->object_members(node)) {
         const json_value val(doc, member.value_node_, doc->node_slice(doc->nodes_[member.value_node_]));
         if (!static_cast<bool>(visitor_ref(doc->member_key(member), val))) {
             return false;
@@ -1666,7 +1676,7 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
         if (!budget.consume_bytes(element_bytes)) {
             return std::nullopt;
         }
-        const auto child_idx = doc.child_index(node, i);
+        const auto child_idx = doc.array_element(cursor.node_index_, i);
         const auto child_cursor = cursor.child(child_idx);
         const model::model_path item_path(budget.path(), static_cast<std::size_t>(i));
         const json_parse_budget::path_scope scope(budget, item_path);
@@ -1706,9 +1716,8 @@ template <typename map_type>
         return value;
     }
     const auto& doc = *cursor.doc_;
-    const auto& node = cursor.node();
     bool any_elem_issue = false;
-    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
+    for (const auto& member : doc.object_members(cursor.node())) {
         if (!budget.consume_scanned_token() || !budget.consume_element()) {
             return std::nullopt;
         }
@@ -1716,7 +1725,6 @@ template <typename map_type>
         if (!budget.consume_bytes(entry_bytes)) {
             return std::nullopt;
         }
-        const auto& member = doc.members_[node.child_begin_ + i];
         const std::string_view key = doc.member_key(member);
         const auto child_cursor = cursor.child(member.value_node_);
         const model::model_path entry_path(budget.path(), key);

@@ -745,6 +745,30 @@ TEST(Ruvia, model_json_codec_roundtrips_default_dynamic_objects) {
     EXPECT_EQ(std::string_view(ruvia::to_json(reparsed)), std::string_view(output));
 }
 
+TEST(Ruvia, dynamic_json_rebases_nested_arrays_and_preserves_wire_order_across_model_fields) {
+    const auto token = [] {
+        auto model = ruvia::parse_json<codec_dynamic>(R"({"value":[0,{"before":1},2],"object":{"z":0,"y":1,"x":2,"w":3,"v":4,"u":5,"t":6,"s":7,"\u0061":[0,{"n":42},3]}})").value();
+        return ruvia::json_value(model);
+    }();
+    EXPECT_TRUE(token.visit_pointer("/object/a/2", [](const auto& number) {
+        EXPECT_EQ(number.view(), "3");
+    }));
+    const auto decoded = ruvia::from_json<codec_dynamic>(token);
+    ASSERT_TRUE(decoded);
+    const auto& object = decoded->get<"object">();
+    std::string names;
+    ASSERT_TRUE(object.for_each_field([&](std::string_view name, const ruvia::json_value&) {
+        names.append(name);
+        return true;
+    }));
+    EXPECT_EQ(names, "zyxwvutsa");
+    const auto items = object.get<ruvia::json_value>("a").take_value();
+    ASSERT_TRUE(items);
+    EXPECT_TRUE(items->visit_pointer("/1/n", [](const auto& number) {
+        EXPECT_EQ(number.view(), "42");
+    }));
+}
+
 TEST(Ruvia, model_json_codec_owns_dynamic_tokens_and_preserves_retained_results) {
     {
         codec_dynamic retained;

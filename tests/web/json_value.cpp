@@ -224,7 +224,8 @@ TEST(Ruvia, json_value_budget_covers_indexes_even_when_the_wire_is_borrowed) {
 }
 
 TEST(Ruvia, json_value_iteration_keeps_the_entry_document_when_the_root_is_replaced) {
-    auto array = ruvia::json_value::parse("[1,2]").value();
+    const auto source = ruvia::json_value::parse(R"({"items":[1,2]})").value();
+    auto array = source.get<ruvia::json_value>("items").take_value().value();
     auto other_array = ruvia::json_value::parse("[3,4]").value();
     std::string elements;
     EXPECT_TRUE(array.for_each_element([&](const ruvia::json_value& element) {
@@ -341,7 +342,7 @@ TEST(Ruvia, json_codec_preserves_siblings_across_nested_wide_containers_and_esca
 }
 
 TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_document) {
-    constexpr std::string_view subtree = R"({"z":[],"a":{},"\u0062":[{"a\/b":{"m~n":42}},null],"c":3,"d":4,"e":5,"f":6,"x/y":7,"x\u002fy":8})";
+    constexpr std::string_view subtree = R"({"z":[],"a":{},"\u0062":[{"a\/b":{"m~n":42}},null],"":3,"d":4,"\u00e9/z":5,"f":6,"x/y":7,"x\u002fy":8})";
     ruvia::json_value copy;
     {
         std::string input = R"({"before":[{"\u0061":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9}],"target":)";
@@ -352,6 +353,10 @@ TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_documen
         copy = std::move(*selected).take_owned();
     }
     EXPECT_EQ(copy.view(), subtree);
+    EXPECT_EQ(copy.get<int>("").take_value(), 3);
+    EXPECT_TRUE(copy.visit_pointer("/é~1z", [](const auto& number) {
+        EXPECT_EQ(number.view(), "5");
+    }));
     EXPECT_EQ(copy.get<int>("f").take_value(), 6);
     EXPECT_EQ(copy.get<int>("x/y").status(), ruvia::unique_lookup_status::repeated);
     EXPECT_FALSE(copy.visit_pointer("/x~1y", [](const auto&) {
