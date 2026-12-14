@@ -182,9 +182,7 @@ public:
         for (const auto& order : s.orders_) {
             mark_node(order.expression_);
         }
-        for (const auto& row : s.rows_) {
-            mark_nodes(row);
-        }
+        mark_nodes(s.rows_.nodes());
         for (const auto& assignment : s.assignments_) {
             mark_node(assignment.expression_);
         }
@@ -395,10 +393,8 @@ struct qualified_expression_importer final {
         }
         rewrite_subquery_node(query_storage, visited, body_scope, query_storage.predicate_, subquery_depth + 1);
         rewrite_subquery_node(query_storage, visited, body_scope, query_storage.having_, subquery_depth + 1);
-        for (const auto& row : query_storage.rows_) {
-            for (const auto node : row) {
-                rewrite_subquery_node(query_storage, visited, body_scope, node, subquery_depth + 1);
-            }
+        for (const auto node : query_storage.rows_.nodes()) {
+            rewrite_subquery_node(query_storage, visited, body_scope, node, subquery_depth + 1);
         }
         if (query_storage.source_) {
             rewrite_subquery_source(query_storage, visited, outer_scope, body_scope, *query_storage.source_, subquery_depth);
@@ -1692,6 +1688,11 @@ std::vector<std::size_t> db_query::bind_projections(std::span<const db_selection
     return nodes;
 }
 std::vector<std::size_t> db_query::bind_all(std::span<const db_expr> expressions) {
+    // Only an empty tree rules out expressions reusing this query's nodes.
+    // Each input then contributes at least one node, even for a single bulk INSERT.
+    if (auto& tree = storage().nodes_; tree.empty()) {
+        tree.reserve(expressions.size());
+    }
     std::vector<std::size_t> nodes;
     nodes.reserve(expressions.size());
     for (const auto& expression : expressions) {
@@ -1910,13 +1911,59 @@ void db_query::do_insert_into(std::string_view table_value, std::span<const std:
     s.columns_.swap(staged_columns);
     s.kind_ = db_query_kind::insert;
 }
+std::span<const std::size_t> detail::db_stored_rows::row(std::size_t index) const {
+    if (index >= first_mismatch_) {
+        throw std::invalid_argument("VALUES rows have different widths");
+    }
+    return nodes().subspan(index * width_, width_);
+}
+void detail::db_stored_rows::require_append_count(std::size_t count) const {
+    if (count > nodes_.max_size() - count_) {
+        throw std::length_error("INSERT has too many rows");
+    }
+}
+void detail::db_stored_rows::append(std::vector<std::size_t> nodes, std::size_t count) {
+    const auto width = nodes.size() / count;
+    if (empty()) {
+        nodes_ = std::move(nodes);
+        width_ = width;
+    } else {
+        nodes_.insert(nodes_.end(), nodes.begin(), nodes.end());
+        if (width != width_ && first_mismatch_ == no_db_node) {
+            first_mismatch_ = count_;
+        }
+    }
+    count_ += count;
+}
+std::span<std::size_t> detail::db_stored_rows::append_filled(extension batch) {
+    const auto& [count, width, fill] = batch;
+    if (width > nodes_.max_size() / (count_ + count)) {
+        throw std::length_error("INSERT has too many values");
+    }
+    // Grow once, then widen old rows from the back so the source of each
+    // move remains intact. Only node indices move, never the expressions.
+    nodes_.resize((count_ + count) * width, fill);
+    std::span<std::size_t> cells(nodes_);
+    if (width > width_) {
+        for (auto end = count_; end != 0; --end) {
+            auto row = cells.subspan((end - 1) * width, width);
+            if (end > 1 && width_ != 0) {
+                std::ranges::copy_backward(cells.subspan((end - 1) * width_, width_), row.first(width_).end());
+            }
+            std::ranges::fill(row.subspan(width_), fill);
+        }
+        width_ = width;
+    }
+    count_ += count;
+    return cells.last(count * width);
+}
 void db_query::do_values(std::span<const db_expr> row) {
     auto& s = storage();
     if (s.kind_ != db_query_kind::select && s.kind_ != db_query_kind::values && s.kind_ != db_query_kind::insert) {
         throw std::invalid_argument("VALUES requires an INSERT or a values query");
     }
-    auto values = bind_all(row);
-    s.rows_.push_back(std::move(values));
+    s.rows_.require_append_count(1);
+    s.rows_.append(bind_all(row), 1);
     if (s.kind_ != db_query_kind::insert) {
         s.kind_ = db_query_kind::values;
     }
@@ -1929,17 +1976,14 @@ void db_query::do_insert_rows(std::span<const std::string_view> columns, std::sp
     if (row_count == 0 || (columns.empty() ? !values.empty() : values.size() / columns.size() != row_count || values.size() % columns.size() != 0)) {
         throw std::invalid_argument("INSERT batch dimensions differ");
     }
-    if (row_count > s.rows_.max_size() - s.rows_.size()) {
-        throw std::length_error("INSERT has too many rows");
+    s.rows_.require_append_count(row_count);
+    if (!s.rows_.matches(s.columns_.size())) {
+        throw std::invalid_argument("existing INSERT rows do not match their named columns");
     }
-    for (const auto& row : s.rows_) {
-        if (row.size() != s.columns_.size()) {
-            throw std::invalid_argument("existing INSERT rows do not match their named columns");
-        }
-    }
-    const auto nodes = bind_all(values);
+    auto nodes = bind_all(values);
     detail::node_index_map positions(columns.size());
     std::vector<std::string> new_columns;
+    bool ordered = true;
     for (std::size_t index = 0; index < columns.size(); ++index) {
         detail::require_name(columns[index]);
         for (std::size_t earlier = 0; earlier < index; ++earlier) {
@@ -1957,36 +2001,26 @@ void db_query::do_insert_rows(std::span<const std::string_view> columns, std::sp
             positions[index] = new_columns.size();
             new_columns.emplace_back(columns[index]);
         }
+        ordered = ordered && positions[index] == index;
     }
     const auto width = new_columns.empty() ? s.columns_.size() : new_columns.size();
     if (width == 0 && (row_count != 1 || !s.rows_.empty())) {
         throw std::invalid_argument("bulk default-only inserts require at least one explicit column");
     }
     const bool needs_default = width > columns.size() || (!s.rows_.empty() && width > s.columns_.size());
-    const auto default_node = needs_default ? default_value().node_ : no_db_node;
-    std::vector<std::vector<std::size_t>> rows;
-    rows.reserve(row_count);
-    for (std::size_t row_index = 0; row_index < row_count; ++row_index) {
-        auto& row = rows.emplace_back();
-        row.assign(width, default_node);
-        for (std::size_t column = 0; column < columns.size(); ++column) {
-            row[positions[column]] = nodes[row_index * columns.size() + column];
+    if (ordered && !needs_default) {
+        s.rows_.append(std::move(nodes), row_count);
+    } else {
+        const auto default_node = needs_default ? default_value().node_ : no_db_node;
+        auto rows = s.rows_.append_filled({.count_ = row_count, .width_ = width, .default_node_ = default_node});
+        for (std::size_t row = 0; row < row_count; ++row) {
+            for (std::size_t column = 0; column < columns.size(); ++column) {
+                rows[row * width + positions[column]] = nodes[row * columns.size() + column];
+            }
         }
     }
-    // Capacity changes are not visible query semantics. Complete every possible
-    // allocation before extending old rows or publishing any new row.
-    detail::reserve_append(s.rows_, row_count);
     if (!new_columns.empty()) {
-        for (auto& row : s.rows_) {
-            row.reserve(width);
-        }
-        for (auto& row : s.rows_) {
-            row.resize(width, default_node);
-        }
         s.columns_.swap(new_columns);
-    }
-    for (auto& row : rows) {
-        s.rows_.push_back(std::move(row));
     }
 }
 void db_query::do_insert_from(const db_query& query) {

@@ -230,6 +230,45 @@ struct db_stored_lock final {
     std::vector<std::string> tables_;
 };
 
+// VALUES is rectangular except that positional rows may disagree in width.
+// Keep the first mismatch so compilation still fails at that row, after
+// checking the preceding expressions. An empty row still counts as a row.
+class db_stored_rows final {
+public:
+    [[nodiscard]] bool empty() const noexcept {
+        return count_ == 0;
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return count_;
+    }
+    [[nodiscard]] std::size_t width() const noexcept {
+        return width_;
+    }
+    [[nodiscard]] bool matches(std::size_t width) const noexcept {
+        return empty() || (width_ == width && first_mismatch_ == no_db_node);
+    }
+    // Node and row views borrow this storage until its next append.
+    [[nodiscard]] std::span<const std::size_t> nodes() const noexcept {
+        return nodes_;
+    }
+    [[nodiscard]] std::span<const std::size_t> row(std::size_t index) const;
+    void require_append_count(std::size_t count) const;
+    void append(std::vector<std::size_t> nodes, std::size_t count);
+    struct extension final {
+        std::size_t count_;
+        std::size_t width_;
+        std::size_t default_node_;
+    };
+    // Populate the mapped columns without throwing before publishing the layout.
+    [[nodiscard]] std::span<std::size_t> append_filled(extension batch);
+
+private:
+    std::vector<std::size_t> nodes_;
+    std::size_t count_{0};
+    std::size_t width_{0};
+    std::size_t first_mismatch_{no_db_node};
+};
+
 class db_query_storage final {
 public:
     db_query_storage() = default;
@@ -249,7 +288,7 @@ public:
     std::vector<std::size_t> returning_;
     std::optional<db_query_source> source_{};
     std::vector<db_stored_join> joins_;
-    std::vector<std::vector<std::size_t>> rows_;
+    db_stored_rows rows_;
     std::vector<db_stored_assignment> assignments_;
     std::size_t insert_query_{no_db_node};
     std::size_t predicate_{no_db_node};

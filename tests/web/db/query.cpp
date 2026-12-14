@@ -1315,6 +1315,17 @@ TEST(Ruvia, db_query_insert_target_cannot_reinterpret_rows_and_rejected_batches_
     query.insert_rows(columns, values, 1);
     const auto committed = query.compile(db_driver::postgresql, db_parameter_mode::literal);
     EXPECT_EQ(committed.sql(), "INSERT INTO \"pairs\" (\"a\", \"b\") VALUES (11, DEFAULT), (DEFAULT, 22)");
+
+    // Widen several rows at once, with an input order different from the
+    // target order and a value shared across the new rows.
+    const auto shared = db_expr::value(33).expression(query);
+    const std::array<std::string_view, 2> extra_columns{"c", "a"};
+    const std::array extra_values{db_expr(shared), db_expr::value(44), db_expr(shared), db_expr::value(55)};
+    query.insert_rows(extra_columns, extra_values, 2);
+    const auto widened = query.clone().compile(db_driver::postgresql);
+    EXPECT_EQ(widened.sql(), "INSERT INTO \"pairs\" (\"a\", \"b\", \"c\") VALUES ($1, DEFAULT, DEFAULT), (DEFAULT, $2, DEFAULT), ($3, DEFAULT, $4), ($5, DEFAULT, $4)");
+    const auto literal = query.compile(db_driver::mariadb, db_parameter_mode::literal);
+    EXPECT_EQ(literal.sql(), "INSERT INTO `pairs` (`a`, `b`, `c`) VALUES (11, DEFAULT, DEFAULT), (DEFAULT, 22, DEFAULT), (44, DEFAULT, 33), (55, DEFAULT, 33)");
 }
 
 TEST(Ruvia, db_query_reuses_postgresql_parameters_for_grouped_expressions) {

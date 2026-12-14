@@ -1834,22 +1834,19 @@ private:
         }
     }
     void rows(const db_query_storage& s, std::size_t depth) {
-        if (s.rows_.empty() || s.rows_.front().empty()) {
+        if (s.rows_.width() == 0) {
             throw std::invalid_argument("VALUES requires nonempty rows");
         }
-        const auto width = s.rows_.front().size();
-        if (!s.columns_.empty() && width != s.columns_.size()) {
+        if (!s.columns_.empty() && s.rows_.width() != s.columns_.size()) {
             throw std::invalid_argument("INSERT column and row widths differ");
         }
         output_.sql_ += "VALUES ";
-        separated(s.rows_, [&](const auto& row) {
-            if (row.size() != width) {
-                throw std::invalid_argument("VALUES rows have different widths");
-            }
-            output_.sql_ += '(';
+        for (std::size_t index = 0; index < s.rows_.size(); ++index) {
+            const auto row = s.rows_.row(index);
+            output_.sql_ += index == 0 ? "(" : ", (";
             expressions(s, row, depth + 1);
             output_.sql_ += ')';
-        });
+        }
     }
     void body(const db_query_storage& s, std::size_t depth) {
         switch (s.kind_) {
@@ -1898,7 +1895,7 @@ private:
                         throw std::invalid_argument("INSERT cannot have both VALUES and SELECT");
                     }
                     query(nested(s, s.insert_query_), depth + 1);
-                } else if (s.rows_.empty() || (s.columns_.empty() && s.rows_.size() == 1 && s.rows_.front().empty())) {
+                } else if (s.rows_.empty() || (s.columns_.empty() && s.rows_.size() == 1 && s.rows_.width() == 0)) {
                     if (!s.columns_.empty()) {
                         throw std::invalid_argument("INSERT column list requires input rows");
                     }
