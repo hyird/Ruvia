@@ -51,42 +51,6 @@ namespace {
     return std::get<borrowed_text>(wire).view();
 }
 
-template <typename container_type>
-void release_redis_source_storage(container_type& source) noexcept {
-    container_type empty(source.get_allocator());
-    source.swap(empty);
-}
-
-void gather_redis_pipeline(std::string& write_buffer, std::vector<redis_owned_command>& source, redis_batch_mode mode) {
-    if (mode == redis_batch_mode::pipeline && source.size() == 1) {
-        redis_pool::prepare_write_buffer(write_buffer, source.front());
-        release_redis_source_storage(source);
-        return;
-    }
-
-    constexpr std::string_view exec_command = "*1\r\n$4\r\nEXEC\r\n";
-    std::size_t serialized_bytes = mode == redis_batch_mode::transaction ? exec_command.size() : 0U;
-    for (const auto& command : source) {
-        const auto wire = command.view();
-        if (wire.empty()) {
-            throw std::invalid_argument("redis command must not be empty");
-        }
-        if (wire.size() > (std::numeric_limits<std::size_t>::max)() - serialized_bytes) {
-            throw std::length_error("redis RESP request is too large");
-        }
-        serialized_bytes += wire.size();
-    }
-    write_buffer.clear();
-    write_buffer.reserve(serialized_bytes);
-    for (const auto& command : source) {
-        write_buffer.append(command.view());
-    }
-    if (mode == redis_batch_mode::transaction) {
-        write_buffer.append(exec_command);
-    }
-    release_redis_source_storage(source);
-}
-
 struct yield_worker_turn final {
     const worker_ref& worker_;
 
@@ -447,7 +411,7 @@ redis_request_wire redis_pool::wire_for_send(redis_owned_command& source) noexce
 redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
     std::string out;
     append_resp_command(out, source);
-    release_redis_source_storage(source);
+    std::vector<std::string>{}.swap(source);
     return out;
 }
 
@@ -1092,6 +1056,49 @@ task<void> run_redis_watched_session_direct(redis_watched_session& session, redi
     return session.execute_direct(std::move(command), sink);
 }
 
+task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline) {
+    auto& connection = *connections_[slot];
+    // Prepare the complete body before entering MULTI. Redis would execute
+    // the commands outside a transaction if MULTI were rejected.
+    const auto count = commands.size();
+    auto body = std::move(connection.write_buffer());
+    commands.drain_to(body, "*1\r\n$4\r\nEXEC\r\n");
+    connection.write_buffer().assign("*1\r\n$5\r\nMULTI\r\n");
+    co_await connection.write_request(deadline);
+    {
+        auto reply = co_await connection.read_reply(deadline);
+        slots_.throw_if_aborted(slot);
+        if (reply.is_error()) {
+            co_return transaction_reply{0, std::move(reply)};
+        }
+        if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
+            throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
+        }
+    }
+
+    connection.write_buffer() = std::move(body);
+    co_await connection.write_request(deadline);
+    // Keep only the first queue error, but drain through EXEC before the
+    // caller can report it and return this connection to the pool.
+    std::optional<transaction_reply> first_error;
+    for (std::size_t index = 1;; ++index) {
+        auto reply = connection.try_read_buffered_reply();
+        if (!reply) {
+            reply.emplace(co_await connection.read_reply(deadline));
+        }
+        slots_.throw_if_aborted(slot);
+        if (index > count) {
+            if (first_error) {
+                co_return std::move(*first_error);
+            }
+            co_return transaction_reply{index, std::move(*reply)};
+        }
+        if (!first_error && reply->is_error()) {
+            first_error.emplace(transaction_reply{index, std::move(*reply)});
+        }
+    }
+}
+
 task<bool> redis_pool::execute_watched_transaction(
     redis_owned_command watch_command,
     function_ref<task<void>(redis_watched_transaction&)> callback,
@@ -1148,7 +1155,7 @@ task<bool> redis_pool::execute_watched_transaction(
             watch_active = true;
         }
 
-        std::vector<redis_owned_command> queued;
+        redis_batch_wire queued;
         {
             redis_watched_session session(slot, connection, deadline_value, slots_);
             redis_watched_transaction tx(session);
@@ -1159,7 +1166,7 @@ task<bool> redis_pool::execute_watched_transaction(
                     connection_tainted = true;
                     throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
                 }
-                queued = tx.queue_.take_commands();
+                queued = std::exchange(tx.queue_.commands_, {});
             } catch (...) {
                 callback_failure = std::current_exception();
             }
@@ -1171,7 +1178,8 @@ task<bool> redis_pool::execute_watched_transaction(
             }
         }
 
-        if (queued.empty()) {
+        const auto queued_count = queued.size();
+        if (queued_count == 0) {
             connection_tainted = true;
             connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
             co_await connection.write_request(deadline_value);
@@ -1190,74 +1198,23 @@ task<bool> redis_pool::execute_watched_transaction(
             connection_tainted = false;
             committed = true;
         } else {
-            {
-                connection_tainted = true;
-                connection.write_buffer().assign("*1\r\n$5\r\nMULTI\r\n");
-                co_await connection.write_request(deadline_value);
-                auto multi_reply = connection.try_read_buffered_reply();
-                if (!multi_reply) {
-                    multi_reply.emplace(co_await connection.read_reply(deadline_value));
-                }
-                slots_.throw_if_aborted(slot);
-                connection_tainted = false;
-                if (multi_reply->is_error()) {
-                    throw redis_error(backend_error_code::command_failed, multi_reply->error());
-                }
-                if (!multi_reply->is_string() || !http_ascii_equals_ignore_case(multi_reply->string(), "OK")) {
-                    connection_tainted = true;
-                    throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
-                }
+            connection_tainted = true;
+            const auto reply = co_await execute_transaction(slot, queued, deadline_value);
+            connection_tainted = false;
+            // A rejected MULTI leaves WATCH active; EXEC always clears it.
+            watch_active = reply.index_ == 0;
+            if (!watch_active && reply.index_ <= queued_count) {
+                throw_if_redis_transaction_reply_error(reply.value_, reply.index_ - 1);
             }
-
-            const std::size_t queued_count = queued.size();
-            gather_redis_pipeline(connection.write_buffer(), queued, redis_batch_mode::transaction);
-            std::optional<std::size_t> queued_error_idx;
-            std::string queued_error_msg;
-            std::optional<redis_value> exec_reply;
-            {
-                connection_tainted = true;
-                co_await connection.write_request(deadline_value);
-                for (std::size_t idx = 0; idx < queued_count; ++idx) {
-                    auto queued_reply = connection.try_read_buffered_reply();
-                    if (!queued_reply) {
-                        queued_reply.emplace(co_await connection.read_reply(deadline_value));
-                    }
-                    slots_.throw_if_aborted(slot);
-                    if (queued_reply->is_error() && !queued_error_idx.has_value()) {
-                        queued_error_idx = idx;
-                        queued_error_msg.assign(queued_reply->error());
-                    }
-                }
-                exec_reply = connection.try_read_buffered_reply();
-                if (!exec_reply) {
-                    exec_reply.emplace(co_await connection.read_reply(deadline_value));
-                }
-                slots_.throw_if_aborted(slot);
-                connection_tainted = false;
-                watch_active = false;
-            }
-
-            if (queued_error_idx.has_value()) {
-                std::array<char, max_decimal_size> index_digits;
-                const auto index_text = format_decimal(index_digits, *queued_error_idx);
-                std::string message;
-                message.reserve(26 + index_text.size() + queued_error_msg.size());
-                message.append("redis transaction reply ");
-                message.append(index_text);
-                message.append(": ");
-                message.append(queued_error_msg);
-                throw redis_error(backend_error_code::command_failed, message);
-            }
-
-            if (exec_reply->is_null()) {
+            if (reply.value_.is_null()) {
                 committed = false;
-            } else if (exec_reply->is_error()) {
-                throw redis_error(backend_error_code::command_failed, exec_reply->error());
-            } else if (!exec_reply->is_array()) {
+            } else if (reply.value_.is_error()) {
+                throw redis_error(backend_error_code::command_failed, reply.value_.error());
+            } else if (!reply.value_.is_array()) {
                 connection_tainted = true;
                 throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
             } else {
-                const auto exec_items = exec_reply->array();
+                const auto exec_items = reply.value_.array();
                 for (std::size_t idx = 0; idx < exec_items.size(); ++idx) {
                     throw_if_redis_transaction_reply_error(exec_items[idx], idx);
                 }
@@ -1319,12 +1276,10 @@ task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target 
     return execute_exclusive_wire(std::move(wire), target, deadline, reply_timeout, std::move(stop));
 }
 
-task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
+task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const auto reply_count = commands.size() + (mode == redis_batch_mode::transaction ? 2U : 0U);
-    std::vector<redis_value> result;
-    if (reply_count == 0) {
-        co_return result;
+    if (mode == redis_batch_mode::pipeline && commands.size() == 0) {
+        co_return std::vector<redis_value>{};
     }
 
     const operation_deadline operation_timeout_value(options.timeout_);
@@ -1334,6 +1289,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
     const exclusive_lease lease(*this, slot);
     slot_pool_type::cancellation_guard cancellation(slots_, slot, options.stop_token_);
     auto& connection = *connections_[slot];
+    transaction_reply reply{};
     try {
         slots_.throw_if_aborted(slot);
         if (!connection.reusable_idle()) {
@@ -1342,42 +1298,33 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(std::vector<redis_ow
         slots_.throw_if_aborted(slot);
 
         const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
-        result.reserve(reply_count);
-        if (mode == redis_batch_mode::transaction) {
-            // Redis executes commands normally if MULTI is rejected (for
-            // example by an ACL). Do not send the body until MULTI succeeds.
-            auto& write_buffer = connection.write_buffer();
-            write_buffer.assign("*1\r\n$5\r\nMULTI\r\n");
+        if (mode == redis_batch_mode::pipeline) {
+            std::vector<redis_value> result;
+            const auto count = commands.size();
+            result.reserve(count);
+            commands.drain_to(connection.write_buffer());
             co_await connection.write_request(deadline_value);
-            auto reply = co_await connection.read_reply(deadline_value);
-            slots_.throw_if_aborted(slot);
-            const bool rejected = reply.is_error();
-            if (!rejected && (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK"))) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
+            while (result.size() < count) {
+                if (auto buffered = connection.try_read_buffered_reply()) {
+                    result.emplace_back(std::move(*buffered));
+                } else {
+                    result.emplace_back(co_await connection.read_reply(deadline_value));
+                }
+                slots_.throw_if_aborted(slot);
             }
-            result.emplace_back(std::move(reply));
-            if (rejected) {
-                co_return result;
-            }
+            co_return result;
         }
-
-        gather_redis_pipeline(connection.write_buffer(), commands, mode);
-
-        co_await connection.write_request(deadline_value);
-        while (result.size() < reply_count) {
-            if (auto buffered = connection.try_read_buffered_reply()) {
-                result.emplace_back(std::move(*buffered));
-            } else {
-                result.emplace_back(co_await connection.read_reply(deadline_value));
-            }
-            slots_.throw_if_aborted(slot);
-        }
-        co_return result;
+        reply = co_await execute_transaction(slot, commands, deadline_value);
     } catch (...) {
         cancellation.finish();
         connection.close();
         throw;
     }
+    throw_if_redis_transaction_reply_error(reply.value_, reply.index_);
+    if (!reply.value_.is_array()) {
+        throw redis_error(backend_error_code::command_failed, "unexpected redis transaction reply");
+    }
+    co_return std::move(reply.value_).take_array();
 }
 
 namespace {

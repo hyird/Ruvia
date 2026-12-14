@@ -82,24 +82,68 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
     co_return reply;
 }
 
-namespace {
-
-task<std::vector<redis_value>> execute_redis_transaction(request_io_metrics* io_metrics, redis_command_payload payload) {
-    scoped_request_io_timer timer(io_metrics, "redis");
-    const linked_operation_options linked(payload.options_, payload.request_stop_);
-    auto replies = co_await payload.pool_.get().execute_pipeline(std::move(payload.commands_), linked.options(), nullptr, redis_batch_mode::transaction);
-    if (replies.empty()) {
-        throw redis_error(backend_error_code::protocol_error, "redis transaction returned no replies");
+void redis_batch_wire::append(redis_owned_command&& command) {
+    if (!heap_tail_ && command.inline_size_ != 0) {
+        tail_.append(command.view());
+    } else {
+        // Allocate the next chunk before moving the previous one: a failed
+        // enqueue must leave all earlier commands and their decoders intact.
+        auto next = command.inline_size_ == 0 ? std::move(command.wire_) : std::string(command.view());
+        if (!tail_.empty()) {
+            prefix_.push_back(std::move(tail_));
+        }
+        tail_ = std::move(next);
+        heap_tail_ = command.inline_size_ == 0;
     }
-    for (std::size_t i = 0; i < replies.size(); ++i) {
-        throw_if_redis_transaction_reply_error(replies[i], i);
-    }
-    auto& exec_reply = replies.back();
-    if (!exec_reply.is_array()) {
-        throw redis_error(backend_error_code::command_failed, "unexpected redis transaction reply");
-    }
-    co_return std::move(exec_reply).take_array();
+    ++count_;
 }
+
+void redis_batch_wire::drain_to(std::string& output, std::string_view suffix) {
+    if (prefix_.empty() && suffix.size() <= tail_.capacity() - tail_.size()) {
+        output = std::move(tail_);
+    } else {
+        auto size = tail_.size();
+        add_resp_serialized_size(size, suffix.size());
+        for (const auto& chunk : prefix_) {
+            add_resp_serialized_size(size, chunk.size());
+        }
+        output.clear();
+        output.reserve(size);
+        for (const auto& chunk : prefix_) {
+            output.append(chunk);
+        }
+        output.append(tail_);
+    }
+    output.append(suffix);
+    *this = {};
+}
+
+void redis_batch_decoders::push_back(const redis_batch_decoder_entry& entry) {
+    if (repeated_ == 0) {
+        first_ = entry;
+        repeated_ = 1;
+    } else if (rest_.empty() && entry == first_) {
+        ++repeated_;
+    } else {
+        rest_.push_back(entry);
+    }
+}
+
+void redis_batch_decoders::pop_back() noexcept {
+    if (rest_.empty()) {
+        --repeated_;
+    } else {
+        rest_.pop_back();
+    }
+}
+
+bool redis_batch_decoders::accepts(const void* result_type_key) const noexcept {
+    return repeated_ == 0 || (first_.result_type_key_ == result_type_key && std::ranges::all_of(rest_, [result_type_key](const auto& entry) {
+        return entry.result_type_key_ == result_type_key;
+    }));
+}
+
+namespace {
 
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
     return http_ascii_equals_ignore_case(value, token);
@@ -572,7 +616,6 @@ redis_batch<mode>::redis_batch(detail::redis_pool& pool, operation_options optio
     pool_(&pool),
     options_(std::move(options)),
     request_stop_(std::move(request_stop)),
-    commands_(),
     io_metrics_(io_metrics),
     registration_(scope, *this) {}
 
@@ -581,7 +624,7 @@ redis_batch<mode>::redis_batch(redis_batch&& other) noexcept :
     pool_(std::exchange(other.pool_, nullptr)),
     options_(std::move(other.options_)),
     request_stop_(std::move(other.request_stop_)),
-    commands_(std::move(other.commands_)),
+    wire_(std::move(other.wire_)),
     decoders_(std::move(other.decoders_)),
     io_metrics_(other.io_metrics_),
     registration_(std::move(other.registration_), *this) {}
@@ -595,10 +638,12 @@ void redis_batch<mode>::require_ready() const {
 }
 
 template <redis_batch_mode mode>
-detail::redis_command_payload redis_batch<mode>::consume() {
-    require_ready();
-    auto& pool = *std::exchange(pool_, nullptr);
-    return {pool, std::move(options_), std::move(request_stop_), std::move(commands_)};
+task<std::vector<redis_value>> redis_batch<mode>::consume() {
+    const auto options = std::move(options_);
+    const auto request_stop = std::move(request_stop_);
+    return start_linked_operation(options, request_stop, [pool = std::exchange(pool_, nullptr), batch = std::move(wire_), io_metrics = io_metrics_](const operation_options& linked) mutable {
+        return pool->execute_pipeline(std::move(batch), linked, io_metrics, mode);
+    });
 }
 
 template <redis_batch_mode mode>
@@ -607,10 +652,8 @@ void redis_batch<mode>::expire_capability() noexcept {
     options_ = {};
     request_stop_ = {};
     io_metrics_ = nullptr;
-    std::vector<detail::redis_owned_command> empty;
-    commands_.swap(empty);
-    std::vector<detail::redis_batch_decoder_entry> empty_decoders;
-    decoders_.swap(empty_decoders);
+    wire_ = {};
+    decoders_ = {};
 }
 
 template <redis_batch_mode mode>
@@ -625,33 +668,23 @@ redis_batch<mode>& redis_batch<mode>::command(std::span<const std::string_view> 
 }
 
 template <redis_batch_mode mode>
-redis_batch<mode>& redis_batch<mode>::append_owned(detail::redis_owned_command command, detail::redis_batch_decoder_entry decoder) {
-    commands_.push_back(std::move(command));
+redis_batch<mode>& redis_batch<mode>::append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder) {
+    decoders_.push_back(decoder);
     try {
-        decoders_.push_back(decoder);
+        wire_.append(std::move(command));
     } catch (...) {
-        commands_.pop_back();
+        decoders_.pop_back();
         throw;
     }
     return *this;
 }
 
 template <redis_batch_mode mode>
-task<std::vector<redis_value>> redis_batch<mode>::execute_raw(detail::redis_command_payload&& payload_value) const {
-    if constexpr (mode == redis_batch_mode::pipeline) {
-        return start_linked_operation(payload_value.options_, payload_value.request_stop_, [pool = &payload_value.pool_.get(), commands = std::move(payload_value.commands_), io_metrics = io_metrics_](const operation_options& options) mutable {
-            return pool->execute_pipeline(std::move(commands), options, io_metrics, redis_batch_mode::pipeline);
-        });
-    } else {
-        return detail::execute_redis_transaction(io_metrics_, std::move(payload_value));
-    }
-}
-
-template <redis_batch_mode mode>
 task<std::vector<redis_value>> redis_batch<mode>::exec() && {
-    auto payload_value = consume();
-    std::vector<detail::redis_batch_decoder_entry>().swap(decoders_);
-    return registration_.attach(execute_raw(std::move(payload_value)));
+    require_ready();
+    auto batch = consume();
+    decoders_ = {};
+    return registration_.attach(std::move(batch));
 }
 
 template class redis_batch<redis_batch_mode::pipeline>;
@@ -665,9 +698,8 @@ auto redis_command_set<surface_type>::raw(command_surface& self, detail::redis_o
         auto& session = self.require_session();
         return detail::watched_session_scope(session).attach(detail::run_redis_watched_session_raw(session, std::move(command)));
     } else if constexpr (std::same_as<surface_type, redis_transaction_queue>) {
-        return self.template issue<redis_value>(std::move(command), +[](redis_value&& value) {
-            return std::move(value);
-        });
+        self.require_ready();
+        return self.append_owned(std::move(command));
     } else {
         self.require_ready();
         return self.append_owned(std::move(command), {.result_type_key_ = type_key<redis_value>()});
@@ -1110,7 +1142,11 @@ void redis_transaction_queue::require_ready() const {
 redis_transaction_queue& redis_transaction_queue::command(std::span<const std::string_view> args) & {
     require_ready();
     (void)detail::admit_redis_pooled_command(args, detail::redis_command_context::transaction);
-    commands_.push_back(detail::make_owned_redis_command(args));
+    return append_owned(detail::make_owned_redis_command(args));
+}
+
+redis_transaction_queue& redis_transaction_queue::append_owned(detail::redis_owned_command&& command) {
+    commands_.append(std::move(command));
     return *this;
 }
 

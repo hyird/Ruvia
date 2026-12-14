@@ -1494,6 +1494,73 @@ TEST(Ruvia, redis_hash_arithmetic_tracks_one_binary_field_across_transaction_rep
     });
 }
 
+TEST(Ruvia, redis_pipeline_decodes_each_set_with_its_own_options_across_binary_payloads) {
+    using namespace ruvia;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor();
+        const auto key = test::isolated_name("ruvia:pipeline:set-options");
+        const std::string first(1024, '\0');
+        const std::string second(1024, 'b');
+        auto batch = redis.pipeline();
+        batch.set(key, "seed").set(key, first);
+        batch.set(key, second, {.previous_value_ = redis_set_previous_value_policy::return_});
+        batch.set(key, "skipped", {.condition_ = redis_set_condition::if_absent, .previous_value_ = redis_set_previous_value_policy::return_});
+        const auto results = co_await std::move(batch).exec_each<redis_set_result>();
+        EXPECT_EQ(co_await redis.get_del(key), second);
+        [&results, &first, &second] {
+            ASSERT_EQ(results.size(), 4U);
+            EXPECT_TRUE(results[0].applied());
+            EXPECT_TRUE(results[1].applied());
+            EXPECT_TRUE(results[2].applied());
+            EXPECT_EQ(results[2].previous(), first);
+            EXPECT_FALSE(results[3].applied());
+            EXPECT_EQ(results[3].previous(), second);
+        }();
+    });
+}
+
+std::string_view redis_connections_received(std::string_view stats) {
+    constexpr std::string_view field = "\r\ntotal_connections_received:";
+    const auto label = stats.find(field);
+    if (label == std::string_view::npos) {
+        return {};
+    }
+    const auto value = label + field.size();
+    return stats.substr(value, stats.find('\r', value) - value);
+}
+
+TEST(Ruvia, redis_transaction_drains_queue_errors_before_reusing_the_connection_for_watch) {
+    using namespace ruvia;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor();
+        const auto key = test::isolated_name("ruvia:transaction:queue-error");
+        const auto stats_before = co_await redis.info("stats");
+        try {
+            // Both raw commands have the wrong arity. The first error must
+            // win over the later queue error and EXECABORT.
+            (void)co_await redis.multi().set(key, "uncommitted").command("GET").command("SET").get(key).exec();
+            ADD_FAILURE() << "expected a queue error";
+        } catch (const redis_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            EXPECT_NE(std::string_view(error.what()).find("reply 2:"), std::string_view::npos);
+        }
+
+        const auto committed = co_await redis.in_watched_transaction(key, [&key](redis_watched_transaction& tx) -> task<void> {
+            EXPECT_EQ(co_await tx.get(key), std::nullopt);
+            auto& queue = tx.queue();
+            queue.set(key, std::string(64 * 1024, 'x'));
+            EXPECT_THROW(queue.command("MULTI"), std::invalid_argument);
+            queue.command("APPEND", key, std::string_view("\0end", 4));
+            EXPECT_EQ(queue.size(), 2U);
+        });
+        EXPECT_TRUE(committed);
+        EXPECT_EQ(co_await redis.get_del(key), std::string(64 * 1024, 'x') + std::string("\0end", 4));
+        const auto stats_after = co_await redis.info("stats");
+        EXPECT_FALSE(redis_connections_received(stats_before).empty());
+        EXPECT_EQ(redis_connections_received(stats_after), redis_connections_received(stats_before));
+    });
+}
+
 TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
     with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {
         using optional_string = std::optional<std::string>;
@@ -1525,18 +1592,9 @@ TEST(Ruvia, redis_transaction_commits_typed_nil_slots_after_a_peer_write) {
 
         // The live fixture uses an isolated server with two one-connection
         // pools, so a reconnect would advance this server-side counter.
-        const auto connections_received = [](std::string_view stats) {
-            constexpr std::string_view field = "\r\ntotal_connections_received:";
-            const auto label = stats.find(field);
-            if (label == std::string_view::npos) {
-                return std::string_view{};
-            }
-            const auto value = label + field.size();
-            return stats.substr(value, stats.find('\r', value) - value);
-        };
         const auto stats_after = co_await peer.info("stats");
-        EXPECT_FALSE(connections_received(stats_before).empty());
-        EXPECT_EQ(connections_received(stats_after), connections_received(stats_before));
+        EXPECT_FALSE(redis_connections_received(stats_before).empty());
+        EXPECT_EQ(redis_connections_received(stats_after), redis_connections_received(stats_before));
     });
 }
 

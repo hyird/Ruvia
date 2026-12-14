@@ -959,12 +959,23 @@ struct redis_encoded_script_call final {
 [[nodiscard]] redis_owned_command make_redis_integer_command(std::string_view command, std::string_view key, std::int64_t value);
 [[nodiscard]] redis_owned_command make_redis_range_command(std::string_view command, std::string_view key, std::int64_t start, std::int64_t stop, bool with_scores = false);
 [[nodiscard]] redis_owned_command make_redis_zadd_command(std::string_view key, double score, std::string_view member);
-struct redis_command_payload final {
-    std::reference_wrapper<redis_pool> pool_;
-    operation_options options_;
-    // The caller request's cancellation, linked with options_ at execution.
-    stop_token request_stop_;
-    std::vector<redis_owned_command> commands_;
+
+// Adjacent inline commands share a chunk. A heap-backed command keeps its
+// allocation until the complete request size is known.
+class redis_batch_wire final {
+public:
+    void append(redis_owned_command&& command);
+    void drain_to(std::string& output, std::string_view suffix = "");
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return count_;
+    }
+
+private:
+    std::string tail_;
+    std::vector<std::string> prefix_;
+    std::size_t count_{0};
+    bool heap_tail_{false};
 };
 
 struct redis_direct_container final {
@@ -1704,6 +1715,30 @@ struct redis_batch_decoder_entry final {
     const void* result_type_key_{nullptr};
     void (*raw_fn_)(){nullptr};
     void (*invoke_)(void (*raw_fn)(), redis_value&&, void*){nullptr};
+
+    friend bool operator==(const redis_batch_decoder_entry&, const redis_batch_decoder_entry&) noexcept = default;
+};
+
+// A homogeneous batch needs just one decoder. After the first change, store
+// entries by position: two SET options can have the same type but different decoders.
+class redis_batch_decoders final {
+public:
+    void push_back(const redis_batch_decoder_entry& entry);
+    void pop_back() noexcept;
+    [[nodiscard]] bool accepts(const void* result_type_key) const noexcept;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return repeated_ + rest_.size();
+    }
+    [[nodiscard]] const redis_batch_decoder_entry& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
+        return index < repeated_ ? first_ : rest_[index - repeated_];
+    }
+    const redis_batch_decoder_entry& operator[](std::size_t) const&& = delete;
+
+private:
+    redis_batch_decoder_entry first_;
+    std::size_t repeated_{0};
+    std::vector<redis_batch_decoder_entry> rest_;
 };
 
 template <typename requested_type>
@@ -1719,7 +1754,7 @@ template <typename requested_type>
 }
 
 template <typename... results_type>
-[[nodiscard]] task<std::tuple<redis_batch_slot_t<results_type>...>> map_redis_batch_tuple(task<std::vector<redis_value>> batch_task, std::vector<redis_batch_decoder_entry> decoders) {
+[[nodiscard]] task<std::tuple<redis_batch_slot_t<results_type>...>> map_redis_batch_tuple(task<std::vector<redis_value>> batch_task, redis_batch_decoders decoders) {
     auto replies = co_await std::move(batch_task);
     if (replies.size() != sizeof...(results_type)) {
         throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
@@ -1732,7 +1767,7 @@ template <typename... results_type>
 }
 
 template <typename result_type>
-[[nodiscard]] task<std::vector<redis_batch_slot_t<result_type>>> map_redis_batch_vector(task<std::vector<redis_value>> batch_task, std::vector<redis_batch_decoder_entry> decoders) {
+[[nodiscard]] task<std::vector<redis_batch_slot_t<result_type>>> map_redis_batch_vector(task<std::vector<redis_value>> batch_task, redis_batch_decoders decoders) {
     using slot_type = redis_batch_slot_t<result_type>;
     auto replies = co_await std::move(batch_task);
     if (replies.size() != decoders.size()) {
@@ -1797,7 +1832,7 @@ public:
     template <typename... results_type>
     [[nodiscard]] task<std::tuple<redis_batch_slot_t<results_type>...>> exec_as() && {
         require_ready();
-        if (commands_.size() != sizeof...(results_type)) {
+        if (decoders_.size() != sizeof...(results_type)) {
             throw std::invalid_argument("redis batch command count does not match exec_as arity");
         }
         bool matched = true;
@@ -1807,9 +1842,8 @@ public:
         if (!matched) {
             throw std::invalid_argument("redis batch command result type does not match exec_as");
         }
-        auto payload_value = consume();
-        auto decoders = std::move(decoders_);
-        return registration_.attach(detail::map_redis_batch_tuple<results_type...>(execute_raw(std::move(payload_value)), std::move(decoders)));
+        auto batch = consume();
+        return registration_.attach(detail::map_redis_batch_tuple<results_type...>(std::move(batch), std::move(decoders_)));
     }
 
     // Executes a homogeneous batch and decodes every reply as `result_type`
@@ -1824,15 +1858,12 @@ public:
         } else {
             require_ready();
             if constexpr (!std::is_same_v<slot_type, redis_value>) {
-                for (const auto& entry : decoders_) {
-                    if (entry.result_type_key_ != type_key<slot_type>()) {
-                        throw std::invalid_argument("redis batch command result type does not match exec_each");
-                    }
+                if (!decoders_.accepts(type_key<slot_type>())) {
+                    throw std::invalid_argument("redis batch command result type does not match exec_each");
                 }
             }
-            auto payload_value = consume();
-            auto decoders = std::move(decoders_);
-            return registration_.attach(detail::map_redis_batch_vector<result_type>(execute_raw(std::move(payload_value)), std::move(decoders)));
+            auto batch = consume();
+            return registration_.attach(detail::map_redis_batch_vector<result_type>(std::move(batch), std::move(decoders_)));
         }
     }
 
@@ -1844,9 +1875,8 @@ private:
     // `request_stop` is the caller request's cancellation, empty outside one.
     redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics) noexcept;
     void require_ready() const;
-    [[nodiscard]] detail::redis_command_payload consume();
-    [[nodiscard]] task<std::vector<redis_value>> execute_raw(detail::redis_command_payload&& payload) const;
-    redis_batch& append_owned(detail::redis_owned_command command, detail::redis_batch_decoder_entry decoder);
+    [[nodiscard]] task<std::vector<redis_value>> consume();
+    redis_batch& append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder);
 
     template <typename result_type, typename decoder_type>
     redis_batch& issue(detail::redis_owned_command&& command, decoder_type decoder) {
@@ -1876,8 +1906,8 @@ private:
     detail::redis_pool* pool_;
     operation_options options_;
     stop_token request_stop_;
-    std::vector<detail::redis_owned_command> commands_;
-    std::vector<detail::redis_batch_decoder_entry> decoders_;
+    detail::redis_batch_wire wire_;
+    detail::redis_batch_decoders decoders_;
     request_io_metrics* io_metrics_;
     ::ruvia::capability_registration<&redis_batch::expire_capability> registration_;
 };
@@ -1910,7 +1940,7 @@ public:
     redis_transaction_queue&& command(args_type&&...) && = delete;
 
     [[nodiscard]] bool empty() const noexcept {
-        return commands_.empty();
+        return commands_.size() == 0;
     }
     [[nodiscard]] std::size_t size() const noexcept {
         return commands_.size();
@@ -1927,18 +1957,15 @@ private:
         active_ = false;
     }
 
+    redis_transaction_queue& append_owned(detail::redis_owned_command&& command);
+
     template <typename result_type, typename decoder_type>
     redis_transaction_queue& issue(detail::redis_owned_command&& command, decoder_type) {
         require_ready();
-        commands_.push_back(std::move(command));
-        return *this;
+        return append_owned(std::move(command));
     }
 
-    [[nodiscard]] std::vector<detail::redis_owned_command> take_commands() noexcept {
-        return std::exchange(commands_, {});
-    }
-
-    std::vector<detail::redis_owned_command> commands_;
+    detail::redis_batch_wire commands_;
     bool active_{true};
 };
 

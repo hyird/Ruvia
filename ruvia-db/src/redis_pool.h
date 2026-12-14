@@ -229,7 +229,7 @@ public:
     task<void> execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
     task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics);
     task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watched_transaction&)> callback, operation_options options, request_io_metrics* io_metrics);
-    task<std::vector<redis_value>> execute_pipeline(std::vector<redis_owned_command> commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
+    task<std::vector<redis_value>> execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
     void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
@@ -271,6 +271,13 @@ private:
 
     friend class redis_watched_session;
 
+    // First error or the EXEC result. Wire positions: MULTI = 0,
+    // queued commands = 1..N, EXEC = N + 1.
+    struct transaction_reply final {
+        std::size_t index_;
+        redis_value value_;
+    };
+    task<transaction_reply> execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline);
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value);
 
