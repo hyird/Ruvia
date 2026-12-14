@@ -478,8 +478,10 @@ struct json_index_node final {
 struct json_index_member final {
     std::uint32_t key_offset_{0};
     std::uint32_t key_length_{0};
-    std::uint32_t value_node_{0};
-    bool key_escaped_{false};
+    // A JSON tree of n nodes needs at least 2n-1 wire bytes (values and
+    // separators). A 32-bit token length leaves one bit in every node index.
+    std::uint32_t value_node_ : 31 {0};
+    std::uint32_t key_escaped_ : 1 {0};
 
     [[nodiscard]] std::string_view key(const char* wire, const char* decoded) const noexcept {
         return {(key_escaped_ ? decoded : wire) + key_offset_, key_length_};
@@ -488,6 +490,7 @@ struct json_index_member final {
 
 struct json_document final {
     static constexpr std::uint32_t small_object_limit = 8;
+    static constexpr std::size_t max_nodes = std::size_t{1} << 31;
 
     std::string storage_;
     // Index offsets start at the first token, even if a borrowed view includes outer whitespace.

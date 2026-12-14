@@ -306,14 +306,25 @@ bool json_parse_budget::skip_value(std::string_view& input, std::size_t depth) n
 
 template <typename entry_type>
 bool json_index_stack<entry_type>::push(entry_type entry, json_parse_budget* budget) {
-    if (inline_size_ < inline_.size()) {
-        inline_[inline_size_++] = entry;
-    } else {
-        if (budget && !reserve_json_entries(overflow_, 1, *budget)) {
+    if (overflow_.size() == overflow_.capacity()) {
+        if (overflow_.empty() && inline_size_ < inline_.size()) {
+            inline_[inline_size_++] = entry;
+            return true;
+        }
+        if (budget && !reserve_json_entries(overflow_, inline_size_ + 1, *budget)) {
             return false;
         }
-        overflow_.push_back(entry);
+        // Spill the whole stack once. A complete block can then become the
+        // document's first allocation, without copying it again at publish.
+        if (inline_size_ != 0) {
+            if (!budget) {
+                overflow_.reserve(inline_size_ + 1);
+            }
+            overflow_.assign(inline_.begin(), inline_.end());
+            inline_size_ = 0;
+        }
     }
+    overflow_.push_back(entry);
     return true;
 }
 
@@ -322,20 +333,20 @@ bool json_index_stack<entry_type>::publish(std::uint32_t count, std::vector<entr
     if (count == 0) {
         return true;
     }
+    // Never transfer unfinished ancestors, or charge transferred storage twice.
+    begin = static_cast<std::uint32_t>(entries.size());
+    if (entries.empty() && overflow_.size() == count) {
+        entries.swap(overflow_);
+        return true;
+    }
     if (budget && !reserve_json_entries(entries, count, *budget)) {
         return false;
     }
-    // Each offset names one child; a wide object's extra base word fits
-    // within the same 32-bit wire bound as its member names and separators.
-    begin = static_cast<std::uint32_t>(entries.size());
-    const auto spilled = (std::min)(overflow_.size(), static_cast<std::size_t>(count));
-    const auto local = count - spilled;
-    if (local != 0) {
-        entries.insert(entries.end(), inline_.data() + (inline_size_ - local), inline_.data() + inline_size_);
-        inline_size_ -= local;
-    }
-    if (spilled != 0) {
-        const auto first = overflow_.size() - spilled;
+    if (overflow_.empty()) {
+        entries.insert(entries.end(), inline_.data() + (inline_size_ - count), inline_.data() + inline_size_);
+        inline_size_ -= count;
+    } else {
+        const auto first = overflow_.size() - count;
         entries.insert(entries.end(), overflow_.data() + first, overflow_.data() + overflow_.size());
         overflow_.resize(first);
     }
@@ -534,22 +545,22 @@ private:
         return to_u32_checked(before - input.size(), node.length_);
     }
 
-    // The caller has already skipped whitespace before this value.
-    [[nodiscard]] std::optional<std::uint32_t> index_node(std::string_view& input, std::size_t depth) {
+    // The caller has skipped whitespace. Preorder puts the child at the
+    // current end even when its descendants relocate the table.
+    [[nodiscard]] bool index_node(std::string_view& input, std::size_t depth) {
         if (depth > max_json_depth || input.empty() || !budget_.consume_scanned_token()) {
-            return std::nullopt;
+            return false;
         }
-        std::uint32_t index = 0;
         std::uint32_t offset = 0;
-        if (!to_u32_checked(nodes_.size(), index) || !to_u32_checked(static_cast<std::size_t>(input.data() - doc_.base_ptr_), offset) || !append_node()) {
-            return std::nullopt;
+        if (nodes_.size() >= json_document::max_nodes || !to_u32_checked(static_cast<std::size_t>(input.data() - doc_.base_ptr_), offset) || !append_node()) {
+            return false;
         }
-        nodes_[index].offset_ = offset;
-        const bool container = input.front() == '{' || input.front() == '[';
-        if (!(container ? index_container(input, depth, index) : index_scalar(input, nodes_[index]))) {
-            return std::nullopt;
+        auto& node = nodes_.back();
+        node.offset_ = offset;
+        if (input.front() == '{' || input.front() == '[') {
+            return index_container(input, depth, static_cast<std::uint32_t>(nodes_.size() - 1));
         }
-        return index;
+        return index_scalar(input, node);
     }
 
     [[nodiscard]] bool index_array(std::string_view& input, std::size_t depth, std::uint32_t index) {
@@ -557,8 +568,8 @@ private:
             if (!budget_.consume_element()) {
                 return false;
             }
-            const auto child = index_node(element, depth + 1);
-            return child && link_array_child(nodes_[index], *child - index - 1, children_, &budget_);
+            const auto child = nodes_.size();
+            return index_node(element, depth + 1) && link_array_child(nodes_[index], static_cast<std::uint32_t>(child) - index - 1, children_, &budget_);
         });
         auto& node = nodes_[index];
         return complete && (node.child_stride_ != 0 || children_.publish(node.child_count_, doc_.child_offsets_, node.child_begin_, &budget_));
@@ -590,11 +601,11 @@ private:
                 return false;
             }
             skip_json_whitespace(value);
-            const auto child = index_node(value, depth + 1);
-            if (!child) {
+            const auto child = nodes_.size();
+            if (!index_node(value, depth + 1)) {
                 return false;
             }
-            member.value_node_ = *child;
+            member.value_node_ = static_cast<std::uint32_t>(child);
             ++count;
             return members_.push(member, &budget_);
         }, [this](std::string_view& key_input) {
@@ -1002,10 +1013,10 @@ std::size_t json_indexing_wire_sink::prepare_value_slot() {
 }
 
 std::uint32_t json_indexing_wire_sink::allocate_node(std::size_t offset, json_node_kind kind) {
-    if (depth_ > max_json_depth) {
+    if (depth_ > max_json_depth || doc_->nodes_.size() >= json_document::max_nodes) {
         throw_json_index_limit();
     }
-    const std::uint32_t node_index = require_u32_index(doc_->nodes_.size());
+    const auto node_index = static_cast<std::uint32_t>(doc_->nodes_.size());
     const std::uint32_t offset_u32 = require_u32_index(offset);
     doc_->nodes_.push_back({.offset_ = offset_u32, .kind_ = kind});
     link_child_node(node_index);
@@ -1231,13 +1242,12 @@ void json_indexing_wire_sink::append_indexed_token(std::string_view raw_view, co
 
     const json_subtree_index subtree(*source_doc, source_node_index);
     subtree.check_depth(depth_);
-    const auto node_base = require_u32_index(doc_->nodes_.size());
     const auto wire_offset = require_u32_index(new_root_offset);
     constexpr auto limit = (std::numeric_limits<std::uint32_t>::max)();
-    if (subtree.nodes_.size() > limit - node_base || root.length_ > limit - wire_offset || subtree.keys_.count_ > limit - require_u32_index(doc_->decoded_keys_.size())) {
+    if (subtree.nodes_.size() > json_document::max_nodes - doc_->nodes_.size() || root.length_ > limit - wire_offset || subtree.keys_.count_ > limit - require_u32_index(doc_->decoded_keys_.size())) {
         throw_json_index_limit();
     }
-    link_child_node(node_base);
+    link_child_node(static_cast<std::uint32_t>(doc_->nodes_.size()));
     subtree.append_to(*doc_, wire_offset);
 }
 

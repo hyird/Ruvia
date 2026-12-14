@@ -341,6 +341,25 @@ TEST(Ruvia, json_codec_preserves_siblings_across_nested_wide_containers_and_esca
     }));
 }
 
+TEST(Ruvia, json_value_keeps_parent_keys_and_array_positions_across_nested_wide_siblings) {
+    const auto root = ruvia::json_value::parse(
+        R"({"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"long-parent-key\u002fpart\tend":[0,[1],2,3,4,5,6,7,8,{"long-child-key\u002fpart\tend":9,"j":10,"k":11,"l":12,"m":13,"n":14,"o":15,"p":16,"q":17},[0,[1],2,3,4,5,6,7,8,9],11],"t\u0061il":12})");
+    ASSERT_TRUE(root);
+    const auto items = root->get<ruvia::json_value>("long-parent-key/part\tend").take_value();
+    ASSERT_TRUE(items);
+    const auto copy = items->clone();
+    EXPECT_TRUE(copy.visit_pointer("/9/long-child-key~1part\tend", [](const auto& value) {
+        EXPECT_EQ(value.view(), "9");
+    }));
+    EXPECT_TRUE(copy.visit_pointer("/10/9", [](const auto& value) {
+        EXPECT_EQ(value.view(), "9");
+    }));
+    EXPECT_TRUE(copy.visit_pointer("/11", [](const auto& value) {
+        EXPECT_EQ(value.view(), "11");
+    }));
+    EXPECT_EQ(root->get<int>("tail").take_value(), 12);
+}
+
 TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_document) {
     constexpr std::string_view subtree = R"({"z":[],"a":{},"\u0062":[{"a\/b":{"m~n":42}},null],"":3,"d":4,"\u00e9/z":5,"f":6,"x/y":7,"x\u002fy":8})";
     ruvia::json_value copy;
