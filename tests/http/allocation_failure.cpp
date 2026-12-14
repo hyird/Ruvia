@@ -679,6 +679,30 @@ TEST(Ruvia, cache_control_removed_max_age_does_not_allocate_output_storage) {
     EXPECT_TRUE(fields.empty());
 }
 
+TEST(Ruvia, cache_ttl_rewrite_preserves_expiry_and_all_lines_on_allocation_failure) {
+    constexpr std::string_view expires = "Wed, 21 Oct 2015 07:28:00 GMT";
+    ruvia::http_response response;
+    response.header("Cache-Control", "public");
+    response.header("Expires", expires);
+    response.header("Cache-Control", "s-maxage=90", ruvia::http_response_header_mode::append);
+    const auto budget = empty_string_allocations();
+    EXPECT_THROW(
+        {
+            const allocation_scope scope(budget);
+            ruvia::rewrite_http_response_cache_max_age(response, 60);
+        },
+        std::bad_alloc);
+    EXPECT_EQ(response.header("Expires"), expires);
+    ASSERT_EQ(response.headers().size(), 3U);
+    EXPECT_EQ(response.headers().begin()[0].value(), "public");
+    EXPECT_EQ(response.headers().begin()[2].value(), "s-maxage=90");
+
+    ruvia::rewrite_http_response_cache_max_age(response, 60);
+    EXPECT_EQ(response.header("Cache-Control"), "public, s-maxage=90, max-age=60");
+    EXPECT_FALSE(response.header("Expires"));
+    EXPECT_EQ(response.headers().size(), 1U);
+}
+
 TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {
     ruvia::http_response response;
     constexpr std::array<std::string_view, 4> other_fields{"X-First", "X-Second", "X-Third", "X-Fourth"};

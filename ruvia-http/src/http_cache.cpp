@@ -560,7 +560,7 @@ public:
 
     void preserve_directives(const http_header_range_view& headers) {
         for (const auto field : headers) {
-            if (http_ascii_equals_ignore_case(field.name(), "Cache-Control")) {
+            if (is_cache_control_line(field)) {
                 preserve_directives(field.value());
             }
         }
@@ -588,103 +588,121 @@ private:
 class vary_header_value_cursor final {
 public:
     vary_header_value_cursor(const http_header_range_view& headers, std::string_view field_name) noexcept :
-        headers_(headers),
+        next_(headers.begin()),
+        fields_left_(headers.size()),
         field_name_(field_name),
-        fold_separators_(field_name == "accept" || field_name == "accept-charset" || field_name == "accept-encoding" || field_name == "accept-language") {
-        move_to_matching_header(0);
-        present_ = current_index_ < headers_.size();
-    }
+        fold_separators_(field_name == "accept" || field_name == "accept-charset" || field_name == "accept-encoding" || field_name == "accept-language") {}
 
-    [[nodiscard]] bool present() const noexcept {
-        return present_;
-    }
-
-    [[nodiscard]] std::optional<char> next() noexcept {
-        if (pending_space_) {
-            pending_space_ = false;
-            return ' ';
+    // An empty line is present. Advance the source iterator, not an index:
+    // a forward-only header range would otherwise restart at every field.
+    [[nodiscard]] bool next_line() noexcept {
+        while (fields_left_ != 0) {
+            const auto field = *next_;
+            ++next_;
+            --fields_left_;
+            if (http_ascii_equals_ignore_case(field.name(), field_name_)) {
+                line_ = http_trim_ows(field.value());
+                return true;
+            }
         }
+        return false;
+    }
+
+    // RFC 9111 §4.1: borrow up to the next edit. Only Accept-family
+    // fields fold OWS; quoted bytes and canonical separators stay intact.
+    [[nodiscard]] std::string_view next_part() noexcept {
+        if (line_.empty()) {
+            return next_line() ? ", " : std::string_view{};
+        }
+        if (!fold_separators_) {
+            return std::exchange(line_, {});
+        }
+        bool quoted = false;
+        std::size_t size = 0;
+        for (; size < line_.size(); ++size) {
+            const char ch = line_[size];
+            if (ch == '"') {
+                quoted = !quoted;
+            } else if (quoted) {
+                if (ch == '\\' && size + 1 < line_.size()) {
+                    ++size;
+                }
+            } else if (folds_separator(ch)) {
+                if (line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
+                    break;
+                }
+                ++size;
+            } else if (is_http_ows_char(ch)) {
+                break;
+            }
+        }
+        if (size != 0) {
+            const auto part = line_.substr(0, size);
+            line_.remove_prefix(size);
+            return part;
+        }
+        // A trimmed line cannot end in OWS.
+        skip_ows();
+        if (!folds_separator(line_.front())) {
+            return " ";
+        }
+        const char separator = line_.front();
+        line_.remove_prefix(1);
+        skip_ows();
+        return separator == ',' ? ", " : "; ";
+    }
+
+    [[nodiscard]] bool matches(vary_header_value_cursor& other) noexcept {
+        // Equal whole lines also have equal normalization and line boundaries.
         for (;;) {
-            if (pos_ < current_slice_.size()) {
-                if (!fold_separators_) {
-                    return current_slice_[pos_++];
-                }
-                const char ch = current_slice_[pos_];
-                if (in_quotes_) {
-                    if (escaped_) {
-                        escaped_ = false;
-                    } else if (ch == '\\') {
-                        escaped_ = true;
-                    } else if (ch == '"') {
-                        in_quotes_ = false;
-                    }
-                } else if (is_http_ows_char(ch)) {
-                    skip_ows();
-                    if (pos_ != current_slice_.size() && folds_separator(current_slice_[pos_])) {
-                        continue;
-                    }
-                    return ' ';
-                } else if (folds_separator(ch)) {
-                    ++pos_;
-                    skip_ows();
-                    pending_space_ = true;
-                    return ch;
-                } else if (ch == '"') {
-                    in_quotes_ = true;
-                }
-                ++pos_;
-                return ch;
+            const bool present = next_line();
+            if (present != other.next_line()) {
+                return false;
             }
-            if (current_index_ >= headers_.size()) {
-                return std::nullopt;
+            if (!present) {
+                return true;
             }
-            move_to_matching_header(current_index_ + 1);
-            if (current_index_ >= headers_.size()) {
-                return std::nullopt;
+            if (line_ != other.line_) {
+                break;
             }
-            pending_space_ = true;
-            return ',';
         }
+
+        // A joined line can match several lines, even for opaque fields.
+        auto left = next_part();
+        auto right = other.next_part();
+        while (!left.empty() && !right.empty()) {
+            const auto count = (std::min)(left.size(), right.size());
+            if (left.substr(0, count) != right.substr(0, count)) {
+                return false;
+            }
+            left.remove_prefix(count);
+            right.remove_prefix(count);
+            if (left.empty()) {
+                left = next_part();
+            }
+            if (right.empty()) {
+                right = other.next_part();
+            }
+        }
+        return left.empty() && right.empty();
     }
 
 private:
-    // RFC 9111 §4.1: elide syntax-only OWS. The Accept family permits
-    // OWS on both sides of commas and semicolons (RFC 9110 §12.5).
     [[nodiscard]] static bool folds_separator(char ch) noexcept {
         return ch == ',' || ch == ';';
     }
 
     void skip_ows() noexcept {
-        while (pos_ < current_slice_.size() && is_http_ows_char(current_slice_[pos_])) {
-            ++pos_;
+        while (!line_.empty() && is_http_ows_char(line_.front())) {
+            line_.remove_prefix(1);
         }
     }
 
-    void move_to_matching_header(std::size_t start) noexcept {
-        for (current_index_ = start; current_index_ < headers_.size(); ++current_index_) {
-            const auto header = headers_[current_index_];
-            if (http_ascii_equals_ignore_case(header.name(), field_name_)) {
-                current_slice_ = http_trim_ows(header.value());
-                pos_ = 0;
-                in_quotes_ = false;
-                escaped_ = false;
-                return;
-            }
-        }
-        current_slice_ = {};
-        pos_ = 0;
-    }
-
-    const http_header_range_view& headers_;
+    http_header_range_view::iterator next_;
+    std::size_t fields_left_;
     std::string_view field_name_;
+    std::string_view line_;
     bool fold_separators_;
-    std::size_t current_index_{0};
-    std::string_view current_slice_{};
-    std::size_t pos_{0};
-    bool present_{false};
-    bool pending_space_{false};
-    bool in_quotes_{false};
-    bool escaped_{false};
 };
 
 struct planned_304_line final {
@@ -718,16 +736,16 @@ void rewrite_http_response_cache_max_age(editable_http_headers response_headers,
     rewritten.preserve_directives(response_headers.headers());
     rewritten.append_max_age(client_max_age);
     const auto text = rewritten.view();
-    response_headers.transact([text, client_max_age](editable_http_headers candidate) {
-        if (text.empty()) {
-            candidate.remove("Cache-Control");
-        } else {
-            candidate.set("Cache-Control", text);
-        }
-        if (client_max_age) {
-            candidate.remove("Expires");
-        }
-    });
+    // The only throwing write is atomic. Retire Expires afterwards with a
+    // noexcept removal, without cloning unrelated fields or their storage.
+    if (text.empty()) {
+        response_headers.remove(cache_control_name);
+    } else {
+        response_headers.set(cache_control_name, text);
+    }
+    if (client_max_age) {
+        response_headers.remove("Expires");
+    }
 }
 
 void http_vary_spec::update(std::string_view field_value) {
@@ -761,6 +779,9 @@ void http_vary_spec::update_headers(const http_header_range_view& headers) {
     for (const auto field : headers) {
         if (http_ascii_equals_ignore_case(field.name(), "Vary")) {
             update(field.value());
+            if (wildcard_) {
+                break;
+            }
         }
     }
 }
@@ -781,21 +802,29 @@ std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary
     if (vary.is_wildcard()) {
         return std::nullopt;
     }
-    std::string key;
+    std::optional<std::string> result(std::in_place);
+    auto& key = *result;
     for (const auto& field_name : vary.field_names()) {
-        key.append(field_name);
         vary_header_value_cursor cursor(request_headers, field_name);
-        if (cursor.present()) {
-            key.append(":1:");
-            while (const auto byte = cursor.next()) {
-                key.push_back(*byte);
-            }
-        } else {
-            key.append(":0");
+        if (!cursor.next_line()) {
+            key.append(field_name).append(":0\n");
+            continue;
+        }
+        // Include the marker and newline when reserving for the first run.
+        // Its actual size excludes any amount of discarded OWS.
+        constexpr std::string_view marker = ":1:";
+        auto part = cursor.next_part();
+        const auto prefix = saturating_add(key.size(), field_name.size());
+        const auto value_bytes = saturating_add(part.size(), marker.size() + 1);
+        detail::reserve_geometric(key, saturating_add(prefix, value_bytes));
+        key.append(field_name).append(marker);
+        while (!part.empty()) {
+            key.append(part);
+            part = cursor.next_part();
         }
         key.push_back('\n');
     }
-    return key;
+    return result;
 }
 
 bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request) noexcept {
@@ -805,21 +834,8 @@ bool http_vary_requests_match(const http_vary_spec& vary, const http_header_rang
     for (const auto& field_name : vary.field_names()) {
         vary_header_value_cursor first_cursor(first_request, field_name);
         vary_header_value_cursor second_cursor(second_request, field_name);
-        if (first_cursor.present() != second_cursor.present()) {
+        if (!first_cursor.matches(second_cursor)) {
             return false;
-        }
-        if (!first_cursor.present()) {
-            continue;
-        }
-        for (;;) {
-            const auto first_char = first_cursor.next();
-            const auto second_char = second_cursor.next();
-            if (first_char != second_char) {
-                return false;
-            }
-            if (!first_char.has_value()) {
-                break;
-            }
         }
     }
     return true;
@@ -925,87 +941,89 @@ void sanitize_http_304_response_headers(editable_http_headers headers) noexcept 
 
 namespace {
 
-// Stream the coding stack across field lines without joining or allocating.
-class cache_content_encoding_cursor final {
+// Collect validators on the same forward pass that compares coding stacks.
+// A successful comparison has consumed both blocks, including trailing fields.
+class cache_validator_fields final {
 public:
-    explicit cache_content_encoding_cursor(const http_header_range_view& headers) noexcept :
-        field_(headers.begin()),
-        end_(headers.end()) {}
+    explicit cache_validator_fields(const http_header_range_view& headers) noexcept :
+        next_(headers.begin()),
+        fields_left_(headers.size()) {}
 
-    [[nodiscard]] std::string_view next() noexcept {
-        while (true) {
-            if (!remaining_.empty()) {
-                const auto comma = remaining_.find(',');
-                const auto token = http_trim_ows(remaining_.substr(0, comma));
-                remaining_ = comma == std::string_view::npos ? std::string_view{} : remaining_.substr(comma + 1);
-                if (!token.empty()) {
-                    if (!is_valid_http_header_name(token)) {
-                        valid_ = false;
-                        return {};
+    [[nodiscard]] bool read_to_encoding() noexcept {
+        while (fields_left_ != 0) {
+            const auto field = *next_;
+            ++next_;
+            --fields_left_;
+            const auto name = field.name();
+            switch (name.size()) {
+                case 4:
+                    if (http_ascii_equals_ignore_case(name, "ETag")) {
+                        etag_.add_occurrence(http_trim_ows(field.value()));
+                    } else if (http_ascii_equals_ignore_case(name, "Date")) {
+                        date_.add_occurrence(field.value());
                     }
-                    return token;
-                }
-            } else {
-                if (field_ == end_) {
-                    return {};
-                }
-                const auto field = *field_++;
-                if (http_ascii_equals_ignore_case(field.name(), "Content-Encoding")) {
-                    present_ = true;
-                    remaining_ = field.value();
-                }
+                    break;
+                case 13:
+                    if (http_ascii_equals_ignore_case(name, "Last-Modified")) {
+                        modified_.add_occurrence(field.value());
+                    }
+                    break;
+                case 16:
+                    if (http_ascii_equals_ignore_case(name, "Content-Encoding")) {
+                        codings_ = field.value();
+                        return true;
+                    }
+                    break;
             }
         }
+        return false;
     }
 
-    bool valid_{true};
-    bool present_{false};
-
-private:
-    http_header_range_view::iterator field_;
-    http_header_range_view::iterator end_;
-    std::string_view remaining_;
-};
-
-[[nodiscard]] bool cache_content_encodings_match(const http_header_range_view& cached, const http_header_range_view& validating) noexcept {
-    cache_content_encoding_cursor left(cached);
-    cache_content_encoding_cursor right(validating);
-    auto right_token = right.next();
-    if (!right.present_) {
-        return true;
-    }
-    while (true) {
-        const auto left_token = left.next();
-        const bool equal = http_ascii_equals_ignore_case(left_token, right_token) ||
-            (is_http_gzip_coding_token(left_token) && is_http_gzip_coding_token(right_token)) ||
-            (detail::is_http_compress_coding_token(left_token) && detail::is_http_compress_coding_token(right_token));
-        if (!left.valid_ || !right.valid_ || !equal) {
-            return false;
+    // Content codings use the same comma-separated token grammar as field
+    // names. An empty result ends the stack; nullopt rejects malformed input.
+    [[nodiscard]] std::optional<std::string_view> next_coding() noexcept {
+        while (!codings_.empty() || read_to_encoding()) {
+            const auto member = detail::read_http_field_name_member(codings_);
+            if (!member.name_ || !member.name_->empty()) {
+                return member.name_;
+            }
         }
-        if (left_token.empty()) {
-            return true;
-        }
-        right_token = right.next();
+        return std::string_view{};
     }
-}
 
-struct cache_validator_fields final {
     http_unique_field_lookup etag_;
     http_unique_field_lookup modified_;
     http_unique_field_lookup date_;
 
-    explicit cache_validator_fields(const http_header_range_view& headers) noexcept {
-        for (const auto field : headers) {
-            if (http_ascii_equals_ignore_case(field.name(), "ETag")) {
-                etag_.add_occurrence(http_trim_ows(field.value()));
-            } else if (http_ascii_equals_ignore_case(field.name(), "Last-Modified")) {
-                modified_.add_occurrence(field.value());
-            } else if (http_ascii_equals_ignore_case(field.name(), "Date")) {
-                date_.add_occurrence(field.value());
-            }
+private:
+    http_header_range_view::iterator next_;
+    std::size_t fields_left_;
+    std::string_view codings_;
+};
+
+[[nodiscard]] bool read_matching_cache_validators(cache_validator_fields& cached, cache_validator_fields& validating) noexcept {
+    if (!validating.read_to_encoding()) {
+        // An omitted Content-Encoding preserves the stored representation.
+        while (cached.read_to_encoding()) {
+        }
+        return true;
+    }
+    for (;;) {
+        const auto right = validating.next_coding();
+        const auto left = cached.next_coding();
+        if (!left || !right) {
+            return false;
+        }
+        if (left->empty() || right->empty()) {
+            return left->empty() && right->empty();
+        }
+        if (!http_ascii_equals_ignore_case(*left, *right) &&
+            !(is_http_gzip_coding_token(*left) && is_http_gzip_coding_token(*right)) &&
+            !(detail::is_http_compress_coding_token(*left) && detail::is_http_compress_coding_token(*right))) {
+            return false;
         }
     }
-};
+}
 
 [[nodiscard]] bool is_strong_cache_last_modified(const cache_validator_fields& fields, const detail::parsed_http_date& modified, std::optional<std::time_t> rfc850_reference) noexcept {
     if (fields.date_.status_ != unique_lookup_status::found) {
@@ -1022,12 +1040,9 @@ struct cache_validator_fields final {
 }  // namespace
 
 http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference) noexcept {
-    if (!cache_content_encodings_match(cached_headers, validating_headers)) {
-        return http_cache_validator_match::none;
-    }
-    const cache_validator_fields cached(cached_headers);
-    const cache_validator_fields validating(validating_headers);
-    if (cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
+    cache_validator_fields cached(cached_headers);
+    cache_validator_fields validating(validating_headers);
+    if (!read_matching_cache_validators(cached, validating) || cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
     const bool introducing_etag = validating.etag_.status_ == unique_lookup_status::found && cached.etag_.status_ == unique_lookup_status::absent;

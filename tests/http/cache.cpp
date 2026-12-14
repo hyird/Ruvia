@@ -343,6 +343,32 @@ TEST(RuviaHttpPublicApi, vary_preserves_internal_whitespace_for_extension_fields
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_compares_joined_bytes_across_empty_and_opaque_field_lines) {
+    const auto vary = ruvia::parse_http_vary("X-Label, Accept-Encoding");
+    const std::array split{
+        ruvia::http_header_view{"X-Label", "alpha"},
+        ruvia::http_header_view{"Accept-Encoding", "gzip"},
+        ruvia::http_header_view{"x-label", "\t"},
+        ruvia::http_header_view{"Accept-Encoding", ""},
+        ruvia::http_header_view{"X-Label", "beta, gamma"},
+    };
+    std::array joined{
+        ruvia::http_header_view{"X-Label", "alpha, , beta"},
+        ruvia::http_header_view{"X-Label", "gamma"},
+        ruvia::http_header_view{"Accept-Encoding", "gzip,"},
+    };
+    constexpr std::string_view key = "accept-encoding:1:gzip, \nx-label:1:alpha, , beta, gamma\n";
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), key);
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, joined), key);
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+
+    joined[1] = {"X-Label", "gamma, delta"};
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, joined));
+    joined[0] = {"X-Label", "alpha, , beta, gamma"};
+    joined[1] = {"X-Label", ""};
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, joined, split));
+}
+
 TEST(RuviaHttpPublicApi, vary_names_sort_folded_ascii_and_own_only_distinct_names) {
     ruvia::http_vary_spec vary;
     {
@@ -1486,6 +1512,27 @@ TEST(RuviaHttpPublicApi, cache_validators_compare_multiline_coding_stacks_withou
     EXPECT_EQ(repeated[0].value(), "\"v1\"");
     EXPECT_EQ(repeated[1].value(), "\"v1\"");
     EXPECT_EQ(ruvia::match_http_cache_validators(repeated, same), ruvia::http_cache_validator_match::none);
+}
+
+TEST(RuviaHttpPublicApi, cache_revalidation_checks_validators_after_the_last_coding) {
+    const std::array cached{
+        ruvia::http_header_view{"Content-Encoding", "gzip, br"},
+        ruvia::http_header_view{"ETag", R"("stored")"},
+    };
+    std::array validation{
+        ruvia::http_header_view{"ETag", R"("stored")"},
+        ruvia::http_header_view{"Content-Encoding", " , x-gzip,"},
+        ruvia::http_header_view{"Content-Encoding", "br"},
+        ruvia::http_header_view{"etag", R"("other")"},
+    };
+    using match = ruvia::http_cache_validator_match;
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, std::span(validation).first(1)), match::strong);
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, std::span(validation).first(3)), match::strong);
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, validation), match::none);
+    validation[3] = {"Content-Encoding", "bad token"};
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, validation), match::none);
+    validation[1] = {"Content-Encoding", ""};
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, std::span(validation).first(2)), match::none);
 }
 
 TEST(RuviaHttpPublicApi, cache_revalidation_accepts_legacy_compress_aliases_without_reordering) {
