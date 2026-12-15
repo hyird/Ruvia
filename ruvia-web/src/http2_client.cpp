@@ -1006,6 +1006,69 @@ task<void> http_client_connection::wait_for_http2_session_stop(const operation_d
     }
 }
 
+// Only a capacity wait outlives the submission stack. The exchange and
+// policy own all field text except a merged Cookie, which must not be
+// reselected from a potentially changed jar when the stream resumes.
+struct http_client_connection::pending_http2_head final {
+    pending_http2_head(const http_request_head_view& head, client_prepared_request_scratch&& scratch) :
+        fields_(std::move(scratch.headers_).take_fields()),
+        cookies_(std::move(scratch.cookies_).take_text()),
+        head_(head) {
+        if (!cookies_.empty()) {
+            auto cookie = std::ranges::find(fields_, "cookie", &http_header_view::name);
+            *cookie = http_header_view{"cookie", cookies_};
+        }
+        head_.headers_ = fields_;
+    }
+    pending_http2_head(const pending_http2_head&) = delete;
+    pending_http2_head& operator=(const pending_http2_head&) = delete;
+
+    std::vector<http_header_view> fields_;
+    std::string cookies_;
+    http_request_head_view head_;
+};
+
+bool http_client_connection::submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, const operation_deadline& acquire, std::optional<pending_http2_head>& pending) {
+    const auto submit = [&](const http_request_head_view& head) {
+        if (stream.failed()) {
+            return true;
+        }
+        if (acquire.expired()) {
+            stream.error_ = std::make_error_code(std::errc::timed_out);
+            return true;
+        }
+        auto& connection = http2_.connection();
+        const auto submitted = stream.websocket_
+            ? connection.submit_websocket_request_head(stream.websocket_->negotiation_, head.scheme_, *head.authority_, head.target_, head.headers_, head.field_source_)
+            : connection.submit_request_head(head);
+        if (submitted) {
+            bind_http2_stream_id(stream, *submitted);
+            return true;
+        }
+        const auto error = submitted.error();
+        if (error == http_submit_status::peer_stream_limit_reached || error == http_submit_status::local_stream_capacity_reached) {
+            return false;
+        }
+        if (error == http_submit_status::closed) {
+            stream.retry_ = true;
+            http2_.mark_draining();
+        } else {
+            stream.error_ = make_error_code(http_client_errc::invalid_request);
+        }
+        return true;
+    };
+    if (pending) {
+        return submit(pending->head_);
+    }
+    client_prepared_request_scratch scratch;
+    const auto head = pool_.policy().prepare_request(request, *stream.state_, scratch);
+    if (submit(head)) {
+        return true;
+    }
+    pending.emplace(head, std::move(scratch));
+    return false;
+}
+
 task<bool> http_client_connection::execute_http2(const http_client_request_storage& request, const client_exchange_deadline_tracker& initial_deadlines, const operation_deadline& acquire_timeout, stop_token stop_token_value, http_client_response_state& state_value) {
     if (request.is_upgrade()) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
@@ -1058,37 +1121,10 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         http_client_response_cancellation cancellation(pool_, state_value, &cancel_context, &stream_cancel_context::cancel);
         cancellation.arm(stop_token_value);
 
-        auto& connection = http2_.connection();
         {
-            client_prepared_request_scratch scratch;
-            const auto head = pool_.policy().prepare_request(request, state_value, scratch);
-            for (;;) {
-                if (stream.failed()) {
-                    break;
-                }
-                if (attempt_acquire.expired()) {
-                    stream.error_ = std::make_error_code(std::errc::timed_out);
-                    break;
-                }
-                const auto submitted = stream.websocket_
-                    ? connection.submit_websocket_request_head(stream.websocket_->negotiation_, head.scheme_, *head.authority_, head.target_, head.headers_, head.field_source_)
-                    : connection.submit_request_head(head);
-                if (submitted) {
-                    bind_http2_stream_id(stream, *submitted);
-                    break;
-                }
-                const auto error = submitted.error();
-                if (error == http_submit_status::peer_stream_limit_reached || error == http_submit_status::local_stream_capacity_reached) {
-                    co_await http2_.capacity_signal().wait();
-                    continue;
-                }
-                if (error == http_submit_status::closed) {
-                    stream.retry_ = true;
-                    http2_.mark_draining();
-                } else {
-                    stream.error_ = make_error_code(http_client_errc::invalid_request);
-                }
-                break;
+            std::optional<pending_http2_head> pending;
+            while (!submit_http2_head(request, stream, attempt_acquire, pending)) {
+                co_await http2_.capacity_signal().wait();
             }
         }
 

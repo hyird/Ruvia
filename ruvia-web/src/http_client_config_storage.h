@@ -1,17 +1,14 @@
 #pragma once
 
-#include <algorithm>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <variant>
 
 #include "config_validation.h"
 #include "ruvia/client_tls.h"
@@ -19,9 +16,10 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_cookie.h"
+#include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_request_head_view.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_capability.h"
 
@@ -148,41 +146,33 @@ inline void validate_http_client_versions(const http_client_versions& versions, 
     detail::ensure_positive_optional_durations("configured http client timeouts must be greater than zero", std::optional{config.connect_timeout_}, config.write_timeout_, config.read_timeout_, config.request_timeout_, config.acquire_timeout_, config.idle_timeout_, config.http2_ping_interval_);
     validate_client_user_agent(config.user_agent_.view());
     validate_client_tcp_config(config.tcp_);
-    // Every configured cookie is validated, including one a later entry with
-    // the same name replaces; capacity applies to the deduplicated set.
-    for (const auto& cookie : config.cookies_) {
-        if (!is_valid_http_header_name(cookie.name()) || !::ruvia::is_valid_cookie_value(cookie.value())) {
-            throw std::invalid_argument("configured HTTP client cookie is invalid");
-        }
-    }
     return result;
 }
 
-// Capacity of the deduplicated configured cookies, each stored with the
-// default "/" path like a retained cookie.
-inline void validate_http_client_configured_cookie_capacity(std::span<const http_header> cookies, std::size_t max_cookies, std::size_t max_cookie_bytes) {
-    if (cookies.size() > max_cookies) {
-        throw std::invalid_argument("configured HTTP client cookies exceed the client cookie limit");
-    }
-    std::size_t cookie_bytes = 0;
-    for (const auto& cookie : cookies) {
-        for (const auto bytes : {cookie.name().size(), cookie.value().size(), std::size_t{1}}) {
-            if (bytes > max_cookie_bytes - cookie_bytes) {
-                throw std::invalid_argument("configured HTTP client cookies exceed the client byte limit");
-            }
-            cookie_bytes += bytes;
-        }
-    }
-}
+class http_client_request_storage;
+class http_client_response_state;
+struct client_prepared_request_scratch;
+
+// Definitions own the initial policy. Each worker copies it before any
+// response can mutate its jar; a configured-only field never changes.
+class client_request_policy final {
+public:
+    client_request_policy(const http_client_config& config, const http_client_origin_spec& spec);
+    // The head borrows the request, exchange fields, policy text, fresh scratch
+    // and any automatic Alt-Used value through serialization.
+    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, const http_client_response_state& exchange, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
+    // Stored cookies belong to the fixed origin. Requires a resolved route.
+    [[nodiscard]] bool addresses_origin(const http_client_request_storage& request) const noexcept;
+    void retain_response_cookies(std::string_view request_target, const http_header_range_view& headers);
+
+private:
+    std::string user_agent_;
+    std::variant<std::string, http_cookie_jar> cookies_;
+};
 
 struct http_client_config_storage final {
     http_client_config_storage(const http_client_config& source_value) :
         http_client_config_storage(source_value, validate_http_client_config(source_value)) {}
-
-    http_client_config_storage(const http_client_config_storage& source_value) :
-        http_client_config_storage(source_value, http_client_origin_spec{.scheme_ = source_value.scheme_, .origin_ = source_value.fixed_origin_ ? std::optional(source_value.origin()) : std::nullopt}) {}
-
-    http_client_config_storage(http_client_config_storage&&) noexcept = default;
 
     std::string host_;
     std::string dial_host_;
@@ -203,8 +193,6 @@ struct http_client_config_storage final {
     http_client_connection_limits connection_limits_;
     std::size_t max_concurrent_http2_streams_per_connection_;
     std::size_t max_buffered_requests_;
-    std::size_t max_cookies_;
-    std::size_t max_cookie_bytes_;
     timeout_duration connect_timeout_;
     std::optional<timeout_duration> write_timeout_;
     std::optional<timeout_duration> read_timeout_;
@@ -221,12 +209,8 @@ struct http_client_config_storage final {
     http_client_http3_config http3_;
     client_tls_config_storage tls_;
     client_tcp_config tcp_;
-    http_client_received_cookie_policy received_cookies_;
     http_request_target_policy request_target_policy_;
-    std::string user_agent_;
-    // Configured name/value cookie pairs, one allocation per pair; a later
-    // configured entry replaces an earlier one of the same name in place.
-    std::vector<http_header> cookies_;
+    client_request_policy policy_;
 
     [[nodiscard]] std::uint64_t tls_profile_id() const noexcept {
         return scheme_ == http_scheme::https ? tls_.tls_profile_id() : 0;
@@ -247,46 +231,11 @@ private:
         auto host = origin->host();
         return host.starts_with('[') ? host.substr(1, host.size() - 2) : host;
     }
-    [[nodiscard]] static std::string_view user_agent_view(const http_client_config& source_value) noexcept {
-        return source_value.user_agent_.view();
-    }
-    [[nodiscard]] static std::string_view user_agent_view(const http_client_config_storage& source_value) noexcept {
-        return source_value.user_agent_;
-    }
-    [[nodiscard]] static std::string_view dial_host_view(const http_client_config& source, const std::optional<http_origin_view>& origin) noexcept {
-        return source.dial_host_ ? source.dial_host_->view() : transport_host(origin);
-    }
-    [[nodiscard]] static std::string_view dial_host_view(const http_client_config_storage& source, const std::optional<http_origin_view>&) noexcept {
-        return source.dial_host_;
-    }
-    [[nodiscard]] static std::uint16_t dial_port_value(const http_client_config& source, const std::optional<http_origin_view>& origin) noexcept {
-        if (source.dial_port_) {
-            return source.dial_port_->value();
-        }
-        return origin ? origin->port().value() : std::uint16_t{0};
-    }
-    [[nodiscard]] static std::uint16_t dial_port_value(const http_client_config_storage& source, const std::optional<http_origin_view>&) noexcept {
-        return source.dial_port_;
-    }
 
-    // Owning copies share asynchronous credential preparation.
-    template <typename source_type>
-    [[nodiscard]] static client_tls_config_storage tls_storage(const source_type& source_value) {
-        if constexpr (std::same_as<source_type, http_client_config>) {
-            return client_tls_config_storage(source_value.tls_);
-        } else {
-            return {source_value.tls_};
-        }
-    }
-
-    // Resolve representation differences at the boundary, then own every field
-    // and cookie through one allocator-bound construction path.
-    template <typename source_type>
-        requires(std::same_as<source_type, http_client_config> || std::same_as<source_type, http_client_config_storage>)
-    http_client_config_storage(const source_type& source_value, http_client_origin_spec spec) :
+    http_client_config_storage(const http_client_config& source_value, http_client_origin_spec spec) :
         host_(transport_host(spec.origin_)),
-        dial_host_(dial_host_view(source_value, spec.origin_)),
-        dial_port_(dial_port_value(source_value, spec.origin_)),
+        dial_host_(source_value.dial_host_ ? source_value.dial_host_->view() : std::string_view(host_)),
+        dial_port_(source_value.dial_port_ ? source_value.dial_port_->value() : (spec.origin_ ? spec.origin_->port().value() : std::uint16_t{0})),
         address_validator_(source_value.address_validator_),
         dns_refresh_interval_(source_value.dns_refresh_interval_),
         decode_content_(source_value.decode_content_),
@@ -298,8 +247,6 @@ private:
         connection_limits_(source_value.connection_limits_),
         max_concurrent_http2_streams_per_connection_(source_value.max_concurrent_http2_streams_per_connection_),
         max_buffered_requests_(source_value.max_buffered_requests_),
-        max_cookies_(source_value.max_cookies_),
-        max_cookie_bytes_(source_value.max_cookie_bytes_),
         connect_timeout_(source_value.connect_timeout_),
         write_timeout_(source_value.write_timeout_),
         read_timeout_(source_value.read_timeout_),
@@ -314,28 +261,10 @@ private:
         advertisements_(source_value.advertisements_),
         push_(source_value.push_),
         http3_(source_value.http3_),
-        tls_(tls_storage(source_value)),
+        tls_(source_value.tls_),
         tcp_(source_value.tcp_),
-        received_cookies_(source_value.received_cookies_),
         request_target_policy_(source_value.request_target_policy_),
-        user_agent_(user_agent_view(source_value)) {
-        cookies_.reserve(source_value.cookies_.size());
-        for (const auto& cookie : source_value.cookies_) {
-            if constexpr (std::same_as<source_type, http_client_config>) {
-                const auto existing = std::ranges::find_if(cookies_, [name = cookie.name()](const http_header& entry) {
-                    return entry.name() == name;
-                });
-                if (existing != cookies_.end()) {
-                    *existing = http_header(cookie.name(), cookie.value());
-                    continue;
-                }
-            }
-            cookies_.emplace_back(cookie.name(), cookie.value());
-        }
-        if constexpr (std::same_as<source_type, http_client_config>) {
-            validate_http_client_configured_cookie_capacity(cookies_, max_cookies_, max_cookie_bytes_);
-        }
-    }
+        policy_(source_value, spec) {}
 };
 
 using http_client_definition_type = named_capability_definition<http_client_config_storage>;

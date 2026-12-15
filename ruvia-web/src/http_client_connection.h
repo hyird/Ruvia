@@ -190,6 +190,9 @@ private:
     static void evict_idle_callback(void* owner) noexcept;
 
 #ifdef RUVIA_ENABLE_HTTP2
+    struct pending_http2_head;
+    // False only while waiting for capacity. All terminal outcomes are on stream.
+    [[nodiscard]] bool submit_http2_head(const http_client_request_storage& request, http2_client_stream& stream, const operation_deadline& acquire, std::optional<pending_http2_head>& pending);
     [[nodiscard]] bool http2_exchange_complete(const http2_client_stream& stream) noexcept;
     void fail_http2_stream(http2_client_stream& stream, std::exception_ptr failure, bool reset_stream) noexcept;
     void wake_http2_stream(http2_client_stream& stream) noexcept;

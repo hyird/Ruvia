@@ -34,6 +34,8 @@
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/http2_frame.h"
+#include "ruvia/http2_observation.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -247,8 +249,9 @@ namespace session_pool_test {
 template <typename stream_type>
 class http2_origin_connection final {
 public:
-    http2_origin_connection(scripted_origin& origin, stream_type stream) :
-        stream_(std::move(stream)) {
+    http2_origin_connection(scripted_origin& origin, stream_type stream, ruvia::http2_server_options options = {}) :
+        stream_(std::move(stream)),
+        connection_(ruvia::http2_connection::server(options)) {
         origin.watch(stream_.lowest_layer());
     }
 
@@ -340,7 +343,6 @@ public:
         stream_.lowest_layer().shutdown(asio::socket_base::shutdown_send, ignored);
     }
 
-private:
     // One read: feeds the core, queues request heads and writes its answers.
     [[nodiscard]] asio::awaitable<bool> read(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
         if (!co_await flush()) {
@@ -375,8 +377,9 @@ private:
         co_return co_await flush();
     }
 
+private:
     stream_type stream_;
-    ruvia::http2_connection connection_{ruvia::http2_connection::server()};
+    ruvia::http2_connection connection_;
     std::array<char, 16384> input_{};
     std::string output_;
     std::deque<ruvia::http_stream_request_head_event> requests_{};
@@ -1794,6 +1797,59 @@ TEST(Ruvia, http2_client_retries_only_idempotent_requests_after_a_reused_connect
     };
     run_operation(worker, io, operation);
     EXPECT_EQ(connections, 2U);
+}
+
+TEST(Ruvia, http2_client_preserves_merged_headers_across_initial_zero_stream_capacity) {
+    using namespace http_client_pool_test;
+    for (const bool wide : {false, true}) {
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        test_worker worker(io);
+        scripted_origin origin(io, worker.worker_);
+        const std::string caller = wide ? "id=" + std::string(512, 'a') : "id=a";
+        const auto script = [&]() -> asio::awaitable<void> {
+            std::size_t acknowledgements = 0;
+            const auto observe = [](void* context, const ruvia::http2_frame_metadata& frame) noexcept {
+                if (frame.type_ == ruvia::http2_frame_type::settings && (frame.flags_ & 1U) != 0) {
+                    ++*static_cast<std::size_t*>(context);
+                }
+            };
+            tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.frame_observer_ = observe, .observer_context_ = &acknowledgements});
+            (void)co_await peer.flush(std::uint8_t{0});
+            // Wait for ACKs of both the initial SETTINGS and the zero limit.
+            while (acknowledgements < 2) {
+                if (!co_await peer.read()) {
+                    throw std::runtime_error("client closed before acknowledging the stream limit");
+                }
+            }
+            (void)co_await peer.flush(std::uint8_t{1});
+            auto head = co_await peer.next_request();
+            const auto received = head.build_request();
+            EXPECT_EQ(received.header("cookie"), caller + "; mode=b");
+            EXPECT_EQ(received.header("x-last"), "kept");
+            peer.respond(std::move(head), "ok");
+            co_await peer.read_until_end();
+        };
+        origin.start(script());
+        const auto url = "http://127.0.0.1:" + std::to_string(origin.port());
+        auto config = http2_client_config(url);
+        config.cookies_ = {{"mode", "b"}};
+        ruvia::http_client client(worker.loop_, config);
+        ruvia::task_scope requests(worker.worker_);
+        run_operation(worker, io, [&]() -> ruvia::task<void> {
+            co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+                auto request = client.ref().get("/");
+                request.append_header("Cookie", caller);
+                if (wide) {
+                    std::array<ruvia::http_header_view, 20> extra;
+                    extra.fill({"X-Extra", "value"});
+                    request.append_headers(extra);
+                }
+                request.append_header("X-Last", "kept");
+                auto response = unwrap_client(co_await std::move(request).send());
+                EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "ok");
+            });
+        });
+    }
 }
 
 // A peer SETTINGS_MAX_CONCURRENT_STREAMS below the local limit parks a request

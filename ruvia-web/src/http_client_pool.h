@@ -304,7 +304,7 @@ public:
         return *origin_;
     }
     [[nodiscard]] client_request_policy& policy() noexcept {
-        return policy_;
+        return config_.policy_;
     }
     [[nodiscard]] http_client_advertisement_queue& advertisements() noexcept {
         return advertisements_;
@@ -425,7 +425,6 @@ private:
     worker_ref worker_;
     http_client_config_storage config_;
     std::optional<http_origin_view> origin_;
-    client_request_policy policy_;
     http_client_advertisement_queue advertisements_;
     std::deque<http_client_push> pushes_;
 #ifdef RUVIA_ENABLE_HTTP2

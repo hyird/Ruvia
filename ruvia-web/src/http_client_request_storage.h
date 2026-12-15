@@ -15,7 +15,6 @@
 #include "inline_storage.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/lifetimebound.h"
@@ -27,7 +26,6 @@
 namespace ruvia::detail {
 
 class http_client_pool;
-class http_client_response_state;
 struct http_client_config_storage;
 
 // A builder either owns the entire batch in input order or keeps its old fields.
@@ -274,27 +272,6 @@ private:
 struct client_prepared_request_scratch final {
     inline_http_header_views<16> headers_;
     inline_text_buffer<256> cookies_;
-};
-
-// Origin policy owns cookies and automatic headers independently of connection
-// negotiation, cancellation, and transport retirement.
-class client_request_policy final {
-public:
-    explicit client_request_policy(const http_client_config_storage& config);
-    // The head borrows the request, exchange fields, policy text, fresh scratch
-    // and any automatic Alt-Used value through serialization.
-    [[nodiscard]] http_request_head_view prepare_request(const http_client_request_storage& request, const http_client_response_state& exchange, client_prepared_request_scratch& scratch, std::string_view alt_used = {});
-    // Stored and configured cookies belong to the fixed origin: false for a
-    // request whose authority override or tunnel authority names another
-    // host or port. Requires a resolved request route.
-    [[nodiscard]] bool addresses_origin(const http_client_request_storage& request) const noexcept;
-    // Retains the Set-Cookie fields of a final head received for an origin
-    // request with `request_target`.
-    void retain_response_cookies(std::string_view request_target, const http_header_range_view& headers);
-
-private:
-    const http_client_config_storage& config_;
-    std::optional<http_cookie_jar> jar_;
 };
 
 }  // namespace ruvia::detail

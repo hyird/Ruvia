@@ -239,7 +239,6 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     worker_(worker_value),
     config_(std::move(config)),
     origin_(config_.fixed_origin_ ? std::optional(config_.origin()) : std::nullopt),
-    policy_(config_),
     advertisements_(worker_, config_.advertisements_),
     pushes_(),
     result_budget_domain_(services.result_budget_),

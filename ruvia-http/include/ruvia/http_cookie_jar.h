@@ -66,28 +66,9 @@ public:
     // the borrowed name and value remain valid until the next mutation.
     template <typename fn_type>
     void visit_matching_cookies(std::string_view request_target, bool include_received, std::chrono::system_clock::time_point now, fn_type&& fn) {
-        if (cookies_.empty()) {
-            return;
-        }
-        auto path = request_path_only(request_target);
-        std::optional<std::string> saved_path;
-        if (next_expiry_check_ && now >= *next_expiry_check_) {
-            if (borrows_cookie_text(path)) {
-                path = saved_path.emplace(path);
-            }
-            discard_expired(now);
-        }
-        if (!path.starts_with('/')) {
-            return;
-        }
-        // The fixed origin already satisfied Secure on receipt. Every stored
-        // path starts with '/', so a one-byte path always matches here.
-        const auto end = cookies_.end();
-        for (auto it = first_path_at_most(include_received ? path.size() : std::size_t{1}); it != end; ++it) {
-            if ((include_received || it->configured_) && (it->path_.size() == 1 || cookie_path_matches(path, it->path_))) {
-                fn(std::string_view(it->name_), std::string_view(it->value_));
-            }
-        }
+        visit_matching_entries(request_target, include_received, now, [&fn](const stored_cookie& cookie) {
+            fn(std::string_view(cookie.name_), std::string_view(cookie.value_));
+        });
     }
 
     [[nodiscard]] std::size_t size() const noexcept {
@@ -134,6 +115,32 @@ private:
     };
 
     struct cookie_receipt;
+
+    template <typename fn_type>
+    void visit_matching_entries(std::string_view request_target, bool include_received, std::chrono::system_clock::time_point now, fn_type&& fn) {
+        if (cookies_.empty()) {
+            return;
+        }
+        auto path = request_path_only(request_target);
+        std::optional<std::string> saved_path;
+        if (next_expiry_check_ && now >= *next_expiry_check_) {
+            if (borrows_cookie_text(path)) {
+                path = saved_path.emplace(path);
+            }
+            discard_expired(now);
+        }
+        if (!path.starts_with('/')) {
+            return;
+        }
+        // The fixed origin already satisfied Secure on receipt. Every stored
+        // path starts with '/', so a one-byte path always matches here.
+        const auto end = cookies_.end();
+        for (auto it = first_path_at_most(include_received ? path.size() : std::size_t{1}); it != end; ++it) {
+            if ((include_received || it->configured_) && (it->path_.size() == 1 || cookie_path_matches(path, it->path_))) {
+                fn(*it);
+            }
+        }
+    }
 
     void normalize_host();
     void set_cookie_impl(std::string_view name, std::string_view value, std::string* owned_name, std::string* owned_value);

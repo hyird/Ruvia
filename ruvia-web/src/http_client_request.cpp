@@ -36,6 +36,7 @@
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_connect_udp.h"
+#include "ruvia/http_cookie.h"
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -294,14 +295,36 @@ void http_client_request_storage::resolve_route(const http_client_config_storage
     route_.emplace(route);
 }
 
-client_request_policy::client_request_policy(const http_client_config_storage& config) :
-    config_(config) {
-    if (!config.fixed_origin_) {
+client_request_policy::client_request_policy(const http_client_config& config, const http_client_origin_spec& spec) :
+    user_agent_(config.user_agent_.view()) {
+    const bool retain = config.received_cookies_ == http_client_received_cookie_policy::retain_and_send;
+    if (!retain && config.cookies_.empty()) {
         return;
     }
-    jar_.emplace(config.origin(), http_cookie_jar_options{.max_cookies_ = config.max_cookies_, .max_cookie_bytes_ = config.max_cookie_bytes_});
+    // Charge only the final values, in first occurrence order. The jar
+    // validates each surviving pair, so check only displaced values here.
+    std::vector<http_header_view> distinct;
+    distinct.reserve((std::min)(config.cookies_.size(), config.max_cookies_));
     for (const auto& cookie : config.cookies_) {
-        jar_->set_cookie(cookie.name(), cookie.value());
+        const auto previous = std::ranges::find(distinct, cookie.name(), &http_header_view::name);
+        if (previous == distinct.end()) {
+            if (distinct.size() == config.max_cookies_) {
+                throw std::invalid_argument("configured HTTP client cookies exceed the client cookie limit");
+            }
+            distinct.emplace_back(cookie.name(), cookie.value());
+        } else {
+            if (!is_valid_cookie_value(previous->value())) {
+                throw std::invalid_argument("configured HTTP client cookie is invalid");
+            }
+            *previous = http_header_view{cookie.name(), cookie.value()};
+        }
+    }
+    auto& jar = cookies_.emplace<http_cookie_jar>(*spec.origin_, http_cookie_jar_options{.max_cookies_ = config.max_cookies_, .max_cookie_bytes_ = config.max_cookie_bytes_});
+    for (const auto& cookie : distinct) {
+        jar.set_cookie(cookie.name(), cookie.value());
+    }
+    if (!retain) {
+        cookies_.emplace<std::string>(jar.format_cookie_header("/", false, {}));
     }
 }
 
@@ -311,9 +334,9 @@ bool client_request_policy::addresses_origin(const http_client_request_storage& 
 
 http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, const http_client_response_state& exchange, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     auto& prepared = scratch.headers_;
-    bool add_user_agent = !config_.user_agent_.empty();
-    // Borrow a single explicit Cookie verbatim. Materialize it only when
-    // another field or a matching jar entry needs the RFC 6265 separator.
+    bool add_user_agent = !user_agent_.empty();
+    // A single caller field or preformatted policy field can be borrowed.
+    // Materialize only when another field or a live jar entry needs joining.
     std::string_view first_cookie;
     auto& cookies = scratch.cookies_;
     const auto begin_cookie = [&] {
@@ -325,18 +348,21 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
             cookies.append("; ");
         }
     };
+    const auto append_cookie_field = [&](std::string_view field) {
+        if (first_cookie.empty() && cookies.size() == 0) {
+            first_cookie = field;
+        } else {
+            begin_cookie();
+            cookies.append(field);
+        }
+    };
     for (const auto& field : exchange.request_headers()) {
         const auto name = field.name();
         if (add_user_agent && name.size() == 10U && http_ascii_equals_ignore_case(name, "user-agent")) {
             add_user_agent = false;
         }
         if (name.size() == 6U && http_ascii_equals_ignore_case(name, "cookie")) {
-            if (first_cookie.empty() && cookies.size() == 0) {
-                first_cookie = field.value();
-            } else {
-                begin_cookie();
-                cookies.append(field.value());
-            }
+            append_cookie_field(field.value());
             continue;
         }
         prepared.push_back(http_header_view{name, field.value()});
@@ -345,20 +371,27 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     // RFC 9110 §9.3.8: TRACE reflects the request, so stored credentials stay
     // out; caller-written Cookie fields above remain the caller's choice.
     // Stored cookies belong to the fixed origin (RFC 6265 §5.4): a tunnel to
-    // another authority carries none. Empty jars have no expiry or path
-    // constraints to inspect.
-    if (jar_ && !jar_->empty() && request.method() != "TRACE" && addresses_origin(request)) {
-        const bool include_received = config_.received_cookies_ != http_client_received_cookie_policy::ignore;
-        jar_->visit_matching_cookies(request.target(), include_received, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
-            begin_cookie();
-            cookies.append(name);
-            cookies.push_back('=');
-            cookies.append(value);
-        });
+    // another authority carries none.
+    const auto* fixed = std::get_if<std::string>(&cookies_);
+    if ((!fixed || !fixed->empty()) && request.method() != "TRACE" && addresses_origin(request)) {
+        if (fixed) {
+            // All configured paths are "/"; OPTIONS * has no matching path.
+            const auto target = request.target();
+            if (target.starts_with('/') || http_cookie_jar::request_path_only(target).starts_with('/')) {
+                append_cookie_field(*fixed);
+            }
+        } else if (auto& jar = std::get<http_cookie_jar>(cookies_); !jar.empty()) {
+            jar.visit_matching_cookies(request.target(), true, std::chrono::system_clock::now(), [&](std::string_view name, std::string_view value) {
+                begin_cookie();
+                cookies.append(name);
+                cookies.push_back('=');
+                cookies.append(value);
+            });
+        }
     }
     const auto cookie_header_view = first_cookie.empty() ? cookies.view() : first_cookie;
     if (add_user_agent) {
-        prepared.push_back(http_header_view{"user-agent", config_.user_agent_});
+        prepared.push_back(http_header_view{"user-agent", user_agent_});
     }
     if (!cookie_header_view.empty()) {
         prepared.push_back(http_header_view{"cookie", cookie_header_view});
@@ -368,7 +401,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     }
     http_request_head_view head{
         .method_ = request.method(),
-        .scheme_ = config_.scheme_ == http_scheme::https ? "https" : "http",
+        .scheme_ = request.route().origin_.scheme() == http_scheme::https ? "https" : "http",
         .target_ = request.target(),
         .headers_ = prepared.view(),
         .field_source_ = request.options_.field_source_,
@@ -392,10 +425,9 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
 }
 
 void client_request_policy::retain_response_cookies(std::string_view request_target, const http_header_range_view& headers) {
-    if (!jar_ || config_.received_cookies_ == http_client_received_cookie_policy::ignore) {
-        return;
+    if (auto* jar = std::get_if<http_cookie_jar>(&cookies_)) {
+        jar->apply_response_cookies(request_target, headers, std::chrono::system_clock::now());
     }
-    jar_->apply_response_cookies(request_target, headers, std::chrono::system_clock::now());
 }
 
 }  // namespace detail

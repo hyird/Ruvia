@@ -16,6 +16,7 @@
 
 #include "http_field_text.h"
 #include "http_uri_syntax.h"
+#include "http_wire_writer.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
@@ -523,32 +524,31 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
 }
 
 std::string http_cookie_jar::format_cookie_header(std::string_view request_target, bool include_received, std::chrono::system_clock::time_point now) {
-    detail::http_header_descriptor_storage<http_header_view, 256> matched;
+    // Expiration compacts the jar before the first visit. The selected entries
+    // stay put until emission, so only their addresses need staging.
+    detail::http_header_descriptor_storage<const stored_cookie*, 256> matched;
     std::size_t total_bytes = 0;
-    constexpr auto max_bytes = std::string{}.max_size();
-    visit_matching_cookies(request_target, include_received, now, [&matched, &total_bytes](std::string_view name, std::string_view value) {
+    visit_matching_entries(request_target, include_received, now, [&matched, &total_bytes](const stored_cookie& cookie) {
         const std::size_t separator_bytes = matched.size() == 0 ? 0 : 2;
-        const auto remaining = max_bytes - total_bytes;
-        if (remaining < separator_bytes + 1 || name.size() > remaining - separator_bytes - 1 || value.size() > remaining - separator_bytes - 1 - name.size()) {
+        const auto remaining = std::string{}.max_size() - total_bytes;
+        const auto pair_bytes = cookie_request_pair_size(cookie.name_, cookie.value_);
+        if (remaining < separator_bytes || pair_bytes > remaining - separator_bytes) {
             throw std::length_error("cookie request header length is not representable");
         }
-        total_bytes += separator_bytes + cookie_request_pair_size(name, value);
-        matched.append(http_header_view{name, value});
+        total_bytes += separator_bytes + pair_bytes;
+        matched.append(&cookie);
     });
-    std::string output;
-    const auto pairs = matched.view();
-    if (pairs.empty()) {
-        return output;
-    }
-    output.reserve(total_bytes);
-    for (std::size_t i = 0; i < pairs.size(); ++i) {
-        if (i != 0) {
-            output.append("; ", 2);
+    std::string output(total_bytes, '\0');
+    detail::http_raw_wire_sink sink(output.data());
+    for (const auto* cookie : matched.view()) {
+        if (sink.position() != output.data()) {
+            sink.append("; ");
         }
-        output.append(pairs[i].name());
-        output.push_back('=');
-        output.append(pairs[i].value());
+        sink.append(cookie->name_);
+        sink.append('=');
+        sink.append(cookie->value_);
     }
+    detail::check_http_wire_end(sink.position(), output.data() + total_bytes);
     return output;
 }
 

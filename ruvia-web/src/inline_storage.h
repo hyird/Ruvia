@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
@@ -62,6 +63,13 @@ public:
         return std::span<const http_header_view>(inline_.data(), size_);
     }
     std::span<const http_header_view> view() const&& = delete;
+
+    [[nodiscard]] std::vector<http_header_view> take_fields() && {
+        if (overflow_.capacity() != 0) {
+            return std::move(overflow_);
+        }
+        return {inline_.data(), inline_.data() + size_};
+    }
 
     [[nodiscard]] operator std::span<const http_header_view>() const& noexcept RUVIA_LIFETIMEBOUND {
         return view();
@@ -160,6 +168,10 @@ public:
         return heap_.empty() ? std::string_view(inline_.data(), inline_size_) : std::string_view(heap_);
     }
     std::string_view view() const&& = delete;
+
+    [[nodiscard]] std::string take_text() && {
+        return heap_.empty() ? std::string(inline_.data(), inline_size_) : std::move(heap_);
+    }
 
 private:
     std::array<char, inline_capacity> inline_;
