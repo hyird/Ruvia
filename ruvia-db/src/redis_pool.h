@@ -497,6 +497,7 @@ public:
 
 private:
     friend class redis_subscription_connection;
+    struct active_operation;
 
     void link(redis_subscription_connection& connection) noexcept;
     void unlink(redis_subscription_connection& connection) noexcept;
@@ -591,11 +592,7 @@ public:
     task<void> join();
 
     [[nodiscard]] bool empty() const noexcept;
-    // `io_metrics` is the request's counter block, or null outside a request.
-    [[nodiscard]] redis_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics) const;
-    [[nodiscard]] redis_executor get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics) const;
-    [[nodiscard]] redis_client_runtime& default_runtime() const;
-    [[nodiscard]] redis_client_runtime& runtime_for(std::string_view alias) const;
+    [[nodiscard]] redis_client_runtime& runtime_for(std::optional<std::string_view> alias) const;
 
 private:
     using entry_type = std::unique_ptr<redis_client_runtime>;
@@ -612,19 +609,6 @@ struct redis_executor_access final {
         request_io_metrics* io_metrics,
         operation_options options,
         stop_token request_stop) noexcept;
-
-    [[nodiscard]] static redis_executor make_scoped(
-        const redis_registry& registry,
-        operation_scope& scope,
-        request_io_metrics* io_metrics,
-        const stop_token& request_stop);
-
-    [[nodiscard]] static redis_executor make_scoped(
-        const redis_registry& registry,
-        std::string_view alias,
-        operation_scope& scope,
-        request_io_metrics* io_metrics,
-        const stop_token& request_stop);
 
     [[nodiscard]] static redis_executor make_scoped(
         const redis_client& client,

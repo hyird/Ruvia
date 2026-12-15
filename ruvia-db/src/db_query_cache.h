@@ -49,8 +49,7 @@ inline constexpr std::array<std::string_view, db_cache_shapes.size()> db_cache_s
 // Builds the backing-store generation counter key for a normalized tag (`__global__` for namespace-wide invalidation).
 [[nodiscard]] std::string db_cache_generation_key(std::string_view prefix, std::string_view normalized_tag);
 
-// Extracts normalized SQL table tags referenced by a SELECT/CTE read query or modified by an execute/DDL/write SQL statement.
-void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_tags);
+// Normalized table tags modified by a DDL or DML statement.
 void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_tags, bool& out_wildcard);
 
 // Key functions take the immutable prefix already built for this cache owner.

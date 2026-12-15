@@ -113,21 +113,24 @@ void redis_subscription_connection::abort(client_abort_reason reason) noexcept {
     connection_.abort(reason);
 }
 
+struct redis_subscription_set::active_operation final {
+    explicit active_operation(redis_subscription_set& owner) noexcept :
+        owner_(owner) {
+        ++owner_.active_operations_;
+    }
+    active_operation(const active_operation&) = delete;
+    active_operation& operator=(const active_operation&) = delete;
+    ~active_operation() {
+        if (--owner_.active_operations_ == 0 && owner_.closing_) {
+            owner_.idle_.notify();
+        }
+    }
+
+    redis_subscription_set& owner_;
+};
+
 task<void> redis_subscription_connection::send(redis_owned_command command, bool subscribes) {
-    struct active_operation_guard final {
-        redis_subscription_set& owner_;
-        explicit active_operation_guard(redis_subscription_set& owner) noexcept :
-            owner_(owner) {
-            ++owner_.active_operations_;
-        }
-        active_operation_guard(const active_operation_guard&) = delete;
-        active_operation_guard& operator=(const active_operation_guard&) = delete;
-        ~active_operation_guard() {
-            if (--owner_.active_operations_ == 0 && owner_.closing_) {
-                owner_.idle_.notify();
-            }
-        }
-    } active_operation{owner_};
+    redis_subscription_set::active_operation active(owner_);
     auto lease = acquire_operation_lane(write_active_, "redis subscription command is already in progress");
     throw_if_closed();
     const operation_deadline operation_timeout_value(options_.timeout_);
@@ -165,20 +168,7 @@ bool redis_subscription_connection::accept_reply(redis_value&& reply) {
 }
 
 task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(operation_options operation) {
-    struct active_operation_guard final {
-        redis_subscription_set& owner_;
-        explicit active_operation_guard(redis_subscription_set& owner) noexcept :
-            owner_(owner) {
-            ++owner_.active_operations_;
-        }
-        active_operation_guard(const active_operation_guard&) = delete;
-        active_operation_guard& operator=(const active_operation_guard&) = delete;
-        ~active_operation_guard() {
-            if (--owner_.active_operations_ == 0 && owner_.closing_) {
-                owner_.idle_.notify();
-            }
-        }
-    } active_operation{owner_};
+    redis_subscription_set::active_operation active(owner_);
     auto lease = acquire_operation_lane(read_active_, "redis subscription read is already in progress");
     if (closed_) {
         co_return std::nullopt;

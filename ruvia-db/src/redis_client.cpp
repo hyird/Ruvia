@@ -154,27 +154,12 @@ bool redis_registry::empty() const noexcept {
     return runtimes_.empty();
 }
 
-redis_executor redis_registry::get(operation_scope& operation_scope, request_io_metrics* io_metrics) const {
-    return default_runtime().executor(operation_scope, io_metrics);
-}
-
-redis_executor redis_registry::get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics) const {
-    return runtime_for(alias).executor(operation_scope, io_metrics);
-}
-
-redis_client_runtime& redis_registry::default_runtime() const {
-    const auto default_pool_index = alias_index_.default_index();
-    if (!default_pool_index.has_value()) {
-        throw redis_error(backend_error_code::not_configured, "default redis is not configured");
+redis_client_runtime& redis_registry::runtime_for(std::optional<std::string_view> alias) const {
+    const auto index = alias ? alias_index_.find(*alias) : alias_index_.default_index();
+    if (!index) {
+        throw redis_error(backend_error_code::not_configured, alias ? "redis is not configured" : "default redis is not configured");
     }
-    return *runtimes_[*default_pool_index];
-}
-
-redis_client_runtime& redis_registry::runtime_for(std::string_view alias) const {
-    if (const auto match = alias_index_.find(alias)) {
-        return *runtimes_[*match];
-    }
-    throw redis_error(backend_error_code::not_configured, "redis is not configured");
+    return *runtimes_[*index];
 }
 
 redis_client_runtime::redis_client_runtime(asio::io_context& io_context, const worker_ref& worker_value, redis_config_storage config) :
@@ -295,23 +280,6 @@ redis_executor redis_client_state::executor() {
 redis_executor redis_client_state::scoped_executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
     lifecycle().require_ready();
     return redis_executor_access::make_scoped(runtime_, scope, io_metrics, {.stop_token_ = lifecycle().token()}, request_stop);
-}
-
-redis_executor redis_executor_access::make_scoped(
-    const redis_registry& registry,
-    operation_scope& scope,
-    request_io_metrics* io_metrics,
-    const stop_token& request_stop) {
-    return make_scoped(registry.default_runtime(), scope, io_metrics, {}, request_stop);
-}
-
-redis_executor redis_executor_access::make_scoped(
-    const redis_registry& registry,
-    std::string_view alias,
-    operation_scope& scope,
-    request_io_metrics* io_metrics,
-    const stop_token& request_stop) {
-    return make_scoped(registry.runtime_for(alias), scope, io_metrics, {}, request_stop);
 }
 
 redis_executor redis_executor_access::make_scoped(

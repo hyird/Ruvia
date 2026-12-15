@@ -30,6 +30,7 @@ namespace ruvia::detail {
 // errors to avoid leaking row values in generic exception messages.
 [[nodiscard]] db_error mariadb_error(std::string_view operation, unsigned int native_code, const char* sql_state, const char* message, backend_error_code code);
 [[nodiscard]] db_error mysql_error(st_mysql& connection, std::string_view operation, backend_error_code code);
+void clear_mariadb_error(st_mysql& connection) noexcept;
 
 [[nodiscard]] bool mariadb_connection_failure(unsigned int native_code) noexcept;
 [[nodiscard]] bool possible_maria_commit_on_error(std::string_view sql) noexcept;
@@ -207,7 +208,8 @@ void abandon_mariadb_prepared(mariadb_prepared_run& run) noexcept;
 
 [[nodiscard]] std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, st_mysql_stmt& statement, std::span<const db_value> params);
 [[nodiscard]] st_mysql_bind* bind_mariadb_stmt_results(mariadb_statement_cache& cache, const st_mysql_field* fields, std::size_t count);
-void append_mariadb_stmt_field(mariadb_statement_cache& cache, db_rows_storage& storage, st_mysql_stmt& statement, std::size_t index, const st_mysql_field& field, const st_mysql_bind& bind, const mariadb_column& column);
+void append_mysql_text_row(db_rows_storage& storage, const st_mysql_field* fields, std::size_t field_count, char** row, const unsigned long* lengths);
+void append_mariadb_stmt_row(mariadb_statement_cache& cache, db_rows_storage& storage, st_mysql_stmt& statement);
 [[nodiscard]] db_error mariadb_stmt_error(st_mysql_stmt& statement, std::string_view operation, backend_error_code code = backend_error_code::command_failed);
 
 struct mariadb_driver;

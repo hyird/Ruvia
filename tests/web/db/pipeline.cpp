@@ -1,11 +1,9 @@
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
@@ -52,15 +50,23 @@ RUVIA_DB_PROJECTION(prepared_shape,
 
 }  // namespace pipeline_test
 
+namespace {
+
+constexpr std::string_view plan_query = "SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1";
+
+[[nodiscard]] std::int64_t plan_executions(const ruvia::db_rows& rows) {
+    EXPECT_EQ(rows.size(), 1U);
+    return rows.empty() ? 0 : rows.front().at("executions").as<std::int64_t>().value_or(0);
+}
+
+}  // namespace
+
 TEST(Ruvia, db_transaction_pipeline_follows_moves_and_rejects_expired_flushes) {
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
         {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.rows_ = {"inside"}, .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {}, [&](db_client& connected) -> task<void> {
         std::optional<db_pipeline> pipeline;
         std::optional<task<std::vector<db_pipeline_result>>> pending;
         co_await connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}).in_transaction([&](db_transaction& original) -> task<void> {
@@ -89,12 +95,7 @@ TEST(Ruvia, db_postgresql_exhausted_stream_preserves_buffered_results_and_connec
             replies.push_back({.rows_ = {"buffered-a", "buffered-b"}, .command_ = "SELECT 2"});
         }
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-        decltype(auto) context = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-        auto config = peer.config();
-        config.pool_size_per_worker_ = 1;
-        db_client client(attachment.loop(), config);
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             for (int iteration = 0; iteration < 3; ++iteration) {
                 auto stream = co_await executor.query_stream("SELECT v FROM streamed WHERE id > $1", iteration);
@@ -140,10 +141,7 @@ TEST(Ruvia, db_postgresql_utc_parameters_keep_the_offset_in_buffered_and_streame
         replies.push_back({.rows_ = {result}});
     }
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         const auto expected = seconds + std::chrono::microseconds(123456);
         for (int i = 0; i < 3; ++i) {
@@ -172,20 +170,6 @@ TEST(Ruvia, db_postgresql_utc_parameters_keep_the_offset_in_buffered_and_streame
 TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes) {
     using namespace ruvia;
     using namespace std::chrono;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     const utc_microseconds modern = sys_days(year{2024} / 2 / 29) + microseconds{123456};
     const utc_microseconds historical = sys_days(year{1900} / 1 / 1) + microseconds{123456};
     const utc_microseconds before_epoch = utc_microseconds{} - microseconds{1};
@@ -213,8 +197,7 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
     };
     const temporal_case st_johns{first_ad, year{1} / 1 / 1, "0001-12-31 20:29:08.123456-03:30:52 BC"};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET bytea_output = 'hex'");
         (void)co_await db.execute("SET TIME ZONE 'Asia/Kolkata'");
@@ -249,11 +232,7 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
                 check(rows.front(), expected);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         (void)co_await db.execute("SET TIME ZONE 'America/St_Johns'");
         (void)co_await db.execute("SET bytea_output = 'escape'");
@@ -300,20 +279,6 @@ TEST(Ruvia, db_postgresql_live_prepared_results_keep_timestamps_and_native_bytes
 TEST(Ruvia, db_postgresql_live_temporal_infinities_remain_distinct_from_null) {
     using namespace ruvia;
     using namespace std::chrono;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT day::date AS day, plain::timestamp AS plain, zoned::timestamptz AS zoned "
         "FROM (VALUES (0, $1::text, $1::text, $1::text), (1, NULL, NULL, NULL), "
@@ -324,8 +289,7 @@ TEST(Ruvia, db_postgresql_live_temporal_infinities_remain_distinct_from_null) {
     const utc_microseconds timestamp = sys_days{date} + hours{12} + minutes{34} + seconds{56} + microseconds{123456};
     constexpr std::array<std::optional<std::string_view>, 3> specials{"infinity", std::nullopt, "-infinity"};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET TIME ZONE 'UTC'");
         const auto check_special = []<typename value_type>(const db_field& field, std::optional<std::string_view> expected) {
@@ -379,20 +343,6 @@ TEST(Ruvia, db_postgresql_live_temporal_infinities_remain_distinct_from_null) {
 
 TEST(Ruvia, db_postgresql_live_native_xml_falls_back_to_text_in_prepared_and_streamed_queries) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT pos AS sample_id, document::xml AS \"XML Document\" "
         "FROM (VALUES (0, $1::text), (1, NULL), (2, $2::text)) AS samples(pos, document) ORDER BY pos";
@@ -403,8 +353,7 @@ TEST(Ruvia, db_postgresql_live_native_xml_falls_back_to_text_in_prepared_and_str
     constexpr std::array<std::string_view, 2> names{"sample_id", "XML Document"};
     constexpr std::size_t row_count = 3;
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, std::size_t pos, std::size_t first) {
             SCOPED_TRACE(pos);
             EXPECT_EQ(row.at("sample_id").as<int>(), static_cast<int>(pos));
@@ -450,30 +399,12 @@ TEST(Ruvia, db_postgresql_live_native_xml_falls_back_to_text_in_prepared_and_str
 
         const auto rows = co_await db.query(sql, documents[1], documents[0]);
         check_buffered(rows, 1);
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 3);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 3);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_native_oid_and_tid_fall_back_to_text) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT object_id AS \"Object ID\", tuple_id AS \"Tuple ID\" "
         "FROM (VALUES (0, $1::oid, $2::tid), (1, NULL, NULL)) AS samples(pos, object_id, tuple_id) ORDER BY pos";
@@ -484,8 +415,7 @@ TEST(Ruvia, db_postgresql_live_native_oid_and_tid_fall_back_to_text) {
         {"2147483648", "(8192,9)"},
     }};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check = [&](const db_row& row, const auto& sample, bool missing) {
             EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
             for (std::size_t column = 0; column < names.size(); ++column) {
@@ -511,11 +441,7 @@ TEST(Ruvia, db_postgresql_live_native_oid_and_tid_fall_back_to_text) {
                 check(rows[1], sample, true);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, samples.front()[0], samples.front()[1]);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -533,20 +459,6 @@ TEST(Ruvia, db_postgresql_live_native_oid_and_tid_fall_back_to_text) {
 
 TEST(Ruvia, db_postgresql_live_native_composite_preserves_empty_and_null_fields) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT payload AS \"Native Result\", (payload).label AS \"Nested Label\" "
         "FROM (VALUES (0, ROW($1::integer, ''::text)::pg_temp.composite_result), "
@@ -556,8 +468,7 @@ TEST(Ruvia, db_postgresql_live_native_composite_preserves_empty_and_null_fields)
     constexpr std::array<std::string_view, 2> names{"Native Result", "Nested Label"};
     constexpr std::array<std::optional<std::string_view>, 4> labels{"", std::nullopt, std::nullopt, "left,right"};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         // PostgreSQL gives even a temporary table its own named composite type.
         (void)co_await db.execute("CREATE TEMP TABLE composite_result (sample_id integer, label text)");
         const auto check_field = [](const db_field& field, std::optional<std::string_view> expected) {
@@ -602,30 +513,12 @@ TEST(Ruvia, db_postgresql_live_native_composite_preserves_empty_and_null_fields)
         }
         EXPECT_FALSE(co_await stream.read());
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_native_money_preserves_server_text_and_ownership) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT amount AS \"Invoice Total\" "
         "FROM (VALUES (0, $1::numeric::money), (1, NULL), (2, $2::numeric::money)) AS samples(pos, amount) ORDER BY pos";
@@ -634,8 +527,7 @@ TEST(Ruvia, db_postgresql_live_native_money_preserves_server_text_and_ownership)
     constexpr std::string_view zero = "$0.00";
     constexpr std::string_view column = "Invoice Total";
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET lc_monetary = 'C'");
         const auto check_field = [](const db_field& field, std::optional<std::string_view> expected) {
             EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
@@ -653,11 +545,7 @@ TEST(Ruvia, db_postgresql_live_native_money_preserves_server_text_and_ownership)
         check_buffered(co_await db.query(sql, "-42.05", "0"), negative, zero);
         const auto retained = co_await db.query(sql, "1234567.8", "-42.05");
         check_buffered(retained, positive, negative);
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         std::optional<std::string> owned;
         {
@@ -687,20 +575,6 @@ TEST(Ruvia, db_postgresql_live_native_money_preserves_server_text_and_ownership)
 TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
     using namespace ruvia;
     using namespace std::chrono;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT stamp::date AS day, stamp, ARRAY[stamp::date] AS days FROM "
         "(SELECT $1::timestamp + step * INTERVAL '1 day' AS stamp "
@@ -709,8 +583,7 @@ TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
     constexpr std::array dates{year{0} / 2 / 28, year{0} / 2 / 29, year{0} / 3 / 1};
     constexpr std::array<std::string_view, 3> date_text{"0001-02-28 BC", "0001-02-29 BC", "0001-03-01 BC"};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         const auto check = [&](const db_row& row, std::size_t pos) {
             SCOPED_TRACE(date_text[pos]);
@@ -732,11 +605,7 @@ TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
                 }
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, start);
         for (std::size_t pos = 0; pos < dates.size(); ++pos) {
@@ -770,20 +639,6 @@ TEST(Ruvia, db_postgresql_live_native_dates_cross_the_bc_leap_day) {
 
 TEST(Ruvia, db_postgresql_live_native_bit_strings_preserve_width_and_null) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT bits::bit(10) AS fixed_bits, bits AS varying_bits "
         "FROM (VALUES (0, $1::varbit), (1, $2::varbit), (2, B''::varbit), (3, NULL)) "
@@ -791,8 +646,7 @@ TEST(Ruvia, db_postgresql_live_native_bit_strings_preserve_width_and_null) {
     constexpr std::array<std::optional<std::string_view>, 4> varying{"00101", "001010", "", std::nullopt};
     constexpr std::array<std::optional<std::string_view>, 4> fixed{"0010100000", "0010100000", "0000000000", std::nullopt};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_field = [](const db_field& field, std::optional<std::string_view> expected) {
             EXPECT_EQ(field.is_null(), !expected);
             if (expected) {
@@ -813,11 +667,7 @@ TEST(Ruvia, db_postgresql_live_native_bit_strings_preserve_width_and_null) {
                 check_row(rows[pos], pos);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, *varying[0], *varying[1]);
         for (std::size_t pos = 0; pos < varying.size(); ++pos) {
@@ -834,20 +684,6 @@ TEST(Ruvia, db_postgresql_live_native_bit_strings_preserve_width_and_null) {
 
 TEST(Ruvia, db_postgresql_live_native_log_positions_keep_canonical_text) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT lsn AS \"WAL Position\" "
         "FROM (VALUES (0, $1::pg_lsn), (1, '0/0'::pg_lsn), (2, 'ffffffff/ffffffff'::pg_lsn), (3, NULL)) "
@@ -856,8 +692,7 @@ TEST(Ruvia, db_postgresql_live_native_log_positions_keep_canonical_text) {
     constexpr std::array<std::optional<std::string_view>, 4> expected{"A/BCDEF", "0/0", "FFFFFFFF/FFFFFFFF", std::nullopt};
     constexpr std::string_view input = "0000000a/000bcdef";
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, std::size_t pos) {
             SCOPED_TRACE(pos);
             const auto field = row.at(names.front());
@@ -873,11 +708,7 @@ TEST(Ruvia, db_postgresql_live_native_log_positions_keep_canonical_text) {
                 check_row(rows[pos], pos);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, input);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -895,20 +726,6 @@ TEST(Ruvia, db_postgresql_live_native_log_positions_keep_canonical_text) {
 
 TEST(Ruvia, db_postgresql_live_native_snapshots_preserve_canonical_text_and_nulls) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT snap AS \"MVCC Snapshot\", pg_snapshot_xmax(snap) AS \"Upper XID\" "
         "FROM (VALUES (0, $1::pg_snapshot), (1, NULL), (2, $2::pg_snapshot)) AS samples(pos, snap) ORDER BY pos";
@@ -921,8 +738,7 @@ TEST(Ruvia, db_postgresql_live_native_snapshots_preserve_canonical_text_and_null
     constexpr snapshot_sample active{"04294967300:04294967310:04294967300,04294967307", "4294967300:4294967310:4294967300,4294967307", 4294967310ULL};
     constexpr snapshot_sample idle{"240:240:", "240:240:", 240};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, const snapshot_sample* expected) {
             EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
             const auto snapshot = row.at(names[0]);
@@ -943,11 +759,7 @@ TEST(Ruvia, db_postgresql_live_native_snapshots_preserve_canonical_text_and_null
             }
         }
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, active.input_, idle.input_);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -965,20 +777,6 @@ TEST(Ruvia, db_postgresql_live_native_snapshots_preserve_canonical_text_and_null
 
 TEST(Ruvia, db_postgresql_live_native_jsonpath_preserves_canonical_text_and_nulls) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT path AS \"JSON Path\" "
         "FROM (VALUES (0, $1::text::jsonpath), (1, NULL::jsonpath), (2, $2::text::jsonpath)) "
@@ -987,8 +785,7 @@ TEST(Ruvia, db_postgresql_live_native_jsonpath_preserves_canonical_text_and_null
     constexpr std::array<std::string_view, 2> inputs{"lax $.items[0].name", "strict $.enabled"};
     constexpr std::array<std::string_view, 2> canonical{R"($."items"[0]."name")", R"(strict $."enabled")"};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, std::optional<std::string_view> expected) {
             EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
             const auto field = row.find(names.front()).value_;
@@ -1007,11 +804,7 @@ TEST(Ruvia, db_postgresql_live_native_jsonpath_preserves_canonical_text_and_null
                 check_row(rows[2], canonical[last]);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, inputs[0], inputs[1]);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -1029,20 +822,6 @@ TEST(Ruvia, db_postgresql_live_native_jsonpath_preserves_canonical_text_and_null
 
 TEST(Ruvia, db_postgresql_live_native_text_search_names_keep_canonical_text_and_nulls) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT cfg AS \"Search Config\", dict AS \"Search Dictionary\" "
         "FROM (VALUES (0, $1::regconfig, NULL::regdictionary), (1, NULL, $2::regdictionary), "
@@ -1052,8 +831,7 @@ TEST(Ruvia, db_postgresql_live_native_text_search_names_keep_canonical_text_and_
     constexpr std::array<std::string_view, 3> configs{"english", "german", "french"};
     constexpr std::array<std::string_view, 3> dictionaries{"english_stem", "german_stem", "french_stem"};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET search_path = pg_catalog");
         const auto check_row = [&](const db_row& row, std::size_t pos, std::size_t variant) {
             SCOPED_TRACE(pos);
@@ -1080,11 +858,7 @@ TEST(Ruvia, db_postgresql_live_native_text_search_names_keep_canonical_text_and_
                 check_row(rows[pos], pos, variant);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, qualified(configs[0]), qualified(dictionaries[0]));
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -1102,20 +876,6 @@ TEST(Ruvia, db_postgresql_live_native_text_search_names_keep_canonical_text_and_
 
 TEST(Ruvia, db_postgresql_live_native_tsvector_keeps_weights_positions_and_empty_values) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT document, length(document) AS lexemes "
         "FROM (VALUES (0, $1::tsvector), (1, NULL), (2, $2::tsvector)) AS samples(pos, document) ORDER BY pos";
@@ -1127,8 +887,7 @@ TEST(Ruvia, db_postgresql_live_native_tsvector_keeps_weights_positions_and_empty
     constexpr sample weighted{"beta:2B alpha:3D,1A", "'alpha':1A,3 'beta':2B", 2};
     constexpr sample empty{"", "", 0};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [](const db_row& row, const sample* expected) {
             const auto value = row.at("document");
             EXPECT_EQ(value.type(), expected ? db_value_type::string : db_value_type::null);
@@ -1147,11 +906,7 @@ TEST(Ruvia, db_postgresql_live_native_tsvector_keeps_weights_positions_and_empty
             }
         }
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, empty.input_, weighted.input_);
         for (const auto* expected : std::array<const sample*, 3>{&empty, nullptr, &weighted}) {
@@ -1168,20 +923,6 @@ TEST(Ruvia, db_postgresql_live_native_tsvector_keeps_weights_positions_and_empty
 
 TEST(Ruvia, db_postgresql_live_native_jsonb_arrays_keep_canonical_text_and_nulls) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT payload FROM (VALUES (0, $1::jsonb), (1, NULL), (2, 'null'::jsonb), (3, '[]'::jsonb)) "
         "AS samples(pos, payload) ORDER BY pos";
@@ -1193,8 +934,7 @@ TEST(Ruvia, db_postgresql_live_native_jsonb_arrays_keep_canonical_text_and_nulls
         "[]",
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, std::size_t pos) {
             SCOPED_TRACE(pos);
             const auto field = row.at("payload");
@@ -1209,11 +949,7 @@ TEST(Ruvia, db_postgresql_live_native_jsonb_arrays_keep_canonical_text_and_nulls
                 check_row(rows[pos], pos);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, input);
         for (std::size_t pos = 0; pos < expected.size(); ++pos) {
@@ -1230,20 +966,6 @@ TEST(Ruvia, db_postgresql_live_native_jsonb_arrays_keep_canonical_text_and_nulls
 
 TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr auto min_i64 = std::numeric_limits<std::int64_t>::min();
     constexpr auto max_i64 = std::numeric_limits<std::int64_t>::max();
     constexpr auto max_u64 = std::numeric_limits<std::uint64_t>::max();
@@ -1268,8 +990,7 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
         "0.00000000000000000000000000001::numeric AS excess_scale, "
         "'12345678901234567890123456789x'::text AS malformed, "
         "'NaN'::numeric AS nan, 'Infinity'::numeric AS pos_inf, '-Infinity'::numeric AS neg_inf";
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_error = []<typename value_type>(const db_field& field, conversion_error::code_type expected) {
             try {
                 (void)field.as<value_type>();
@@ -1332,11 +1053,7 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
                 check(rows.front(), signed_value);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, max_i64, max_u64, tiny_float, tiny_double, exact, nullptr);
         const auto row = co_await stream.read();
@@ -1350,20 +1067,6 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
 
 TEST(Ruvia, db_postgresql_live_prepared_numeric_casts_preserve_unsigned_values_and_scale) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::array<std::string_view, 2> names{"Unsigned units", "Rounded share"};
     struct sample final {
         std::uint64_t units_;
@@ -1393,8 +1096,7 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_casts_preserve_unsigned_values_a
         EXPECT_EQ(share->to_string(), expected.rounded_);
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         for (const auto& input : samples) {
             const auto statement = statement_for(input);
             const auto rows = co_await db.query(statement.sql(), statement.params());
@@ -1406,11 +1108,7 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_casts_preserve_unsigned_values_a
         }
 
         const auto statement = statement_for(samples[1]);
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", statement.sql());
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<int>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, statement.sql())), 2);
         auto stream = co_await db.query_stream(statement.sql(), statement.params());
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
         const auto row = co_await stream.read();
@@ -1424,20 +1122,6 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_casts_preserve_unsigned_values_a
 
 TEST(Ruvia, db_postgresql_live_prepared_aliased_float64_preserves_signed_zero) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::array<std::string_view, 2> names{"Sensor Reading", "Reading Bits"};
     // float8send exposes PostgreSQL's native scalar encoding as bytea.
     constexpr std::string_view select =
@@ -1451,8 +1135,7 @@ TEST(Ruvia, db_postgresql_live_prepared_aliased_float64_preserves_signed_zero) {
     constexpr sample negative_zero{-0.0, {std::byte{0x80}}};
     constexpr sample positive_zero{0.0, {}};
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, const sample* expected) {
             EXPECT_TRUE(std::ranges::equal(row.column_names(), names));
             const auto reading = row.at(names[0]);
@@ -1496,30 +1179,12 @@ TEST(Ruvia, db_postgresql_live_prepared_aliased_float64_preserves_signed_zero) {
         EXPECT_FALSE(co_await stream.read());
 
         check_buffered(co_await db.query(select, positive_zero.value_, negative_zero.value_), positive_zero, negative_zero);
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_generated_identity_aliases_keep_native_integer_values) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::array<std::string_view, 3> names{"Small ID", "Standard ID", "Wide ID"};
     constexpr std::string_view insert =
         R"(INSERT INTO identity_alias_samples (sample) VALUES ($1) RETURNING small_id AS "Small ID", standard_id AS "Standard ID", wide_id AS "Wide ID")";
@@ -1535,8 +1200,7 @@ TEST(Ruvia, db_postgresql_live_generated_identity_aliases_keep_native_integer_va
         EXPECT_EQ(row[2].as<std::string>(), std::to_string(wide_id));
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMP TABLE identity_alias_samples ("
             "sample text PRIMARY KEY, "
@@ -1559,11 +1223,7 @@ TEST(Ruvia, db_postgresql_live_generated_identity_aliases_keep_native_integer_va
                 check_row(selected.front(), i - 1);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
 
         auto stream = co_await db.query_stream(select, samples.back());
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -1579,20 +1239,6 @@ TEST(Ruvia, db_postgresql_live_generated_identity_aliases_keep_native_integer_va
 TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
     using namespace ruvia;
     using namespace std::string_view_literals;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr auto sql =
         R"(SELECT id, v, array_send(v) AS wire FROM (VALUES
             (1, '[-1:0][4:5]={{NULL,""},{"NULL","a,b"}}'::text[]),
@@ -1655,8 +1301,7 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
             }
         }
     };
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET bytea_output = 'hex'");
         const auto original = co_await db.query(sql, 1);
         EXPECT_EQ(original.size(), 4U);
@@ -1668,11 +1313,7 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
                 check_row(row, id++);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         (void)co_await db.execute("SET bytea_output = 'escape'");
         auto stream = co_await db.query_stream(sql, 1);
@@ -1700,20 +1341,6 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
 TEST(Ruvia, db_postgresql_live_prepared_numeric_and_date_arrays_follow_each_executions_bounds) {
     using namespace ruvia;
     using namespace std::chrono;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql = R"(SELECT $1::numeric[] AS "Net amounts", $2::date[] AS "Posting dates")";
     constexpr std::array<std::string_view, 2> names{"Net amounts", "Posting dates"};
     using amounts_array = std::vector<std::optional<decimal>>;
@@ -1744,19 +1371,14 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_and_date_arrays_follow_each_exec
         check_row(rows.front(), expected);
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         check_buffered(co_await db.query(sql, conventional.amounts_, conventional.dates_), conventional);
         const auto prepared = co_await db.query(sql, bounded.amounts_, bounded.dates_);
         check_buffered(prepared, bounded);
         check_buffered(co_await db.query(sql, shifted.amounts_, shifted.dates_), shifted);
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<int>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, conventional.amounts_, conventional.dates_);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -1782,20 +1404,6 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_and_date_arrays_follow_each_exec
 
 TEST(Ruvia, db_postgresql_live_native_uuid_array_preserves_element_and_row_nulls) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT ids AS \"Batch Members\" FROM (VALUES "
         "(0, ARRAY[$1::uuid, NULL::uuid, '00000000-0000-0000-0000-000000000000'::uuid]), "
@@ -1810,8 +1418,7 @@ TEST(Ruvia, db_postgresql_live_native_uuid_array_preserves_element_and_row_nulls
     };
     constexpr std::string_view input = "019535D9-3DF7-79FB-B466-FA907FA17F9E";
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, std::size_t pos) {
             SCOPED_TRACE(pos);
             const auto field = row.at(names.front());
@@ -1845,20 +1452,6 @@ TEST(Ruvia, db_postgresql_live_native_uuid_array_preserves_element_and_row_nulls
 
 TEST(Ruvia, db_postgresql_live_prepared_geometric_values_keep_native_text) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         R"sql(SELECT route AS "Route path", boxes AS "Bounding boxes" FROM (VALUES
             (0, ' [ ( 1.25, -2 ), ( 3, 4.5 ) ] '::path, '[-1:0][4:5]={{"(1,2),(3,4)";NULL};{NULL;"(-3,-4),(-1,-2)"}}'::box[]),
@@ -1884,8 +1477,7 @@ TEST(Ruvia, db_postgresql_live_prepared_geometric_values_keep_native_text) {
         }
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         for (const std::size_t start : {1U, 2U, 0U}) {
             const auto rows = co_await db.query(sql, start);
             EXPECT_TRUE(std::ranges::equal(rows.column_names(), names));
@@ -1894,11 +1486,7 @@ TEST(Ruvia, db_postgresql_live_prepared_geometric_values_keep_native_text) {
                 check_row(rows[index - start], index);
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<int>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, std::size_t{0});
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -1916,20 +1504,6 @@ TEST(Ruvia, db_postgresql_live_prepared_geometric_values_keep_native_text) {
 
 TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_metadata) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view text = " \xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\n\\x00 ";
     constexpr std::string_view json = "{ \"word\" : \"\xc3\xa9 e\\u0301 \\uD83D\\uDE00\" }";
     static constexpr std::string_view jsonb = "{\"word\": \"\xc3\xa9 e\xcc\x81 \xf0\x9f\x98\x80\"}";
@@ -1944,8 +1518,7 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
     constexpr std::string_view select =
         "SELECT plain AS \"Text_\xe9\x9b\xaa\", original, normalized, payload "
         "FROM prepared_documents WHERE id >= $1 ORDER BY id";
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         constexpr fixed_string mixed_bindings =
             "SELECT ARRAY[$1::bigint, $2::bigint, $3::bigint, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8::bigint, $9::bigint] AS numbers, "
             "$10::bytea AS binary_value, $11::double precision AS non_integral";
@@ -2066,33 +1639,14 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
         EXPECT_FALSE(co_await empty_stream.read());
         EXPECT_TRUE(std::ranges::equal(empty_stream.column_names(), names));
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_prepared_custom_types_follow_result_shape_changes) {
     using namespace ruvia;
     using namespace pipeline_test;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view select = "SELECT * FROM prepared_shapes WHERE id >= $1 ORDER BY id";
-    constexpr std::string_view plans = "SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1";
     constexpr std::array<std::string_view, 5> original_names{"id", "score", "state", "point", "states"};
     constexpr std::array<std::string_view, 6> changed_names{"id", "score", "state", "point", "states", "note"};
     using text = std::optional<std::string_view>;
@@ -2115,12 +1669,7 @@ TEST(Ruvia, db_postgresql_live_prepared_custom_types_follow_result_shape_changes
             EXPECT_EQ(field.type(), native[index][i] ? (i == 0 ? db_value_type::signed_value : db_value_type::string) : db_value_type::null);
         }
     };
-    const auto check_plans = [](const db_rows& rows) {
-        ASSERT_EQ(rows.size(), 1U);
-        EXPECT_GE(rows.front().at("executions").as<std::int64_t>().value_or(0), 2);
-    };
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET standard_conforming_strings = on");
         (void)co_await db.execute("CREATE DOMAIN pg_temp.shape_score AS integer CHECK (VALUE >= 0)");
         (void)co_await db.execute(R"(CREATE TYPE pg_temp.shape_state AS ENUM ('cold', 'comma,quote"slash\', 'NULL'))");
@@ -2140,7 +1689,7 @@ TEST(Ruvia, db_postgresql_live_prepared_custom_types_follow_result_shape_changes
         const auto empty = co_await db.query(select, 5);
         EXPECT_TRUE(empty.empty());
         EXPECT_TRUE(std::ranges::equal(empty.column_names(), original_names));
-        check_plans(co_await db.query(plans, select));
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
 
         // SELECT * acquires a new result shape while the old prepared plan is still cached.
         (void)co_await db.execute("ALTER TABLE prepared_shapes ADD COLUMN note text");
@@ -2195,26 +1744,12 @@ TEST(Ruvia, db_postgresql_live_prepared_custom_types_follow_result_shape_changes
         const auto empty_after = co_await db.query(select, 5);
         EXPECT_TRUE(empty_after.empty());
         EXPECT_TRUE(std::ranges::equal(empty_after.column_names(), changed_names));
-        check_plans(co_await db.query(plans, select));
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::array octets{
         std::byte{0x00}, std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}, std::byte{0x55}, std::byte{0x76}, std::byte{0x77},
         std::byte{0x88}, std::byte{0x99}, std::byte{0xaa}, std::byte{0xbb}, std::byte{0xcc}, std::byte{0xdd}, std::byte{0xee}, std::byte{0xff}
@@ -2238,8 +1773,7 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
         "SELECT id AS \"Device ID\", uuid_send(id) AS wire, ip AS \"Host Address\", subnet AS \"Route/Prefix\", "
         "mac AS \"MAC Address\", mac8 AS \"MAC Address (EUI-64)\" "
         "FROM samples WHERE $3::integer <> 0 ORDER BY pos * $3";
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_text = [](const db_field& field, std::optional<std::string_view> expected) {
             EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(field.is_null(), !expected);
@@ -2316,7 +1850,7 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
                 }
             }
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
+        const auto plans = co_await db.query(plan_query, select);
         EXPECT_EQ(plans.size(), 2U);
         for (const auto& plan : plans) {
             EXPECT_GE(plan.at("executions").as<std::int64_t>().value_or(0), 2);
@@ -2361,20 +1895,6 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
 
 TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::array<std::string_view, 3> names{"span", "clock", "zoned"};
     struct style_sample final {
         std::string_view name_;
@@ -2451,8 +1971,7 @@ TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style
         "(8, $1::interval, NULL, NULL), (9, $2::interval, NULL, NULL), (10, NULL, NULL, NULL)) "
         "SELECT span, clock, zoned FROM samples ORDER BY pos * $3::integer";
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         const auto version = co_await db.query("SELECT current_setting('server_version_num')::integer AS version");
         const bool has_infinite_interval = version.front().at("version").as<int>().value() >= 170000;
@@ -2507,38 +2026,20 @@ TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style
             }
             EXPECT_FALSE(co_await stream.read());
         }
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_timetz_keeps_its_wall_clock_and_offset) {
     using namespace ruvia;
     using namespace std::chrono;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT clock, EXTRACT(TIMEZONE FROM clock)::integer AS offset_seconds, "
         "DATE '2024-02-29' + clock AS instant "
         "FROM (VALUES ($1::text::time with time zone)) AS sample(clock)";
     constexpr std::string_view clock = "01:15:42.123456+05:45";
     constexpr auto instant = sys_days{year{2024} / 2 / 28} + hours{19} + minutes{30} + seconds{42} + microseconds{123456};
-    const auto check_row = [&](const db_row& row, std::string_view /*localized_instant*/) {
+    const auto check_row = [&](const db_row& row) {
         const auto field = row.at("clock");
         EXPECT_EQ(field.type(), db_value_type::string);
         EXPECT_EQ(field.raw_text(), clock);
@@ -2550,54 +2051,34 @@ TEST(Ruvia, db_postgresql_live_timetz_keeps_its_wall_clock_and_offset) {
         EXPECT_EQ(row.at("instant").as<std::string>(), "2024-02-28T19:30:42.123456Z");
         EXPECT_EQ(row.at("instant").as<utc_microseconds>(), instant);
     };
-    const auto check_buffered = [&](const db_rows& rows, std::string_view localized_instant) {
+    const auto check_buffered = [&](const db_rows& rows) {
         ASSERT_EQ(rows.size(), 1U);
-        check_row(rows.front(), localized_instant);
+        check_row(rows.front());
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         (void)co_await db.execute("SET TIME ZONE 'UTC'");
         for (int execution = 0; execution < 3; ++execution) {
-            check_buffered(co_await db.query(sql, clock), "2024-02-28 19:30:42.123456+00");
+            check_buffered(co_await db.query(sql, clock));
         }
 
         (void)co_await db.execute("SET TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE");
-        constexpr std::string_view localized_instant = "2024-02-28 16:00:42.123456-03:30";
-        check_buffered(co_await db.query(sql, clock), localized_instant);
+        check_buffered(co_await db.query(sql, clock));
         auto stream = co_await db.query_stream(sql, clock);
         const auto row = co_await stream.read();
         EXPECT_TRUE(row);
         if (row) {
-            check_row(*row, localized_instant);
+            check_row(*row);
         }
         EXPECT_FALSE(co_await stream.read());
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 3);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 3);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_prepared_interval_arrays_follow_the_current_display_style) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view select =
         "SELECT ARRAY[make_interval(days => $1::integer, secs => -0.125), NULL, make_interval(secs => -3600.5)] AS durations";
     struct display final {
@@ -2621,8 +2102,7 @@ TEST(Ruvia, db_postgresql_live_prepared_interval_arrays_follow_the_current_displ
         check_row(rows.front(), expected);
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET plan_cache_mode = 'force_generic_plan'");
         (void)co_await db.execute("SET IntervalStyle = 'postgres'");
         (void)co_await db.query(select, 3);
@@ -2642,30 +2122,12 @@ TEST(Ruvia, db_postgresql_live_prepared_interval_arrays_follow_the_current_displ
 
         (void)co_await db.execute("SET IntervalStyle = 'postgres'");
         check_buffered(co_await db.query(select, 3), postgres);
-        const auto plans = co_await db.query("SELECT generic_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 3);
-        }
+        EXPECT_GE(plan_executions(co_await db.query("SELECT generic_plans AS executions FROM pg_prepared_statements WHERE statement = $1", select)), 3);
     });
 }
 
 TEST(Ruvia, db_postgresql_live_prepared_ranges_keep_canonical_native_text) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         "SELECT span AS \"Native Range\", spans AS \"Native Multirange\" "
         "FROM (VALUES (0, '[1,3]'::int4range, $1::int4multirange), "
@@ -2681,8 +2143,7 @@ TEST(Ruvia, db_postgresql_live_prepared_ranges_keep_canonical_native_text) {
         text_fields{"(,1)", "{(,1),[10,)}"},
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         const auto check_row = [&](const db_row& row, std::size_t pos) {
             SCOPED_TRACE(pos);
             for (std::size_t column = 0; column < names.size(); ++column) {
@@ -2717,20 +2178,6 @@ TEST(Ruvia, db_postgresql_live_prepared_ranges_keep_canonical_native_text) {
 
 TEST(Ruvia, db_postgresql_live_prepared_daterange_distinguishes_infinite_dates_from_open_bounds) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view sql =
         R"(SELECT span AS "Booking Dates" FROM (VALUES (0, $1::daterange), (1, NULL), )"
         "(2, '[2024-02-28,2024-02-29]'::daterange)) AS samples(pos, span) ORDER BY pos";
@@ -2755,19 +2202,14 @@ TEST(Ruvia, db_postgresql_live_prepared_daterange_distinguishes_infinite_dates_f
         }
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET DateStyle = 'ISO, MDY'");
         check_buffered(co_await db.query(sql, "[,)"), "(,)");
         const auto typed = co_await db.query(sql, "[-infinity,infinity]");
         check_buffered(typed, "[-infinity,infinity]");
         check_buffered(co_await db.query(sql, "(,infinity)"), "(,infinity)");
 
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", sql);
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<std::int64_t>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, sql)), 2);
 
         auto stream = co_await db.query_stream(sql, "[-infinity,)");
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -2786,20 +2228,6 @@ TEST(Ruvia, db_postgresql_live_prepared_daterange_distinguishes_infinite_dates_f
 
 TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_positions) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::array<std::string_view, 4> names{"MixedCase", "mixedcase", R"(Étiquette "Prix $5")", "MixedCase"};
     const auto statement_for = [&](int input) {
         db_query source;
@@ -2827,8 +2255,7 @@ TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_posi
         EXPECT_EQ(row.find(names[0]).status_, unique_lookup_status::repeated);
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         for (const int input : {4, 7, 12, 0}) {
             const auto statement = statement_for(input);
             const auto rows = co_await db.query(statement.sql(), statement.params());
@@ -2840,11 +2267,7 @@ TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_posi
         }
 
         const auto statement = statement_for(15);
-        const auto plans = co_await db.query("SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1", statement.sql());
-        EXPECT_EQ(plans.size(), 1U);
-        if (!plans.empty()) {
-            EXPECT_GE(plans.front().at("executions").as<int>().value_or(0), 2);
-        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, statement.sql())), 2);
         auto stream = co_await db.query_stream(statement.sql(), statement.params());
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
         const auto row = co_await stream.read();
@@ -2858,24 +2281,9 @@ TEST(Ruvia, db_postgresql_live_prepared_quoted_aliases_keep_exact_names_and_posi
 
 TEST(Ruvia, db_postgresql_live_prepared_statement_errors_leave_the_session_reusable) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_PG_PREPARED_PORT");
-    if (port_text == nullptr) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), {.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1});
     constexpr std::string_view insert = "INSERT INTO pg_temp.prepared_diagnostics (id, label) VALUES ($1, $2)";
     constexpr std::string_view select = R"(SELECT id AS "Native Id", label AS "Native Label" FROM pg_temp.prepared_diagnostics WHERE id = $1)";
     constexpr std::string_view independent = R"(SELECT id AS "Native Id", pg_backend_pid() AS "Backend PID" FROM pg_temp.prepared_diagnostics WHERE id >= $1 ORDER BY id)";
-    constexpr std::string_view plans = "SELECT generic_plans + custom_plans AS executions FROM pg_prepared_statements WHERE statement = $1";
     const std::array<std::string_view, 2> names{"Native Id", "Backend PID"};
     const auto check_select = [](const db_rows& rows, int id, std::string_view label) {
         ASSERT_EQ(rows.size(), 1U);
@@ -2883,22 +2291,17 @@ TEST(Ruvia, db_postgresql_live_prepared_statement_errors_leave_the_session_reusa
         EXPECT_EQ(rows.front().at("Native Id").as<int>(), id);
         EXPECT_EQ(rows.front().at("Native Label").as<std::string_view>(), label);
     };
-    const auto executions = [](const db_rows& rows) {
-        EXPECT_EQ(rows.size(), 1U);
-        return rows.empty() ? 0 : rows.front().at("executions").as<int>().value_or(0);
-    };
     const auto check_error = [](const db_error& failure, std::string_view sql_state) {
         EXPECT_EQ(failure.code(), backend_error_code::command_failed);
         EXPECT_EQ(failure.driver(), db_driver::postgresql);
         EXPECT_EQ(failure.sqlstate(), sql_state);
     };
 
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("CREATE TEMP TABLE prepared_diagnostics (id integer CONSTRAINT prepared_diagnostics_pk PRIMARY KEY, label text)");
         (void)co_await db.execute(insert, 1, "first");
         (void)co_await db.execute(insert, 2, "second");
-        EXPECT_GE(executions(co_await db.query(plans, insert)), 1);
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, insert)), 1);
         try {
             (void)co_await db.execute(insert, 1, "ordinary duplicate");
             ADD_FAILURE() << "A prepared insert accepted a duplicate primary key";
@@ -2911,12 +2314,12 @@ TEST(Ruvia, db_postgresql_live_prepared_statement_errors_leave_the_session_reusa
         check_select(co_await db.query(select, 1), 1, "first");
         check_select(co_await db.query(select, 2), 2, "second");
         check_select(co_await db.query(select, 3), 3, "third");
-        EXPECT_GE(executions(co_await db.query(plans, select)), 2);
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, select)), 2);
         (void)co_await db.query(independent, 2);
         const auto initial = co_await db.query(independent, 3);
         const auto backend_pid = initial.empty() ? std::optional<int>{} : initial.front().at("Backend PID").as<int>();
         EXPECT_TRUE(backend_pid);
-        const auto executions_before = executions(co_await db.query(plans, independent));
+        const auto executions_before = plan_executions(co_await db.query(plan_query, independent));
         EXPECT_GE(executions_before, 1);
 
         (void)co_await db.execute("ALTER TABLE pg_temp.prepared_diagnostics RENAME COLUMN label TO renamed_label");
@@ -2938,7 +2341,7 @@ TEST(Ruvia, db_postgresql_live_prepared_statement_errors_leave_the_session_reusa
             }
             co_await transaction.commit();
         });
-        EXPECT_EQ(executions(co_await db.query(plans, independent)), executions_before + 1);
+        EXPECT_EQ(plan_executions(co_await db.query(plan_query, independent)), executions_before + 1);
 
         auto stream = co_await db.query_stream(independent, 2);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -2979,12 +2382,7 @@ TEST(Ruvia, db_postgresql_rejected_stream_transaction_does_not_reach_the_next_ow
             replacement.push_back(commit);
         }
         peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>({std::vector<peer_type::postgres_reply>(std::move(original)), std::vector<peer_type::postgres_reply>(std::move(replacement))}));
-        decltype(auto) context = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-        auto config = peer.config();
-        config.pool_size_per_worker_ = 1;
-        db_client client(attachment.loop(), config);
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             // Second use creates a named statement owned by this session.
             for (int iteration = 0; iteration < 2; ++iteration) {
@@ -3030,12 +2428,7 @@ TEST(Ruvia, db_postgresql_rejected_idle_stream_preserves_cached_results_and_conn
     using pipeline_test::peer_type;
     constexpr std::string_view cached_sql = "SELECT v FROM records WHERE id > $1";
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("before")})}, {.rows_ = std::vector<std::string>({std::string("prepared")})}, {.column_ = std::string(""), .command_ = std::string("UPDATE 1")}, {.rows_ = std::vector<std::string>({std::string("after-a"), std::string("after-b")}), .command_ = std::string("SELECT 2")}}));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    auto config = peer.config();
-    config.pool_size_per_worker_ = 1;
-    db_client client(attachment.loop(), config);
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         for (int iteration = 0; iteration < 2; ++iteration) {
             const auto rows = co_await executor.query(cached_sql, iteration);
@@ -3065,13 +2458,8 @@ TEST(Ruvia, db_postgresql_exhausted_stream_allows_concurrent_pipeline_reuse) {
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("stream")})}, {.rows_ = std::vector<std::string>({std::string("first")}), .batch_ = 3}, {.rows_ = std::vector<std::string>({std::string("second")})}, {.column_ = std::string(""), .command_ = std::string("UPDATE 2")}}));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    auto config = peer.config();
-    config.pool_size_per_worker_ = 1;
-    db_client client(attachment.loop(), config);
     std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         auto stream = co_await executor.query_stream("SELECT v FROM streamed");
         const auto row = co_await stream.read();
@@ -3099,11 +2487,8 @@ TEST(Ruvia, db_postgresql_concurrent_statements_are_pipelined_on_one_connection)
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .batch_ = 4}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .command_ = std::string("UPDATE 3")}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         // A client that waited for each reply would time out instead.
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
@@ -3130,11 +2515,8 @@ TEST(Ruvia, db_postgresql_failed_pipelined_statement_does_not_fail_the_others) {
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .batch_ = 3}, {.error_ = std::string("duplicate key value violates unique constraint"), .sql_state_ = std::string("23505")}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
@@ -3162,11 +2544,8 @@ TEST(Ruvia, db_postgresql_deferred_constraint_failure_at_sync_stays_in_its_fligh
         {.rows_ = {"reused"}},
     };
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM records WHERE id = 1", outcomes[0]));
@@ -3195,12 +2574,7 @@ TEST(Ruvia, db_postgresql_stream_sql_errors_preserve_connection) {
             {.rows_ = {"reused"}},
         };
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
-        decltype(auto) context = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-        auto config = peer.config();
-        config.pool_size_per_worker_ = 1;
-        db_client client(attachment.loop(), config);
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             auto stream = co_await executor.query_stream("INSERT INTO records (v) VALUES ('duplicate') RETURNING v");
             if (deferred) {
@@ -3232,10 +2606,7 @@ TEST(Ruvia, db_postgresql_stream_preserves_sql_error_if_connection_drops_before_
         {.rows_ = {"reconnected"}},
     };
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context);
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {}, [&](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         auto stream = co_await db.query_stream("SELECT 1 / 0");
         try {
@@ -3265,9 +2636,7 @@ TEST(Ruvia, db_postgresql_stream_drain_interruption_takes_precedence_over_sql_er
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
         decltype(auto) context = test::new_test_io_context();
         auto attachment = event_loop_attachment(context);
-        auto config = peer.config();
-        config.pool_size_per_worker_ = 1;
-        db_client client(attachment.loop(), config);
+        db_client client(attachment.loop(), peer.config());
         stop_source stop;
         test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
@@ -3318,11 +2687,8 @@ TEST(Ruvia, db_postgresql_abandoned_pipelined_statement_does_not_affect_the_othe
     for (const std::size_t abandoned_index : {std::size_t{0}, std::size_t{1}}) {
         for (const bool cancel : {true, false}) {
             peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true, .batch_ = 3}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
-            decltype(auto) context_value = test::new_test_io_context();
-            auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-            db_client client(attachment.loop(), peer.config());
             std::array<pipeline_test::outcome, 4> outcomes;
-            test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
                 const auto executor = connected.executor();
                 stop_source stop;
                 const auto abandoning = cancel ? executor.with_options({.stop_token_ = stop.token()}) : executor.with_options({.timeout_ = std::chrono::milliseconds(100)});
@@ -3362,11 +2728,8 @@ TEST(Ruvia, db_postgresql_connection_is_closed_when_every_pipelined_statement_is
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true, .batch_ = 2}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
         stop_source stop;
         const auto stoppable = executor.with_options({.stop_token_ = stop.token()});
@@ -3391,11 +2754,8 @@ TEST(Ruvia, db_postgresql_waiting_transaction_is_not_starved_by_pipelined_statem
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true}, {.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("COMMIT")}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
@@ -3424,11 +2784,8 @@ TEST(Ruvia, db_postgresql_statements_keep_their_order_against_later_transactions
     const peer_type::postgres_reply begin{.column_ = "", .command_ = "BEGIN", .status_ = 'T'};
     const peer_type::postgres_reply commit{.column_ = "", .command_ = "COMMIT"};
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true}, begin, commit, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}, begin, commit, begin, commit}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 6> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
@@ -3464,11 +2821,8 @@ TEST(Ruvia, db_postgresql_lost_connection_fails_every_pipelined_statement) {
         }
         replies.push_back({.batch_ = first_answered ? std::size_t{2} : std::size_t{3}, .drop_ = true});
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-        decltype(auto) context_value = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), peer.config());
         std::array<pipeline_test::outcome, 3> outcomes;
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             task_scope statements(connected.worker());
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
@@ -3493,11 +2847,8 @@ TEST(Ruvia, db_postgresql_protocol_failure_fails_the_pipelined_statements_after_
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .batch_ = 3}, {.copy_ = peer_type::postgres_copy_direction::input}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
@@ -3526,11 +2877,8 @@ TEST(Ruvia, db_postgresql_statements_beyond_pipeline_depth_are_sent_in_arrival_o
         sql.push_back("SELECT v FROM t" + std::string(std::to_string(index)));
     }
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::vector<pipeline_test::outcome> outcomes(statement_count);
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         for (std::size_t index = 0; index < statement_count; ++index) {
@@ -3561,11 +2909,8 @@ TEST(Ruvia, db_postgresql_statement_waiting_for_pipeline_room_times_out_like_an_
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
     auto config = peer.config();
     config.acquire_timeout_ = std::chrono::milliseconds(100);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config);
     std::vector<pipeline_test::outcome> outcomes(statement_count);
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
         task_scope statements(connected.worker());
         for (std::size_t index = 0; index < statement_count; ++index) {
@@ -3597,11 +2942,8 @@ TEST(Ruvia, db_postgresql_stale_pipelined_statement_is_retried_behind_the_others
     using pipeline_test::peer_type;
     constexpr std::string_view cached_sql = "SELECT v FROM records WHERE id = $1";
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.error_ = std::string("prepared statement does not exist"), .sql_state_ = std::string("26000"), .routine_ = std::string("FetchPreparedStatement"), .batch_ = 2}, {.rows_ = std::vector<std::string>({std::string("d")})}, {.rows_ = std::vector<std::string>({std::string("e")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         // Unnamed on its first use, parsed as a named statement on its second.
         co_await pipeline_test::query_id(executor, cached_sql, 1, outcomes[0]);
@@ -3628,11 +2970,8 @@ TEST(Ruvia, db_postgresql_failed_parse_makes_later_binds_of_its_name_run_again) 
     using pipeline_test::peer_type;
     constexpr std::string_view cached_sql = "SELECT v FROM records WHERE id = $1";
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.error_ = std::string("relation \"records\" does not exist"), .sql_state_ = std::string("42P01"), .batch_ = 2, .parse_fails_ = true}, {}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query_id(executor, cached_sql, 1, outcomes[0]);
         // The second use parses the named statement; the third binds it.
@@ -3658,11 +2997,8 @@ TEST(Ruvia, db_postgresql_close_ends_pipelined_statements_in_every_phase) {
     using pipeline_test::peer_type;
     constexpr std::size_t statement_count = 40;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("x")}), .deferred_ = true}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::vector<pipeline_test::outcome> outcomes(statement_count);
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
         task_scope statements(connected.worker());
         for (auto& result : outcomes) {
@@ -3684,11 +3020,8 @@ TEST(Ruvia, db_postgresql_read_timeout_fails_every_pipelined_statement) {
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true, .batch_ = 3}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
     auto config = peer.config();
     config.read_timeout_ = std::chrono::milliseconds(100);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config);
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
         task_scope statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
@@ -3712,11 +3045,8 @@ TEST(Ruvia, db_postgresql_cancelled_waiting_transaction_lets_later_statements_jo
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         stop_source stop;
         task_scope work(connected.worker());
@@ -3741,11 +3071,8 @@ TEST(Ruvia, db_postgresql_cancelled_statement_waiting_behind_a_transaction_leave
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true}, {.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("COMMIT")}, {.rows_ = std::vector<std::string>({std::string("c")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         stop_source stop;
         task_scope work(connected.worker());
@@ -3776,11 +3103,8 @@ TEST(Ruvia, db_postgresql_served_transaction_lets_a_later_statement_join_the_oth
     peer_type peer(std::vector<std::vector<ruvia::test::backend_startup_peer::postgres_reply>>({std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("first")}), .hold_ = 1}, {.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("COMMIT")}, {.rows_ = std::vector<std::string>({std::string("on the first connection")})}}), std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("first")}), .hold_ = 2}, {.rows_ = std::vector<std::string>({std::string("on the second connection")})}})}));
     auto config = peer.config();
     config.pool_size_per_worker_ = 2;
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config);
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         task_scope statements(connected.worker());
         task_scope transactions(connected.worker());
@@ -3807,11 +3131,8 @@ TEST(Ruvia, db_postgresql_statement_is_not_sent_behind_an_abandoned_one) {
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("a")}), .deferred_ = true, .batch_ = 2}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
         const auto short_lived = executor.with_options({.timeout_ = std::chrono::milliseconds(100)});
         task_scope statements(connected.worker());
@@ -3842,11 +3163,8 @@ TEST(Ruvia, db_postgresql_connection_left_inside_a_transaction_block_is_closed) 
     using namespace ruvia;
     using pipeline_test::peer_type;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.rows_ = std::vector<std::string>({std::string("fresh")})}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 2> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::execute(executor, "BEGIN", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
@@ -3866,11 +3184,8 @@ TEST(Ruvia, db_postgresql_connection_released_after_a_waiting_transaction_stops_
     // The held stream's connection is closed when abandoned, so
     // the rest run on a second connection.
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("h1"), std::string("h2")}), .batch_ = 1}, {.rows_ = std::vector<std::string>({std::string("s")})}, {.column_ = std::string(""), .command_ = std::string("BEGIN"), .status_ = 'T'}, {.column_ = std::string(""), .command_ = std::string("COMMIT")}}));
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
     std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         std::optional<db_stream_result> held(co_await executor.query_stream("SELECT v FROM held"));
         stop_source stop;

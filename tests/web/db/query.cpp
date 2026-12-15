@@ -1,10 +1,7 @@
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -12,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -35,25 +31,16 @@ protected:
     void SetUp() override {
         config_.driver_ = GetParam();
         const auto env = config_.driver_ == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT";
-        const auto* port_text = std::getenv(env);
-        if (!port_text) {
+        const auto port = test::backend_port(env);
+        if (!port) {
             GTEST_SKIP() << "Set " << env << " to the local query integration database port";
         }
-        const std::string_view text(port_text);
-        std::uint16_t port = 0;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
-        ASSERT_EQ(error, std::errc{});
-        ASSERT_TRUE(end == text.data() + text.size());
-        ASSERT_NE(port, 0);
-        config_.port_ = port_number(port);
+        config_.port_ = port_number(*port);
     }
 
     template <typename callback_type>
     void exercise(callback_type&& callback) {
-        decltype(auto) attachment_io = test::new_test_io_context();
-        event_loop_attachment attachment(attachment_io, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), config_);
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        test::run_db_client(config_, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             auto db = connected.executor();
             (void)co_await db.execute("CREATE TEMPORARY TABLE query_live_rows (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, score BIGINT, event_on DATE)");
             (void)co_await db.execute("INSERT INTO query_live_rows VALUES (4,2,10,'2027-01-02'), (1,1,NULL,NULL), (6,2,2,NULL), (2,1,NULL,NULL), (5,2,2,NULL), (3,1,NULL,NULL)");
@@ -1172,15 +1159,7 @@ TEST_P(maria_query_live_test, pages_union_branches_by_shadowing_projection_alias
 INSTANTIATE_TEST_SUITE_P(database, maria_query_live_test, ::testing::Values(db_driver::mariadb));
 #endif
 
-constexpr db_driver live_drivers[]{
-#ifdef RUVIA_ENABLE_POSTGRESQL
-    db_driver::postgresql,
-#endif
-#ifdef RUVIA_ENABLE_MARIADB
-    db_driver::mariadb,
-#endif
-};
-INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(live_drivers),
+INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(test::database_drivers),
     [](const auto& param_info) {
         return param_info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
     });
@@ -1189,17 +1168,7 @@ INSTANTIATE_TEST_SUITE_P(database, query_live_test, ::testing::ValuesIn(live_dri
 
 namespace {
 using namespace ruvia;
-namespace testing {
-template <typename fn_type>
-[[nodiscard]] bool throws_on(fn_type&& fn) {
-    try {
-        fn();
-        return false;
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-}  // namespace testing
+namespace testing = ::ruvia::test;
 using op_type = db_binary_operator;
 RUVIA_DB_ENTITY(entity_type, "device", db_column<"id", std::int64_t>, db_column<"name", std::string>);
 

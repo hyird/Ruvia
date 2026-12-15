@@ -10,8 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include <asio/io_context.hpp>
-
+#include "backend_capability.h"
 #include "db_config_storage.h"
 #include "db_registry.h"
 #include "ruvia/app.h"
@@ -19,11 +18,8 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/router.h"
-#include "ruvia/stop_token.h"
-#include "ruvia/task.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
-#include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia::detail {
@@ -33,14 +29,6 @@ class redis_registry;
 namespace {
 
 constexpr int db_capability_start_order = 20;
-
-[[nodiscard]] const void* db_capability_key() noexcept {
-    return type_key<db_registry>();
-}
-
-[[nodiscard]] const void* borrowed_db_kind_key() noexcept {
-    return type_key<db_client>();
-}
 
 void* create_db_registry(const event_loop& loop, const void* app_config, worker_capability_extension::peer_lookup_type lookup_peer, void* lookup_context) {
     const auto* const definitions = static_cast<const std::vector<db_definition>*>(app_config);
@@ -53,34 +41,6 @@ void* create_db_registry(const event_loop& loop, const void* app_config, worker_
     void* const redis_raw = needs_redis && lookup_peer != nullptr ? lookup_peer(lookup_context, type_key<redis_registry>()) : nullptr;
     return std::make_unique<db_registry>(asio_context(loop), loop.worker(), std::span<const db_definition>(*definitions), static_cast<redis_registry*>(redis_raw)).release();
 }
-
-void destroy_db_registry(void* instance) noexcept {
-    std::default_delete<db_registry>{}(static_cast<db_registry*>(instance));
-}
-
-bool db_registry_empty(const void* instance) noexcept {
-    return static_cast<const db_registry*>(instance)->empty();
-}
-
-task<void> db_registry_connect(void* instance) {
-    return static_cast<db_registry*>(instance)->connect();
-}
-
-void db_registry_close_now(void* instance) noexcept {
-    static_cast<db_registry*>(instance)->close_now();
-}
-
-task<void> db_registry_join(void* instance) {
-    return static_cast<db_registry*>(instance)->join_after_operations();
-}
-
-constexpr erased_capability_ops db_capability_ops{
-    .destroy_ = &destroy_db_registry,
-    .empty_ = &db_registry_empty,
-    .connect_ = &db_registry_connect,
-    .close_now_ = &db_registry_close_now,
-    .join_ = &db_registry_join,
-};
 
 template <typename host_type>
 host_type& register_db_capability(host_type& host, db_registration_config config, const char* running_message) {
@@ -97,48 +57,36 @@ host_type& register_db_capability(host_type& host, db_registration_config config
     }
     return register_capability_definition(host,
         worker_capability_extension{
-            .key_ = db_capability_key(),
+            .key_ = type_key<db_registry>(),
             .start_order_ = db_capability_start_order,
             .create_ = &create_db_registry,
-            .ops_ = db_capability_ops,
+            .ops_ = backend_capability_ops<db_registry, &db_registry::join_after_operations>(),
         },
         std::move(replacement), running_message);
 }
 
-}  // namespace
-
-db_executor db_from_services(ruvia::const_worker_services services) {
+db_executor resolve_db(const const_worker_services& services, std::optional<std::string_view> alias) {
     const auto clients = services.client_registries();
-    auto& scope = services.operation_scope();
-    auto* const io_metrics = services.io_metrics();
-    const auto& stop = services.stop_token();
     if (clients.has_borrowed()) {
-        if (const auto* const client = static_cast<const db_client*>(clients.borrowed_extension(borrowed_db_kind_key(), default_capability_alias))) {
-            return db_executor_access::make_scoped(*client, scope, io_metrics, stop);
+        if (const auto* client = static_cast<const db_client*>(clients.borrowed_extension(type_key<db_client>(), alias.value_or(default_capability_alias)))) {
+            return db_executor_access::make_scoped(*client, services.operation_scope(), services.io_metrics(), services.stop_token());
         }
     }
-    auto* const databases = static_cast<db_registry*>(clients.capability_registry(db_capability_key()));
-    if (!clients.attached() || databases == nullptr) {
+    const auto* databases = static_cast<const db_registry*>(clients.capability_registry(type_key<db_registry>()));
+    if (databases == nullptr) {
         throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
     }
-    return databases->get(scope, io_metrics, stop);
+    return databases->get(services.operation_scope(), services.io_metrics(), services.stop_token(), alias);
 }
 
-db_executor db_from_services(ruvia::const_worker_services services, std::string_view alias) {
-    const auto clients = services.client_registries();
-    auto& scope = services.operation_scope();
-    auto* const io_metrics = services.io_metrics();
-    const auto& stop = services.stop_token();
-    if (clients.has_borrowed()) {
-        if (const auto* const client = static_cast<const db_client*>(clients.borrowed_extension(borrowed_db_kind_key(), alias))) {
-            return db_executor_access::make_scoped(*client, scope, io_metrics, stop);
-        }
-    }
-    auto* const databases = static_cast<db_registry*>(clients.capability_registry(db_capability_key()));
-    if (!clients.attached() || databases == nullptr) {
-        throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
-    }
-    return databases->get(alias, scope, io_metrics, stop);
+}  // namespace
+
+db_executor db_from_services(const_worker_services services) {
+    return resolve_db(services, std::nullopt);
+}
+
+db_executor db_from_services(const_worker_services services, std::string_view alias) {
+    return resolve_db(services, alias);
 }
 
 }  // namespace ruvia::detail
@@ -147,7 +95,7 @@ namespace ruvia {
 
 void db_installer::operator()(application& app) && {
     if (!config_.has_value()) {
-        clear_capability_extension(app, detail::db_capability_key(), "cannot configure database while app is running");
+        clear_capability_extension(app, type_key<detail::db_registry>(), "cannot configure database while app is running");
         return;
     }
     detail::register_db_capability(app, std::move(*config_), "cannot configure database while app is running");
@@ -155,7 +103,7 @@ void db_installer::operator()(application& app) && {
 
 void db_installer::operator()(test_app& app) && {
     if (!config_.has_value()) {
-        clear_capability_extension(app, detail::db_capability_key(), "cannot configure database after test_app first dispatch()");
+        clear_capability_extension(app, type_key<detail::db_registry>(), "cannot configure database after test_app first dispatch()");
         return;
     }
     detail::register_db_capability(app, std::move(*config_), "cannot configure database after test_app first dispatch()");

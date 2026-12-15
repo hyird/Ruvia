@@ -422,7 +422,12 @@ task<void> detail::db_registry::join_after_operations() & {
 #endif
 }
 
-db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const {
+db_executor detail::db_registry::get(::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop, std::optional<std::string_view> alias) const {
+    const auto index = alias ? alias_index_.find(*alias) : alias_index_.default_index();
+    if (!index) {
+        throw db_error(backend_error_code::not_configured, std::nullopt, alias ? "database is not configured" : "default database is not configured");
+    }
+    const auto& entry = entries_[*index];
     return detail::db_executor_access::make_scoped(
         pool_ref(entry.pool_),
         operation_scope,
@@ -434,22 +439,6 @@ db_executor detail::db_registry::executor(const entry_type& entry, ::ruvia::oper
 
 bool detail::db_registry::empty() const noexcept {
     return entries_.empty();
-}
-
-db_executor detail::db_registry::get(::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const {
-    const auto default_pool_index = alias_index_.default_index();
-    if (!default_pool_index.has_value()) {
-        throw db_error(backend_error_code::not_configured, std::nullopt, "default database is not configured");
-    }
-    return executor(entries_[*default_pool_index], operation_scope, io_metrics, request_stop);
-}
-
-db_executor detail::db_registry::get(std::string_view alias, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const {
-    const auto match = alias_index_.find(alias);
-    if (match.has_value()) {
-        return executor(entries_[*match], operation_scope, io_metrics, request_stop);
-    }
-    throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
 }
 
 }  // namespace ruvia

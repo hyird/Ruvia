@@ -1,19 +1,20 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -58,11 +59,34 @@ constexpr std::string_view server_tracked_list =
     "div_precision_increment,group_concat_max_len,lc_time_names,max_sort_length,old_mode,session_track_schema,"
     "session_track_system_variables,sql_mode,time_zone";
 
-[[nodiscard]] inline ruvia::db_config config(peer_type& peer) {
-    auto value = peer.config();
-    value.driver_ = ruvia::db_driver::mariadb;
-    value.username_ = "test";
-    return value;
+template <typename run_type>
+void with_scripted_mariadb(peer_type& peer, run_type&& run, std::size_t pool_size = 1) {
+    auto settings = peer.config(ruvia::db_driver::mariadb);
+    settings.pool_size_per_worker_ = pool_size;
+    ruvia::test::run_db_client(settings, {.queue_capacity_ = 8}, [&run](ruvia::db_client& connected) {
+        return run(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}));
+    });
+}
+
+template <std::size_t count>
+[[nodiscard]] std::array<pipeline_test::outcome, count> repeat_query(peer_type& peer, std::string_view sql) {
+    std::array<pipeline_test::outcome, count> outcomes;
+    with_scripted_mariadb(peer, [&](ruvia::db_executor executor) -> ruvia::task<void> {
+        for (auto& result : outcomes) {
+            co_await pipeline_test::query(executor, sql, result);
+        }
+    });
+    return outcomes;
+}
+
+inline void expect_commands(peer_type& peer, std::initializer_list<std::string_view> expected) {
+    const auto commands = peer.maria_commands();
+    ASSERT_EQ(commands.size(), expected.size());
+    std::size_t index = 0;
+    for (const auto command : expected) {
+        EXPECT_EQ(commands[index], command) << "command " << index;
+        ++index;
+    }
 }
 
 [[nodiscard]] inline std::string little(std::uint64_t value, int width) {
@@ -74,15 +98,11 @@ constexpr std::string_view server_tracked_list =
 }
 
 [[nodiscard]] inline std::string real(double value) {
-    std::uint64_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return little(bits, 8);
+    return little(std::bit_cast<std::uint64_t>(value), 8);
 }
 
 [[nodiscard]] inline std::string single(float value) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return little(bits, 4);
+    return little(std::bit_cast<std::uint32_t>(value), 4);
 }
 
 [[nodiscard]] inline std::string text(std::string_view value) {
@@ -120,9 +140,21 @@ constexpr std::string_view server_tracked_list =
 }
 
 // Runs `sql` twice alone: the first use as text, the second prepared.
-inline ruvia::task<void> twice(ruvia::db_executor executor, std::string_view sql, std::optional<ruvia::db_rows>& text, std::optional<ruvia::db_rows>& prepared) {
-    text.emplace(co_await executor.query(sql));
+inline ruvia::task<void> twice(ruvia::db_executor executor, std::string_view sql, std::optional<ruvia::db_rows>& prepared) {
+    (void)co_await executor.query(sql);
     prepared.emplace(co_await executor.query(sql));
+}
+
+[[nodiscard]] inline std::optional<ruvia::db_rows> prepared_result(std::string_view sql, reply binary) {
+    std::vector<reply> replies(2);
+    replies.front().rows_ = {"x"};
+    replies.back() = std::move(binary);
+    peer_type peer(std::move(replies), peer_type::after_startup::idle);
+    std::optional<ruvia::db_rows> prepared;
+    with_scripted_mariadb(peer, [&](ruvia::db_executor executor) {
+        return twice(executor, sql, prepared);
+    });
+    return prepared;
 }
 
 [[nodiscard]] inline std::vector<std::optional<std::string>> values(const ruvia::db_rows& rows) {
@@ -133,6 +165,60 @@ inline ruvia::task<void> twice(ruvia::db_executor executor, std::string_view sql
         }
     }
     return result;
+}
+
+inline ruvia::task<void> expect_statement_counts(ruvia::db_executor db, std::size_t executions, std::optional<std::size_t> prepares = std::nullopt) {
+    const auto status = co_await db.query(prepares
+            ? "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')"
+            : "SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
+    if (prepares) {
+        EXPECT_EQ(values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", std::to_string(executions), "Com_stmt_prepare", std::to_string(*prepares)}));
+    } else {
+        EXPECT_EQ(values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", std::to_string(executions)}));
+    }
+}
+
+inline void expect_execution_delta(const ruvia::db_rows& before, const ruvia::db_rows& after, unsigned expected) {
+    ASSERT_EQ(before.size(), 1U);
+    ASSERT_EQ(after.size(), 1U);
+    const auto count = before.front().at("Value").as<unsigned>();
+    ASSERT_TRUE(count);
+    EXPECT_EQ(after.front().at("Value").as<unsigned>(), *count + expected);
+}
+
+// Each borrowed row must be checked before the next read invalidates it.
+template <typename index_type, typename check_type>
+ruvia::task<void> expect_stream_rows(ruvia::db_stream_result& stream, index_type first, index_type end, check_type check) {
+    for (auto i = first; i < end; ++i) {
+        const auto row = co_await stream.read();
+        if (!row) {
+            ADD_FAILURE() << "Premature EOF before row " << i;
+            break;
+        }
+        check(*row, i);
+    }
+    if (stream.active()) {
+        EXPECT_FALSE(co_await stream.read());
+    }
+}
+
+inline void expect_text_row(const ruvia::db_row& row, std::span<const std::string_view> names, std::span<const std::optional<std::string_view>> expected) {
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        SCOPED_TRACE(names[i]);
+        const auto field = row.at(names[i]);
+        EXPECT_EQ(field.type(), expected[i] ? ruvia::db_value_type::string : ruvia::db_value_type::null);
+        EXPECT_EQ(field.raw_text(), expected[i]);
+    }
+}
+
+template <std::size_t width, std::size_t count>
+void expect_text_rows(const ruvia::db_rows& rows, const std::array<std::string_view, width>& names, const std::array<std::array<std::optional<std::string_view>, width>, count>& expected) {
+    ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
+    ASSERT_EQ(rows.size(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        SCOPED_TRACE(i);
+        expect_text_row(rows[i], names, expected[i]);
+    }
 }
 
 // The first row's fields, joined by '|'.
@@ -170,30 +256,13 @@ inline ruvia::task<void> execute_with(ruvia::db_executor executor, std::string_v
 template <typename run_type>
 void with_live_mariadb(run_type&& run, std::size_t pool_size = 1) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("RUVIA_MARIA_PREPARED_PORT");
-    if (port_text == nullptr) {
+    const auto live_config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb, pool_size);
+    if (!live_config) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
-
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    const db_config live_config{
-        .driver_ = db_driver::mariadb,
-        .port_ = port_number(port),
-        .username_ = "ruvia",
-        .password_ = "ruvia",
-        .tls_ = {.mode_ = client_tls_mode::disabled},
-        .database_ = "ruvia",
-        .pool_size_per_worker_ = pool_size,
-    };
-    db_client client(attachment.loop(), live_config);
-    test::drive_backend_client(attachment, client, std::forward<run_type>(run));
+    test::run_db_client(*live_config, {.queue_capacity_ = 8}, [&run](db_client& connected) {
+        return run(connected.executor());
+    });
 }
 
 }  // namespace mariadb_statement_test
@@ -203,21 +272,18 @@ void with_live_mariadb(run_type&& run, std::size_t pool_size = 1) {
 // statements prepare on their second hit.
 TEST(Ruvia, db_mariadb_repeated_statement_runs_prepared_and_reuses_cached_handle) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({
-                       {.rows_ = std::vector<std::string>({std::string("a")})},
-                       {.rows_ = std::vector<std::string>({std::string("b")})},
-                       {.rows_ = std::vector<std::string>({std::string("c")})},
-                       {.rows_ = std::vector<std::string>({std::string("d")})},
-                       {.rows_ = std::vector<std::string>({std::string("e")})},
-                   }),
+    using namespace mariadb_statement_test;
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            {.rows_ = {"c"}},
+            {.rows_ = {"d"}},
+            {.rows_ = {"e"}},
+        },
         peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         for (std::size_t i = 0; i < 3; ++i) {
             co_await pipeline_test::query_id(executor, "SELECT v FROM t WHERE id = ?", 7, outcomes[i]);
         }
@@ -229,29 +295,20 @@ TEST(Ruvia, db_mariadb_repeated_statement_runs_prepared_and_reuses_cached_handle
     EXPECT_TRUE(outcomes[2].value_ == "c");
     EXPECT_TRUE(outcomes[3].value_ == "d");
     EXPECT_TRUE(outcomes[4].value_ == "e");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
-                                              std::string("prepare:SELECT v FROM t WHERE id = ?"),
-                                              std::string("execute:1:i:7"),
-                                              std::string("execute:1:i:7"),
-                                              std::string("execute:1:i:7"),
-                                              std::string("query:SELECT v FROM t"),
-                                              std::string("prepare:SELECT v FROM t"),
-                                              std::string("execute:2:"),
-                                          })));
+    expect_commands(peer,
+        {"prepare:SELECT v FROM t WHERE id = ?", "execute:1:i:7", "execute:1:i:7", "execute:1:i:7",
+            "query:SELECT v FROM t",
+            "prepare:SELECT v FROM t", "execute:2:"});
 }
 
 // Parameters travel in the binary protocol with their exact native C++ types,
 // including unsigned BIGINT.
 TEST(Ruvia, db_mariadb_prepared_parameters_keep_their_types) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
-    std::array<std::string, 2> results{std::string(), std::string()};
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    using namespace mariadb_statement_test;
+    peer_type peer({{.rows_ = {"a"}}, {.rows_ = {"b"}}}, peer_type::after_startup::idle);
+    std::array<std::string, 2> results;
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         for (auto& result : results) {
             const auto rows = co_await executor.query(
                 "SELECT v FROM t WHERE a = ? AND b = ? AND c = ? AND d <=> ? "
@@ -262,11 +319,10 @@ TEST(Ruvia, db_mariadb_prepared_parameters_keep_their_types) {
     });
     EXPECT_TRUE(results[0] == "a");
     EXPECT_TRUE(results[1] == "b");
-    const auto commands = peer.maria_commands();
-    ASSERT_EQ(commands.size(), std::size_t{3});
-    EXPECT_EQ(commands[0], "prepare:SELECT v FROM t WHERE a = ? AND b = ? AND c = ? AND d <=> ? AND e = ? AND f = ?");
-    EXPECT_EQ(commands[1], "execute:1:i:42,s:it's,d:1.5,null,t:1,u:7");
-    EXPECT_EQ(commands[2], "execute:1:i:42,s:it's,d:1.5,null,t:1,u:7");
+    expect_commands(peer,
+        {"prepare:SELECT v FROM t WHERE a = ? AND b = ? AND c = ? AND d <=> ? AND e = ? AND f = ?",
+            "execute:1:i:42,s:it's,d:1.5,null,t:1,u:7",
+            "execute:1:i:42,s:it's,d:1.5,null,t:1,u:7"});
 }
 
 // Binary DOUBLE and FLOAT columns decode into typed scalar db_fields with
@@ -285,24 +341,15 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
     for (std::size_t index = 0; index < doubles.size(); ++index) {
         rows.push_back(binary_row({real(doubles[index]), single(floats[index]), real(boundaries[index])}));
     }
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({
-                       {.rows_ = std::vector<std::string>({std::string("x")})},
-                       {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>({
-                            {.name_ = std::string("d"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
-                            {.name_ = std::string("f"), .type_ = type_float, .decimals_ = not_fixed, .length_ = 12},
-                            {.name_ = std::string("edge"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
-                        }),
-                           .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)},
-                   }),
-        peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    std::optional<db_rows> text_rows;
-    std::optional<db_rows> prepared_rows;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT d, f, edge FROM reals", text_rows, prepared_rows);
-    });
+    const auto prepared_rows = prepared_result("SELECT d, f, edge FROM reals",
+        {
+            .columns_ = {
+                {.name_ = "d", .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
+                {.name_ = "f", .type_ = type_float, .decimals_ = not_fixed, .length_ = 12},
+                {.name_ = "edge", .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
+            },
+            .binary_rows_ = std::move(rows),
+        });
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), doubles.size());
     for (std::size_t index = 0; index < 4; ++index) {
@@ -336,17 +383,25 @@ TEST(Ruvia, db_mariadb_prepared_reals_decode_as_typed_scalars) {
 TEST(Ruvia, db_mariadb_prepared_values_decode_typed_scalars_and_temporals) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    const std::vector<column> columns({{.name_ = std::string("dd"), .type_ = type_double, .decimals_ = 6, .length_ = 20}, {.name_ = std::string("fd"), .type_ = type_float, .decimals_ = 3, .length_ = 9}, {.name_ = std::string("z"), .type_ = type_long, .flags_ = unsigned_flag | zerofill_flag, .length_ = 8}, {.name_ = std::string("dt3"), .type_ = type_datetime, .decimals_ = 3, .length_ = 23}, {.name_ = std::string("t3"), .type_ = type_time, .decimals_ = 3, .length_ = 14}, {.name_ = std::string("t"), .type_ = type_time, .length_ = 10}, {.name_ = std::string("da"), .type_ = type_date, .length_ = 10}, {.name_ = std::string("de"), .type_ = type_newdecimal, .decimals_ = 10, .length_ = 32}, {.name_ = std::string("bu"), .type_ = type_longlong, .flags_ = unsigned_flag, .length_ = 20}, {.name_ = std::string("b"), .type_ = type_longlong, .length_ = 20}, {.name_ = std::string("bl"), .type_ = type_blob, .flags_ = 128, .length_ = 65535}, {.name_ = std::string("n"), .type_ = type_double, .decimals_ = not_fixed, .length_ = 22}});
-    const std::vector<binary_row> rows({binary_row({std::string(real(1.5)), std::string(single(1.5F)), std::string(little(42, 4)), std::string(datetime(2001, 2, 3, 4, 5, 6, 789000)), std::string(time(true, 34, 22, 59, 59, 500000)), std::string(time(false, 1, 1, 0, 0)), std::string(datetime(0, 0, 0)), std::string(text("-1.5000000000")), std::string(little(18446744073709551615ULL, 8)), std::string(little(static_cast<std::uint64_t>(INT64_MIN), 8)), std::string(text(std::string("\0\xff\x10", 3))), std::nullopt}), binary_row({std::string(real(123456789.125)), std::string(single(0.1F)), std::string(little(0, 4)), std::string(datetime(0, 0, 0)), std::string(time(true, 0, 0, 0, 0, 500000)), std::string(time(false, 34, 22, 59, 59)), std::string(datetime(2024, 2, 29)), std::string(text("0.0000000001")), std::string(little(0, 8)), std::string(little(7, 8)), std::string(text("")), std::string(real(0.1))})});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(columns), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    std::optional<db_rows> text_rows;
-    std::optional<db_rows> prepared_rows;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM typed", text_rows, prepared_rows);
-    });
+    std::vector<column> columns{
+        {.name_ = "dd", .type_ = type_double, .decimals_ = 6, .length_ = 20},
+        {.name_ = "fd", .type_ = type_float, .decimals_ = 3, .length_ = 9},
+        {.name_ = "z", .type_ = type_long, .flags_ = unsigned_flag | zerofill_flag, .length_ = 8},
+        {.name_ = "dt3", .type_ = type_datetime, .decimals_ = 3, .length_ = 23},
+        {.name_ = "t3", .type_ = type_time, .decimals_ = 3, .length_ = 14},
+        {.name_ = "t", .type_ = type_time, .length_ = 10},
+        {.name_ = "da", .type_ = type_date, .length_ = 10},
+        {.name_ = "de", .type_ = type_newdecimal, .decimals_ = 10, .length_ = 32},
+        {.name_ = "bu", .type_ = type_longlong, .flags_ = unsigned_flag, .length_ = 20},
+        {.name_ = "b", .type_ = type_longlong, .length_ = 20},
+        {.name_ = "bl", .type_ = type_blob, .flags_ = 128, .length_ = 65535},
+        {.name_ = "n", .type_ = type_double, .decimals_ = not_fixed, .length_ = 22},
+    };
+    std::vector<binary_row> rows{
+        {real(1.5), single(1.5F), little(42, 4), datetime(2001, 2, 3, 4, 5, 6, 789000), time(true, 34, 22, 59, 59, 500000), time(false, 1, 1, 0, 0), datetime(0, 0, 0), text("-1.5000000000"), little(18446744073709551615ULL, 8), little(static_cast<std::uint64_t>(INT64_MIN), 8), text(std::string("\0\xff\x10", 3)), std::nullopt},
+        {real(123456789.125), single(0.1F), little(0, 4), datetime(0, 0, 0), time(true, 0, 0, 0, 0, 500000), time(false, 34, 22, 59, 59), datetime(2024, 2, 29), text("0.0000000001"), little(0, 8), little(7, 8), text(""), real(0.1)},
+    };
+    const auto prepared_rows = prepared_result("SELECT * FROM typed", {.columns_ = std::move(columns), .binary_rows_ = std::move(rows)});
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), std::size_t{2});
     const auto r0 = (*prepared_rows)[0];
@@ -402,11 +457,8 @@ TEST(Ruvia, db_mariadb_prepared_bit_columns_return_bytes) {
         },
     };
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
     std::optional<db_rows> rows;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         rows.emplace(co_await connected.executor().query("SELECT bits FROM values_table WHERE id >= ?", 1));
     });
     ASSERT_TRUE(rows.has_value());
@@ -427,12 +479,8 @@ TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
         .columns_ = {{.name_ = "f", .type_ = type_float, .flags_ = unsigned_flag | zerofill_flag, .decimals_ = 3, .length_ = 7}, {.name_ = "d", .type_ = type_double, .flags_ = unsigned_flag | zerofill_flag, .decimals_ = 3, .length_ = 7}, {.name_ = "n", .type_ = type_newdecimal, .flags_ = unsigned_flag | zerofill_flag, .decimals_ = 3, .length_ = 8}},
         .binary_rows_ = {{single(1.25F), real(1.25), text("0001.250")}, {std::nullopt, real(0.0), text("0000.000")}},
     };
-    peer_type peer(std::vector<reply>({text_reply, binary_reply, binary_reply, binary_reply}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    peer_type peer({text_reply, binary_reply, binary_reply, binary_reply}, peer_type::after_startup::idle);
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         constexpr std::string_view sql = "SELECT f, d, n FROM fixed_values";
         const auto text_rows = co_await executor.query(sql);
         const auto expected = text_rows[0][0].raw_text();
@@ -472,47 +520,49 @@ TEST(Ruvia, db_mariadb_prepared_zerofill_reals_match_text_results) {
 // A statement the server will not prepare runs as text from then on.
 TEST(Ruvia, db_mariadb_statement_the_server_will_not_prepare_runs_as_text) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.error_ = std::string("This command is not supported in the prepared statement protocol yet"), .code_ = 1295, .sql_state_ = std::string("HY000"), .prepare_fails_ = true}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
-    std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        for (auto& result : outcomes) {
-            co_await pipeline_test::query(executor, "SHOW v", result);
-        }
-    });
+    using namespace mariadb_statement_test;
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.error_ = "This command is not supported in the prepared statement protocol yet", .code_ = 1295, .sql_state_ = "HY000", .prepare_fails_ = true},
+            {.rows_ = {"b"}},
+            {.rows_ = {"c"}},
+        },
+        peer_type::after_startup::idle);
+    const auto outcomes = repeat_query<3>(peer, "SHOW v");
     EXPECT_TRUE(outcomes[0].value_ == "a");
     EXPECT_TRUE(outcomes[1].value_ == "b");
     EXPECT_TRUE(outcomes[2].value_ == "c");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SHOW v"), std::string("prepare:SHOW v"), std::string("query:SHOW v"), std::string("query:SHOW v")})));
+    expect_commands(peer, {"query:SHOW v", "prepare:SHOW v", "query:SHOW v", "query:SHOW v"});
 }
 
 // A statement the server no longer holds is prepared and run once more; the
 // handle it dropped is closed on the server.
 TEST(Ruvia, db_mariadb_stale_prepared_statement_is_prepared_again_once) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    const peer_type::maria_reply unknown{.error_ = "Unknown prepared statement handler", .code_ = 1243, .sql_state_ = "HY000"};
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, unknown, {.rows_ = std::vector<std::string>({std::string("c")})}, unknown, unknown}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
-    std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        for (auto& result : outcomes) {
-            co_await pipeline_test::query(executor, "SELECT v FROM t", result);
-        }
-    });
+    using namespace mariadb_statement_test;
+    const reply unknown{.error_ = "Unknown prepared statement handler", .code_ = 1243, .sql_state_ = "HY000"};
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            unknown,
+            {.rows_ = {"c"}},
+            unknown,
+            unknown,
+        },
+        peer_type::after_startup::idle);
+    const auto outcomes = repeat_query<4>(peer, "SELECT v FROM t");
     EXPECT_TRUE(outcomes[0].value_ == "a");
     EXPECT_TRUE(outcomes[1].value_ == "b");
     EXPECT_TRUE(outcomes[2].value_ == "c");
     // Stale again on its retry: the error reaches the caller.
     EXPECT_TRUE(outcomes[3].error_ == backend_error_code::command_failed);
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("execute:1:"), std::string("close:1"), std::string("prepare:SELECT v FROM t"), std::string("execute:2:"), std::string("execute:2:"), std::string("close:2"), std::string("prepare:SELECT v FROM t"), std::string("execute:3:")})));
+    expect_commands(peer,
+        {"query:SELECT v FROM t",
+            "prepare:SELECT v FROM t", "execute:1:", "execute:1:", "close:1",
+            "prepare:SELECT v FROM t", "execute:2:", "execute:2:", "close:2",
+            "prepare:SELECT v FROM t", "execute:3:"});
 }
 
 // A cached statement alone on its connection runs prepared; the statements
@@ -522,17 +572,21 @@ TEST(Ruvia, db_mariadb_stale_prepared_statement_is_prepared_again_once) {
 // arrived, so the first is still running when they do.
 TEST(Ruvia, db_mariadb_cached_statements_arriving_together_run_as_pipelined_text) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("c")}), .hold_ = 1}, {.rows_ = std::vector<std::string>({std::string("d")}), .batch_ = 2}, {.rows_ = std::vector<std::string>({std::string("e")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
+    using namespace mariadb_statement_test;
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            {.rows_ = {"c"}, .hold_ = 1},
+            {.rows_ = {"d"}, .batch_ = 2},
+            {.rows_ = {"e"}},
+        },
+        peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
-        task_scope together(connected.worker());
+        task_scope together(executor.worker());
         for (std::size_t index = 2; index < outcomes.size(); ++index) {
             together.spawn(pipeline_test::query(executor, "SELECT v FROM t", outcomes[index]));
         }
@@ -542,21 +596,25 @@ TEST(Ruvia, db_mariadb_cached_statements_arriving_together_run_as_pipelined_text
     for (std::size_t index = 0; index < outcomes.size(); ++index) {
         EXPECT_TRUE(outcomes[index].value_ == std::string(1, static_cast<char>('a' + index)));
     }
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("execute:1:"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t")})));
+    expect_commands(peer, {"query:SELECT v FROM t", "prepare:SELECT v FROM t", "execute:1:", "execute:1:", "query:SELECT v FROM t", "query:SELECT v FROM t"});
 }
 
 // Inside a transaction a parameterized statement prepares on its first use and
 // reuses the cached handle on subsequent executions.
 TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_and_reuses_handle) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("a")}), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("b")}), .status_ = 3}, {.column_ = std::string("")}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
-    std::array<std::string, 2> results{std::string(), std::string()};
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}).in_transaction([&](db_transaction& transaction) -> task<void> {
+    using namespace mariadb_statement_test;
+    peer_type peer(
+        {
+            {.column_ = "", .status_ = 3},
+            {.rows_ = {"a"}, .status_ = 3},
+            {.rows_ = {"b"}, .status_ = 3},
+            {.column_ = ""},
+        },
+        peer_type::after_startup::idle);
+    std::array<std::string, 2> results;
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
+        co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
             for (auto& result : results) {
                 const auto rows = co_await transaction.query("SELECT v FROM t WHERE id = ?", std::int64_t{3});
                 result = std::string(rows.front().at("v").raw_text().value_or(""));
@@ -566,25 +624,21 @@ TEST(Ruvia, db_mariadb_transaction_statement_runs_prepared_and_reuses_handle) {
     });
     EXPECT_TRUE(results[0] == "a");
     EXPECT_TRUE(results[1] == "b");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:START TRANSACTION"), std::string("prepare:SELECT v FROM t WHERE id = ?"), std::string("execute:1:i:3"), std::string("execute:1:i:3"), std::string("query:COMMIT")})));
+    expect_commands(peer, {"query:START TRANSACTION", "prepare:SELECT v FROM t WHERE id = ?", "execute:1:i:3", "execute:1:i:3", "query:COMMIT"});
 }
 
 // The least recently used statement is closed on the server when a new one
 // needs its room.
 TEST(Ruvia, db_mariadb_least_recently_used_prepared_statement_is_closed_for_a_new_one) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
+    using namespace mariadb_statement_test;
     constexpr std::size_t statements = 129;
-    std::vector<peer_type::maria_reply> replies(statements * 2, peer_type::maria_reply{.rows_ = std::vector<std::string>({std::string("v")})});
+    std::vector<reply> replies(statements * 2, reply{.rows_ = {"v"}});
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
     std::size_t failures = 0;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         for (std::size_t index = 0; index < statements; ++index) {
-            const auto sql = "SELECT v FROM t" + std::string(std::to_string(index));
+            const auto sql = "SELECT v FROM t" + std::to_string(index);
             for (int use = 0; use < 2; ++use) {
                 pipeline_test::outcome result;
                 co_await pipeline_test::query(executor, sql, result);
@@ -605,14 +659,16 @@ TEST(Ruvia, db_mariadb_least_recently_used_prepared_statement_is_closed_for_a_ne
 // statement run as text; the connection is kept.
 TEST(Ruvia, db_mariadb_prepared_server_error_above_the_client_range_is_the_statements_own) {
     using namespace ruvia;
-    using mariadb_statement_test::peer_type;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .affected_rows_ = 1}, {.column_ = std::string(""), .error_ = std::string("CONSTRAINT `t.v` failed for `db`.`t`"), .code_ = 4025, .sql_state_ = std::string("23000")}, {.column_ = std::string(""), .affected_rows_ = 1}}), peer_type::after_startup::reaccept);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), mariadb_statement_test::config(peer));
+    using namespace mariadb_statement_test;
+    peer_type peer(
+        {
+            {.column_ = "", .affected_rows_ = 1},
+            {.column_ = "", .error_ = "CONSTRAINT `t.v` failed for `db`.`t`", .code_ = 4025, .sql_state_ = "23000"},
+            {.column_ = "", .affected_rows_ = 1},
+        },
+        peer_type::after_startup::reaccept);
     std::array<pipeline_test::outcome, 3> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         for (auto& result : outcomes) {
             co_await pipeline_test::execute(executor, "INSERT INTO t (v) VALUES (1)", result);
         }
@@ -621,7 +677,7 @@ TEST(Ruvia, db_mariadb_prepared_server_error_above_the_client_range_is_the_state
     EXPECT_TRUE(outcomes[1].error_ == backend_error_code::command_failed);
     EXPECT_TRUE(outcomes[1].sql_state_ == "23000");
     EXPECT_EQ(outcomes[2].affected_rows_, std::uint64_t{1});
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:INSERT INTO t (v) VALUES (1)"), std::string("prepare:INSERT INTO t (v) VALUES (1)"), std::string("execute:1:"), std::string("execute:1:")})));
+    expect_commands(peer, {"query:INSERT INTO t (v) VALUES (1)", "prepare:INSERT INTO t (v) VALUES (1)", "execute:1:", "execute:1:"});
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
@@ -632,14 +688,10 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
     using namespace ruvia;
     using namespace mariadb_statement_test;
     constexpr std::string_view sql = "SELECT v FROM t WHERE a = ?";
-    peer_type peer(std::vector<reply>(9, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(std::vector<reply>(9, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 9> outcomes;
     const std::string with_nul("a\0b", 3);
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await query_with(executor, sql, outcomes[0], std::int64_t{5});
         co_await query_with(executor, sql, outcomes[1], std::int64_t{-1});
         co_await query_with(executor, sql, outcomes[2], (std::numeric_limits<std::int64_t>::min)());
@@ -653,27 +705,17 @@ TEST(Ruvia, db_mariadb_all_parameter_types_and_edge_values_execute_in_binary_pro
     for (const auto& result : outcomes) {
         EXPECT_TRUE(result.value_ == "v");
     }
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
-                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
-                                              std::string("execute:1:i:5"),
-                                              std::string("execute:1:i:-1"),
-                                              std::string("execute:1:i:-9223372036854775808"),
-                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
-                                              std::string("execute:2:u:18446744073709551615"),
-                                              std::string("execute:2:u:7"),
-                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
-                                              std::string("execute:3:d:1.5"),
-                                              std::string("execute:3:d:-2.5"),
-                                              std::string("execute:3:d:-0"),
-                                              std::string("prepare:SELECT v FROM t WHERE a = ?"),
-                                              std::string("execute:4:s:") + with_nul,
-                                          })));
+    expect_commands(peer,
+        {"prepare:SELECT v FROM t WHERE a = ?", "execute:1:i:5", "execute:1:i:-1", "execute:1:i:-9223372036854775808",
+            "prepare:SELECT v FROM t WHERE a = ?", "execute:2:u:18446744073709551615", "execute:2:u:7",
+            "prepare:SELECT v FROM t WHERE a = ?", "execute:3:d:1.5", "execute:3:d:-2.5", "execute:3:d:-0",
+            "prepare:SELECT v FROM t WHERE a = ?",
+            std::string("execute:4:s:") + with_nul});
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_affected_rows (id INT PRIMARY KEY, v INT NOT NULL)");
         (void)co_await db.execute("INSERT INTO prepared_affected_rows VALUES (1, 7), (2, 8)");
 
@@ -711,8 +753,7 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
         EXPECT_EQ((co_await db.execute(update, 10, 3)).affected_rows(), 1U);
         const auto rows = co_await db.query(select, 3);
         EXPECT_EQ(mariadb_statement_test::values(rows), (std::vector<std::optional<std::string>>{"3", "10"}));
-        const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
-        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "12", "Com_stmt_prepare", "3"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, 12, 3);
 
         (void)co_await db.execute("CREATE TEMPORARY TABLE insert_metadata (id INT AUTO_INCREMENT PRIMARY KEY, v INT NOT NULL) AUTO_INCREMENT=40");
         const auto text_insert = co_await db.execute("INSERT INTO insert_metadata (v) VALUES (20), (21)");
@@ -726,8 +767,7 @@ TEST(Ruvia, db_mariadb_live_prepared_affected_rows_and_empty_selects) {
 
 TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         const auto table = test::isolated_name("prepared_reparse");
         const auto select = "SELECT t.id AS item_id, t.* FROM " + table + " AS t WHERE t.id >= ? ORDER BY t.id";
         const auto drop_table = "DROP TABLE IF EXISTS " + table;
@@ -815,8 +855,7 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_metadata_after_ddl)
 
 TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renaming_aliases) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         const auto table = test::isolated_name("prepared_retype");
         const auto drop_table = "DROP TABLE IF EXISTS " + table;
         const auto select =
@@ -887,8 +926,7 @@ TEST(Ruvia, db_mariadb_live_cached_prepared_select_refreshes_types_without_renam
 
 TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_transactions) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_pipeline_order (id INT PRIMARY KEY, tier INT, score INT) ENGINE=InnoDB");
         (void)co_await db.execute(
@@ -943,7 +981,7 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
         const auto collect = [&](const db_query& page, std::span<const ranked_row> expected) -> task<void> {
             expect_page(co_await db.query(page), expected);
         };
-        task_scope queries(connected.worker());
+        task_scope queries(db.worker());
         queries.spawn(collect(first_page, all));
         queries.spawn(duplicate(db));
         queries.spawn(collect(tail_page, tail));
@@ -981,8 +1019,7 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
 
 TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transaction) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         // Hold the second lease throughout so session identity is meaningful
         // on both sides of the cancellation.
         co_await db.in_transaction([&](db_transaction& observer) -> task<void> {
@@ -997,7 +1034,7 @@ TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transact
                         if (blocked ? !rows.empty() && rows[0].at("STATE").raw_text() == "User lock" : rows.empty()) {
                             co_return true;
                         }
-                        (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(10));
+                        (void)co_await sleep_for(db.worker(), std::chrono::milliseconds(10));
                     } while (std::chrono::steady_clock::now() < deadline);
                     co_return false;
                 };
@@ -1012,43 +1049,34 @@ TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transact
                 };
                 bool entered = false;
                 std::string gate;
-                if (exclusive) {
-                    co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
-                        const auto before = co_await tx.query(session, 1);
-                        id = before[0].at("id").as<std::uint64_t>().value();
-                        EXPECT_EQ(before[0].at("in_tx").as<int>(), 1);
-                        gate = "ruvia_prepared_cancel_" + std::to_string(id);
-                        const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
-                        EXPECT_EQ(locked[0].at("acquired").as<int>(), 1);
-                        stop_source stop;
-                        task_scope pending(connected.worker());
-                        pending.spawn(wait(gate, tx.with_options({.stop_token_ = stop.token()})));
-                        entered = co_await observe_session(true);
-                        EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
-                        stop.request_stop();
-                        co_await pending.join();
-                        EXPECT_FALSE(tx.active());
-                        if (tx.active()) {
-                            co_await tx.rollback();
-                        }
-                    });
-                } else {
-                    co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
-                        const auto before = co_await tx.query(session, 1);
-                        id = before[0].at("id").as<std::uint64_t>().value();
-                        EXPECT_EQ(before[0].at("in_tx").as<int>(), 1);
-                        co_await tx.commit();
-                    });
+                const auto cancel_wait = [&](auto& commands) -> task<void> {
                     gate = "ruvia_prepared_cancel_" + std::to_string(id);
                     const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
-                    EXPECT_EQ(locked[0].at("acquired").as<int>(), 1);
+                    EXPECT_EQ(locked[0].at("acquired").template as<int>(), 1);
                     stop_source stop;
-                    task_scope pending(connected.worker());
-                    pending.spawn(wait(gate, db.with_options({.stop_token_ = stop.token()})));
+                    task_scope pending(db.worker());
+                    pending.spawn(wait(gate, commands.with_options({.stop_token_ = stop.token()})));
                     entered = co_await observe_session(true);
                     EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
                     stop.request_stop();
                     co_await pending.join();
+                };
+                co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+                    const auto before = co_await tx.query(session, 1);
+                    id = before[0].at("id").as<std::uint64_t>().value();
+                    EXPECT_EQ(before[0].at("in_tx").as<int>(), 1);
+                    if (!exclusive) {
+                        co_await tx.commit();
+                        co_return;
+                    }
+                    co_await cancel_wait(tx);
+                    EXPECT_FALSE(tx.active());
+                    if (tx.active()) {
+                        co_await tx.rollback();
+                    }
+                });
+                if (!exclusive) {
+                    co_await cancel_wait(db);
                 }
                 const auto released = co_await observer.query("SELECT RELEASE_LOCK(?) AS released", gate);
                 EXPECT_EQ(released[0].at("released").as<int>(), 1);
@@ -1069,8 +1097,7 @@ TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transact
 
 TEST(Ruvia, db_mariadb_live_prepared_retry_after_nested_savepoint_constraint_failure) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_savepoint_rows ("
             "id BIGINT UNSIGNED PRIMARY KEY, payload VARCHAR(32) NOT NULL CHECK (CHAR_LENGTH(payload) > 0)) ENGINE=InnoDB");
@@ -1120,8 +1147,7 @@ TEST(Ruvia, db_mariadb_live_nested_savepoints_release_before_outer_rollback_and_
     using namespace ruvia;
     using mariadb_statement_test::values;
     using fields = std::vector<std::optional<std::string>>;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute("CREATE TEMPORARY TABLE prepared_savepoint_order (id INT PRIMARY KEY) ENGINE=InnoDB");
         constexpr std::string_view insert = "INSERT INTO prepared_savepoint_order VALUES (?)";
         constexpr std::string_view select = "SELECT id FROM prepared_savepoint_order ORDER BY id";
@@ -1166,13 +1192,12 @@ TEST(Ruvia, db_mariadb_live_nested_savepoints_release_before_outer_rollback_and_
 
 TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         const std::string wide_text = std::string(70 * 1024, 'w') + "\xF0\x9F\x8C\x8D";
         constexpr std::string_view short_text = "\xC3\xA9";
         std::vector<std::byte> wide_bytes(70 * 1024, std::byte{0xff});
         wide_bytes.back() = std::byte{0};
         constexpr std::array short_bytes{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
-        const auto db = connected.executor();
         const auto check = [](const db_row& row, std::string_view expected_text, byte_view expected_bytes, double expected_real) {
             EXPECT_EQ(row[0].type(), db_value_type::string);
             EXPECT_EQ(row[0].raw_text(), expected_text);
@@ -1200,10 +1225,7 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
         check_result(wide, wide_text, wide_bytes, 0.0);
         check_result(empty, {}, {}, 0.0);
         check_result(small, short_text, short_bytes, -1.25);
-        const auto status = co_await db.query(
-            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
-        const std::vector<std::optional<std::string>> expected_status{"Com_stmt_execute", "3", "Com_stmt_prepare", "1"};
-        EXPECT_EQ(mariadb_statement_test::values(status), expected_status);
+        co_await mariadb_statement_test::expect_statement_counts(db, 3, 1);
         auto stream = co_await db.query_stream(sql, std::string_view(wide_text), byte_view(wide_bytes), nullptr, -0.0);
         if (const auto row = co_await stream.read()) {
             check(*row, wide_text, wide_bytes, 0.0);
@@ -1233,8 +1255,7 @@ TEST(Ruvia, db_mariadb_live_prepared_values_keep_types_and_lengths_on_reuse) {
 
 TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable_results) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_unsigned_keys (id BIGINT UNSIGNED PRIMARY KEY, "
             "amount DECIMAL(30, 10), flags BIT(64), marker BINARY(4))");
@@ -1296,8 +1317,7 @@ TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable
                 check(rows.front(), row);
             }
         }
-        const auto buffered_status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
-        EXPECT_EQ(mariadb_statement_test::values(buffered_status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "10", "Com_stmt_prepare", "3"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, 10, 3);
 
         for (const auto& row : expected) {
             SCOPED_TRACE(row.id_);
@@ -1310,15 +1330,13 @@ TEST(Ruvia, db_mariadb_live_prepared_unsigned_keys_preserve_fixed_width_nullable
                 ADD_FAILURE() << "Prepared stream did not find the indexed key";
             }
         }
-        const auto streamed_status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
-        EXPECT_EQ(mariadb_statement_test::values(streamed_status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "15"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, 15);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_results) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_bit_widths (id INT PRIMARY KEY, "
             "b1 BIT(1), b8 BIT(8), b9 BIT(9), b17 BIT(17))");
@@ -1364,8 +1382,7 @@ TEST(Ruvia, db_mariadb_live_bit_widths_preserve_raw_bytes_in_text_and_prepared_r
 
 TEST(Ruvia, db_mariadb_live_boolean_and_tinyint_truth_values_in_text_and_prepared_results) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_truth_values (id INT PRIMARY KEY, flag BOOLEAN, signal_value TINYINT(1))");
         (void)co_await db.execute(
@@ -1422,8 +1439,7 @@ TEST(Ruvia, db_mariadb_live_boolean_and_tinyint_truth_values_in_text_and_prepare
 
 TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         db_schema schema({.driver_ = db_driver::mariadb});
         schema.create_table({
             .name_ = "prepared_numeric_pages",
@@ -1502,9 +1518,7 @@ TEST(Ruvia, db_mariadb_live_prepared_numeric_pages_respect_ordinal_null_order) {
 
 TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
-
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         // Exercise the same prepared SELECT in both modes with variable-width
         // columns on either side of the stream's initial result buffer size.
         (void)co_await db.execute(
@@ -1568,18 +1582,8 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
             }
             auto streamed = co_await db.query_stream(payload_query, first);
             EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
-            for (std::size_t id = first; id < lengths.size(); ++id) {
-                SCOPED_TRACE("streamed");
-                const auto row = co_await streamed.read();
-                if (!row) {
-                    ADD_FAILURE() << "Premature EOF before row " << id;
-                    break;
-                }
-                check_payload(*row, id);
-            }
-            if (streamed.active()) {
-                EXPECT_FALSE(co_await streamed.read());
-            }
+            SCOPED_TRACE("streamed");
+            co_await mariadb_statement_test::expect_stream_rows(streamed, first, lengths.size(), check_payload);
             EXPECT_FALSE(streamed.active());
             EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
         }
@@ -1588,8 +1592,7 @@ TEST(Ruvia, db_mariadb_live_buffered_and_streamed_prepared_payloads_match) {
 
 TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_reals (id INT PRIMARY KEY, f FLOAT, d DOUBLE)");
         // MariaDB 11.8 stores both zero signs as positive zero in these columns.
@@ -1650,17 +1653,7 @@ TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
         {
             SCOPED_TRACE("streamed");
             auto stream = co_await db.query_stream(select, 0);
-            for (std::size_t id = 0; id < expected.size(); ++id) {
-                const auto row = co_await stream.read();
-                if (!row) {
-                    ADD_FAILURE() << "Premature EOF before real row " << id;
-                    break;
-                }
-                check_row(*row, id);
-            }
-            if (stream.active()) {
-                EXPECT_FALSE(co_await stream.read());
-            }
+            co_await mariadb_statement_test::expect_stream_rows(stream, std::size_t{0}, expected.size(), check_row);
         }
 
         // Read the counter with different SQL so the read itself stays on
@@ -1680,8 +1673,7 @@ TEST(Ruvia, db_mariadb_live_prepared_float_and_double_round_trip) {
 
 TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_and_null) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_binary_widths ("
             "id INT PRIMARY KEY, fixed_bytes BINARY(255), varying_bytes VARBINARY(255))");
@@ -1729,26 +1721,15 @@ TEST(Ruvia, db_mariadb_live_prepared_fixed_binary_padding_distinguishes_empty_an
 
             auto stream = co_await db.query_stream(select, first);
             EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
-            for (std::size_t id = first; id < fixed.size(); ++id) {
-                SCOPED_TRACE("streamed");
-                const auto row = co_await stream.read();
-                if (!row) {
-                    ADD_FAILURE() << "Premature EOF before row " << id;
-                    break;
-                }
-                check_row(*row, id);
-            }
-            if (stream.active()) {
-                EXPECT_FALSE(co_await stream.read());
-            }
+            SCOPED_TRACE("streamed");
+            co_await mariadb_statement_test::expect_stream_rows(stream, first, fixed.size(), check_row);
         }
     });
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and_lengths) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         constexpr std::string_view sql =
             "SELECT CAST(? AS CHAR(3) CHARACTER SET utf8mb4) COLLATE utf8mb4_bin AS utf8_text, "
             "CAST(? AS BINARY(5)) AS padded, CAST(? AS BINARY) AS unpadded, "
@@ -1798,9 +1779,7 @@ TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and
 
         // All three buffered executions use one native statement, despite
         // changing result lengths and going through an empty value.
-        const auto status = co_await db.query(
-            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
-        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "3", "Com_stmt_prepare", "1"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, 3, 1);
 
         auto stream = co_await db.query_stream(sql, as_bytes(text), byte_view(wide), byte_view(wide), text);
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -1815,8 +1794,7 @@ TEST(Ruvia, db_mariadb_live_prepared_char_and_binary_casts_keep_result_types_and
 
 TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_precision) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         constexpr std::string_view sql =
             "SELECT amount, amount = 12345678901234567890.12345678 AS exact_match, "
             "amount = 12345678901234567890.12345679 AS adjacent_match "
@@ -1864,17 +1842,13 @@ TEST(Ruvia, db_mariadb_live_prepared_decimal_parameters_preserve_sign_scale_and_
 
         // Decimal text and SQL NULL have distinct binding signatures, but a
         // change of decimal length, sign or scale must reuse the same statement.
-        const auto status = co_await db.query(
-            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
-        EXPECT_EQ(mariadb_statement_test::values(status),
-            (std::vector<std::optional<std::string>>{"Com_stmt_execute", std::to_string(cases.size()), "Com_stmt_prepare", "2"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, cases.size(), 2);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_values) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         constexpr std::string_view accent = "\xC3\xA9";
         constexpr std::string_view latin1_accent = "\xE9";
         const std::string wide = std::string(64, 'x') + "\xE6\xBC\xA2" + std::string(64, 'y') + "\xF0\x9F\x8C\x8D" + std::string(128, 'z');
@@ -1925,17 +1899,9 @@ TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_va
             }
             auto stream = co_await db.query_stream(select, first);
             EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
-            for (int id = first; id < 4; ++id) {
-                const auto row = co_await stream.read();
-                if (!row) {
-                    ADD_FAILURE() << "Premature EOF before row " << id;
-                    break;
-                }
-                check(*row, id, expected_legacy, expected_accent);
-            }
-            if (stream.active()) {
-                EXPECT_FALSE(co_await stream.read());
-            }
+            co_await mariadb_statement_test::expect_stream_rows(stream, first, 4, [&](const db_row& row, int id) {
+                check(row, id, expected_legacy, expected_accent);
+            });
             EXPECT_FALSE(stream.active());
             EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
         };
@@ -1965,8 +1931,7 @@ TEST(Ruvia, db_mariadb_live_prepared_text_preserves_nulls_charsets_and_binary_va
 
 TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_text_scalars (id INT PRIMARY KEY, "
             "preferred VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, "
@@ -1980,35 +1945,21 @@ TEST(Ruvia, db_mariadb_live_multibyte_substring_of_coalesced_text_stays_nullable
             "SELECT SUBSTRING(COALESCE(preferred, alternate), 2, 2) AS `Selected Text` "
             "FROM native_text_scalars ORDER BY id";
         static constexpr std::array<std::string_view, 1> names{"Selected Text"};
-        static constexpr std::array<std::optional<std::string_view>, 4> expected{
-            "\xE6\xBC\xA2\xF0\x9F\x8C\x8D",
-            "",
-            "\xC3\xA9z",
-            std::nullopt,
-        };
-        const auto check = [](const db_rows& rows) -> void {
-            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
-            ASSERT_EQ(rows.size(), expected.size());
-            for (std::size_t i = 0; i < expected.size(); ++i) {
-                SCOPED_TRACE(i);
-                const auto field = rows[i].at(names.front());
-                EXPECT_EQ(field.type(), expected[i] ? db_value_type::string : db_value_type::null);
-                EXPECT_EQ(field.raw_text(), expected[i]);
-            }
-        };
-
-        // The first use runs as text; the second executes the prepared statement.
-        check(co_await db.query(select));
-        check(co_await db.query(select));
-        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
-        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "1"}));
+        static constexpr std::array<std::array<std::optional<std::string_view>, 1>, 4> expected{{
+            {"\xE6\xBC\xA2\xF0\x9F\x8C\x8D"},
+            {""},
+            {"\xC3\xA9z"},
+            {std::nullopt},
+        }};
+        mariadb_statement_test::expect_text_rows(co_await db.query(select), names, expected);  // Text protocol.
+        mariadb_statement_test::expect_text_rows(co_await db.query(select), names, expected);  // Prepared protocol.
+        co_await mariadb_statement_test::expect_statement_counts(db, 1);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_null) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_text_join (id INT PRIMARY KEY, "
             "separator_text VARCHAR(8), first_text VARCHAR(16), second_text VARCHAR(16)) "
@@ -2033,48 +1984,21 @@ TEST(Ruvia, db_mariadb_live_multibyte_concat_ws_and_trim_distinguish_blank_and_n
             {"", std::nullopt},
             {std::nullopt, "\xC3\xA9"},
         }};
-        const auto check = [](const db_row& row, std::size_t index) -> void {
-            SCOPED_TRACE(index);
-            for (std::size_t column = 0; column < names.size(); ++column) {
-                SCOPED_TRACE(names[column]);
-                const auto& value = expected[index][column];
-                const auto field = row.at(names[column]);
-                EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-                EXPECT_EQ(field.raw_text(), value);
-            }
-        };
-        const auto check_rows = [](const db_rows& rows, const auto& check_row) -> void {
-            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
-            ASSERT_EQ(rows.size(), expected.size());
-            for (std::size_t i = 0; i < expected.size(); ++i) {
-                check_row(rows[i], i);
-            }
-        };
-
-        check_rows(co_await db.query(text_select), check);
-        check_rows(co_await db.query(select, expected.size()), check);
+        mariadb_statement_test::expect_text_rows(co_await db.query(text_select), names, expected);
+        mariadb_statement_test::expect_text_rows(co_await db.query(select, expected.size()), names, expected);
         auto stream = co_await db.query_stream(select, expected.size());
         EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
-        for (std::size_t i = 0; i < expected.size(); ++i) {
-            const auto row = co_await stream.read();
-            if (!row) {
-                ADD_FAILURE() << "Premature EOF before row " << i;
-                break;
-            }
-            check(*row, i);
-        }
-        if (stream.active()) {
-            EXPECT_FALSE(co_await stream.read());
-        }
-        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
-        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "2"}));
+        co_await mariadb_statement_test::expect_stream_rows(stream, std::size_t{0}, expected.size(), [](const db_row& row, std::size_t i) {
+            SCOPED_TRACE(i);
+            mariadb_statement_test::expect_text_row(row, names, expected[i]);
+        });
+        co_await mariadb_statement_test::expect_statement_counts(db, 2);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_multibyte_padding_counts_characters_in_text_and_prepared_results) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_text_padding (id INT PRIMARY KEY, "
             "source_text VARCHAR(16), target_chars INT) "
@@ -2098,32 +2022,15 @@ TEST(Ruvia, db_mariadb_live_multibyte_padding_counts_characters_in_text_and_prep
             {"\xE6\xBC\xA2", "\xE6\xBC\xA2"},
             {std::nullopt, std::nullopt},
         }};
-        const auto check = [](const db_rows& rows) -> void {
-            ASSERT_TRUE(std::ranges::equal(rows.column_names(), names));
-            ASSERT_EQ(rows.size(), expected.size());
-            for (std::size_t i = 0; i < expected.size(); ++i) {
-                SCOPED_TRACE(i);
-                for (std::size_t column = 0; column < names.size(); ++column) {
-                    SCOPED_TRACE(names[column]);
-                    const auto& value = expected[i][column];
-                    const auto field = rows[i].at(names[column]);
-                    EXPECT_EQ(field.type(), value ? db_value_type::string : db_value_type::null);
-                    EXPECT_EQ(field.raw_text(), value);
-                }
-            }
-        };
-
-        check(co_await db.query(select));  // Text protocol.
-        check(co_await db.query(select));  // Prepared protocol.
-        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
-        EXPECT_EQ(mariadb_statement_test::values(status), (std::vector<std::optional<std::string>>{"Com_stmt_execute", "1"}));
+        mariadb_statement_test::expect_text_rows(co_await db.query(select), names, expected);  // Text protocol.
+        mariadb_statement_test::expect_text_rows(co_await db.query(select), names, expected);  // Prepared protocol.
+        co_await mariadb_statement_test::expect_statement_counts(db, 1);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reuse) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_nul_payloads (id INT PRIMARY KEY, "
             "body TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, payload BLOB)");
@@ -2187,17 +2094,7 @@ TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reu
 
         auto streamed = co_await db.query_stream(select, std::size_t{0}, payloads.size());
         EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
-        for (std::size_t id = 0; id < payloads.size(); ++id) {
-            const auto row = co_await streamed.read();
-            if (!row) {
-                ADD_FAILURE() << "Premature EOF before row " << id;
-                break;
-            }
-            check_row(*row, id);
-        }
-        if (streamed.active()) {
-            EXPECT_FALSE(co_await streamed.read());
-        }
+        co_await mariadb_statement_test::expect_stream_rows(streamed, std::size_t{0}, payloads.size(), check_row);
         EXPECT_FALSE(streamed.active());
         EXPECT_TRUE(std::ranges::equal(streamed.column_names(), names));
 
@@ -2231,8 +2128,7 @@ TEST(Ruvia, db_mariadb_live_prepared_text_and_blob_preserve_embedded_nuls_on_reu
 
 TEST(Ruvia, db_mariadb_live_blob_family_keeps_text_and_bytes_distinct) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE native_blob_family (id INT PRIMARY KEY, "
             "tiny_text TINYTEXT, medium_text MEDIUMTEXT, long_text LONGTEXT, "
@@ -2311,31 +2207,20 @@ TEST(Ruvia, db_mariadb_live_blob_family_keeps_text_and_bytes_distinct) {
             const auto stream_select = std::string(select) + " LIMIT ?";
             auto stream = co_await db.query_stream(stream_select, row_count);
             EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
-            for (int id = 0; id < row_count; ++id) {
-                const auto row = co_await stream.read();
-                if (!row) {
-                    ADD_FAILURE() << "Premature EOF before row " << id;
-                    break;
-                }
-                check_row(*row, id, true);
-            }
-            if (stream.active()) {
-                EXPECT_FALSE(co_await stream.read());
-            }
+            co_await mariadb_statement_test::expect_stream_rows(stream, 0, row_count, [&](const db_row& row, int id) {
+                check_row(row, id, true);
+            });
             EXPECT_FALSE(stream.active());
         }
 
         // The parameterized INSERT and both prepared SELECTs use the binary protocol.
-        const auto status = co_await db.query("SHOW SESSION STATUS LIKE 'Com_stmt_execute'");
-        EXPECT_EQ(mariadb_statement_test::values(status),
-            (std::vector<std::optional<std::string>>{"Com_stmt_execute", "3"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, 3);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_enum_set_and_json_keep_native_text_and_nulls) {
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_native_text ("
             "id INT PRIMARY KEY, body TEXT, state ENUM('', 'draft', 'ready'), "
@@ -2394,10 +2279,8 @@ TEST(Ruvia, db_mariadb_live_prepared_enum_set_and_json_keep_native_text_and_null
         if (last.size() == 1) {
             check_row(last.front(), inputs.size() - 1, inputs.back());
         }
-        const auto status = co_await db.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_stmt_execute', 'Com_stmt_prepare')");
         // Two INSERT signatures (text and NULL), plus one reused SELECT.
-        EXPECT_EQ(mariadb_statement_test::values(status),
-            (std::vector<std::optional<std::string>>{"Com_stmt_execute", std::to_string(inputs.size() + 3), "Com_stmt_prepare", "3"}));
+        co_await mariadb_statement_test::expect_statement_counts(db, inputs.size() + 3, 3);
     });
 }
 
@@ -2414,11 +2297,7 @@ TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strin
     EXPECT_EQ(timestamp.utc_microseconds_value(), micros);
     constexpr std::string_view sql = "SELECT CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), CAST(? AS DATETIME(6)), ?";
     peer_type peer(std::vector<reply>(4, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         (void)co_await executor.query(sql, parameters);
         (void)co_await executor.query(sql, seconds, millis, timestamp, plain);
         auto stream = co_await executor.query_stream(sql, std::span<const db_value>(parameters));
@@ -2441,8 +2320,7 @@ TEST(Ruvia, db_mariadb_utc_parameters_preserve_precision_without_rewriting_strin
 TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
     using namespace std::chrono;
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET SESSION time_zone = '+00:00', sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'");
         (void)co_await db.execute(
             "CREATE TEMPORARY TABLE prepared_temporals ("
@@ -2497,17 +2375,9 @@ TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
         constexpr std::string_view query = "SELECT id, elapsed, day, recorded FROM prepared_temporals WHERE id >= ? ORDER BY id";
         check_rows(co_await db.query(query, 1), true);
         auto stream = co_await db.query_stream(query, 1);
-        for (int id = 1; id <= 4; ++id) {
-            const auto row = co_await stream.read();
-            if (!row) {
-                ADD_FAILURE() << "Premature EOF before temporal row " << id;
-                break;
-            }
-            check_temporals(*row, id, true);
-        }
-        if (stream.active()) {
-            EXPECT_FALSE(co_await stream.read());
-        }
+        co_await mariadb_statement_test::expect_stream_rows(stream, 1, 5, [&](const db_row& row, int id) {
+            check_temporals(row, id, true);
+        });
         EXPECT_FALSE(stream.active());
 
         // Use a different SQL string so the counter read itself stays on COM_QUERY.
@@ -2527,8 +2397,7 @@ TEST(Ruvia, db_mariadb_live_prepared_signed_temporals_match_text_and_stream) {
 TEST(Ruvia, db_mariadb_live_prepared_temporal_casts_keep_declared_precision_on_reuse) {
     using namespace std::chrono;
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         constexpr std::string_view query = "SELECT CAST(? AS TIME(3)) AS elapsed, CAST(? AS DATETIME(2)) AS recorded";
         const utc_microseconds whole = sys_days{year{2024} / 2 / 29} + hours{12} + minutes{34} + seconds{56};
         const auto fractional = whole + milliseconds{40};
@@ -2584,23 +2453,14 @@ TEST(Ruvia, db_mariadb_live_prepared_temporal_casts_keep_declared_precision_on_r
         // A different status query itself uses COM_QUERY, so only the six
         // executions of the temporal CASTs count here.
         const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
-        if (before.size() == 1 && after.size() == 1) {
-            const auto count = before.front().at("Value").as<unsigned>();
-            EXPECT_TRUE(count);
-            if (count) {
-                EXPECT_EQ(after.front().at("Value").as<unsigned>(), *count + 6);
-            }
-        } else {
-            ADD_FAILURE() << "Missing MariaDB session statement counters";
-        }
+        mariadb_statement_test::expect_execution_delta(before, after, 6);
     });
 }
 
 TEST(Ruvia, db_mariadb_live_prepared_interval_results_keep_calendar_types_and_precision) {
     using namespace std::chrono;
     using namespace ruvia;
-    mariadb_statement_test::with_live_mariadb([](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
+    mariadb_statement_test::with_live_mariadb([](const db_executor db) -> task<void> {
         constexpr std::string_view query =
             "SELECT DATE '2024-01-31' + INTERVAL ? MONTH AS billing_date, "
             "TIMESTAMP '2024-02-29 23:59:59.999998' + INTERVAL ? MICROSECOND AS recorded";
@@ -2658,15 +2518,7 @@ TEST(Ruvia, db_mariadb_live_prepared_interval_results_keep_calendar_types_and_pr
         }
         // Different SQL keeps the counter read on COM_QUERY.
         const auto after = co_await db.query("SHOW SESSION STATUS WHERE Variable_name = 'Com_stmt_execute'");
-        if (before.size() == 1 && after.size() == 1) {
-            const auto count = before.front().at("Value").as<unsigned>();
-            EXPECT_TRUE(count);
-            if (count) {
-                EXPECT_EQ(after.front().at("Value").as<unsigned>(), *count + 3);
-            }
-        } else {
-            ADD_FAILURE() << "Missing MariaDB session statement counter";
-        }
+        mariadb_statement_test::expect_execution_delta(before, after, 3);
     });
 }
 
@@ -2679,31 +2531,25 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
     using namespace mariadb_statement_test;
     {
         peer_type peer(
-            std::vector<reply>({
-                {.rows_ = std::vector<std::string>({std::string("warm0")})},
-                {.rows_ = std::vector<std::string>({std::string("p0")}), .hold_ = 1},
-                {.rows_ = std::vector<std::string>({std::string("p1")}), .hold_ = 1},
-                {.rows_ = std::vector<std::string>({std::string("after")})},
-            }),
+            {
+                {.rows_ = {"warm0"}},
+                {.rows_ = {"p0"}, .hold_ = 1},
+                {.rows_ = {"p1"}, .hold_ = 1},
+                {.rows_ = {"after"}},
+            },
             peer_type::after_startup::reaccept, 2);
-        auto cfg = config(peer);
-        cfg.pool_size_per_worker_ = 2;
-        decltype(auto) context_value = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), cfg);
         std::array<pipeline_test::outcome, 2> warm;
         std::array<pipeline_test::outcome, 2> concurrent;
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
             co_await query_with(executor, "SELECT v FROM t WHERE id = ?", warm[0], std::int64_t{10});
-            task_scope parallel(connected.worker());
+            task_scope parallel(executor.worker());
             parallel.spawn(query_with(executor, "SELECT v FROM t WHERE id = ?", concurrent[0], std::int64_t{11}));
             parallel.spawn(query_with(executor, "SELECT v FROM t WHERE id = ?", concurrent[1], std::int64_t{12}));
-            (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(30));
+            (void)co_await sleep_for(executor.worker(), std::chrono::milliseconds(30));
             peer.release_hold(1);
             co_await parallel.join();
             co_await query_with(executor, "SELECT v FROM t WHERE id = ?", warm[1], std::int64_t{13});
-        });
+        }, 2);
         EXPECT_EQ(warm[0].value_, "warm0");
         EXPECT_EQ(warm[1].value_, "after");
         EXPECT_TRUE((concurrent[0].value_ == "p0" && concurrent[1].value_ == "p1") || (concurrent[0].value_ == "p1" && concurrent[1].value_ == "p0"));
@@ -2716,27 +2562,23 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
         binary_wide.append(little(wide_payload.size(), 2));
         binary_wide.append(wide_payload);
         peer_type peer(
-            std::vector<reply>({
+            {
                 {
-                    .columns_ = std::vector<column>({
-                        {.name_ = std::string("id"), .type_ = type_longlong, .length_ = 20},
-                        {.name_ = std::string("payload"), .type_ = type_blob, .length_ = 65535},
-                    }),
-                    .binary_rows_ = std::vector<binary_row>({
-                        binary_row({little(static_cast<std::uint64_t>(-99), 8), binary_wide}),
-                        binary_row({little(42, 8), text("short")}),
-                    }),
+                    .columns_ = {
+                        {.name_ = "id", .type_ = type_longlong, .length_ = 20},
+                        {.name_ = "payload", .type_ = type_blob, .length_ = 65535},
+                    },
+                    .binary_rows_ = {
+                        {little(static_cast<std::uint64_t>(-99), 8), binary_wide},
+                        {little(42, 8), text("short")},
+                    },
                 },
-                {.rows_ = std::vector<std::string>({std::string("reused")})},
-            }),
+                {.rows_ = {"reused"}},
+            },
             peer_type::after_startup::idle);
-        decltype(auto) context_value = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), config(peer));
         std::vector<std::pair<std::int64_t, std::string>> streamed;
         pipeline_test::outcome after;
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
             auto stream = co_await executor.query_stream("SELECT id, payload FROM items WHERE k = ?", std::string_view("alpha"));
             while (auto row = co_await stream.read()) {
                 streamed.emplace_back(row->at("id").as<std::int64_t>().value(), std::string(row->at("payload").raw_text().value()));
@@ -2750,12 +2592,9 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
         EXPECT_EQ(streamed[1].second, "short");
         EXPECT_EQ(after.value_, "reused");
         EXPECT_EQ(peer.startups(), std::size_t{1});
-        EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
-                                                  std::string("prepare:SELECT id, payload FROM items WHERE k = ?"),
-                                                  std::string("execute:1:s:alpha"),
-                                                  std::string("close:1"),
-                                                  std::string("query:SELECT v FROM after_stream"),
-                                              })));
+        expect_commands(peer,
+            {"prepare:SELECT id, payload FROM items WHERE k = ?", "execute:1:s:alpha", "close:1",
+                "query:SELECT v FROM after_stream"});
     }
 }
 
@@ -2765,15 +2604,11 @@ TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_p
     using namespace ruvia;
     using namespace mariadb_statement_test;
     constexpr std::array<std::string_view, 3> text_only{"/* note */ CALL p()", "/*!100000 SELECT v FROM t */", "LOAD XML INFILE 'x' INTO TABLE t"};
-    std::vector<reply> replies(12, reply{.rows_ = std::vector<std::string>({std::string("v")})});
+    std::vector<reply> replies(12, reply{.rows_ = {"v"}});
     replies[7] = {.rows_ = {"*"}};
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 11> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         auto* result = outcomes.data();
         for (const auto sql : text_only) {
             for (int use = 0; use < 2; ++use) {
@@ -2804,7 +2639,7 @@ TEST(Ruvia, db_mariadb_statements_the_binary_protocol_runs_otherwise_are_never_p
                                         "execute:2:",
                                         "execute:2:",
                                     });
-    EXPECT_TRUE((peer.maria_commands() == expected));
+    EXPECT_EQ(peer.maria_commands(), expected);
 }
 
 // DATETIME and TIME of AUTO_SEC_PART_DIGITS show six fractional digits when
@@ -2814,17 +2649,17 @@ TEST(Ruvia, db_mariadb_prepared_auto_fractional_temporals_format_cleanly) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     constexpr std::uint8_t auto_digits = 39;
-    const std::vector<column> columns({{.name_ = std::string("dd"), .type_ = type_double, .decimals_ = 6, .length_ = 20}, {.name_ = std::string("dt"), .type_ = type_datetime, .decimals_ = auto_digits, .length_ = 26}, {.name_ = std::string("t"), .type_ = type_time, .decimals_ = auto_digits, .length_ = 17}});
-    const std::vector<binary_row> rows({binary_row({std::string(real(std::numeric_limits<double>::infinity())), std::string(datetime(1970, 1, 1, 0, 0, 1, 500000)), std::string(time(false, 0, 0, 0, 1, 500000))}), binary_row({std::string(real(std::numeric_limits<double>::quiet_NaN())), std::string(datetime(1970, 1, 1, 0, 0, 1)), std::string(time(false, 0, 1, 2, 3))}), binary_row({std::string(real(-std::numeric_limits<double>::infinity())), std::string(datetime(2020, 1, 1, 10, 0, 0, 10)), std::string(time(true, 1, 10, 0, 0, 250000))})});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("x")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(columns), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>(rows)}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    std::optional<db_rows> text_rows;
-    std::optional<db_rows> prepared_rows;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        co_await twice(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}), "SELECT * FROM auto", text_rows, prepared_rows);
-    });
+    std::vector<column> columns{
+        {.name_ = "dd", .type_ = type_double, .decimals_ = 6, .length_ = 20},
+        {.name_ = "dt", .type_ = type_datetime, .decimals_ = auto_digits, .length_ = 26},
+        {.name_ = "t", .type_ = type_time, .decimals_ = auto_digits, .length_ = 17},
+    };
+    std::vector<binary_row> rows{
+        {real(std::numeric_limits<double>::infinity()), datetime(1970, 1, 1, 0, 0, 1, 500000), time(false, 0, 0, 0, 1, 500000)},
+        {real(std::numeric_limits<double>::quiet_NaN()), datetime(1970, 1, 1, 0, 0, 1), time(false, 0, 1, 2, 3)},
+        {real(-std::numeric_limits<double>::infinity()), datetime(2020, 1, 1, 10, 0, 0, 10), time(true, 1, 10, 0, 0, 250000)},
+    };
+    const auto prepared_rows = prepared_result("SELECT * FROM auto", {.columns_ = std::move(columns), .binary_rows_ = std::move(rows)});
     ASSERT_TRUE(prepared_rows.has_value());
     ASSERT_EQ(prepared_rows->size(), std::size_t{3});
     EXPECT_THROW((void)(*prepared_rows)[0].at("dd").as<double>(), conversion_error);
@@ -2845,43 +2680,34 @@ TEST(Ruvia, db_mariadb_prepared_auto_fractional_temporals_format_cleanly) {
 TEST(Ruvia, db_mariadb_year_columns_execute_natively_in_prepared_protocol) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    const std::vector<column> padded({{.name_ = std::string("y"), .type_ = type_year, .flags_ = unsigned_flag | zerofill_flag, .length_ = 4}});
-    const std::vector<column> plain({{.name_ = std::string("y"), .type_ = type_year, .flags_ = unsigned_flag, .length_ = 4}});
+    const std::vector<column> padded{{.name_ = "y", .type_ = type_year, .flags_ = unsigned_flag | zerofill_flag, .length_ = 4}};
+    const std::vector<column> plain{{.name_ = "y", .type_ = type_year, .flags_ = unsigned_flag, .length_ = 4}};
     peer_type peer(
-        std::vector<ruvia::test::backend_startup_peer::maria_reply>({
-            {.rows_ = std::vector<std::string>({std::string("0000")})},
-            {.columns_ = padded, .binary_rows_ = {binary_row({little(0, 2)}), binary_row({little(2155, 2)})}},
-            {.rows_ = std::vector<std::string>({std::string("0")})},
-            {.columns_ = plain, .binary_rows_ = {binary_row({little(0, 2)}), binary_row({little(2026, 2)})}},
-        }),
+        {
+            {.rows_ = {"0000"}},
+            {.columns_ = padded, .binary_rows_ = {{little(0, 2)}, {little(2155, 2)}}},
+            {.rows_ = {"0"}},
+            {.columns_ = plain, .binary_rows_ = {{little(0, 2)}, {little(2026, 2)}}},
+        },
         peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
-    std::optional<db_rows> text_padded;
     std::optional<db_rows> prep_padded;
-    std::optional<db_rows> text_plain;
     std::optional<db_rows> prep_plain;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        co_await twice(executor, "SELECT y FROM t", text_padded, prep_padded);
-        co_await twice(executor, "SELECT MIN(y) AS y FROM t", text_plain, prep_plain);
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
+        co_await twice(executor, "SELECT y FROM t", prep_padded);
+        co_await twice(executor, "SELECT MIN(y) AS y FROM t", prep_plain);
     });
     ASSERT_TRUE(prep_padded.has_value());
-    EXPECT_TRUE((values(*prep_padded) == std::vector<std::optional<std::string>>({std::string("0000"), std::string("2155")})));
+    EXPECT_EQ(values(*prep_padded), (std::vector<std::optional<std::string>>{"0000", "2155"}));
     ASSERT_TRUE(prep_plain.has_value());
     ASSERT_EQ(prep_plain->size(), std::size_t{2});
     EXPECT_EQ((*prep_plain)[0].at("y").type(), db_value_type::unsigned_value);
     EXPECT_EQ((*prep_plain)[0].at("y").as<std::uint16_t>(), std::optional<std::uint16_t>(0));
     EXPECT_EQ((*prep_plain)[1].at("y").as<std::uint16_t>(), std::optional<std::uint16_t>(2026));
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
-                                              std::string("query:SELECT y FROM t"),
-                                              std::string("prepare:SELECT y FROM t"),
-                                              std::string("execute:1:"),
-                                              std::string("query:SELECT MIN(y) AS y FROM t"),
-                                              std::string("prepare:SELECT MIN(y) AS y FROM t"),
-                                              std::string("execute:2:"),
-                                          })));
+    expect_commands(peer,
+        {"query:SELECT y FROM t",
+            "prepare:SELECT y FROM t", "execute:1:",
+            "query:SELECT MIN(y) AS y FROM t",
+            "prepare:SELECT MIN(y) AS y FROM t", "execute:2:"});
 }
 
 // A table that gained a column since the statement was prepared: the server
@@ -2893,15 +2719,18 @@ TEST(Ruvia, db_mariadb_year_columns_execute_natively_in_prepared_protocol) {
 TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_once_and_is_prepared_anew) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    const std::vector<column> one({{.name_ = std::string("v")}});
-    const std::vector<column> two({{.name_ = std::string("v")}, {.name_ = std::string("w")}});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(one), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("1"))})})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(two), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("2")), std::string(text("2"))}), std::vector<std::optional<std::string>>({std::string(text("3")), std::string(text("4"))})})}, {.columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(two), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("3")), std::string(text("2"))})})}}), peer_type::after_startup::reaccept);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    const std::vector<column> one{{.name_ = "v"}};
+    const std::vector<column> two{{.name_ = "v"}, {.name_ = "w"}};
+    peer_type peer(
+        {
+            {.rows_ = {"1"}},
+            {.columns_ = one, .binary_rows_ = {{text("1")}}},
+            {.columns_ = two, .binary_rows_ = {{text("2"), text("2")}, {text("3"), text("4")}}},
+            {.columns_ = two, .binary_rows_ = {{text("3"), text("2")}}},
+        },
+        peer_type::after_startup::reaccept);
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         for (auto& result : outcomes) {
             co_await query_with(executor, "SELECT NEXTVAL(s), t.* FROM t", result);
         }
@@ -2911,7 +2740,10 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_once_and_is_pr
     EXPECT_TRUE(outcomes[2].error_ == backend_error_code::command_failed);
     EXPECT_TRUE(outcomes[2].value_.empty());
     EXPECT_TRUE(outcomes[3].value_ == "3|2");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT NEXTVAL(s), t.* FROM t"), std::string("prepare:SELECT NEXTVAL(s), t.* FROM t"), std::string("execute:1:"), std::string("execute:1:"), std::string("close:1"), std::string("prepare:SELECT NEXTVAL(s), t.* FROM t"), std::string("execute:2:")})));
+    expect_commands(peer,
+        {"query:SELECT NEXTVAL(s), t.* FROM t",
+            "prepare:SELECT NEXTVAL(s), t.* FROM t", "execute:1:", "execute:1:", "close:1",
+            "prepare:SELECT NEXTVAL(s), t.* FROM t", "execute:2:"});
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
@@ -2921,17 +2753,22 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_once_and_is_pr
 TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_inside_a_transaction) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    const std::vector<column> one({{.name_ = std::string("v")}});
-    const std::vector<column> two({{.name_ = std::string("v")}, {.name_ = std::string("w")}});
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.column_ = std::string(""), .status_ = 3}, {.rows_ = std::vector<std::string>({std::string("1")}), .status_ = 3}, {.status_ = 3, .columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(one), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("1"))})})}, {.status_ = 3, .columns_ = std::vector<ruvia::test::backend_startup_peer::maria_column>(two), .binary_rows_ = std::vector<std::vector<std::optional<std::string>>>({std::vector<std::optional<std::string>>({std::string(text("1")), std::string(text("2"))})})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("after")})}}), peer_type::after_startup::reaccept);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    const std::vector<column> one{{.name_ = "v"}};
+    const std::vector<column> two{{.name_ = "v"}, {.name_ = "w"}};
+    peer_type peer(
+        {
+            {.column_ = "", .status_ = 3},
+            {.rows_ = {"1"}, .status_ = 3},
+            {.status_ = 3, .columns_ = one, .binary_rows_ = {{text("1")}}},
+            {.status_ = 3, .columns_ = two, .binary_rows_ = {{text("1"), text("2")}}},
+            {.column_ = ""},
+            {.rows_ = {"after"}},
+        },
+        peer_type::after_startup::reaccept);
     std::vector<std::string> results{};
     std::optional<std::error_code> failure;
     pipeline_test::outcome after;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         try {
             co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
                 for (int use = 0; use < 3; ++use) {
@@ -2944,10 +2781,15 @@ TEST(Ruvia, db_mariadb_statement_whose_result_changed_shape_fails_inside_a_trans
         }
         co_await pipeline_test::query(executor, "SELECT * FROM t", after);
     });
-    EXPECT_TRUE((results == std::vector<std::string>({std::string("1"), std::string("1")})));
+    EXPECT_EQ(results, (std::vector<std::string>{"1", "1"}));
     EXPECT_TRUE(failure == backend_error_code::command_failed);
     EXPECT_TRUE(after.value_ == "after");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:START TRANSACTION"), std::string("query:SELECT * FROM t"), std::string("prepare:SELECT * FROM t"), std::string("execute:1:"), std::string("execute:1:"), std::string("query:ROLLBACK"), std::string("close:1"), std::string("prepare:SELECT * FROM t"), std::string("execute:2:")})));
+    expect_commands(peer,
+        {"query:START TRANSACTION",
+            "query:SELECT * FROM t",
+            "prepare:SELECT * FROM t", "execute:1:", "execute:1:",
+            "query:ROLLBACK", "close:1",
+            "prepare:SELECT * FROM t", "execute:2:"});
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
@@ -2963,12 +2805,9 @@ TEST(Ruvia, db_mariadb_abandoned_prepare_is_finished_from_the_cached_statement_t
     // More than the socket buffers of both ends hold.
     sql.append(std::size_t{15} * 1024 * 1024, 'x');
     sql.append(" */");
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("text")})}, {.rows_ = std::vector<std::string>({std::string("second")}), .read_hold_ = 1}, {.rows_ = std::vector<std::string>({std::string("third")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer({{.rows_ = {"text"}}, {.rows_ = {"second"}, .read_hold_ = 1}, {.rows_ = {"third"}}}, peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 4> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(20)});
         co_await pipeline_test::query(executor, sql, outcomes[0]);
         stop_source stop;
@@ -2991,7 +2830,9 @@ TEST(Ruvia, db_mariadb_abandoned_prepare_is_finished_from_the_cached_statement_t
     EXPECT_EQ(commands.size(), std::size_t{5});
     if (commands.size() == 5) {
         EXPECT_TRUE(commands[1] == std::string("prepare:") + sql);
-        EXPECT_TRUE((std::vector<std::string>(commands.begin() + 2, commands.end()) == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:2:")})));
+        EXPECT_EQ(commands[2], "query:SELECT v FROM t");
+        EXPECT_EQ(commands[3], "prepare:SELECT v FROM t");
+        EXPECT_EQ(commands[4], "execute:2:");
     }
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
@@ -3004,13 +2845,18 @@ TEST(Ruvia, db_mariadb_prepared_statement_failing_in_its_rows_leaves_the_others_
     using namespace ruvia;
     using namespace mariadb_statement_test;
     const reply unknown{.error_ = "Unknown prepared statement handler", .code_ = 1243, .sql_state_ = "HY000"};
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.rows_ = std::vector<std::string>({std::string("2")}), .error_ = std::string("DOUBLE value is out of range"), .code_ = 1690, .sql_state_ = std::string("22003"), .error_after_rows_ = true}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, unknown, {.rows_ = std::vector<std::string>({std::string("b")})}}), peer_type::after_startup::reaccept);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"1"}},
+            {.rows_ = {"2"}, .error_ = "DOUBLE value is out of range", .code_ = 1690, .sql_state_ = "22003", .error_after_rows_ = true},
+            {.rows_ = {"b"}},
+            {.rows_ = {"b"}},
+            unknown,
+            {.rows_ = {"b"}},
+        },
+        peer_type::after_startup::reaccept);
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT v * 3 FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v * 3 FROM t", outcomes[1]);
         for (std::size_t index = 2; index < outcomes.size(); ++index) {
@@ -3023,7 +2869,12 @@ TEST(Ruvia, db_mariadb_prepared_statement_failing_in_its_rows_leaves_the_others_
     EXPECT_TRUE(outcomes[2].value_ == "b");
     EXPECT_TRUE(outcomes[3].value_ == "b");
     EXPECT_TRUE(outcomes[4].value_ == "b");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v * 3 FROM t"), std::string("prepare:SELECT v * 3 FROM t"), std::string("execute:1:"), std::string("reset:1"), std::string("query:SELECT v FROM u"), std::string("prepare:SELECT v FROM u"), std::string("execute:2:"), std::string("execute:2:"), std::string("close:2"), std::string("prepare:SELECT v FROM u"), std::string("execute:3:")})));
+    expect_commands(peer,
+        {"query:SELECT v * 3 FROM t",
+            "prepare:SELECT v * 3 FROM t", "execute:1:", "reset:1",
+            "query:SELECT v FROM u",
+            "prepare:SELECT v FROM u", "execute:2:", "execute:2:", "close:2",
+            "prepare:SELECT v FROM u", "execute:3:"});
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
@@ -3034,16 +2885,20 @@ TEST(Ruvia, db_mariadb_prepared_statement_failing_in_its_rows_leaves_the_others_
 TEST(Ruvia, db_mariadb_prepared_statement_runs_again_after_its_rows_failed) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("1")})}, {.rows_ = std::vector<std::string>({std::string("2")}), .error_ = std::string("Subquery returns more than 1 row"), .code_ = 1242, .sql_state_ = std::string("21000"), .error_after_rows_ = true}, {.rows_ = std::vector<std::string>({std::string("3")})}, {.rows_ = std::vector<std::string>({std::string("f1")})}, {.rows_ = std::vector<std::string>({std::string("f2")})}}), peer_type::after_startup::reaccept);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"1"}},
+            {.rows_ = {"2"}, .error_ = "Subquery returns more than 1 row", .code_ = 1242, .sql_state_ = "21000", .error_after_rows_ = true},
+            {.rows_ = {"3"}},
+            {.rows_ = {"f1"}},
+            {.rows_ = {"f2"}},
+        },
+        peer_type::after_startup::reaccept);
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[1]);
-        task_scope together(connected.worker());
+        task_scope together(executor.worker());
         together.spawn(pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[2]));
         together.spawn(pipeline_test::query(executor, "SELECT v FROM f1", outcomes[3]));
         together.spawn(pipeline_test::query(executor, "SELECT v FROM f2", outcomes[4]));
@@ -3055,7 +2910,11 @@ TEST(Ruvia, db_mariadb_prepared_statement_runs_again_after_its_rows_failed) {
     EXPECT_TRUE(outcomes[2].value_ == "3");
     EXPECT_TRUE(outcomes[3].value_ == "f1");
     EXPECT_TRUE(outcomes[4].value_ == "f2");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT (SELECT v FROM t)"), std::string("prepare:SELECT (SELECT v FROM t)"), std::string("execute:1:"), std::string("reset:1"), std::string("execute:1:"), std::string("query:SELECT v FROM f1"), std::string("query:SELECT v FROM f2")})));
+    expect_commands(peer,
+        {"query:SELECT (SELECT v FROM t)",
+            "prepare:SELECT (SELECT v FROM t)", "execute:1:", "reset:1", "execute:1:",
+            "query:SELECT v FROM f1",
+            "query:SELECT v FROM f2"});
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
@@ -3066,13 +2925,17 @@ TEST(Ruvia, db_mariadb_prepared_statement_runs_again_after_its_rows_failed) {
 TEST(Ruvia, db_mariadb_session_change_drops_the_cached_statements) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT,ANSI_QUOTES,STRICT_TRANS_TABLES")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            {.column_ = "", .tracked_ = {{"sql_mode", "PIPES_AS_CONCAT,ANSI_QUOTES,STRICT_TRANS_TABLES"}}},
+            {.rows_ = {"c"}},
+            {.rows_ = {"d"}},
+        },
+        peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[1]);
         co_await pipeline_test::execute(executor, "SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT,ANSI_QUOTES')", outcomes[2]);
@@ -3084,7 +2947,12 @@ TEST(Ruvia, db_mariadb_session_change_drops_the_cached_statements) {
     EXPECT_TRUE(!outcomes[2].error_.has_value());
     EXPECT_TRUE(outcomes[3].value_ == "c");
     EXPECT_TRUE(outcomes[4].value_ == "d");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT 'a' || 'b' AS v"), std::string("prepare:SELECT 'a' || 'b' AS v"), std::string("execute:1:"), std::string("query:SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT,ANSI_QUOTES')"), std::string("query:SELECT 'a' || 'b' AS v"), std::string("close:1"), std::string("prepare:SELECT 'a' || 'b' AS v"), std::string("execute:2:")})));
+    expect_commands(peer,
+        {"query:SELECT 'a' || 'b' AS v",
+            "prepare:SELECT 'a' || 'b' AS v", "execute:1:",
+            "query:SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT,ANSI_QUOTES')",
+            "query:SELECT 'a' || 'b' AS v", "close:1",
+            "prepare:SELECT 'a' || 'b' AS v", "execute:2:"});
     EXPECT_EQ(peer.maria_session_setups(), std::size_t{1});
 }
 
@@ -3094,14 +2962,18 @@ TEST(Ruvia, db_mariadb_session_change_drops_the_cached_statements) {
 TEST(Ruvia, db_mariadb_rowless_stream_preserves_session_changes_and_invalidates_prepared_statements) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("0")})}, {.rows_ = std::vector<std::string>({std::string("0")})}, {.column_ = std::string(""), .status_ = 514, .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES")}})}, {.rows_ = std::vector<std::string>({std::string("ab")}), .status_ = 514}, {.rows_ = std::vector<std::string>({std::string("ab")}), .status_ = 514}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"0"}},
+            {.rows_ = {"0"}},
+            {.column_ = "", .status_ = 514, .tracked_ = {{"sql_mode", "PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES"}}},
+            {.rows_ = {"ab"}, .status_ = 514},
+            {.rows_ = {"ab"}, .status_ = 514},
+        },
+        peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 4> outcomes;
     bool refused = false;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT 'a' || 'b' AS v", outcomes[1]);
         try {
@@ -3117,7 +2989,12 @@ TEST(Ruvia, db_mariadb_rowless_stream_preserves_session_changes_and_invalidates_
     EXPECT_TRUE(outcomes[1].value_ == "0");
     EXPECT_TRUE(outcomes[2].value_ == "ab");
     EXPECT_TRUE(outcomes[3].value_ == "ab");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT 'a' || 'b' AS v"), std::string("prepare:SELECT 'a' || 'b' AS v"), std::string("execute:1:"), std::string("query:SET SESSION sql_mode = 'PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES'"), std::string("query:SELECT 'a' || 'b' AS v"), std::string("close:1"), std::string("prepare:SELECT 'a' || 'b' AS v"), std::string("execute:2:")})));
+    expect_commands(peer,
+        {"query:SELECT 'a' || 'b' AS v",
+            "prepare:SELECT 'a' || 'b' AS v", "execute:1:",
+            "query:SET SESSION sql_mode = 'PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES'",
+            "query:SELECT 'a' || 'b' AS v", "close:1",
+            "prepare:SELECT 'a' || 'b' AS v", "execute:2:"});
     EXPECT_EQ(peer.startups(), std::size_t{1});
 }
 
@@ -3128,19 +3005,15 @@ TEST(Ruvia, db_mariadb_rowless_stream_preserves_session_changes_and_invalidates_
 TEST(Ruvia, db_mariadb_statements_run_as_text_while_the_client_character_set_differs) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    const std::vector<std::pair<std::string, std::string>> gbk({{std::string("character_set_client"), std::string("gbk")}, {std::string("character_set_connection"), std::string("gbk")}, {std::string("character_set_results"), std::string("gbk")}});
-    const std::vector<std::pair<std::string, std::string>> utf8mb4({{std::string("character_set_client"), std::string("utf8mb4")}, {std::string("character_set_connection"), std::string("utf8mb4")}, {std::string("character_set_results"), std::string("utf8mb4")}});
-    std::vector<reply> replies({{.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>(gbk)}});
-    replies.insert(replies.end(), 3, reply{.rows_ = std::vector<std::string>({std::string("v")})});
+    const std::vector<std::pair<std::string, std::string>> gbk({{"character_set_client", "gbk"}, {"character_set_connection", "gbk"}, {"character_set_results", "gbk"}});
+    const std::vector<std::pair<std::string, std::string>> utf8mb4({{"character_set_client", "utf8mb4"}, {"character_set_connection", "utf8mb4"}, {"character_set_results", "utf8mb4"}});
+    std::vector<reply> replies{{.column_ = "", .tracked_ = gbk}};
+    replies.insert(replies.end(), 3, reply{.rows_ = {"v"}});
     replies.push_back({.column_ = "", .tracked_ = utf8mb4});
-    replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("v")})});
+    replies.insert(replies.end(), 2, reply{.rows_ = {"v"}});
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
     std::array<pipeline_test::outcome, 7> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::execute(executor, "SET NAMES gbk", outcomes[0]);
         for (std::size_t index = 1; index < 4; ++index) {
             co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[index]);
@@ -3153,7 +3026,14 @@ TEST(Ruvia, db_mariadb_statements_run_as_text_while_the_client_character_set_dif
     for (const std::size_t index : {1, 2, 3, 5, 6}) {
         EXPECT_TRUE(outcomes[index].value_ == "v");
     }
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SET NAMES gbk"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t"), std::string("query:SET NAMES utf8mb4"), std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:")})));
+    expect_commands(peer,
+        {"query:SET NAMES gbk",
+            "query:SELECT v FROM t",
+            "query:SELECT v FROM t",
+            "query:SELECT v FROM t",
+            "query:SET NAMES utf8mb4",
+            "query:SELECT v FROM t",
+            "prepare:SELECT v FROM t", "execute:1:"});
 }
 
 // SET and USE are never retained in the statement cache: parameterless USE
@@ -3163,13 +3043,20 @@ TEST(Ruvia, db_mariadb_statements_run_as_text_while_the_client_character_set_dif
 TEST(Ruvia, db_mariadb_set_and_use_are_not_cached) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string("")}, {.column_ = std::string("")}, {.column_ = std::string("")}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("sql_mode"), std::string("PIPES_AS_CONCAT")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.rows_ = std::vector<std::string>({std::string("d")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            {.column_ = ""},
+            {.column_ = ""},
+            {.column_ = ""},
+            {.column_ = "", .tracked_ = {{"sql_mode", "PIPES_AS_CONCAT"}}},
+            {.rows_ = {"c"}},
+            {.rows_ = {"d"}},
+        },
+        peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 8> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         co_await pipeline_test::execute(executor, "USE other", outcomes[2]);
@@ -3184,23 +3071,15 @@ TEST(Ruvia, db_mariadb_set_and_use_are_not_cached) {
     }
     EXPECT_TRUE(outcomes[6].value_ == "c");
     EXPECT_TRUE(outcomes[7].value_ == "d");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({
-                                              std::string("query:SELECT v FROM t"),
-                                              std::string("prepare:SELECT v FROM t"),
-                                              std::string("execute:1:"),
-                                              std::string("query:USE other"),
-                                              std::string("query:USE other"),
-                                              std::string("prepare:SET SESSION sql_mode = ?"),
-                                              std::string("execute:2:s:STRICT_TRANS_TABLES"),
-                                              std::string("close:2"),
-                                              std::string("prepare:SET SESSION sql_mode = ?"),
-                                              std::string("execute:3:s:PIPES_AS_CONCAT"),
-                                              std::string("close:3"),
-                                              std::string("query:SELECT v FROM t"),
-                                              std::string("close:1"),
-                                              std::string("prepare:SELECT v FROM t"),
-                                              std::string("execute:4:"),
-                                          })));
+    expect_commands(peer,
+        {"query:SELECT v FROM t",
+            "prepare:SELECT v FROM t", "execute:1:",
+            "query:USE other",
+            "query:USE other",
+            "prepare:SET SESSION sql_mode = ?", "execute:2:s:STRICT_TRANS_TABLES", "close:2",
+            "prepare:SET SESSION sql_mode = ?", "execute:3:s:PIPES_AS_CONCAT", "close:3",
+            "query:SELECT v FROM t", "close:1",
+            "prepare:SELECT v FROM t", "execute:4:"});
 }
 
 // While character_set_client or character_set_connection differs from utf8mb4,
@@ -3214,17 +3093,13 @@ TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_uses_transient_pre
         "a\xff"
         "b");
     for (const auto* variable : {"character_set_client", "character_set_connection"}) {
-        std::vector<reply> replies({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string(variable), std::string("gbk")}})}});
-        replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("x")})});
+        std::vector<reply> replies{{.rows_ = {"a"}}, {.rows_ = {"b"}}, {.column_ = "", .tracked_ = {{variable, "gbk"}}}};
+        replies.insert(replies.end(), 2, reply{.rows_ = {"x"}});
         replies.push_back({.column_ = "", .tracked_ = {{variable, "utf8mb4"}}});
-        replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("y")})});
+        replies.insert(replies.end(), 2, reply{.rows_ = {"y"}});
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
-        decltype(auto) context_value = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 4> outcomes;
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
             pipeline_test::outcome ignored;
             co_await pipeline_test::query(executor, "SELECT v FROM t", ignored);
             co_await pipeline_test::query(executor, "SELECT v FROM t", ignored);
@@ -3241,24 +3116,21 @@ TEST(Ruvia, db_mariadb_one_character_set_variable_off_utf8mb4_uses_transient_pre
         EXPECT_TRUE(outcomes[1].value_ == "x");
         EXPECT_TRUE(outcomes[2].value_ == "y");
         EXPECT_TRUE(outcomes[3].value_ == "y");
-        EXPECT_TRUE((peer.maria_commands() ==
-            std::vector<std::string>({
-                std::string("query:SELECT v FROM t"),
-                std::string("prepare:SELECT v FROM t"),
-                std::string("execute:1:"),
+        expect_commands(peer,
+            {"query:SELECT v FROM t",
+                "prepare:SELECT v FROM t", "execute:1:",
                 std::string("query:SET SESSION ") + variable + " = gbk",
-                std::string("close:1"),
-                std::string("prepare:SELECT ? AS v"),
+                "close:1",
+                "prepare:SELECT ? AS v",
                 std::string("execute:2:s:") + invalid,
-                std::string("close:2"),
-                std::string("prepare:SELECT ? AS v"),
+                "close:2",
+                "prepare:SELECT ? AS v",
                 std::string("execute:3:s:") + invalid,
-                std::string("close:3"),
+                "close:3",
                 std::string("query:SET SESSION ") + variable + " = utf8mb4",
-                std::string("prepare:SELECT ? AS v"),
+                "prepare:SELECT ? AS v",
                 std::string("execute:4:s:") + invalid,
-                std::string("execute:4:s:") + invalid,
-            })));
+                std::string("execute:4:s:") + invalid});
     }
 }
 
@@ -3269,33 +3141,20 @@ TEST(Ruvia, db_mariadb_untracked_session_runs_nothing_prepared) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
     {
-        peer_type peer(std::vector<reply>(3, reply{.rows_ = std::vector<std::string>({std::string("v")})}), peer_type::after_startup::idle, 1, false);
-        decltype(auto) context_value = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), config(peer));
-        std::array<pipeline_test::outcome, 3> outcomes;
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            for (auto& result : outcomes) {
-                co_await pipeline_test::query(executor, "SELECT v FROM t", result);
-            }
-        });
+        peer_type peer(std::vector<reply>(3, reply{.rows_ = {"v"}}), peer_type::after_startup::idle, 1, false);
+        const auto outcomes = repeat_query<3>(peer, "SELECT v FROM t");
         for (const auto& result : outcomes) {
             EXPECT_TRUE(result.value_ == "v");
         }
         EXPECT_TRUE(peer.maria_session_setups() == 0);
-        EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>(3, "query:SELECT v FROM t")));
+        EXPECT_EQ(peer.maria_commands(), std::vector<std::string>(3, "query:SELECT v FROM t"));
     }
     {
-        std::vector<reply> replies({{.rows_ = std::vector<std::string>({std::string("v")})}, {.rows_ = std::vector<std::string>({std::string("v")})}, {.column_ = std::string("")}});
-        replies.insert(replies.end(), 2, reply{.rows_ = std::vector<std::string>({std::string("v")})});
+        std::vector<reply> replies{{.rows_ = {"v"}}, {.rows_ = {"v"}}, {.column_ = ""}};
+        replies.insert(replies.end(), 2, reply{.rows_ = {"v"}});
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
-        decltype(auto) context_value = test::new_test_io_context();
-        auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-        db_client client(attachment.loop(), config(peer));
         std::array<pipeline_test::outcome, 5> outcomes;
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-            const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
             co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
             co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
             co_await pipeline_test::execute(executor, "SET SESSION session_track_system_variables = ''", outcomes[2]);
@@ -3305,7 +3164,12 @@ TEST(Ruvia, db_mariadb_untracked_session_runs_nothing_prepared) {
         EXPECT_TRUE(!outcomes[2].error_.has_value());
         EXPECT_TRUE(outcomes[3].value_ == "v");
         EXPECT_TRUE(outcomes[4].value_ == "v");
-        EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("query:SET SESSION session_track_system_variables = ''"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t")})));
+        expect_commands(peer,
+            {"query:SELECT v FROM t",
+                "prepare:SELECT v FROM t", "execute:1:",
+                "query:SET SESSION session_track_system_variables = ''",
+                "query:SELECT v FROM t",
+                "query:SELECT v FROM t"});
     }
 }
 
@@ -3319,18 +3183,14 @@ TEST(Ruvia, db_mariadb_statements_that_run_as_text_take_no_cache_places) {
     using namespace mariadb_statement_test;
     constexpr std::size_t cached = 128;
     constexpr std::size_t calls = 130;
-    std::vector<reply> replies(cached * 2 + calls * 2 + 1 + cached, reply{.rows_ = std::vector<std::string>({std::string("v")})});
+    std::vector<reply> replies(cached * 2 + calls * 2 + 1 + cached, reply{.rows_ = {"v"}});
     replies[cached * 2 + calls * 2] = {.rows_ = {std::string(server_tracked_list)}};
     peer_type peer(std::move(replies), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
     std::size_t failures = 0;
     const auto select = [](std::size_t index) {
-        return "SELECT v FROM t" + std::string(std::to_string(index));
+        return "SELECT v FROM t" + std::to_string(index);
     };
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         const auto run = [&](std::string sql) -> task<void> {
             pipeline_test::outcome result;
             co_await pipeline_test::query(executor, sql, result);
@@ -3341,8 +3201,8 @@ TEST(Ruvia, db_mariadb_statements_that_run_as_text_take_no_cache_places) {
             co_await run(select(index));
         }
         for (std::size_t index = 0; index < calls; ++index) {
-            co_await run("CALL p" + std::string(std::to_string(index)) + "()");
-            co_await run("CALL p" + std::string(std::to_string(index)) + "()");
+            co_await run("CALL p" + std::to_string(index) + "()");
+            co_await run("CALL p" + std::to_string(index) + "()");
         }
         for (std::size_t index = 0; index < cached; ++index) {
             co_await run(select(index));
@@ -3357,7 +3217,7 @@ TEST(Ruvia, db_mariadb_statements_that_run_as_text_take_no_cache_places) {
     EXPECT_TRUE(commands[cached * 3 + calls * 2] == "query:SELECT @@session_track_system_variables");
     std::size_t unexpected = 0;
     for (std::size_t index = 0; index < cached; ++index) {
-        unexpected += commands[cached * 3 + calls * 2 + 1 + index] == "execute:" + std::string(std::to_string(index + 1)) + ":" ? 0 : 1;
+        unexpected += commands[cached * 3 + calls * 2 + 1 + index] == "execute:" + std::to_string(index + 1) + ":" ? 0 : 1;
     }
     EXPECT_EQ(unexpected, std::size_t{0});
 }
@@ -3369,13 +3229,17 @@ TEST(Ruvia, db_mariadb_statements_that_run_as_text_take_no_cache_places) {
 TEST(Ruvia, db_mariadb_reports_of_other_variables_keep_the_cached_statements) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string(""), .affected_rows_ = 1, .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("last_gtid"), std::string("0-1-5")}})}, {.column_ = std::string(""), .tracked_ = std::vector<std::pair<std::string, std::string>>({{std::string("autocommit"), std::string("OFF")}})}, {.rows_ = std::vector<std::string>({std::string("c")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            {.column_ = "", .affected_rows_ = 1, .tracked_ = {{"last_gtid", "0-1-5"}}},
+            {.column_ = "", .tracked_ = {{"autocommit", "OFF"}}},
+            {.rows_ = {"c"}},
+        },
+        peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 5> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         co_await pipeline_test::execute(executor, "INSERT INTO t (v) VALUES ('w')", outcomes[2]);
@@ -3384,7 +3248,11 @@ TEST(Ruvia, db_mariadb_reports_of_other_variables_keep_the_cached_statements) {
     });
     EXPECT_TRUE(outcomes[2].affected_rows_ == 1);
     EXPECT_TRUE(outcomes[4].value_ == "c");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("query:INSERT INTO t (v) VALUES ('w')"), std::string("query:SET autocommit = 0"), std::string("execute:1:")})));
+    expect_commands(peer,
+        {"query:SELECT v FROM t",
+            "prepare:SELECT v FROM t", "execute:1:",
+            "query:INSERT INTO t (v) VALUES ('w')",
+            "query:SET autocommit = 0", "execute:1:"});
 }
 
 // A stored procedure may turn session tracking off without a report, so the
@@ -3394,13 +3262,21 @@ TEST(Ruvia, db_mariadb_reports_of_other_variables_keep_the_cached_statements) {
 TEST(Ruvia, db_mariadb_call_has_the_tracked_variables_read_back) {
     using namespace ruvia;
     using namespace mariadb_statement_test;
-    peer_type peer(std::vector<ruvia::test::backend_startup_peer::maria_reply>({{.rows_ = std::vector<std::string>({std::string("a")})}, {.rows_ = std::vector<std::string>({std::string("b")})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string(server_tracked_list)})}, {.rows_ = std::vector<std::string>({std::string("c")})}, {.column_ = std::string("")}, {.rows_ = std::vector<std::string>({std::string("time_zone")})}, {.rows_ = std::vector<std::string>({std::string("d")})}, {.rows_ = std::vector<std::string>({std::string("e")})}}), peer_type::after_startup::idle);
-    decltype(auto) context_value = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context_value, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), config(peer));
+    peer_type peer(
+        {
+            {.rows_ = {"a"}},
+            {.rows_ = {"b"}},
+            {.column_ = ""},
+            {.rows_ = {std::string(server_tracked_list)}},
+            {.rows_ = {"c"}},
+            {.column_ = ""},
+            {.rows_ = {"time_zone"}},
+            {.rows_ = {"d"}},
+            {.rows_ = {"e"}},
+        },
+        peer_type::after_startup::idle);
     std::array<pipeline_test::outcome, 7> outcomes;
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
-        const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+    with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
         co_await pipeline_test::execute(executor, "CALL p()", outcomes[2]);
@@ -3412,5 +3288,13 @@ TEST(Ruvia, db_mariadb_call_has_the_tracked_variables_read_back) {
     EXPECT_TRUE(outcomes[3].value_ == "c");
     EXPECT_TRUE(outcomes[5].value_ == "d");
     EXPECT_TRUE(outcomes[6].value_ == "e");
-    EXPECT_TRUE((peer.maria_commands() == std::vector<std::string>({std::string("query:SELECT v FROM t"), std::string("prepare:SELECT v FROM t"), std::string("execute:1:"), std::string("query:CALL p()"), std::string("query:SELECT @@session_track_system_variables"), std::string("execute:1:"), std::string("query:CALL p()"), std::string("query:SELECT @@session_track_system_variables"), std::string("query:SELECT v FROM t"), std::string("query:SELECT v FROM t")})));
+    expect_commands(peer,
+        {"query:SELECT v FROM t",
+            "prepare:SELECT v FROM t", "execute:1:",
+            "query:CALL p()",
+            "query:SELECT @@session_track_system_variables", "execute:1:",
+            "query:CALL p()",
+            "query:SELECT @@session_track_system_variables",
+            "query:SELECT v FROM t",
+            "query:SELECT v FROM t"});
 }

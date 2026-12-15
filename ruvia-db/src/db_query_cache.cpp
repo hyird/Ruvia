@@ -582,18 +582,6 @@ struct validated_cache_frame final {
 
 // --- Lightweight SQL Lexical Scanner for Read/Write Table Tags ---
 
-struct sql_token final {
-    enum class kind_type : std::uint8_t {
-        eof,
-        word,
-        quoted_identifier,
-        punct,
-    };
-    kind_type kind_{kind_type::eof};
-    std::string_view text_{};
-    char quote_{'\0'};
-};
-
 [[nodiscard]] bool is_sql_ident_start(char ch) noexcept {
     const auto byte = static_cast<unsigned char>(ch);
     return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_' || byte >= 0x80;
@@ -619,6 +607,28 @@ struct sql_token final {
     }
     return true;
 }
+
+struct sql_token final {
+    enum class kind_type : std::uint8_t {
+        eof,
+        word,
+        quoted_identifier,
+        punct,
+    };
+    kind_type kind_{kind_type::eof};
+    std::string_view text_{};
+    char quote_{'\0'};
+
+    [[nodiscard]] bool is_word(std::string_view word) const noexcept {
+        return kind_ == kind_type::word && ascii_iequals(text_, word);
+    }
+    [[nodiscard]] bool is_punct(std::string_view symbol) const noexcept {
+        return kind_ == kind_type::punct && text_ == symbol;
+    }
+    [[nodiscard]] bool ends_statement() const noexcept {
+        return kind_ == kind_type::eof || is_punct(";");
+    }
+};
 
 [[nodiscard]] sql_token next_sql_token(std::string_view& sql, bool* saw_ambiguous = nullptr) noexcept {
     while (!sql.empty()) {
@@ -872,23 +882,23 @@ bool enter_cte(std::string_view& sql, std::vector<cte_binding>& names, std::size
         return false;
     }
     auto token = next_sql_token(probe);
-    if (token.kind_ == sql_token::kind_type::punct && token.text_ == "(") {
+    if (token.is_punct("(")) {
         do {
             token = next_sql_token(probe);
-        } while (token.kind_ != sql_token::kind_type::eof && !(token.kind_ == sql_token::kind_type::punct && token.text_ == ")"));
+        } while (token.kind_ != sql_token::kind_type::eof && !token.is_punct(")"));
         token = next_sql_token(probe);
     }
-    if (token.kind_ != sql_token::kind_type::word || !ascii_iequals(token.text_, "AS")) {
+    if (!token.is_word("AS")) {
         return false;
     }
     token = next_sql_token(probe);
-    if (token.kind_ == sql_token::kind_type::word && ascii_iequals(token.text_, "NOT")) {
+    if (token.is_word("NOT")) {
         token = next_sql_token(probe);
     }
-    if (token.kind_ == sql_token::kind_type::word && ascii_iequals(token.text_, "MATERIALIZED")) {
+    if (token.is_word("MATERIALIZED")) {
         token = next_sql_token(probe);
     }
-    if (token.kind_ != sql_token::kind_type::punct || token.text_ != "(") {
+    if (!token.is_punct("(")) {
         return false;
     }
     names.push_back({name, depth, recursive, true});
@@ -919,13 +929,13 @@ bool enter_cte(std::string_view& sql, std::vector<cte_binding>& names, std::size
 void skip_optional_only(std::string_view& sql, bool* saw_ambiguous = nullptr) noexcept {
     std::string_view probe = sql;
     const auto tok = next_sql_token(probe, saw_ambiguous);
-    if (tok.kind_ != sql_token::kind_type::word || !ascii_iequals(tok.text_, "ONLY")) {
+    if (!tok.is_word("ONLY")) {
         return;
     }
     std::string_view after = probe;
     const auto next = next_sql_token(after);
     if (next.kind_ == sql_token::kind_type::quoted_identifier ||
-        (next.kind_ == sql_token::kind_type::punct && next.text_ == "(") ||
+        next.is_punct("(") ||
         (next.kind_ == sql_token::kind_type::word && !is_from_clause_terminator(next.text_) && !is_join_keyword(next.text_) &&
             !ascii_iequals(next.text_, "AS") && !ascii_iequals(next.text_, "ON") && !ascii_iequals(next.text_, "USING") &&
             !ascii_iequals(next.text_, "RENAME") && !ascii_iequals(next.text_, "ADD") && !ascii_iequals(next.text_, "DROP") &&
@@ -963,14 +973,14 @@ void skip_optional_only(std::string_view& sql, bool* saw_ambiguous = nullptr) no
     // Reject subquery `FROM (` or table function `FROM fn(`.
     std::string_view probe = remaining;
     const auto peek = next_sql_token(probe, saw_ambiguous);
-    if (peek.kind_ == sql_token::kind_type::punct && peek.text_ == ".") {
+    if (peek.is_punct(".")) {
         const auto second = next_sql_token(probe, saw_ambiguous);
         if (second.kind_ != sql_token::kind_type::word && second.kind_ != sql_token::kind_type::quoted_identifier) {
             return false;
         }
         std::string_view after_second = probe;
         const auto peek2 = next_sql_token(after_second);
-        if (peek2.kind_ == sql_token::kind_type::punct && peek2.text_ == "(") {
+        if (peek2.is_punct("(")) {
             sql = probe;
             return false;
         }
@@ -979,7 +989,7 @@ void skip_optional_only(std::string_view& sql, bool* saw_ambiguous = nullptr) no
         return true;
     }
     sql = remaining;
-    if (peek.kind_ == sql_token::kind_type::punct && peek.text_ == "(" && first.kind_ == sql_token::kind_type::word && ascii_iequals(first.text_, "SELECT")) {
+    if (peek.is_punct("(") && first.is_word("SELECT")) {
         return false;
     }
     for (const auto& cte : cte_names) {
@@ -1003,7 +1013,7 @@ template <typename stop_pred_type>
             skip_optional_only(cursor, &out_wildcard);
             std::string_view probe = cursor;
             const auto next = next_sql_token(probe, &out_wildcard);
-            if (next.kind_ == sql_token::kind_type::punct && next.text_ == "(") {
+            if (next.is_punct("(")) {
                 cursor = probe;
                 ++depth;
                 std::string_view inside = cursor;
@@ -1020,62 +1030,29 @@ template <typename stop_pred_type>
             return;
         }
     };
-
     read_factor();
     for (;;) {
-        std::string_view probe = cursor;
+        auto probe = cursor;
         const auto tok = next_sql_token(probe, &out_wildcard);
-        if (tok.kind_ == sql_token::kind_type::eof) {
-            cursor = probe;
+        const bool stop = depth == 0 && tok.kind_ == sql_token::kind_type::word && is_stop_word(tok.text_);
+        if (stop || tok.ends_statement() || (depth == 0 && tok.is_punct(")"))) {
+            // Leave statement and enclosing expression delimiters to the outer scan.
+            if (stop || tok.kind_ == sql_token::kind_type::eof) {
+                cursor = probe;
+            }
             if (!found_any) {
                 out_wildcard = true;
             }
             return tok;
         }
-        if (tok.kind_ == sql_token::kind_type::punct) {
-            if (tok.text_ == ";") {
-                if (!found_any) {
-                    out_wildcard = true;
-                }
-                return tok;
-            }
-            if (tok.text_ == "(") {
-                cursor = probe;
-                ++depth;
-                continue;
-            }
-            if (tok.text_ == ")") {
-                if (depth == 0) {
-                    if (!found_any) {
-                        out_wildcard = true;
-                    }
-                    return tok;
-                }
-                cursor = probe;
-                --depth;
-                continue;
-            }
-            if (tok.text_ == "," && depth == 0) {
-                cursor = probe;
-                read_factor();
-                continue;
-            }
-        }
-        if (tok.kind_ == sql_token::kind_type::word) {
-            if (depth == 0 && is_stop_word(tok.text_)) {
-                cursor = probe;
-                if (!found_any) {
-                    out_wildcard = true;
-                }
-                return tok;
-            }
-            if (ascii_iequals(tok.text_, "JOIN") || ascii_iequals(tok.text_, "STRAIGHT_JOIN")) {
-                cursor = probe;
-                read_factor();
-                continue;
-            }
-        }
         cursor = probe;
+        if (tok.is_punct("(")) {
+            ++depth;
+        } else if (tok.is_punct(")")) {
+            --depth;
+        } else if ((depth == 0 && tok.is_punct(",")) || tok.is_word("JOIN") || tok.is_word("STRAIGHT_JOIN")) {
+            read_factor();
+        }
     }
 }
 
@@ -1389,28 +1366,30 @@ std::string db_cache_generation_key(std::string_view prefix, std::string_view no
     return key;
 }
 
-void extract_sql_read_tags_checked(std::string_view sql, std::vector<std::string>& out_tags, bool* saw_ambiguous) {
+namespace {
+
+[[nodiscard]] bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& out_tags) {
+    bool ambiguous = false;
     std::vector<cte_binding> cte_names;
     std::vector<std::size_t> from_depths;
-    std::string_view cursor = sql;
     std::size_t paren_depth = 0;
 
     auto consume_table_factor = [&]() {
         for (;;) {
             std::string_view probe = cursor;
-            auto next = next_sql_token(probe, saw_ambiguous);
-            if (next.kind_ == sql_token::kind_type::word && ascii_iequals(next.text_, "LATERAL")) {
+            auto next = next_sql_token(probe, &ambiguous);
+            if (next.is_word("LATERAL")) {
                 cursor = probe;
                 continue;
             }
-            skip_optional_only(cursor, saw_ambiguous);
+            skip_optional_only(cursor, &ambiguous);
             probe = cursor;
-            next = next_sql_token(probe, saw_ambiguous);
-            if (next.kind_ == sql_token::kind_type::punct && next.text_ == "(") {
+            next = next_sql_token(probe, &ambiguous);
+            if (next.is_punct("(")) {
                 cursor = probe;
                 ++paren_depth;
                 std::string_view inside = cursor;
-                if (is_subquery_starter(next_sql_token(inside, saw_ambiguous))) {
+                if (is_subquery_starter(next_sql_token(inside, &ambiguous))) {
                     return;
                 }
                 if (from_depths.empty() || from_depths.back() != paren_depth) {
@@ -1418,12 +1397,12 @@ void extract_sql_read_tags_checked(std::string_view sql, std::vector<std::string
                 }
                 continue;
             }
-            (void)read_table_reference(cursor, out_tags, cte_names, saw_ambiguous);
+            (void)read_table_reference(cursor, out_tags, cte_names, &ambiguous);
             return;
         }
     };
 
-    sql_token token = next_sql_token(cursor, saw_ambiguous);
+    sql_token token = next_sql_token(cursor, &ambiguous);
     while (token.kind_ != sql_token::kind_type::eof) {
         if (token.kind_ == sql_token::kind_type::punct) {
             if (token.text_ == "(") {
@@ -1441,7 +1420,7 @@ void extract_sql_read_tags_checked(std::string_view sql, std::vector<std::string
                     binding.defining_ = false;
                     auto probe = cursor;
                     const auto sep = next_sql_token(probe);
-                    if (sep.kind_ == sql_token::kind_type::punct && sep.text_ == "," && enter_cte(probe, cte_names, paren_depth, binding.recursive_)) {
+                    if (sep.is_punct(",") && enter_cte(probe, cte_names, paren_depth, binding.recursive_)) {
                         cursor = probe;
                         ++paren_depth;
                     }
@@ -1457,7 +1436,7 @@ void extract_sql_read_tags_checked(std::string_view sql, std::vector<std::string
             if (ascii_iequals(token.text_, "WITH")) {
                 auto probe = cursor;
                 const auto modifier = next_sql_token(probe);
-                const bool recursive = modifier.kind_ == sql_token::kind_type::word && ascii_iequals(modifier.text_, "RECURSIVE");
+                const bool recursive = modifier.is_word("RECURSIVE");
                 if (!recursive) {
                     probe = cursor;
                 }
@@ -1476,23 +1455,35 @@ void extract_sql_read_tags_checked(std::string_view sql, std::vector<std::string
                 from_depths.pop_back();
             }
         }
-        token = next_sql_token(cursor, saw_ambiguous);
+        token = next_sql_token(cursor, &ambiguous);
     }
     dedup_sorted(out_tags);
+    return !ambiguous;
 }
 
-void extract_sql_read_tags(std::string_view sql, std::vector<std::string>& out_tags) {
-    extract_sql_read_tags_checked(sql, out_tags, nullptr);
-}
+}  // namespace
 
-void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_tags, bool& out_wildcard) {
+void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& out_tags, bool& out_wildcard) {
     out_wildcard = false;
-    std::string_view cursor = sql;
+    const auto consume_word = [&](std::string_view word) {
+        auto probe = cursor;
+        if (!next_sql_token(probe, &out_wildcard).is_word(word)) {
+            return false;
+        }
+        cursor = probe;
+        return true;
+    };
+    const auto read_target = [&] {
+        if (read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
+            return true;
+        }
+        out_wildcard = true;
+        return false;
+    };
     std::size_t paren_depth = 0;
     bool at_statement_start = true;
     sql_token prev_token{};
-    sql_token token = next_sql_token(cursor, &out_wildcard);
-    while (token.kind_ != sql_token::kind_type::eof) {
+    for (auto token = next_sql_token(cursor, &out_wildcard); token.kind_ != sql_token::kind_type::eof; token = next_sql_token(cursor, &out_wildcard)) {
         if (token.kind_ == sql_token::kind_type::punct) {
             if (token.text_ == "(") {
                 ++paren_depth;
@@ -1500,20 +1491,12 @@ void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_
                 --paren_depth;
             } else if (token.text_ == ";" && paren_depth == 0) {
                 at_statement_start = true;
-                prev_token = token;
-                token = next_sql_token(cursor, &out_wildcard);
-                continue;
             } else if (at_statement_start) {
                 out_wildcard = true;
                 at_statement_start = false;
             }
-            prev_token = token;
-            token = next_sql_token(cursor, &out_wildcard);
-            continue;
-        }
-        if (token.kind_ == sql_token::kind_type::word) {
-            const bool stmt_start = at_statement_start;
-            at_statement_start = false;
+        } else if (token.kind_ == sql_token::kind_type::word) {
+            const bool stmt_start = std::exchange(at_statement_start, false);
             const bool after_dml_modifier = prev_token.kind_ == sql_token::kind_type::word &&
                 (ascii_iequals(prev_token.text_, "FOR") || ascii_iequals(prev_token.text_, "KEY") ||
                     ascii_iequals(prev_token.text_, "DO") || ascii_iequals(prev_token.text_, "ON") ||
@@ -1532,9 +1515,7 @@ void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_
                         probe = cursor;
                         next_tok = next_sql_token(probe, &out_wildcard);
                     }
-                    if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                        out_wildcard = true;
-                    }
+                    read_target();
                 }
             } else if (ascii_iequals(token.text_, "UPDATE")) {
                 if (!after_dml_modifier) {
@@ -1542,13 +1523,12 @@ void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_
                     auto next_tok = next_sql_token(probe, &out_wildcard);
                     while (next_tok.kind_ == sql_token::kind_type::word && (ascii_iequals(next_tok.text_, "LOW_PRIORITY") || ascii_iequals(next_tok.text_, "IGNORE"))) {
                         cursor = probe;
-                        probe = cursor;
                         next_tok = next_sql_token(probe, &out_wildcard);
                     }
                     const auto stopped = parse_write_table_list(cursor, out_tags, out_wildcard, [](std::string_view word) noexcept {
                         return ascii_iequals(word, "SET");
                     });
-                    if (stopped.kind_ != sql_token::kind_type::word || !ascii_iequals(stopped.text_, "SET")) {
+                    if (!stopped.is_word("SET")) {
                         out_wildcard = true;
                     }
                 }
@@ -1556,19 +1536,16 @@ void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_
                 if (!after_dml_modifier) {
                     std::string_view probe = cursor;
                     auto next_tok = next_sql_token(probe, &out_wildcard);
-                    while (next_tok.kind_ != sql_token::kind_type::eof &&
-                        !(next_tok.kind_ == sql_token::kind_type::word && ascii_iequals(next_tok.text_, "FROM")) &&
-                        !(next_tok.kind_ == sql_token::kind_type::punct && next_tok.text_ == ";")) {
+                    while (!next_tok.ends_statement() && !next_tok.is_word("FROM")) {
                         cursor = probe;
-                        probe = cursor;
                         next_tok = next_sql_token(probe, &out_wildcard);
                     }
-                    if (next_tok.kind_ == sql_token::kind_type::word && ascii_iequals(next_tok.text_, "FROM")) {
+                    if (next_tok.is_word("FROM")) {
                         cursor = probe;
                         const auto stopped = parse_write_table_list(cursor, out_tags, out_wildcard, [](std::string_view word) noexcept {
                             return ascii_iequals(word, "WHERE") || ascii_iequals(word, "USING") || ascii_iequals(word, "ORDER") || ascii_iequals(word, "LIMIT") || ascii_iequals(word, "RETURNING");
                         });
-                        if (stopped.kind_ == sql_token::kind_type::word && ascii_iequals(stopped.text_, "USING")) {
+                        if (stopped.is_word("USING")) {
                             (void)parse_write_table_list(cursor, out_tags, out_wildcard, [](std::string_view word) noexcept {
                                 return ascii_iequals(word, "WHERE") || ascii_iequals(word, "ORDER") || ascii_iequals(word, "LIMIT") || ascii_iequals(word, "RETURNING");
                             });
@@ -1579,181 +1556,114 @@ void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_
                 }
             } else if (ascii_iequals(token.text_, "MERGE")) {
                 if (!after_dml_modifier) {
-                    std::string_view probe = cursor;
-                    if (const auto into_tok = next_sql_token(probe, &out_wildcard); into_tok.kind_ == sql_token::kind_type::word && ascii_iequals(into_tok.text_, "INTO")) {
-                        cursor = probe;
-                    }
-                    if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                        out_wildcard = true;
-                    }
+                    consume_word("INTO");
+                    read_target();
                 }
             } else if (stmt_start && ascii_iequals(token.text_, "TRUNCATE")) {
-                std::string_view probe = cursor;
-                if (const auto tbl_tok = next_sql_token(probe, &out_wildcard); tbl_tok.kind_ == sql_token::kind_type::word && ascii_iequals(tbl_tok.text_, "TABLE")) {
-                    cursor = probe;
-                }
-                for (;;) {
-                    if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                        out_wildcard = true;
-                        break;
-                    }
-                    probe = cursor;
+                consume_word("TABLE");
+                while (read_target()) {
+                    auto probe = cursor;
                     auto sep = next_sql_token(probe, &out_wildcard);
-                    if (sep.kind_ == sql_token::kind_type::punct && sep.text_ == "*") {
+                    if (sep.is_punct("*")) {
                         // Inheritance can truncate unnamed descendants.
                         out_wildcard = true;
                         cursor = probe;
-                        probe = cursor;
                         sep = next_sql_token(probe, &out_wildcard);
                     }
-                    if (sep.kind_ != sql_token::kind_type::punct || sep.text_ != ",") {
-                        // CASCADE (and other dialect-specific tails) can
-                        // affect relations other than the named targets.
-                        if (sep.kind_ != sql_token::kind_type::eof && !(sep.kind_ == sql_token::kind_type::punct && sep.text_ == ";")) {
-                            out_wildcard = true;
-                        }
+                    if (!sep.is_punct(",")) {
+                        // CASCADE and dialect-specific tails can affect other tables.
+                        out_wildcard |= !sep.ends_statement();
                         break;
                     }
                     cursor = probe;
                 }
             } else if (stmt_start && ascii_iequals(token.text_, "RENAME")) {
-                std::string_view probe = cursor;
-                const auto tbl_tok = next_sql_token(probe, &out_wildcard);
-                if (tbl_tok.kind_ == sql_token::kind_type::word && ascii_iequals(tbl_tok.text_, "TABLE")) {
-                    cursor = probe;
-                    for (;;) {
-                        if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                            out_wildcard = true;
-                            break;
-                        }
-                        const auto to_tok = next_sql_token(cursor, &out_wildcard);
-                        if (to_tok.kind_ != sql_token::kind_type::word || !ascii_iequals(to_tok.text_, "TO")) {
-                            out_wildcard = true;
-                            break;
-                        }
-                        if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                            out_wildcard = true;
-                            break;
-                        }
-                        probe = cursor;
-                        const auto sep = next_sql_token(probe, &out_wildcard);
-                        if (sep.kind_ == sql_token::kind_type::punct && sep.text_ == ",") {
-                            cursor = probe;
-                            continue;
-                        }
-                        break;
-                    }
-                } else {
+                if (!consume_word("TABLE")) {
                     out_wildcard = true;
+                } else {
+                    while (read_target()) {
+                        if (!next_sql_token(cursor, &out_wildcard).is_word("TO")) {
+                            out_wildcard = true;
+                            break;
+                        }
+                        if (!read_target()) {
+                            break;
+                        }
+                        auto probe = cursor;
+                        if (!next_sql_token(probe, &out_wildcard).is_punct(",")) {
+                            break;
+                        }
+                        cursor = probe;
+                    }
                 }
             } else if (stmt_start && ascii_iequals(token.text_, "ALTER")) {
-                std::string_view probe = cursor;
-                auto next_tok = next_sql_token(probe, &out_wildcard);
-                if (next_tok.kind_ == sql_token::kind_type::word && ascii_iequals(next_tok.text_, "TABLE")) {
-                    cursor = probe;
-                    probe = cursor;
-                    auto cond = next_sql_token(probe, &out_wildcard);
-                    if (cond.kind_ == sql_token::kind_type::word && ascii_iequals(cond.text_, "IF")) {
-                        cursor = probe;
+                if (!consume_word("TABLE")) {
+                    out_wildcard = true;
+                } else {
+                    if (consume_word("IF")) {
                         (void)next_sql_token(cursor, &out_wildcard);
                     }
-                    if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                        out_wildcard = true;
-                    }
-                    // Scan the remainder of ALTER TABLE for RENAME [TO|AS] new_name or SET SCHEMA.
+                    read_target();
+                    // RENAME [TO|AS] adds a target; SET SCHEMA can change its qualified name.
                     for (;;) {
-                        probe = cursor;
+                        auto probe = cursor;
                         const auto tail = next_sql_token(probe, &out_wildcard);
-                        if (tail.kind_ == sql_token::kind_type::eof || (tail.kind_ == sql_token::kind_type::punct && tail.text_ == ";")) {
+                        if (tail.ends_statement()) {
                             break;
                         }
                         cursor = probe;
-                        if (tail.kind_ == sql_token::kind_type::word && ascii_iequals(tail.text_, "RENAME")) {
-                            std::string_view rename_probe = cursor;
-                            const auto target_kw = next_sql_token(rename_probe, &out_wildcard);
-                            if (target_kw.kind_ == sql_token::kind_type::word && (ascii_iequals(target_kw.text_, "TO") || ascii_iequals(target_kw.text_, "AS"))) {
-                                cursor = rename_probe;
-                                if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                                    out_wildcard = true;
-                                }
+                        if (tail.is_word("RENAME")) {
+                            const auto target = next_sql_token(probe, &out_wildcard);
+                            if (target.is_word("TO") || target.is_word("AS")) {
+                                cursor = probe;
+                                read_target();
                             }
-                        } else if (tail.kind_ == sql_token::kind_type::word && ascii_iequals(tail.text_, "SET")) {
-                            std::string_view set_probe = cursor;
-                            const auto schema_kw = next_sql_token(set_probe, &out_wildcard);
-                            if (schema_kw.kind_ == sql_token::kind_type::word && ascii_iequals(schema_kw.text_, "SCHEMA")) {
-                                out_wildcard = true;
-                            }
-                        }
-                    }
-                } else {
-                    out_wildcard = true;
-                }
-            } else if (stmt_start && ascii_iequals(token.text_, "DROP")) {
-                std::string_view probe = cursor;
-                auto next_tok = next_sql_token(probe, &out_wildcard);
-                while (next_tok.kind_ == sql_token::kind_type::word && (ascii_iequals(next_tok.text_, "TEMP") || ascii_iequals(next_tok.text_, "TEMPORARY"))) {
-                    cursor = probe;
-                    probe = cursor;
-                    next_tok = next_sql_token(probe, &out_wildcard);
-                }
-                if (next_tok.kind_ == sql_token::kind_type::word && ascii_iequals(next_tok.text_, "TABLE")) {
-                    cursor = probe;
-                    probe = cursor;
-                    auto cond = next_sql_token(probe, &out_wildcard);
-                    if (cond.kind_ == sql_token::kind_type::word && ascii_iequals(cond.text_, "IF")) {
-                        cursor = probe;
-                        (void)next_sql_token(cursor, &out_wildcard);
-                    }
-                    for (;;) {
-                        if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                            out_wildcard = true;
-                            break;
-                        }
-                        probe = cursor;
-                        const auto sep = next_sql_token(probe, &out_wildcard);
-                        if (sep.kind_ == sql_token::kind_type::punct && sep.text_ == ",") {
-                            cursor = probe;
-                            continue;
-                        }
-                        if (sep.kind_ == sql_token::kind_type::word && ascii_iequals(sep.text_, "RESTRICT")) {
-                            cursor = probe;
-                            break;
-                        }
-                        if (sep.kind_ != sql_token::kind_type::eof && !(sep.kind_ == sql_token::kind_type::punct && sep.text_ == ";")) {
+                        } else if (tail.is_word("SET") && next_sql_token(probe, &out_wildcard).is_word("SCHEMA")) {
                             out_wildcard = true;
                         }
-                        break;
                     }
-                } else {
-                    out_wildcard = true;
                 }
-            } else if (stmt_start && ascii_iequals(token.text_, "CREATE")) {
-                std::string_view probe = cursor;
-                auto next_tok = next_sql_token(probe, &out_wildcard);
-                while (next_tok.kind_ == sql_token::kind_type::word && (ascii_iequals(next_tok.text_, "OR") || ascii_iequals(next_tok.text_, "REPLACE") || ascii_iequals(next_tok.text_, "TEMP") || ascii_iequals(next_tok.text_, "TEMPORARY") || ascii_iequals(next_tok.text_, "UNLOGGED"))) {
+            } else if (stmt_start && (ascii_iequals(token.text_, "DROP") || ascii_iequals(token.text_, "CREATE"))) {
+                const bool create = ascii_iequals(token.text_, "CREATE");
+                auto probe = cursor;
+                auto next = next_sql_token(probe, &out_wildcard);
+                while (next.is_word("TEMP") || next.is_word("TEMPORARY") || (create && (next.is_word("OR") || next.is_word("REPLACE") || next.is_word("UNLOGGED")))) {
                     cursor = probe;
-                    probe = cursor;
-                    next_tok = next_sql_token(probe, &out_wildcard);
+                    next = next_sql_token(probe, &out_wildcard);
                 }
-                if (next_tok.kind_ == sql_token::kind_type::word && ascii_iequals(next_tok.text_, "TABLE")) {
-                    cursor = probe;
-                    probe = cursor;
-                    auto cond = next_sql_token(probe, &out_wildcard);
-                    if (cond.kind_ == sql_token::kind_type::word && ascii_iequals(cond.text_, "IF")) {
-                        cursor = probe;
-                        (void)next_sql_token(cursor, &out_wildcard);
-                        (void)next_sql_token(cursor, &out_wildcard);
-                    }
-                    if (!read_table_reference(cursor, out_tags, {}, &out_wildcard)) {
-                        out_wildcard = true;
-                    }
-                } else {
+                if (!next.is_word("TABLE")) {
                     out_wildcard = true;
+                } else {
+                    cursor = probe;
+                    if (consume_word("IF")) {
+                        // CREATE TABLE IF NOT EXISTS; DROP TABLE IF EXISTS.
+                        if (create) {
+                            (void)next_sql_token(cursor, &out_wildcard);
+                        }
+                        (void)next_sql_token(cursor, &out_wildcard);
+                    }
+                    if (create) {
+                        read_target();
+                    } else {
+                        while (read_target()) {
+                            probe = cursor;
+                            const auto sep = next_sql_token(probe, &out_wildcard);
+                            if (sep.is_word("RESTRICT")) {
+                                cursor = probe;
+                                break;
+                            }
+                            if (!sep.is_punct(",")) {
+                                out_wildcard |= !sep.ends_statement();
+                                break;
+                            }
+                            cursor = probe;
+                        }
+                    }
                 }
             } else if (stmt_start && ascii_iequals(token.text_, "COMMIT")) {
                 auto probe = cursor;
                 const auto next = next_sql_token(probe, &out_wildcard);
-                if (next.kind_ == sql_token::kind_type::word && ascii_iequals(next.text_, "PREPARED")) {
+                if (next.is_word("PREPARED")) {
                     // The writes were prepared on a potentially different connection.
                     out_wildcard = true;
                 }
@@ -1767,7 +1677,6 @@ void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_
             at_statement_start = false;
         }
         prev_token = token;
-        token = next_sql_token(cursor, &out_wildcard);
     }
     dedup_sorted(out_tags);
 }
@@ -2147,15 +2056,9 @@ task<db_rows> db_query_cache_state::query(
             std::make_move_iterator(precomputed_read_tags->begin()),
             std::make_move_iterator(precomputed_read_tags->end()));
         dedup_sorted(entry_tags);
-    } else {
-        bool read_tags_ambiguous = false;
-        extract_sql_read_tags_checked(database.sql(), entry_tags, &read_tags_ambiguous);
-        // Explicit tags are additional invalidation dependencies, not a
-        // replacement for the tables inferred from SQL. If the scanner cannot
-        // establish the complete read set, caching would permit a stale result.
-        if (read_tags_ambiguous) {
-            co_return co_await std::move(database)(options);
-        }
+    } else if (!extract_sql_read_tags(database.sql(), entry_tags)) {
+        // Explicit tags add dependencies; they cannot make ambiguous SQL cacheable.
+        co_return co_await std::move(database)(options);
     }
 
     std::vector<std::string> gen_keys;
@@ -2163,11 +2066,7 @@ task<db_rows> db_query_cache_state::query(
     for (const auto& tag : entry_tags) {
         gen_keys.push_back(db_cache_generation_key(prefix_, tag));
     }
-    std::vector<std::string_view> gen_key_views;
-    gen_key_views.reserve(gen_keys.size());
-    for (const auto& gk : gen_keys) {
-        gen_key_views.emplace_back(gk);
-    }
+    const std::vector<std::string_view> gen_key_views(gen_keys.begin(), gen_keys.end());
 
     for (;;) {
         std::optional<std::string> bytes_value;
@@ -2216,13 +2115,8 @@ task<db_rows> db_query_cache_state::query(
         }
     }
 
-    auto listed = std::make_shared<fill>(std::move(key), std::move(gen_keys));
-    gen_key_views.clear();
-    gen_key_views.reserve(listed->gen_keys_.size());
-    for (const auto& gk : listed->gen_keys_) {
-        gen_key_views.emplace_back(gk);
-    }
-    fill_lead lead(*this, std::move(listed));
+    // Moving the vector into the fill preserves its elements and gen_key_views.
+    fill_lead lead(*this, std::make_shared<fill>(std::move(key), std::move(gen_keys)));
     if (deadline.expired()) {
         throw_db_cache_timeout();
     }
@@ -2351,11 +2245,7 @@ task<void> db_query_cache_state::invalidate(
     require_running(options.stop_token_);
     try {
         if (keys) {
-            std::vector<std::string_view> id_gen_views;
-            id_gen_views.reserve(id_gen_keys.size());
-            for (const auto& gk : id_gen_keys) {
-                id_gen_views.emplace_back(gk);
-            }
+            const std::vector<std::string_view> id_gen_views(id_gen_keys.begin(), id_gen_keys.end());
             co_await store_->advance_generations(id_gen_views, remaining_cache_options(options, deadline));
             require_running(options.stop_token_);
 #ifdef RUVIA_ENABLE_REDIS
@@ -2416,11 +2306,7 @@ task<void> db_query_cache_state::advance_generations(std::vector<std::string> ge
 
     invalidate_fills_by_generation_keys(gen_keys);
 
-    std::vector<std::string_view> key_views;
-    key_views.reserve(gen_keys.size());
-    for (const auto& k : gen_keys) {
-        key_views.emplace_back(k);
-    }
+    const std::vector<std::string_view> key_views(gen_keys.begin(), gen_keys.end());
 
     try {
         co_await store_->advance_generations(key_views, remaining_cache_options(options, deadline));

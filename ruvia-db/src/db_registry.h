@@ -66,8 +66,7 @@ public:
     [[nodiscard]] task<void> join_after_operations() &;
     [[nodiscard]] bool empty() const noexcept;
     // `io_metrics` is the request's counter block, or null outside a request.
-    [[nodiscard]] db_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop = {}) const;
-    [[nodiscard]] db_executor get(std::string_view alias, operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop = {}) const;
+    [[nodiscard]] db_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop = {}, std::optional<std::string_view> alias = {}) const;
 
     template <typename driver_type>
     using pool_owner_ptr_type = std::unique_ptr<db_pool<driver_type>>;
@@ -103,7 +102,6 @@ private:
 #ifdef RUVIA_ENABLE_REDIS
     void attach_cache(std::size_t index, const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& policy, const db_config_storage& config, std::string_view alias);
 #endif
-    [[nodiscard]] db_executor executor(const entry_type& entry, operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop) const;
 
     worker_ref worker_;
     std::vector<entry_type> entries_;

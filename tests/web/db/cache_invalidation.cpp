@@ -1,11 +1,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <future>
@@ -1327,19 +1325,12 @@ TEST(Ruvia, db_query_result_cache_waiters_respect_remote_invalidation) {
 }
 #endif
 
-[[nodiscard]] std::optional<ruvia::db_config> real_cache_test_config(const char* port_variable, ruvia::db_driver driver) {
-    using namespace ruvia;
-    const auto* port_text = std::getenv(port_variable);
-    if (port_text == nullptr) {
-        return std::nullopt;
-    }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    if (error != std::errc{} || end != port_string.data() + port_string.size() || port == 0) {
-        throw std::invalid_argument(std::string(port_variable) + " must be a valid TCP port");
-    }
-    return db_config{.driver_ = driver, .host_ = "127.0.0.1", .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = 1};
+template <typename callback_type>
+void run_cached_client(const ruvia::db_config& config, callback_type&& callback) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(io);
+    ruvia::db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), ruvia::db_cache_config{});
+    ruvia::test::drive_backend_client(attachment, client, std::forward<callback_type>(callback));
 }
 
 #ifdef RUVIA_ENABLE_MARIADB
@@ -1354,13 +1345,8 @@ TEST(Ruvia, db_query_result_cache_preserves_mariadb_timestamp_precision) {
                            .binary_rows_ = {{midnight, midnight}}}
                    },
         peer_type::after_startup::idle);
-    auto config = peer.config();
-    config.driver_ = db_driver::mariadb;
-    config.username_ = "test";
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    const auto config = peer.config(db_driver::mariadb);
+    run_cached_client(config, [&](db_client& connected) -> task<void> {
         db_query query;
         query.select(db_selection::star()).from("records").where(record::column<"v">() == "key").cache({.duration_ = cache_lifetime});
         const auto check = [](const db_rows& rows) {
@@ -1380,14 +1366,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_executable_comments_invalidate_reads) 
     using peer_type = test::backend_startup_peer;
     peer_type peer(std::vector<peer_type::maria_reply>{{.rows_ = {"original"}}, {.column_ = "", .affected_rows_ = 1}, {.rows_ = {"first"}}, {.column_ = "", .affected_rows_ = 1}, {.rows_ = {"second"}}},
         peer_type::after_startup::idle);
-    auto config = peer.config();
-    config.driver_ = db_driver::mariadb;
-    config.username_ = "test";
+    auto config = peer.config(db_driver::mariadb);
     config.statement_policy_ = db_statement_policy::unnamed_one_shot;
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(config, [&](db_client& connected) -> task<void> {
         const auto db = connected.executor();
         EXPECT_EQ(co_await read_one(db), "original");
         (void)co_await db.execute("/*!100000 UPDATE records SET v = 'first' */");
@@ -1413,14 +1394,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_single_write_respects_server_commit) {
             }
             peer_type peer(std::vector<peer_type::maria_reply>{{.rows_ = {"old"}}, std::move(write), {.rows_ = {"fresh database read"}}},
                 peer_type::after_startup::reaccept);
-            auto config = peer.config();
-            config.driver_ = db_driver::mariadb;
-            config.username_ = "test";
+            auto config = peer.config(db_driver::mariadb);
             config.statement_policy_ = db_statement_policy::unnamed_one_shot;
-            decltype(auto) io = test::new_test_io_context();
-            event_loop_attachment attachment(io);
-            db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-            test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+            run_cached_client(config, [&](db_client& connected) -> task<void> {
                 const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
                 EXPECT_EQ(co_await read_one(db), "old");
                 try {
@@ -1448,14 +1424,11 @@ TEST(Ruvia, db_query_result_cache_mariadb_single_write_respects_server_commit) {
 
 TEST(Ruvia, db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write) {
     using namespace ruvia;
-    const auto config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    const auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), *config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    run_cached_client(*config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_statement_policy(db_statement_policy::unnamed_one_shot).with_options({.timeout_ = std::chrono::seconds(5)});
         const auto table = test::isolated_name("ruvia_cache_delivery_maria");
         const auto boundary_table = table + "_boundary";
@@ -1544,14 +1517,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_failed_batch_invalidates_a_later_queue
                        {.column_ = "", .affected_rows_ = 1}, {.rows_ = {"new"}}
                    },
         peer_type::after_startup::idle);
-    auto config = peer.config();
-    config.driver_ = db_driver::mariadb;
-    config.username_ = "test";
+    auto config = peer.config(db_driver::mariadb);
     config.statement_policy_ = db_statement_policy::unnamed_one_shot;
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(config, [&](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         EXPECT_EQ(co_await read_one(db), "old");
         auto batch = db.pipeline();
@@ -1575,14 +1543,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_recovered_batch_invalidates_only_on_co
             replies.push_back({.rows_ = {"new"}});
         }
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
-        auto config = peer.config();
-        config.driver_ = db_driver::mariadb;
-        config.username_ = "test";
+        auto config = peer.config(db_driver::mariadb);
         config.statement_policy_ = db_statement_policy::unnamed_one_shot;
-        decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io);
-        db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        run_cached_client(config, [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             EXPECT_EQ(co_await read_one(db), "old");
             co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
@@ -1628,10 +1591,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_single_write_respects_server_commit
         }
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
             {{.rows_ = {"old"}}, std::move(write), {.rows_ = {"new"}}});
-        decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io);
-        db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             EXPECT_EQ(co_await read_one(db), "old");
             switch (path) {
@@ -1655,14 +1615,11 @@ TEST(Ruvia, db_query_result_cache_postgresql_single_write_respects_server_commit
 
 TEST(Ruvia, db_query_result_cache_postgresql_conversion_failure_invalidates_committed_write) {
     using namespace ruvia;
-    const auto config = real_cache_test_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
+    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
     }
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), *config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    run_cached_client(*config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_statement_policy(db_statement_policy::cached).with_options({.timeout_ = std::chrono::seconds(5)});
         const auto pid = co_await db.query("SELECT pg_backend_pid()");
         const auto table = "ruvia_cache_delivery_" + std::to_string(pid.front()[0].as<int>().value());
@@ -1698,7 +1655,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_conversion_failure_invalidates_comm
 
 TEST(Ruvia, db_query_result_cache_postgresql_explicit_batch_keeps_committed_prefix) {
     using namespace ruvia;
-    const auto config = real_cache_test_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
+    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
     }
@@ -1776,10 +1733,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_batch_respects_server_commit) {
             replies.push_back({.rows_ = {"new"}});
         }
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-        decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io);
-        db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             EXPECT_EQ(co_await read_one(db), "old");
             auto batch = db.pipeline();
@@ -1799,10 +1753,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_cancelled_batch_invalidates_possibl
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
         {{.rows_ = {"old"}}, {.column_ = "", .command_ = "UPDATE 1", .deferred_ = true, .ready_after_hold_ = true}, {.rows_ = {"new"}}});
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         EXPECT_EQ(co_await read_one(db), "old");
         stop_source stop;
@@ -1839,10 +1790,7 @@ TEST(Ruvia, db_query_result_cache_timed_out_batch_invalidates_possible_commit) {
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
         {{.rows_ = {"old"}}, {.column_ = "", .command_ = "UPDATE 1", .deferred_ = true, .ready_after_hold_ = true}, {.rows_ = {"new"}}});
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         EXPECT_EQ(co_await read_one(db), "old");
         auto batch = db.pipeline();
@@ -1939,10 +1887,7 @@ TEST(Ruvia, db_query_result_cache_owns_explicit_tags_for_rows_and_count) {
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
         {{.rows_ = {"untagged"}}, {.rows_ = {"tagged"}}, {.column_ = "count", .rows_ = {"4"}},
             {.rows_ = {"refreshed"}}, {.column_ = "count", .rows_ = {"5"}}});
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
         const auto db = connected.executor();
         EXPECT_EQ(co_await read_many(db), std::vector<std::string>{"untagged"});
         auto prepare = [&] {
@@ -1994,10 +1939,7 @@ TEST(Ruvia, db_query_result_cache_tracks_cte_sources_and_all_truncate_targets) {
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
         {{.rows_ = {"original"}}, {.rows_ = {"updated"}}, {.column_ = "", .command_ = "TRUNCATE TABLE"}, {.rows_ = {"truncated"}}});
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
         const auto db = connected.executor();
         db_query body, next;
         pg_query query;
@@ -2066,10 +2008,7 @@ TEST(Ruvia, db_query_result_cache_invalidation_owns_cold_ids_and_tags) {
         SCOPED_TRACE(use_span ? "span" : "variadic");
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
             {{.rows_ = {"warm"}}, {.rows_ = {"after-tag"}}, {.rows_ = {"after-remove"}}});
-        decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io);
-        db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
             const auto db = connected.executor();
             EXPECT_EQ(co_await read_one(db), "warm");
             auto prepare = [&](bool by_tag) {
@@ -2094,7 +2033,7 @@ TEST(Ruvia, db_query_result_cache_invalidation_owns_cold_ids_and_tags) {
 
 TEST(Ruvia, db_query_result_cache_mixed_rows_honor_the_exact_store_limit) {
     using namespace ruvia;
-    const auto config = real_cache_test_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
+    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
     }
@@ -2373,9 +2312,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_implicit_commit_survives_rollback) {
             replies.push_back({.column_ = ""});  // Explicit rollback, or failure retirement.
             replies.push_back({.rows_ = {"new"}});
             peer_type peer(std::move(replies), peer_type::after_startup::idle);
-            auto config = peer.config();
-            config.driver_ = db_driver::mariadb;
-            config.username_ = "test";
+            auto config = peer.config(db_driver::mariadb);
             config.statement_policy_ = db_statement_policy::unnamed_one_shot;
             decltype(auto) io = test::new_test_io_context();
             event_loop_attachment attachment(io);
@@ -2546,7 +2483,7 @@ enum class mariadb_cache_retirement { background_rollback,
 
 void exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement retirement) {
     using namespace ruvia;
-    auto config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
@@ -2681,7 +2618,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_drains_implicit_commit_i
 TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_invalidates_inflight_committed_write) {
     using namespace ruvia;
     using namespace std::chrono_literals;
-    auto config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
@@ -2766,7 +2703,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_invalidates_inflight_com
 
 TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_expires_idle_transaction_before_cache_drain) {
     using namespace ruvia;
-    auto config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
@@ -2841,21 +2778,15 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_savepoint_recovery_rejection_inva
 TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by_hostname) {
     using namespace ruvia;
     using namespace std::chrono_literals;
-    auto sql_config = real_cache_test_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
-    const auto* redis_port_text = std::getenv("RUVIA_REDIS_COMMANDS_PORT");
-    if (!sql_config || !redis_port_text) {
+    auto sql_config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    const auto redis_port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!sql_config || !redis_port) {
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT (database/user/password: ruvia) and RUVIA_REDIS_COMMANDS_PORT (no credentials) to isolated instances";
     }
-    const std::string_view redis_port_string(redis_port_text);
-    std::uint16_t redis_port = 0;
-    const auto [end, error] = std::from_chars(redis_port_string.data(), redis_port_string.data() + redis_port_string.size(), redis_port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, redis_port_string.data() + redis_port_string.size());
-    ASSERT_NE(redis_port, 0);
 
     asio::io_context relay_io;
     cache_backend_relay relay(relay_io, *sql_config->port_);
-    cache_backend_relay redis_relay(relay_io, port_number(redis_port));
+    cache_backend_relay redis_relay(relay_io, port_number(*redis_port));
     const port_number redis_relay_port(redis_relay.port());
     sql_config->port_ = port_number(relay.port());
     sql_config->statement_policy_ = db_statement_policy::unnamed_one_shot;
@@ -3068,10 +2999,7 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_and_write_table_invalidation_coverag
             replies.push_back({.rows_ = {"v" + std::to_string(i + 1)}});
         }
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-        decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io);
-        db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             EXPECT_EQ(co_await read_one(db), "v0");
             for (std::size_t i = 0; i < pg_writes.size(); ++i) {
@@ -3098,14 +3026,9 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_and_write_table_invalidation_coverag
             replies.push_back({.rows_ = {"m" + std::to_string(i + 1)}});
         }
         peer_type peer(std::move(replies), peer_type::after_startup::idle);
-        auto config = peer.config();
-        config.driver_ = db_driver::mariadb;
-        config.username_ = "test";
+        auto config = peer.config(db_driver::mariadb);
         config.statement_policy_ = db_statement_policy::unnamed_one_shot;
-        decltype(auto) io = test::new_test_io_context();
-        event_loop_attachment attachment(io);
-        db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-        test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        run_cached_client(config, [&](db_client& connected) -> task<void> {
             const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
             EXPECT_EQ(co_await read_one(db), "m0");
             for (std::size_t i = 0; i < maria_writes.size(); ++i) {
@@ -3129,10 +3052,7 @@ TEST(Ruvia, db_query_result_cache_timed_out_transaction_commit_invalidates_write
             {.column_ = "", .command_ = "COMMIT", .deferred_ = true, .ready_after_hold_ = true},
             {.rows_ = {"new"}},
         });
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         EXPECT_EQ(co_await read_one(db), "old");
         try {
@@ -3188,10 +3108,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_raw_commit_inside_transaction_inval
             {.column_ = "", .command_ = "ROLLBACK", .status_ = 'I'},
             {.rows_ = {"new"}},
         });
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config(), std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    run_cached_client(peer.config(), [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         EXPECT_EQ(co_await read_one(db), "old");
         co_await db.in_transaction([](db_transaction& tx) -> task<void> {
@@ -3268,14 +3185,9 @@ TEST(Ruvia, db_transaction_explicitly_rejects_cached_queries_and_repository_opti
 #else
     peer_type peer(std::vector<peer_type::maria_reply>({{.column_ = "", .status_ = 3}, {.column_ = "", .status_ = 2}}),
         peer_type::after_startup::idle);
-    auto config = peer.config();
-    config.driver_ = db_driver::mariadb;
-    config.username_ = "test";
+    const auto config = peer.config(db_driver::mariadb);
 #endif
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    run_cached_client(config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         db_query pooled_cached;
         pooled_cached.select(db_expr::column("v")).from("records").cache({.id_ = "pipe-rejected"});
@@ -3330,14 +3242,9 @@ TEST(Ruvia, db_query_result_cache_handles_utf8_identifiers_doubled_quotes_and_pg
                        {.rows_ = {"q_after_invalidate"}},
                    }),
         peer_type::after_startup::idle);
-    auto config = peer.config();
-    config.driver_ = db_driver::mariadb;
-    config.username_ = "test";
+    const auto config = peer.config(db_driver::mariadb);
 #endif
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    run_cached_client(config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
 
         const auto read_cell = [&db](const db_query& q) -> task<std::string> {

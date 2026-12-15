@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -48,6 +49,7 @@
 #include "ruvia/redis_orm.h"
 #endif
 #include "ruvia/task.h"
+#include "worker_task_fixture.h"
 
 namespace ruvia::test {
 
@@ -334,8 +336,8 @@ public:
     }
 
 #ifdef RUVIA_ENABLE_DATABASE
-    [[nodiscard]] db_config config() const {
-        return {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port(), .tls_ = {.mode_ = client_tls_mode::disabled}};
+    [[nodiscard]] db_config config(db_driver driver = db_driver::postgresql) const {
+        return {.driver_ = driver, .port_ = port(), .username_ = driver == db_driver::mariadb ? "test" : "", .tls_ = {.mode_ = client_tls_mode::disabled}};
     }
 #endif
 
@@ -1521,25 +1523,26 @@ private:
     return name;
 }
 
-inline task<void> observe_backend_completion(task<void> operation, bool& completed) {
-    try {
-        co_await std::move(operation);
-    } catch (...) {
-        completed = true;
-        throw;
+[[nodiscard]] inline std::optional<std::uint16_t> backend_port(const char* variable) {
+    const auto* text = std::getenv(variable);
+    if (text == nullptr) {
+        return std::nullopt;
     }
-    completed = true;
+    const auto* last = text + std::strlen(text);
+    std::uint16_t port{};
+    const auto [end, error] = std::from_chars(text, last, port);
+    if (error != std::errc{} || end != last || port == 0) {
+        throw std::invalid_argument(std::string(variable) + " must be a nonzero TCP port");
+    }
+    return port;
 }
 
 inline void drive_backend_task(event_loop_attachment& attachment, task<void> operation) {
-    bool done = false;
-    auto loop = attachment.loop();
-    auto completed = loop.submit(observe_backend_completion(std::move(operation), done)).take_value();
+    const auto loop = attachment.loop();
+    auto completed = loop.submit(std::move(operation)).take_value();
     auto& io = ruvia::asio_context(loop);
     io.restart();
-    // The observer runs before the root completion handler is retired. Keep the
-    // owner running until root.wait() publishes completion, not merely until
-    // the observer sets its flag.
+    // Keep the owner running until the root publishes completion.
     std::jthread runner([&attachment] {
         attachment.run();
     });
@@ -1589,22 +1592,35 @@ inline void drive_backend_client(event_loop_attachment& attachment, client_type&
 }
 
 #ifdef RUVIA_ENABLE_DATABASE
+[[nodiscard]] inline std::optional<db_config> live_db_config(const char* variable, db_driver driver, std::size_t pool_size = 1) {
+    const auto port = backend_port(variable);
+    if (!port) {
+        return std::nullopt;
+    }
+    return db_config{.driver_ = driver, .port_ = port_number(*port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = pool_size};
+}
+
 template <typename callback_type>
-inline void with_connected_db_client(event_loop_attachment& attachment, db_config config, backend_startup_peer::after_startup behavior, callback_type&& callback) {
-    backend_startup_peer peer(config.driver_ == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior, {}, config.pool_size_per_worker_.value());
-    config.host_ = "127.0.0.1";
-    config.port_ = peer.port();
-    config.username_ = "test";
-    config.password_.clear();
-    config.database_.clear();
-    config.tls_ = {.mode_ = client_tls_mode::disabled};
+inline void run_db_client(const db_config& config, event_loop_attachment_options options, callback_type&& callback) {
+    decltype(auto) io = new_test_io_context();
+    event_loop_attachment attachment(io, std::move(options));
     db_client client(attachment.loop(), config);
     drive_backend_client(attachment, client, std::forward<callback_type>(callback));
 }
 
+inline constexpr std::array database_drivers{
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    db_driver::postgresql,
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    db_driver::mariadb,
+#endif
+};
+
 template <typename callback_type>
-inline void with_connected_db_client(event_loop_attachment& attachment, db_config config, callback_type&& callback) {
-    with_connected_db_client(attachment, std::move(config), backend_startup_peer::after_startup::idle, std::forward<callback_type>(callback));
+inline void with_connected_db_client(db_driver driver, callback_type&& callback, backend_startup_peer::after_startup behavior = backend_startup_peer::after_startup::idle) {
+    backend_startup_peer peer(driver == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior);
+    run_db_client({.driver_ = driver, .port_ = peer.port(), .username_ = "test", .tls_ = {.mode_ = client_tls_mode::disabled}}, {.queue_capacity_ = 8}, std::forward<callback_type>(callback));
 }
 #endif
 
@@ -1628,6 +1644,18 @@ inline void with_connected_redis_client(event_loop_attachment& attachment, redis
 namespace pipeline_test {
 
 using peer_type = ruvia::test::backend_startup_peer;
+
+template <typename callback_type>
+inline void run_prepared(ruvia::db_driver driver, ruvia::event_loop_attachment_options options, callback_type&& callback) {
+    const auto* variable = driver == ruvia::db_driver::postgresql ? "RUVIA_PG_PREPARED_PORT" : "RUVIA_MARIA_PREPARED_PORT";
+    const auto config = ruvia::test::live_db_config(variable, driver);
+    if (!config) {
+        GTEST_SKIP() << "Set " << variable << " to an isolated instance (database, user and password: ruvia)";
+    }
+    ruvia::test::run_db_client(*config, std::move(options), [&callback](ruvia::db_client& connected) {
+        return callback(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}));
+    });
+}
 
 // What one concurrent caller observed. Failures are recorded rather than
 // thrown so every caller in a scope finishes on its own.

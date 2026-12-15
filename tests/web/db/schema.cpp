@@ -1,16 +1,12 @@
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <exception>
 #include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -55,19 +51,7 @@ using ruvia::pg_trigger_definition;
 using ruvia::pg_trigger_event;
 using ruvia::pg_trigger_timing;
 
-namespace {
-
-template <typename fn_type>
-[[nodiscard]] bool throws_on(fn_type&& fn) {
-    try {
-        fn();
-        return false;
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-
-}  // namespace
+using ruvia::test::throws_on;
 
 namespace db_schema_compile_time_split_test {
 
@@ -447,22 +431,13 @@ TEST(Ruvia, db_schema_mariadb_computed_columns_reject_table_primary_keys) {
 #ifdef RUVIA_ENABLE_MARIADB
 TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("MIGRATION_MARIA_PORT");
-    if (port_text == nullptr) {
+    auto config = test::live_db_config("MIGRATION_MARIA_PORT", db_driver::mariadb);
+    if (!config) {
         GTEST_SKIP() << "Set MIGRATION_MARIA_PORT to the isolated MariaDB migration test database port";
     }
-    const std::string_view port_input(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_input.data(), port_input.data() + port_input.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_input.data() + port_input.size());
-    ASSERT_NE(port, 0);
-
-    const db_config config{.driver_ = db_driver::mariadb, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), config);
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    config->connect_timeout_ = std::chrono::seconds(2);
+    config->command_timeout_ = std::chrono::seconds(2);
+    test::run_db_client(*config, {}, [](db_client& connected) -> task<void> {
         constexpr std::string_view table = "schema_live_defaults";
         constexpr std::string_view initial_label = "O'Brien\\pending";
         constexpr std::string_view updated_label = "O'Brien\\ready";
@@ -549,22 +524,13 @@ TEST(Ruvia, db_schema_mariadb_live_defaults_and_computed_columns_survive_alter) 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_schema_postgresql_live_generated_identity_and_default_transitions) {
     using namespace ruvia;
-    const auto* port_text = std::getenv("MIGRATION_PG_PORT");
-    if (port_text == nullptr) {
+    auto config = test::live_db_config("MIGRATION_PG_PORT", db_driver::postgresql);
+    if (!config) {
         GTEST_SKIP() << "Set MIGRATION_PG_PORT to the isolated PostgreSQL migration test database port";
     }
-    const std::string_view port_input(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_input.data(), port_input.data() + port_input.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_input.data() + port_input.size());
-    ASSERT_NE(port, 0);
-
-    const db_config config{.driver_ = db_driver::postgresql, .port_ = port_number(port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
-    decltype(auto) attachment_io = test::new_test_io_context();
-    event_loop_attachment attachment(attachment_io);
-    db_client client(attachment.loop(), config);
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    config->connect_timeout_ = std::chrono::seconds(2);
+    config->command_timeout_ = std::chrono::seconds(2);
+    test::run_db_client(*config, {}, [](db_client& connected) -> task<void> {
         constexpr std::string_view table = "schema_live_pg_transitions";
         constexpr std::string_view metadata_query = "SELECT column_name, is_generated, is_identity, identity_generation, column_default FROM information_schema.columns WHERE table_schema = (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()) AND table_name = 'schema_live_pg_transitions' ORDER BY column_name";
         constexpr db_type_definition integer{.data_type_ = db_data_type::integer};

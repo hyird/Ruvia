@@ -1,15 +1,12 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <future>
-#include <istream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -30,12 +27,11 @@
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
-#include <asio/read_until.hpp>
+#include <asio/redirect_error.hpp>
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/error.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/steady_timer.hpp>
-#include <asio/streambuf.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
@@ -44,6 +40,7 @@
 
 #include "backend_client_fixture.h"
 #include "http_server_fixture.h"
+#include "redis_peer.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop.h"
@@ -184,48 +181,6 @@ private:
             io_context_.run();
         }) {}
 
-    asio::awaitable<std::string> read_line() {
-        std::string result{};
-        char value = 0;
-        for (;;) {
-            co_await asio::async_read(socket_, asio::buffer(&value, 1), asio::use_awaitable);
-            if (value == '\r') {
-                co_await asio::async_read(socket_, asio::buffer(&value, 1), asio::use_awaitable);
-                if (value != '\n') {
-                    throw std::runtime_error("invalid RESP line ending");
-                }
-                co_return result;
-            }
-            result.push_back(value);
-        }
-    }
-
-    asio::awaitable<void> read_command() {
-        std::vector<std::string> arguments{};
-        char marker = 0;
-        co_await asio::async_read(socket_, asio::buffer(&marker, 1), asio::use_awaitable);
-        if (marker != '*') {
-            throw std::runtime_error("invalid RESP command array");
-        }
-        const auto count = std::stoull(std::string(co_await read_line()));
-        for (std::size_t index = 0; index != count; ++index) {
-            co_await asio::async_read(socket_, asio::buffer(&marker, 1), asio::use_awaitable);
-            if (marker != '$') {
-                throw std::runtime_error("invalid RESP bulk string");
-            }
-            const auto length = std::stoull(std::string(co_await read_line()));
-            std::string value(length, '\0');
-            co_await asio::async_read(socket_, asio::buffer(value), asio::use_awaitable);
-            std::array<char, 2> line_ending{};
-            co_await asio::async_read(socket_, asio::buffer(line_ending), asio::use_awaitable);
-            if (line_ending != std::array<char, 2>{'\r', '\n'}) {
-                throw std::runtime_error("invalid RESP bulk ending");
-            }
-            arguments.push_back(std::move(value));
-        }
-        commands_.push_back(std::move(arguments));
-    }
-
     asio::awaitable<void> serve(bool stalled) {
         bool commands_ready = false;
         try {
@@ -241,8 +196,9 @@ private:
                 std::error_code error;
                 co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, error));
             } else {
+                ruvia::test::redis_command_reader reader;
                 for (const auto& reply : replies_) {
-                    co_await read_command();
+                    commands_.push_back(co_await reader.read(socket_));
                     if (reply_delay_.count() > 0) {
                         gate_.expires_after(reply_delay_);
                         co_await gate_.async_wait(asio::use_awaitable);
@@ -308,33 +264,18 @@ template <typename fn_type>
     return false;
 }
 
-[[nodiscard]] ruvia::redis_config make_redis_config(const redis_command_server& server) {
-    ruvia::redis_config config;
-    config.host_ = "127.0.0.1";
-    config.tls_.mode_ = ruvia::client_tls_mode::disabled;
-    config.port_ = server.port();
-    config.pool_size_per_worker_ = 1;
-    return config;
-}
-
 template <typename exercise_type>
 void with_live_redis_repository(exercise_type exercise) {
-    const auto* port_text = std::getenv("RUVIA_REDIS_REPOSITORY_PORT");
-    if (port_text == nullptr) {
+    const auto port = ruvia::test::backend_port("RUVIA_REDIS_REPOSITORY_PORT");
+    if (!port) {
         GTEST_SKIP() << "Set RUVIA_REDIS_REPOSITORY_PORT to an isolated Redis with Search";
     }
-    const std::string_view port_string(port_text);
-    std::uint16_t port = 0;
-    const auto [end, error] = std::from_chars(port_string.data(), port_string.data() + port_string.size(), port);
-    ASSERT_EQ(error, std::errc{});
-    ASSERT_EQ(end, port_string.data() + port_string.size());
-    ASSERT_NE(port, 0);
 
     decltype(auto) io = ruvia::test::new_test_io_context();
     redis_test_worker worker(io);
     ruvia::redis_config config;
     config.host_ = "127.0.0.1";
-    config.port_ = port;
+    config.port_ = *port;
     config.tls_.mode_ = ruvia::client_tls_mode::disabled;
     config.pool_size_per_worker_ = 1;
     ruvia::redis_client client(worker.loop(), config);
@@ -383,7 +324,7 @@ void exercise_with_server(redis_test_worker& worker, ruvia::redis_client& client
 TEST(Ruvia, redis_connect_requires_ok_for_auth_and_database_selection) {
     for (const bool authenticate : {false, true}) {
         redis_command_server server(std::vector<std::string>{":1\r\n"});
-        auto config = make_redis_config(server);
+        auto config = ruvia::test::redis_peer_config(server.port());
         if (authenticate) {
             config.password_ = "test";
         } else {
@@ -409,7 +350,7 @@ TEST(Ruvia, redis_repository_insert_owns_input_through_async_handoff) {
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     {
-        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
         const std::string input_id(160, 'i');
         const std::string input_name(160, 'n');
 
@@ -456,7 +397,7 @@ TEST(Ruvia, redis_cached_script_owns_source_keys_and_arguments_before_starting) 
         redis_command_server server(cached ? std::vector<std::string>{":7\r\n"} : std::vector<std::string>{"-NOSCRIPT No matching script.\r\n", ":7\r\n"});
         decltype(auto) io = ruvia::test::new_test_io_context();
         redis_test_worker worker(io);
-        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
         exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
             auto operation = [&] {
                 std::string body(source);
@@ -484,7 +425,7 @@ TEST(Ruvia, redis_cached_script_only_reloads_the_noscript_error_token) {
     redis_command_server server(std::vector<std::string>{"-NOSCRIPTING application error\r\n"});
     decltype(auto) io = ruvia::test::new_test_io_context();
     redis_test_worker worker(io);
-    ruvia::redis_client client(worker.loop(), make_redis_config(server));
+    ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
     exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const ruvia::redis_script script("return 1");
         const auto reply = co_await connected.executor().eval_script(script);
@@ -506,7 +447,7 @@ TEST(Ruvia, redis_repository_scripts_run_by_digest_and_reload_on_noscript) {
         std::uint64_t inserted = 0;
         std::uint64_t removed = 0;
         {
-            ruvia::redis_client client(worker.loop(), make_redis_config(server));
+            ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
                 const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
                 const auto user = make_user();
@@ -825,7 +766,7 @@ TEST(Ruvia, redis_repository_script_reload_shares_the_operation_timeout) {
         redis_command_server server(std::vector<std::string>({std::string("-NOSCRIPT No matching script. Please use EVAL.\r\n"), std::string(":1\r\n")}), 650ms);
         decltype(auto) io_context = test::new_test_io_context();
         redis_test_worker worker(io_context);
-        auto config = make_redis_config(server);
+        auto config = ruvia::test::redis_peer_config(server.port());
         config.command_timeout_ = std::nullopt;
         bool timed_out = false;
         {
@@ -872,7 +813,7 @@ TEST(Ruvia, redis_repository_find_without_limit_returns_one_default_page) {
         redis_test_worker worker(io_context);
         std::optional<std::size_t> returned_rows;
         {
-            ruvia::redis_client client(worker.loop(), make_redis_config(server));
+            ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
                 const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
                 ruvia::redis_find_options options;
@@ -898,7 +839,7 @@ TEST(Ruvia, redis_repository_search_consumes_expired_documents_without_truncatio
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     {
-        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
         exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
             const auto repository = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
             // A returned null document occupies the complete search page even
@@ -976,7 +917,7 @@ TEST(Ruvia, redis_repository_inflight_operation_observes_cancellation) {
     redis_command_server server(redis_command_server::stalled_tag{});
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
-    auto config = make_redis_config(server);
+    auto config = ruvia::test::redis_peer_config(server.port());
     config.command_timeout_ = std::nullopt;
     {
         ruvia::redis_client client(worker.loop(), config);
@@ -1609,24 +1550,14 @@ private:
     // grace, and shorter than the configured connect timeout.
     static constexpr auto slow_select_delay = std::chrono::milliseconds(1500);
 
-    template <typename stream_type>
-    asio::awaitable<std::string> line(stream_type& stream, asio::streambuf& buffer) {
-        co_await asio::async_read_until(stream, buffer, "\r\n", asio::use_awaitable);
-        std::istream input(&buffer);
-        std::string value{};
-        std::getline(input, value);
-        value.pop_back();
-        co_return value;
-    }
-
     asio::awaitable<void> serve() {
         co_await acceptor_.async_accept(socket_, asio::use_awaitable);
         if (mode_ == mode_type::slow_blocking_connect) {
             // The ordinary pool keeps the first connection; the lazy blocking
             // pool opens the second, whose SELECT reply is delayed.
-            asio::co_spawn(io_, serve_connection(socket_, buffer_, false), asio::detached);
+            asio::co_spawn(io_, serve_connection(socket_, false), asio::detached);
             co_await acceptor_.async_accept(blocking_socket_, asio::use_awaitable);
-            co_await serve_connection(blocking_socket_, blocking_buffer_, true);
+            co_await serve_connection(blocking_socket_, true);
             co_return;
         }
         // A TLS idle probe can retire a connection with unread session tickets.
@@ -1645,7 +1576,6 @@ private:
             }
             std::error_code ignored;
             socket_.close(ignored);
-            buffer_.consume(buffer_.size());
             if (mode_ == mode_type::close_after_reply && first_connection_) {
                 closed_.set_value();
             }
@@ -1658,34 +1588,21 @@ private:
         if (tls_context_ != nullptr) {
             asio::ssl::stream<asio::ip::tcp::socket&> stream(socket_, *tls_context_);
             co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
-            co_await serve_connection(stream, buffer_, false);
+            co_await serve_connection(stream, false);
         } else {
-            co_await serve_connection(socket_, buffer_, false);
+            co_await serve_connection(socket_, false);
         }
     }
 
     template <typename stream_type>
-    asio::awaitable<void> serve_connection(stream_type& stream, asio::streambuf& buffer, bool slow_select) {
+    asio::awaitable<void> serve_connection(stream_type& stream, bool slow_select) {
+        ruvia::test::redis_command_reader reader;
         bool in_transaction = false;
         bool write_seen = false;
         std::vector<std::vector<std::string>> transaction_commands{};
         std::vector<std::string> queued_replies{};
         for (;;) {
-            const auto header_value = co_await line(stream, buffer);
-            const auto count = std::stoi(std::string(std::string_view(header_value).substr(1)));
-            std::vector<std::string> args{};
-            for (int index = 0; index < count; ++index) {
-                const auto bulk = co_await line(stream, buffer);
-                const auto size = static_cast<std::size_t>(std::stoul(std::string(std::string_view(bulk).substr(1))));
-                if (buffer.size() < size + 2) {
-                    co_await asio::async_read(stream, buffer, asio::transfer_exactly(size + 2 - buffer.size()), asio::use_awaitable);
-                }
-                std::string arg(size, '\0');
-                std::istream input(&buffer);
-                input.read(arg.data(), static_cast<std::streamsize>(size));
-                input.ignore(2);
-                args.push_back(std::move(arg));
-            }
+            const auto args = co_await reader.read(stream);
             if (args.front() == "STALL" || args.front() == "AUTH" || (args.front() == "SELECT" && mode_ == mode_type::stall_select)) {
                 if (args.front() == "AUTH") {
                     authentication_ = args;
@@ -1730,19 +1647,20 @@ private:
                     } else if (mode_ == mode_type::transaction_wrong_exec) {
                         reply = "+OK\r\n";
                     } else {
-                        reply = "*" + std::string(std::to_string(queued_replies.size())) + "\r\n";
+                        reply = "*" + std::to_string(queued_replies.size()) + "\r\n";
                         for (const auto& queued : queued_replies) {
                             reply += queued;
                         }
                     }
                 } else {
-                    queued_replies.push_back("$" + std::string(std::to_string(args.back().size())) + std::string("\r\n") + args.back() + "\r\n");
+                    queued_replies.push_back(ruvia::test::redis_bulk_reply(args.back()));
                     reply = mode_ == mode_type::transaction_queue_error ? "-ERR queue failed\r\n" : "+QUEUED\r\n";
                 }
             } else if (mode_ == mode_type::batch_echo && args.front() != "PING") {
-                reply = "$" + std::string(std::to_string(args.back().size())) + std::string("\r\n") + args.back() + "\r\n";
+                reply = ruvia::test::redis_bulk_reply(args.back());
             } else if ((mode_ == mode_type::coalesced_pings || mode_ == mode_type::coalesced_arrays || mode_ == mode_type::coalesced_large) && args.front() == "PING") {
-                if (co_await line(stream, buffer) != "*1" || co_await line(stream, buffer) != "$4" || co_await line(stream, buffer) != "PING") {
+                const auto second = co_await reader.read(stream);
+                if (second.size() != 1 || second.front() != "PING") {
                     throw std::runtime_error("expected second pipelined PING");
                 }
                 if (mode_ == mode_type::coalesced_large) {
@@ -1766,7 +1684,7 @@ private:
                 }
                 reply.append("+PONG\r\n");
             } else if (args.front() == "PING") {
-                reply = args.size() == 1 ? "+PONG\r\n" : "$" + std::string(std::to_string(args[1].size())) + std::string("\r\n") + args[1] + "\r\n";
+                reply = args.size() == 1 ? "+PONG\r\n" : ruvia::test::redis_bulk_reply(args[1]);
             } else if (args.front() == "NESTED") {
                 reply = "*2\r\n*2\r\n$20\r\n" + std::string(20, 'a') + "\r\n$20\r\n" + std::string(20, 'b') + "\r\n$1\r\nc\r\n";
             } else if (args.front() == "GET") {
@@ -1802,8 +1720,6 @@ private:
     asio::ip::tcp::socket socket_;
     asio::ip::tcp::socket blocking_socket_{io_};
     std::uint16_t port_;
-    asio::streambuf buffer_;
-    asio::streambuf blocking_buffer_;
     std::promise<void> blocked_;
     std::promise<void> closed_;
     // Written before blocked_ is satisfied; read after wait_for_blocked_command().
@@ -3101,7 +3017,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         {
-            ruvia::redis_client client(worker.loop(), make_redis_config(server));
+            ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
             std::uint64_t updated_count = 0;
             bool expired = false;
             std::optional<ruvia::redis_ttl> ttl;
@@ -3139,7 +3055,7 @@ TEST(Ruvia, redis_repository_by_id_enforces_pk_types_and_wire_keys) {
         decltype(auto) io_context = ruvia::test::new_test_io_context();
         redis_test_worker worker(io_context);
         {
-            ruvia::redis_client client(worker.loop(), make_redis_config(server));
+            ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
             bool expired = false;
             std::uint64_t deleted_count = 0;
             exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
@@ -3171,7 +3087,7 @@ TEST(Ruvia, redis_repository_text_wildcards_scope_multiword_and_escape_question_
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     {
-        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
         exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
             const auto repo = connected.executor().repository<test_redis_user>(text_mapping);
             EXPECT_TRUE((co_await repo.find({.where_ = test_redis_user::column<"name">().starts_with("foo bar")})).empty());
@@ -3203,7 +3119,7 @@ TEST(Ruvia, redis_repository_rejects_untrusted_non_string_and_empty_pk_replies_w
     });
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
-    ruvia::redis_client client(worker.loop(), make_redis_config(server));
+    ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
     exercise_with_server(worker, client, server, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto repo = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
         auto expect_protocol_error = [](auto task_op) -> ruvia::task<void> {
@@ -3226,7 +3142,7 @@ TEST(Ruvia, redis_repository_update_short_circuits_pk_only_and_validates_expirat
     decltype(auto) io_context = ruvia::test::new_test_io_context();
     redis_test_worker worker(io_context);
     {
-        ruvia::redis_client client(worker.loop(), make_redis_config(server));
+        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
         std::uint64_t pk_only_affected = 99;
         std::uint64_t unset_dirty_affected = 99;
         bool expired_rejected = false;

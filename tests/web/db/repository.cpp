@@ -7,7 +7,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -27,7 +26,6 @@
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/stop_token.h"
 #include "worker_task_fixture.h"
 
@@ -67,18 +65,6 @@ struct parent;
 RUVIA_DB_ENTITY(parent, "parents", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_one_to_many<"children", child, "parent">);
 RUVIA_DB_ENTITY(child, "children", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"parent_id", std::int64_t>, db_many_to_one<"parent", parent, db_join_column<"parent_id", "id">>);
 
-struct repository_runtime final {
-    decltype(test::new_test_io_context()) context_ = test::new_test_io_context();
-    event_loop_attachment attachment_ = event_loop_attachment(context_, {.queue_capacity_ = 8});
-};
-db_config database_config() {
-#ifdef RUVIA_ENABLE_POSTGRESQL
-    return {.driver_ = db_driver::postgresql};
-#else
-    return {.driver_ = db_driver::mariadb};
-#endif
-}
-
 RUVIA_DB_PROJECTION(item_summary, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(label, std::string), RUVIA_DB_COLUMN(rank, std::int64_t));
 RUVIA_DB_PROJECTION(entity_with_rank, RUVIA_DB_COLUMN(id, std::int64_t), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(rank, std::int64_t));
 
@@ -100,24 +86,16 @@ protected:
     void SetUp() override {
         config_.driver_ = GetParam();
         const auto env = config_.driver_ == db_driver::postgresql ? "REPO_PG_PORT" : "REPO_MARIA_PORT";
-        const auto* port_text = std::getenv(env);
-        if (!port_text) {
+        const auto port = test::backend_port(env);
+        if (!port) {
             GTEST_SKIP() << "Set " << env << " to the local repository integration database port";
         }
-        const std::string_view text(port_text);
-        std::uint16_t port = 0;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), port);
-        ASSERT_EQ(error, std::errc{});
-        ASSERT_TRUE(end == text.data() + text.size());
-        ASSERT_NE(port, 0);
-        config_.port_ = port_number(port);
+        config_.port_ = port_number(*port);
     }
 
     template <typename callback_type>
     void exercise(callback_type&& callback) {
-        repository_runtime runtime;
-        db_client client(runtime.attachment_.loop(), config_);
-        test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+        test::run_db_client(config_, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             auto db = connected.executor();
             (void)co_await db.execute("CREATE TEMPORARY TABLE repo_live_baskets (tenant BIGINT NOT NULL, id BIGINT NOT NULL, label VARCHAR(32), PRIMARY KEY (tenant, id))");
             (void)co_await db.execute("CREATE TEMPORARY TABLE repo_live_entries (tenant BIGINT NOT NULL, id BIGINT NOT NULL, basket_id BIGINT, rank BIGINT NOT NULL, PRIMARY KEY (tenant, id))");
@@ -575,22 +553,13 @@ TEST_P(repository_live_test, typed_returning_preserves_aliases_and_nulls_across_
 }
 #endif
 
-constexpr db_driver live_drivers[]{
-#ifdef RUVIA_ENABLE_POSTGRESQL
-    db_driver::postgresql,
-#endif
-#ifdef RUVIA_ENABLE_MARIADB
-    db_driver::mariadb,
-#endif
-};
-INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(live_drivers),
+INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(test::database_drivers),
     [](const auto& param_info) {
         return param_info.param == db_driver::postgresql ? "PostgreSQL" : "MariaDB";
     });
 
 TEST(Ruvia, db_repository_projects_computed_dto_and_owns_expression_sources) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         for (int i = 0; i < 8; ++i) {
             {
@@ -602,7 +571,7 @@ TEST(Ruvia, db_repository_projects_computed_dto_and_owns_expression_sources) {
                     builder.select({{"id"}, {"label", label}, {"rank", rank}});
                 }
                 const auto statement = builder.compile();
-                EXPECT_TRUE(statement.sql().find(database_config().driver_ == db_driver::postgresql ? "\"row_number\"() OVER (ORDER BY" : "row_number() OVER (ORDER BY") != std::string_view::npos);
+                EXPECT_TRUE(statement.sql().find(test::database_drivers.front() == db_driver::postgresql ? "\"row_number\"() OVER (ORDER BY" : "row_number() OVER (ORDER BY") != std::string_view::npos);
                 EXPECT_EQ(statement.params().size(), std::size_t{1});
                 auto many = builder.get_many<item_summary>();
                 auto one = builder.get_first<item_summary>();
@@ -626,8 +595,7 @@ TEST(Ruvia, db_repository_projects_computed_dto_and_owns_expression_sources) {
 }
 
 TEST(Ruvia, db_repository_write_validation_and_cte_rules_are_entry_point_independent) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto items = client.executor().repository<entity_type>();
         const auto condition = entity_type::column<"id">() == 1;
         const entity_type empty_changes;
@@ -668,8 +636,7 @@ TEST(Ruvia, db_repository_write_validation_and_cte_rules_are_entry_point_indepen
 }
 
 TEST(Ruvia, db_repository_wildcard_projection_preserves_unknown_cte_columns_and_dialects) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto builder = repository.query_builder("samples");
         {
@@ -721,9 +688,7 @@ TEST(Ruvia, db_repository_scalar_results_own_text_across_reads_and_returning) {
     const std::string first(192, 'a');
     const std::string second(256, 'b');
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string("name"), .rows_ = std::vector<std::string>({std::string(first)})}, {.column_ = std::string("name"), .rows_ = std::vector<std::string>({std::string(first), std::string(second)})}, {.column_ = std::string("name"), .rows_ = std::vector<std::string>({std::string(second)}), .command_ = std::string("UPDATE 1")}, {.column_ = std::string("name"), .rows_ = std::vector<std::string>({std::string(second), std::string(first)}), .command_ = std::string("DELETE 2")}, {.column_ = std::string("name"), .rows_ = std::vector<std::string>({std::string("raw")})}, {.column_ = std::string("name"), .rows_ = std::vector<std::string>()}}));
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<entity_type>();
         auto read = repository.query_builder("i");
         read.select({"name"});
@@ -774,9 +739,7 @@ TEST(Ruvia, db_repository_array_results_own_tokens_in_scalars_entities_and_proje
     const std::string long_text(256, 'x');
     const auto array_text = std::string("{\"") + long_text + "\",NULL,\"NULL\",\"comma,quote\\\"slash\\\\\",\"\"}";
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text)})}, {.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text), std::string("{}")})}, {.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text)}), .command_ = std::string("UPDATE 1")}, {.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text), std::string("{}")}), .command_ = std::string("DELETE 2")}, {.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text)})}, {.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text)})}, {.column_ = std::string("values"), .rows_ = std::vector<std::string>({std::string(array_text)})}}));
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<array_entity>();
         auto read = repository.query_builder("a");
         read.select({"values"});
@@ -853,9 +816,7 @@ TEST(Ruvia, db_repository_array_results_own_tokens_in_scalars_entities_and_proje
 TEST(Ruvia, db_repository_wildcards_decode_result_names_and_reject_ambiguous_mapped_columns) {
     using reply = test::backend_startup_peer::postgres_reply;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<reply>({reply{.columns_ = std::vector<std::string>({"name", "rank", "unmapped"}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({"Ada", "7", "extra"})})}, reply{.columns_ = std::vector<std::string>({"name", "rank", "unmapped"}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({"Grace", "8", "raw"})})}, reply{.columns_ = std::vector<std::string>({"id", "name", "rank"}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({"9", "Linus", "6"})})}, reply{.columns_ = std::vector<std::string>({"name"}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({"missing rank"})})}, reply{.columns_ = std::vector<std::string>({"name", "name", "rank"}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({"first", "second", "7"})})}, reply{.columns_ = std::vector<std::string>({"name", "rank"})}}));
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<entity_type>();
         auto make_projection = [&] {
             db_query source;
@@ -918,9 +879,7 @@ TEST(Ruvia, db_repository_wildcards_decode_result_names_and_reject_ambiguous_map
 
 TEST(Ruvia, db_repository_consumes_selected_projection_rows_and_owns_selection) {
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string("label"), .rows_ = std::vector<std::string>({std::string("Ada")})}, {.column_ = std::string("label"), .rows_ = std::vector<std::string>({std::string("Grace"), std::string("Linus")})}, {.column_ = std::string("label"), .rows_ = std::vector<std::string>()}}));
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<entity_type>();
         auto one_operation = [&] {
             auto builder = repository.query_builder("i");
@@ -958,9 +917,7 @@ TEST(Ruvia, db_repository_consumes_selected_projection_rows_and_owns_selection) 
 
 TEST(Ruvia, db_repository_add_select_maps_computed_dto_columns_and_rejects_duplicate_names) {
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string("id"), .rows_ = std::vector<std::string>({std::string("7")})}, {.column_ = std::string("id"), .rows_ = std::vector<std::string>()}}));
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<entity_type>();
 
         auto explicit_qb = repository.query_builder("i");
@@ -1000,9 +957,7 @@ TEST(Ruvia, db_repository_add_select_maps_computed_dto_columns_and_rejects_dupli
 
 TEST(Ruvia, db_repository_relation_query_reports_missing_mapped_columns_as_conversion_error) {
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.column_ = std::string("id"), .rows_ = std::vector<std::string>({std::string("1")})}}));
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto builder = connected.executor().repository<parent>().query_builder("p");
         builder.inner_join_and_select("children", "c");
         bool missing = false;
@@ -1021,9 +976,7 @@ TEST(Ruvia, db_repository_raw_and_entities_pages_roots_and_keeps_all_joined_rows
                                                                                                .columns_ = {"id", "__ruvia_column_0", "__ruvia_column_1"},
                                                                                                .values_ = {{"42", "101", "42"}, {"42", "102", "42"}},
                                                                                            }});
-    repository_runtime runtime;
-    db_client client(runtime.attachment_.loop(), peer.config());
-    test::drive_backend_client(runtime.attachment_, client, [](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [](db_client& connected) -> task<void> {
         auto builder = connected.executor().repository<parent>().query_builder("p");
         builder.left_join_and_select("children", "c")
             .where(parent::column<"id">() >= 7)
@@ -1058,8 +1011,7 @@ TEST(Ruvia, db_repository_raw_and_entities_pages_roots_and_keeps_all_joined_rows
 }
 
 TEST(Ruvia, db_repository_relation_joins_validate_source_and_target_aliases) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto parents = client.executor().repository<parent>();
         auto qb = parents.query_builder("p");
         EXPECT_TRUE(testing::throws_on([&] {
@@ -1082,8 +1034,7 @@ TEST(Ruvia, db_repository_relation_joins_validate_source_and_target_aliases) {
 }
 
 TEST(Ruvia, db_repository_relation_path_rejects_alias_and_relation_name_ambiguity) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto qb = client.executor().repository<parent>().query_builder("p");
         qb.left_join_and_select("children", "c");
         qb.left_join_and_select("c.parent", "children");
@@ -1104,8 +1055,7 @@ TEST(Ruvia, db_repository_relation_path_rejects_alias_and_relation_name_ambiguit
 }
 
 TEST(Ruvia, db_repository_update_builder_owns_complex_conditions_and_cross_table_source) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto update = repository.update_builder("i");
         {
@@ -1162,8 +1112,7 @@ TEST(Ruvia, db_repository_update_builder_owns_complex_conditions_and_cross_table
 RUVIA_DB_ENTITY(archive_type, "archive", db_column<"id", std::int64_t>, db_column<"name", std::string>);
 
 TEST(Ruvia, db_repository_write_ctes_claim_and_persist_in_one_statement) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto archive = client.executor().repository<archive_type>();
         for (int i = 0; i < 8; ++i) {
@@ -1212,8 +1161,7 @@ TEST(Ruvia, db_repository_write_ctes_claim_and_persist_in_one_statement) {
 }
 
 TEST(Ruvia, db_repository_write_builder_cancelled_operations_release_input_snapshots) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         stop_source stop;
         stop.request_stop();
         auto repository = client.executor().with_options({.stop_token_ = stop.token()}).repository<entity_type>();
@@ -1241,8 +1189,7 @@ TEST(Ruvia, db_repository_write_builder_cancelled_operations_release_input_snaps
 }
 
 TEST(Ruvia, db_repository_imports_raw_correlated_query_joins_and_writer_parameters) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto read = repository.query_builder("i");
         auto write = repository.update_builder("i");
@@ -1298,8 +1245,7 @@ TEST(Ruvia, db_repository_imports_raw_correlated_query_joins_and_writer_paramete
 }
 
 TEST(Ruvia, db_repository_public_query_views_compose_all_writes_into_owned_query_ctes) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         db_query outer;
         {
@@ -1362,8 +1308,7 @@ TEST(Ruvia, db_repository_public_query_views_compose_all_writes_into_owned_query
 }
 
 TEST(Ruvia, db_repository_composes_entity_joins_lateral_cte_and_grouped_queries) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto builder = repository.query_builder("i");
         {
@@ -1394,8 +1339,7 @@ TEST(Ruvia, db_repository_composes_entity_joins_lateral_cte_and_grouped_queries)
 }
 
 TEST(Ruvia, db_repository_grouped_projection_reuses_imported_parameters) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto builder = client.executor().repository<entity_type>().query_builder("i");
         {
             db_query x;
@@ -1411,8 +1355,7 @@ TEST(Ruvia, db_repository_grouped_projection_reuses_imported_parameters) {
 }
 
 TEST(Ruvia, db_repository_expression_writes_own_sources_and_validate_returning) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         entity_type entity;
         entity.set<"id">(8);
@@ -1467,15 +1410,14 @@ TEST(Ruvia, db_repository_expression_writes_own_sources_and_validate_returning) 
 #endif
 
 TEST(Ruvia, db_repository_builder_binds_entity_predicates_to_join_alias) {
-    repository_runtime runtime;
-    const auto config = database_config();
-    test::with_connected_db_client(runtime.attachment_, config, [&](db_client& client) -> task<void> {
+    const auto driver = test::database_drivers.front();
+    test::with_connected_db_client(driver, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto builder = repository.query_builder("i");
         builder.where(entity_type::column<"id">() >= 7).and_where(entity_type::column<"name">() == std::string("temporary"));
         builder.order_by(entity_type::column<"id">().asc()).limit(3);
         const auto statement = builder.compile();
-        if (config.driver_ == db_driver::postgresql) {
+        if (driver == db_driver::postgresql) {
             EXPECT_EQ(statement.sql(), "SELECT \"i\".\"id\", \"i\".\"name\" FROM \"items\" AS \"i\" WHERE ((\"i\".\"id\" >= $1) AND (\"i\".\"name\" = $2)) ORDER BY \"i\".\"id\" ASC LIMIT $3");
         } else {
             EXPECT_TRUE(statement.sql().find("WHERE ((`i`.`id` >= ?) AND (`i`.`name` = ?))") != std::string_view::npos);
@@ -1486,8 +1428,7 @@ TEST(Ruvia, db_repository_builder_binds_entity_predicates_to_join_alias) {
 }
 
 TEST(Ruvia, db_repository_rejects_unbounded_writes_and_missing_primary_key) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         entity_type changes;
         changes.set<"name">("new");
@@ -1516,8 +1457,7 @@ TEST(Ruvia, db_repository_rejects_unbounded_writes_and_missing_primary_key) {
 }
 
 TEST(Ruvia, db_repository_rejects_writes_that_only_target_computed_columns) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<computed_entity_type>();
         computed_entity_type changes;
         changes.set<"name_length">(3);
@@ -1544,25 +1484,15 @@ TEST(Ruvia, db_repository_rejects_writes_that_only_target_computed_columns) {
 RUVIA_DB_ENTITY(key_only_type, "keys", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>);
 
 TEST(Ruvia, db_repository_conditional_upsert_owns_options_and_releases_cold_storage) {
-    const std::array drivers{
-#ifdef RUVIA_ENABLE_POSTGRESQL
-        db_driver::postgresql,
-#endif
-#ifdef RUVIA_ENABLE_MARIADB
-        db_driver::mariadb,
-#endif
-    };
-    for (const auto driver : drivers) {
-        repository_runtime runtime;
-        const db_config config{.driver_ = driver};
-        test::with_connected_db_client(runtime.attachment_, config, [&](db_client& client) -> task<void> {
+    for (const auto driver : test::database_drivers) {
+        test::with_connected_db_client(driver, [&](db_client& client) -> task<void> {
             auto repository = client.executor().repository<entity_type>();
             entity_type input;
             input.set<"id">(1);
             input.set<"name">(std::string(400, 'n'));
             const borrowed_text conflict_paths[]{"id"};
             for (int i = 0; i < 12; ++i) {
-                if (config.driver_ == db_driver::postgresql) {
+                if (driver == db_driver::postgresql) {
                     {
                         const auto operation = repository.upsert(input, {.conflict_target_ = conflict_paths, .index_predicate_ = entity_type::column<"name">().is_not_null(), .skip_update_if_no_values_changed_ = true});
                     }
@@ -1580,12 +1510,12 @@ TEST(Ruvia, db_repository_conditional_upsert_owns_options_and_releases_cold_stor
             key.set<"id">(1);
             {
                 db_conflict_options options;
-                if (config.driver_ == db_driver::postgresql) {
+                if (driver == db_driver::postgresql) {
                     options.conflict_target_ = conflict_paths;
                 } else {
                     options.any_unique_key_ = true;
                 }
-                if (config.driver_ == db_driver::postgresql) {
+                if (driver == db_driver::postgresql) {
                     const auto operation = keys.upsert(key, options);
                 } else {
                     EXPECT_TRUE(testing::throws_on([&] {
@@ -1599,16 +1529,15 @@ TEST(Ruvia, db_repository_conditional_upsert_owns_options_and_releases_cold_stor
 }
 
 TEST(Ruvia, db_repository_builder_orders_entity_fields_and_owns_predicates) {
-    repository_runtime runtime;
-    const auto config = database_config();
-    test::with_connected_db_client(runtime.attachment_, config, [&](db_client& client) -> task<void> {
+    const auto driver = test::database_drivers.front();
+    test::with_connected_db_client(driver, [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         auto builder = repository.query_builder("i");
         builder.where(entity_type::column<"id">() >= 1).and_where(entity_type::column<"name">().is_not_null()).or_where(entity_type::column<"id">() == 2).order_by(entity_type::column<"name">().desc(db_nulls_order::last)).add_order_by(entity_type::column<"id">().asc(db_nulls_order::first)).offset(2).limit(3);
         builder.cache({.id_ = "builder-page", .duration_ = std::chrono::seconds(5)});
         const auto statement = builder.compile();
         const auto sql = statement.sql();
-        if (config.driver_ == db_driver::postgresql) {
+        if (driver == db_driver::postgresql) {
             EXPECT_TRUE(sql.find("ORDER BY \"i\".\"name\" DESC NULLS LAST, \"i\".\"id\" ASC NULLS FIRST") != std::string_view::npos);
         } else {
             EXPECT_TRUE(sql.find("ORDER BY") != std::string_view::npos);
@@ -1617,14 +1546,14 @@ TEST(Ruvia, db_repository_builder_orders_entity_fields_and_owns_predicates) {
         EXPECT_EQ(statement.params().size(), std::size_t{4});
 
         auto locked = repository.query_builder("i");
-        if (config.driver_ == db_driver::postgresql) {
+        if (driver == db_driver::postgresql) {
             const borrowed_text lock_tables[]{"i"};
             pg_query_builder(locked).lock({.mode_ = pg_row_lock::share, .nowait_ = true, .tables_ = lock_tables});
         } else {
             locked.lock({.mode_ = db_row_lock::share, .nowait_ = true});
         }
         const auto lock_statement = locked.compile();
-        if (config.driver_ == db_driver::postgresql) {
+        if (driver == db_driver::postgresql) {
             EXPECT_TRUE(lock_statement.sql().find("FOR SHARE OF \"i\" NOWAIT") != std::string_view::npos);
         } else {
             EXPECT_TRUE(lock_statement.sql().find("LOCK IN SHARE MODE") != std::string_view::npos);
@@ -1648,8 +1577,7 @@ TEST(Ruvia, db_repository_builder_orders_entity_fields_and_owns_predicates) {
 }
 
 TEST(Ruvia, db_repository_write_inputs_cover_default_sparse_nullable_and_composite_keys) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
 
         // A single entity with no explicit values uses DEFAULT VALUES. Bulk
@@ -1696,8 +1624,7 @@ TEST(Ruvia, db_repository_write_inputs_cover_default_sparse_nullable_and_composi
 }
 
 TEST(Ruvia, db_repository_insert_batches_merge_columns_without_reinterpreting_rows) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         std::array<entity_type, 2> entities;
         entities[0].set<"id">(17);
@@ -1724,7 +1651,7 @@ TEST(Ruvia, db_repository_insert_batches_merge_columns_without_reinterpreting_ro
             EXPECT_EQ(bound.params().size(), std::size_t{2});
         }
         const borrowed_text keys[]{"id"};
-        const auto driver = database_config().driver_;
+        const auto driver = test::database_drivers.front();
         reversed.on_conflict(driver == db_driver::postgresql ? db_conflict_options{.conflict_target_ = keys} : db_conflict_options{.any_unique_key_ = true});
         const auto upsert = reversed.compile();
         EXPECT_TRUE(upsert.sql().find(driver == db_driver::postgresql ? "\"name\" = excluded.\"name\"" : "`name` = VALUES(`name`)") != std::string_view::npos);
@@ -1743,8 +1670,7 @@ TEST(Ruvia, db_repository_insert_batches_merge_columns_without_reinterpreting_ro
 }
 
 TEST(Ruvia, db_repository_numeric_arrays_preserve_floating_precision_and_range) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<numeric_array_entity>();
         for (const auto input : {std::nextafter(1.0L, 2.0L), std::numeric_limits<long double>::max(), std::numeric_limits<long double>::lowest()}) {
             numeric_array_entity entity;
@@ -1771,8 +1697,7 @@ TEST(Ruvia, db_repository_numeric_arrays_preserve_floating_precision_and_range) 
 }
 
 TEST(Ruvia, db_repository_nonfinite_array_elements_preserve_prior_insert_rows) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<numeric_array_entity>();
         numeric_array_entity entity;
         entity.set<"samples">(std::vector<long double>({2.0L}));
@@ -1789,8 +1714,7 @@ TEST(Ruvia, db_repository_nonfinite_array_elements_preserve_prior_insert_rows) {
 }
 
 TEST(Ruvia, db_repository_insert_defaults_and_rejected_batches_preserve_existing_rows) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         std::array<entity_type, 3> entities;
         entities[1].set<"name">("explicit");
@@ -1830,8 +1754,7 @@ TEST(Ruvia, db_repository_insert_defaults_and_rejected_batches_preserve_existing
 }
 
 TEST(Ruvia, db_repository_insert_sources_cannot_replace_or_append_value_rows) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<entity_type>();
         entity_type entity;
         entity.set<"name">("retained");
@@ -1870,7 +1793,7 @@ TEST(Ruvia, db_repository_insert_sources_cannot_replace_or_append_value_rows) {
             EXPECT_EQ(selected_after.sql(), selected_before.sql());
         }
         const borrowed_text keys[]{"id"};
-        const auto driver = database_config().driver_;
+        const auto driver = test::database_drivers.front();
         values.on_conflict(driver == db_driver::postgresql ? db_conflict_options{.conflict_target_ = keys} : db_conflict_options{.any_unique_key_ = true});
         const auto upsert = values.compile();
         EXPECT_TRUE(upsert.sql().find(driver == db_driver::postgresql ? "\"name\" = excluded.\"name\"" : "`name` = VALUES(`name`)") != std::string_view::npos);
@@ -1879,8 +1802,7 @@ TEST(Ruvia, db_repository_insert_sources_cannot_replace_or_append_value_rows) {
 }
 
 TEST(Ruvia, db_repository_batch_set_rejects_invalid_suffix_without_publishing_prefix) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, database_config(), [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(test::database_drivers.front(), [&](db_client& client) -> task<void> {
         auto repository = client.executor().repository<computed_entity_type>();
         auto update = repository.update_builder("i");
         update.set(computed_entity_type::column<"name">().set("original")).where(computed_entity_type::column<"id">() == 7);
@@ -1925,17 +1847,8 @@ TEST(Ruvia, db_repository_batch_set_rejects_invalid_suffix_without_publishing_pr
 }
 
 TEST(Ruvia, db_repository_upsert_option_families_validate_paths_and_driver_rules) {
-    const std::array drivers{
-#ifdef RUVIA_ENABLE_POSTGRESQL
-        db_driver::postgresql,
-#endif
-#ifdef RUVIA_ENABLE_MARIADB
-        db_driver::mariadb,
-#endif
-    };
-    for (const auto driver : drivers) {
-        repository_runtime runtime;
-        test::with_connected_db_client(runtime.attachment_, db_config{.driver_ = driver}, [&](db_client& client) -> task<void> {
+    for (const auto driver : test::database_drivers) {
+        test::with_connected_db_client(driver, [&](db_client& client) -> task<void> {
             auto repository = client.executor().repository<entity_type>();
             entity_type input;
             input.set<"id">(1);
@@ -1990,17 +1903,8 @@ TEST(Ruvia, db_repository_upsert_option_families_validate_paths_and_driver_rules
 }
 
 TEST(Ruvia, db_repository_save_compiles_returning_on_every_driver_but_update_returning_only_on_postgresql) {
-    const std::array drivers{
-#ifdef RUVIA_ENABLE_POSTGRESQL
-        db_driver::postgresql,
-#endif
-#ifdef RUVIA_ENABLE_MARIADB
-        db_driver::mariadb,
-#endif
-    };
-    for (const auto driver : drivers) {
-        repository_runtime runtime;
-        test::with_connected_db_client(runtime.attachment_, db_config{.driver_ = driver}, [&](db_client& client) -> task<void> {
+    for (const auto driver : test::database_drivers) {
+        test::with_connected_db_client(driver, [&](db_client& client) -> task<void> {
             auto repository = client.executor().repository<entity_type>();
             entity_type input;
             input.set<"id">(1);
@@ -2042,8 +1946,7 @@ RUVIA_DB_ENTITY(user_role_entity, "user_roles", db_column<"user_id", std::int64_
 RUVIA_DB_ENTITY(trigger_populated_entity, "devices", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"name", std::string, db_column_options{.nullable_ = true}>, db_column<"revision", std::int64_t>, db_column<"protocol_address", std::string, db_column_options{.read_only_ = true}>, db_column<"updated_at", std::string>);
 
 TEST(Ruvia, db_repository_builders_support_typed_joins_assignments_upserts_delete_using_and_read_only_columns) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto roles = client.executor().repository<role_entity>();
         auto query = roles.query_builder("r");
         query.join<user_role_entity>(db_join_type::inner, "ur", user_role_entity::column<"role_id">() == role_entity::column<"id">()).where(user_role_entity::column<"user_id">("ur") == 42).order_by(role_entity::column<"id">()).add_order_by(user_role_entity::column<"role_id">("ur"), order_direction::desc);
@@ -2138,8 +2041,7 @@ TEST(Ruvia, db_repository_builders_support_typed_joins_assignments_upserts_delet
 RUVIA_DB_ENTITY(soft_entity, "articles", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"title", std::string>, db_column<"views", std::int64_t>, db_column<"revision", std::int64_t, db_column_options{.version_ = true}>, db_column<"updated_at", std::string, db_column_options{.update_date_ = true}>, db_column<"deleted_at", std::string, db_column_options{.delete_date_ = true}>);
 
 TEST(Ruvia, db_repository_typeorm_style_api_covers_soft_delete_save_aggregates_joins_and_raw_queries) {
-    repository_runtime runtime;
-    test::with_connected_db_client(runtime.attachment_, {.driver_ = db_driver::postgresql}, [&](db_client& client) -> task<void> {
+    test::with_connected_db_client(db_driver::postgresql, [&](db_client& client) -> task<void> {
         auto repo = client.executor().repository<soft_entity>();
 
         auto active_qb = repo.query_builder("a");
@@ -2288,10 +2190,7 @@ static_assert(accepts_direct_query<db_transaction_operations>);
 TEST(Ruvia, db_postgresql_declares_float8_for_doubles_and_leaves_other_parameters_untyped) {
     using namespace ruvia;
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("raw")})}, {.rows_ = std::vector<std::string>({std::string("compiled")})}}));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto executor = connected.executor();
         // An integral double must still reach the server as float8.
         const std::array<db_value, 4> params{db_value{5}, db_value{5.0}, db_value{true}, db_value{"text"}};
@@ -2323,10 +2222,7 @@ TEST(Ruvia, db_postgresql_owns_lazy_query_inputs_and_preserves_text_parameter_va
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("first")})}, {.rows_ = std::vector<std::string>({std::string("second")})}}));
-    decltype(auto) io = test::new_test_io_context();
-    auto attachment = event_loop_attachment(io);
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {}, [&](db_client& connected) -> task<void> {
         auto executor = connected.executor();
         auto operation = [&] {
             const std::array<char, 4> unterminated{'a', 'b', 'c', '!'};
@@ -2411,10 +2307,7 @@ TEST(Ruvia, db_repository_decodes_postgresql_array_bounds_in_element_order) {
     }
     replies.push_back({.column_ = "values", .type_ = 1007, .rows_ = {"{21,22}"}});
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<array_entity>();
         for (const auto& value : valid) {
             bool decoded = false;
@@ -2454,10 +2347,7 @@ TEST(Ruvia, db_repository_bounds_declared_postgresql_array_length_by_arrived_tex
     replies.push_back({.column_ = "values", .type_ = 1007, .rows_ = {"[0:2147483646]={7}"}});
     replies.push_back({.column_ = "values", .type_ = 1007, .rows_ = {"{21,22}"}});
     test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::idle, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<array_entity>();
         bool rejected = false;
         try {
@@ -2487,10 +2377,7 @@ TEST(Ruvia, db_repository_write_paths_stamp_version_and_update_date) {
     using peer_type = test::backend_startup_peer;
     std::vector<peer_type::postgres_reply> replies(6, peer_type::postgres_reply{.column_ = std::string(""), .command_ = std::string("UPDATE 1")});
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<versioned_entity>();
         const auto row = versioned_entity::column<"id">() == 1;
         (void)co_await repository.restore(row);
@@ -2533,10 +2420,7 @@ TEST(Ruvia, db_repository_rejects_repeated_mapped_result_columns_without_wildcar
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
     peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.columns_ = std::vector<std::string>({std::string("id"), std::string("name"), std::string("name")}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({std::string("1"), std::string("first"), std::string("second")})})}, {.columns_ = std::vector<std::string>({std::string("name"), std::string("id")}), .values_ = std::vector<std::vector<std::string>>({std::vector<std::string>({std::string("third"), std::string("3")})})}}));
-    decltype(auto) context = test::new_test_io_context();
-    auto attachment = event_loop_attachment(context, {.queue_capacity_ = 8});
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         auto repository = connected.executor().repository<named_entity>();
         bool ambiguous = false;
         try {
@@ -2685,10 +2569,7 @@ TEST(Ruvia, db_repository_single_template_param_works_across_executor_and_transa
             {.rows_ = std::vector<std::string>({std::string("from-tx-options")}), .status_ = 'T'},
             {.column_ = std::string(""), .command_ = std::string("COMMIT")},
         }));
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
-    ruvia::db_client client(attachment.loop(), peer.config());
-    ruvia::test::drive_backend_client(attachment, client, [&](ruvia::db_client& connected) -> ruvia::task<void> {
+    ruvia::test::run_db_client(peer.config(), {}, [&](ruvia::db_client& connected) -> ruvia::task<void> {
         const auto executor = connected.executor();
         EXPECT_EQ(co_await db_repository_runner_test::run_shared_repository_query(executor.repository<db_repository_test::entity_type>(), 1), "from-executor");
 
@@ -2813,10 +2694,7 @@ TEST(Ruvia, db_repository_relation_decoder_deduplicates_binary_single_pk_rows) {
     auto config = peer.config();
     config.driver_ = db_driver::mariadb;
     config.username_ = "test";
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), config);
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(config, {}, [&](db_client& connected) -> task<void> {
         const auto repo = connected.executor().repository<db_repository_test::parent>();
         auto builder = repo.query_builder();
         builder.left_join_and_select("children", "c").where(db_repository_test::parent::column<"id">() >= std::int64_t{0});
@@ -2875,10 +2753,7 @@ TEST(Ruvia, db_repository_short_circuit_update_rejects_finished_transaction_and_
             count_row('T'),
             {.column_ = "", .command_ = "COMMIT"},
         });
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {}, [&](db_client& connected) -> task<void> {
         const auto one_shot = connected.executor().with_statement_policy(db_statement_policy::unnamed_one_shot);
         for (int i = 0; i < 3; ++i) {
             const auto [rows, total] = co_await one_shot.repository<db_repository_test::entity_type>().find_and_count();
@@ -2952,10 +2827,7 @@ TEST(Ruvia, db_repository_templated_relation_find_first_find_and_count_and_trunc
             // truncate()
             {.column_ = "", .command_ = "TRUNCATE TABLE"},
         });
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client client(attachment.loop(), peer.config());
-    test::drive_backend_client(attachment, client, [](db_client& connected) -> task<void> {
+    test::run_db_client(peer.config(), {}, [](db_client& connected) -> task<void> {
         const auto repo = connected.executor().repository<db_repository_test::parent>();
         const auto first = co_await repo.find_first<"children">();
         EXPECT_TRUE(first.has_value());
