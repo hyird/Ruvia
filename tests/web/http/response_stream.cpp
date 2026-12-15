@@ -264,14 +264,24 @@ class stream_lane_routes final {
         co_await writer.finish();
     }
 
-    // stream_text() fills Content-Type and X-Content-Type-Options only when absent.
+    // The second head replaces a field, pairs one list occurrence and
+    // contributes a new one. Its input is gone before the first write.
     ruvia::task<void> typed_head(ruvia::context& context_value) {
-        (void)context_value.stream({.status_ = ruvia::http_status::created});
-        const std::array headers{
-            ruvia::http_header_view{"Content-Type", "text/csv"},
-            ruvia::http_header_view{"X-Content-Type-Options", "nosniff"},
+        const std::array initial{
+            ruvia::http_header_view{"X-Tag", "first"},
+            ruvia::http_header_view{"Content-Type", "application/json"},
         };
-        auto& writer = context_value.stream_text({.headers_ = headers});
+        auto& writer = context_value.stream({.status_ = ruvia::http_status::created, .headers_ = initial});
+        {
+            const std::string extra = "second occurrence from the temporary head";
+            const std::array headers{
+                ruvia::http_header_view{"Content-Type", "text/csv"},
+                ruvia::http_header_view{"X-Content-Type-Options", "nosniff"},
+                ruvia::http_header_view{"x-tag", "first"},
+                ruvia::http_header_view{"X-Tag", extra},
+            };
+            (void)context_value.stream_text({.headers_ = headers});
+        }
         if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
         }
@@ -703,6 +713,10 @@ TEST(Ruvia, stream_text_keeps_an_application_content_type) {
     const auto nosniff = head.find("X-Content-Type-Options: nosniff\r\n");
     EXPECT_NE(nosniff, std::string_view::npos);
     EXPECT_EQ(head.find("X-Content-Type-Options", nosniff + 1), std::string_view::npos);
+    const auto first = head.find("X-Tag: first\r\n");
+    ASSERT_NE(first, std::string_view::npos);
+    EXPECT_EQ(head.find("x-tag: first\r\n"), std::string_view::npos);
+    EXPECT_NE(head.find("X-Tag: second occurrence from the temporary head\r\n", first + 1), std::string_view::npos);
 }
 
 TEST(Ruvia, stream_sse_rejects_a_content_type_and_keeps_an_application_cache_control) {

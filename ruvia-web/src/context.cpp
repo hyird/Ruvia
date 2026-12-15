@@ -93,7 +93,7 @@ void validate_error_response_options(const response_options& extra) {
     }
 }
 
-[[nodiscard]] task<detail::error_handler_outcome> make_error_response_outcome_owned(context& context_value, http_error_value owned_info, http_response extra_headers) {
+[[nodiscard]] task<detail::error_handler_outcome> make_error_response_outcome_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers = {}) {
     detail::error_handler_outcome outcome;
     const auto* routes = detail::context_access::services(context_value).routes();
     const auto handler = routes == nullptr ? detail::http_error_handler_ref{nullptr} : routes->error_handler_for(context_value.request().path());
@@ -103,8 +103,8 @@ void validate_error_response_options(const response_options& extra) {
         outcome.response_ = detail::make_default_error_response(owned_info.view());
     }
     if (!outcome.handler_failed_) {
-        if (!extra_headers.headers().empty()) {
-            outcome.response_.transfer_headers_from(extra_headers, http_response_header_transfer::apply);
+        if (!extra_headers.empty()) {
+            detail::http_response_header_batch_access::apply_owned(outcome.response_, std::move(extra_headers));
         }
         if (!owned_info.accepted_codings().empty() && !outcome.response_.header("Accept-Encoding")) {
             outcome.response_.header("Accept-Encoding", owned_info.accepted_codings());
@@ -113,19 +113,20 @@ void validate_error_response_options(const response_options& extra) {
     co_return outcome;
 }
 
-[[nodiscard]] task<http_response> make_error_response_owned(context& context_value, http_error_value owned_info, http_response extra_headers) {
-    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
+[[nodiscard]] task<http_response> make_error_response_owned(context& context_value, http_error_value owned_info) {
+    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info));
     co_return std::move(outcome.response_);
 }
 
-[[nodiscard]] task<bool> respond_error_owned_outcome(context& context_value, http_error_value owned_info, http_response extra_headers) {
-    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
+[[nodiscard]] task<bool> respond_error_owned_outcome(context& context_value, http_error_value owned_info) {
+    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info));
     context_value.respond(std::move(outcome.response_));
     co_return !outcome.handler_failed_;
 }
 
-[[nodiscard]] task<void> respond_error_owned(context& context_value, http_error_value owned_info, http_response extra_headers) {
-    (void)co_await respond_error_owned_outcome(context_value, std::move(owned_info), std::move(extra_headers));
+[[nodiscard]] task<void> respond_error_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers) {
+    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
+    context_value.respond(std::move(outcome.response_));
 }
 
 }  // namespace
@@ -369,7 +370,7 @@ task<void> request_exchange<host_type>::respond_error(http_error_view info, resp
     if (context_value.committed()) {
         throw std::logic_error("response is already committed");
     }
-    return static_cast<host_type&>(*this).operation_scope_.attach(respond_error_owned(context_value, info.to_owned(), detail::make_response(extra)));
+    return static_cast<host_type&>(*this).operation_scope_.attach(respond_error_owned(context_value, info.to_owned(), detail::make_response(extra).take_headers()));
 }
 
 template <typename host_type>
@@ -378,7 +379,7 @@ task<void> request_exchange<host_type>::respond_error(http_status_code status, r
 }
 
 task<http_response> detail::context_access::make_error_response(context& context_value, http_error_view info) {
-    return make_error_response_owned(context_value, info.to_owned(), http_response{});
+    return make_error_response_owned(context_value, info.to_owned());
 }
 
 task<void> detail::context_access::respond_error(context& context_value, http_error_view info, response_options extra) {
@@ -389,7 +390,7 @@ task<bool> detail::context_access::respond_error_outcome(context& context_value,
     if (context_value.committed()) {
         throw std::logic_error("response is already committed");
     }
-    return context_value.operation_scope_.attach(respond_error_owned_outcome(context_value, info.to_owned(), http_response{}));
+    return context_value.operation_scope_.attach(respond_error_owned_outcome(context_value, info.to_owned()));
 }
 
 task<http_response> context::invoke_not_found() & {
@@ -432,11 +433,7 @@ void context::stage_stream_head(const response_stream_writer& writer, const resp
     auto candidate = detail::make_response(head);
     auto& staged = stream_head();
     if (!candidate.headers().empty()) {
-        if (staged.headers().empty()) {
-            staged.commit_headers(std::move(candidate).take_headers());
-        } else {
-            staged.transfer_headers_from(candidate, http_response_header_transfer::apply);
-        }
+        detail::http_response_header_batch_access::apply_owned(staged, std::move(candidate).take_headers());
     }
     if (head.status_) {
         staged.status(*head.status_);

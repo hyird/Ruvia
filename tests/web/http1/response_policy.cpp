@@ -175,7 +175,15 @@ class response_policy_routes final {
             // 已暂存但未提交的流头不进入错误响应。
             const std::array headers{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
             static_cast<void>(context_value.stream({.headers_ = headers}));
-            co_await context_value.respond_error({.status_ = ruvia::http_status::conflict});
+            auto error = [&context_value] {
+                const std::string value = "owned before the error task starts";
+                const std::array extra{
+                    ruvia::http_header_view{"X-Error", value},
+                    ruvia::http_header_view{"X-Reason", "conflict"},
+                };
+                return context_value.respond_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
+            }();
+            co_await std::move(error);
             co_return;
         }
         if (co_await context_value.stream().commit() == ruvia::stream_commit_result::completed) {
@@ -438,9 +446,13 @@ TEST(Ruvia, http1_security_policy_covers_stream_head_and_precommit_error) {
     ruvia::test::http_server_fixture server(cors_server());
     for (const auto request : {"GET /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HEAD /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /policy-secure-stream?fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}) {
         const auto output = response_policy_tests::exchange(server.endpoint(), request);
-        EXPECT_TRUE(output.has_value());
-        EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).find("X-Frame-Options: DENY\r\n") != std::string::npos);
-        EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).find("Content-Range:") == std::string::npos);
+        ASSERT_TRUE(output.has_value());
+        EXPECT_NE(output->find("X-Frame-Options: DENY\r\n"), std::string::npos);
+        EXPECT_EQ(output->find("Content-Range:"), std::string::npos);
+        if (std::string_view(request).find("?fail") != std::string_view::npos) {
+            EXPECT_NE(output->find("X-Error: owned before the error task starts\r\n"), std::string::npos);
+            EXPECT_NE(output->find("X-Reason: conflict\r\n"), std::string::npos);
+        }
     }
     server.finish();
 }

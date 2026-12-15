@@ -1383,6 +1383,33 @@ TEST(Ruvia, response_header_transfer_pairs_occurrences_across_cookie_removal_and
     EXPECT_EQ(destination.header("X-Tag"), "single");
 }
 
+TEST(Ruvia, response_header_transfer_matches_extensions_against_original_occurrences_only) {
+    using enum ruvia::http_response_header_mode;
+    for (const auto count : {32U, 300U}) {
+        ruvia::http_response_headers destination;
+        destination.header("X-Tag", "old");
+        ruvia::http_response_headers source;
+        for (std::size_t i = 0; i < count; ++i) {
+            destination.header("X-Key-" + std::to_string(i), "old");
+            source.header("x-key-" + std::to_string(count - 1 - i), std::to_string(i));
+        }
+        destination.header("x-tag", "obsolete", append);
+        source.header("x-tag", "single");
+        source.header("X-New", "same", append);
+        source.header("x-new", "same", append);
+        destination.transfer_from(source, ruvia::http_response_header_transfer::apply);
+        ASSERT_EQ(destination.size(), count + 3U);
+        EXPECT_EQ(destination.begin()->value(), "single");
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& field = destination.begin()[i + 1];
+            EXPECT_EQ(field.name(), "x-key-" + std::to_string(i));
+            EXPECT_EQ(field.value(), std::to_string(count - 1 - i));
+        }
+        EXPECT_EQ(destination.begin()[count + 1].name(), "X-New");
+        EXPECT_EQ(destination.begin()[count + 2].name(), "x-new");
+    }
+}
+
 TEST(Ruvia, response_header_transfer_replaces_only_matching_cookie_scopes_in_place) {
     const auto append = ruvia::http_response_header_mode::append;
     for (const auto mode : {ruvia::http_response_header_transfer::merge, ruvia::http_response_header_transfer::apply}) {

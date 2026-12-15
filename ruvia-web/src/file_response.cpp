@@ -20,6 +20,7 @@
 #include "context_access.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
+#include "response_header_batch.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
@@ -438,10 +439,10 @@ void add_file_headers(http_response& response, const file_response_source& sourc
 
 // `head` carries the caller's response_options; its fields apply over the file
 // fields, and `status_code` is the status the plan settled.
-void apply_file_response_state(const http_response& head, const file_response_source& source_value, http_response& response, http_status_code status_code) {
+void apply_file_response_state(http_response&& head, const file_response_source& source_value, http_response& response, http_status_code status_code) {
     response.status(status_code);
     if (!head.headers().empty()) {
-        response.transfer_headers_from(head, http_response_header_transfer::apply);
+        detail::http_response_header_batch_access::apply_owned(response, std::move(head).take_headers());
     }
     // Declare the negotiation dimension after context response metadata is
     // applied. A caller-provided Vary value must be merged, not allowed to
@@ -453,27 +454,27 @@ void apply_file_response_state(const http_response& head, const file_response_so
     }
 }
 
-[[nodiscard]] http_response make_not_modified_response(const http_response& head, const file_response_source& source_value, const file_validators& validators, http_status_code status_code) {
+[[nodiscard]] http_response make_not_modified_response(http_response&& head, const file_response_source& source_value, const file_validators& validators, http_status_code status_code) {
     http_response response;
     add_file_headers(response, source_value, validators, file_header_set::not_modified);
-    apply_file_response_state(head, source_value, response, status_code);
+    apply_file_response_state(std::move(head), source_value, response, status_code);
     return response;
 }
 
-[[nodiscard]] http_response make_full_file_response(const http_response& head, const file_response_source& source_value, file_response_body_source& body, const file_validators& validators, http_status_code status_code) {
+[[nodiscard]] http_response make_full_file_response(http_response&& head, const file_response_source& source_value, file_response_body_source& body, const file_validators& validators, http_status_code status_code) {
     http_response response;
     add_file_headers(response, source_value, validators);
     body.set_full_body(response, source_value.size_);
-    apply_file_response_state(head, source_value, response, status_code);
+    apply_file_response_state(std::move(head), source_value, response, status_code);
     return response;
 }
 
-[[nodiscard]] http_response make_multipart_response(const http_response& head, const file_response_source& source_value, file_response_body_source& body, const file_validators& validators, const http_byte_range_set& ranges, file_header_set header_set) {
+[[nodiscard]] http_response make_multipart_response(http_response&& head, const file_response_source& source_value, file_response_body_source& body, const file_validators& validators, const http_byte_range_set& ranges, file_header_set header_set) {
     std::array<char, secure_token_size> boundary_token;
     const auto token = generate_secure_token(boundary_token);
     http_response response;
     add_file_headers(response, source_value, validators, header_set, false);
-    apply_file_response_state(head, source_value, response, http_status::partial_content);
+    apply_file_response_state(std::move(head), source_value, response, http_status::partial_content);
     const auto media_type = response.header("Content-Type");
     const auto selected_media_type = media_type.value_or(source_value.content_type_);
     auto multipart_plan = make_http_multipart_byte_range_plan(ranges, source_value.size_, selected_media_type, token);
@@ -490,34 +491,34 @@ void apply_file_response_state(const http_response& head, const file_response_so
 
 // Builds the response `planned` selected. An indexed file behind a response
 // that sends none of its bytes was already checked by its open.
-[[nodiscard]] tl::expected<http_response, http_error_view> make_file_response(const http_response& head, const file_response_source& source_value, file_response_body_source& body, const file_response_plan& planned) {
+[[nodiscard]] tl::expected<http_response, http_error_view> make_file_response(http_response&& head, const file_response_source& source_value, file_response_body_source& body, const file_response_plan& planned) {
     const auto& validators = planned.validators();
     const auto& plan = planned.representation();
     if (plan.precondition_failed()) {
         return tl::unexpected(http_error_view{.status_ = plan.status(), .code_ = "precondition_failed", .message_ = "file precondition failed"});
     }
     if (plan.not_modified()) {
-        return make_not_modified_response(head, source_value, validators, plan.status());
+        return make_not_modified_response(std::move(head), source_value, validators, plan.status());
     }
     if (plan.range_unsatisfiable()) {
         http_response response;
         add_file_headers(response, source_value, validators, file_header_set::range_unsatisfied);
-        apply_file_response_state(head, source_value, response, plan.status());
+        apply_file_response_state(std::move(head), source_value, response, plan.status());
         response.content_range_unsatisfied(source_value.size_);
         return response;
     }
     if (const auto* ranges = plan.multipart_ranges()) {
-        return make_multipart_response(head, source_value, body, validators, *ranges, partial_file_header_set(plan));
+        return make_multipart_response(std::move(head), source_value, body, validators, *ranges, partial_file_header_set(plan));
     }
     if (const auto* range = plan.partial()) {
         http_response response;
         add_file_headers(response, source_value, validators, partial_file_header_set(plan));
         body.set_body(response, source_value.size_, range->offset_, range->length_);
-        apply_file_response_state(head, source_value, response, plan.status());
+        apply_file_response_state(std::move(head), source_value, response, plan.status());
         response.content_range(http_content_range_spec{.offset_ = range->offset_, .length_ = range->length_, .total_ = source_value.size_});
         return response;
     }
-    return make_full_file_response(head, source_value, body, validators, plan.status());
+    return make_full_file_response(std::move(head), source_value, body, validators, plan.status());
 }
 
 [[nodiscard]] constexpr http_error_view file_not_found_error() noexcept {
@@ -563,7 +564,7 @@ void apply_file_response_state(const http_response& head, const file_response_so
     };
     const file_response_plan planned(context_value, source_value, head);
     auto body = file_response_body_source::file(file_response_path(std::move(opened->path_), snapshot.identity_, std::move(opened->file_.descriptor_)));
-    auto built = make_file_response(head, source_value, body, planned);
+    auto built = make_file_response(std::move(head), source_value, body, planned);
     if (!built) {
         auto recovery = detail::context_access::make_error_response(context_value, built.error());
         co_return co_await std::move(recovery);
@@ -666,7 +667,7 @@ private:
         co_return co_await std::move(recovery);
     }
     auto body = file_response_body_source::file(std::move(**open_result));
-    auto built = make_file_response(head, source_value, body, planned);
+    auto built = make_file_response(std::move(head), source_value, body, planned);
     if (!built) {
         auto recovery = detail::context_access::make_error_response(context_value, built.error());
         co_return co_await std::move(recovery);
@@ -735,7 +736,7 @@ task<http_response> detail::context_access::static_file_resolved(context& contex
         const auto source_value = make_static_file_source(*served, static_root_access::config(root), content_type_value.empty() ? base_entry.content_type_ : content_type_value);
         const file_response_plan planned(context_value, source_value, head);
         auto body = file_response_body_source::bytes_value(resident_bytes);
-        auto built = make_file_response(head, source_value, body, planned);
+        auto built = make_file_response(std::move(head), source_value, body, planned);
         if (!built) {
             return make_error_response(context_value, built.error());
         }

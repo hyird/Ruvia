@@ -785,18 +785,52 @@ public:
         }
     };
 
-    // The first slot survives a replacement with the same case-folded key.
-    // Only extension names need hashing; small batches use a linear scan.
-    class batch_index final {
+    // Indices refer to the first occurrence. A replacement may change the
+    // spelling of the key, but not its ASCII-folded identity.
+    class extension_index final {
     public:
-        batch_index(source_range original, std::size_t limit) :
-            original_(original),
-            capacity_(limit <= inline_capacity ? 0 : std::bit_ceil(limit * 2)) {
+        explicit extension_index(std::size_t limit) :
+            capacity_(std::bit_ceil(limit * 2)) {
             static_assert(max_http_header_fields <= (std::numeric_limits<std::uint16_t>::max)());
             if (capacity_ <= local_.size()) {
                 std::fill_n(local_.begin(), capacity_, std::uint16_t{0});
             } else {
                 overflow_ = std::make_unique<std::size_t[]>(capacity_);
+            }
+        }
+
+        template <typename name_at_type>
+        [[nodiscard]] std::optional<std::size_t> find_or_record(std::string_view name, name_at_type name_at, std::optional<std::size_t> insert_at = std::nullopt) noexcept {
+            const auto hash = detail::http_ascii_case_insensitive_hash(name);
+            const auto probe = [&]<typename index_type>(index_type* names) -> std::optional<std::size_t> {
+                auto slot = static_cast<std::size_t>(hash) & (capacity_ - 1);
+                while (names[slot] != 0) {
+                    const auto index = static_cast<std::size_t>(names[slot]) - 1;
+                    if (http_ascii_equals_ignore_case(name_at(index), name)) {
+                        return index;
+                    }
+                    slot = (slot + 1) & (capacity_ - 1);
+                }
+                if (insert_at) {
+                    names[slot] = static_cast<index_type>(*insert_at + 1);
+                }
+                return std::nullopt;
+            };
+            return overflow_ ? probe(overflow_.get()) : probe(local_.data());
+        }
+
+    private:
+        std::size_t capacity_;
+        std::array<std::uint16_t, 2 * max_http_header_fields> local_;
+        std::unique_ptr<std::size_t[]> overflow_;
+    };
+
+    class batch_index final {
+    public:
+        batch_index(source_range original, std::size_t limit) :
+            original_(original) {
+            if (limit > inline_capacity) {
+                extensions_.emplace(limit);
             }
         }
 
@@ -810,37 +844,25 @@ public:
                 }
                 return index;
             }
-            if (capacity_ == 0) {
-                for (std::size_t i = 0; i < slots.size(); ++i) {
-                    if (slots[i].bit_ == 0 && http_ascii_equals_ignore_case(slots[i].text(original_, i).name(), name)) {
-                        return i;
-                    }
-                }
-                return slots.size();
-            }
-            const auto hash = detail::http_ascii_case_insensitive_hash(name);
-            const auto insert = [&]<typename index_type>(index_type* names) {
-                auto slot = static_cast<std::size_t>(hash) & (capacity_ - 1);
-                while (names[slot] != 0) {
-                    const auto index = static_cast<std::size_t>(names[slot]) - 1;
-                    if (http_ascii_equals_ignore_case(slots[index].text(original_, index).name(), name)) {
-                        return index;
-                    }
-                    slot = (slot + 1) & (capacity_ - 1);
-                }
-                names[slot] = static_cast<index_type>(slots.size() + 1);
-                return slots.size();
+            const auto name_at = [&](std::size_t i) noexcept {
+                return slots[i].text(original_, i).name();
             };
-            return overflow_ ? insert(overflow_.get()) : insert(local_.data());
+            if (extensions_) {
+                return extensions_->find_or_record(name, name_at, slots.size()).value_or(slots.size());
+            }
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].bit_ == 0 && http_ascii_equals_ignore_case(name_at(i), name)) {
+                    return i;
+                }
+            }
+            return slots.size();
         }
 
     private:
         source_range original_;
-        std::size_t capacity_;
         std::uint32_t seen_{0};
         std::array<std::size_t, std::bit_width(detail::response_header_proxy_connection)> known_;
-        std::array<std::uint16_t, 2 * max_http_header_fields> local_;
-        std::unique_ptr<std::size_t[]> overflow_;
+        std::optional<extension_index> extensions_;
     };
 
     static void build_fields(http_response_headers& result, source_range original, std::span<const http_header_view> fields, std::size_t additional_fields, std::uint32_t discard_bits) {
@@ -1045,41 +1067,80 @@ public:
         stage_prepared_known(prepared, first);
     }
 
+    // The caller owns this disposable source by value. Only one packed
+    // allocation can belong to a block, so two live packs require copying.
+    void apply_owned(http_response_headers& source) {
+        if (!owner_.bulk_ || !source.bulk_) {
+            donor_ = &source;
+        }
+        stage_transfer(source, http_response_header_transfer::apply);
+        commit();
+        if (donor_) {
+            if (source.bulk_) {
+                owner_.bulk_ = std::move(source.bulk_);
+                owner_.bulk_live_count_ = std::exchange(source.bulk_live_count_, 0);
+            }
+            // All surviving descriptors now belong to the destination.
+            source.truncate(source.mutable_begin());
+            source.known_header_bits_ = 0;
+        }
+    }
+
     void stage_transfer(const http_response_headers& source, http_response_header_transfer mode) {
-        // Each known bit accounts for at least one line. If it accounts for
-        // every line on either side, no extension name can collide.
-        const auto distinct_known = [](const http_response_headers& headers) noexcept {
-            return std::cmp_equal(headers.size(), std::popcount(headers.known_header_bits_));
+        // Each known bit accounts for at least one line. The remaining
+        // lines are extensions or repetitions of known fields.
+        const auto extension_bound = [](const http_response_headers& headers) noexcept {
+            return headers.size() - static_cast<std::size_t>(std::popcount(headers.known_header_bits_));
         };
         const auto conflicts = owner_.known_header_bits_ | (mode == http_response_header_transfer::assign ? detail::response_header_content_type : 0U);
-        if ((source.known_header_bits_ & conflicts) == 0 && (distinct_known(owner_) || distinct_known(source))) {
-            stage_copy(original_.size(), {source.begin(), source.size()});
+        const auto may_share_extensions = extension_bound(owner_) != 0 && extension_bound(source) != 0;
+        if ((source.known_header_bits_ & conflicts) == 0 && !may_share_extensions) {
+            stage_range(original_.size(), {source.begin(), source.size()});
             return;
         }
         if (mode == http_response_header_transfer::assign && (source.known_header_bits_ & detail::response_header_set_cookie) != 0) {
             mark_remove_known_headers(detail::response_header_set_cookie);
         }
+        // Only original occurrences can match. Additions never enter the index.
+        const auto name_at = [this](std::size_t i) noexcept {
+            return original_[i].name();
+        };
+        std::optional<extension_index> extensions;
+        if (may_share_extensions && original_.size() > inline_capacity && extension_bound(source) > inline_capacity) {
+            extensions.emplace(original_.size());
+            for (std::size_t i = 0; i < original_.size(); ++i) {
+                if (original_[i].known_bit_ == 0) {
+                    (void)extensions->find_or_record(name_at(i), name_at, i);
+                }
+            }
+        }
         auto* first = source.begin();
         for (const auto& field : source) {
-            const auto index = transfer_index(field, mode);
+            const auto match = field.known_bit_ == 0 && extensions ? extensions->find_or_record(field.name(), name_at) : owner_.find_header_index(field.name(), field.known_bit_);
+            const auto index = transfer_index(field, mode, match);
             if (index == original_.size()) {
                 continue;
             }
             // A skipped or replaced line ends the preceding run of additions.
-            stage_copy(original_.size(), {first, &field});
+            stage_range(original_.size(), {first, &field});
             first = &field + 1;
             if (!index) {
+                // Paired list lines stay in the destination. Retire the
+                // skipped source line before transferring its pack's count.
+                if (donor_) {
+                    donor_->release_header(donor_->data()[&field - source.begin()]);
+                }
                 continue;
             }
             const auto& old = original_[*index];
-            if (field.owned_ && old.owned_ && old.value_size_ == field.value_size_) {
+            if (!donor_ && field.owned_ && old.owned_ && old.value_size_ == field.value_size_) {
                 // Matching names have the same length, including case variants.
                 edits_.append({*index, overwrite{field.bytes_, field.value().data()}});
             } else {
-                stage_copy(*index, {&field, 1});
+                stage_range(*index, {&field, 1});
             }
         }
-        stage_copy(original_.size(), {first, source.end()});
+        stage_range(original_.size(), {first, source.end()});
     }
 
     void commit() {
@@ -1101,27 +1162,24 @@ private:
     };
 
     // nullopt skips a line; the original end denotes an addition.
-    [[nodiscard]] std::optional<std::size_t> transfer_index(const http_response_header& field, http_response_header_transfer mode) {
+    [[nodiscard]] std::optional<std::size_t> transfer_index(const http_response_header& field, http_response_header_transfer mode, std::optional<std::size_t> first) {
         const auto bit = field.known_bit_;
         if (mode == http_response_header_transfer::assign && bit == detail::response_header_content_type) {
             return std::nullopt;
         }
-        const auto name = field.name();
+        if (!first) {
+            return original_.size();
+        }
         if (bit == detail::response_header_set_cookie) {
             if (mode != http_response_header_transfer::assign) {
                 if (const auto* match = owner_.find_set_cookie_header(field.value())) {
                     return static_cast<std::size_t>(match - original_.data());
                 }
-                if (const auto first = owner_.find_header_index(name, bit)) {
-                    ensure_slots()[*first].plural_ = true;
-                }
+                ensure_slots()[*first].plural_ = true;
             }
             return original_.size();
         }
-        const auto first = owner_.find_header_index(name, bit);
-        if (!first) {
-            return original_.size();
-        }
+        const auto name = field.name();
         if (!field.append_) {
             if (mode == http_response_header_transfer::merge) {
                 return std::nullopt;
@@ -1142,15 +1200,17 @@ private:
         return original_.size();
     }
 
-    void stage_copy(std::size_t index, source_range fields) {
+    void stage_range(std::size_t index, source_range fields) {
         if (fields.empty()) {
             return;
         }
         if (index == original_.size()) {
             additions_ += fields.size();
         }
-        if (!owner_.bulk_) {
-            packed_.add(fields);
+        if (donor_ || !owner_.bulk_) {
+            if (!donor_) {
+                packed_.add(fields);
+            }
             edits_.append({index, fields});
             return;
         }
@@ -1172,8 +1232,10 @@ private:
         }
     }
 
-    [[nodiscard]] http_response_header copy_field(http_response_header field, char*& cursor) const noexcept {
-        packed_.copy(field, cursor);
+    [[nodiscard]] http_response_header transfer_field(http_response_header field, char*& cursor) const noexcept {
+        if (!donor_) {
+            packed_.copy(field, cursor);
+        }
         field.append_ |= field.known_bit_ == detail::response_header_set_cookie;
         return field;
     }
@@ -1214,7 +1276,7 @@ private:
             } else {
                 owner_.release_header(current);
                 const auto* range = std::get_if<source_range>(&edit.field_);
-                current = range ? copy_field(range->front(), cursor) : std::get<http_response_header>(edit.field_);
+                current = range ? transfer_field(range->front(), cursor) : std::get<http_response_header>(edit.field_);
             }
         }
         if (slots_.size() != 0) {
@@ -1233,7 +1295,7 @@ private:
                 }
                 if (const auto* range = std::get_if<source_range>(&edit.field_)) {
                     for (const auto& field : *range) {
-                        append(copy_field(field, cursor));
+                        append(transfer_field(field, cursor));
                     }
                 } else {
                     append(std::get<http_response_header>(edit.field_));
@@ -1287,6 +1349,7 @@ private:
 
     http_response_headers& owner_;
     std::span<const http_response_header> original_;
+    http_response_headers* donor_{nullptr};
     detail::http_header_descriptor_storage<slot_mark> slots_;
     detail::http_header_descriptor_storage<staged_edit, inline_capacity> edits_;
     text_plan packed_;
@@ -1540,6 +1603,16 @@ void detail::http_response_header_batch_access::apply_fields(http_response& resp
     http_response_headers staged;
     http_response_headers::descriptor_stage::build_fields(staged, {headers.begin(), headers.size()}, fields, additional_fields, 0);
     headers.commit(std::move(staged));
+}
+
+void detail::http_response_header_batch_access::apply_owned(http_response& response, http_response_headers source) {
+    auto& headers = response.headers_;
+    if (headers.empty()) {
+        headers.commit(std::move(source));
+        return;
+    }
+    http_response_headers::descriptor_stage stage(headers);
+    stage.apply_owned(source);
 }
 
 http_response_headers detail::http_response_header_batch_access::forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields) {

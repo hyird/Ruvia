@@ -13,6 +13,10 @@ struct http_response_header_batch_access final {
     // line replaces inherited values; later lines append in input order.
     static void apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields);
 
+    // Consume a validated, one-use options head. The destination keeps its
+    // status and body, and its fields remain intact if preparation fails.
+    static void apply_owned(http_response& response, http_response_headers source);
+
     // The upstream message supplies its own framing. Keep the downstream
     // head intact until the caller can publish status and headers together.
     [[nodiscard]] static http_response_headers forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields);
