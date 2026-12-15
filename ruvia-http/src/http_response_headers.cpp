@@ -635,19 +635,19 @@ namespace {
     // Check the descriptor's representable storage before any grammar scan;
     // callers may provide a view over a bounded buffer with a hostile length.
     detail::validate_response_header_storage_size(key.size(), value.size());
-    const auto& field = detail::classify_http_field_name(key);
+    return detail::classify_http_field_name(key);
+}
+
+void validate_response_header_syntax(const detail::http_field_classification& field, std::string_view key, std::string_view value) {
     if (!field.valid_name(key)) {
         throw std::invalid_argument("invalid HTTP header name");
     }
-    return field;
-}
-
-// Library constants have already been checked. Every other field, including
-// a cookie later superseded in the same batch, passes this boundary once.
-void validate_response_header_value(detail::http_field_kind kind, std::string_view value) {
     if (!is_valid_http_header_value(value)) {
         throw std::invalid_argument("invalid HTTP header value");
     }
+}
+
+void validate_response_header_value(detail::http_field_kind kind, std::string_view value) {
     if (kind == detail::http_field_kind::other) {
         return;
     }
@@ -767,8 +767,8 @@ public:
         std::size_t count_{0};
     };
 
-    // Slots never move while names are indexed. An inherited slot borrows
-    // original[i] until replaced; an input slot borrows the winning field.
+    // Inherited slots precede the input slots. Only the latter are indexed;
+    // moving a winner into an inherited position never changes that index.
     struct batch_slot final {
         const http_header_view* input_;
         const char* shared_text_;
@@ -827,45 +827,49 @@ public:
 
     class batch_index final {
     public:
-        batch_index(source_range original, std::size_t limit) :
-            original_(original) {
+        explicit batch_index(std::size_t limit) {
             if (limit > inline_capacity) {
                 extensions_.emplace(limit);
             }
         }
 
-        // A miss records the slot the caller is about to append.
-        [[nodiscard]] std::size_t first(std::span<const batch_slot> slots, std::string_view name, std::uint32_t bit) noexcept {
+        [[nodiscard]] std::optional<std::size_t> find_or_record(std::span<const batch_slot> slots, std::string_view name, std::uint32_t bit, std::optional<std::size_t> insert_at = std::nullopt) noexcept {
             if (bit != 0) {
                 auto& index = known_[std::countr_zero(bit)];
-                if ((seen_ & bit) == 0) {
-                    seen_ |= bit;
-                    index = slots.size();
+                if ((seen_ & bit) != 0) {
+                    return index;
                 }
-                return index;
+                if (insert_at) {
+                    seen_ |= bit;
+                    index = *insert_at;
+                }
+                return std::nullopt;
             }
-            const auto name_at = [&](std::size_t i) noexcept {
-                return slots[i].text(original_, i).name();
+            const auto name_at = [slots](std::size_t i) noexcept {
+                return slots[i].input_->name();
             };
             if (extensions_) {
-                return extensions_->find_or_record(name, name_at, slots.size()).value_or(slots.size());
+                return extensions_->find_or_record(name, name_at, insert_at);
             }
             for (std::size_t i = 0; i < slots.size(); ++i) {
                 if (slots[i].bit_ == 0 && http_ascii_equals_ignore_case(name_at(i), name)) {
                     return i;
                 }
             }
-            return slots.size();
+            return std::nullopt;
         }
 
     private:
-        source_range original_;
         std::uint32_t seen_{0};
         std::array<std::size_t, std::bit_width(detail::response_header_proxy_connection)> known_;
         std::optional<extension_index> extensions_;
     };
 
-    static void build_fields(http_response_headers& result, source_range original, std::span<const http_header_view> fields, std::size_t additional_fields, std::uint32_t discard_bits) {
+    enum class batch_mode : std::uint8_t { apply,
+        forward,
+        freshen };
+
+    static void build_fields(http_response_headers& result, source_range original, std::span<const http_header_view> fields, batch_mode mode, std::size_t additional_fields = 0) {
         const auto available = result.heap_.max_size() - original.size();
         if (fields.size() > available || additional_fields > available - fields.size()) {
             throw std::length_error("HTTP response header table is too large");
@@ -874,45 +878,36 @@ public:
         std::array<batch_slot, 64> local_plan;
         const auto storage = limit > local_plan.size() ? std::make_unique_for_overwrite<batch_slot[]>(limit) : nullptr;
         const std::span plan(storage ? storage.get() : local_plan.data(), limit);
-        batch_index names(original, limit);
+        const auto inputs = plan.subspan(original.size());
+        batch_index names(fields.size());
         std::size_t used = 0;
-        std::size_t removed = 0;
-        for (const auto& field : original) {
-            const bool discard = (field.known_bit_ & discard_bits) != 0;
-            if (discard) {
-                ++removed;
-            } else {
-                (void)names.first(plan.first(used), field.name(), field.known_bit_);
-            }
-            plan[used++] = {nullptr, field.owned_ ? nullptr : field.bytes_, field.known_bit_, field.append_, discard, false};
-        }
         for (const auto& field : fields) {
             const auto& classification = classify_response_header(field.name(), field.value());
             const auto bit = classification.response_bit_;
             const auto builtin = make_static_header(field.name(), field.value(), bit);
             if (!builtin) {
+                // The cache parser already rejected malformed field lines.
+                if (mode != batch_mode::freshen) {
+                    validate_response_header_syntax(classification, field.name(), field.value());
+                }
                 validate_response_header_value(classification.kind_, field.value());
             }
             batch_slot incoming{&field, builtin ? builtin->bytes_ : nullptr, bit, false, false, false};
-            const auto first = names.first(plan.first(used), field.name(), bit);
-            if (first == used) {
-                plan[used++] = incoming;
+            const auto first = names.find_or_record(inputs.first(used), field.name(), bit, used);
+            if (!first) {
+                inputs[used++] = incoming;
                 continue;
             }
-            auto& retained = plan[first];
-            if (!retained.input_) {
-                retained = incoming;
-                continue;
-            }
+            auto& retained = inputs[*first];
             require_appendable(bit);
             retained.append_ = true;
             incoming.append_ = true;
             if (bit == detail::response_header_set_cookie) {
                 incoming.canonical_cookie_ = true;
                 if (const auto key = set_cookie_storage_key::parse(field.value())) {
-                    const auto candidates = plan.subspan(first, used - first);
+                    const auto candidates = inputs.subspan(*first, used - *first);
                     const auto match = std::ranges::find_if(candidates, [&](const batch_slot& slot) noexcept {
-                        return slot.bit_ == bit && slot.input_ && key->matches(slot.input_->value());
+                        return slot.bit_ == bit && key->matches(slot.input_->value());
                     });
                     if (match != candidates.end()) {
                         *match = incoming;
@@ -920,26 +915,37 @@ public:
                     }
                 }
             }
-            plan[used++] = incoming;
+            inputs[used++] = incoming;
         }
 
-        // Collapse displaced siblings once, without moving any indexed slot.
+        // Normal overlays reuse the first inherited slot. A 304 instead
+        // emits all replacements after surviving fields, in validation order.
+        const auto discard_bits = mode == batch_mode::forward ? detail::response_header_content_length | detail::response_header_transfer_encoding : 0U;
+        auto count = original.size() + used;
         for (std::size_t i = 0; i < original.size(); ++i) {
+            const auto& field = original[i];
             auto& slot = plan[i];
-            if (slot.removed_ || slot.input_ || !slot.append_) {
+            const bool discard = (field.known_bit_ & discard_bits) != 0 || (mode == batch_mode::freshen && http_ascii_equals_ignore_case(field.name(), "Age"));
+            slot = {nullptr, field.owned_ ? nullptr : field.bytes_, field.known_bit_, field.append_, discard, false};
+            if (discard) {
+                --count;
                 continue;
             }
-            const auto first = names.first(plan.first(used), original[i].name(), slot.bit_);
-            if (plan[first].input_) {
-                slot.removed_ = true;
-                ++removed;
+            if (const auto first = names.find_or_record(inputs.first(used), field.name(), field.known_bit_)) {
+                auto& replacement = inputs[*first];
+                if (mode == batch_mode::freshen || replacement.removed_) {
+                    slot.removed_ = true;
+                } else {
+                    slot = replacement;
+                    replacement.removed_ = true;
+                }
+                --count;
             }
         }
-        const auto count = used - removed;
         if (count > inline_capacity) {
             result.reserve(count + additional_fields);
         }
-        pack_fields(result, original, plan.first(used));
+        pack_fields(result, original, plan.first(original.size() + used));
     }
 
     static void pack_fields(http_response_headers& result, source_range original, std::span<const batch_slot> plan) {
@@ -1586,22 +1592,24 @@ void http_response_headers::publish_header(http_response_header prepared) {
 
 void http_response_headers::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
     const auto& field = classify_response_header(key, value);
+    validate_response_header_syntax(field, key, value);
     validate_response_header_value(field.kind_, value);
     descriptor_stage::write_field(*this, key, value, field.response_bit_, response_header_mode_appends(mode));
 }
 
 void detail::http_response_header_batch_access::apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields) {
+    using stage = http_response_headers::descriptor_stage;
     auto& headers = response.headers_;
     if (fields.size() == 1) {
         headers.header(fields.front().name(), fields.front().value());
         return;
     }
     if (headers.empty()) {
-        http_response_headers::descriptor_stage::build_fields(headers, {}, fields, additional_fields, 0);
+        stage::build_fields(headers, {}, fields, stage::batch_mode::apply, additional_fields);
         return;
     }
     http_response_headers staged;
-    http_response_headers::descriptor_stage::build_fields(staged, {headers.begin(), headers.size()}, fields, additional_fields, 0);
+    stage::build_fields(staged, {headers.begin(), headers.size()}, fields, stage::batch_mode::apply, additional_fields);
     headers.commit(std::move(staged));
 }
 
@@ -1616,9 +1624,67 @@ void detail::http_response_header_batch_access::apply_owned(http_response& respo
 }
 
 http_response_headers detail::http_response_header_batch_access::forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields) {
+    using stage = http_response_headers::descriptor_stage;
     http_response_headers staged;
-    http_response_headers::descriptor_stage::build_fields(staged, {downstream.begin(), downstream.size()}, fields, 0, response_header_content_length | response_header_transfer_encoding);
+    stage::build_fields(staged, {downstream.begin(), downstream.size()}, fields, stage::batch_mode::forward);
     return staged;
+}
+
+void detail::http_response_header_batch_access::freshen(editable_http_headers target, std::span<const http_header_view> fields) {
+    using stage = http_response_headers::descriptor_stage;
+    if (auto* const block = std::get_if<http_response_headers*>(&target.target_)) {
+        http_response_headers staged;
+        stage::build_fields(staged, {(*block)->begin(), (*block)->size()}, fields, stage::batch_mode::freshen);
+        (*block)->commit(std::move(staged));
+        return;
+    }
+
+    // Raw header vectors preserve every occurrence, including Set-Cookie.
+    // Own the replacements and their lookup keys before retiring any aliases.
+    auto& stored = *std::get<std::vector<http_header>*>(target.target_);
+    std::vector<http_header> incoming;
+    incoming.reserve(fields.size());
+    for (const auto& field : fields) {
+        incoming.emplace_back(field.name(), field.value());
+    }
+    std::optional<stage::extension_index> names;
+    const auto name_at = [&incoming](std::size_t i) noexcept {
+        return incoming[i].name();
+    };
+    if (incoming.size() > http_response_headers::inline_capacity && !stored.empty()) {
+        names.emplace(incoming.size());
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
+            (void)names->find_or_record(name_at(i), name_at, i);
+        }
+    }
+    const auto displaced = [&](const http_header& field) noexcept {
+        const auto name = field.name();
+        if (http_ascii_equals_ignore_case(name, "Age")) {
+            return true;
+        }
+        if (names) {
+            return names->find_or_record(name, name_at).has_value();
+        }
+        return std::ranges::any_of(incoming, [name](const http_header& replacement) noexcept {
+            return http_ascii_equals_ignore_case(name, replacement.name());
+        });
+    };
+    if (incoming.size() > stored.capacity() - stored.size()) {
+        const auto keep = stored.size() - static_cast<std::size_t>(std::ranges::count_if(stored, displaced));
+        if (keep == 0) {
+            stored.swap(incoming);
+            return;
+        }
+        if (incoming.size() > stored.max_size() - keep) {
+            throw std::length_error("HTTP header vector transaction exceeds max_size");
+        }
+        stored.reserve(keep + incoming.size());
+    }
+    // From here on only nonthrowing moves and destruction remain.
+    std::erase_if(stored, displaced);
+    for (auto& field : incoming) {
+        stored.push_back(std::move(field));
+    }
 }
 
 void http_response_headers::remove_header(std::string_view key) {

@@ -18,6 +18,7 @@
 #include "http_field_validation.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
+#include "response_header_batch.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
@@ -705,16 +706,6 @@ private:
     bool fold_separators_;
 };
 
-struct planned_304_line final {
-    std::string_view name_;
-    std::string_view value_;
-    http_response_header_mode mode_{http_response_header_mode::replace};
-};
-
-// These headers replace earlier 304 lines rather than appending to them.
-[[nodiscard]] bool replaces_on_repeated_304_field(std::string_view name) noexcept {
-    return http_ascii_equals_ignore_case(name, "Date") || http_ascii_equals_ignore_case(name, "ETag") || http_ascii_equals_ignore_case(name, "Content-Location") || http_ascii_equals_ignore_case(name, "Last-Modified");
-}
 }  // namespace
 
 std::string rewrite_http_cache_control_max_age(std::string_view field_value, std::optional<std::uint64_t> client_max_age) {
@@ -1108,63 +1099,54 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     if (nominated.status() != http_connection_fields_status::valid) {
         return false;
     }
-    detail::http_header_descriptor_storage<planned_304_line, 16> lines;
+    detail::http_header_descriptor_storage<http_header_view> lines;
+    // Keep the last value in the first occurrence's position. All other
+    // list fields pass through in wire order, without scanning earlier lines.
+    constexpr std::array<std::string_view, 4> singletons{"Date", "ETag", "Content-Location", "Last-Modified"};
+    std::array<std::size_t, singletons.size()> positions{};
     bool age_seen = false;
-    const auto append_line = [&](std::string_view name, std::string_view value) {
-        planned_304_line line{name, value};
+    bool expires_seen = false;
+    for (auto field : not_modified_headers) {
+        const auto name = field.name();
+        if (!is_valid_http_header_name(name) || !is_valid_http_header_value(field.value()) || is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(name)) {
+            continue;
+        }
         if (http_ascii_equals_ignore_case(name, "Age")) {
             // RFC 9111 §5.1: an invalid first Age is not repaired by a later one.
             if (std::exchange(age_seen, true)) {
-                return;
+                continue;
             }
-            const auto age = parse_http_age_field(value);
+            const auto age = parse_http_age_field(field.value());
             if (!age) {
-                return;
+                continue;
             }
-            line.value_ = age->digits_;
+            field = {name, age->digits_};
+        } else if (http_ascii_equals_ignore_case(name, "Expires")) {
+            // RFC 9111 §4.2.1: use the first Expires value.
+            if (std::exchange(expires_seen, true)) {
+                continue;
+            }
         } else {
-            const bool repeated = std::ranges::any_of(lines.view(), [name](const planned_304_line& earlier) noexcept {
-                return http_ascii_equals_ignore_case(earlier.name_, name);
+            const auto match = std::ranges::find_if(singletons, [name](std::string_view key) noexcept {
+                return http_ascii_equals_ignore_case(name, key);
             });
-            if (repeated) {
-                // RFC 9111 §4.2.1: use the first Expires value.
-                if (http_ascii_equals_ignore_case(name, "Expires")) {
-                    return;
+            if (match != singletons.end()) {
+                auto& position = positions[static_cast<std::size_t>(match - singletons.begin())];
+                if (position != 0) {
+                    lines.mutable_view()[position - 1] = field;
+                    continue;
                 }
-                if (!replaces_on_repeated_304_field(name)) {
-                    line.mode_ = http_response_header_mode::append;
-                }
+                position = lines.size() + 1;
             }
         }
-        lines.append(line);
-    };
-    for (const auto field : not_modified_headers) {
-        if (is_valid_http_header_name(field.name()) && is_valid_http_header_value(field.value()) && !is_http_hop_by_hop_or_nominated_field(field.name(), nominated) && !is_http_304_cache_merge_excluded_header(field.name())) {
-            append_line(field.name(), field.value());
-        }
+        lines.append(field);
     }
-    const auto planned = lines.view();
     // Age belongs to the previous validation even when the 304 omits it.
-    if (planned.empty()) {
+    if (lines.size() == 0) {
         cached_headers.remove("Age");
-        return true;
+    } else {
+        detail::http_response_header_batch_access::freshen(cached_headers, lines.view());
     }
-    // Only the candidate changes during the edit. Even a self-merge can
-    // borrow the original block until the transaction publishes its result.
-    cached_headers.transact([planned](editable_http_headers candidate) {
-        candidate.remove_if([planned](std::string_view name) noexcept {
-            return http_ascii_equals_ignore_case(name, "Age") || std::ranges::any_of(planned, [name](const planned_304_line& line) noexcept {
-                return http_ascii_equals_ignore_case(name, line.name_);
-            });
-        });
-        for (const auto& line : planned) {
-            if (line.mode_ == http_response_header_mode::append) {
-                candidate.append(line.name_, line.value_);
-            } else {
-                candidate.set(line.name_, line.value_);
-            }
-        }
-    }, planned.size());
     return true;
 }
 

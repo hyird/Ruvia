@@ -224,15 +224,15 @@ concept http_header_vector_target = std::same_as<target_type, std::vector<http_h
 
 }  // namespace
 
+editable_http_headers::editable_http_headers(http_response& response) noexcept :
+    editable_http_headers(response.headers_) {}
+
 http_header_range_view editable_http_headers::headers() const noexcept {
     // The view cannot be moved: each branch returns a prvalue.
     if (const auto* const lines = std::get_if<std::vector<http_header>*>(&target_)) {
         return http_header_range_view(**lines);
     }
-    if (const auto* const block = std::get_if<http_response_headers*>(&target_)) {
-        return http_header_range_view(**block);
-    }
-    return http_header_range_view(*std::get<http_response*>(target_));
+    return http_header_range_view(*std::get<http_response_headers*>(target_));
 }
 
 void editable_http_headers::remove(std::string_view name) noexcept {
@@ -271,11 +271,7 @@ void editable_http_headers::remove_matching(void* context, bool (*matches)(void*
         });
         return;
     }
-    if (auto* const block = std::get_if<http_response_headers*>(&target_)) {
-        (*block)->remove_headers_if(context, matches);
-        return;
-    }
-    std::get<http_response*>(target_)->headers_.remove_headers_if(context, matches);
+    std::get<http_response_headers*>(target_)->remove_headers_if(context, matches);
 }
 
 void editable_http_headers::set(std::string_view name, std::string_view value) {
@@ -313,19 +309,13 @@ void editable_http_headers::append(std::string_view name, std::string_view value
 }
 
 void editable_http_headers::run_transaction(void (*edit)(void* callable, editable_http_headers candidate), void* callable, std::size_t additional_fields) {
-    if (auto* const response = std::get_if<http_response*>(&target_)) {
-        auto candidate = (*response)->headers().clone(additional_fields);
-        edit(callable, candidate);
-        (*response)->commit_headers(std::move(candidate));
-        return;
-    }
     if (auto* const block = std::get_if<http_response_headers*>(&target_)) {
         auto candidate = (*block)->clone(additional_fields);
         edit(callable, candidate);
         (*block)->commit(std::move(candidate));
         return;
     }
-    auto& lines = **std::get_if<std::vector<http_header>*>(&target_);
+    auto& lines = *std::get<std::vector<http_header>*>(target_);
     if (additional_fields > lines.max_size() - lines.size()) {
         throw std::length_error("HTTP header vector transaction exceeds max_size");
     }

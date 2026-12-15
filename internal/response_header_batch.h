@@ -21,6 +21,10 @@ struct http_response_header_batch_access final {
     // head intact until the caller can publish status and headers together.
     [[nodiscard]] static http_response_headers forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields);
 
+    // RFC 9111 §4.3.4. The cache parser supplies normalized, eligible
+    // lines in wire order. They may borrow the target until publication.
+    static void freshen(editable_http_headers target, std::span<const http_header_view> fields);
+
     // Distinct, already validated fields produced by the protocol layer.
     // Unlike apply_fields, this commits atomically to a live response.
     struct known_field final {

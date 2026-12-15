@@ -29,6 +29,7 @@ class http_response_headers;
 
 namespace detail {
 struct http_field_block_access;
+struct http_response_header_batch_access;
 
 // The first set high bit identifies the first invalid input byte. DEL detection
 // can also mark later bytes, but never changes the position of its first match.
@@ -1273,8 +1274,7 @@ public:
         target_(&fields) {}
     editable_http_headers(http_response_headers& block) noexcept :
         target_(&block) {}
-    editable_http_headers(http_response& response) noexcept :
-        target_(&response) {}
+    editable_http_headers(http_response& response) noexcept;
 
     // Current field lines. Any mutation below invalidates the view.
     [[nodiscard]] http_header_range_view headers() const noexcept;
@@ -1313,10 +1313,12 @@ public:
     }
 
 private:
+    friend struct detail::http_response_header_batch_access;
+
     void remove_matching(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept;
     void run_transaction(void (*edit)(void* callable, editable_http_headers candidate), void* callable, std::size_t additional_fields);
 
-    std::variant<std::vector<http_header>*, http_response_headers*, http_response*> target_;
+    std::variant<std::vector<http_header>*, http_response_headers*> target_;
 };
 
 }  // namespace ruvia

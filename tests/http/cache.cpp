@@ -671,14 +671,51 @@ TEST(RuviaHttpPublicApi, cache_freshening_can_read_the_entire_stored_block_while
     EXPECT_EQ(next, 20U);
 }
 
+TEST(RuviaHttpPublicApi, cache_freshening_keeps_singleton_positions_and_target_cookie_rules) {
+    constexpr std::array validation{
+        ruvia::http_header_view{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"},
+        ruvia::http_header_view{"X-List", "first"},
+        ruvia::http_header_view{"Content-Location", "/old"},
+        ruvia::http_header_view{"Set-Cookie", "sid=first; Path=/"},
+        ruvia::http_header_view{"x-list", "second"},
+        ruvia::http_header_view{"date", "Sun, 06 Nov 1994 08:51:37 GMT"},
+        ruvia::http_header_view{"content-location", "/current"},
+        ruvia::http_header_view{"set-cookie", "sid=other; Path=/other"},
+        ruvia::http_header_view{"SET-COOKIE", "sid=last; Path=/"},
+    };
+    std::vector<ruvia::http_header> raw;
+    ruvia::http_response_headers response;
+    for (auto target : {ruvia::editable_http_headers(raw), ruvia::editable_http_headers(response)}) {
+        target.set("X-List", "obsolete");
+        target.set("X-Keep", "preserved");
+        target.append("x-list", "also obsolete");
+        target.set("Age", "56");
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(target, validation));
+        const auto result = target.headers();
+        ASSERT_GE(result.size(), 7U);
+        EXPECT_EQ(result[0].value(), "preserved");
+        EXPECT_EQ(result[1].value(), "Sun, 06 Nov 1994 08:51:37 GMT");
+        EXPECT_EQ(result[2].value(), "first");
+        EXPECT_EQ(result[3].value(), "/current");
+        EXPECT_EQ(result[5].value(), "second");
+        EXPECT_EQ(result[6].value(), "sid=other; Path=/other");
+    }
+    ASSERT_EQ(raw.size(), 8U);
+    EXPECT_EQ(raw[4].value(), "sid=first; Path=/");
+    EXPECT_EQ(raw[7].value(), "sid=last; Path=/");
+    ASSERT_EQ(response.size(), 7U);
+    EXPECT_EQ(response.begin()[4].value(), "sid=last; Path=/");
+    response.header("x-list", "collapsed");
+    EXPECT_EQ(ruvia::find_unique_http_header(response, "X-List").value_, "collapsed");
+}
+
 TEST(RuviaHttpPublicApi, multi_write_header_edit_leaves_an_http_response_unchanged_when_a_write_fails) {
     ruvia::http_response response;
     response.header("ETag", "\"v1\"");
     response.header("X-Trace", "kept");
     const auto field_count = response.headers().size();
 
-    // The second Server line cannot join the first, so the merge fails after
-    // ETag and the first Server line were already written to the candidate.
+    // A second Server line must reject the entire update, including the ETag.
     const std::array<ruvia::http_header_view, 3> repeated_singleton{{
         {"ETag", "\"v1\""},
         {"Server", "edge-a"},

@@ -823,6 +823,45 @@ TEST(Ruvia, cache_ttl_rewrite_preserves_expiry_and_all_lines_on_allocation_failu
     EXPECT_EQ(response.headers().size(), 1U);
 }
 
+TEST(Ruvia, cache_freshening_can_retry_a_borrowed_update_after_each_allocation_failure) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate inside noexcept container constructors";
+    }
+    std::vector<ruvia::http_header> raw;
+    ruvia::http_response response;
+    for (auto target : {ruvia::editable_http_headers(raw), ruvia::editable_http_headers(response)}) {
+        target.set("X-Source", "old:borrowed");
+        target.set("Content-Type", "text/plain");
+        target.set("Age", "30");
+        std::array<ruvia::http_header_view, 66> validation;
+        validation.fill({"X-List", target.headers()[0].value().substr(4)});
+        validation.front() = {"x-source", "updated"};
+        for (std::size_t failure = 0;; ++failure) {
+            const auto before = live_allocations.load();
+            bool merged = false;
+            try {
+                const allocation_scope scope(failure);
+                merged = ruvia::merge_http_304_response_headers(target, validation);
+            } catch (const std::bad_alloc&) {
+                EXPECT_EQ(live_allocations.load(), before);
+                const auto original = target.headers();
+                ASSERT_EQ(original.size(), 3U);
+                EXPECT_EQ(original[0].value(), "old:borrowed");
+                EXPECT_EQ(original[1].value(), "text/plain");
+                EXPECT_EQ(original[2].value(), "30");
+                continue;
+            }
+            ASSERT_TRUE(merged);
+            break;
+        }
+        const auto updated = target.headers();
+        ASSERT_EQ(updated.size(), validation.size() + 1);
+        EXPECT_EQ(updated[0].value(), "text/plain");
+        EXPECT_EQ(updated[1].value(), "updated");
+        EXPECT_EQ(updated[validation.size()].value(), "borrowed");
+    }
+}
+
 TEST(Ruvia, cors_policy_assignment_never_mixes_grants_on_allocation_failure) {
     if (has_msvc_debug_container_proxies()) {
         GTEST_SKIP() << "MSVC debug containers allocate in noexcept operations";
