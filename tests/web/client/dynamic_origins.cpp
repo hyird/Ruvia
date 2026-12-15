@@ -38,6 +38,7 @@
 #include <openssl/ssl.h>
 #include <tl/expected.hpp>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
@@ -57,18 +58,7 @@
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
-namespace {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return *std::move(result);
-}
-
-}  // namespace
+using ruvia::http_client_test::unwrap_client;
 
 namespace ruvia::test::dynamic_origin_tests {
 
@@ -1556,7 +1546,7 @@ private:
 
 [[nodiscard]] ruvia::task<void> exercise(ruvia::event_loop_attachment& attachment, opposite_family_peer& peer, std::string_view host, std::chrono::milliseconds connect_timeout) {
     const std::string authority = host.find(':') == std::string_view::npos ? std::string(host) : "[" + std::string(host) + "]";
-    const std::string base_url = std::string("http://") + authority + std::move(std::string(":").append(std::to_string(peer.port())));
+    const std::string base_url = "http://" + authority + ":" + std::to_string(peer.port());
     ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .connect_timeout_ = connect_timeout, .request_timeout_ = 3s, .versions_ = ruvia::http_client_versions{.http2_ = false}});
     std::exception_ptr failure;
     try {
@@ -2003,7 +1993,7 @@ void exercise_client_connect(unsigned mode) {
             co_await serve_client_connect(socket, mode, received);
         };
         tasks.spawn(serve());
-        const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(acceptor.local_endpoint().port())));
+        const std::string client_url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http2_ = false}});
         try {
             if (mode == 3) {
@@ -2167,7 +2157,7 @@ TEST(Ruvia, http1_client_rejected_keep_alive_connect_retires_the_proxy_connectio
             }
         };
         tasks.spawn(serve());
-        const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(acceptor.local_endpoint().port())));
+        const std::string client_url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5)});
         try {
             {

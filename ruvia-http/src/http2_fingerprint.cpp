@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <new>
 #include <stdexcept>
-#include <string_view>
 
+#include "http_fingerprint.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
@@ -41,19 +41,6 @@ void http2_fingerprint_collector::observe_frame(const http2_frame_metadata& fram
         }
         bytes_seen_ += 9U + static_cast<std::size_t>(frame.payload_length_);
 
-        const auto append_priority = [&](const http2_received_priority& pri) {
-            if (!priorities_.empty()) {
-                priorities_.push_back(',');
-            }
-            append_decimal(priorities_, pri.stream_id_);
-            priorities_.push_back(':');
-            priorities_.push_back(pri.exclusive_ ? '1' : '0');
-            priorities_.push_back(':');
-            append_decimal(priorities_, pri.stream_dependency_);
-            priorities_.push_back(':');
-            append_decimal(priorities_, pri.weight_);
-        };
-
         switch (frame.type_) {
             case http2_frame_type::settings:
                 if ((frame.flags_ & 0x01U) != 0) {
@@ -78,14 +65,23 @@ void http2_fingerprint_collector::observe_frame(const http2_frame_metadata& fram
                     has_window_update_ = true;
                 }
                 break;
-            case http2_frame_type::priority:
-                if (frame.priority_.has_value()) {
-                    append_priority(*frame.priority_);
-                }
-                break;
             case http2_frame_type::headers:
-                if (frame.priority_.has_value() && (first_request_stream_id_ == 0 || frame.stream_id_ == first_request_stream_id_)) {
-                    append_priority(*frame.priority_);
+                if (first_request_stream_id_ != 0 && frame.stream_id_ != first_request_stream_id_) {
+                    break;
+                }
+                [[fallthrough]];
+            case http2_frame_type::priority:
+                if (const auto& pri = frame.priority_) {
+                    if (!priorities_.empty()) {
+                        priorities_.push_back(',');
+                    }
+                    append_decimal(priorities_, pri->stream_id_);
+                    priorities_.push_back(':');
+                    priorities_.push_back(pri->exclusive_ ? '1' : '0');
+                    priorities_.push_back(':');
+                    append_decimal(priorities_, pri->stream_dependency_);
+                    priorities_.push_back(':');
+                    append_decimal(priorities_, pri->weight_);
                 }
                 break;
             default:
@@ -124,38 +120,11 @@ void http2_fingerprint_collector::observe_header(const http2_header_metadata& he
                 if (header.stream_id_ != first_request_stream_id_) {
                     return;
                 }
-                const std::size_t remaining = max_bytes_ - bytes_seen_;
-                if (header.name_.size() > remaining || header.value_.size() > remaining - header.name_.size()) {
+                if (!detail::append_fingerprint_field(header, max_bytes_ - bytes_seen_, "p", pseudo_headers_, saw_regular_header_)) {
                     phase_ = phase::failed;
                     return;
                 }
                 bytes_seen_ += header.name_.size() + header.value_.size();
-                if (!header.name_.empty() && header.name_.front() == ':') {
-                    if (saw_regular_header_) {
-                        phase_ = phase::failed;
-                        return;
-                    }
-                    std::string_view token{};
-                    if (header.name_ == ":method") {
-                        token = "m";
-                    } else if (header.name_ == ":authority") {
-                        token = "a";
-                    } else if (header.name_ == ":scheme") {
-                        token = "s";
-                    } else if (header.name_ == ":path") {
-                        token = "p";
-                    } else if (header.name_.size() > 1U) {
-                        token = header.name_.substr(1, 1);
-                    }
-                    if (!token.empty()) {
-                        if (!pseudo_headers_.empty()) {
-                            pseudo_headers_.push_back(',');
-                        }
-                        pseudo_headers_.append(token);
-                    }
-                } else {
-                    saw_regular_header_ = true;
-                }
                 break;
             }
             case http2_header_observation_phase::end:

@@ -45,50 +45,49 @@ inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 
     return static_cast<std::int64_t>(stream_id);
 }
 
-// Where escaped DATA credits return. Intrusively reference-counted so a credit
-// can outlive the codec: the codec detaches the sink before it is destroyed,
-// after which returned credit is dropped.
-class http3_received_data_ledger final : public http_received_data_target {
-public:
-    http3_received_data_ledger(http3_received_data_credit_sink sink, void* context) noexcept :
-        http_received_data_target(ops_for<http3_received_data_ledger>()),
-        sink_(sink),
-        context_(context) {}
-
-    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept {
-        if (sink_ != nullptr && bytes != 0) {
-            sink_(context_, stream_id, bytes);
+struct http3_engine_options final {
+    explicit http3_engine_options(const auto& options) noexcept :
+        max_field_section_size_(options.max_field_section_size_),
+        max_concurrent_streams_(options.max_concurrent_streams_),
+        qpack_max_dtable_capacity_(options.qpack_max_dtable_capacity_),
+        qpack_blocked_streams_(options.qpack_blocked_streams_),
+        max_stream_output_bytes_(options.max_stream_output_bytes_),
+        enable_h3_datagram_(options.enable_h3_datagram_),
+        frame_observer_(options.frame_observer_),
+        field_observer_(options.field_observer_),
+        observer_context_(options.observer_context_),
+        request_target_policy_(options.request_target_policy_) {
+        if constexpr (requires { options.enable_connect_protocol_; }) {
+            enable_connect_protocol_ = options.enable_connect_protocol_;
+            origins_ = options.origins_.view();
+        }
+        // Only standalone codecs take ownership and credit policy from the caller.
+        if constexpr (requires { options.own_data_events_; }) {
+            own_data_events_ = options.own_data_events_;
+            received_data_credit_sink_ = options.received_data_credit_sink_;
+            received_data_credit_context_ = options.received_data_credit_context_;
+            memory_ = options.memory_;
+            max_native_memory_bytes_ = options.max_native_memory_bytes_;
         }
     }
 
-    void detach() noexcept {
-        sink_ = nullptr;
-        context_ = nullptr;
-    }
-
-private:
-    http3_received_data_credit_sink sink_;
-    void* context_;
-};
-
-struct http3_engine_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
+    std::uint64_t max_field_section_size_;
+    std::size_t max_concurrent_streams_;
+    std::uint64_t qpack_max_dtable_capacity_;
+    std::uint64_t qpack_blocked_streams_;
+    std::size_t max_stream_output_bytes_;
+    bool enable_h3_datagram_;
+    http3_frame_observer frame_observer_;
+    http3_field_observer field_observer_;
+    void* observer_context_;
+    http_request_target_policy request_target_policy_;
     bool enable_connect_protocol_{false};
-    bool enable_h3_datagram_{false};
-    bool own_data_events_{false};
     std::span<const std::string_view> origins_{};
+    bool own_data_events_{false};
     http3_received_data_credit_sink received_data_credit_sink_{nullptr};
     void* received_data_credit_context_{nullptr};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
     http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    std::size_t max_native_memory_bytes_{0};
 };
 
 }  // namespace ruvia::detail
@@ -249,20 +248,6 @@ public:
         }
     };
 
-    // The codec's reference to its credit ledger, released even when the
-    // constructor fails after acquiring it.
-    struct credit_ledger_reference final {
-        explicit credit_ledger_reference(detail::http3_received_data_ledger& ledger) noexcept :
-            ledger_(ledger) {}
-        credit_ledger_reference(const credit_ledger_reference&) = delete;
-        credit_ledger_reference& operator=(const credit_ledger_reference&) = delete;
-        ~credit_ledger_reference() {
-            ledger_.detach();
-            ledger_.release();
-        }
-        detail::http3_received_data_ledger& ledger_;
-    };
-
     impl(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory = nullptr);
     ~impl();
     impl(const impl&) = delete;
@@ -421,8 +406,7 @@ public:
     http3_frame_observer frame_observer_;
     http3_field_observer field_observer_;
     void* observer_context_;
-    // Declared before events_ so queued credits never outlive it.
-    credit_ledger_reference credit_ledger_;
+    detail::http_received_data_target::owner credit_ledger_;
     std::optional<http3_peer_settings> peer_settings_;
     std::optional<http3_peer_settings> remembered_settings_;
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.

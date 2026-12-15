@@ -34,10 +34,10 @@
 #include <gtest/gtest.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
-#include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
 #include "http_client_fixture.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
@@ -57,18 +57,7 @@
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 
-namespace {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return *std::move(result);
-}
-
-}  // namespace
+using ruvia::http_client_test::unwrap_client;
 
 namespace client_tls_reconnect_tests {
 using namespace ruvia::http_client_test;
@@ -92,7 +81,7 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
             asio::streambuf request;
             co_await asio::async_read_until(stream, request, "\r\n\r\n", asio::use_awaitable);
             ++requests;
-            const std::string response = std::move(std::string("HTTP/1.1 200 OK\r\nContent-Length: ").append(std::to_string(large.size()))) + "\r\n\r\n" + large;
+            const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(large.size()) + "\r\n\r\n" + large;
             std::error_code error;
             co_await asio::async_write(stream, asio::buffer(response), asio::redirect_error(asio::use_awaitable, error));
             std::array<char, 1024> bytes_value{};
@@ -107,7 +96,7 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
             asio::streambuf request;
             co_await asio::async_read_until(stream, request, "\r\n\r\n", asio::use_awaitable);
             ++requests;
-            const std::string response = std::move(std::string("HTTP/1.1 200 OK\r\nContent-Length: ").append(std::to_string(body.size()))) + "\r\n\r\n" + std::string(body);
+            const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
             co_await asio::async_write(stream, asio::buffer(response), asio::use_awaitable);
         }
     };
@@ -115,8 +104,8 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
         peer_failure = failure;
         peer_done.notify();
     });
-    const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port())));
-    auto config = local_http_client_config(config_url);
+    const std::string config_url = "https://localhost:" + std::to_string(acceptor.local_endpoint().port());
+    ruvia::http_client_config config{.base_url_ = config_url};
     config.tls_.ca_file_ = identity.ca_file_;
     config.max_response_bytes_ = 8192;
     ruvia::http_client client(worker.attachment_.loop(), config);
@@ -151,7 +140,7 @@ void exercise_tls_response_retirement(bool join_before_reuse) {
             auto response = unwrap_client(co_await client.ref().get("/next?exact=body").send());
             EXPECT_TRUE(response.protocol_version() == ruvia::http_protocol_version::http11);
             const auto bytes_value = unwrap_client(co_await response.bytes());
-            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), body);
+            EXPECT_EQ(bytes_value.text(), body);
             EXPECT_TRUE(!unwrap_client(co_await response.body().read()));
         }
         co_await peer_done.wait();
@@ -209,8 +198,8 @@ TEST(Ruvia, http1_tls_close_delimited_response_requires_close_notify) {
             peer_finished = true;
             peer_done.notify();
         });
-        const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port())));
-        auto config = local_http_client_config(config_url);
+        const std::string config_url = "https://localhost:" + std::to_string(acceptor.local_endpoint().port());
+        ruvia::http_client_config config{.base_url_ = config_url};
         config.tls_.ca_file_ = identity.ca_file_;
         config.request_timeout_ = std::chrono::seconds(3);
         ruvia::http_client client(worker.attachment_.loop(), config);
@@ -333,8 +322,8 @@ TEST(Ruvia, http_client_tls_matches_dns_names_only_against_dns_id_subject_alt_na
             peer_finished = true;
             peer_done.notify();
         });
-        const std::string config_url = std::move(std::string("https://127.0.0.1:").append(std::to_string(acceptor.local_endpoint().port())));
-        auto config = local_http_client_config(config_url);
+        const std::string config_url = "https://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
+        ruvia::http_client_config config{.base_url_ = config_url};
         config.tls_.ca_file_ = identity.ca_file_;
         config.tls_.server_name_ = identity_value.server_name_;
         config.request_timeout_ = std::chrono::seconds(3);
@@ -783,7 +772,7 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
         (void)co_await socket->async_read_some(asio::buffer(&unused, 1), asio::redirect_error(asio::use_awaitable, error));
         closed_after_shutdown = error == asio::error::eof || error == asio::error::connection_reset || error == asio::ssl::error::stream_truncated;
     };
-    auto config = local_http_client_config("https://source.example");
+    ruvia::http_client_config config{.base_url_ = "https://source.example"};
     config.dial_host_ = "localhost";
     config.dial_port_ = port;
     config.tls_.ca_file_ = identity.ca_file_;
@@ -844,7 +833,6 @@ TEST(Ruvia, http_client_periodic_dns_refresh_keeps_a_connection_to_a_retained_en
 namespace tls_record_budget_tests {
 
 using client_tls_reconnect_tests::acceptor_closer;
-using client_tls_reconnect_tests::local_http_client_config;
 using client_tls_reconnect_tests::test_worker;
 
 struct tunnel_peer final {
@@ -927,8 +915,8 @@ TEST(Ruvia, http_client_tls_record_budget_covers_handshake_and_replaced_connect_
                 peer.finished_ = true;
                 peer.done_.notify();
             });
-            const std::string config_url = std::move(std::string("https://127.0.0.1:").append(std::to_string(peer.acceptor_.local_endpoint().port())));
-            auto config = local_http_client_config(config_url);
+            const std::string config_url = "https://127.0.0.1:" + std::to_string(peer.acceptor_.local_endpoint().port());
+            ruvia::http_client_config config{.base_url_ = config_url};
             config.tls_.ca_file_ = identity.ca_file_;
             config.tls_.server_name_ = "localhost";
             config.tls_.max_outgoing_records_ = limit;
@@ -946,7 +934,7 @@ TEST(Ruvia, http_client_tls_rejects_a_stapled_client_identity) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     ruvia::test::tls_identity identity("localhost");
-    auto config = local_http_client_config("https://127.0.0.1:443");
+    ruvia::http_client_config config{.base_url_ = "https://127.0.0.1:443"};
     config.tls_.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file(), .ocsp_response_ = {std::byte{0x30}}};
     EXPECT_THROW({ ruvia::http_client client(worker.attachment_.loop(), config); }, std::invalid_argument);
 }
@@ -955,7 +943,7 @@ TEST(Ruvia, http_client_tls_rejects_unsafe_outgoing_record_limits) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     test_worker worker(io);
     for (const std::uint64_t limit : {std::uint64_t{0}, (std::uint64_t{1} << 23) + 1}) {
-        auto config = local_http_client_config("https://127.0.0.1:443");
+        ruvia::http_client_config config{.base_url_ = "https://127.0.0.1:443"};
         config.tls_.max_outgoing_records_ = limit;
         EXPECT_THROW({ ruvia::http_client client(worker.attachment_.loop(), config); }, std::invalid_argument);
     }
@@ -972,7 +960,7 @@ TEST(Ruvia, http_client_tls_rejects_empty_file_paths) {
         ruvia::client_tls_config{.identity_ = ruvia::tls_identity_config{.private_key_file_ = "client.key"}},
     };
     for (const auto& tls : invalid) {
-        auto config = local_http_client_config("https://127.0.0.1:443");
+        ruvia::http_client_config config{.base_url_ = "https://127.0.0.1:443"};
         config.tls_ = tls;
         EXPECT_THROW({ ruvia::http_client client(worker.attachment_.loop(), config); }, std::invalid_argument);
     }
@@ -1001,7 +989,6 @@ TEST(Ruvia, tcp_client_tls_constructor_defers_credential_io_until_connect) {
 
 namespace client_tls_admission_tests {
 using client_tls_reconnect_tests::acceptor_closer;
-using client_tls_reconnect_tests::local_http_client_config;
 using client_tls_reconnect_tests::test_worker;
 void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, bool invalid_ca = false) {
     decltype(auto) io = ruvia::test::new_test_io_context();
@@ -1020,7 +1007,7 @@ void exercise_concurrent_tls_preparation(std::optional<std::size_t> cancelled, b
     const auto worker = loop_for_worker.worker();
     asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
     const auto base_url = std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port()));
-    auto config = local_http_client_config(base_url);
+    ruvia::http_client_config config{.base_url_ = base_url};
     // Reserve the blocking queue for credential preparation, not DNS.
     config.dial_host_ = "127.0.0.1";
     config.tls_.ca_file_ = invalid_ca ? identity.ca_file_.parent_path() / "absent-preparation-ca.pem" : identity.ca_file_;
@@ -1163,7 +1150,7 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
     auto attachment = ruvia::event_loop_attachment(io, {.blocking_pool_ = &blocking});
     const auto loop_for_worker = attachment.loop();
     const auto worker = loop_for_worker.worker();
-    auto config = local_http_client_config("https://127.0.0.1:443");
+    ruvia::http_client_config config{.base_url_ = "https://127.0.0.1:443"};
     config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-after-rejection-ca.pem";
     ruvia::http_client client(attachment.loop(), config);
     const auto run = [&]() -> ruvia::task<void> {
@@ -1208,7 +1195,6 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
 
 namespace client_tls_preparation_tests {
 using client_tls_reconnect_tests::acceptor_closer;
-using client_tls_reconnect_tests::local_http_client_config;
 using client_tls_reconnect_tests::test_worker;
 enum class tls_startup_cancel : std::uint8_t { caller,
     timeout,
@@ -1235,7 +1221,7 @@ void exercise_initial_tls_cancellation(bool raw_tcp, tls_startup_cancel mode) {
             config.tls_.ca_file_ = identity.ca_file_;
             tcp = std::make_unique<ruvia::tcp_client>(attachment.loop(), config);
         } else {
-            auto config = local_http_client_config("https://127.0.0.1:443");
+            ruvia::http_client_config config{.base_url_ = "https://127.0.0.1:443"};
             config.tls_.ca_file_ = identity.ca_file_;
             http = std::make_unique<ruvia::http_client>(attachment.loop(), config);
         }
@@ -1336,8 +1322,8 @@ TEST(Ruvia, http_client_tls_refuses_server_initiated_renegotiation) {
         peer_finished = true;
         peer_done.notify();
     });
-    const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port())));
-    auto config = local_http_client_config(config_url);
+    const std::string config_url = "https://localhost:" + std::to_string(acceptor.local_endpoint().port());
+    ruvia::http_client_config config{.base_url_ = config_url};
     config.tls_.ca_file_ = identity.ca_file_;
     config.request_timeout_ = std::chrono::seconds(3);
     ruvia::http_client client(worker.attachment_.loop(), config);
@@ -1345,7 +1331,7 @@ TEST(Ruvia, http_client_tls_refuses_server_initiated_renegotiation) {
         const acceptor_closer closer{acceptor};
         auto response = unwrap_client(co_await client.ref().get("/renegotiate").send());
         const auto bytes_value = unwrap_client(co_await response.bytes());
-        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), "ok");
+        EXPECT_EQ(bytes_value.text(), "ok");
         co_await client.shutdown();
         while (!peer_finished) {
             co_await peer_done.wait();
@@ -1432,8 +1418,8 @@ TEST(Ruvia, tls_client_sends_close_notify_before_closing) {
             peer_finished = true;
             peer_done.notify();
         });
-        const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port())));
-        auto config = local_http_client_config(config_url);
+        const std::string config_url = "https://localhost:" + std::to_string(acceptor.local_endpoint().port());
+        ruvia::http_client_config config{.base_url_ = config_url};
         config.tls_.ca_file_ = identity.ca_file_;
         config.request_timeout_ = std::chrono::seconds(3);
         if (mode == peer_mode::http2) {
@@ -1476,7 +1462,7 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
         const auto answer = [](asio::ssl::stream<asio::ip::tcp::socket>& stream, std::string_view body) -> asio::awaitable<void> {
             asio::streambuf request;
             co_await asio::async_read_until(stream, request, "\r\n\r\n", asio::use_awaitable);
-            const std::string response = std::move(std::string("HTTP/1.1 200 OK\r\nContent-Length: ").append(std::to_string(body.size()))) + "\r\n\r\n" + std::string(body);
+            const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
             co_await asio::async_write(stream, asio::buffer(response), asio::use_awaitable);
         };
         const auto serve = [&]() -> asio::awaitable<void> {
@@ -1513,8 +1499,8 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
             peer_finished = true;
             peer_done.notify();
         });
-        const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port())));
-        auto config = local_http_client_config(config_url);
+        const std::string config_url = "https://localhost:" + std::to_string(acceptor.local_endpoint().port());
+        ruvia::http_client_config config{.base_url_ = config_url};
         config.tls_.ca_file_ = identity.ca_file_;
         config.connection_limits_.max_open_ = 1;
         config.request_timeout_ = std::chrono::seconds(3);
@@ -1524,7 +1510,7 @@ TEST(Ruvia, http_client_tls_idle_probe_retires_a_connection_with_unread_peer_rec
             for (const std::string_view expected : {std::string_view("first"), std::string_view("second")}) {
                 auto response = unwrap_client(co_await client.ref().get("/idle").send());
                 const auto bytes_value = unwrap_client(co_await response.bytes());
-                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()), expected);
+                EXPECT_EQ(bytes_value.text(), expected);
                 while (!idle_sent) {
                     co_await idle_sent_signal.wait();
                 }

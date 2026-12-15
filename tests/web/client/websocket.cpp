@@ -30,8 +30,8 @@
 #include <gtest/gtest.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
-#include <tl/expected.hpp>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/http1_server_response.h"
@@ -43,18 +43,7 @@
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
-namespace {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return *std::move(result);
-}
-
-}  // namespace
+using ruvia::http_client_test::unwrap_client;
 
 namespace websocket_client_test {
 

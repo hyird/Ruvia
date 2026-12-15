@@ -7,19 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
 
-#include "content_decoding_fixture.h"
+#include "http2_fixture.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #include "ruvia/http_response.h"
@@ -27,57 +25,40 @@
 
 namespace {
 
+using ruvia::test::http2::append_frame;
+using ruvia::test::http2::append_setting;
+using ruvia::test::http2::client_preface;
+using ruvia::test::http2::client_without_preface;
+using ruvia::test::http2::connected_peers;
+using ruvia::test::http2::next_frame;
+using ruvia::test::http2::read_u32;
+using ruvia::test::http2::request_block;
+using ruvia::test::http2::server_without_preface;
+using ruvia::test::http2::setting_payload;
+using ruvia::test::http2::settings_frame;
+using ruvia::test::http2::take_request_head;
+using ruvia::test::http2::u32_bytes;
+
 constexpr std::uint8_t end_stream_flag = 0x1;
 constexpr std::uint8_t end_headers_flag = 0x4;
 
-void append_frame(std::string& wire, std::uint8_t type, std::uint8_t flags, ruvia::http_stream_id stream_id, std::string_view payload) {
-    std::array<char, ruvia::http2_frame_header_bytes> header{};
-    if (stream_id > std::numeric_limits<std::uint32_t>::max() || !ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(header)), static_cast<std::uint32_t>(payload.size()), static_cast<ruvia::http2_frame_type>(type), flags, static_cast<std::uint32_t>(stream_id))) {
-        throw std::logic_error("invalid test HTTP/2 frame");
-    }
-    wire.append(header.data(), header.size());
-    wire.append(payload);
-}
+using owned_frame = ruvia::test::http2::wire_frame<std::string>;
 
-void append_frame(std::string& wire, ruvia::http2_frame_type type, std::uint8_t flags, ruvia::http_stream_id stream_id, std::string_view payload = {}) {
-    append_frame(wire, static_cast<std::uint8_t>(type), flags, stream_id, payload);
-}
-
-std::uint32_t read_u32(std::string_view bytes) {
-    std::uint32_t value = 0;
-    for (const auto byte : bytes.substr(0, 4)) {
-        value = (value << 8) | static_cast<unsigned char>(byte);
-    }
-    return value;
-}
-
-struct wire_frame final {
-    ruvia::http2_frame_header header_;
-    std::string payload_;
-
-    [[nodiscard]] bool is(ruvia::http2_frame_type type) const noexcept {
-        return header_.type_ == static_cast<std::uint8_t>(type);
-    }
-};
-
-std::vector<wire_frame> parse_frames(std::string_view output) {
-    std::vector<wire_frame> frames;
-    while (!output.empty()) {
-        const auto header = ruvia::parse_http2_frame_header(ruvia::as_bytes(output));
-        if (!header || output.size() < ruvia::http2_frame_header_bytes + header->length_) {
+std::vector<owned_frame> take_frames(ruvia::http2_connection& connection) {
+    const auto output = ruvia::test::drain_output(connection);
+    std::string_view remaining(output);
+    std::vector<owned_frame> frames;
+    while (!remaining.empty()) {
+        const auto frame = next_frame(remaining);
+        if (!frame) {
             throw std::logic_error("invalid HTTP/2 test output");
         }
-        frames.push_back({*header, std::string(output.substr(ruvia::http2_frame_header_bytes, header->length_))});
-        output.remove_prefix(ruvia::http2_frame_header_bytes + header->length_);
+        frames.push_back({frame->header_, std::string(frame->payload_)});
     }
     return frames;
 }
 
-std::vector<wire_frame> take_frames(ruvia::http2_connection& connection) {
-    return parse_frames(ruvia::test::drain_output(connection));
-}
-
-bool has_frame(const std::vector<wire_frame>& frames, ruvia::http2_frame_type type, std::uint32_t stream_id) {
+bool has_frame(const std::vector<owned_frame>& frames, ruvia::http2_frame_type type, std::uint32_t stream_id) {
     for (const auto& frame : frames) {
         if (frame.is(type) && frame.header_.stream_id_ == stream_id) {
             return true;
@@ -88,7 +69,7 @@ bool has_frame(const std::vector<wire_frame>& frames, ruvia::http2_frame_type ty
 
 // Last stream ids of the NO_ERROR GOAWAY frames; any other error code is
 // reported as 0xffffffff so a comparison with expected ids fails.
-std::vector<std::uint32_t> goaway_last_stream_ids(const std::vector<wire_frame>& frames) {
+std::vector<std::uint32_t> goaway_last_stream_ids(const std::vector<owned_frame>& frames) {
     std::vector<std::uint32_t> ids;
     for (const auto& frame : frames) {
         if (frame.is(ruvia::http2_frame_type::goaway)) {
@@ -119,45 +100,17 @@ std::string connect_block(std::string_view protocol) {
     return block;
 }
 
-std::string get_block() {
-    std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/");
-    return block;
-}
-
 // The peer's preface and SETTINGS, plus its ACK of ours so that the advertised
 // 1 MiB stream window is in force (RFC 9113 §6.5.3).
 std::string opening_wire() {
-    std::string wire(ruvia::http2_client_preface);
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+    auto wire = client_preface();
     append_frame(wire, ruvia::http2_frame_type::settings, 0x1, 0, {});
     return wire;
 }
 
-// Drains every event of one fed request and keeps its standalone head.
-std::optional<ruvia::http_stream_request_head_event> take_request_head(ruvia::http2_connection& server) {
-    std::optional<ruvia::http_stream_request_head_event> head;
-    while (auto event = server.next_event()) {
-        if (auto* request = event->request_head()) {
-            head.emplace(std::move(*request));
-        }
-    }
-    return head;
-}
-
-ruvia::http2_connection started_server() {
-    auto server = ruvia::http2_connection::server({});
-    (void)ruvia::test::drain_output(server);
-    return server;
-}
-
 ruvia::http2_connection websocket_client_connection() {
     auto client = ruvia::http2_connection::client({});
-    std::string settings;
-    append_frame(settings, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x01", 6));
+    const auto settings = settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 1));
     if (client.feed(settings) != ruvia::http2_feed_status::accepted) {
         throw std::logic_error("client rejected SETTINGS_ENABLE_CONNECT_PROTOCOL");
     }
@@ -172,7 +125,7 @@ ruvia::http2_connection websocket_client_connection() {
 // data, and RFC 9298 section 5 lets an HTTP/2 client send it before the 2xx.
 TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_data) {
     for (const std::string_view protocol : {std::string_view{}, std::string_view{"connect-udp"}}) {
-        auto server = started_server();
+        auto server = server_without_preface();
         auto wire = opening_wire();
         append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block(protocol));
         const std::string_view capsule("\x00\x05\x00ping", 7);
@@ -242,7 +195,7 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
 
 // Early bytes that ended the request half are followed by tunnel_end on accept.
 TEST(Ruvia, http2_connect_data_with_end_stream_before_accept_ends_tunnel_after_accept) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block({}));
     append_frame(wire, ruvia::http2_frame_type::data, end_stream_flag, 1, "hello");
@@ -272,7 +225,7 @@ TEST(Ruvia, http2_connect_data_with_end_stream_before_accept_ends_tunnel_after_a
 // finish_stream() ends whichever send half is open; for an accepted tunnel
 // that is an empty DATA frame carrying END_STREAM (RFC 9113 section 8.5).
 TEST(Ruvia, http2_finish_stream_ends_an_accepted_tunnel) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block({}));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -301,7 +254,7 @@ TEST(Ruvia, http2_finish_stream_ends_an_accepted_tunnel) {
 // After a non-2xx CONNECT response the optimistic bytes are discarded with their
 // flow-control credit instead of resetting the stream.
 TEST(Ruvia, http2_connect_data_after_rejection_is_discarded_with_credit) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block({}));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -340,7 +293,7 @@ TEST(Ruvia, http2_connect_data_after_rejection_is_discarded_with_credit) {
 // RFC 7838 section 4 and RFC 8336 section 2.1: a server MUST ignore ALTSVC, and
 // ORIGIN on a nonzero stream; an established tunnel keeps them out of its bytes.
 TEST(Ruvia, http2_connect_tunnel_ignores_alternative_service_and_origin_frames) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block({}));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -377,9 +330,9 @@ TEST(Ruvia, http2_connect_tunnel_ignores_alternative_service_and_origin_frames) 
 // RFC 9113 section 6.8: the first GOAWAY advertises 2^31-1 so streams the client
 // already sent are still served; the final boundary follows one PING round trip.
 TEST(Ruvia, http2_server_graceful_drain_admits_in_flight_streams_until_ping_ack) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
-    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, get_block());
+    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     auto first = take_request_head(server);
     EXPECT_TRUE(first.has_value());
@@ -409,7 +362,7 @@ TEST(Ruvia, http2_server_graceful_drain_admits_in_flight_streams_until_ping_ack)
     }
 
     std::string in_flight;
-    append_frame(in_flight, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 3, get_block());
+    append_frame(in_flight, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 3, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(in_flight) == ruvia::http2_feed_status::accepted);
     auto second = take_request_head(server);
     EXPECT_TRUE(second && second->stream_id() == 3);
@@ -426,7 +379,7 @@ TEST(Ruvia, http2_server_graceful_drain_admits_in_flight_streams_until_ping_ack)
     // RFC 9113 §6.8: a stream above the final boundary is discarded unanswered;
     // the GOAWAY already tells the client it was not processed.
     std::string discarded;
-    append_frame(discarded, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 5, get_block());
+    append_frame(discarded, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 5, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(discarded) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!server.next_event().has_value());
     EXPECT_TRUE(take_frames(server).empty());
@@ -435,13 +388,13 @@ TEST(Ruvia, http2_server_graceful_drain_admits_in_flight_streams_until_ping_ack)
 
 // A client that withholds the PING ACK cannot keep the drain open indefinitely.
 TEST(Ruvia, http2_server_graceful_drain_bounds_streams_opened_before_ping_ack) {
-    auto server = started_server();
+    auto server = server_without_preface();
     const auto opening = opening_wire();
     EXPECT_TRUE(server.feed(opening) == ruvia::http2_feed_status::accepted);
     (void)take_frames(server);
     EXPECT_TRUE(server.begin_drain() == ruvia::http_submit_status::accepted);
     (void)take_frames(server);
-    const auto block = get_block();
+    const auto block = request_block("GET", "/");
     std::uint32_t stream_id = 1;
     // The drain started at stream 0: 128 further peer streams (1..255) are admitted.
     for (; stream_id <= 255; stream_id += 2) {
@@ -473,8 +426,7 @@ TEST(Ruvia, http2_server_graceful_drain_bounds_streams_opened_before_ping_ack) {
 
 // A client drains in one step: its boundary covers server-initiated streams only.
 TEST(Ruvia, http2_client_graceful_drain_sends_final_goaway_at_once) {
-    auto client = ruvia::http2_connection::client({});
-    (void)ruvia::test::drain_output(client);
+    auto client = client_without_preface();
     EXPECT_TRUE(!client.peer_settings().has_value());
     EXPECT_TRUE(!client.drained());
     EXPECT_TRUE(client.begin_drain() == ruvia::http_submit_status::accepted);
@@ -498,10 +450,8 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
     constexpr std::array cases{std::pair{false, error_code::no_error}, std::pair{true, error_code::no_error}, std::pair{false, error_code::internal_error}};
     for (const auto& [refuse_middle, final_error] : cases) {
         SCOPED_TRACE(::testing::Message() << "REFUSED_STREAM on stream 3: " << refuse_middle << "; final GOAWAY code: " << static_cast<int>(final_error));
-        auto client = ruvia::http2_connection::client();
-        (void)ruvia::test::drain_output(client);
-        std::string settings;
-        append_frame(settings, ruvia::http2_frame_type::settings, 0, 0);
+        auto client = client_without_preface();
+        auto settings = settings_frame();
         append_frame(settings, ruvia::http2_frame_type::settings, 0x1, 0);
         ASSERT_EQ(client.feed(settings), ruvia::http2_feed_status::accepted);
 
@@ -515,12 +465,8 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
         }
 
         const auto check_goaway = [&](std::uint32_t last, error_code code, std::optional<ruvia::http_stream_id> retry_id = std::nullopt) {
-            const std::array<char, 8> payload{
-                static_cast<char>(last >> 24), static_cast<char>(last >> 16), static_cast<char>(last >> 8), static_cast<char>(last),
-                0, 0, 0, static_cast<char>(code)
-            };
             std::string wire;
-            append_frame(wire, ruvia::http2_frame_type::goaway, 0, 0, {payload.data(), payload.size()});
+            append_frame(wire, ruvia::http2_frame_type::goaway, 0, 0, u32_bytes(last) + u32_bytes(static_cast<std::uint32_t>(code)));
             ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
             const auto notice = client.next_event();
             ASSERT_TRUE(notice && notice->goaway());
@@ -551,9 +497,8 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
 
         ASSERT_NO_FATAL_FAILURE(check_goaway(middle, error_code::no_error, highest));
         if (refuse_middle) {
-            const std::array<char, 4> refused{0, 0, 0, static_cast<char>(error_code::refused_stream)};
             std::string reset;
-            append_frame(reset, ruvia::http2_frame_type::rst_stream, 0, middle, {refused.data(), refused.size()});
+            append_frame(reset, ruvia::http2_frame_type::rst_stream, 0, middle, u32_bytes(static_cast<std::uint32_t>(error_code::refused_stream)));
             ASSERT_EQ(client.feed(reset), ruvia::http2_feed_status::accepted);
             const auto retry = client.next_event();
             ASSERT_TRUE(retry && retry->request_unprocessed());
@@ -592,9 +537,9 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
 // RFC 9113 section 6.8 asks for "at least one round-trip time", not for the PING
 // ACK: the owner's time bound makes the boundary final through finish_drain().
 TEST(Ruvia, http2_server_finish_drain_ends_round_trip_without_ping_ack) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
-    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, get_block());
+    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     auto first = take_request_head(server);
     EXPECT_TRUE(first.has_value());
@@ -602,7 +547,7 @@ TEST(Ruvia, http2_server_finish_drain_ends_round_trip_without_ping_ack) {
     EXPECT_TRUE(server.begin_drain() == ruvia::http_submit_status::accepted);
     EXPECT_TRUE(goaway_last_stream_ids(take_frames(server)) == std::vector<std::uint32_t>{0x7fffffffU});
     std::string in_flight;
-    append_frame(in_flight, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 3, get_block());
+    append_frame(in_flight, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 3, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(in_flight) == ruvia::http2_feed_status::accepted);
     auto second = take_request_head(server);
     EXPECT_TRUE(second && second->stream_id() == 3);
@@ -615,7 +560,7 @@ TEST(Ruvia, http2_server_finish_drain_ends_round_trip_without_ping_ack) {
     EXPECT_TRUE(take_frames(server).empty());
 
     std::string discarded;
-    append_frame(discarded, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 5, get_block());
+    append_frame(discarded, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 5, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(discarded) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!server.next_event().has_value());
     EXPECT_TRUE(take_frames(server).empty());
@@ -625,9 +570,9 @@ TEST(Ruvia, http2_server_finish_drain_ends_round_trip_without_ping_ack) {
 // A peer whose input ended can open no stream: finish_drain() from the open state
 // sends the final GOAWAY at once, with no PING round trip.
 TEST(Ruvia, http2_server_finish_drain_without_round_trip_sends_final_goaway) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
-    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, get_block());
+    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     auto head = take_request_head(server);
     EXPECT_TRUE(head.has_value());
@@ -645,7 +590,7 @@ TEST(Ruvia, http2_server_finish_drain_without_round_trip_sends_final_goaway) {
 // Drain calls are idempotent on a healthy connection and report closed once a
 // fatal connection error has already terminated it.
 TEST(Ruvia, http2_drain_calls_report_closed_only_after_connection_error) {
-    auto healthy = started_server();
+    auto healthy = server_without_preface();
     const auto opening = opening_wire();
     EXPECT_TRUE(healthy.feed(opening) == ruvia::http2_feed_status::accepted);
     (void)take_frames(healthy);
@@ -660,9 +605,9 @@ TEST(Ruvia, http2_drain_calls_report_closed_only_after_connection_error) {
     EXPECT_TRUE(healthy.drain_final());
     EXPECT_TRUE(healthy.drained());
 
-    auto failed = started_server();
+    auto failed = server_without_preface();
     auto wire = opening_wire();
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x02", 6));
+    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 2));
     EXPECT_TRUE(failed.feed(wire) == ruvia::http2_feed_status::protocol_failure);
     EXPECT_TRUE(failed.connection_error() == ruvia::http2_error_code::protocol_error);
     EXPECT_TRUE(failed.begin_drain() == ruvia::http_submit_status::closed);
@@ -674,9 +619,9 @@ TEST(Ruvia, http2_drain_calls_report_closed_only_after_connection_error) {
 // trip -- neither when the peer goes first nor during a round trip in progress.
 TEST(Ruvia, http2_server_drain_after_peer_goaway_is_final_at_once) {
     for (const bool round_trip_started : {false, true}) {
-        auto server = started_server();
+        auto server = server_without_preface();
         auto wire = opening_wire();
-        append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, get_block());
+        append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, request_block("GET", "/"));
         EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
         auto head = take_request_head(server);
         EXPECT_TRUE(head.has_value());
@@ -704,11 +649,11 @@ TEST(Ruvia, http2_server_drain_after_peer_goaway_is_final_at_once) {
 // impact", so a client may withdraw it. A value outside 0..1 is a connection
 // error for either role, and a server may not withdraw it.
 TEST(Ruvia, http2_enable_connect_protocol_values_are_validated_for_both_roles) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x01", 6));
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x00", 6));
-    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, get_block());
+    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 1));
+    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 0));
+    append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag | end_stream_flag, 1, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     EXPECT_TRUE(!server.connection_error().has_value());
     auto head = server.next_event();
@@ -716,19 +661,14 @@ TEST(Ruvia, http2_enable_connect_protocol_values_are_validated_for_both_roles) {
     EXPECT_TRUE(goaway_last_stream_ids(take_frames(server)).empty());
     while (server.next_event()) {
     }
-    std::string invalid;
-    append_frame(invalid, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x02", 6));
+    const auto invalid = settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 2));
     EXPECT_TRUE(server.feed(invalid) == ruvia::http2_feed_status::protocol_failure);
     EXPECT_TRUE(server.connection_error() == ruvia::http2_error_code::protocol_error);
 
-    for (const std::string_view value : {std::string_view("\x00\x00\x00\x02", 4), std::string_view("\x00\x00\x00\x00", 4)}) {
-        auto client = ruvia::http2_connection::client({});
-        (void)ruvia::test::drain_output(client);
-        std::string from_server;
-        append_frame(from_server, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x08\x00\x00\x00\x01", 6));
-        std::string entry("\x00\x08", 2);
-        entry.append(value);
-        append_frame(from_server, ruvia::http2_frame_type::settings, 0, 0, entry);
+    for (const auto value : {2U, 0U}) {
+        auto client = client_without_preface();
+        auto from_server = settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 1));
+        append_frame(from_server, ruvia::http2_frame_type::settings, 0, 0, setting_payload(ruvia::http2_setting_id::enable_connect_protocol, value));
         EXPECT_TRUE(client.feed(from_server) == ruvia::http2_feed_status::protocol_failure);
         EXPECT_TRUE(client.connection_error() == ruvia::http2_error_code::protocol_error);
     }
@@ -737,7 +677,7 @@ TEST(Ruvia, http2_enable_connect_protocol_values_are_validated_for_both_roles) {
 // RFC 9113 section 5.5: unknown frame types are discarded, including on a
 // connected CONNECT stream; known non-stream-management frames still reset it.
 TEST(Ruvia, http2_connected_tunnel_discards_unknown_extension_frames) {
-    auto server = started_server();
+    auto server = server_without_preface();
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, connect_block({}));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -753,7 +693,7 @@ TEST(Ruvia, http2_connected_tunnel_discards_unknown_extension_frames) {
     (void)take_frames(server);
 
     std::string extension;
-    append_frame(extension, std::uint8_t{0x21}, 0, 1, "opaque");
+    append_frame(extension, static_cast<ruvia::http2_frame_type>(0x21), 0, 1, "opaque");
     append_frame(extension, ruvia::http2_frame_type::data, 0, 1, "after");
     EXPECT_TRUE(server.feed(extension) == ruvia::http2_feed_status::accepted);
     auto data = server.next_event();
@@ -763,7 +703,7 @@ TEST(Ruvia, http2_connected_tunnel_discards_unknown_extension_frames) {
     EXPECT_TRUE(!server.stream_aborted(1));
 
     std::string headers;
-    append_frame(headers, ruvia::http2_frame_type::headers, end_headers_flag, 1, get_block());
+    append_frame(headers, ruvia::http2_frame_type::headers, end_headers_flag, 1, request_block("GET", "/"));
     EXPECT_TRUE(server.feed(headers) == ruvia::http2_feed_status::accepted);
     while (server.next_event()) {
     }
@@ -776,7 +716,7 @@ TEST(Ruvia, http2_connected_tunnel_discards_unknown_extension_frames) {
 TEST(Ruvia, http2_connect_accepts_zero_content_length_and_resets_nonzero) {
     for (const std::string_view protocol : {std::string_view{}, std::string_view{"connect-udp"}}) {
         for (const std::string_view length : {std::string_view{"0"}, std::string_view{"3"}}) {
-            auto server = started_server();
+            auto server = server_without_preface();
             auto wire = opening_wire();
             auto block = connect_block(protocol);
             ruvia::hpack_encoder::encode_header(block, "content-length", length);
@@ -796,7 +736,7 @@ TEST(Ruvia, http2_connect_accepts_zero_content_length_and_resets_nonzero) {
 // carrying a WebSocket frame before the 200 handshake response is committed.
 TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_with_end_stream) {
     {
-        auto server = started_server();
+        auto server = server_without_preface();
         auto wire = opening_wire();
         auto block = connect_block("websocket");
         ruvia::hpack_encoder::encode_header(block, "content-length", "0");
@@ -813,7 +753,7 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         }
     }
     {
-        auto server = started_server();
+        auto server = server_without_preface();
         auto wire = opening_wire();
         auto block = connect_block("websocket");
         append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, block);
@@ -843,7 +783,7 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
     {
         // The same early data split across a data frame and an empty
         // DATA(END_STREAM) must reach the same handshake verdict.
-        auto server = started_server();
+        auto server = server_without_preface();
         auto wire = opening_wire();
         auto block = connect_block("websocket");
         append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, block);
@@ -1496,21 +1436,20 @@ std::size_t advertised_receive_window(std::string_view output) {
     std::uint32_t connection_window = 65535;
     std::uint32_t stream_window = 65535;
     while (!output.empty()) {
-        const auto header = ruvia::parse_http2_frame_header(ruvia::as_bytes(output));
-        if (!header || output.size() < ruvia::http2_frame_header_bytes + header->length_) {
+        const auto frame = next_frame(output);
+        if (!frame) {
             throw std::logic_error("invalid initial HTTP/2 output");
         }
-        const auto payload = output.substr(ruvia::http2_frame_header_bytes, header->length_);
-        if (header->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::settings)) {
+        const auto payload = frame->payload_;
+        if (frame->is(ruvia::http2_frame_type::settings)) {
             for (std::size_t index = 0; index + 6 <= payload.size(); index += 6) {
                 if (payload[index] == 0 && payload[index + 1] == 4) {
                     stream_window = read_u32(payload.substr(index + 2));
                 }
             }
-        } else if (header->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::window_update) && header->stream_id_ == 0) {
+        } else if (frame->is(ruvia::http2_frame_type::window_update) && frame->header_.stream_id_ == 0) {
             connection_window += read_u32(payload) & 0x7fffffffU;
         }
-        output.remove_prefix(ruvia::http2_frame_header_bytes + header->length_);
     }
     return (std::min)(connection_window, stream_window);
 }
@@ -1536,8 +1475,7 @@ TEST(Ruvia, http2_public_receive_credit_restores_exact_window) {
     EXPECT_TRUE(submitted.has_value());
     (void)ruvia::test::drain_output(client);
 
-    std::string wire;
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+    auto wire = settings_frame();
     // The client's advertised stream window applies once the peer ACKs it.
     append_frame(wire, ruvia::http2_frame_type::settings, 0x1, 0, {});
     std::string block;
@@ -1698,8 +1636,7 @@ TEST(Ruvia, http2_request_pseudo_headers_huffman_dynamic_index_and_continuation)
 
 TEST(Ruvia, http2_request_pseudo_headers_preserve_both_connect_forms) {
     for (const bool extended : {false, true}) {
-        auto server = ruvia::http2_connection::server();
-        (void)ruvia::test::drain_output(server);
+        auto server = server_without_preface();
         std::string block;
         if (extended) {
             encode_pseudo_header(block, pseudo_header::protocol);
@@ -1790,11 +1727,7 @@ TEST(Ruvia, http2_request_head_reacquires_views_after_move_and_outlives_connecti
 
 TEST(Ruvia, http2_locally_synthesized_push_has_no_received_pseudo_header_order) {
     ruvia::test::output_relay relay;
-    auto client = ruvia::http2_connection::client({.enable_push_ = true});
-    auto server = ruvia::http2_connection::server();
-    relay.transfer(client, server);
-    relay.transfer(server, client);
-    relay.transfer(client, server);
+    auto [client, server] = connected_peers(relay, {.enable_push_ = true});
     EXPECT_TRUE(client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test"}).has_value());
     relay.transfer(client, server);
     auto parent = take_request_head(server);
@@ -1825,11 +1758,7 @@ TEST(Ruvia, http2_non_http_request_path_accepts_opaque_and_empty_values) {
     }
     {
         ruvia::test::output_relay relay;
-        auto client = ruvia::http2_connection::client();
-        auto server = ruvia::http2_connection::server();
-        relay.transfer(client, server);
-        relay.transfer(server, client);
-        relay.transfer(client, server);
+        auto [client, server] = connected_peers(relay);
         const auto submitted = client.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
         ASSERT_TRUE(submitted.has_value());
         relay.transfer(client, server);
@@ -1843,11 +1772,7 @@ TEST(Ruvia, http2_non_http_request_path_accepts_opaque_and_empty_values) {
 
 TEST(Ruvia, http2_extended_connect_empty_path_round_trips_only_for_non_http_schemes) {
     ruvia::test::output_relay relay;
-    auto client = ruvia::http2_connection::client();
-    auto server = ruvia::http2_connection::server();
-    relay.transfer(client, server);
-    relay.transfer(server, client);
-    relay.transfer(client, server);
+    auto [client, server] = connected_peers(relay);
     const auto submitted = client.submit_request_head({.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
     ASSERT_TRUE(submitted.has_value());
     relay.transfer(client, server);
@@ -1867,7 +1792,7 @@ TEST(Ruvia, http2_extended_connect_empty_path_round_trips_only_for_non_http_sche
              rejected_head{"example", "https", ""},
              rejected_head{"websocket", "custom", ""},
          }) {
-        auto peer = started_server();
+        auto peer = server_without_preface();
         auto wire = opening_wire();
         std::string block;
         ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
@@ -2031,35 +1956,10 @@ private:
     }
 };
 
-void append_setting(std::string& payload, std::uint16_t id, std::uint32_t value) {
-    const std::array<char, 6> entry{static_cast<char>(id >> 8), static_cast<char>(id), static_cast<char>(value >> 24), static_cast<char>(value >> 16), static_cast<char>(value >> 8), static_cast<char>(value)};
-    payload.append(entry.data(), entry.size());
-}
-
-std::string window_payload(std::uint32_t increment) {
-    const std::array<char, 4> bytes{static_cast<char>(increment >> 24), static_cast<char>(increment >> 16), static_cast<char>(increment >> 8), static_cast<char>(increment)};
-    return std::string(bytes.data(), bytes.size());
-}
-
 std::string priority_payload(std::uint32_t dependency, unsigned weight, bool exclusive) {
-    auto payload = window_payload(dependency | (exclusive ? 0x80000000U : 0));
+    auto payload = u32_bytes(dependency | (exclusive ? 0x80000000U : 0));
     payload.push_back(static_cast<char>(weight - 1));
     return payload;
-}
-
-std::string request_block() {
-    std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/metadata");
-    return block;
-}
-
-std::string server_preface() {
-    std::string wire(ruvia::http2_client_preface);
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
-    return wire;
 }
 
 }  // namespace
@@ -2070,16 +1970,15 @@ TEST(Ruvia, http2_receive_frame_metadata_off_produces_no_metadata_events) {
         std::string settings;
         append_setting(settings, 3, 13);
         append_setting(settings, 0xfefe, 1);
-        std::string wire = role == ruvia::http_connection_role::server ? std::string(ruvia::http2_client_preface) : std::string{};
-        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, settings);
+        auto wire = role == ruvia::http_connection_role::server ? client_preface(settings) : settings_frame(settings);
         append_frame(wire, ruvia::http2_frame_type::priority, 0, 7, priority_payload(0, 16, false));
-        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(5));
+        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(5));
         if (role == ruvia::http_connection_role::server) {
-            const auto block = request_block();
+            const auto block = request_block("GET", "/metadata");
             auto headers = priority_payload(0, 32, true);
             headers.append(block.data(), block.size());
             append_frame(wire, ruvia::http2_frame_type::headers, 0x24, 1, headers);
-            append_frame(wire, ruvia::http2_frame_type::window_update, 0, 1, window_payload(5));
+            append_frame(wire, ruvia::http2_frame_type::window_update, 0, 1, u32_bytes(5));
         }
         EXPECT_TRUE(connection.feed(wire) == ruvia::http2_feed_status::accepted);
         received_log log;
@@ -2107,8 +2006,7 @@ TEST(Ruvia, http2_receive_settings_fold_known_duplicates_and_keep_unknown_entrie
         append_setting(payload, 3, 13);
         append_setting(payload, 3, 7);
         append_setting(payload, 0xfefe, 0);
-        std::string wire = role == ruvia::http_connection_role::server ? std::string(ruvia::http2_client_preface) : std::string{};
-        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, payload);
+        auto wire = role == ruvia::http_connection_role::server ? client_preface(payload) : settings_frame(payload);
         append_frame(wire, ruvia::http2_frame_type::settings, 1, 0);
         append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
         EXPECT_TRUE(connection.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -2143,7 +2041,7 @@ TEST(Ruvia, http2_receive_settings_fold_known_duplicates_and_keep_unknown_entrie
 
 TEST(Ruvia, http2_receive_invalid_later_setting_does_not_publish_partial_frame) {
     auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
-    std::string wire = server_preface();
+    std::string wire = client_preface();
     std::string payload;
     append_setting(payload, 3, 19);
     append_setting(payload, 4, 0x80000000U);
@@ -2161,11 +2059,11 @@ TEST(Ruvia, http2_receive_invalid_later_setting_does_not_publish_partial_frame) 
 TEST(Ruvia, http2_receive_byte_fragments_publish_only_complete_frames) {
     auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
     received_log log;
-    std::string wire = server_preface();
+    std::string wire = client_preface();
     const auto settings_end = wire.size();
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(5));
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(5));
     const auto first_window_end = wire.size();
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(11));
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(11));
     for (std::size_t index = 0; index != wire.size(); ++index) {
         const auto status = server.feed(std::string_view(wire).substr(index, 1));
         EXPECT_TRUE(status == ruvia::http2_feed_status::accepted);
@@ -2185,14 +2083,14 @@ TEST(Ruvia, http2_receive_padded_headers_priority_precedes_continued_request_and
     for (const bool continued : {false, true}) {
         auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
         received_log log;
-        auto block = request_block();
+        auto block = request_block("GET", "/metadata");
         const auto split = continued ? block.size() / 2 : block.size();
         std::string payload(1, '\x03');
         payload += priority_payload(0, 256, true);
         payload.append(block.data(), split);
         payload.append(3, '\0');
-        std::string wire = server_preface();
-        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(3));
+        std::string wire = client_preface();
+        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(3));
         append_frame(wire, ruvia::http2_frame_type::headers, continued ? 0x29 : 0x2d, 1, payload);
         if (continued) {
             EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -2204,7 +2102,7 @@ TEST(Ruvia, http2_receive_padded_headers_priority_precedes_continued_request_and
         }
         // A PRIORITY frame publishes nothing (RFC 9113 §5.3.2 deprecates it).
         append_frame(wire, ruvia::http2_frame_type::priority, 0, 5, priority_payload(0, 1, false));
-        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(9));
+        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(9));
         EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
         log.drain(server);
         EXPECT_EQ(log.count_, 5u);
@@ -2234,8 +2132,8 @@ TEST(Ruvia, http2_receive_padded_headers_priority_precedes_continued_request_and
 TEST(Ruvia, http2_receive_window_updates_only_report_applied_credit) {
     auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
     received_log log;
-    auto block = request_block();
-    std::string wire = server_preface();
+    auto block = request_block("GET", "/metadata");
+    std::string wire = client_preface();
     append_frame(wire, ruvia::http2_frame_type::headers, 5, 3, block);
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     log.drain(server);
@@ -2243,9 +2141,9 @@ TEST(Ruvia, http2_receive_window_updates_only_report_applied_credit) {
     EXPECT_TRUE(log.records_[1].kind_ == received_kind::request_head);
     log.count_ = 0;
     wire.clear();
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 1, window_payload(0));  // 跳过的闭流：忽略。
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 3, window_payload(17));
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(23));
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 1, u32_bytes(0));  // 跳过的闭流：忽略。
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 3, u32_bytes(17));
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(23));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
     log.drain(server);
     EXPECT_EQ(log.count_, 2u);
@@ -2259,7 +2157,7 @@ TEST(Ruvia, http2_receive_window_updates_only_report_applied_credit) {
     // nghttp2 treats a zero increment on a live stream as a connection error.
     log.count_ = 0;
     wire.clear();
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 3, window_payload(0));
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 3, u32_bytes(0));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::protocol_failure);
     log.drain(server);
     EXPECT_EQ(log.count_, 0u);
@@ -2269,8 +2167,8 @@ TEST(Ruvia, http2_receive_window_updates_only_report_applied_credit) {
 TEST(Ruvia, http2_receive_rejected_connection_window_and_malformed_priority_are_not_published) {
     for (const auto type : {ruvia::http2_frame_type::window_update, ruvia::http2_frame_type::priority}) {
         auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
-        std::string wire = server_preface();
-        append_frame(wire, type, 0, type == ruvia::http2_frame_type::window_update ? 0 : 1, window_payload(0));
+        std::string wire = client_preface();
+        append_frame(wire, type, 0, type == ruvia::http2_frame_type::window_update ? 0 : 1, u32_bytes(0));
         EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::protocol_failure);
         received_log log;
         log.drain(server);
@@ -2285,7 +2183,7 @@ TEST(Ruvia, http2_receive_malformed_headers_do_not_publish_priority_or_request) 
     // reported by nghttp2 as connection PROTOCOL_ERROR.
     for (const bool missing_priority : {false, true}) {
         auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
-        std::string wire = server_preface();
+        std::string wire = client_preface();
         std::string payload(1, missing_priority ? '\0' : '\x08');
         payload += priority_payload(0, 1, false);
         if (missing_priority) {
@@ -2303,8 +2201,8 @@ TEST(Ruvia, http2_receive_malformed_headers_do_not_publish_priority_or_request) 
 
 TEST(Ruvia, http2_receive_window_overflow_does_not_publish_rejected_credit) {
     auto server = ruvia::http2_connection::server({.receive_frame_metadata_ = true});
-    std::string wire = server_preface();
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(0x7fffffffU));
+    std::string wire = client_preface();
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(0x7fffffffU));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::protocol_failure);
     received_log log;
     log.drain(server);
@@ -2359,9 +2257,8 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_settings_priority_and_fragmented_h
         append_setting(settings, 3, 29);
         append_setting(settings, 1, 1024);
         append_setting(settings, 1, 4096);
-        std::string wire(ruvia::http2_client_preface);
-        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, settings);
-        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(7340033));
+        auto wire = client_preface(settings);
+        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(7340033));
         append_frame(wire, ruvia::http2_frame_type::priority, 0, 3, priority_payload(0, 256, true));
         // RFC 7541 C.4.1: Huffman-coded authority inserted at dynamic index 62.
         const std::string_view block("\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff", 17);
@@ -2430,7 +2327,7 @@ TEST(Ruvia, http2_header_observer_sees_extended_connect_order_before_semantic_re
             ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
         }
         ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
-        auto wire = server_preface();
+        auto wire = client_preface();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
         ASSERT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
         bool request_received = false;
@@ -2459,8 +2356,7 @@ TEST(Ruvia, http2_frame_observer_includes_unknown_extensions_without_advertiseme
         auto connection = role == ruvia::http_connection_role::server
             ? ruvia::http2_connection::server({.frame_observer_ = &wire_observation_log::frame, .observer_context_ = &observed})
             : ruvia::http2_connection::client({.frame_observer_ = &wire_observation_log::frame, .observer_context_ = &observed});
-        std::string wire = role == ruvia::http_connection_role::server ? std::string(ruvia::http2_client_preface) : std::string{};
-        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
+        auto wire = role == ruvia::http_connection_role::server ? client_preface() : settings_frame();
         append_frame(wire, static_cast<ruvia::http2_frame_type>(0xee), 0, 0, "unknown");
         // ORIGIN is not enabled, and servers never process ALTSVC. These
         // malformed opaque payloads must remain ignored with observation on.
@@ -2468,7 +2364,7 @@ TEST(Ruvia, http2_frame_observer_includes_unknown_extensions_without_advertiseme
         if (role == ruvia::http_connection_role::server) {
             append_frame(wire, ruvia::http2_frame_type::alternative_service, 0, 0, "x");
         }
-        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(19));
+        append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(19));
         EXPECT_TRUE(connection.feed(wire) == ruvia::http2_feed_status::accepted);
         EXPECT_FALSE(connection.connection_error().has_value());
         while (auto event = connection.next_event()) {
@@ -2486,8 +2382,8 @@ TEST(Ruvia, http2_frame_observer_includes_unknown_extensions_without_advertiseme
 TEST(Ruvia, http2_frame_observation_does_not_weaken_mandatory_protocol_rejection) {
     wire_observation_log observed;
     auto server = ruvia::http2_connection::server({.frame_observer_ = &wire_observation_log::frame, .observer_context_ = &observed});
-    auto wire = server_preface();
-    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, window_payload(0));
+    auto wire = client_preface();
+    append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, u32_bytes(0));
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::protocol_failure);
     EXPECT_TRUE(server.connection_error() == ruvia::http2_error_code::protocol_error);
     ASSERT_EQ(observed.frames_.size(), 2u);
@@ -2507,8 +2403,7 @@ TEST(Ruvia, http2_frame_observer_preserves_enabled_origin_and_alternative_servic
             ASSERT_TRUE(alternative_frame.has_value());
             const auto& origin_bytes = *origin_frame;
             const auto& alternative_bytes = *alternative_frame;
-            std::string wire;
-            append_frame(wire, ruvia::http2_frame_type::settings, 0, 0);
+            auto wire = settings_frame();
             wire.append(ruvia::as_chars(origin_bytes));
             append_frame(wire, static_cast<ruvia::http2_frame_type>(0xee), 0, 0, "discard me");
             wire.append(ruvia::as_chars(alternative_bytes));

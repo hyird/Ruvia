@@ -16,8 +16,8 @@
 #include <asio.hpp>
 #include <asio/ssl/stream.hpp>
 #include <gtest/gtest.h>
-#include <tl/expected.hpp>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
@@ -40,25 +40,8 @@
 #include "ruvia/http2_hpack.h"
 #endif
 
-namespace {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return *std::move(result);
-}
-
-inline void check_client(tl::expected<void, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-}
-
-}  // namespace
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 namespace http_client_request_controls_test {
 

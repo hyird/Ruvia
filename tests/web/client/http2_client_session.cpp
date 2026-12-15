@@ -29,6 +29,7 @@
 
 #include "content_decoding_fixture.h"
 #include "http_client_fixture.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/function_ref.h"
@@ -44,28 +45,6 @@
 #include "ruvia/task_scope.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
-
-namespace {
-
-[[noreturn]] void throw_client_failure(const ruvia::http_client_failure& error) {
-    throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-}
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        throw_client_failure(result.error());
-    }
-    return std::move(*result);
-}
-
-void check_client(tl::expected<void, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        throw_client_failure(result.error());
-    }
-}
-
-}  // namespace
 
 namespace http2_liveness_test {
 using namespace ruvia::http_client_test;
@@ -231,7 +210,7 @@ private:
 };
 
 [[nodiscard]] ruvia::http_client_config local_http2_client_config(std::string_view base_url) {
-    auto config = local_http_client_config(base_url);
+    ruvia::http_client_config config{.base_url_ = base_url};
     config.connection_limits_.max_open_ = 1;
     config.versions_ = ruvia::http_client_versions{.http1_ = false};
     config.request_timeout_ = std::chrono::seconds(20);
@@ -389,7 +368,7 @@ private:
 using tcp_origin_connection = http2_origin_connection<asio::ip::tcp::socket>;
 
 [[nodiscard]] ruvia::http_client_config http2_client_config(std::string_view base_url) {
-    auto config = local_http_client_config(base_url);
+    ruvia::http_client_config config{.base_url_ = base_url};
     config.connection_limits_.max_open_ = 1;
     config.versions_ = ruvia::http_client_versions{.http1_ = false};
     config.request_timeout_ = std::chrono::seconds(5);
@@ -406,7 +385,7 @@ using tcp_origin_connection = http2_origin_connection<asio::ip::tcp::socket>;
 [[nodiscard]] ruvia::task<void> send_and_keep(ruvia::http_client& client, std::string_view target, std::optional<std::string>& body, bool& done, ruvia::worker_signal& done_signal) {
     if (auto response = co_await client.ref().get(target).send()) {
         if (const auto bytes_value = co_await response->bytes()) {
-            body.emplace(response_text(*bytes_value));
+            body.emplace(bytes_value->text());
         }
     }
     done = true;
@@ -531,8 +510,8 @@ TEST(Ruvia, http2_client_uses_available_stream_capacity_across_connections) {
         peer_done.notify();
     });
 
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(acceptor.local_endpoint().port())));
-    auto config = local_http_client_config(config_url);
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
+    ruvia::http_client_config config{.base_url_ = config_url};
     config.connection_limits_.max_open_ = 2;
     config.max_concurrent_http2_streams_per_connection_ = 2;
     config.versions_ = ruvia::http_client_versions{.http1_ = false};
@@ -628,15 +607,15 @@ TEST(Ruvia, http2_cold_start_cancelled_waiter_does_not_close_active_session) {
         peer_finished = true;
         peer_done.notify();
     });
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(acceptor.local_endpoint().port())));
-    auto config = local_http_client_config(config_url);
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
+    ruvia::http_client_config config{.base_url_ = config_url};
     config.connection_limits_.max_open_ = 1;
     config.versions_ = ruvia::http_client_versions{.http1_ = false};
     ruvia::http_client client(worker.attachment_.loop(), config);
     const auto send_first = [](ruvia::http_client& c, bool& ok_out) -> ruvia::task<void> {
         auto response = unwrap_client(co_await c.ref().get("/first").send());
         const auto body = unwrap_client(co_await response.bytes());
-        ok_out = response.status() == ruvia::http_status::ok && std::string_view(reinterpret_cast<const char*>(body.bytes().data()), body.size()) == "first-ok";
+        ok_out = response.status() == ruvia::http_status::ok && body.text() == "first-ok";
     };
     const auto send_second = [](ruvia::http_client& c, ruvia::stop_token token, bool& cancelled_out) -> ruvia::task<void> {
         const auto result = co_await c.ref().with_options({.stop_token_ = std::move(token)}).get("/second").send();
@@ -764,8 +743,8 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
         peer_finished = true;
         peer_done.notify();
     });
-    const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(acceptor.local_endpoint().port())));
-    auto config = local_http_client_config(config_url);
+    const std::string config_url = "https://localhost:" + std::to_string(acceptor.local_endpoint().port());
+    ruvia::http_client_config config{.base_url_ = config_url};
     config.tls_.ca_file_ = identity.ca_file_;
     config.connection_limits_.max_open_ = 1;
     config.versions_ = ruvia::http_client_versions{};
@@ -781,13 +760,13 @@ TEST(Ruvia, http_client_alpn_renegotiates_after_http2_disconnect_and_closes_on_m
             auto first = unwrap_client(co_await negotiate_client.ref().get("/first").send());
             EXPECT_TRUE(first.protocol_version() == ruvia::http_protocol_version::http2);
             const auto first_body = unwrap_client(co_await first.bytes());
-            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(first_body.bytes().data()), first_body.size()), "h2-ok");
+            EXPECT_EQ(first_body.text(), "h2-ok");
         }
         {
             auto second = unwrap_client(co_await negotiate_client.ref().get("/second").send());
             EXPECT_TRUE(second.protocol_version() == ruvia::http_protocol_version::http11);
             const auto second_body = unwrap_client(co_await second.bytes());
-            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(second_body.bytes().data()), second_body.size()), "h1-ok");
+            EXPECT_EQ(second_body.text(), "h1-ok");
         }
         const auto mismatch = co_await h2_only_client.ref().get("/mismatch").send();
         const bool protocol_unavailable = !mismatch && mismatch.error().code() == ruvia::make_error_code(ruvia::http_client_errc::protocol_unavailable);
@@ -1461,7 +1440,7 @@ TEST(Ruvia, http2_client_stream_timeout_evicts_a_silent_session) {
         co_await fresh.read_until_end();
     };
     origin.start(script());
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
     auto config = http2_client_config(config_url);
     config.read_timeout_ = std::chrono::milliseconds(200);
     ruvia::http_client client(worker.attachment_.loop(), config);
@@ -1508,7 +1487,7 @@ TEST(Ruvia, http2_client_stream_timeout_keeps_a_session_that_answers_other_strea
         co_await only.read_until_end();
     };
     origin.start(script());
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
     auto config = http2_client_config(config_url);
     config.read_timeout_ = std::chrono::milliseconds(300);
     ruvia::http_client client(worker.attachment_.loop(), config);
@@ -1550,7 +1529,7 @@ TEST(Ruvia, http2_client_idle_timeout_closes_a_connection_without_streams) {
     test_worker worker(io);
     http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::answer);
     peer.start();
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(peer.port());
     auto config = local_http2_client_config(config_url);
     config.idle_timeout_ = std::chrono::milliseconds(100);
     ruvia::http_client client(worker.attachment_.loop(), config);
@@ -1573,7 +1552,7 @@ TEST(Ruvia, http2_client_ping_fails_a_silent_connection) {
     test_worker worker(io);
     http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::silent_after_request);
     peer.start();
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(peer.port());
     auto config = local_http2_client_config(config_url);
     config.read_timeout_ = std::nullopt;
     config.http2_ping_interval_ = std::chrono::milliseconds(100);
@@ -1602,7 +1581,7 @@ TEST(Ruvia, http2_client_ping_ack_keeps_a_quiet_connection_alive) {
     test_worker worker(io);
     http2_liveness_peer peer(io, worker.worker_, http2_liveness_peer::mode_type::answer_after_pings);
     peer.start();
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(peer.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(peer.port());
     auto config = local_http2_client_config(config_url);
     config.read_timeout_ = std::nullopt;
     config.http2_ping_interval_ = std::chrono::milliseconds(100);
@@ -1635,7 +1614,7 @@ TEST(Ruvia, http2_client_draining_session_bounds_a_new_request_by_acquire_timeou
         co_await first.read_until_end();
     };
     origin.start(script());
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
     auto config = http2_client_config(config_url);
     config.request_timeout_ = std::nullopt;
     config.acquire_timeout_ = std::chrono::milliseconds(200);
@@ -1699,7 +1678,7 @@ TEST(Ruvia, http2_client_draining_session_yields_to_a_free_slot) {
         co_await draining.read_until_end();
     };
     origin.start(script());
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
     auto config = http2_client_config(config_url);
     config.connection_limits_.max_open_ = 2;
     config.max_concurrent_http2_streams_per_connection_ = 2;
@@ -1774,7 +1753,7 @@ TEST(Ruvia, http2_client_retries_only_idempotent_requests_after_a_reused_connect
         }
     };
     origin.start(script());
-    const std::string client_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
+    const std::string client_url = "http://127.0.0.1:" + std::to_string(origin.port());
     ruvia::http_client client(worker.attachment_.loop(), http2_client_config(client_url));
     ruvia::task_scope requests(worker.worker_);
     auto operation = [&]() -> ruvia::task<void> {
@@ -1873,7 +1852,7 @@ TEST(Ruvia, http2_client_stream_capacity_wait_is_an_acquisition) {
         co_await only.read_until_end();
     };
     origin.start(script());
-    const std::string config_url = std::move(std::string("http://127.0.0.1:").append(std::to_string(origin.port())));
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
     auto config = http2_client_config(config_url);
     config.request_timeout_ = std::nullopt;
     config.acquire_timeout_ = std::chrono::milliseconds(500);
@@ -1968,7 +1947,7 @@ TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
         for (const std::string_view body : {std::string_view("h1-ok"), std::string_view("h1-again")}) {
             std::string request{};
             co_await asio::async_read_until(stream, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
-            const std::string response = std::move(std::string("HTTP/1.1 200 OK\r\nContent-Length: ").append(std::to_string(body.size()))) + "\r\n\r\n" + std::string(body);
+            const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
             co_await asio::async_write(stream, asio::buffer(response), asio::use_awaitable);
         }
         std::array<char, 64> input{};
@@ -1978,8 +1957,8 @@ TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
         }
     };
     origin.start(script());
-    const std::string config_url = std::move(std::string("https://localhost:").append(std::to_string(origin.port())));
-    auto config = local_http_client_config(config_url);
+    const std::string config_url = "https://localhost:" + std::to_string(origin.port());
+    ruvia::http_client_config config{.base_url_ = config_url};
     config.tls_.ca_file_ = identity.ca_file_;
     config.connection_limits_.max_open_ = 1;
     config.request_timeout_ = std::chrono::seconds(5);

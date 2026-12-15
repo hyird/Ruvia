@@ -202,7 +202,7 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
         // DATA delivered while reading the QPACK encoder stream comes from
         // nghttp3's buffered request input, which it frees before returning.
         const bool own_payload = self.own_data_events_ || self.input_stream_id_ != stream_id;
-        self.events_.push_data(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, byte_view(reinterpret_cast<const std::byte*>(data), size), own_payload, self.credit_ledger_.ledger_));
+        self.events_.push_data(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, data_kind, byte_view(reinterpret_cast<const std::byte*>(data), size), own_payload, *self.credit_ledger_));
     });
 }
 

@@ -21,6 +21,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -44,14 +45,7 @@
 namespace standalone_websocket_test {
 using namespace std::chrono_literals;
 
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return std::move(*result);
-}
+using ruvia::http_client_test::unwrap_client;
 
 struct target final {
     std::string origin_;

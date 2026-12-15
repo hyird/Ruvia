@@ -24,6 +24,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -43,18 +44,7 @@
 #include <unistd.h>
 #endif
 
-namespace {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return std::move(*result);
-}
-
-}  // namespace
+using ruvia::http_client_test::unwrap_client;
 
 namespace standalone_server_test {
 using namespace std::chrono_literals;

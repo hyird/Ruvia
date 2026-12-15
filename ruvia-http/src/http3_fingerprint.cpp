@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <new>
 #include <stdexcept>
-#include <string_view>
 
+#include "http_fingerprint.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http3_connection.h"
 
@@ -78,40 +78,11 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
                 if (field.stream_id_ != *first_request_stream_id_) {
                     return;
                 }
-                const std::size_t remaining = max_bytes_ - bytes_seen_;
-                if (field.name_.size() > remaining || field.value_.size() > remaining - field.name_.size()) {
+                if (!detail::append_fingerprint_field(field, max_bytes_ - bytes_seen_, "pr", pseudo_headers_, saw_regular_header_)) {
                     phase_ = phase::failed;
                     return;
                 }
                 bytes_seen_ += field.name_.size() + field.value_.size();
-                if (!field.name_.empty() && field.name_.front() == ':') {
-                    if (saw_regular_header_) {
-                        phase_ = phase::failed;
-                        return;
-                    }
-                    std::string_view token{};
-                    if (field.name_ == ":method") {
-                        token = "m";
-                    } else if (field.name_ == ":authority") {
-                        token = "a";
-                    } else if (field.name_ == ":scheme") {
-                        token = "s";
-                    } else if (field.name_ == ":path") {
-                        token = "p";
-                    } else if (field.name_ == ":protocol") {
-                        token = "pr";
-                    } else if (field.name_.size() > 1U) {
-                        token = field.name_.substr(1, 1);
-                    }
-                    if (!token.empty()) {
-                        if (!pseudo_headers_.empty()) {
-                            pseudo_headers_.push_back(',');
-                        }
-                        pseudo_headers_.append(token);
-                    }
-                } else {
-                    saw_regular_header_ = true;
-                }
                 break;
             }
             case http3_field_observation_phase::end:

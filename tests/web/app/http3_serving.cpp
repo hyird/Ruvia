@@ -39,6 +39,7 @@
 #include <openssl/ssl.h>
 
 #include "http3_test_client.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
@@ -63,23 +64,8 @@
 namespace http3_serving_test {
 using namespace std::chrono_literals;
 
-[[noreturn]] void throw_client_failure(const ruvia::http_client_failure& error) {
-    throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-}
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        throw_client_failure(result.error());
-    }
-    return std::move(*result);
-}
-
-void check_client(tl::expected<void, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        throw_client_failure(result.error());
-    }
-}
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 constexpr auto client_timeout = 5s;
 constexpr std::size_t echo_bytes = 1536 * 1024;

@@ -14,8 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
-#include <tuple>
-#include <vector>
+#include <utility>
 
 #include <asio.hpp>
 #include <gtest/gtest.h>
@@ -26,9 +25,11 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_scope.h"
@@ -188,30 +189,23 @@ ruvia::task<ruvia::http_response> connect_routes::slow_upload(ruvia::context& co
     body = std::string(std::to_string(total));
     co_return context_value.text(std::move(body));
 }
-ruvia::task<void> flush_peer(asio::ip::tcp::socket& socket, ruvia::http2_connection& connection) {
-    std::string bytes;
-    while (connection.wants_write()) {
-        bytes.clear();
-        (void)connection.drain_output_batch(16384, bytes);
-        const auto completion = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-            asio::async_write(socket, asio::buffer(bytes), std::move(handler));
-        });
-        if (completion.code()) {
-            throw std::system_error(completion.code());
-        }
+
+void check_io(std::error_code error) {
+    if (error) {
+        throw std::system_error(error);
     }
 }
-TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_requests_available) {
+
+void run_connected(ruvia::function_ref<ruvia::task<void>(asio::ip::tcp::socket&)> scenario) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     std::exception_ptr failure;
     ruvia::test::http_server_fixture server;
+    asio::ip::tcp::socket socket(io);
+    bool expired = false;
     auto run = [&]() -> ruvia::task<void> {
-        auto& observation_value = *observation;
-        asio::ip::tcp::socket socket(io);
-        asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
-        bool expired = false;
-        watchdog_value.async_wait([&](std::error_code error) {
+        asio::steady_timer watchdog(io, std::chrono::seconds(5));
+        watchdog.async_wait([&](std::error_code error) {
             if (!error) {
                 expired = true;
                 ruvia::close_socket(socket);
@@ -221,721 +215,443 @@ TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_req
             const auto connected = co_await ruvia::async_asio([&](auto handler) {
                 socket.async_connect(server.endpoint(), std::move(handler));
             });
-            if (connected.code()) {
-                throw std::system_error(connected.code());
+            check_io(connected.code());
+            co_await scenario(socket);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        ruvia::close_socket(socket);
+        (void)watchdog.cancel();
+        server.finish();
+        EXPECT_TRUE(!expired);
+        attachment.request_stop();
+    };
+    auto root = attachment.loop().submit(run()).take_value();
+    io.run();
+    std::move(root).take_value();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+struct frame_view final {
+    ruvia::http2_frame_header header_;
+    std::string_view payload_;
+};
+
+// Leave an incomplete frame in the input until the next socket read.
+[[nodiscard]] std::optional<frame_view> next_frame(std::string_view& input) {
+    const auto header = ruvia::parse_http2_frame_header(ruvia::as_bytes(input));
+    if (!header || header->length_ > input.size() - ruvia::http2_frame_header_bytes) {
+        return std::nullopt;
+    }
+    input.remove_prefix(ruvia::http2_frame_header_bytes);
+    const auto payload = input.substr(0, header->length_);
+    input.remove_prefix(header->length_);
+    return frame_view{*header, payload};
+}
+
+[[nodiscard]] std::string request_block(std::string_view method, std::string_view path) {
+    std::string block;
+    ruvia::hpack_encoder::encode_header(block, ":method", method);
+    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::hpack_encoder::encode_header(block, ":path", path);
+    return block;
+}
+
+[[nodiscard]] auto write_wire(asio::ip::tcp::socket& socket, std::string_view wire) {
+    return ruvia::async_asio<std::size_t>([&socket, wire](auto handler) {
+        asio::async_write(socket, asio::buffer(wire), std::move(handler));
+    });
+}
+
+struct client_peer final {
+    asio::ip::tcp::socket& socket_;
+    std::string_view name_;
+    std::string* received_wire_{};
+    std::array<char, 16384> input_{};
+    ruvia::http2_connection connection_ = ruvia::http2_connection::client();
+
+    ruvia::task<void> flush() {
+        std::string bytes;
+        while (connection_.wants_write()) {
+            bytes.clear();
+            (void)connection_.drain_output_batch(16384, bytes);
+            check_io((co_await write_wire(socket_, bytes)).code());
+        }
+    }
+
+    ruvia::task<void> pump() {
+        const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+            socket_.async_read_some(asio::buffer(input_), std::move(handler));
+        });
+        check_io(read.code());
+        const std::string_view bytes(input_.data(), read.value());
+        if (received_wire_) {
+            received_wire_->append(bytes);
+        }
+        if (connection_.feed(bytes) == ruvia::http2_feed_status::protocol_failure) {
+            throw std::runtime_error(std::string(name_) + " peer protocol failure");
+        }
+    }
+
+    ruvia::task<void> negotiate() {
+        co_await flush();
+        while (!connection_.peer_settings()) {
+            co_await pump();
+            while (connection_.next_event()) {
+                if (connection_.connection_error()) {
+                    throw std::runtime_error(std::string(name_) + " SETTINGS failure");
+                }
             }
-            auto peer = ruvia::http2_connection::client();
-            std::array<char, 16384> input{};
-            std::string received_wire{};
-            auto pump = [&]() -> ruvia::task<void> {
-                const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    socket.async_read_some(asio::buffer(input), std::move(handler));
-                });
-                if (read.code()) {
-                    throw std::system_error(read.code());
-                }
-                received_wire.append(input.data(), read.value());
-                if (peer.feed(std::string_view(input.data(), read.value())) == ruvia::http2_feed_status::protocol_failure) {
-                    throw std::runtime_error("CONNECT peer protocol failure");
-                }
-            };
-            co_await flush_peer(socket, peer);
-            while (!peer.peer_settings().has_value()) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (peer.connection_error()) {
-                        throw std::runtime_error("CONNECT SETTINGS failure");
-                    }
-                }
-                co_await flush_peer(socket, peer);
-            }
-            for (unsigned round = 0; round != 3; ++round) {
-                observation_value.return_early_ = round == 2;
-                const auto request = round != 1 ? peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "TARGET.TEST:443"}) : peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "test-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/udp/target.test/443"});
-                if (!request) {
-                    throw std::runtime_error("CONNECT request submission rejected");
-                }
-                const auto id = *request;
-                co_await flush_peer(socket, peer);
-                bool established = false;
-                while (!established) {
-                    co_await pump();
-                    while (auto event = peer.next_event()) {
-                        if (const auto* head = event->response_head()) {
-                            EXPECT_TRUE(head->stream_id() == id);
-                            EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
-                            EXPECT_TRUE(std::ranges::none_of(head->head().headers(), [](const auto& header_value) {
-                                return header_value.name() == "content-length";
-                            }));
-                            established = true;
-                        }
-                        if (event->stream_closed() || peer.connection_error()) {
-                            throw std::runtime_error("CONNECT handshake reset");
-                        }
-                    }
-                    co_await flush_peer(socket, peer);
-                }
-                const std::string payload_value(100003, 't');
-                if (round == 2) {
-                    bool reset = false;
-                    while (!reset) {
-                        co_await pump();
-                        while (auto event = peer.next_event()) {
-                            if (event->stream_closed()) {
-                                reset = true;
-                            }
-                            EXPECT_TRUE(!peer.connection_error());
-                        }
-                        co_await flush_peer(socket, peer);
-                    }
-                    bool sent_fin = false;
-                    for (std::size_t offset = 0; offset + ruvia::http2_frame_header_bytes <= received_wire.size();) {
-                        const auto header_value = ruvia::parse_http2_frame_header(ruvia::as_bytes(std::string_view(received_wire.data() + offset, received_wire.size() - offset)));
-                        if (!header_value || header_value->length_ > received_wire.size() - offset - ruvia::http2_frame_header_bytes) {
-                            break;
-                        }
-                        sent_fin = sent_fin || (header_value->stream_id_ == id && header_value->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data) && (header_value->flags_ & 1U) != 0);
-                        offset += ruvia::http2_frame_header_bytes + header_value->length_;
-                    }
-                    EXPECT_TRUE(sent_fin);
-                    continue;
-                }
-                const auto submitted = peer.submit_data(id, payload_value, ruvia::http_stream_end::end_stream, payload_value.size());
-                EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete || submitted.status_ == ruvia::http_data_submit_status::backpressured);
-                auto consumed = submitted.consumed_bytes_;
-                co_await flush_peer(socket, peer);
-                std::string echoed{};
-                bool ended = false;
-                while (!ended) {
-                    co_await pump();
-                    while (auto event = peer.next_event()) {
-                        if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
-                            EXPECT_TRUE(data->stream_id() == id);
-                            echoed.append(data->text());
-                            (void)std::move(*data).take_credit();
-                        }
-                        if (const auto* end = event->tunnel_end()) {
-                            EXPECT_TRUE(end->stream_id() == id);
-                            ended = true;
-                        }
-                        if (event->stream_closed() || peer.connection_error()) {
-                            throw std::runtime_error("CONNECT stream reset");
-                        }
-                    }
-                    if (consumed != payload_value.size()) {
-                        const auto suffix = std::string_view(payload_value).substr(consumed);
-                        const auto retried = peer.submit_data(id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
-                        EXPECT_TRUE(retried.status_ == ruvia::http_data_submit_status::complete || retried.status_ == ruvia::http_data_submit_status::backpressured);
-                        consumed += retried.consumed_bytes_;
-                    }
-                    co_await flush_peer(socket, peer);
-                }
-                EXPECT_EQ(consumed, payload_value.size());
-                EXPECT_TRUE(echoed == payload_value);
-                EXPECT_TRUE(observation_value.saw_eof_ && observation_value.stable_);
-                {
-                    std::lock_guard lock(observation_value.mutex_);
-                    EXPECT_TRUE(observation_value.received_ == payload_value);
-                    observation_value.received_.clear();
-                }
-                observation_value.saw_eof_ = false;
-            }
-            auto sibling = peer.submit_request_head(ruvia::http_request_head_view{.scheme_ = "http", .authority_ = "proxy.test", .target_ = "/after"});
-            if (!sibling) {
-                throw std::runtime_error("sibling request failed");
-            }
-            co_await flush_peer(socket, peer);
-            bool ended = false;
-            std::string body{};
-            while (!ended) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (auto* bytes = event->data()) {
-                        body.append(bytes->text());
+            co_await flush();
+        }
+    }
+
+    [[nodiscard]] ruvia::http_stream_id submit(const ruvia::http_request_head_view& head, const char* error) {
+        const auto request = connection_.submit_request_head(head);
+        if (!request) {
+            throw std::runtime_error(error);
+        }
+        return *request;
+    }
+
+    ruvia::task<std::string> exchange_body(ruvia::http_stream_id id, std::string_view payload, ruvia::http_stream_data_kind kind, const char* reset_error) {
+        const auto submit_suffix = [&](std::string_view suffix) {
+            const auto submitted = connection_.submit_data(id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
+            EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete || submitted.status_ == ruvia::http_data_submit_status::backpressured) << "stream " << id << ", remaining " << suffix.size();
+            return submitted.consumed_bytes_;
+        };
+        auto consumed = submit_suffix(payload);
+        co_await flush();
+        std::string reply;
+        bool ended = false;
+        while (!ended) {
+            co_await pump();
+            while (auto event = connection_.next_event()) {
+                if (kind == ruvia::http_stream_data_kind::message) {
+                    if (const auto* head = event->response_head()) {
+                        EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
                     }
                     if (event->message_end()) {
                         ended = true;
                     }
+                } else if (const auto* end = event->tunnel_end()) {
+                    EXPECT_TRUE(end->stream_id() == id);
+                    ended = true;
                 }
-                co_await flush_peer(socket, peer);
+                if (auto* data = event->data(); data && (kind == ruvia::http_stream_data_kind::message || data->kind() == kind)) {
+                    EXPECT_TRUE(data->stream_id() == id);
+                    reply.append(data->text());
+                    (void)std::move(*data).take_credit();
+                }
+                if (event->stream_closed() || connection_.connection_error()) {
+                    throw std::runtime_error(reset_error);
+                }
             }
-            EXPECT_TRUE(body == "sibling");
-        } catch (...) {
-            failure = std::current_exception();
+            if (consumed != payload.size()) {
+                consumed += submit_suffix(payload.substr(consumed));
+            }
+            co_await flush();
         }
-        ruvia::close_socket(socket);
-        (void)watchdog_value.cancel();
-        server.finish();
-        EXPECT_TRUE(!expired);
-        attachment.request_stop();
-    };
-    auto root = attachment.loop().submit(run()).take_value();
-    io.run();
-    std::move(root).take_value();
-    if (failure) {
-        std::rethrow_exception(failure);
+        EXPECT_EQ(consumed, payload.size()) << "stream " << id;
+        co_return reply;
     }
-}
-// RFC 9113 section 8.5 / RFC 9298 section 5: DATA a client sends before the 2xx
-// is tunnel data. The route consumes it once the tunnel is accepted.
-TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
-    std::exception_ptr failure;
-    ruvia::test::http_server_fixture server;
-    auto run = [&]() -> ruvia::task<void> {
-        auto& observation_value = *observation;
-        observation_value.return_early_ = false;
-        asio::ip::tcp::socket socket(io);
-        asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
-        bool expired = false;
-        watchdog_value.async_wait([&](std::error_code error) {
-            if (!error) {
-                expired = true;
-                ruvia::close_socket(socket);
-            }
-        });
-        try {
-            const auto connected = co_await ruvia::async_asio([&](auto handler) {
-                socket.async_connect(server.endpoint(), std::move(handler));
-            });
-            if (connected.code()) {
-                throw std::system_error(connected.code());
-            }
-            auto peer = ruvia::http2_connection::client();
-            std::array<char, 16384> input{};
-            auto pump = [&]() -> ruvia::task<void> {
-                const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    socket.async_read_some(asio::buffer(input), std::move(handler));
-                });
-                if (read.code()) {
-                    throw std::system_error(read.code());
-                }
-                if (peer.feed(std::string_view(input.data(), read.value())) == ruvia::http2_feed_status::protocol_failure) {
-                    throw std::runtime_error("CONNECT peer protocol failure");
-                }
-            };
-            co_await flush_peer(socket, peer);
-            while (!peer.peer_settings().has_value()) {
-                co_await pump();
-                while (peer.next_event()) {
-                    if (peer.connection_error()) {
-                        throw std::runtime_error("CONNECT SETTINGS failure");
-                    }
-                }
-                co_await flush_peer(socket, peer);
-            }
-            const auto request = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "target.test:443"});
-            if (!request) {
-                throw std::runtime_error("CONNECT request submission rejected");
-            }
-            const auto id = *request;
-            co_await flush_peer(socket, peer);
-            // The client core only sends after the 2xx; write the optimistic
-            // DATA frame directly behind its HEADERS.
-            const std::string early(64, 't');
-            std::string raw{};
-            ruvia::test::append_frame(raw, ruvia::http2_frame_type::data, 0, id, early);
-            const auto written = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                asio::async_write(socket, asio::buffer(raw), std::move(handler));
-            });
-            if (written.code()) {
-                throw std::system_error(written.code());
-            }
-            bool established = false;
-            bool finished = false;
-            bool ended = false;
-            std::string echoed{};
-            while (!ended) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (const auto* head = event->response_head()) {
-                        EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
-                        established = true;
-                    }
-                    if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
-                        echoed.append(data->text());
-                        (void)std::move(*data).take_credit();
-                    }
-                    if (event->tunnel_end()) {
-                        ended = true;
-                    }
-                    if (event->stream_closed() || peer.connection_error()) {
-                        throw std::runtime_error("CONNECT stream reset");
-                    }
-                }
-                if (established && !finished && echoed.size() == early.size()) {
-                    finished = true;
-                    const auto submitted = peer.submit_data(id, {}, ruvia::http_stream_end::end_stream, 0);
-                    EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete);
-                    EXPECT_EQ(submitted.consumed_bytes_, std::size_t{0});
-                }
-                co_await flush_peer(socket, peer);
-            }
-            EXPECT_TRUE(echoed == early);
-            EXPECT_TRUE(observation_value.saw_eof_ && observation_value.stable_);
-            {
-                std::lock_guard lock(observation_value.mutex_);
-                EXPECT_TRUE(observation_value.received_ == early);
-                observation_value.received_.clear();
-            }
-            observation_value.saw_eof_ = false;
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        ruvia::close_socket(socket);
-        (void)watchdog_value.cancel();
-        server.finish();
-        EXPECT_TRUE(!expired);
-        attachment.request_stop();
-    };
-    auto root = attachment.loop().submit(run()).take_value();
-    io.run();
-    std::move(root).take_value();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-}
-TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_peer_input) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
-    std::exception_ptr failure;
-    ruvia::test::http_server_fixture server;
-    auto run = [&]() -> ruvia::task<void> {
-        asio::ip::tcp::socket socket(io);
-        asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
-        bool expired = false;
-        watchdog_value.async_wait([&](std::error_code error) {
-            if (!error) {
-                expired = true;
-                ruvia::close_socket(socket);
-            }
-        });
-        try {
-            const auto connected = co_await ruvia::async_asio([&](auto handler) {
-                socket.async_connect(server.endpoint(), std::move(handler));
-            });
-            if (connected.code()) {
-                throw std::system_error(connected.code());
-            }
-            auto peer = ruvia::http2_connection::client();
-            std::array<char, 16384> input{};
-            auto pump = [&]() -> ruvia::task<void> {
-                const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    socket.async_read_some(asio::buffer(input), std::move(handler));
-                });
-                if (read.code()) {
-                    throw std::system_error(read.code());
-                }
-                if (peer.feed(std::string_view(input.data(), read.value())) == ruvia::http2_feed_status::protocol_failure) {
-                    throw std::runtime_error("slow consumer peer protocol failure");
-                }
-            };
-            co_await flush_peer(socket, peer);
-            while (!peer.peer_settings().has_value()) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (peer.connection_error()) {
-                        throw std::runtime_error("slow consumer SETTINGS failure");
-                    }
-                }
-                co_await flush_peer(socket, peer);
-            }
-            // Three times the server's 1 MiB stream/connection receive window.
-            const std::string payload_value(std::size_t{3} * 1024 * 1024 + 7, 'w');
-            const auto expected = std::string(std::to_string(payload_value.size()));
+};
 
-            const auto tunnel = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "slow-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/slow-tunnel"});
-            if (!tunnel) {
-                throw std::runtime_error("slow tunnel request submission rejected");
-            }
-            const auto tunnel_id = *tunnel;
-            co_await flush_peer(socket, peer);
+void check_echo(std::string_view payload) {
+    EXPECT_TRUE(observation->saw_eof_ && observation->stable_);
+    {
+        std::lock_guard lock(observation->mutex_);
+        EXPECT_TRUE(observation->received_ == payload);
+        observation->received_.clear();
+    }
+    observation->saw_eof_ = false;
+}
+
+TEST(Ruvia, http2_connect_routes_echo_large_duplex_streams_and_leave_sibling_requests_available) {
+    const auto run = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        std::string received_wire;
+        client_peer client{socket, "CONNECT", &received_wire};
+        auto& peer = client.connection_;
+        co_await client.negotiate();
+        for (unsigned round = 0; round != 3; ++round) {
+            observation->return_early_ = round == 2;
+            const auto request = round != 1
+                ? ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "TARGET.TEST:443"}
+                : ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "test-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/udp/target.test/443"};
+            const auto id = client.submit(request, "CONNECT request submission rejected");
+            co_await client.flush();
             bool established = false;
             while (!established) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (const auto* head = event->response_head()) {
-                        EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
-                        established = true;
-                    }
-                    if (event->stream_closed() || peer.connection_error()) {
-                        throw std::runtime_error("slow tunnel handshake reset");
-                    }
-                }
-                co_await flush_peer(socket, peer);
-            }
-            const auto tunnel_submitted = peer.submit_data(tunnel_id, payload_value, ruvia::http_stream_end::end_stream, payload_value.size());
-            EXPECT_TRUE(tunnel_submitted.status_ == ruvia::http_data_submit_status::complete || tunnel_submitted.status_ == ruvia::http_data_submit_status::backpressured);
-            auto tunnel_consumed = tunnel_submitted.consumed_bytes_;
-            co_await flush_peer(socket, peer);
-            std::string tunnel_reply{};
-            bool tunnel_ended = false;
-            while (!tunnel_ended) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
-                        tunnel_reply.append(data->text());
-                        (void)std::move(*data).take_credit();
-                    }
-                    if (event->tunnel_end()) {
-                        tunnel_ended = true;
-                    }
-                    if (event->stream_closed() || peer.connection_error()) {
-                        throw std::runtime_error("slow tunnel stream reset");
-                    }
-                }
-                if (tunnel_consumed != payload_value.size()) {
-                    const auto suffix = std::string_view(payload_value).substr(tunnel_consumed);
-                    const auto retried = peer.submit_data(tunnel_id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
-                    EXPECT_TRUE(retried.status_ == ruvia::http_data_submit_status::complete || retried.status_ == ruvia::http_data_submit_status::backpressured);
-                    tunnel_consumed += retried.consumed_bytes_;
-                }
-                co_await flush_peer(socket, peer);
-            }
-            EXPECT_EQ(tunnel_consumed, payload_value.size());
-            EXPECT_TRUE(tunnel_reply == expected);
-
-            const auto upload = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "POST", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/slow-upload", .content_ = ruvia::http_request_content_plan::streaming()});
-            if (!upload) {
-                throw std::runtime_error("slow upload request submission rejected");
-            }
-            const auto upload_id = *upload;
-            const auto upload_submitted = peer.submit_data(upload_id, payload_value, ruvia::http_stream_end::end_stream, payload_value.size());
-            EXPECT_TRUE(upload_submitted.status_ == ruvia::http_data_submit_status::complete || upload_submitted.status_ == ruvia::http_data_submit_status::backpressured);
-            auto upload_consumed = upload_submitted.consumed_bytes_;
-            co_await flush_peer(socket, peer);
-            std::string upload_reply{};
-            bool upload_ended = false;
-            while (!upload_ended) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (const auto* head = event->response_head()) {
-                        EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
-                    }
-                    if (auto* bytes = event->data()) {
-                        upload_reply.append(bytes->text());
-                        (void)std::move(*bytes).take_credit();
-                    }
-                    if (event->message_end()) {
-                        upload_ended = true;
-                    }
-                    if (event->stream_closed() || peer.connection_error()) {
-                        throw std::runtime_error("slow upload stream reset");
-                    }
-                }
-                if (upload_consumed != payload_value.size()) {
-                    const auto suffix = std::string_view(payload_value).substr(upload_consumed);
-                    const auto retried = peer.submit_data(upload_id, suffix, ruvia::http_stream_end::end_stream, suffix.size());
-                    EXPECT_TRUE(retried.status_ == ruvia::http_data_submit_status::complete || retried.status_ == ruvia::http_data_submit_status::backpressured);
-                    upload_consumed += retried.consumed_bytes_;
-                }
-                co_await flush_peer(socket, peer);
-            }
-            EXPECT_EQ(upload_consumed, payload_value.size());
-            EXPECT_TRUE(upload_reply == expected);
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        ruvia::close_socket(socket);
-        (void)watchdog_value.cancel();
-        server.finish();
-        EXPECT_TRUE(!expired);
-        attachment.request_stop();
-    };
-    auto root = attachment.loop().submit(run()).take_value();
-    io.run();
-    std::move(root).take_value();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-}
-TEST(Ruvia, http2_websocket_request_half_closed_before_handshake_receives_error_response) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
-    std::exception_ptr failure;
-    ruvia::test::http_server_fixture server;
-    auto run = [&]() -> ruvia::task<void> {
-        asio::ip::tcp::socket socket(io);
-        asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
-        bool expired = false;
-        watchdog_value.async_wait([&](std::error_code error) {
-            if (!error) {
-                expired = true;
-                ruvia::close_socket(socket);
-            }
-        });
-        try {
-            const auto connected = co_await ruvia::async_asio([&](auto handler) {
-                socket.async_connect(server.endpoint(), std::move(handler));
-            });
-            if (connected.code()) {
-                throw std::system_error(connected.code());
-            }
-            auto peer = ruvia::http2_connection::client();
-            std::array<char, 16384> input{};
-            auto pump = [&]() -> ruvia::task<void> {
-                const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    socket.async_read_some(asio::buffer(input), std::move(handler));
-                });
-                if (read.code()) {
-                    throw std::system_error(read.code());
-                }
-                if (peer.feed(std::string_view(input.data(), read.value())) == ruvia::http2_feed_status::protocol_failure) {
-                    throw std::runtime_error("websocket peer protocol failure");
-                }
-            };
-            co_await flush_peer(socket, peer);
-            while (!peer.peer_settings().has_value()) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (peer.connection_error()) {
-                        throw std::runtime_error("websocket SETTINGS failure");
-                    }
-                }
-                co_await flush_peer(socket, peer);
-            }
-            const std::array<ruvia::http_header_view, 1> headers{ruvia::http_header_view("sec-websocket-version", "13")};
-            const auto request = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "websocket", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/late-fin-websocket", .headers_ = headers});
-            if (!request) {
-                throw std::runtime_error("websocket request submission rejected");
-            }
-            const auto id = *request;
-            co_await flush_peer(socket, peer);
-            // The client API cannot half-close before the handshake decision, so
-            // write the empty DATA(END_STREAM) frame directly. The route
-            // middleware delays the handshake until this half-close has arrived.
-            const std::array<char, 9> half_close{0, 0, 0, 0, 1, static_cast<char>((id >> 24) & 0x7fU), static_cast<char>((id >> 16) & 0xffU), static_cast<char>((id >> 8) & 0xffU), static_cast<char>(id & 0xffU)};
-            const auto written = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                asio::async_write(socket, asio::buffer(half_close), std::move(handler));
-            });
-            if (written.code()) {
-                throw std::system_error(written.code());
-            }
-            bool answered = false;
-            while (!answered) {
-                co_await pump();
+                co_await client.pump();
                 while (auto event = peer.next_event()) {
                     if (const auto* head = event->response_head()) {
                         EXPECT_TRUE(head->stream_id() == id);
-                        EXPECT_TRUE(head->head().status() != ruvia::http_status::ok);
-                        answered = true;
+                        EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
+                        EXPECT_TRUE(std::ranges::none_of(head->head().headers(), [](const auto& header_value) {
+                            return header_value.name() == "content-length";
+                        }));
+                        established = true;
                     }
-                    if (peer.connection_error()) {
-                        throw std::runtime_error("websocket connection failure");
+                    if (event->stream_closed() || peer.connection_error()) {
+                        throw std::runtime_error("CONNECT handshake reset");
                     }
                 }
-                co_await flush_peer(socket, peer);
+                co_await client.flush();
             }
-        } catch (...) {
-            failure = std::current_exception();
+            if (round == 2) {
+                bool reset = false;
+                while (!reset) {
+                    co_await client.pump();
+                    while (auto event = peer.next_event()) {
+                        if (event->stream_closed()) {
+                            reset = true;
+                        }
+                        EXPECT_TRUE(!peer.connection_error());
+                    }
+                    co_await client.flush();
+                }
+                bool sent_fin = false;
+                std::string_view input(received_wire);
+                while (const auto frame = next_frame(input)) {
+                    const auto& header = frame->header_;
+                    if (header.stream_id_ == id && header.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data) && (header.flags_ & 1U) != 0) {
+                        sent_fin = true;
+                        break;
+                    }
+                }
+                EXPECT_TRUE(sent_fin);
+                continue;
+            }
+            const std::string payload(100003, 't');
+            const auto echoed = co_await client.exchange_body(id, payload, ruvia::http_stream_data_kind::tunnel, "CONNECT stream reset");
+            EXPECT_TRUE(echoed == payload);
+            check_echo(payload);
         }
-        ruvia::close_socket(socket);
-        (void)watchdog_value.cancel();
-        server.finish();
-        EXPECT_TRUE(!expired);
-        attachment.request_stop();
+        (void)client.submit({.scheme_ = "http", .authority_ = "proxy.test", .target_ = "/after"}, "sibling request failed");
+        co_await client.flush();
+        bool ended = false;
+        std::string body{};
+        while (!ended) {
+            co_await client.pump();
+            while (auto event = peer.next_event()) {
+                if (auto* bytes = event->data()) {
+                    body.append(bytes->text());
+                }
+                if (event->message_end()) {
+                    ended = true;
+                }
+            }
+            co_await client.flush();
+        }
+        EXPECT_TRUE(body == "sibling");
     };
-    auto root = attachment.loop().submit(run()).take_value();
-    io.run();
-    std::move(root).take_value();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
+    run_connected(run);
 }
+
+// RFC 9113 section 8.5 / RFC 9298 section 5: DATA a client sends before the 2xx
+// is tunnel data. The route consumes it once the tunnel is accepted.
+TEST(Ruvia, http2_connect_route_receives_data_sent_before_the_response) {
+    const auto run = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        observation->return_early_ = false;
+        client_peer client{socket, "CONNECT"};
+        auto& peer = client.connection_;
+        co_await client.negotiate();
+        const auto id = client.submit({.method_ = "CONNECT", .authority_ = "target.test:443"}, "CONNECT request submission rejected");
+        co_await client.flush();
+        // The client core only sends after the 2xx; write the optimistic
+        // DATA frame directly behind its HEADERS.
+        const std::string early(64, 't');
+        std::string raw{};
+        ruvia::test::append_frame(raw, ruvia::http2_frame_type::data, 0, id, early);
+        check_io((co_await write_wire(socket, raw)).code());
+        bool established = false;
+        bool finished = false;
+        bool ended = false;
+        std::string echoed{};
+        while (!ended) {
+            co_await client.pump();
+            while (auto event = peer.next_event()) {
+                if (const auto* head = event->response_head()) {
+                    EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
+                    established = true;
+                }
+                if (auto* data = event->data(); data != nullptr && data->kind() == ruvia::http_stream_data_kind::tunnel) {
+                    echoed.append(data->text());
+                    (void)std::move(*data).take_credit();
+                }
+                if (event->tunnel_end()) {
+                    ended = true;
+                }
+                if (event->stream_closed() || peer.connection_error()) {
+                    throw std::runtime_error("CONNECT stream reset");
+                }
+            }
+            if (established && !finished && echoed.size() == early.size()) {
+                finished = true;
+                const auto submitted = peer.submit_data(id, {}, ruvia::http_stream_end::end_stream, 0);
+                EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete);
+                EXPECT_EQ(submitted.consumed_bytes_, std::size_t{0});
+            }
+            co_await client.flush();
+        }
+        EXPECT_TRUE(echoed == early);
+        check_echo(early);
+    };
+    run_connected(run);
+}
+
+TEST(Ruvia, http2_slow_body_and_tunnel_consumers_return_receive_window_without_peer_input) {
+    const auto run = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        client_peer client{socket, "slow consumer"};
+        auto& peer = client.connection_;
+        co_await client.negotiate();
+        // Three times the server's 1 MiB stream/connection receive window.
+        const std::string payload(std::size_t{3} * 1024 * 1024 + 7, 'w');
+        const auto expected = std::to_string(payload.size());
+
+        const auto tunnel_id = client.submit({.method_ = "CONNECT", .protocol_ = "slow-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/slow-tunnel"}, "slow tunnel request submission rejected");
+        co_await client.flush();
+        bool established = false;
+        while (!established) {
+            co_await client.pump();
+            while (auto event = peer.next_event()) {
+                if (const auto* head = event->response_head()) {
+                    EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
+                    established = true;
+                }
+                if (event->stream_closed() || peer.connection_error()) {
+                    throw std::runtime_error("slow tunnel handshake reset");
+                }
+            }
+            co_await client.flush();
+        }
+        const auto tunnel_reply = co_await client.exchange_body(tunnel_id, payload, ruvia::http_stream_data_kind::tunnel, "slow tunnel stream reset");
+        EXPECT_TRUE(tunnel_reply == expected);
+
+        const auto upload_id = client.submit({.method_ = "POST", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/slow-upload", .content_ = ruvia::http_request_content_plan::streaming()}, "slow upload request submission rejected");
+        const auto upload_reply = co_await client.exchange_body(upload_id, payload, ruvia::http_stream_data_kind::message, "slow upload stream reset");
+        EXPECT_TRUE(upload_reply == expected);
+    };
+    run_connected(run);
+}
+
+TEST(Ruvia, http2_websocket_request_half_closed_before_handshake_receives_error_response) {
+    const auto run = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        client_peer client{socket, "websocket"};
+        auto& peer = client.connection_;
+        co_await client.negotiate();
+        const std::array<ruvia::http_header_view, 1> headers{ruvia::http_header_view("sec-websocket-version", "13")};
+        const auto id = client.submit({.method_ = "CONNECT", .protocol_ = "websocket", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/late-fin-websocket", .headers_ = headers}, "websocket request submission rejected");
+        co_await client.flush();
+        // The client API cannot half-close before the handshake decision, so
+        // write the empty DATA(END_STREAM) frame directly. The route
+        // middleware delays the handshake until this half-close has arrived.
+        std::string half_close;
+        ruvia::test::append_frame(half_close, ruvia::http2_frame_type::data, 1, id, {});
+        check_io((co_await write_wire(socket, half_close)).code());
+        bool answered = false;
+        while (!answered) {
+            co_await client.pump();
+            while (auto event = peer.next_event()) {
+                if (const auto* head = event->response_head()) {
+                    EXPECT_TRUE(head->stream_id() == id);
+                    EXPECT_TRUE(head->head().status() != ruvia::http_status::ok);
+                    answered = true;
+                }
+                if (peer.connection_error()) {
+                    throw std::runtime_error("websocket connection failure");
+                }
+            }
+            co_await client.flush();
+        }
+    };
+    run_connected(run);
+}
+
 // RFC 9110 §10.1.1: the server answers an unsupported expectation without
 // processing the request content. DATA arriving while the suspended error
 // handler runs is discarded, so the request it reads stays stable and empty.
 TEST(Ruvia, http2_rejected_expectation_discards_request_content_received_during_error_handler) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
-    std::exception_ptr failure;
-    ruvia::test::http_server_fixture server;
-    std::string body{};
-    auto run = [&]() -> ruvia::task<void> {
-        asio::ip::tcp::socket socket(io);
-        asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
-        bool expired = false;
-        watchdog_value.async_wait([&](std::error_code error) {
-            if (!error) {
-                expired = true;
-                ruvia::close_socket(socket);
-            }
-        });
-        try {
-            const auto connected = co_await ruvia::async_asio([&](auto handler) {
-                socket.async_connect(server.endpoint(), std::move(handler));
-            });
-            if (connected.code()) {
-                throw std::system_error(connected.code());
-            }
-            // The client API generates Expect only for 100-continue, so the
-            // request is framed directly: static-index and literal HPACK fields
-            // without indexing, then DATA that keeps arriving after dispatch.
-            const auto literal = [](std::string& block, std::string_view value) {
-                block.push_back(static_cast<char>(value.size()));
-                block.append(value);
-            };
-            std::string block("\x83\x86", 2);  // :method POST, :scheme http
-            block.push_back('\x04');           // :path, literal without indexing
-            literal(block, "/expect-rejected");
-            block.push_back('\x01');  // :authority, literal without indexing
-            literal(block, "localhost");
-            block.push_back('\0');  // new-name literal without indexing
-            literal(block, "expect");
-            literal(block, "x-unknown");
-            std::string wire(ruvia::http2_client_preface);
-            ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
-            ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
-            const std::string chunk(16384, 'd');
-            for (int index = 0; index < 3; ++index) {
-                ruvia::test::append_frame(wire, ruvia::http2_frame_type::data, 0, 1, chunk);
-            }
-            const auto written = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                asio::async_write(socket, asio::buffer(wire), std::move(handler));
-            });
-            if (written.code()) {
-                throw std::system_error(written.code());
-            }
-            std::string received{};
-            std::array<char, 16384> input{};
-            bool ended = false;
-            while (!ended) {
-                const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    socket.async_read_some(asio::buffer(input), std::move(handler));
-                });
-                if (read.code()) {
-                    throw std::system_error(read.code());
-                }
-                received.append(input.data(), read.value());
-                while (!ended && received.size() >= 9) {
-                    const auto size = (static_cast<std::size_t>(static_cast<unsigned char>(received[0])) << 16) | (static_cast<std::size_t>(static_cast<unsigned char>(received[1])) << 8) | static_cast<std::size_t>(static_cast<unsigned char>(received[2]));
-                    if (received.size() < 9 + size) {
-                        break;
-                    }
-                    const auto type = received[3];
-                    const auto flags = static_cast<unsigned char>(received[4]);
-                    const auto stream_id = (static_cast<std::uint32_t>(static_cast<unsigned char>(received[5]) & 0x7fU) << 24) | (static_cast<std::uint32_t>(static_cast<unsigned char>(received[6])) << 16) | (static_cast<std::uint32_t>(static_cast<unsigned char>(received[7])) << 8) | static_cast<std::uint32_t>(static_cast<unsigned char>(received[8]));
-                    if (stream_id == 1 && type == 0x0) {
-                        body.append(received, 9, size);
-                        ended = (flags & 0x1U) != 0;
-                    } else if ((stream_id == 1 && type == 0x3) || type == 0x7) {
-                        throw std::runtime_error("rejected expectation stream was reset before its response");
-                    }
-                    received.erase(0, 9 + size);
-                }
-            }
-        } catch (...) {
-            failure = std::current_exception();
+    std::string body;
+    const auto run = [&body](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        // The client API generates Expect only for 100-continue, so frame the
+        // request directly with DATA that keeps arriving after dispatch.
+        auto block = request_block("POST", "/expect-rejected");
+        ruvia::hpack_encoder::encode_header(block, "expect", "x-unknown");
+        std::string wire(ruvia::http2_client_preface);
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
+        const std::string chunk(16384, 'd');
+        for (int index = 0; index < 3; ++index) {
+            ruvia::test::append_frame(wire, ruvia::http2_frame_type::data, 0, 1, chunk);
         }
-        ruvia::close_socket(socket);
-        (void)watchdog_value.cancel();
-        server.finish();
-        EXPECT_TRUE(!expired);
-        attachment.request_stop();
+        check_io((co_await write_wire(socket, wire)).code());
+        std::string received;
+        std::array<char, 16384> input{};
+        for (;;) {
+            const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                socket.async_read_some(asio::buffer(input), std::move(handler));
+            });
+            check_io(read.code());
+            received.append(input.data(), read.value());
+            std::string_view pending(received);
+            while (const auto frame = next_frame(pending)) {
+                const auto& header = frame->header_;
+                if (header.stream_id_ == 1 && header.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data)) {
+                    body.append(frame->payload_);
+                    if ((header.flags_ & 1U) != 0) {
+                        co_return;
+                    }
+                } else if ((header.stream_id_ == 1 && header.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream)) || header.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::goaway)) {
+                    throw std::runtime_error("rejected expectation stream was reset before its response");
+                }
+            }
+            received.erase(0, received.size() - pending.size());
+        }
     };
-    auto root = attachment.loop().submit(run()).take_value();
-    io.run();
-    std::move(root).take_value();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
+    run_connected(run);
     EXPECT_EQ(body, std::string("body=0"));
 }
+
+const ruvia::http_request_head_view capsule_request{.method_ = "CONNECT", .protocol_ = "capsule-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/capsules"};
+// DATAGRAM capsule declaring 10 payload bytes, ended after 2.
+constexpr std::string_view truncated_capsule("\x00\x0a\x61\x62", 4);
+
 // RFC 9297 section 3.3 / RFC 9113 section 8.1.1: a truncated capsule makes the
 // tunnel request malformed, so the server resets its stream with PROTOCOL_ERROR.
 TEST(Ruvia, http2_capsule_route_resets_truncated_capsule_with_protocol_error) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
-    std::exception_ptr failure;
     std::optional<ruvia::http2_error_code> reset_error;
-    ruvia::test::http_server_fixture server;
-    auto run = [&]() -> ruvia::task<void> {
-        asio::ip::tcp::socket socket(io);
-        asio::steady_timer watchdog_value(io, std::chrono::seconds(5));
-        bool expired = false;
-        watchdog_value.async_wait([&](std::error_code error) {
-            if (!error) {
-                expired = true;
-                ruvia::close_socket(socket);
-            }
-        });
-        try {
-            const auto connected = co_await ruvia::async_asio([&](auto handler) {
-                socket.async_connect(server.endpoint(), std::move(handler));
-            });
-            if (connected.code()) {
-                throw std::system_error(connected.code());
-            }
-            auto peer = ruvia::http2_connection::client();
-            std::array<char, 16384> input{};
-            auto pump = [&]() -> ruvia::task<void> {
-                const auto read = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    socket.async_read_some(asio::buffer(input), std::move(handler));
-                });
-                if (read.code()) {
-                    throw std::system_error(read.code());
+    const auto run = [&reset_error](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        client_peer client{socket, "capsule"};
+        auto& peer = client.connection_;
+        co_await client.negotiate();
+        const auto id = client.submit(capsule_request, "capsule request submission rejected");
+        co_await client.flush();
+        bool sent = false;
+        while (!reset_error) {
+            co_await client.pump();
+            while (auto event = peer.next_event()) {
+                if (const auto* head = event->response_head()) {
+                    EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
+                    const auto submitted = peer.submit_data(id, truncated_capsule, ruvia::http_stream_end::end_stream, 65535);
+                    EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete);
+                    EXPECT_EQ(submitted.consumed_bytes_, std::size_t{4});
+                    sent = true;
                 }
-                if (peer.feed(std::string_view(input.data(), read.value())) == ruvia::http2_feed_status::protocol_failure) {
-                    throw std::runtime_error("capsule peer protocol failure");
+                if (const auto* closed = event->stream_closed()) {
+                    EXPECT_TRUE(closed->stream_id() == id);
+                    reset_error = closed->try_http2_error();
                 }
-            };
-            co_await flush_peer(socket, peer);
-            while (!peer.peer_settings().has_value()) {
-                co_await pump();
-                while (peer.next_event()) {
-                    if (peer.connection_error()) {
-                        throw std::runtime_error("capsule SETTINGS failure");
-                    }
-                }
-                co_await flush_peer(socket, peer);
+                EXPECT_TRUE(!peer.connection_error());
             }
-            const auto request = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "capsule-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/capsules"});
-            if (!request) {
-                throw std::runtime_error("capsule request submission rejected");
-            }
-            const auto id = *request;
-            co_await flush_peer(socket, peer);
-            bool sent = false;
-            while (!reset_error) {
-                co_await pump();
-                while (auto event = peer.next_event()) {
-                    if (const auto* head = event->response_head()) {
-                        EXPECT_TRUE(head->head().status() == ruvia::http_status::ok);
-                        // DATAGRAM capsule declaring 10 payload bytes, ended after 2.
-                        const auto submitted = peer.submit_data(id,
-                            std::string_view("\x00\x0a"
-                                             "ab",
-                                4),
-                            ruvia::http_stream_end::end_stream, 65535);
-                        EXPECT_TRUE(submitted.status_ == ruvia::http_data_submit_status::complete);
-                        EXPECT_EQ(submitted.consumed_bytes_, std::size_t{4});
-                        sent = true;
-                    }
-                    if (const auto* closed = event->stream_closed()) {
-                        EXPECT_TRUE(closed->stream_id() == id);
-                        reset_error = closed->try_http2_error();
-                    }
-                    EXPECT_TRUE(!peer.connection_error());
-                }
-                co_await flush_peer(socket, peer);
-            }
-            EXPECT_TRUE(sent);
-        } catch (...) {
-            failure = std::current_exception();
+            co_await client.flush();
         }
-        ruvia::close_socket(socket);
-        (void)watchdog_value.cancel();
-        server.finish();
-        EXPECT_TRUE(!expired);
-        attachment.request_stop();
+        EXPECT_TRUE(sent);
     };
-    auto root = attachment.loop().submit(run()).take_value();
-    io.run();
-    std::move(root).take_value();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
+    run_connected(run);
     EXPECT_TRUE(reset_error == ruvia::http2_error_code::protocol_error);
 }
 
@@ -950,43 +666,35 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
     observation->halfclose_capsules_ = true;
     ruvia::test::http_server_fixture server;
     std::string raw_from_server{};
-    // The frames read from the server, as (type, flags, payload).
-    const auto server_frames = [&] {
-        std::vector<std::tuple<std::uint8_t, std::uint8_t, std::string>> frames{};
-        for (std::size_t off = 0; off + ruvia::http2_frame_header_bytes <= raw_from_server.size();) {
-            const auto hdr = ruvia::parse_http2_frame_header(ruvia::as_bytes(std::string_view(raw_from_server.data() + off, ruvia::http2_frame_header_bytes)));
-            if (!hdr || off + ruvia::http2_frame_header_bytes + hdr->length_ > raw_from_server.size()) {
-                break;
-            }
-            frames.emplace_back(hdr->type_, hdr->flags_, std::string_view(raw_from_server).substr(off + ruvia::http2_frame_header_bytes, hdr->length_));
-            off += ruvia::http2_frame_header_bytes + hdr->length_;
-        }
-        return frames;
-    };
     const auto ping_acknowledged = [&] {
-        return std::ranges::any_of(server_frames(), [](const auto& frame) {
-            return std::get<0>(frame) == static_cast<std::uint8_t>(ruvia::http2_frame_type::ping) && (std::get<1>(frame) & 0x1) != 0 && std::get<2>(frame) == "12345678";
-        });
+        std::string_view input(raw_from_server);
+        while (const auto frame = next_frame(input)) {
+            const auto& header = frame->header_;
+            if (header.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::ping) && (header.flags_ & 0x1) != 0 && frame->payload_ == "12345678") {
+                return true;
+            }
+        }
+        return false;
     };
     auto run = [&]() -> ruvia::task<void> {
         asio::ip::tcp::socket socket(io);
         (void)co_await ruvia::async_asio([&](auto h) {
             socket.async_connect(server.endpoint(), std::move(h));
         });
-        auto peer = ruvia::http2_connection::client();
-        std::array<char, 16384> input{};
+        client_peer client{socket, "capsule"};
+        auto& peer = client.connection_;
         auto pump = [&]() -> ruvia::task<bool> {
             auto r = co_await ruvia::async_asio<std::size_t>([&](auto h) {
-                socket.async_read_some(asio::buffer(input), std::move(h));
+                socket.async_read_some(asio::buffer(client.input_), std::move(h));
             });
             if (r.code() || r.value() == 0) {
                 co_return false;
             }
-            raw_from_server.append(input.data(), r.value());
-            (void)peer.feed(std::string_view(input.data(), r.value()));
+            raw_from_server.append(client.input_.data(), r.value());
+            (void)peer.feed(std::string_view(client.input_.data(), r.value()));
             co_return true;
         };
-        co_await flush_peer(socket, peer);
+        co_await client.flush();
         while (!peer.peer_settings().has_value()) {
             const bool pumped = co_await pump();
             EXPECT_TRUE(pumped);
@@ -995,11 +703,10 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
             }
             while (peer.next_event()) {
             }
-            co_await flush_peer(socket, peer);
+            co_await client.flush();
         }
-        const auto req = peer.submit_request_head(ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "capsule-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/capsules"});
-        const auto id = req.value();
-        co_await flush_peer(socket, peer);
+        const auto id = peer.submit_request_head(capsule_request).value();
+        co_await client.flush();
         bool saw_server_end = false;
         while (!saw_server_end) {
             const bool pumped = co_await pump();
@@ -1012,22 +719,16 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
                     saw_server_end = true;
                 }
             }
-            co_await flush_peer(socket, peer);
+            co_await client.flush();
         }
-        (void)peer.submit_data(id,
-            std::string_view("\x00\x0a"
-                             "ab",
-                4),
-            ruvia::http_stream_end::end_stream, 65535);
-        co_await flush_peer(socket, peer);
+        (void)peer.submit_data(id, truncated_capsule, ruvia::http_stream_end::end_stream, 65535);
+        co_await client.flush();
         const auto loop_for_worker_value = attachment.loop();
         const auto& worker_value = loop_for_worker_value.worker();
         (void)co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds(30));
         std::string ping_frame{};
         ruvia::test::append_frame(ping_frame, ruvia::http2_frame_type::ping, 0, 0, "12345678");
-        (void)co_await ruvia::async_asio<std::size_t>([&](auto h) {
-            asio::async_write(socket, asio::buffer(ping_frame), std::move(h));
-        });
+        (void)co_await write_wire(socket, ping_frame);
         while (!ping_acknowledged() && co_await pump()) {
         }
         ruvia::close_socket(socket);
@@ -1040,7 +741,9 @@ TEST(Ruvia, http2_capsule_route_closed_stream_rejects_truncated_capsule_without_
     observation->halfclose_capsules_ = false;
 
     EXPECT_TRUE(ping_acknowledged());
-    for (const auto& [type, flags, payload] : server_frames()) {
+    std::string_view input(raw_from_server);
+    while (const auto frame = next_frame(input)) {
+        const auto type = frame->header_.type_;
         EXPECT_TRUE(type != static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream));
         EXPECT_TRUE(type != static_cast<std::uint8_t>(ruvia::http2_frame_type::goaway));
     }
@@ -1062,19 +765,8 @@ TEST(Ruvia, http2_web_idle_priority_update_and_buffered_push_stream_limit_cancel
     std::array<std::byte, 32> prio_buf{};
     const auto prio_sz = ruvia::encode_http2_priority_update(prio_buf, 1, {.urgency_ = 1, .incremental_ = false}).value();
     wire.append(ruvia::as_chars(std::span<const std::byte>(prio_buf)).data(), prio_sz);
-    std::string get1;
-    ruvia::hpack_encoder::encode_header(get1, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(get1, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(get1, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(get1, ":path", "/prio-idle");
-    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, get1);
-
-    std::string get3;
-    ruvia::hpack_encoder::encode_header(get3, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(get3, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(get3, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(get3, ":path", "/push-parent-cancel");
-    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, get3);
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, request_block("GET", "/prio-idle"));
+    ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, request_block("GET", "/push-parent-cancel"));
     asio::write(sock, asio::buffer(wire));
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -1099,19 +791,17 @@ TEST(Ruvia, http2_web_idle_priority_update_and_buffered_push_stream_limit_cancel
         const auto n = sock.read_some(asio::buffer(tmp), ec);
         if (n > 0) {
             in_buf.append(tmp.data(), n);
-            std::size_t off = 0;
-            while (off + 9 <= in_buf.size()) {
-                const auto len = (static_cast<unsigned char>(in_buf[off]) << 16) | (static_cast<unsigned char>(in_buf[off + 1]) << 8) | static_cast<unsigned char>(in_buf[off + 2]);
-                const auto type = static_cast<unsigned char>(in_buf[off + 3]);
-                const auto sid = ((static_cast<unsigned char>(in_buf[off + 5]) & 0x7fU) << 24) | (static_cast<unsigned char>(in_buf[off + 6]) << 16) | (static_cast<unsigned char>(in_buf[off + 7]) << 8) | static_cast<unsigned char>(in_buf[off + 8]);
-                if (off + 9 + len > in_buf.size()) {
-                    break;
+            std::string_view pending(in_buf);
+            while (const auto frame = next_frame(pending)) {
+                const auto& header = frame->header_;
+                if (header.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream) && header.stream_id_ == 2 && header.length_ == 4) {
+                    push_rst_code = 0;
+                    for (const auto byte : frame->payload_) {
+                        push_rst_code = (push_rst_code << 8) | static_cast<unsigned char>(byte);
+                    }
                 }
-                if (type == static_cast<unsigned char>(ruvia::http2_frame_type::rst_stream) && sid == 2 && len == 4) {
-                    push_rst_code = (static_cast<unsigned char>(in_buf[off + 9]) << 24) | (static_cast<unsigned char>(in_buf[off + 10]) << 16) | (static_cast<unsigned char>(in_buf[off + 11]) << 8) | static_cast<unsigned char>(in_buf[off + 12]);
-                }
-                off += 9 + len;
             }
+            in_buf.erase(0, in_buf.size() - pending.size());
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }

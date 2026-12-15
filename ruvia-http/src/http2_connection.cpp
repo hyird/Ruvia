@@ -236,8 +236,8 @@ http2_engine::http2_engine(http_connection_role role, const http2_engine_options
     role_(role),
     request_target_policy_(options.request_target_policy_),
     inbound_preface_remaining_(role == http_connection_role::server ? http2_client_preface.size() : 0) {
-    enable_push_ = role == http_connection_role::client && options.enable_push_;
-    receive_origin_advertisements_ = role == http_connection_role::client && options.receive_origin_advertisements_;
+    enable_push_ = options.enable_push_;
+    receive_origin_advertisements_ = options.receive_origin_advertisements_;
     receive_frame_metadata_ = options.receive_frame_metadata_;
     frame_observer_ = options.frame_observer_;
     header_observer_ = options.header_observer_;

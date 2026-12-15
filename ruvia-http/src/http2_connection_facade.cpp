@@ -1,3 +1,4 @@
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,11 +41,35 @@ http2_setting_entry http2_received_settings::at(std::size_t index) const {
 }
 
 struct http2_connection::engine_options final {
-    detail::http2_engine_options value_{};
+    template <typename options_type>
+    explicit engine_options(const options_type& options) noexcept :
+        value_{
+            .receive_frame_metadata_ = options.receive_frame_metadata_,
+            .frame_observer_ = options.frame_observer_,
+            .header_observer_ = options.header_observer_,
+            .observer_context_ = options.observer_context_,
+            .max_non_progress_frames_ = options.max_non_progress_frames_,
+            .header_table_size_ = options.header_table_size_,
+            .max_concurrent_streams_ = options.max_concurrent_streams_,
+            .initial_window_size_ = options.initial_window_size_,
+            .max_frame_size_ = options.max_frame_size_,
+            .max_header_list_size_ = options.max_header_list_size_,
+            .request_target_policy_ = options.request_target_policy_,
+            .memory_ = options.memory_,
+            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
+        } {
+        if constexpr (std::same_as<options_type, http2_client_options>) {
+            value_.enable_push_ = options.enable_push_;
+            value_.receive_origin_advertisements_ = options.receive_origin_advertisements_;
+            value_.enable_connect_protocol_ = false;
+        } else {
+            value_.enable_connect_protocol_ = options.enable_connect_protocol_;
+        }
+    }
+
+    detail::http2_engine_options value_;
 };
 
-// Intrusively reference-counted so escaped DATA credits can safely return
-// flow-control credit or outlive the public http2_connection facade.
 namespace detail {
 
 [[nodiscard]] constexpr std::optional<std::uint32_t> try_http2_stream_id(http_stream_id stream_id) noexcept {
@@ -54,60 +79,26 @@ namespace detail {
     return static_cast<std::uint32_t>(stream_id);
 }
 
-class http2_credit_target final : public detail::http_received_data_target {
+class http2_connection_owner_endpoint final {
 public:
-    explicit http2_credit_target(detail::http2_engine* engine) noexcept :
-        detail::http_received_data_target(detail::http_received_data_target::ops_for<http2_credit_target>()),
-        engine_(engine) {}
+    http2_connection_owner_endpoint(http_connection_role role, const http2_engine_options& options) :
+        connection_(role, options),
+        credit_target_(http_received_data_target::create(return_credit, &connection_)) {}
 
-    void return_credit(http_stream_id stream_id, std::size_t bytes) noexcept {
-        if (engine_ == nullptr || bytes == 0) {
-            return;
-        }
-        const auto native_id = try_http2_stream_id(stream_id);
-        if (!native_id) {
-            return;
-        }
+    http2_engine connection_;
+    http_received_data_target::owner credit_target_;
+
+private:
+    static void return_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept {
+        auto& engine = *static_cast<http2_engine*>(context);
+        // Only native stream IDs can issue credit, but a merge can exceed
+        // the width of a single window update.
         while (bytes != 0) {
             const auto chunk = static_cast<std::uint32_t>(bytes < UINT32_MAX ? bytes : UINT32_MAX);
-            engine_->return_received_data(*native_id, chunk);
+            engine.return_received_data(static_cast<std::uint32_t>(stream_id), chunk);
             bytes -= chunk;
         }
     }
-
-    void detach() noexcept {
-        engine_ = nullptr;
-    }
-
-private:
-    detail::http2_engine* engine_;
-};
-
-class http2_connection_owner_endpoint final {
-public:
-    struct credit_target_reference final {
-        explicit credit_target_reference(http2_credit_target& target) noexcept :
-            target_(target) {}
-        credit_target_reference(const credit_target_reference&) = delete;
-        credit_target_reference& operator=(const credit_target_reference&) = delete;
-        ~credit_target_reference() {
-            target_.detach();
-            target_.release();
-        }
-
-        http2_credit_target& target_;
-    };
-
-    http2_connection_owner_endpoint(http_connection_role role, const http2_engine_options& options) :
-        connection_(role, options),
-        credit_target_(*detail::http_received_data_target::create<http2_credit_target>(&connection_)) {}
-
-    void detach_credit_target() noexcept {
-        credit_target_.target_.detach();
-    }
-
-    detail::http2_engine connection_;
-    credit_target_reference credit_target_;
 };
 
 http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_connection& connection) noexcept {
@@ -138,52 +129,14 @@ http2_connection::http2_connection(http_connection_role role, const engine_optio
 }
 
 http2_connection http2_connection::server(http2_server_options options) {
-    return http2_connection(http_connection_role::server,
-        engine_options{.value_ = {
-                           .receive_frame_metadata_ = options.receive_frame_metadata_,
-                           .frame_observer_ = options.frame_observer_,
-                           .header_observer_ = options.header_observer_,
-                           .observer_context_ = options.observer_context_,
-                           .max_non_progress_frames_ = options.max_non_progress_frames_,
-                           .header_table_size_ = options.header_table_size_,
-                           .max_concurrent_streams_ = options.max_concurrent_streams_,
-                           .initial_window_size_ = options.initial_window_size_,
-                           .max_frame_size_ = options.max_frame_size_,
-                           .max_header_list_size_ = options.max_header_list_size_,
-                           .enable_connect_protocol_ = options.enable_connect_protocol_,
-                           .request_target_policy_ = options.request_target_policy_,
-                           .memory_ = options.memory_,
-                           .max_native_memory_bytes_ = options.max_native_memory_bytes_,
-                       }});
+    return http2_connection(http_connection_role::server, engine_options(options));
 }
 
 http2_connection http2_connection::client(http2_client_options options) {
-    return http2_connection(http_connection_role::client,
-        engine_options{.value_ = {
-                           .enable_push_ = options.enable_push_,
-                           .receive_origin_advertisements_ = options.receive_origin_advertisements_,
-                           .receive_frame_metadata_ = options.receive_frame_metadata_,
-                           .frame_observer_ = options.frame_observer_,
-                           .header_observer_ = options.header_observer_,
-                           .observer_context_ = options.observer_context_,
-                           .max_non_progress_frames_ = options.max_non_progress_frames_,
-                           .header_table_size_ = options.header_table_size_,
-                           .max_concurrent_streams_ = options.max_concurrent_streams_,
-                           .initial_window_size_ = options.initial_window_size_,
-                           .max_frame_size_ = options.max_frame_size_,
-                           .max_header_list_size_ = options.max_header_list_size_,
-                           .enable_connect_protocol_ = false,
-                           .request_target_policy_ = options.request_target_policy_,
-                           .memory_ = options.memory_,
-                           .max_native_memory_bytes_ = options.max_native_memory_bytes_,
-                       }});
+    return http2_connection(http_connection_role::client, engine_options(options));
 }
 
-http2_connection::~http2_connection() {
-    if (impl_ != nullptr) {
-        impl_->detach_credit_target();
-    }
-}
+http2_connection::~http2_connection() = default;
 http2_connection::http2_connection(http2_connection&&) noexcept = default;
 http2_connection& http2_connection::operator=(http2_connection&&) noexcept = default;
 
@@ -226,7 +179,7 @@ http2_feed_status http2_connection::feed(borrowed_text input) & {
 }
 
 std::optional<http2_event> http2_connection::next_event() & {
-    return impl_->connection_.next_event(impl_->credit_target_.target_);
+    return impl_->connection_.next_event(*impl_->credit_target_);
 }
 
 http2_output_batch_result http2_connection::drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer, void* observer_context) {

@@ -34,9 +34,9 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 #include <openssl/ssl.h>
-#include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/event_loop.h"
@@ -47,23 +47,10 @@
 #include "ruvia/http_client.h"
 #include "ruvia/task_scope.h"
 #include "worker_task_fixture.h"
+
 namespace origin_routing_tests {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return *std::move(result);
-}
-
-inline void check_client(tl::expected<void, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-}
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 template <typename observation_type>
 concept redirect_hop_exposes_url = requires(observation_type&& observation) { std::forward<observation_type>(observation).target_url(); };

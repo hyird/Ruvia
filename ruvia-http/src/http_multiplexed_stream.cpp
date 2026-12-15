@@ -18,7 +18,7 @@ void http_received_data_target::release() noexcept {
         std::terminate();
     }
     if (--references_ == 0) {
-        ops_->destroy_(this);
+        delete this;
     }
 }
 

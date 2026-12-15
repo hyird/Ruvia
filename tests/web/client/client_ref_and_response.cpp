@@ -31,6 +31,7 @@
 #include <openssl/ssl.h>
 #include <tl/expected.hpp>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
@@ -45,25 +46,8 @@
 #include "ruvia/websocket.h"
 #include "worker_task_fixture.h"
 
-namespace {
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-    return *std::move(result);
-}
-
-inline void check_client(tl::expected<void, ruvia::http_client_failure> result) {
-    if (!result) {
-        const auto& error = result.error();
-        throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-    }
-}
-
-}  // namespace
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 namespace client_ref_core_tests {
 

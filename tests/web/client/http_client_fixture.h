@@ -4,18 +4,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/read_until.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
+#include <asio/write.hpp>
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -42,10 +47,6 @@ public:
     ruvia::event_loop loop_;
     ruvia::worker_ref worker_;
 };
-
-[[nodiscard]] inline ruvia::http_client_config local_http_client_config(std::string_view base_url) {
-    return ruvia::http_client_config{.base_url_ = base_url};
-}
 
 template <typename operation_type>
 inline void run_operation(test_worker& worker_value, asio::io_context& io, operation_type&& operation) {
@@ -78,8 +79,68 @@ struct acceptor_closer final {
 };
 
 [[nodiscard]] inline std::string_view response_text(const ruvia::http_client_response_bytes& bytes_value) noexcept {
-    return {reinterpret_cast<const char*>(bytes_value.bytes().data()), bytes_value.size()};
+    return bytes_value.text();
 }
+
+// Record one request per connection and send the corresponding scripted head.
+class scripted_head_peer final {
+public:
+    scripted_head_peer(asio::io_context& io, const worker_ref& worker, std::initializer_list<std::string_view> heads) :
+        acceptor_(io, {asio::ip::tcp::v4(), std::uint16_t{0}}),
+        deadline_(io),
+        done_(worker),
+        heads_(heads.begin(), heads.end()) {
+        requests_.reserve(heads_.size());
+    }
+
+    [[nodiscard]] std::uint16_t port() const {
+        return acceptor_.local_endpoint().port();
+    }
+
+    void start() {
+        deadline_.expires_after(std::chrono::seconds(5));
+        deadline_.async_wait([this](const std::error_code& error) {
+            if (!error) {
+                std::error_code ignored;
+                acceptor_.close(ignored);
+            }
+        });
+        asio::co_spawn(acceptor_.get_executor(), serve(), [this](std::exception_ptr failure) {
+            failure_ = std::move(failure);
+            complete_ = true;
+            deadline_.cancel();
+            done_.notify();
+        });
+    }
+
+    [[nodiscard]] task<void> wait() {
+        while (!complete_) {
+            co_await done_.wait();
+        }
+        if (failure_) {
+            std::rethrow_exception(failure_);
+        }
+    }
+
+    std::vector<std::string> requests_;
+
+private:
+    asio::awaitable<void> serve() {
+        for (const auto& head : heads_) {
+            auto socket = co_await acceptor_.async_accept(asio::use_awaitable);
+            auto& request = requests_.emplace_back();
+            co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+            co_await asio::async_write(socket, asio::buffer(head), asio::use_awaitable);
+        }
+    }
+
+    asio::ip::tcp::acceptor acceptor_;
+    asio::steady_timer deadline_;
+    worker_signal done_;
+    std::vector<std::string> heads_;
+    std::exception_ptr failure_;
+    bool complete_{false};
+};
 
 namespace http_client_pool_test {
 

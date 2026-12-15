@@ -36,12 +36,12 @@ std::size_t http3_stream_output::byte_size() const noexcept {
 
 namespace {
 
-[[nodiscard]] detail::http3_received_data_ledger& create_checked_credit_ledger(const detail::http3_engine_options& options) {
+[[nodiscard]] detail::http_received_data_target::owner create_checked_credit_ledger(const detail::http3_engine_options& options) {
     constexpr auto max_qpack_setting = (std::min)(quic_varint_max, static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()));
     if (options.max_field_section_size_ == 0 || options.max_concurrent_streams_ == 0 || options.max_stream_output_bytes_ == 0 || options.max_native_memory_bytes_ == 0 || options.max_field_section_size_ > quic_varint_max || options.qpack_max_dtable_capacity_ > max_qpack_setting || options.qpack_blocked_streams_ > max_qpack_setting || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/3 connection options");
     }
-    return *detail::http_received_data_target::create<detail::http3_received_data_ledger>(options.received_data_credit_sink_, options.received_data_credit_context_);
+    return detail::http_received_data_target::create(options.received_data_credit_sink_, options.received_data_credit_context_);
 }
 
 }  // namespace
@@ -126,7 +126,7 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
 http3_connection::impl::~impl() {
     // Queued events still own credits; they are destroyed after the sink
     // is detached, like every credit that outlives the codec.
-    credit_ledger_.ledger_.detach();
+    credit_ledger_.reset();
     connection_.reset();
 }
 
@@ -250,50 +250,11 @@ http3_connection::http3_connection(http_connection_role role, const detail::http
     impl_(std::make_unique<impl>(role, options, initial_client_stream_limit, shared_memory)) {}
 
 http3_connection http3_connection::client(http3_client_options options) {
-    return http3_connection(http_connection_role::client,
-        detail::http3_engine_options{
-            .max_field_section_size_ = options.max_field_section_size_,
-            .max_concurrent_streams_ = options.max_concurrent_streams_,
-            .qpack_max_dtable_capacity_ = options.qpack_max_dtable_capacity_,
-            .qpack_blocked_streams_ = options.qpack_blocked_streams_,
-            .max_stream_output_bytes_ = options.max_stream_output_bytes_,
-            .enable_connect_protocol_ = false,
-            .enable_h3_datagram_ = options.enable_h3_datagram_,
-            .own_data_events_ = options.own_data_events_,
-            .received_data_credit_sink_ = options.received_data_credit_sink_,
-            .received_data_credit_context_ = options.received_data_credit_context_,
-            .frame_observer_ = options.frame_observer_,
-            .field_observer_ = options.field_observer_,
-            .observer_context_ = options.observer_context_,
-            .request_target_policy_ = options.request_target_policy_,
-            .memory_ = options.memory_,
-            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
-        },
-        0);
+    return http3_connection(http_connection_role::client, detail::http3_engine_options(options), 0);
 }
 
 http3_connection http3_connection::server(http3_server_options options) {
-    return http3_connection(http_connection_role::server,
-        detail::http3_engine_options{
-            .max_field_section_size_ = options.max_field_section_size_,
-            .max_concurrent_streams_ = options.max_concurrent_streams_,
-            .qpack_max_dtable_capacity_ = options.qpack_max_dtable_capacity_,
-            .qpack_blocked_streams_ = options.qpack_blocked_streams_,
-            .max_stream_output_bytes_ = options.max_stream_output_bytes_,
-            .enable_connect_protocol_ = options.enable_connect_protocol_,
-            .enable_h3_datagram_ = options.enable_h3_datagram_,
-            .own_data_events_ = options.own_data_events_,
-            .origins_ = options.origins_.view(),
-            .received_data_credit_sink_ = options.received_data_credit_sink_,
-            .received_data_credit_context_ = options.received_data_credit_context_,
-            .frame_observer_ = options.frame_observer_,
-            .field_observer_ = options.field_observer_,
-            .observer_context_ = options.observer_context_,
-            .request_target_policy_ = options.request_target_policy_,
-            .memory_ = options.memory_,
-            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
-        },
-        options.max_concurrent_streams_);
+    return http3_connection(http_connection_role::server, detail::http3_engine_options(options), options.max_concurrent_streams_);
 }
 
 http3_connection::~http3_connection() = default;

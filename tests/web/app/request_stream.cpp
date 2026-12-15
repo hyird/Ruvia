@@ -28,7 +28,9 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
+#include <tl/expected.hpp>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
@@ -60,23 +62,8 @@ namespace request_stream_test {
 
 using namespace std::chrono_literals;
 
-[[noreturn]] void throw_client_failure(const ruvia::http_client_failure& error) {
-    throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
-}
-
-template <typename value_type>
-[[nodiscard]] value_type unwrap_client(tl::expected<value_type, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        throw_client_failure(result.error());
-    }
-    return std::move(*result);
-}
-
-void check_client(tl::expected<void, ruvia::http_client_failure>&& result) {
-    if (!result) {
-        throw_client_failure(result.error());
-    }
-}
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 template <typename exchange_type>
 concept can_borrow_request_trailers = requires(exchange_type&& exchange) {
