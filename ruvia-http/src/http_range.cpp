@@ -1,10 +1,12 @@
 #include "ruvia/http_range.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -16,10 +18,12 @@
 
 #include "http_content_range_wire.h"
 #include "http_field_text.h"
+#include "http_multipart_ranges.h"
 #include "http_wire_writer.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
+#include "ruvia/http_response.h"
 
 namespace ruvia {
 namespace {
@@ -31,18 +35,23 @@ constexpr std::string_view part_head_end = "\r\n\r\n";
 constexpr std::string_view part_end = "\r\n";
 constexpr std::string_view multipart_end = "--\r\n";
 
-void write_multipart_range_type(std::string& output, std::string_view boundary) {
-    constexpr std::string_view prefix = "multipart/byteranges; boundary=";
+constexpr std::string_view range_type_prefix = "multipart/byteranges; boundary=";
+using range_type_buffer = std::array<char, range_type_prefix.size() + detail::max_multipart_boundary_size + 2>;
+
+// RFC 2046 bchars include neither quote nor backslash. A validated non-token
+// boundary therefore needs exactly the two enclosing quotes.
+[[nodiscard]] std::string_view format_multipart_range_type(range_type_buffer& buffer, std::string_view boundary) noexcept {
     const bool quote = http_token_prefix_size(boundary) != boundary.size();
-    output.reserve(prefix.size() + boundary.size() + (quote ? 2U : 0U));
-    output.append(prefix);
+    detail::http_raw_wire_sink sink(buffer.data());
+    sink.append(range_type_prefix);
     if (quote) {
-        output.push_back('"');
+        sink.append('"');
     }
-    output.append(boundary);
+    sink.append(boundary);
     if (quote) {
-        output.push_back('"');
+        sink.append('"');
     }
+    return {buffer.data(), sink.position()};
 }
 
 [[nodiscard]] bool range_within_representation(http_byte_range range, std::uint64_t representation_length) noexcept {
@@ -57,19 +66,24 @@ void write_multipart_range_type(std::string& output, std::string_view boundary) 
     return valid_range_media_type(media_type) && multipart_boundary::try_parse(boundary).has_value();
 }
 
-void append_range_part_head(std::string& output, std::string_view boundary, std::string_view media_type, http_byte_range range, std::uint64_t representation_length) {
-    output.append(boundary_prefix).append(boundary);
+template <typename sink_type>
+void append_range_part_head(sink_type& sink, std::string_view boundary, std::string_view media_type, http_byte_range range, std::uint64_t representation_length) {
+    sink.append(boundary_prefix);
+    sink.append(boundary);
     if (!media_type.empty()) {
-        output.append(part_type_prefix).append(media_type);
+        sink.append(part_type_prefix);
+        sink.append(media_type);
     }
-    output.append(part_range_prefix);
-    detail::http_string_wire_sink sink(output);
+    sink.append(part_range_prefix);
     detail::emit_http_content_range(sink, range, representation_length);
-    output.append(part_head_end);
+    sink.append(part_head_end);
 }
 
-void append_multipart_range_end(std::string& output, std::string_view boundary) {
-    output.append(boundary_prefix).append(boundary).append(multipart_end);
+template <typename sink_type>
+void append_multipart_range_end(sink_type& sink, std::string_view boundary) {
+    sink.append(boundary_prefix);
+    sink.append(boundary);
+    sink.append(multipart_end);
 }
 
 struct multipart_range_size final {
@@ -99,6 +113,34 @@ struct multipart_range_size final {
     std::uint64_t fixed_part_bytes_;
     std::size_t media_type_bytes_;
 };
+
+[[nodiscard]] multipart_range_size measure_multipart_ranges(const detail::http_multipart_ranges& input, std::uint64_t length) {
+    if (input.ranges_.size() < 2 || !valid_multipart_range_fields(input.media_type_, input.boundary_)) {
+        throw std::invalid_argument("invalid multipart byte-range plan input");
+    }
+    multipart_range_size size(input.boundary_.size(), length, input.media_type_.size());
+    for (const auto& range : input.ranges_) {
+        if (!range_within_representation(range, length)) {
+            throw std::invalid_argument("multipart range is outside the representation");
+        }
+        if (!size.add(range)) {
+            throw std::length_error("multipart response content length overflows uint64_t");
+        }
+    }
+    return size;
+}
+
+// The same wire order applies to resident bytes and scatter/gather plans.
+// Only the payload between a part head and its trailing CRLF differs.
+template <typename sink_type, typename payload_type>
+void append_multipart_ranges(sink_type& output, const detail::http_multipart_ranges& input, std::uint64_t length, const payload_type& payload) {
+    for (const auto& range : input.ranges_) {
+        append_range_part_head(output, input.boundary_, input.media_type_, range, length);
+        payload(range);
+        output.append(part_end);
+    }
+    append_multipart_range_end(output, input.boundary_);
+}
 
 struct range_decimal final {
     std::uint64_t value_{0};
@@ -227,71 +269,79 @@ http_byte_range_set& http_byte_range_set::operator=(http_byte_range_set&& other)
     return *this;
 }
 
-http_multipart_byte_range_plan::storage::storage(std::size_t segment_count) :
-    overflow_(segment_count > inline_segments ? std::make_unique<segment[]>(segment_count) : nullptr),
-    segment_count_(segment_count) {}
-
 http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_byte_range_set& ranges, http_content_length representation_length_value, std::string_view media_type, std::string_view boundary) {
-    const auto representation_length = representation_length_value.value();
-    if (ranges.ignored() || ranges.size() < 2 || representation_length == 0 || !valid_multipart_range_fields(media_type, boundary)) {
-        throw std::invalid_argument("invalid multipart byte-range plan input");
+    const detail::http_multipart_ranges input{.ranges_ = ranges, .media_type_ = media_type, .boundary_ = boundary};
+    const auto length = representation_length_value.value();
+    const auto size = measure_multipart_ranges(input, length);
+    range_type_buffer buffer;
+    const auto type = format_multipart_range_type(buffer, boundary);
+    constexpr auto max_bytes = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+    if (size.metadata_ > max_bytes - type.size()) {
+        throw std::length_error("multipart response metadata exceeds addressable size");
     }
+    auto state = std::make_unique<http_multipart_byte_range_plan::storage>();
+    auto& segments = state->segments_;
+    if (ranges.size() > (segments.max_size() - 1) / 2) {
+        throw std::length_error("multipart response has too many segments");
+    }
+    segments.reserve(ranges.size() * 2 + 1);
+    state->type_size_ = type.size();
+    state->metadata_size_ = static_cast<std::size_t>(size.metadata_);
+    state->content_length_ = size.total_;
+    state->framing_ = std::make_unique_for_overwrite<char[]>(type.size() + state->metadata_size_);
+    detail::http_raw_wire_sink sink(state->framing_.get());
+    sink.append(type);
+    const auto* const metadata = sink.position();
 
-    const auto parts = ranges.ranges();
-    multipart_range_size size(boundary.size(), representation_length, media_type.size());
-    for (const auto& range : parts) {
-        if (!range_within_representation(range, representation_length)) {
-            throw std::invalid_argument("multipart range is outside the representation");
-        }
-        if (!size.add(range)) {
-            throw std::length_error("multipart response content length overflows uint64_t");
-        }
-    }
-    if (!std::in_range<std::size_t>(size.metadata_)) {
-        throw std::length_error("multipart response metadata size overflows size_t");
-    }
-    if (ranges.size() > ((std::numeric_limits<std::size_t>::max)() - 1) / 2) {
-        throw std::length_error("multipart response segment count overflows size_t");
-    }
-
-    http_multipart_byte_range_plan plan(ranges.size() * 2 + 1);
-    auto& storage = *plan.state_;
-    auto* next_segment = storage.segment_data();
-    auto& metadata = storage.metadata_;
-    write_multipart_range_type(storage.content_type_, boundary);
-    metadata.reserve(static_cast<std::size_t>(size.metadata_));
-    std::size_t metadata_offset = 0;
-    const auto record_metadata = [&next_segment, &metadata, &metadata_offset]() noexcept {
-        const auto end = metadata.size();
-        *next_segment++ = {http_multipart_byte_range_plan::segment_kind::metadata, metadata_offset, end - metadata_offset, 0, 0};
-        metadata_offset = end;
+    using kind = http_multipart_byte_range_plan::segment_kind;
+    std::size_t offset = 0;
+    const auto record_metadata = [&] {
+        const auto end = static_cast<std::size_t>(sink.position() - metadata);
+        segments.push_back({.kind_ = kind::metadata, .metadata_offset_ = offset, .metadata_length_ = end - offset});
+        offset = end;
     };
-
-    for (const auto& range : parts) {
-        append_range_part_head(metadata, boundary, media_type, range, representation_length);
+    append_multipart_ranges(sink, input, length, [&](http_byte_range range) {
         record_metadata();
-
-        *next_segment++ = {http_multipart_byte_range_plan::segment_kind::file, 0, 0, range.offset_, range.length_};
-        // The trailing CRLF begins the next metadata fragment.
-        metadata.append(part_end);
-    }
-
-    append_multipart_range_end(metadata, boundary);
+        segments.push_back({.kind_ = kind::file, .file_offset_ = range.offset_, .file_length_ = range.length_});
+        state->file_end_ = (std::max)(state->file_end_, range.offset_ + range.length_);
+    });
+    detail::check_http_wire_end(sink.position(), metadata + state->metadata_size_);
     record_metadata();
-    storage.content_length_ = size.total_;
-    return plan;
+    return http_multipart_byte_range_plan(std::move(state));
 }
 
 http_multipart_byte_range_plan http_multipart_byte_range_plan::clone() const {
     if (state_ == nullptr) {
         throw std::invalid_argument("multipart response plan must contain segments");
     }
-    http_multipart_byte_range_plan copy(state_->segment_count_);
-    copy.state_->content_type_.assign(state_->content_type_);
-    copy.state_->metadata_.assign(state_->metadata_);
-    std::ranges::copy(segments(), copy.state_->segment_data());
-    copy.state_->content_length_ = state_->content_length_;
-    return copy;
+    const auto bytes = state_->type_size_ + state_->metadata_size_;
+    auto copy = std::make_unique<storage>();
+    copy->framing_ = std::make_unique_for_overwrite<char[]>(bytes);
+    std::copy_n(state_->framing_.get(), bytes, copy->framing_.get());
+    copy->segments_ = state_->segments_;
+    copy->type_size_ = state_->type_size_;
+    copy->metadata_size_ = state_->metadata_size_;
+    copy->content_length_ = state_->content_length_;
+    copy->file_end_ = state_->file_end_;
+    return http_multipart_byte_range_plan(std::move(copy));
+}
+
+void detail::set_buffered_multipart_ranges(http_response& response, std::string_view representation, const http_multipart_ranges& input) {
+    const auto size = measure_multipart_ranges(input, representation.size());
+    std::string body;
+    if (size.total_ > body.max_size()) {
+        throw std::length_error("multipart static file response exceeds string capacity");
+    }
+    body.reserve(static_cast<std::size_t>(size.total_));
+    detail::http_string_wire_sink sink(body);
+    append_multipart_ranges(sink, input, representation.size(), [&](http_byte_range range) {
+        sink.append(representation.substr(static_cast<std::size_t>(range.offset_), static_cast<std::size_t>(range.length_)));
+    });
+
+    // Finish reading any borrowed part type before replacing the outer field.
+    range_type_buffer buffer;
+    response.header("Content-Type", format_multipart_range_type(buffer, input.boundary_));
+    response.file_representation_body(std::move(body));
 }
 
 http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, http_content_length representation_length_value, http_byte_range_options options) {
@@ -515,7 +565,8 @@ http_byte_range_slicer::http_byte_range_slicer(std::span<const http_byte_range> 
         throw std::length_error("multipart byte-range response content length overflows uint64_t");
     }
     content_length_ = size.total_;
-    write_multipart_range_type(content_type_, boundary);
+    range_type_buffer buffer;
+    content_type_.assign(format_multipart_range_type(buffer, boundary));
     ranges_.assign(ranges.begin(), ranges.end());
     media_type_.assign(media_type);
     boundary_.assign(boundary);
@@ -551,6 +602,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
     const bool is_multipart = total_ranges > 1;
     const auto output_size = output.size();
     const detail::http_append_text_source source(chunk, output);
+    detail::http_string_wire_sink sink(output);
     auto index = range_index_;
     auto progress = range_progress_;
     try {
@@ -561,7 +613,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
                 break;
             }
             if (progress == 0 && is_multipart) {
-                append_range_part_head(output, boundary_, media_type_, range, representation_length_);
+                append_range_part_head(sink, boundary_, media_type_, range, representation_length_);
             }
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
             const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk_size - slice_start));
@@ -577,7 +629,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
             progress = 0;
         }
         if (index == total_ranges && is_multipart) {
-            append_multipart_range_end(output, boundary_);
+            append_multipart_range_end(sink, boundary_);
         }
     } catch (...) {
         // All writes append; shrinking restores the original bytes without allocation.

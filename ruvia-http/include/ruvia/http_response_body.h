@@ -393,20 +393,13 @@ public:
         size_(size),
         identity_(identity),
         opened_(std::move(opened)) {
-        if (plan_.segments().empty()) {
+        if (!plan_.state_) {
             throw std::invalid_argument("multipart response plan must contain segments");
         }
-        bool contains_file = false;
-        for (const auto& segment : plan_.segments()) {
-            if (segment.kind_ == http_multipart_byte_range_plan::segment_kind::file) {
-                if (segment.file_length_ == 0 || segment.file_offset_ > size_ || segment.file_length_ > size_ - segment.file_offset_) {
-                    throw std::invalid_argument("multipart response file segment is out of range");
-                }
-                contains_file = true;
-            }
-        }
-        if (!contains_file) {
-            throw std::invalid_argument("multipart response plan must contain a file segment");
+        // The immutable plan already proved every slice nonempty. Only the
+        // supplied file size is new, and request order need not be ascending.
+        if (plan_.state_->file_end_ > size_) {
+            throw std::invalid_argument("multipart response file segment is out of range");
         }
     }
 
@@ -430,15 +423,6 @@ public:
     http_response_file_view file() const&& = delete;
 
 private:
-    friend class http_response_body;
-
-    http_multipart_response_body(http_native_path_string&& native_path, http_multipart_byte_range_plan&& plan, std::uint64_t size, http_response_file_identity identity, http_response_file_descriptor opened) noexcept :
-        native_path_(std::move(native_path)),
-        plan_(std::move(plan)),
-        size_(size),
-        identity_(identity),
-        opened_(std::move(opened)) {}
-
     http_native_path_string native_path_;
     http_multipart_byte_range_plan plan_;
     std::uint64_t size_{};

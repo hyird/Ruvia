@@ -23,6 +23,7 @@
 
 namespace ruvia {
 namespace detail {
+inline constexpr std::size_t max_multipart_boundary_size = 70;  // RFC 2046 §5.1.1
 struct multipart_part_access;
 struct multipart_stream_part_access;
 }  // namespace detail
@@ -142,14 +143,12 @@ public:
 private:
     constexpr multipart_boundary() noexcept = default;
 
-    static constexpr std::size_t max_size = 70;
-
     [[nodiscard]] static constexpr bool non_space_char(char value) noexcept {
         return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') || value == '\'' || value == '(' || value == ')' || value == '+' || value == '_' || value == ',' || value == '-' || value == '.' || value == '/' || value == ':' || value == '=' || value == '?';
     }
 
     [[nodiscard]] static constexpr bool valid(std::string_view value) noexcept {
-        if (value.empty() || value.size() > max_size || value.back() == ' ') {
+        if (value.empty() || value.size() > detail::max_multipart_boundary_size || value.back() == ' ') {
             return false;
         }
         return std::ranges::all_of(value, [](char byte) noexcept {
@@ -164,7 +163,7 @@ private:
         size_ = static_cast<std::uint8_t>(value.size());
     }
 
-    std::array<char, max_size> bytes_{};
+    std::array<char, detail::max_multipart_boundary_size> bytes_{};
     std::uint8_t size_{0};
 };
 

@@ -18,6 +18,7 @@
 
 #include "connection_lifecycle.h"
 #include "context_access.h"
+#include "http_multipart_ranges.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "response_header_batch.h"
@@ -195,27 +196,15 @@ public:
         set_body(response, size, 0, size);
     }
 
-    void set_multipart_body(http_response& response, std::uint64_t size, http_multipart_byte_range_plan&& plan) {
+    void set_multipart_body(http_response& response, std::uint64_t size, const detail::http_multipart_ranges& input) {
         if (auto* path = std::get_if<file_response_path>(&value_)) {
+            auto plan = make_http_multipart_byte_range_plan(input.ranges_, size, input.media_type_, input.boundary_);
+            response.header("Content-Type", plan.content_type());
             path->set_multipart_body(response, size, std::move(plan));
             return;
         }
-        const std::string_view source_value(**std::get<const std::shared_ptr<const std::string>*>(value_));
-        const auto total_size = plan.content_length();
-        std::string body;
-        if (total_size > body.max_size()) {
-            throw std::length_error("multipart static file response exceeds string capacity");
-        }
-        body.reserve(static_cast<std::size_t>(total_size));
-        const auto metadata = plan.metadata();
-        for (const auto& segment : plan.segments()) {
-            if (segment.kind_ == http_multipart_byte_range_plan::segment_kind::file) {
-                body.append(source_value.substr(static_cast<std::size_t>(segment.file_offset_), static_cast<std::size_t>(segment.file_length_)));
-            } else {
-                body.append(metadata.substr(segment.metadata_offset_, segment.metadata_length_));
-            }
-        }
-        response.file_representation_body(std::move(body));
+        const auto& bytes = **std::get<const std::shared_ptr<const std::string>*>(value_);
+        detail::set_buffered_multipart_ranges(response, bytes, input);
     }
 
 private:
@@ -475,17 +464,18 @@ void apply_file_response_state(http_response&& head, const file_response_source&
     http_response response;
     add_file_headers(response, source_value, validators, header_set, false);
     apply_file_response_state(std::move(head), source_value, response, http_status::partial_content);
-    const auto media_type = response.header("Content-Type");
-    const auto selected_media_type = media_type.value_or(source_value.content_type_);
-    auto multipart_plan = make_http_multipart_byte_range_plan(ranges, source_value.size_, selected_media_type, token);
+    const detail::http_multipart_ranges input{
+        .ranges_ = ranges,
+        .media_type_ = response.header("Content-Type").value_or(source_value.content_type_),
+        .boundary_ = token,
+    };
+    body.set_multipart_body(response, source_value.size_, input);
 
     // The outer representation is the multipart body, which is not
     // content-coded; coded representations never reach this path.
-    response.header("Content-Type", multipart_plan.content_type());
     response.remove_header("Content-Range");
     response.remove_header("Content-Encoding");
     response.remove_header("Content-Length");
-    body.set_multipart_body(response, source_value.size_, std::move(multipart_plan));
     return response;
 }
 

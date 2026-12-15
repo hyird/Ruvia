@@ -9,12 +9,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
 
 namespace ruvia {
+namespace detail {
+class http_multipart_response_body;
+}  // namespace detail
 
 // A byte range already resolved against the selected representation.
 struct http_byte_range final {
@@ -244,17 +248,17 @@ public:
     http_multipart_byte_range_plan& operator=(http_multipart_byte_range_plan&&) = delete;
 
     [[nodiscard]] std::string_view content_type() const& noexcept RUVIA_LIFETIMEBOUND {
-        return state_ == nullptr ? std::string_view{} : std::string_view(state_->content_type_);
+        return state_ == nullptr ? std::string_view{} : std::string_view(state_->framing_.get(), state_->type_size_);
     }
     [[nodiscard]] std::string_view content_type() const&& = delete;
     [[nodiscard]] std::string_view metadata() const& noexcept RUVIA_LIFETIMEBOUND {
-        return state_ == nullptr ? std::string_view{} : std::string_view(state_->metadata_);
+        return state_ == nullptr ? std::string_view{} : std::string_view(state_->framing_.get() + state_->type_size_, state_->metadata_size_);
     }
     [[nodiscard]] std::string_view metadata() const&& = delete;
     /// Ordered wire fragments, not multipart parts. Adjacent metadata may share a
     /// descriptor; consumers must not assume a fixed segment count per range.
     [[nodiscard]] std::span<const segment> segments() const& noexcept RUVIA_LIFETIMEBOUND {
-        return state_ == nullptr ? std::span<const segment>{} : std::span<const segment>(state_->segment_data(), state_->segment_count_);
+        return state_ == nullptr ? std::span<const segment>{} : std::span<const segment>(state_->segments_);
     }
     [[nodiscard]] std::span<const segment> segments() const&& = delete;
     [[nodiscard]] std::uint64_t content_length() const noexcept {
@@ -264,31 +268,23 @@ public:
 
 private:
     friend http_multipart_byte_range_plan make_http_multipart_byte_range_plan(const http_byte_range_set&, http_content_length, std::string_view, std::string_view);
+    friend class detail::http_multipart_response_body;
 
     struct storage final {
-        static constexpr std::size_t inline_segments = http_byte_range_set::capacity * 2 + 1;
-
-        explicit storage(std::size_t segment_count);
-
-        [[nodiscard]] segment* segment_data() noexcept {
-            return overflow_ == nullptr ? segments_.data() : overflow_.get();
-        }
-        [[nodiscard]] const segment* segment_data() const noexcept {
-            return overflow_ == nullptr ? segments_.data() : overflow_.get();
-        }
-
-        std::string content_type_;
-        std::string metadata_;
-        std::array<segment, inline_segments> segments_{};
-        std::unique_ptr<segment[]> overflow_;
-        std::size_t segment_count_;
+        // The outer Content-Type precedes the wire metadata. Segment offsets
+        // are relative to metadata(), not to the start of this allocation.
+        std::unique_ptr<char[]> framing_;
+        std::vector<segment> segments_;
+        std::size_t type_size_{};
+        std::size_t metadata_size_{};
         std::uint64_t content_length_{};
+        std::uint64_t file_end_{};
     };
 
-    explicit http_multipart_byte_range_plan(std::size_t segment_count) :
-        state_(std::make_unique<storage>(segment_count)) {}
+    explicit http_multipart_byte_range_plan(std::unique_ptr<const storage> state) noexcept :
+        state_(std::move(state)) {}
 
-    std::unique_ptr<storage> state_;
+    std::unique_ptr<const storage> state_;
 };
 
 // Each body part carries Content-Range and, if the selected representation

@@ -438,6 +438,15 @@ TEST(Ruvia, multipart_range_plan_serializes_owned_inputs_and_every_segment_exact
     EXPECT_EQ(plan.content_length(), expected.size());
 }
 
+TEST(Ruvia, multipart_range_type_quotes_a_maximum_length_boundary) {
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-0,2-2", 3);
+    // RFC 2046 §5.1.1 permits 70 bytes. The space requires both quotes.
+    const auto boundary = std::string(68, 'b') + " b";
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 3, {}, boundary);
+    EXPECT_EQ(plan.content_type(), "multipart/byteranges; boundary=\"" + boundary + "\"");
+    EXPECT_THROW((void)ruvia::make_http_multipart_byte_range_plan(ranges, 3, {}, boundary + "b"), std::invalid_argument);
+}
+
 TEST(Ruvia, multipart_ranges_preserve_framing_without_a_representation_content_type) {
     constexpr std::string_view payload = "0123456789";
     // Verified RFC 9110 erratum 7306 allows OWS after '='.
@@ -567,6 +576,22 @@ TEST(RuviaHttpPublicApi, spilled_byte_range_set_can_be_moved_copied_and_reassign
     moved = copy;
     ASSERT_EQ(moved.size(), count);
     EXPECT_EQ(moved[count - 1].offset(), length - 2);
+}
+
+TEST(Ruvia, multipart_file_body_checks_the_furthest_slice_in_request_order) {
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=8-9,0-1", 12);
+    const auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 12, "text/plain", "parts");
+    const ruvia::http_native_path_string path(1, static_cast<ruvia::http_native_path_char>('f'));
+    const auto identity = ruvia::http_response_file_identity::unchecked();
+    ruvia::http_response response;
+    response.body("previous");
+
+    EXPECT_THROW(response.multipart_file_body(path, 9, identity, plan.clone()), std::invalid_argument);
+    EXPECT_EQ(response.body(), "previous");
+
+    response.multipart_file_body(path, 10, identity, plan.clone());
+    ASSERT_TRUE(response.has_multipart_file_body());
+    EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response).content_length(), plan.content_length());
 }
 
 TEST(Ruvia, multipart_range_plan_moved_from_and_empty_file_path_are_rejected_cleanly) {

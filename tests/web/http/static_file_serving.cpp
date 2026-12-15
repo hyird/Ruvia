@@ -534,9 +534,10 @@ TEST(Ruvia, resident_static_file_serializes_disjoint_ranges) {
     const ruvia::static_root root(directory.path(), {.resident_max_bytes_ = contents.size(), .resident_budget_bytes_ = contents.size()});
 
     static_file_test_request request;
-    request.add_header({"Range", "bytes=1-2,6-8"});
+    request.add_header({"Range", "bytes=6-8,1-2"});
     const auto response = with_static_context(request, [&root](ruvia::context& context_value) {
-        return context_value.static_file(root, {.relative_path_ = "digits.txt", .content_type_ = "text/plain"});
+        const ruvia::http_header_view fields[]{{"Content-Type", "text/plain; charset=utf-8"}};
+        return context_value.static_file(root, {.relative_path_ = "digits.txt", .content_type_ = "text/plain"}, {.headers_ = fields});
     });
     EXPECT_EQ(response.status(), ruvia::http_status::partial_content);
     EXPECT_TRUE(response.has_file_representation());
@@ -547,8 +548,8 @@ TEST(Ruvia, resident_static_file_serializes_disjoint_ranges) {
     ASSERT_TRUE(type && type->starts_with(type_prefix));
     const auto boundary = "--" + std::string(type->substr(type_prefix.size()));
     std::string expected;
-    expected.append(boundary).append("\r\nContent-Type: text/plain\r\nContent-Range: bytes 1-2/10\r\n\r\n12\r\n");
-    expected.append(boundary).append("\r\nContent-Type: text/plain\r\nContent-Range: bytes 6-8/10\r\n\r\n678\r\n");
+    expected.append(boundary).append("\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 6-8/10\r\n\r\n678\r\n");
+    expected.append(boundary).append("\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 1-2/10\r\n\r\n12\r\n");
     expected.append(boundary).append("--\r\n");
     EXPECT_EQ(response.body(), expected);
 }
