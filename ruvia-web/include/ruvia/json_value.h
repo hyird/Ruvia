@@ -324,6 +324,42 @@ public:
     [[nodiscard]] bool consume_scanned_token() noexcept;
     [[nodiscard]] bool consume_scanned_tokens(std::size_t count) noexcept;
 
+    template <typename collection_type>
+    [[nodiscard]] bool consume_collection_items(std::size_t count = 1) noexcept {
+        using item_type = typename collection_type::value_type;
+        constexpr auto item_bytes = is_ruvia_map<collection_type> ? 2 * sizeof(item_type) : 4 * (sizeof(item_type) + sizeof(item_type*));
+        if (count > elements_ || count > bytes_ / item_bytes) {
+            exhausted_ = true;
+            return false;
+        }
+        if constexpr (is_ruvia_map<collection_type>) {
+            if (!consume_scanned_tokens(count)) {
+                return false;
+            }
+        }
+        elements_ -= count;
+        bytes_ -= count * item_bytes;
+        return true;
+    }
+
+    // Only a complete index gives an exact count. Dynamic children capture
+    // the remaining budget at their own position, before later siblings pay.
+    template <typename collection_type>
+    [[nodiscard]] bool reserve_indexed_collection(collection_type& output, std::size_t count) {
+        if constexpr (!contains_borrowable_json<collection_type>) {
+            if (!consume_collection_items<collection_type>(count)) {
+                return false;
+            }
+            // Each value still needs at least its own token after any map keys.
+            if (count > scanned_tokens_) {
+                exhausted_ = true;
+                return false;
+            }
+            output.reserve(count);
+        }
+        return true;
+    }
+
     [[nodiscard]] bool exhausted() const noexcept {
         return exhausted_;
     }
@@ -1344,27 +1380,6 @@ template <typename view_type>
 template <typename t_type, bytes_encoding bin_encoding = bytes_encoding::base64, bool allow_stringified_int64 = false>
 [[nodiscard]] std::optional<t_type> parse_json_value(std::string_view& input, std::size_t depth, json_parse_budget& budget, bool* element_had_issue = nullptr);
 
-template <typename sequence_type>
-struct json_sequence_value_traits;
-
-template <typename element_type>
-struct json_sequence_value_traits<array<element_type>> final {
-    using value_type = element_type;
-
-    static void emplace(array<element_type>& value, element_type&& element) {
-        model_value_factory::emplace_parsed(value, std::move(element));
-    }
-};
-
-template <typename element_type>
-struct json_sequence_value_traits<boxed_array<element_type>> final {
-    using value_type = element_type;
-
-    static void emplace(boxed_array<element_type>& value, element_type&& element) {
-        model_value_factory::emplace_parsed(value, std::move(element));
-    }
-};
-
 // An element that failed to parse is kept as an issue when it recorded its
 // own; otherwise, when the budget collects issues, it is skipped and reported
 // as `expected`. False stops the container parse.
@@ -1388,18 +1403,13 @@ struct json_sequence_value_traits<boxed_array<element_type>> final {
 
 template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::base64>
 [[nodiscard]] std::optional<sequence_type> parse_json_sequence_value(std::string_view& input, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
-    using traits_type = json_sequence_value_traits<std::remove_cvref_t<sequence_type>>;
-    using element_type = typename traits_type::value_type;
+    using element_type = typename sequence_type::value_type;
 
     sequence_type value;
     std::size_t index = 0;
     bool any_elem_issue = false;
     const bool consumed = consume_json_array_elements(input, depth, [&](std::string_view& element_input) {
-        if (!budget.consume_element()) {
-            return false;
-        }
-        constexpr auto element_bytes = 4 * (sizeof(element_type) + sizeof(element_type*));
-        if (!budget.consume_bytes(element_bytes)) {
+        if (!budget.consume_collection_items<sequence_type>()) {
             return false;
         }
         const model::model_path item_path(budget.path(), index++);
@@ -1411,7 +1421,7 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
             if (inner_issue) {
                 any_elem_issue = true;
             }
-            traits_type::emplace(value, std::move(*element));
+            model_value_factory::emplace_parsed(value, std::move(*element));
             return true;
         }
         any_elem_issue = true;
@@ -1436,11 +1446,7 @@ template <typename map_type>
         return budget.consume_owned_text(bytes_value, json_text_charge::once, first_chunk);
     };
     const bool consumed = consume_json_object_fields(input, depth, [&](std::string_view key, std::string_view& val_input) -> bool {
-        if (!budget.consume_scanned_token() || !budget.consume_element()) {
-            return false;
-        }
-        constexpr auto entry_bytes = 2 * sizeof(typename map_type::entry_type);
-        if (!budget.consume_bytes(entry_bytes)) {
+        if (!budget.consume_collection_items<map_type>()) {
             return false;
         }
         const model::model_path entry_path(budget.path(), key);
@@ -1470,7 +1476,7 @@ template <typename map_type>
         if (!budget.consume_owned_text(key.size())) {
             return false;
         }
-        model_value_factory::emplace_parsed_map_new(value, string(key), std::move(*parsed_val), prepared_key.hash_);
+        model_value_factory::emplace_parsed_map_new(value, key, std::move(*parsed_val), prepared_key);
         return true;
     }, consume_key_allocation);
 
@@ -1689,8 +1695,7 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
     if (cursor.kind() != json_node_kind::array) {
         return std::nullopt;
     }
-    using traits_type = json_sequence_value_traits<std::remove_cvref_t<sequence_type>>;
-    using element_type = typename traits_type::value_type;
+    using element_type = typename sequence_type::value_type;
 
     sequence_type value;
     if (!cursor.doc_) {
@@ -1698,13 +1703,12 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
     }
     const auto& doc = *cursor.doc_;
     const auto& node = cursor.node();
+    if (!budget.reserve_indexed_collection(value, node.child_count_)) {
+        return std::nullopt;
+    }
     bool any_elem_issue = false;
     for (std::uint32_t i = 0; i < node.child_count_; ++i) {
-        if (!budget.consume_element()) {
-            return std::nullopt;
-        }
-        constexpr auto element_bytes = 4 * (sizeof(element_type) + sizeof(element_type*));
-        if (!budget.consume_bytes(element_bytes)) {
+        if (contains_borrowable_json<sequence_type> && !budget.consume_collection_items<sequence_type>()) {
             return std::nullopt;
         }
         const auto child_idx = doc.array_element(cursor.node_index_, i);
@@ -1718,7 +1722,7 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
             if (inner_issue) {
                 any_elem_issue = true;
             }
-            traits_type::emplace(value, std::move(*element));
+            model_value_factory::emplace_parsed(value, std::move(*element));
             continue;
         }
         any_elem_issue = true;
@@ -1747,13 +1751,13 @@ template <typename map_type>
         return value;
     }
     const auto& doc = *cursor.doc_;
+    const auto members = doc.object_members(cursor.node());
+    if (!budget.reserve_indexed_collection(value, members.size())) {
+        return std::nullopt;
+    }
     bool any_elem_issue = false;
-    for (const auto& member : doc.object_members(cursor.node())) {
-        if (!budget.consume_scanned_token() || !budget.consume_element()) {
-            return std::nullopt;
-        }
-        constexpr auto entry_bytes = 2 * sizeof(typename map_type::entry_type);
-        if (!budget.consume_bytes(entry_bytes)) {
+    for (const auto& member : members) {
+        if (contains_borrowable_json<map_type> && !budget.consume_collection_items<map_type>()) {
             return std::nullopt;
         }
         const std::string_view key = doc.member_key(member);
@@ -1785,7 +1789,7 @@ template <typename map_type>
         if (!budget.consume_owned_text(key.size())) {
             return std::nullopt;
         }
-        model_value_factory::emplace_parsed_map_new(value, string(key), std::move(*parsed_val), prepared_key.hash_);
+        model_value_factory::emplace_parsed_map_new(value, key, std::move(*parsed_val), prepared_key);
     }
     if (any_elem_issue && element_had_issue == nullptr) {
         return std::nullopt;

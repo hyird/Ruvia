@@ -1576,6 +1576,29 @@ TEST(Ruvia, model_map_retains_nested_tokens_before_relocating_or_erasing_their_o
     EXPECT_EQ(values.at("first").get<"tokens">()->back().get<int>("n").take_value(), 8);
 }
 
+TEST(Ruvia, model_map_reinsertion_and_clone_preserve_order_after_erasing_interior_and_tail_keys) {
+    ruvia::map<int> values;
+    for (int i = 0; i < 48; ++i) {
+        values.insert_or_assign(std::to_string(i), i);
+    }
+    for (int i = 1; i < 48; i += 2) {
+        ASSERT_TRUE(values.erase(std::to_string(i)));
+    }
+    for (int i = 1; i < 48; i += 2) {
+        values.insert_or_assign(std::to_string(i), i);
+    }
+    const auto copy = values.clone();
+    values.clear();
+    int index = 0;
+    for (const auto& entry : copy) {
+        const int expected = index < 24 ? 2 * index : 2 * (index - 24) + 1;
+        EXPECT_EQ(entry.key_.view(), std::to_string(expected));
+        EXPECT_EQ(copy.at(entry.key_.view()), expected);
+        ++index;
+    }
+    EXPECT_EQ(index, 48);
+}
+
 TEST(Ruvia, model_map_failed_erase_keeps_keys_and_index_in_sync) {
     struct item final {
         explicit item(int value) noexcept :

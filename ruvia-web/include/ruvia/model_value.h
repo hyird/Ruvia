@@ -1637,6 +1637,8 @@ public:
         friend class map;
         friend class entry_type;
         string text_;
+        explicit entry_key(std::string_view key) :
+            text_(key) {}
         explicit entry_key(string&& key) noexcept :
             text_(std::move(key)) {}
         entry_key(entry_key&&) = default;
@@ -1682,8 +1684,9 @@ public:
     class entry_type {
         friend class map;
 
-        entry_type(string&& key, v_type&& value) :
-            key_(std::move(key)),
+        template <typename key_type>
+        entry_type(key_type&& key, v_type&& value) :
+            key_(std::forward<key_type>(key)),
             value_(std::move(value)) {}
         entry_type(entry_type&&) = default;
         entry_type& operator=(entry_type&&) = default;
@@ -1701,8 +1704,9 @@ private:
     // Only storage relocation may move a key. Iterators expose the base entry
     // by reference, so moving or assigning an entire entry cannot bypass the index.
     struct stored_entry final : entry_type {
-        stored_entry(string&& key, v_type&& value) :
-            entry_type(std::move(key), std::move(value)) {}
+        template <typename key_type>
+        stored_entry(key_type&& key, v_type&& value) :
+            entry_type(std::forward<key_type>(key), std::move(value)) {}
     };
 
     template <bool is_const>
@@ -1793,8 +1797,7 @@ public:
 
     map(map&& other) noexcept :
         entries_(std::move(other.entries_)),
-        buckets_(std::move(other.buckets_)),
-        tombstones_(std::exchange(other.tombstones_, 0)) {
+        buckets_(std::move(other.buckets_)) {
         other.entries_.clear();
         other.buckets_.clear();
     }
@@ -1803,13 +1806,11 @@ public:
         if (this != &other) {
             detail::model_move_guard::prepare_replacement(other, *this);
             auto moved_entries = std::move(other.entries_);
-            std::vector<std::uint32_t> moved_buckets(std::move(other.buckets_));
-            const auto moved_tombstones = std::exchange(other.tombstones_, 0);
+            auto moved_buckets = std::move(other.buckets_);
             other.entries_.clear();
             other.buckets_.clear();
             entries_ = std::move(moved_entries);
             buckets_ = std::move(moved_buckets);
-            tombstones_ = moved_tombstones;
         }
         return *this;
     }
@@ -1819,13 +1820,16 @@ public:
     [[nodiscard]] map clone() const {
         map copy;
         copy.entries_.reserve(size());
-        if (size() > small_map_limit) {
-            copy.rehash_to(bucket_size_for(size()));
-        }
         for (const auto& entry : entries_) {
-            copy.entries_.emplace_back(entry.key_.clone(), detail::clone_model_value(entry.value_));
-            if (!copy.buckets_.empty()) {
-                copy.insert_bucket_for_index(static_cast<std::uint32_t>(copy.entries_.size() - 1), detail::hash_map_key(copy.entries_.back().key_.view()));
+            copy.entries_.emplace_back(entry.key_.view(), detail::clone_model_value(entry.value_));
+        }
+        if (size() > small_map_limit) {
+            // Entry order is identical. Rehash only to shed an oversized index.
+            const auto count = bucket_size_for(size());
+            if (count == buckets_.size()) {
+                copy.buckets_ = buckets_;
+            } else {
+                copy.rehash_to(count);
             }
         }
         return copy;
@@ -1851,7 +1855,6 @@ public:
     void clear() & noexcept {
         entries_.clear();
         buckets_.clear();
-        tombstones_ = 0;
     }
     void clear() && = delete;
 
@@ -1911,12 +1914,13 @@ public:
             existing = std::move(prepared);
             return existing;
         }
+        // Unlike parser input, this key may alias a value consumed by insertion.
         string owned_key(key);
         auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
         if (entries_.size() == entries_.capacity()) {
             detail::retain_model_text(*this);
         }
-        return append_unique(std::move(owned_key), std::move(prepared), position.hash_);
+        return append_unique(std::move(owned_key), std::move(prepared), position);
     }
     template <typename... args_type>
     v_type& insert_or_assign(std::string_view, args_type&&...) && = delete;
@@ -1942,16 +1946,27 @@ public:
         }
         if (entries_.size() <= small_map_limit) {
             buckets_.clear();
-            tombstones_ = 0;
             return true;
         }
-        buckets_[position.slot_] = tombstone_bucket;
-        ++tombstones_;
-        for (auto& bucket : buckets_) {
-            if (bucket < tombstone_bucket && bucket > index) {
-                --bucket;
+        if (index != entries_.size()) {
+            for (auto& bucket : buckets_) {
+                if (bucket != empty_bucket && bucket > index) {
+                    --bucket;
+                }
             }
         }
+        // Close the hole only with entries whose probe crossed it. Distances
+        // wrap at the same power-of-two boundary as lookups.
+        const auto mask = buckets_.size() - 1;
+        auto hole = position.slot_;
+        for (auto slot = (hole + 1) & mask; buckets_[slot] != empty_bucket; slot = (slot + 1) & mask) {
+            const auto home = home_slot(entries_[buckets_[slot]].key_.view());
+            if (((hole - home) & mask) < ((slot - home) & mask)) {
+                buckets_[hole] = buckets_[slot];
+                hole = slot;
+            }
+        }
+        buckets_[hole] = empty_bucket;
         return true;
     }
     bool erase(std::string_view) && = delete;
@@ -1994,8 +2009,6 @@ private:
 
     static constexpr size_type small_map_limit = 8;
     static constexpr std::uint32_t empty_bucket = (std::numeric_limits<std::uint32_t>::max)();
-    static constexpr std::uint32_t tombstone_bucket = empty_bucket - 1;
-    static constexpr size_type max_indexed_entries = static_cast<size_type>(tombstone_bucket);
 
     // Even an earlier entry can borrow a later key, value or decoded JSON name.
     void retain_survivors(const v_type& removed) {
@@ -2004,16 +2017,13 @@ private:
         }
     }
 
+    // A miss identifies the insertion slot until the index grows.
     struct key_position final {
         size_type index_;
         size_type slot_{};
-        std::uint64_t hash_{};
     };
 
     [[nodiscard]] static size_type bucket_size_for(size_type needed_entries) {
-        if (needed_entries > max_indexed_entries) {
-            throw std::length_error("ruvia::map is too large");
-        }
         size_type capacity = 32;
         while ((capacity / 4) * 3 < needed_entries) {
             if (capacity > (std::numeric_limits<size_type>::max)() / 2) {
@@ -2022,6 +2032,18 @@ private:
             capacity *= 2;
         }
         return capacity;
+    }
+
+    [[nodiscard]] size_type home_slot(std::string_view key) const noexcept {
+        return static_cast<size_type>(detail::hash_map_key(key)) & (buckets_.size() - 1);
+    }
+
+    [[nodiscard]] size_type vacant_slot(std::string_view key) const noexcept {
+        auto slot = home_slot(key);
+        while (buckets_[slot] != empty_bucket) {
+            slot = (slot + 1) & (buckets_.size() - 1);
+        }
+        return slot;
     }
 
     [[nodiscard]] key_position locate_key(std::string_view key) const noexcept {
@@ -2033,80 +2055,54 @@ private:
             }
             return {.index_ = entries_.size()};
         }
-        const auto hash = detail::hash_map_key(key);
-        const size_type mask = buckets_.size() - 1;
-        size_type slot = static_cast<size_type>(hash) & mask;
-        while (true) {
-            const auto bucket = buckets_[slot];
-            if (bucket == empty_bucket) {
-                return {.index_ = entries_.size(), .hash_ = hash};
+        auto slot = home_slot(key);
+        while (buckets_[slot] != empty_bucket) {
+            const auto index = buckets_[slot];
+            if (entries_[index].key_.view() == key) {
+                return {.index_ = index, .slot_ = slot};
             }
-            if (bucket != tombstone_bucket && entries_[bucket].key_.view() == key) {
-                return {.index_ = bucket, .slot_ = slot, .hash_ = hash};
-            }
-            slot = (slot + 1) & mask;
+            slot = (slot + 1) & (buckets_.size() - 1);
         }
+        return {.index_ = entries_.size(), .slot_ = slot};
     }
 
     void rehash_to(size_type bucket_count) {
-        std::vector<std::uint32_t> next(bucket_count, empty_bucket);
-        const size_type mask = bucket_count - 1;
-        for (size_type i = 0; i < entries_.size(); ++i) {
-            const std::uint64_t hash = detail::hash_map_key(entries_[i].key_.view());
-            size_type slot = static_cast<size_type>(hash) & mask;
-            while (next[slot] != empty_bucket) {
-                slot = (slot + 1) & mask;
-            }
-            next[slot] = static_cast<std::uint32_t>(i);
+        if (bucket_count > buckets_.capacity()) {
+            buckets_ = std::vector<std::uint32_t>(bucket_count, empty_bucket);
+        } else {
+            buckets_.clear();
+            buckets_.resize(bucket_count, empty_bucket);
         }
-        buckets_ = std::move(next);
-        tombstones_ = 0;
+        for (size_type i = 0; i < entries_.size(); ++i) {
+            buckets_[vacant_slot(entries_[i].key_.view())] = static_cast<std::uint32_t>(i);
+        }
     }
 
     void ensure_bucket_capacity_for_insert(size_type next_entry_count) {
-        if (next_entry_count > max_indexed_entries) {
+        if (next_entry_count > empty_bucket) {
             throw std::length_error("ruvia::map is too large");
         }
-        if (buckets_.empty()) {
-            if (next_entry_count <= small_map_limit) {
-                return;
-            }
-            rehash_to(bucket_size_for(next_entry_count));
-            return;
-        }
-        if (next_entry_count + tombstones_ > (buckets_.size() / 4) * 3) {
+        if (next_entry_count > small_map_limit && next_entry_count > (buckets_.size() / 4) * 3) {
             rehash_to(bucket_size_for(next_entry_count));
         }
     }
 
-    void insert_bucket_for_index(std::uint32_t index, std::uint64_t hash) noexcept {
-        const size_type mask = buckets_.size() - 1;
-        size_type slot = static_cast<size_type>(hash) & mask;
-        while (buckets_[slot] < tombstone_bucket) {
-            slot = (slot + 1) & mask;
+    template <typename key_type, typename input_type>
+    v_type& append_unique(key_type&& key, input_type&& value, key_position position) {
+        const auto previous_count = buckets_.size();
+        ensure_bucket_capacity_for_insert(position.index_ + 1);
+        if (buckets_.size() != previous_count) {
+            position.slot_ = vacant_slot(key);
         }
-        if (buckets_[slot] == tombstone_bucket) {
-            --tombstones_;
-        }
-        buckets_[slot] = index;
-    }
-
-    template <typename input_type>
-    v_type& append_unique(string&& key, input_type&& value, std::uint64_t hash) {
-        ensure_bucket_capacity_for_insert(entries_.size() + 1);
-        if (!buckets_.empty() && hash == 0) {
-            hash = detail::hash_map_key(key.view());
-        }
-        entries_.emplace_back(std::move(key), std::forward<input_type>(value));
+        entries_.emplace_back(std::forward<key_type>(key), std::forward<input_type>(value));
         if (!buckets_.empty()) {
-            insert_bucket_for_index(static_cast<std::uint32_t>(entries_.size() - 1), hash);
+            buckets_[position.slot_] = static_cast<std::uint32_t>(position.index_);
         }
         return entries_.back().value_;
     }
 
     std::vector<stored_entry> entries_;
     std::vector<std::uint32_t> buckets_;
-    size_type tombstones_{0};
 };
 
 namespace detail {
@@ -2123,8 +2119,8 @@ struct model_value_factory final {
     }
 
     template <typename v_type>
-    static void emplace_parsed_map_new(map<v_type>& target, string&& key, v_type&& value, std::uint64_t hash) {
-        target.append_unique(std::move(key), std::move(value), hash);
+    static void emplace_parsed_map_new(map<v_type>& target, std::string_view key, v_type&& value, typename map<v_type>::key_position position) {
+        target.append_unique(key, std::move(value), position);
     }
 };
 

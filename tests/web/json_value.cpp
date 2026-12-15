@@ -316,6 +316,25 @@ TEST(Ruvia, json_object_indexed_lookup_preserves_tightened_budgets_and_detects_d
     EXPECT_FALSE(tight_obj.value().get<ruvia::string>("long").take_value().has_value());
 }
 
+TEST(Ruvia, json_value_extraction_shares_element_limits_without_precharging_dynamic_siblings) {
+    using counts = ruvia::map<ruvia::array<int>>;
+    constexpr std::string_view wire = R"({"a":[1,2],"b":[3]})";
+    const auto limited = ruvia::json_value::parse(wire, {.max_array_elements_ = 4}).value();
+    EXPECT_FALSE(limited.get<counts>());
+    const auto exact = ruvia::json_value::parse(wire, {.max_array_elements_ = 5}).value();
+    const auto decoded = exact.get<counts>();
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->at("a").back(), 2);
+    EXPECT_EQ(decoded->at("b").front(), 3);
+
+    const auto source = ruvia::json_value::parse(R"([{"a":1,"b":2},null])", {.max_array_elements_ = 3}).value();
+    const auto children = source.get<ruvia::array<ruvia::json_value>>();
+    ASSERT_TRUE(children);
+    const auto first = children->front().get<ruvia::map<int>>();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->at("b"), 2);
+}
+
 TEST(Ruvia, json_value_indexes_each_wide_object_in_a_sequence_independently) {
     std::string input = "[";
     for (int i = 0; i < 64; ++i) {
