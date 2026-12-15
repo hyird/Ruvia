@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -19,6 +20,7 @@
 #include <zstd.h>
 
 #include "http_c_library_memory.h"
+#include "http_content_decode.h"
 #include "ruvia/http_content_codec.h"
 
 // Compression library bindings shared by content codings, transfer codings and
@@ -374,6 +376,7 @@ public:
 
 private:
     friend class ::ruvia::http_content_decoder;
+    friend class http_decode_chain;
 
     void initialize();
     [[nodiscard]] http_content_decode_result decode_active(std::string_view input, std::span<char> output);
@@ -387,6 +390,39 @@ private:
     std::size_t decoded_bytes_{0};
     bool received_input_{false};
     bool boundary_{false};
+};
+
+// Validated, nonempty, non-identity codings in application order. A transfer
+// stack owns every codec across resets. Complete input instead permits lazy
+// construction and early retirement on opposite ends of the same chain.
+class http_decode_chain final {
+public:
+    enum class input_kind { incremental,
+        complete };
+
+    http_decode_chain(std::span<const http_content_coding> codings, http_content_decode_options options, input_kind kind);
+
+    [[nodiscard]] http_content_decode_result decode(std::string_view wire, std::span<char> output);
+    [[nodiscard]] http_content_decode_result finish_input() noexcept;
+    void reset();
+
+private:
+    struct edge final {
+        std::array<char, decode_edge_bytes> scratch_;
+        std::string_view pending_{};
+        std::optional<http_content_decoder_stream> downstream_;
+        http_content_coding coding_;
+    };
+
+    // A single coding needs no edge allocation. Only the current stage may
+    // refill its outgoing edge; downstream has consumed it before we resume.
+    std::optional<http_content_decoder_stream> first_;
+    std::unique_ptr<edge[]> edges_;
+    std::size_t edge_count_;
+    std::size_t cursor_{0};
+    std::size_t first_live_{0};
+    http_content_decode_options options_;
+    input_kind kind_;
 };
 
 }  // namespace ruvia::detail

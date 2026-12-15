@@ -1,10 +1,7 @@
 #include "ruvia/http_transfer_coding.h"
 
 #include <algorithm>
-#include <array>
-#include <cstddef>
 #include <memory>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -15,45 +12,30 @@
 
 namespace ruvia {
 
-namespace {
-
-constexpr std::size_t transfer_coding_scratch_bytes = 4096;
-
-struct transfer_coding_edge final {
-    // Only pending_ names initialized bytes in this scratch buffer.
-    std::array<char, transfer_coding_scratch_bytes> scratch_;
-    std::string_view pending_{};
-};
-
-}  // namespace
-
 struct http_transfer_coding_stack_decoder::impl_type final {
     impl_type(std::span<const http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) :
-        stage_count_(codings.size()) {
-        std::size_t index = 0;
-        for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
-            stages_[index++].emplace(*coding, http_content_decode_options{.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory});
+        chain_(codings, {.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory}, detail::http_decode_chain::input_kind::incremental) {}
+
+    [[nodiscard]] http_transfer_coding_decode_result publish(http_transfer_coding_decode_result step) noexcept {
+        if (const auto* failure = step.get_if<http_transfer_coding_decode_failure>()) {
+            state_ = codec_state::failed;
+            failure_ = failure->error();
+        } else if (step.holds<decode_complete>()) {
+            state_ = codec_state::finished;
         }
-        if (stage_count_ > 1) {
-            edges_ = std::make_unique_for_overwrite<transfer_coding_edge[]>(stage_count_ - 1);
-        }
+        return step;
     }
 
-    [[nodiscard]] bool finished() const noexcept {
-        for (std::size_t index = 0; index < stage_count_; ++index) {
-            if (stages_[index]->state() != codec_state::finished || (index + 1 < stage_count_ && !edges_[index].pending_.empty())) {
-                return false;
-            }
+    [[nodiscard]] http_transfer_coding_decode_result terminal() const noexcept {
+        if (state_ == codec_state::failed) {
+            return {0, http_transfer_coding_decode_failure(failure_)};
         }
-        return true;
+        return {0, decode_complete{}};
     }
 
-    std::array<std::optional<detail::http_content_decoder_stream>, max_content_codings> stages_{};
-    std::size_t stage_count_{0};
-    // Each inter-stage edge owns one buffer; the last stage writes directly
-    // to the caller. Neither the edges nor their views move after construction.
-    std::unique_ptr<transfer_coding_edge[]> edges_;
-    std::optional<http_content_decode_error> failure_;
+    detail::http_decode_chain chain_;
+    codec_state state_{codec_state::active};
+    http_content_decode_error failure_{http_content_decode_error::invalid_content};
 };
 
 http_transfer_coding_stack_decoder::http_transfer_coding_stack_decoder(argument_list<http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) {
@@ -69,14 +51,8 @@ http_transfer_coding_stack_decoder::http_transfer_coding_stack_decoder(argument_
 http_transfer_coding_stack_decoder::~http_transfer_coding_stack_decoder() = default;
 
 http_transfer_coding_decode_result http_transfer_coding_stack_decoder::decode(std::string_view input, std::span<char> output_buffer) & {
-    const auto failed = [this](std::size_t consumed) {
-        return http_transfer_coding_decode_result(consumed, http_transfer_coding_decode_failure(*impl_->failure_));
-    };
-    if (impl_->failure_.has_value()) {
-        return failed(0);
-    }
-    if (impl_->finished()) {
-        return http_transfer_coding_decode_result(0, decode_complete{});
+    if (impl_->state_ != codec_state::active) {
+        return impl_->terminal();
     }
     if (output_buffer.empty()) {
         throw std::invalid_argument("transfer-coding decode needs output space");
@@ -85,103 +61,31 @@ http_transfer_coding_decode_result http_transfer_coding_stack_decoder::decode(st
         throw std::invalid_argument("transfer coding input overlaps output");
     }
 
-    std::size_t wire_consumed = 0;
-    for (;;) {
-        bool progressed = false;
-        for (std::size_t index = 0; index < impl_->stage_count_; ++index) {
-            auto& stage = *impl_->stages_[index];
-            auto* const next = index + 1 < impl_->stage_count_ ? &impl_->edges_[index] : nullptr;
-            if (next != nullptr && !next->pending_.empty()) {
-                continue;
-            }
-            auto* const previous = index == 0 ? nullptr : &impl_->edges_[index - 1];
-            const auto layer_input = previous == nullptr ? input.substr(wire_consumed) : previous->pending_;
-            if (stage.state() == codec_state::finished) {
-                if (!layer_input.empty()) {
-                    impl_->failure_ = http_content_decode_error::invalid_content;
-                    return failed(wire_consumed);
-                }
-                continue;
-            }
-            const auto output = next == nullptr ? output_buffer : std::span<char>(next->scratch_);
-            const auto decoded = [&] {
-                try {
-                    return stage.decode(layer_input, output);
-                } catch (...) {
-                    // A stage may have advanced without reporting wire progress.
-                    impl_->failure_ = http_content_decode_error::invalid_content;
-                    throw;
-                }
-            }();
-            const auto consumed = decoded.consumed_bytes();
-            if (previous == nullptr) {
-                wire_consumed += consumed;
-            } else {
-                previous->pending_.remove_prefix(consumed);
-            }
-            progressed = progressed || consumed != 0;
-            if (const auto* chunk = decoded.get_if<decode_output>()) {
-                progressed = true;
-                if (next == nullptr) {
-                    return http_transfer_coding_decode_result(wire_consumed, decode_output(chunk->text()));
-                }
-                next->pending_ = chunk->text();
-                continue;
-            }
-            if (const auto* protocol_failure = decoded.get_if<http_transfer_coding_decode_failure>()) {
-                impl_->failure_ = protocol_failure->error();
-                return failed(wire_consumed);
-            }
-            if (decoded.holds<decode_complete>()) {
-                progressed = true;
-            }
-        }
-
-        if (impl_->finished()) {
-            return http_transfer_coding_decode_result(wire_consumed, decode_complete{});
-        }
-        if (!progressed) {
-            return http_transfer_coding_decode_result(wire_consumed, decode_need_input{});
-        }
+    try {
+        return impl_->publish(impl_->chain_.decode(input, output_buffer));
+    } catch (...) {
+        // A stage may have advanced without reporting wire progress.
+        impl_->state_ = codec_state::failed;
+        throw;
     }
 }
 
 codec_state http_transfer_coding_stack_decoder::state() const noexcept {
-    if (impl_->failure_.has_value()) {
-        return codec_state::failed;
-    }
-    return impl_->finished() ? codec_state::finished : codec_state::active;
+    return impl_->state_;
 }
 
 void http_transfer_coding_stack_decoder::reset() {
-    // Keep the decoder failed until every stage resets cleanly.
+    impl_->state_ = codec_state::failed;
     impl_->failure_ = http_content_decode_error::invalid_content;
-    for (std::size_t index = 0; index < impl_->stage_count_; ++index) {
-        impl_->stages_[index]->reset();
-        if (index + 1 < impl_->stage_count_) {
-            impl_->edges_[index].pending_ = {};
-        }
-    }
-    impl_->failure_.reset();
+    impl_->chain_.reset();
+    impl_->state_ = codec_state::active;
 }
 
 http_transfer_coding_decode_result http_transfer_coding_stack_decoder::finish_input() & noexcept {
-    if (impl_->failure_.has_value()) {
-        return http_transfer_coding_decode_result(0, http_transfer_coding_decode_failure(*impl_->failure_));
+    if (impl_->state_ != codec_state::active) {
+        return impl_->terminal();
     }
-    const auto empty_input = impl_->stages_[0]->received_input() ? detail::empty_coded_input::reject : detail::empty_coded_input::allow;
-    for (std::size_t index = 0; index < impl_->stage_count_; ++index) {
-        auto& stage = *impl_->stages_[index];
-        if (index + 1 < impl_->stage_count_ && !impl_->edges_[index].pending_.empty()) {
-            return http_transfer_coding_decode_result(0, decode_need_input{});
-        }
-        const auto finished = stage.finish_input(empty_input);
-        if (const auto* protocol_failure = finished.get_if<http_transfer_coding_decode_failure>()) {
-            impl_->failure_ = protocol_failure->error();
-            return http_transfer_coding_decode_result(0, http_transfer_coding_decode_failure(*impl_->failure_));
-        }
-    }
-    return http_transfer_coding_decode_result(0, decode_complete{});
+    return impl_->publish(impl_->chain_.finish_input());
 }
 
 }  // namespace ruvia

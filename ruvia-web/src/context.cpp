@@ -27,6 +27,7 @@
 #include "connection_lifecycle.h"
 #include "content_decode_pipeline.h"
 #include "context_access.h"
+#include "http_content_decode.h"
 #include "http_field_snapshot.h"
 #include "http_request_admission.h"
 #include "inline_storage.h"
@@ -1615,35 +1616,10 @@ private:
         } else if (coding == http_content_coding::brotli) {
             stage_codec = 1024 * 1024;
         }
-        codec_peak = (std::max)(codec_peak, stage_codec);
+        // A layer can still own its dictionary while the next consumes its window.
+        codec_peak = saturating_add(codec_peak, stage_codec);
     }
-    const std::size_t string_copies = codings.size() > 1 ? 4 : 3;
-    return saturating_add(codec_peak, saturating_add(saturating_size_mul(max_decoded_bytes, string_copies), inline_request_decode_bytes));
-}
-
-[[nodiscard]] tl::expected<std::string, http_content_decode_error> decode_accounted_content_stage(http_content_coding coding, std::string_view input, http_content_decode_options options, inbound_buffer_reservation& reservation) {
-    http_content_decoder decoder(coding, options);
-    std::string output;
-    std::array<char, 16384> scratch;
-    for (;;) {
-        const auto step = decoder.decode(input, scratch);
-        input.remove_prefix(step.consumed_bytes());
-        if (const auto* chunk = step.get_if<decode_output>()) {
-            detail::inbound_append(output, reservation, chunk->text());
-            continue;
-        }
-        if (const auto* failure = step.get_if<http_content_decode_failure>()) {
-            return tl::unexpected(failure->error());
-        }
-        if (step.holds<decode_complete>()) {
-            return output;
-        }
-        const auto end = decoder.finish_input();
-        if (const auto* failure = end.get_if<http_content_decode_failure>()) {
-            return tl::unexpected(failure->error());
-        }
-        return output;
-    }
+    return saturating_add(codec_peak, saturating_add(saturating_size_mul(max_decoded_bytes, 3), inline_request_decode_bytes));
 }
 
 // parse_non_identity_codings already produced a nonempty stack of supported codecs.
@@ -1651,28 +1627,22 @@ private:
     if (input.empty()) {
         return std::string{};
     }
-    if (account == nullptr) {
-        return decode_http_content(codings, input, {.max_decoded_bytes_ = max_decoded_bytes});
-    }
     request_codec_memory memory(account);
+    inbound_buffer_reservation edges(account);
+    edges.resize_to((codings.size() - 1) * detail::decode_edge_bytes);
+    struct accounted_output final {
+        inbound_buffer_reservation reservation_;
+        std::string text_;
+    } output{inbound_buffer_reservation(account), {}};
+    const detail::decoded_content_sink sink{&output, [](void* raw, std::string_view chunk) {
+        auto& target = *static_cast<accounted_output*>(raw);
+        detail::inbound_append(target.text_, target.reservation_, chunk);
+    }};
     const http_content_decode_options options{.max_decoded_bytes_ = max_decoded_bytes, .memory_ = memory.get()};
-    inbound_buffer_reservation current_reservation(account);
-    std::string current;
-    for (auto coding = codings.rbegin(); coding != codings.rend(); ++coding) {
-        if (input.empty()) {
-            // Only an empty wire body may omit a compressed layer's frame.
-            return tl::unexpected(http_content_decode_error::invalid_content);
-        }
-        inbound_buffer_reservation stage_reservation(account);
-        auto stage = decode_accounted_content_stage(*coding, input, options, stage_reservation);
-        if (!stage) {
-            return tl::unexpected(stage.error());
-        }
-        current.swap(*stage);
-        current_reservation.swap(stage_reservation);
-        input = current;
+    if (const auto error = detail::decode_content_layers(codings, input, options, sink)) {
+        return tl::unexpected(*error);
     }
-    return current;
+    return std::move(output.text_);
 }
 
 }  // namespace

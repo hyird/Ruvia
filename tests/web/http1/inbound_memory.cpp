@@ -534,6 +534,18 @@ TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget)
     const auto fits_compressed = ruvia::encode_http_content(ruvia::http_content_coding::gzip, fits_inflated);
     ASSERT_TRUE(fits_compressed.has_value());
 
+    // RFC 1952 FNAME makes the intermediate representation larger than the
+    // connection budget. The decoded body and both live dictionaries fit.
+    auto named = *fits_compressed;
+    named[3] |= 0x08;
+    named.insert(10, std::string(256 * 1024, 'n') + '\0');
+    const auto stacked = ruvia::encode_http_content(ruvia::http_content_coding::gzip, named);
+    ASSERT_TRUE(stacked);
+    const std::array<std::pair<std::string_view, std::string_view>, 2> accepted{{
+        {"gzip", *fits_compressed},
+        {"gzip, gzip", *stacked},
+    }};
+
     const std::string bomb_inflated(256 * 1024, 'z');
     const auto bomb_compressed = ruvia::encode_http_content(ruvia::http_content_coding::gzip, bomb_inflated);
     ASSERT_TRUE(bomb_compressed.has_value());
@@ -568,14 +580,16 @@ TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget)
         try {
             co_await server.start();
 
-            auto ok_resp = co_await client.ref().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*fits_compressed).send();
-            EXPECT_TRUE(ok_resp.has_value());
-            if (ok_resp.has_value()) {
-                EXPECT_EQ(ok_resp->status(), ruvia::http_status::ok);
-                const auto body = co_await ok_resp->bytes();
-                EXPECT_TRUE(body.has_value());
-                if (body.has_value()) {
-                    EXPECT_EQ(body->text(), std::to_string(fits_inflated.size()));
+            for (const auto& [coding, payload] : accepted) {
+                auto ok_resp = co_await client.ref().post("/inbound-buffered").set_header("Content-Encoding", coding).body(payload).send();
+                EXPECT_TRUE(ok_resp.has_value());
+                if (ok_resp.has_value()) {
+                    EXPECT_EQ(ok_resp->status(), ruvia::http_status::ok) << coding;
+                    const auto body = co_await ok_resp->bytes();
+                    EXPECT_TRUE(body.has_value());
+                    if (body.has_value()) {
+                        EXPECT_EQ(body->text(), std::to_string(fits_inflated.size())) << coding;
+                    }
                 }
             }
 

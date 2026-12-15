@@ -1790,6 +1790,22 @@ TEST(Ruvia, content_encoding_field_lines_fold_in_order_ignoring_other_fields) {
     }
 }
 
+TEST(RuviaHttpPublicApi, buffered_content_validates_outer_members_after_inner_stream_end) {
+    constexpr std::array codings{http_content_coding::deflate, http_content_coding::gzip};
+    const auto first = gzip_compress(zlib_deflate_compress("done"));
+    const auto empty = gzip_compress("");
+    const auto valid = decode_http_content(codings, first + empty);
+    ASSERT_TRUE(valid);
+    EXPECT_EQ(*valid, "done");
+
+    // No inner frame, bytes after its end, or a truncated outer trailer.
+    for (const auto& wire : {empty, first + gzip_compress("!"), first + empty.substr(0, empty.size() - 1)}) {
+        const auto invalid = decode_http_content(codings, wire);
+        ASSERT_FALSE(invalid);
+        EXPECT_EQ(invalid.error(), http_content_decode_error::invalid_content);
+    }
+}
+
 TEST(RuviaHttpPublicApi, content_decoding_reverses_brotli_and_zstd_under_fragmented_consumption) {
     const std::string plain = std::string(1024, 'x') + " stacked content";
     const auto inner_wire = brotli_compress(plain);

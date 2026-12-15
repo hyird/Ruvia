@@ -106,6 +106,33 @@ TEST(Ruvia, transfer_coding_stack_decodes_reverse_order_with_tiny_scratch) {
     EXPECT_EQ(std::string_view(decoded), plain);
 }
 
+TEST(Ruvia, transfer_coding_stack_drains_pending_members_before_eof_and_drops_them_on_reset) {
+    constexpr std::array codings{http_content_coding::gzip, http_content_coding::deflate};
+    const auto wire = zlib_deflate_compress(gzip_compress("A") + gzip_compress("B"));
+    http_transfer_coding_stack_decoder decoder(codings, protocol_byte_limit::limited(1024));
+    std::array<char, 1> scratch;
+    for (const bool restart : {false, true}) {
+        decoder.reset();
+        const auto first = decoder.decode(wire, scratch);
+        ASSERT_EQ(first.consumed_bytes(), wire.size());
+        ASSERT_TRUE(first.holds<ruvia::decode_output>());
+        EXPECT_EQ(first.get_if<ruvia::decode_output>()->text(), "A");
+        EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_need_input>());
+        EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
+
+        std::string rest;
+        if (restart) {
+            decoder.reset();
+            EXPECT_FALSE(append_transfer_decoded(decoder, zlib_deflate_compress(gzip_compress("new")), rest).failed_);
+            EXPECT_EQ(rest, "new");
+        } else {
+            EXPECT_FALSE(append_transfer_decoded(decoder, {}, rest).failed_);
+            EXPECT_EQ(rest, "B");
+        }
+        EXPECT_TRUE(decoder.finish_input().holds<ruvia::decode_complete>());
+    }
+}
+
 TEST(Ruvia, transfer_coding_stack_rejects_overlapping_buffers_without_consuming_input) {
     constexpr std::string_view plain = "stacked transfer coding payload";
     const auto gzip_wire = gzip_compress(plain);
