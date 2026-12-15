@@ -109,8 +109,6 @@ void apply_rate_limit_headers(http_response& response, const rate_limit_decision
 void apply_rate_limit_headers(context_response_editor& response, const rate_limit_decision& decision);
 
 namespace detail {
-class rate_limiter;
-
 [[nodiscard]] constexpr bool valid_rate_limit_overflow_policy(rate_limit_overflow_policy policy) noexcept {
     return policy == rate_limit_overflow_policy::deny || policy == rate_limit_overflow_policy::allow;
 }
@@ -141,7 +139,8 @@ public:
     [[nodiscard]] rate_limit_decision decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 private:
-    std::unique_ptr<detail::rate_limiter> impl_;
+    struct state;
+    std::unique_ptr<state> impl_;
 };
 struct rate_limit_options final {
     std::size_t max_requests_{0};

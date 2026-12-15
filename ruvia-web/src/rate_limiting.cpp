@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -17,6 +19,8 @@
 
 #include "context_access.h"
 #include "rate_limit.h"
+#include "ruvia/binary_text_encoding.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
@@ -30,16 +34,20 @@ namespace ruvia::detail {
 
 namespace {
 
-constexpr std::uint64_t empty_hash = 0;
-constexpr rate_limit_scope default_scope{.route_ = 1};
+constexpr std::size_t rate_limit_probe_window = 32;
 constexpr std::uintptr_t fallback_route_scope = 2;
 
-[[nodiscard]] rate_limit_hash_key random_hash_key() {
-    rate_limit_hash_key key{};
-    if (!fill_random_bytes(std::as_writable_bytes(std::span(key)))) {
-        throw std::runtime_error("rate limit hash key generation failed");
+// Both key encodings use the same address partition. A scoped address
+// keeps all 128 bits even if its bit pattern is IPv4-mapped.
+[[nodiscard]] std::span<const std::uint8_t> address_key_bytes(const ip_address& address RUVIA_LIFETIMEBOUND) noexcept {
+    const auto bytes = address.bytes();
+    if (address.family() == ip_address_family::ipv4 || address.scope_id() != 0) {
+        return bytes;
     }
-    return key;
+    if (address.is_ipv4_mapped()) {
+        return bytes.last<4>();
+    }
+    return bytes.first<8>();
 }
 
 // An unsigned 128-bit value, high word first so the defaulted ordering is the
@@ -107,18 +115,10 @@ struct wide_unsigned final {
     return std::chrono::duration_cast<unsigned_milliseconds>(unsigned_ticks{ticks}).count();
 }
 
-[[nodiscard]] bool key_equals(const rate_limit_slot& slot, rate_limit_scope scope, std::string_view key, std::uint64_t hash) noexcept {
-    return slot.key_hash_ == hash && slot.scope_ == scope && slot.key_size_ == key.size() && std::ranges::equal(key, std::span(slot.key_).first(slot.key_size_));
-}
-
-[[nodiscard]] bool stale(const rate_limit_slot& slot, std::chrono::steady_clock::time_point now) noexcept {
-    return slot.key_hash_ != empty_hash && elapsed_ms(slot.window_start_, now) >= slot.stale_after_ms_;
-}
-
 // Moves the key to the window containing now. After one full window the
 // current count becomes the previous one; after two or more neither count is
 // inside the trailing window any more, so the key restarts as a new one.
-[[nodiscard]] std::uint64_t roll_window(rate_limit_slot& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::chrono::steady_clock::time_point now) noexcept {
+[[nodiscard]] std::uint64_t roll_window(rate_limit_window& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::chrono::steady_clock::time_point now) noexcept {
     const auto elapsed = elapsed_ms(slot.window_start_, now);
     if (elapsed < window_ms) {
         return elapsed;
@@ -159,50 +159,38 @@ struct wide_unsigned final {
     return {.allowed_ = false, .limit_ = rule.max_requests_, .retry_after_ms_ = retry_after_ms, .reset_after_ms_ = reset_after_ms};
 }
 
-}  // namespace
-
-// Compare the weighted estimate against the limit in the scaled domain so
-// both admission and the optional remaining budget use the same window.
-rate_limit_decision rate_limiter::consume_decision(rate_limit_slot& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::uint64_t remaining_ms, decision_detail detail) noexcept {
+// With no previous admissions the estimate is just the current count.
+// Otherwise compare in the scaled domain before rounding the reported budget.
+[[nodiscard]] rate_limit_decision consume_decision(rate_limit_window& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::uint64_t remaining_ms, rate_limit_use use) noexcept {
     const auto limit = static_cast<std::uint64_t>(rule.max_requests_);
     const auto previous = static_cast<std::uint64_t>(slot.previous_count_);
     const auto current = static_cast<std::uint64_t>(slot.current_count_);
     slot.stale_after_ms_ = saturating_add(window_ms, window_ms);
-    const auto prev_weighted = multiply_wide(previous, remaining_ms);
-    if (current < limit && prev_weighted < multiply_wide(limit - current, window_ms)) {
-        ++slot.current_count_;
-        std::size_t remaining_requests = 0;
-        const bool report_counters = detail == decision_detail::full_counters;
-        if (report_counters) {
-            // Admission proves floor(previous weight) fits the post-admission
-            // room. A fractional unit of remaining budget admits one request.
-            const auto spent = previous == 0 ? 0 : divide_wide(prev_weighted, window_ms);
-            remaining_requests = rule.max_requests_ - slot.current_count_ - static_cast<std::size_t>(spent);
-        }
-        return rate_limit_decision{
-            .allowed_ = true,
-            .limit_ = rule.max_requests_,
-            .remaining_ = remaining_requests,
-            .retry_after_ms_ = 0,
-            .reset_after_ms_ = report_counters ? saturating_add(remaining_ms, window_ms) : 0U,
-        };
+    if (current >= limit) {
+        return refusal(rule, previous, current, window_ms, remaining_ms);
     }
-    return refusal(rule, previous, current, window_ms, remaining_ms);
+    std::size_t spent = 0;
+    if (previous != 0) {
+        const auto weighted = multiply_wide(previous, remaining_ms);
+        if (weighted >= multiply_wide(limit - current, window_ms)) {
+            return refusal(rule, previous, current, window_ms, remaining_ms);
+        }
+        if (use == rate_limit_use::standalone) {
+            // Admission proves floor(previous weight) fits the post-admission room.
+            spent = static_cast<std::size_t>(divide_wide(weighted, window_ms));
+        }
+    }
+    ++slot.current_count_;
+    if (use == rate_limit_use::request) {
+        return {};
+    }
+    return {
+        .allowed_ = true,
+        .limit_ = rule.max_requests_,
+        .remaining_ = rule.max_requests_ - slot.current_count_ - spent,
+        .reset_after_ms_ = saturating_add(remaining_ms, window_ms),
+    };
 }
-
-rate_limit_decision rate_limiter::consume_new_key_decision(rate_limit_slot& slot, rate_limit_scope scope, std::string_view key, std::uint64_t hash, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept {
-    slot.scope_ = scope;
-    slot.key_hash_ = hash;
-    slot.window_start_ = now;
-    const auto window_ms = window_length_ms(rule);
-    slot.current_count_ = 0;
-    slot.previous_count_ = 0;
-    slot.key_size_ = static_cast<std::uint8_t>(key.size());
-    std::ranges::copy(key, slot.key_.begin());
-    return consume_decision(slot, rule, window_ms, window_ms, detail);
-}
-
-namespace {
 
 [[nodiscard]] rate_limit_decision overflow_rate_limit_decision(const rate_limit_rule& rule) noexcept {
     if (rule.overflow_policy_ == rate_limit_overflow_policy::allow) {
@@ -221,13 +209,6 @@ namespace {
         .retry_after_ms_ = 1,
         .reset_after_ms_ = 1,
     };
-}
-
-[[nodiscard]] std::optional<rate_limit_decision> rejection_for(const rate_limit_decision& decision) noexcept {
-    if (decision.allowed()) {
-        return std::nullopt;
-    }
-    return decision;
 }
 
 void validate_rate_limit_capacity(std::size_t capacity) {
@@ -256,48 +237,21 @@ void validate_rate_limit_config(const rate_limit_config& config) {
     validate_rate_limit_capacity(config.capacity_per_worker_);
 }
 
-rate_limiter::rate_limiter(std::optional<rate_limit_rule> default_rule_per_worker, route_rate_limit_presence route_rules, std::size_t capacity_value) :
-    default_rule_per_worker_(default_rule_per_worker) {
-    // app_configuration::rate_limit, the only writer of the rule and the
-    // capacity, validated both; the capacity is a power of two for the mask.
-    if (default_rule_per_worker_.has_value() || route_rules == route_rate_limit_presence::present) {
-        slots_.resize(capacity_value);
-        hash_key_ = random_hash_key();
+template <rate_limit_use use>
+rate_limit_table<use>::rate_limit_table(std::size_t capacity) :
+    slots_(capacity) {
+    if (capacity != 0 && !fill_random_bytes(std::as_writable_bytes(std::span(hash_key_)))) {
+        throw std::runtime_error("rate limit hash key generation failed");
     }
 }
 
-void rate_limiter::adopt_route_storage(rate_limiter& prepared) noexcept {
-    if (slots_.empty()) {
-        slots_.swap(prepared.slots_);
-        std::swap(hash_key_, prepared.hash_key_);
-    }
-}
-
-std::optional<rate_limit_decision> rate_limiter::allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept {
-    return rejection_for(decide_default(remote_address, now, decision_detail::admission_only));
-}
-
-std::optional<rate_limit_decision> rate_limiter::allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
-    return rejection_for(decide_rule({.route_ = route_scope == 0 ? fallback_route_scope : route_scope, .rule_ = reinterpret_cast<std::uintptr_t>(rule_declaration)}, remote_address, rule, now, decision_detail::admission_only));
-}
-
-rate_limit_decision rate_limiter::decide_default(std::string_view key, std::chrono::steady_clock::time_point now) noexcept {
-    return decide_default(key, now, decision_detail::full_counters);
-}
-
-rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
-    return decide_rule(scope, key, rule, now, decision_detail::full_counters);
-}
-
-rate_limit_decision rate_limiter::decide_default(std::string_view key, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept {
-    if (!default_rule_per_worker_.has_value()) {
-        return rate_limit_decision{};
-    }
-    return decide_rule(default_scope, key, *default_rule_per_worker_, now, detail);
-}
-
-rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept {
-    if (slots_.empty() || key.size() > rate_limit_max_key_bytes) {
+template <rate_limit_use use>
+rate_limit_decision rate_limit_table<use>::decide(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+    if constexpr (use == rate_limit_use::standalone) {
+        if (key.size() > key_capacity) {
+            return overflow_rate_limit_decision(rule);
+        }
+    } else if (slots_.empty()) {
         return overflow_rate_limit_decision(rule);
     }
     siphash_1_3 hasher(hash_key_);
@@ -306,29 +260,65 @@ rate_limit_decision rate_limiter::decide_rule(rate_limit_scope scope, std::strin
     const auto hash = hasher.finish(key);
     const auto mask = slots_.size() - 1;
     const auto start = static_cast<std::size_t>(hash) & mask;
-    rate_limit_slot* reclaimable = nullptr;
+    const auto window_ms = window_length_ms(rule);
+    slot* available = nullptr;
 
-    // Slots never return to empty, so a key is installed and later found
-    // within the same bounded probe window from its home slot.
+    // A stale slot may precede the matching key. Only a never-used slot
+    // terminates the search before the end of the bounded probe window.
     const auto probe_window = (std::min)(slots_.size(), rate_limit_probe_window);
-    for (std::size_t probe_value = 0; probe_value < probe_window; ++probe_value) {
-        auto& slot = slots_[(start + probe_value) & mask];
-        if (slot.key_hash_ == empty_hash) {
-            return consume_new_key_decision(reclaimable == nullptr ? slot : *reclaimable, scope, key, hash, rule, now, detail);
+    for (std::size_t probe = 0; probe < probe_window; ++probe) {
+        auto& entry = slots_[(start + probe) & mask];
+        if (entry.key_hash_ == 0) {
+            if (available == nullptr) {
+                available = &entry;
+            }
+            break;
         }
-        if (key_equals(slot, scope, key, hash)) {
-            const auto window_ms = window_length_ms(rule);
-            const auto elapsed = roll_window(slot, rule, window_ms, now);
-            return consume_decision(slot, rule, window_ms, window_ms - elapsed, detail);
+        if (entry.key_hash_ == hash && entry.scope_ == scope && std::string_view(entry.key_.data(), entry.key_size_) == key) {
+            const auto elapsed = roll_window(entry.window_, rule, window_ms, now);
+            return consume_decision(entry.window_, rule, window_ms, window_ms - elapsed, use);
         }
-        if (reclaimable == nullptr && stale(slot, now)) {
-            reclaimable = &slot;
+        if (available == nullptr && elapsed_ms(entry.window_.window_start_, now) >= entry.window_.stale_after_ms_) {
+            available = &entry;
         }
     }
-    if (reclaimable != nullptr) {
-        return consume_new_key_decision(*reclaimable, scope, key, hash, rule, now, detail);
+    if (available == nullptr) {
+        return overflow_rate_limit_decision(rule);
     }
-    return overflow_rate_limit_decision(rule);
+    available->key_hash_ = hash;
+    available->scope_ = scope;
+    available->key_size_ = static_cast<std::uint8_t>(key.size());
+    std::ranges::copy(key, available->key_.begin());
+    available->window_ = {.window_start_ = now};
+    return consume_decision(available->window_, rule, window_ms, window_ms, use);
+}
+
+rate_limiter::rate_limiter(std::optional<rate_limit_rule> default_rule_per_worker, route_rate_limit_presence route_rules, std::size_t capacity_value) :
+    default_rule_per_worker_(default_rule_per_worker),
+    table_(default_rule_per_worker || route_rules == route_rate_limit_presence::present ? capacity_value : 0) {}
+
+void rate_limiter::adopt_route_storage(rate_limiter& prepared) noexcept {
+    if (table_.capacity() == 0) {
+        std::swap(table_, prepared.table_);
+    }
+}
+
+std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_scope scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept {
+    // Length separates IPv4 (4), unscoped IPv6 /64 (8) and scoped IPv6 (20).
+    // Only the last needs scratch space. The zone is local to this worker.
+    const auto bytes = address_key_bytes(client);
+    std::array<char, scoped_address_bytes> scoped;
+    auto key = as_chars(as_bytes(bytes));
+    if (const auto zone = client.scope_id(); zone != 0) {
+        std::memcpy(scoped.data(), bytes.data(), 16);
+        std::memcpy(scoped.data() + 16, &zone, sizeof(zone));
+        key = {scoped.data(), scoped.size()};
+    }
+    const auto decision = table_.decide(scope, key, rule, now);
+    if (decision.allowed()) {
+        return std::nullopt;
+    }
+    return decision;
 }
 
 std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule) noexcept {
@@ -337,10 +327,11 @@ std::optional<rate_limit_decision> check_route_rate_limit(context& context_value
         return std::nullopt;
     }
 
-    char key_buffer[rate_limit_key_buffer_bytes];
     // The client, not the hop -- same as the app-wide limiter. Behind a trusted
     // proxy, remote() is the proxy and every caller would share one key.
-    return limiter->allow_route(context_access::route_rate_limit_scope(context_value), declaration, rate_limit_key_for(context_value.connection().client().address(), key_buffer), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
+    const auto route = context_access::route_rate_limit_scope(context_value);
+    const rate_limit_scope scope{.route_ = route == 0 ? fallback_route_scope : route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
+    return limiter->admit(scope, context_value.connection().client().address(), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
 }
 
 namespace {
@@ -382,13 +373,29 @@ task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decisi
 namespace ruvia {
 
 std::string_view format_rate_limit_address_key(const ip_address& address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
-    return detail::rate_limit_key_for(address, buffer);
+    const auto bytes = detail::address_key_bytes(address);
+    if (bytes.size() == 4) {
+        std::array<char, ip_address::max_text_size> text;
+        const auto formatted = ip_address::ipv4({bytes[0], bytes[1], bytes[2], bytes[3]}).format_to(text);
+        std::ranges::copy(formatted, buffer.begin());
+        return {buffer.data(), formatted.size()};
+    }
+    if (bytes.size() == 8) {
+        std::ranges::copy(std::string_view("v6/"), buffer.begin());
+        (void)encode_lower_hex(buffer.subspan(3, 16), as_bytes(bytes));
+        return {buffer.data(), 19};
+    }
+    std::ranges::copy(std::string_view("v6s/"), buffer.begin());
+    (void)encode_lower_hex(buffer.subspan(4, 32), as_bytes(bytes));
+    buffer[36] = '/';
+    const auto end = std::to_chars(buffer.data() + 37, buffer.data() + buffer.size(), address.scope_id()).ptr;
+    return {buffer.data(), static_cast<std::size_t>(end - buffer.data())};
 }
 
 std::string_view format_rate_limit_address_key(borrowed_text address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
     const auto text = address.view();
     const auto parsed = ip_address::try_parse(text);
-    return parsed ? detail::rate_limit_key_for(*parsed, buffer) : text;
+    return parsed ? format_rate_limit_address_key(*parsed, buffer) : text;
 }
 
 namespace {
@@ -425,40 +432,50 @@ void apply_rate_limit_headers(context_response_editor& response, const rate_limi
     write_rate_limit_headers(target, decision, forbid_storage);
 }
 
+struct sliding_window_rate_limiter::state final {
+    state(std::optional<rate_limit_rule> rule, std::size_t capacity) :
+        default_rule_(rule),
+        table_(capacity) {}
+
+    std::optional<rate_limit_rule> default_rule_;
+    detail::rate_limit_table<detail::rate_limit_use::standalone> table_;
+};
+
 sliding_window_rate_limiter::sliding_window_rate_limiter(const rate_limit_config& config) {
     detail::validate_rate_limit_config(config);
-    impl_ = std::make_unique<detail::rate_limiter>(config.rule_, detail::route_rate_limit_presence::absent, config.capacity_per_worker_);
+    impl_ = std::make_unique<state>(config.rule_, config.capacity_per_worker_);
 }
 
 sliding_window_rate_limiter::sliding_window_rate_limiter(std::size_t capacity_per_worker) {
     detail::validate_rate_limit_capacity(capacity_per_worker);
-    impl_ = std::make_unique<detail::rate_limiter>(std::nullopt, detail::route_rate_limit_presence::present, capacity_per_worker);
+    impl_ = std::make_unique<state>(std::nullopt, capacity_per_worker);
 }
+
 sliding_window_rate_limiter::sliding_window_rate_limiter(sliding_window_rate_limiter&&) noexcept = default;
 sliding_window_rate_limiter& sliding_window_rate_limiter::operator=(sliding_window_rate_limiter&&) noexcept = default;
 sliding_window_rate_limiter::~sliding_window_rate_limiter() = default;
 
 bool sliding_window_rate_limiter::has_default_rule() const noexcept {
-    return impl_ != nullptr && impl_->has_default_rule();
+    return impl_ != nullptr && impl_->default_rule_.has_value();
 }
 
 std::size_t sliding_window_rate_limiter::capacity() const noexcept {
-    return impl_ != nullptr ? impl_->capacity() : 0;
+    return impl_ != nullptr ? impl_->table_.capacity() : 0;
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, std::chrono::steady_clock::time_point now) {
     if (impl_ == nullptr) {
         throw std::logic_error("sliding_window_rate_limiter has been moved from");
     }
-    if (!impl_->has_default_rule()) {
+    if (!impl_->default_rule_) {
         throw std::logic_error("sliding_window_rate_limiter has no default rule configured");
     }
-    return impl_->decide_default(key, now);
+    return impl_->table_.decide(detail::default_rate_limit_scope, key, *impl_->default_rule_, now);
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, std::chrono::steady_clock::time_point now) {
     char key_buffer[rate_limit_key_buffer_bytes];
-    return decide(detail::rate_limit_key_for(address, key_buffer), now);
+    return decide(format_rate_limit_address_key(address, key_buffer), now);
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {
@@ -466,12 +483,12 @@ rate_limit_decision sliding_window_rate_limiter::decide(std::string_view key, co
         throw std::logic_error("sliding_window_rate_limiter has been moved from");
     }
     (void)detail::validate_route_rate_limit_rule(rule);
-    return impl_->decide_rule({.route_ = scope, .rule_ = scope == 0 ? 2U : 1U}, key, rule, now);
+    return impl_->table_.decide({.route_ = scope, .rule_ = scope == 0 ? 2U : 1U}, key, rule, now);
 }
 
 rate_limit_decision sliding_window_rate_limiter::decide(const ip_address& address, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {
     char key_buffer[rate_limit_key_buffer_bytes];
-    return decide(detail::rate_limit_key_for(address, key_buffer), rule, scope, now);
+    return decide(format_rate_limit_address_key(address, key_buffer), rule, scope, now);
 }
 
 }  // namespace ruvia

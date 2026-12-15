@@ -446,7 +446,8 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_and_address_key_canonicalizat
     EXPECT_EQ(d1.limit(), 2U);
     EXPECT_EQ(d1.remaining(), 1U);
 
-    const auto d2 = limiter.decide(ip, t0);
+    // The standalone address and arbitrary-key overloads share one namespace.
+    const auto d2 = limiter.decide("203.0.113.5", t0);
     EXPECT_TRUE(d2.allowed());
     EXPECT_EQ(d2.remaining(), 0U);
 
@@ -459,6 +460,22 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_and_address_key_canonicalizat
     EXPECT_TRUE(resp.header("Retry-After").has_value());
     EXPECT_EQ(resp.header("X-RateLimit-Limit"), std::optional<std::string_view>("2"));
     EXPECT_EQ(resp.header("X-RateLimit-Remaining"), std::optional<std::string_view>("0"));
+}
+
+TEST(Ruvia, rate_limiter_preserves_long_scoped_and_binary_user_keys) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point now{};
+    const ruvia::rate_limit_rule rule{.max_requests_ = 1, .window_ = 1s};
+    ruvia::sliding_window_rate_limiter limiter(8);
+    const ruvia::ip_address scoped("fe80::1%4294967295");
+    EXPECT_TRUE(limiter.decide(scoped, rule, 1, now).allowed());
+    EXPECT_FALSE(limiter.decide("v6s/fe800000000000000000000000000001/4294967295", rule, 1, now).allowed());
+
+    std::string key(64, '\0');
+    EXPECT_TRUE(limiter.decide(key, rule, 1, now).allowed());
+    key.back() = 'a';
+    EXPECT_TRUE(limiter.decide(key, rule, 1, now).allowed());
+    EXPECT_FALSE(limiter.decide(key, rule, 1, now).allowed());
 }
 
 TEST(Ruvia, rate_limiter_remaining_counts_admissions_with_partial_window_weight) {

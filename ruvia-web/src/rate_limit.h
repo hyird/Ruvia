@@ -1,58 +1,21 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string_view>
 #include <vector>
 
-#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_response.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/rate_limiting.h"
 
 // Worker-local sliding-window rate limiting: client keys, the per-worker
 // table, the 429 rejection carried through error dispatch, and its headers.
 namespace ruvia::detail {
-
-// Dotted IPv4 text, at most 15 bytes, so it always fits the key buffer.
-[[nodiscard]] inline std::string_view format_ipv4_key(const ip_address& address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
-    std::array<char, ip_address::max_text_size> text;
-    const auto formatted = address.normalized_ipv4().format_to(text);
-    std::copy(formatted.begin(), formatted.end(), buffer.begin());
-    return std::string_view(buffer.data(), formatted.size());
-}
-
-[[nodiscard]] inline std::string_view rate_limit_key_for(const ip_address& address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
-    if (address.family() == ip_address_family::ipv4) {
-        return format_ipv4_key(address, buffer);
-    }
-    const auto raw = address.bytes();
-    if (address.scope_id() != 0) {
-        buffer[0] = 'v';
-        buffer[1] = '6';
-        buffer[2] = 's';
-        buffer[3] = '/';
-        (void)encode_lower_hex(buffer.subspan(4, 32), std::as_bytes(std::span<const unsigned char>(raw.data(), 16)));
-        buffer[36] = '/';
-        const auto end = std::to_chars(buffer.data() + 37, buffer.data() + rate_limit_key_buffer_bytes, address.scope_id()).ptr;
-        return std::string_view(buffer.data(), static_cast<std::size_t>(end - buffer.data()));
-    }
-    if (address.is_ipv4_mapped()) {
-        return format_ipv4_key(address, buffer);
-    }
-    buffer[0] = 'v';
-    buffer[1] = '6';
-    buffer[2] = '/';
-    (void)encode_lower_hex(buffer.subspan(3, 16), std::as_bytes(std::span<const unsigned char>(raw.data(), 8)));
-    return std::string_view(buffer.data(), 19);
-}
 
 enum class route_rate_limit_presence : std::uint8_t {
     absent,
@@ -69,36 +32,51 @@ struct rate_limit_scope final {
     friend constexpr bool operator==(const rate_limit_scope&, const rate_limit_scope&) noexcept = default;
 };
 
-// Normalized IPv6 /64 keys use only 19 bytes. The larger bound also
-// accommodates canonical peer strings carrying an IPv6 scope identifier.
-inline constexpr std::size_t rate_limit_max_key_bytes = 64;
+inline constexpr rate_limit_scope default_rate_limit_scope{.route_ = 1};
 
-// Slots one lookup or insertion probes from a key's home slot. A key whose
-// probe window holds only live entries of other keys takes the overflow decision.
-inline constexpr std::size_t rate_limit_probe_window = 32;
+// A request table never accepts arbitrary strings. Only the standalone
+// limiter needs space for user keys and reports counters on success.
+enum class rate_limit_use : std::uint8_t {
+    request,
+    standalone,
+};
 
-// The 128-bit key of the table's slot-placement PRF.
-using rate_limit_hash_key = std::array<std::uint64_t, 2>;
+inline constexpr std::size_t scoped_address_bytes = 16 + sizeof(std::uint32_t);
 
-// Each key estimates its request count over the trailing window the way
-// pingora-limits' Rate does: the previous window's count weighted by the part
-// of it still inside the trailing window, plus the current window's count.
-// Windows start at the key's first request and roll on that key's own grid.
-struct rate_limit_slot final {
-    rate_limit_scope scope_{};
-    // 0 marks an empty slot; occupied slots never hash to 0.
-    std::uint64_t key_hash_{0};
+struct rate_limit_window final {
     std::chrono::steady_clock::time_point window_start_{};
-    // Elapsed milliseconds from window_start_: two whole windows must pass
-    // before another key can reclaim the slot.
+    // Two windows must elapse before a different key can reclaim the slot.
     std::uint64_t stale_after_ms_{0};
-    // Admissions only. A later rule for the same scope may lower the limit.
     std::size_t current_count_{0};
     std::size_t previous_count_{0};
-    std::uint8_t key_size_{0};
-    std::array<char, rate_limit_max_key_bytes> key_{};
 };
-static_assert(sizeof(rate_limit_slot) <= 128, "worker rate-limit slots must stay compact");
+
+template <rate_limit_use use>
+class rate_limit_table final {
+public:
+    explicit rate_limit_table(std::size_t capacity);
+
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        return slots_.size();
+    }
+
+    [[nodiscard]] rate_limit_decision decide(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
+
+private:
+    static constexpr std::size_t key_capacity = use == rate_limit_use::request ? scoped_address_bytes : 64;
+    struct slot final {
+        // Zero marks an empty slot. Hash hits still compare the full identity.
+        std::uint64_t key_hash_{0};
+        rate_limit_window window_{};
+        rate_limit_scope scope_{};
+        std::uint8_t key_size_{0};
+        std::array<char, key_capacity> key_{};
+    };
+    static_assert(sizeof(slot) <= (use == rate_limit_use::request ? 80U : 128U));
+
+    std::vector<slot> slots_;
+    std::array<std::uint64_t, 2> hash_key_{};
+};
 
 // The one validation of a configured app-wide or router-wide rule: a
 // positive limit and window, a known overflow policy and a power-of-two
@@ -124,41 +102,17 @@ public:
     // An already active table, including global-rate-limit counters, is kept.
     void adopt_route_storage(rate_limiter& prepared) noexcept;
 
-    [[nodiscard]] bool has_default_rule() const noexcept {
-        return default_rule_per_worker_.has_value();
+    [[nodiscard]] const std::optional<rate_limit_rule>& default_rule() const& noexcept RUVIA_LIFETIMEBOUND {
+        return default_rule_per_worker_;
     }
-    [[nodiscard]] std::size_t capacity() const noexcept {
-        return slots_.size();
-    }
+    const std::optional<rate_limit_rule>& default_rule() const&& = delete;
 
-    // Every decision takes the instant it is made for as a value, so the table
-    // itself never reads a clock. Instants must not run backwards per key; an
-    // earlier one counts as the start of the key's current window.
-    [[nodiscard]] std::optional<rate_limit_decision> allow_default(std::string_view remote_address, std::chrono::steady_clock::time_point now) noexcept;
-
-    // `rule_declaration` identifies the rule's declaration (its worker-local
-    // middleware instance), distinct for every declaration on the route.
-    [[nodiscard]] std::optional<rate_limit_decision> allow_route(std::uintptr_t route_scope, const void* rule_declaration, std::string_view remote_address, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
-
-    // Server admission needs only rejections; standalone callers also report
-    // the remaining request budget after a successful admission.
-    [[nodiscard]] rate_limit_decision decide_default(std::string_view key, std::chrono::steady_clock::time_point now) noexcept;
-    [[nodiscard]] rate_limit_decision decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
+    // Only refusals need to carry a decision to the response path.
+    [[nodiscard]] std::optional<rate_limit_decision> admit(rate_limit_scope scope, const ip_address& client, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now) noexcept;
 
 private:
-    enum class decision_detail : std::uint8_t {
-        admission_only,
-        full_counters,
-    };
-
-    [[nodiscard]] rate_limit_decision decide_default(std::string_view key, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept;
-    [[nodiscard]] rate_limit_decision decide_rule(rate_limit_scope scope, std::string_view key, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept;
-    [[nodiscard]] static rate_limit_decision consume_decision(rate_limit_slot& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::uint64_t remaining_ms, decision_detail detail) noexcept;
-    [[nodiscard]] static rate_limit_decision consume_new_key_decision(rate_limit_slot& slot, rate_limit_scope scope, std::string_view key, std::uint64_t hash, const rate_limit_rule& rule, std::chrono::steady_clock::time_point now, decision_detail detail) noexcept;
-
     std::optional<rate_limit_rule> default_rule_per_worker_;
-    std::vector<rate_limit_slot> slots_;
-    rate_limit_hash_key hash_key_{};
+    rate_limit_table<rate_limit_use::request> table_;
 };
 
 // The instant a request's rate-limit decisions are made for: the arrival its
@@ -169,11 +123,10 @@ private:
 }
 
 [[nodiscard]] inline std::optional<rate_limit_decision> decide_request_rate_limit(rate_limiter* limiter, const ip_address& client_address, const std::optional<std::chrono::steady_clock::time_point>& arrival) noexcept {
-    if (limiter == nullptr || !limiter->has_default_rule()) {
+    if (limiter == nullptr || !limiter->default_rule()) {
         return std::nullopt;
     }
-    char key_buffer[rate_limit_key_buffer_bytes];
-    return limiter->allow_default(rate_limit_key_for(client_address, key_buffer), rate_limit_instant(arrival));
+    return limiter->admit(default_rate_limit_scope, client_address, *limiter->default_rule(), rate_limit_instant(arrival));
 }
 
 inline constexpr static_text rate_limit_error_code{"too_many_requests"};

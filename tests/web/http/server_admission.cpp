@@ -280,9 +280,9 @@ TEST(Ruvia, http1_rate_limits_canonicalize_forwarded_client_addresses) {
         EXPECT_TRUE(app_rejection.starts_with("HTTP/1.1 429 "));
         EXPECT_TRUE(app_rejection.find("X-RateLimit-Limit: 4\r\n") != std::string::npos);
     }
-    // Scoped identities preserve all 128 address bits and the numeric scope,
-    // and cannot collide with the separate unscoped /64 namespace.
-    for (const auto address : {"fe80::a%13", "fe80::d%12", "fe80::a", "2001:db8:11::1", "192.0.2.12"}) {
+    // Scoped identities preserve all 128 address bits and the numeric scope.
+    // The /64 starting with the four bytes of 192.0.2.10 is a separate key.
+    for (const auto address : {"fe80::a%13", "fe80::a%268", "fe80::d%12", "fe80::a", "2001:db8:11::1", "192.0.2.12", "c000:20a::1", "::ffff:192.0.2.10%12"}) {
         EXPECT_TRUE(send("/limited", address).starts_with("HTTP/1.1 200 "));
         EXPECT_TRUE(send("/limited", address).starts_with("HTTP/1.1 429 "));
         for (std::size_t i = 2; i < admitted_requests; ++i) {
