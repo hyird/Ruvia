@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -9,18 +10,13 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
-#include <vector>
 
 #include <nghttp3/nghttp3.h>
 
 #include "http3_connection_impl.h"
 #include "http_binary_fields.h"
 #include "http_binary_message.h"
-#include "http_field_validation.h"
-#include "http_message_framing_fields.h"
 #include "http_response_framing.h"
-#include "http_uri_syntax.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
@@ -45,88 +41,41 @@ using http3_field_list = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_N
 
 }  // namespace
 
-byte_view http3_connection::impl::body_output::view(const chunk& value) noexcept {
-    if (const auto* owned = std::get_if<outbound_bytes>(&value)) {
-        return owned->bytes();
-    }
-    if (const auto* run = std::get_if<inline_run>(&value)) {
-        return {run->bytes_.data(), run->size_};
-    }
-    return std::get<std::vector<std::byte>>(value);
-}
-
-void http3_connection::impl::body_output::append_copy(byte_view bytes) {
-    // Bound the prefix retained by a partial ACK. Never grow a chunk after
-    // read_body_callback supplied its address, even before QUIC commits it.
-    constexpr std::size_t max_run_bytes = 4096;
-    if (bytes.size() < max_run_bytes && chunks_.has_unprovided()) {
-        auto& tail = chunks_.back();
-        if (auto* run = std::get_if<inline_run>(&tail); run && run->size_ <= max_run_bytes - bytes.size()) {
-            const auto total = run->size_ + bytes.size();
-            if (total <= run->bytes_.size()) {
-                std::ranges::copy(bytes, run->bytes_.data() + run->size_);
-                run->size_ = total;
-            } else {
-                // Publish only after both the old prefix and new bytes are safe.
-                std::vector<std::byte> joined;
-                joined.reserve((std::max)(total, inline_capacity * 4U));
-                joined.insert(joined.end(), run->bytes_.data(), run->bytes_.data() + run->size_);
-                joined.insert(joined.end(), bytes.begin(), bytes.end());
-                tail.emplace<std::vector<std::byte>>(std::move(joined));
-            }
-            return;
-        }
-        if (auto* run = std::get_if<std::vector<std::byte>>(&tail); run && run->size() <= max_run_bytes - bytes.size()) {
-            run->insert(run->end(), bytes.begin(), bytes.end());
-            return;
-        }
-    }
-
-    if (bytes.size() <= inline_capacity) {
-        auto& run = std::get<inline_run>(chunks_.emplace_back(std::in_place_type<inline_run>));
-        std::ranges::copy(bytes, run.bytes_.data());
-        run.size_ = bytes.size();
-    } else {
-        chunks_.emplace_back(std::in_place_type<std::vector<std::byte>>, bytes.begin(), bytes.end());
-    }
-}
-
 void http3_connection::impl::body_output::append(byte_view bytes, outbound_bytes* owner) {
     const auto count = bytes.size();
     if (owner != nullptr) {
-        chunks_.emplace_back(std::in_place_type<outbound_bytes>, std::move(*owner));
+        chunks_.adopt(std::move(*owner));
     } else {
-        append_copy(bytes);
+        const auto dst = chunks_.append_copy(count);
+        std::memcpy(dst.data(), bytes.data(), count);
     }
     pending_bytes_ += count;
 }
 
 void http3_connection::impl::body_output::discard_unprovided(outbound_bytes* restore) noexcept {
-    while (chunks_.has_unprovided()) {
-        auto& last = chunks_.back();
-        pending_bytes_ -= view(last).size();
+    while (auto* last = chunks_.pending_tail()) {
+        pending_bytes_ -= last->bytes().size();
         // A failed resume has exactly one new chunk: the reader had stalled
         // for lack of data. Give an adopted payload back before unlinking it.
         if (restore != nullptr) {
-            *restore = std::move(std::get<outbound_bytes>(last));
+            *restore = std::move(*last).take_owner();
         }
         chunks_.pop_back();
     }
 }
 
 byte_view http3_connection::impl::body_output::provide() & noexcept {
-    const auto bytes = view(chunks_.next_to_provide());
-    chunks_.advance_provide_cursor();
-    return bytes;
+    return chunks_.provide().bytes();
 }
 
 void http3_connection::impl::body_output::acknowledge(std::uint64_t bytes) {
     const auto released = bytes;
     while (bytes != 0) {
-        if (!chunks_.has_provided()) {
+        const auto* current = chunks_.in_flight();
+        if (current == nullptr) {
             throw std::logic_error(chunks_.has_unprovided() ? "nghttp3 acknowledged unprovided body data" : "nghttp3 acknowledged excess body data");
         }
-        const auto remaining = view(chunks_.front()).size() - ack_offset_;
+        const auto remaining = current->bytes().size() - ack_offset_;
         if (bytes < remaining) {
             ack_offset_ += static_cast<std::size_t>(bytes);
             break;
@@ -497,8 +446,11 @@ http_data_submit_result http3_connection::submit_data(http_stream_id stream_id, 
 }
 
 http_data_submit_result http3_connection::submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream) {
+    // Moving an inline string already copies it. Copy straight into the
+    // pending run instead; only a separate allocation needs an owner.
     const auto view = bytes.bytes();
-    return submit_data_impl(stream_id, view, &bytes, end_stream);
+    auto* owner = detail::address_within_range(view.data(), &bytes, sizeof(bytes)) ? nullptr : &bytes;
+    return submit_data_impl(stream_id, view, owner, end_stream);
 }
 
 http_request_content_release_status http3_connection::release_request_content(http_stream_id stream_id) noexcept {

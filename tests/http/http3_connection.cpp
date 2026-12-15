@@ -1777,6 +1777,36 @@ TEST(Ruvia, http3_fragmented_origin_frames_share_control_ack_budget) {
     EXPECT_EQ(client_log.origins_, (std::vector<std::vector<std::string>>{dynamic}));
 }
 
+TEST(Ruvia, http3_origin_offer_survives_appends_and_ack_of_earlier_control_bytes) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    http3_event_log client;
+    std::vector<http3_withheld_acknowledgement> withheld;
+    ASSERT_TRUE(peers.to_client(client, &withheld));
+
+    constexpr ruvia::http_stream_id control = 3;
+    auto& server = peers.server_;
+    ASSERT_EQ(server.submit_origin_advertisement({"https://a.test"}), ruvia::http_submit_status::accepted);
+    ruvia::http3_stream_output offer;
+    ASSERT_EQ(server.peek_output(1024, offer).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(offer.stream_id_, control);
+    EXPECT_FALSE(server.output_flushed(control));
+    ASSERT_TRUE(acknowledge_http3(server, withheld));
+
+    // These frames must not extend the offer, even before its first commit.
+    ASSERT_EQ(server.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(server.submit_origin_advertisement({"https://second.example.test", "https://third.example.test"}), ruvia::http_submit_status::accepted);
+    const auto bytes = offer.byte_size();
+    ASSERT_EQ(server.commit_output(control, bytes), ruvia::http3_transport_status::accepted);
+    for (std::size_t i = 0; i < offer.buffer_count_; ++i) {
+        ASSERT_EQ(receive_http3_wire(peers.client_, control, ruvia::as_chars(offer.buffers_[i]), false, peers.timestamp_, client).status_, ruvia::http3_transport_status::accepted);
+    }
+    ASSERT_EQ(server.acknowledge_output(control, bytes), ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(relay_http3(server, peers.client_, client, peers.timestamp_, nullptr, 7));
+    EXPECT_EQ(client.origins_, (std::vector<std::vector<std::string>>{{"https://a.test"}, {}, {"https://second.example.test", "https://third.example.test"}}));
+    EXPECT_TRUE(server.output_flushed(control));
+}
+
 TEST(Ruvia, http3_origin_ack_skips_a_goaway_between_advertisements) {
     constexpr ruvia::http_stream_id control = 3;
     http3_peers peers({.max_stream_output_bytes_ = 3});
@@ -3677,10 +3707,7 @@ TEST(Ruvia, http3_appending_during_an_output_offer_preserves_the_borrow_and_fin)
     const auto offered = offer.byte_size();
     ASSERT_EQ(client.commit_output(0, offered), ruvia::http3_transport_status::accepted);
     for (std::size_t i = 0; i < offer.buffer_count_; ++i) {
-        ASSERT_EQ(peers.server_.read_stream(0, offer.buffers_[i], ruvia::http_stream_end::keep_open, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
-        while (auto event = peers.server_.next_event()) {
-            server(*event);
-        }
+        ASSERT_EQ(receive_http3_wire(peers.server_, 0, ruvia::as_chars(offer.buffers_[i]), false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
     }
     ASSERT_EQ(client.acknowledge_output(0, offered), ruvia::http3_transport_status::accepted);
     ASSERT_TRUE(relay_http3(client, peers.server_, server, peers.timestamp_, nullptr, 97));
@@ -3698,7 +3725,9 @@ TEST(Ruvia, http3_partial_body_ack_preserves_later_chunks_and_reset_discards_onl
     std::string prefix("a\0b", 3);
     ASSERT_EQ(peers.client_.submit_data(0, prefix).consumed_bytes_, 3U);
     prefix.assign("xxx");
-    ASSERT_EQ(peers.client_.submit_data(0, std::string("cdefg")).consumed_bytes_, 5U);
+    ASSERT_EQ(peers.client_.submit_data(0, ruvia::outbound_bytes("cd")).consumed_bytes_, 2U);
+    const auto suffix = http3_bytes("efg");
+    ASSERT_EQ(peers.client_.submit_data(0, std::vector<std::byte>(suffix.begin(), suffix.end())).consumed_bytes_, 3U);
     std::vector<http3_withheld_acknowledgement> withheld;
     ASSERT_TRUE(relay_http3(peers.client_, peers.server_, server, peers.timestamp_, &withheld));
     ASSERT_EQ(server.data(0), std::string("a\0bcdefg", 8));
@@ -3708,7 +3737,7 @@ TEST(Ruvia, http3_partial_body_ack_preserves_later_chunks_and_reset_discards_onl
         ASSERT_EQ(ack.stream_id_, 0U);
         wire_bytes += ack.bytes_;
     }
-    // Leave two bytes of the second chunk in flight while queuing a third.
+    // Leave two bytes of the vector in flight while queuing more data.
     ASSERT_GE(wire_bytes, 8U);
     ASSERT_EQ(peers.client_.acknowledge_output(0, wire_bytes - 2), ruvia::http3_transport_status::accepted);
     EXPECT_EQ(peers.client_.available_output_bytes(0), 6U);

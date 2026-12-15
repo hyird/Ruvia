@@ -166,17 +166,7 @@ public:
         }
 
     private:
-        // Use the space already needed by an adopted buffer for short copies.
-        static constexpr std::size_t inline_capacity = sizeof(outbound_bytes) - sizeof(std::size_t);
-        struct inline_run final {
-            std::array<std::byte, inline_capacity> bytes_;
-            std::size_t size_{0};
-        };
-        using chunk = std::variant<outbound_bytes, inline_run, std::vector<std::byte>>;
-        [[nodiscard]] static byte_view view(const chunk& value RUVIA_LIFETIMEBOUND) noexcept;
-        void append_copy(byte_view bytes);
-
-        detail::http3_output_queue<chunk> chunks_;
+        detail::http3_output_queue<detail::http3_output_chunk> chunks_;
         std::size_t ack_offset_{0};
         std::size_t pending_bytes_{0};
     };

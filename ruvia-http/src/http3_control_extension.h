@@ -1,9 +1,9 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -19,23 +19,11 @@ namespace ruvia::detail {
 // Only dynamic ORIGIN frames bypass nghttp3. Record their wire intervals
 // when QUIC first accepts bytes, not when they are queued or offered.
 class http3_control_extension_output final {
-    struct frame final {
-        explicit frame(std::size_t size) :
-            size_(size) {
-            if (size > inline_.size()) {
-                bytes_ = std::make_unique_for_overwrite<std::byte[]>(size);
-            }
-        }
+    struct origin_run final : http3_output_chunk {
+        using http3_output_chunk::http3_output_chunk;
 
-        [[nodiscard]] mutable_byte_view bytes() & noexcept RUVIA_LIFETIMEBOUND {
-            return {bytes_ ? bytes_.get() : inline_.data(), size_};
-        }
-
-        std::unique_ptr<std::byte[]> bytes_;
-        std::size_t size_;
-        std::uint64_t wire_begin_{0};
-        // An empty ORIGIN still carries a frame type and a zero length.
-        std::array<std::byte, 2> inline_;
+        // A peek pins the bytes, but only a commit assigns a wire interval.
+        std::uint64_t wire_begin_{(std::numeric_limits<std::uint64_t>::max)()};
     };
 
 public:
@@ -59,11 +47,13 @@ public:
     }
 
     [[nodiscard]] bool flushed() const noexcept {
-        return !frames_.has_unprovided();
+        return !runs_ || (!writing_ && !runs_->has_unprovided());
     }
 
 private:
-    http3_output_queue<frame> frames_;
+    // Clients and servers using only the initial ORIGIN never queue an extension.
+    std::unique_ptr<http3_output_queue<origin_run>> runs_;
+    origin_run* writing_{nullptr};
     std::uint64_t ack_offset_{0};
     std::size_t pending_bytes_{0};
     std::size_t written_{0};
