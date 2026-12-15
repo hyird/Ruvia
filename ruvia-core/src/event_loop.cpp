@@ -146,9 +146,7 @@ void event_loop_pool::impl_type::request_stop() noexcept {
     }
     group_.request_stop();
     for (const auto& loop : loops_) {
-        if (!loop->stopping_.load(std::memory_order_acquire)) {
-            loop->stop();
-        }
+        loop->stop();
     }
     all_loops_stopped_.store(true, std::memory_order_release);
 }
@@ -376,7 +374,7 @@ public:
         auto abandoned = std::move(callback_);
         abandoned = nullptr;
         if (active_loop) {
-            active_loop->retirement_.finish();
+            active_loop->finish_work();
         }
     }
 
@@ -398,7 +396,9 @@ public:
             if (phase_ != phase::registered) {
                 return;
             }
-            loop->retirement_.begin();
+            if (!loop->try_begin_work(loop_work::stop_callback)) {
+                std::terminate();
+            }
             active_loop_.swap(loop);
             phase_ = phase::queued;
         }
@@ -426,7 +426,7 @@ private:
             active_loop->route_failure(std::move(failure), "event loop stop callback");
         }
         callback_ = nullptr;
-        active_loop->retirement_.finish();
+        active_loop->finish_work();
     }
 
     void start_callback(std::shared_ptr<event_loop_stop_listener> self) noexcept {
@@ -546,28 +546,35 @@ void event_loop_state::cancel_unstarted_stop_listeners() noexcept {
 void event_loop_state::shutdown_external_context() noexcept {
     // Only attach() retains a state with this service, so it is an attached loop.
     auto& attached = *std::get_if<attached_context>(&context_ownership_);
-    retirement_.close_admission();
-    stopping_.store(true, std::memory_order_release);
+    {
+        const std::lock_guard lock(retirement_mutex_);
+        phase_ = retirement_phase::closed;
+    }
     attached.stop_.abandon();
     // Drain/abandon queued cold root tasks and unstarted stop listeners
     // before validating remaining retirement work.
     dispatcher_.detach_context();
     dispatcher_.wait_for_reservations();
     cancel_unstarted_stop_listeners();
-    if (retirement_.pending() != 0) {
-        // Their frames and leases are owned by started tasks, started stop
-        // callbacks, or cleanup handlers that this shutdown destroys without
-        // running; nothing can retire them safely.
-        std::exception_ptr failure;
-        try {
-            failure = std::make_exception_ptr(std::logic_error("io_context destroyed while its attached event loop still had root tasks, stop callbacks, or cleanup pending; keep running the context until the attachment retires"));
-        } catch (...) {
-            failure = std::current_exception();
+    {
+        const std::lock_guard lock(retirement_mutex_);
+        if (pending_work_ == 0) {
+            return;
         }
-        report_unhandled_failure("attached event loop", std::move(failure));
-        std::terminate();
     }
+    // Their frames and leases are owned by started tasks, started stop
+    // callbacks, or cleanup handlers that this shutdown destroys without
+    // running; nothing can retire them safely.
+    std::exception_ptr failure;
+    try {
+        failure = std::make_exception_ptr(std::logic_error("io_context destroyed while its attached event loop still had root tasks, stop callbacks, or cleanup pending; keep running the context until the attachment retires"));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    report_unhandled_failure("attached event loop", std::move(failure));
+    std::terminate();
 }
+
 void event_loop_state::install_shutdown_registration() {
     if (!worker_.register_shutdown(shared_from_this(), &event_loop_state::shutdown_registration_)) {
         throw std::runtime_error("cannot register an event loop on a stopping worker");
@@ -601,18 +608,38 @@ void event_loop_state::fail_teardown_start(std::exception_ptr failure) noexcept 
     std::terminate();
 }
 
-void event_loop_state::stop() noexcept {
-    if (stopping_.load(std::memory_order_acquire) || stopping_.exchange(true, std::memory_order_acq_rel)) {
-        return;
+bool event_loop_state::try_begin_work(loop_work kind) noexcept {
+    const std::lock_guard lock(retirement_mutex_);
+    if (phase_ == retirement_phase::closed ||
+        (kind == loop_work::root && phase_ != retirement_phase::open) ||
+        (kind == loop_work::stop_callback && phase_ == retirement_phase::sealed)) {
+        return false;
     }
-    const std::weak_ptr<event_loop_state> weak = weak_from_this();
-    if (!retirement_.begin_stop([weak]() noexcept {
-        if (auto state_value = weak.lock()) {
-            auto* const state_ptr = state_value.get();
-            state_ptr->defer_finalize_stop(std::move(state_value));
+    ++pending_work_;
+    return true;
+}
+
+void event_loop_state::finish_work() noexcept {
+    {
+        const std::lock_guard lock(retirement_mutex_);
+        if (pending_work_ == 0) {
+            std::terminate();
         }
-    })) {
-        return;
+        if (--pending_work_ != 0 || phase_ != retirement_phase::sealed) {
+            return;
+        }
+        phase_ = retirement_phase::closed;
+    }
+    defer_finalize_stop();
+}
+
+void event_loop_state::stop() noexcept {
+    {
+        const std::lock_guard lock(retirement_mutex_);
+        if (phase_ != retirement_phase::open) {
+            return;
+        }
+        phase_ = retirement_phase::stopping;
     }
     if (auto* attached = std::get_if<attached_context>(&context_ownership_)) {
         attached->stop_.request_stop();
@@ -625,10 +652,6 @@ void event_loop_state::stop() noexcept {
 
 void event_loop_state::complete_stop_admission() noexcept {
     stop();
-    schedule_finalize_when_idle();
-}
-
-void event_loop_state::schedule_finalize_when_idle() noexcept {
     if (!worker_.valid()) {
         return;
     }
@@ -638,7 +661,7 @@ void event_loop_state::schedule_finalize_when_idle() noexcept {
         // retired the stop chain this would seal.
         (void)dispatcher_.when_idle([weak] {
             if (const auto idle_state = weak.lock()) {
-                idle_state->retirement_.seal();
+                idle_state->seal_retirement();
             }
         });
     } catch (...) {
@@ -649,12 +672,26 @@ void event_loop_state::schedule_finalize_when_idle() noexcept {
     }
 }
 
-void event_loop_state::defer_finalize_stop(std::shared_ptr<event_loop_state> self) noexcept {
-    const auto worker_value = worker_;
+void event_loop_state::seal_retirement() noexcept {
+    {
+        const std::lock_guard lock(retirement_mutex_);
+        if (phase_ != retirement_phase::stopping) {
+            return;
+        }
+        if (pending_work_ != 0) {
+            phase_ = retirement_phase::sealed;
+            return;
+        }
+        phase_ = retirement_phase::closed;
+    }
+    defer_finalize_stop();
+}
+
+void event_loop_state::defer_finalize_stop() noexcept {
     try {
         // A detached context ran shutdown_external_context(), which
         // already abandoned the stop chain this would finalize.
-        (void)worker_value.defer_completion([state_value = std::move(self)] {
+        (void)worker_.defer_completion([state_value = shared_from_this()] {
             state_value->finalize_stop();
         });
     } catch (...) {
@@ -765,19 +802,19 @@ void event_loop::report_failure(std::exception_ptr failure) const noexcept {
 }
 
 detail::root_task_retirement::root_task_retirement(std::shared_ptr<event_loop_state> state) noexcept {
-    if (state && state->retirement_.try_begin_root()) {
+    if (state && state->try_begin_work(loop_work::root)) {
         state_ = std::move(state);
     }
 }
 
 detail::root_task_retirement::~root_task_retirement() {
     if (state_) {
-        state_->retirement_.finish();
+        state_->finish_work();
     }
 }
 
 bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()>()> prepare) const {
-    if (!state_ || !state_->retirement_.try_begin_cleanup()) {
+    if (!state_ || !state_->try_begin_work(detail::loop_work::cleanup)) {
         return false;
     }
     struct cleanup_control final {
@@ -792,7 +829,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
         ~cleanup_control() {
             if (state_) {
                 detail::function_access::retire_task(task_);
-                state_->retirement_.finish();
+                state_->finish_work();
             }
         }
         void operator()() {

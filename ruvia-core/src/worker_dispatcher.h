@@ -160,26 +160,20 @@ public:
         return count_ + in_flight_ < ring_.size();
     }
 
-    [[nodiscard]] std::size_t next_growth_capacity(std::size_t minimum_initial = 16) const noexcept {
+    [[nodiscard]] std::size_t next_growth_capacity() const noexcept {
         const std::size_t current = ring_.size();
         const std::size_t max_size = ring_.max_size();
-        if (current >= max_size) {
-            return 0;
-        }
-        if (current == 0) {
-            return (std::min)(max_size, (std::max)(std::size_t{1}, minimum_initial));
-        }
         return current > max_size / 2 ? max_size : current * 2;
     }
 
-    void adopt_grown_storage(std::vector<std::coroutine_handle<>>&& next, std::vector<std::coroutine_handle<>>& retired_storage) noexcept {
+    // The caller releases the previous storage after unlocking.
+    void adopt_grown_storage(std::vector<std::coroutine_handle<>>& next) noexcept {
         const std::size_t current = ring_.size();
         for (std::size_t i = 0; i < count_; ++i) {
             const std::size_t source = head_ + i;
             next[i] = ring_[source >= current ? source - current : source];
         }
-        retired_storage = std::move(ring_);
-        ring_ = std::move(next);
+        ring_.swap(next);
         head_ = 0;
     }
 
@@ -445,9 +439,8 @@ private:
     single_slot_storage drain_wakeup_slot_{};
     single_slot_storage task_release_slot_{};
     single_slot_storage timer_wait_slot_{};
-    // Runner-only tracking of early yields to work posted directly to Asio.
-    bool draining_completions_{false};
-    bool defer_posted_during_drain_{false};
+    // Runner-only. Each completion batch yields after the first local Asio post.
+    bool local_defer_posted_{false};
     // Both FIFOs serialize publication under mutex_, regardless of runner identity.
     worker_completion_node* completion_head_{nullptr};
     worker_completion_node* completion_tail_{nullptr};
@@ -509,9 +502,7 @@ inline void worker_dispatcher::defer_or_terminate(fn_type&& fn) noexcept {
     try {
         if (running_on_worker()) {
             asio::post(io_context_, std::forward<fn_type>(fn));
-            if (draining_completions_) {
-                defer_posted_during_drain_ = true;
-            }
+            local_defer_posted_ = true;
         } else if (!defer_if_attached(std::forward<fn_type>(fn), defer_kind::control)) {
             std::terminate();
         }

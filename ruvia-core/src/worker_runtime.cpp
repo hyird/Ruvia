@@ -46,9 +46,13 @@ namespace {
 
 class worker_runtime::impl_type final : public std::enable_shared_from_this<worker_runtime::impl_type> {
 public:
-    enum class phase_type : std::uint8_t { pending,
-        reached,
-        aborted };
+    // Monotonic startup progress. Leaving running aborts only unreached phases.
+    enum class phase_type : std::uint8_t {
+        pending,
+        ready,
+        serve_requested,
+        serving,
+    };
 
     enum class failure_delivery : std::uint8_t {
         unobserved,
@@ -297,24 +301,24 @@ public:
         return true;
     }
 
-    void mark_ready() noexcept {
+    void publish_phase(phase_type phase) noexcept {
         {
             const std::lock_guard lock(mutex_);
-            if (ready_ != phase_type::pending || state() != worker_runtime_state::running) {
+            if (phase_ >= phase || state() != worker_runtime_state::running) {
                 return;
             }
-            ready_ = phase_type::reached;
+            phase_ = phase;
         }
         phase_changed_.notify_all();
     }
 
-    [[nodiscard]] bool wait_for(const phase_type& phase) {
+    [[nodiscard]] bool wait_for(phase_type phase) {
         std::unique_lock lock(mutex_);
         if (state() == worker_runtime_state::ready) {
             throw std::logic_error("worker runtime has not been launched");
         }
         const auto resolved = [&] {
-            return phase != phase_type::pending || failure_ != nullptr;
+            return phase_ >= phase || state() != worker_runtime_state::running || failure_ != nullptr;
         };
         if (!resolved()) {
             if (worker_.is_current()) {
@@ -328,19 +332,23 @@ public:
             lock.unlock();
             std::rethrow_exception(failure);
         }
-        return phase == phase_type::reached;
+        return phase_ >= phase;
     }
 
     void request_serve() {
         {
             const std::lock_guard lock(mutex_);
-            if (ready_ == phase_type::pending) {
-                throw std::logic_error("worker runtime must be ready before it serves");
-            }
-            if (ready_ != phase_type::reached || serve_requested_) {
+            const auto current = state();
+            if (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) {
                 return;
             }
-            serve_requested_ = true;
+            if (phase_ == phase_type::pending) {
+                throw std::logic_error("worker runtime must be ready before it serves");
+            }
+            if (phase_ != phase_type::ready) {
+                return;
+            }
+            phase_ = phase_type::serve_requested;
         }
         // A refused control means stopping already aborted the serving phase.
         (void)post_control([this] {
@@ -360,27 +368,11 @@ public:
             (void)fail(std::current_exception());
             return;
         }
-        {
-            const std::lock_guard lock(mutex_);
-            if (serving_ != phase_type::pending || state() != worker_runtime_state::running) {
-                return;
-            }
-            serving_ = phase_type::reached;
-        }
-        phase_changed_.notify_all();
-    }
-
-    void abort_pending_phases_locked() noexcept {
-        if (ready_ == phase_type::pending) {
-            ready_ = phase_type::aborted;
-        }
-        if (serving_ == phase_type::pending) {
-            serving_ = phase_type::aborted;
-        }
+        publish_phase(phase_type::serving);
     }
 
     void request_stop() noexcept {
-        if (const auto current = state_.load(std::memory_order_acquire);
+        if (const auto current = state();
             (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) && !dispatcher_->accepting()) {
             return;
         }
@@ -393,7 +385,6 @@ public:
             if (dispatch) {
                 // Stop notifications can query the barriers synchronously,
                 // even when another caller closes the dispatcher first.
-                abort_pending_phases_locked();
                 state_.store(worker_runtime_state::stopping, std::memory_order_release);
                 stop_dispatching_ = true;
                 stop_dispatch_thread_ = std::this_thread::get_id();
@@ -456,7 +447,6 @@ public:
         }
         {
             const std::lock_guard lock(mutex_);
-            abort_pending_phases_locked();
             state_.store(worker_runtime_state::stopped, std::memory_order_release);
         }
         phase_changed_.notify_all();
@@ -662,9 +652,7 @@ public:
     bool failure_observed_{};
     bool failure_hook_claimed_{};
     bool owner_retired_{};
-    phase_type ready_{phase_type::pending};
-    phase_type serving_{phase_type::pending};
-    bool serve_requested_{};
+    phase_type phase_{phase_type::pending};
     bool configured_{};
     bool start_called_{};
     bool stop_dispatching_{};
@@ -720,12 +708,12 @@ bool worker_runtime::start() {
 
 void worker_runtime::mark_ready() noexcept {
     const auto impl = impl_;
-    impl->mark_ready();
+    impl->publish_phase(impl_type::phase_type::ready);
 }
 
 bool worker_runtime::wait_until_ready() {
     const auto impl = impl_;
-    return impl->wait_for(impl->ready_);
+    return impl->wait_for(impl_type::phase_type::ready);
 }
 
 void worker_runtime::request_serve() {
@@ -735,7 +723,7 @@ void worker_runtime::request_serve() {
 
 bool worker_runtime::wait_until_serving() {
     const auto impl = impl_;
-    return impl->wait_for(impl->serving_);
+    return impl->wait_for(impl_type::phase_type::serving);
 }
 
 void worker_runtime::request_stop() noexcept {

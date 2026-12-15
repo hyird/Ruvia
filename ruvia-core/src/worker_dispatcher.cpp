@@ -408,8 +408,8 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
     }
     if (!local) {
         finish_defer();
-    } else if (draining_completions_) {
-        defer_posted_during_drain_ = true;
+    } else {
+        local_defer_posted_ = true;
     }
     return true;
 }
@@ -568,21 +568,16 @@ void worker_dispatcher::notify_waiters(waiter_node_type* head, bool invoke) noex
 void worker_dispatcher::run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr) noexcept> failure_handler, move_only_function<void() noexcept> shutdown_handler) {
     io_context_run_guard running_context(io_context_);
     current_worker_guard current(*this);
-    bool failure_delivered = false;
-    std::exception_ptr deferred_failure;
-    std::exception_ptr delivered_failure;
-    const auto deliver_failure = [this, &failure_delivered, &deferred_failure, &delivered_failure, &failure_handler](std::exception_ptr failure) {
+    std::exception_ptr first_failure;
+    const auto deliver_failure = [this, &first_failure, &failure_handler](std::exception_ptr failure) {
         notify_stopping(begin_stopping(true));
         abandon_queued();
-        if (!failure_delivered) {
-            failure_delivered = true;
-            delivered_failure = failure;
+        if (!first_failure) {
+            first_failure = std::move(failure);
             if (failure_handler) {
-                failure_handler(failure);
-            } else {
-                deferred_failure = std::move(failure);
+                failure_handler(first_failure);
             }
-        } else if (!equivalent_failures(failure, delivered_failure)) {
+        } else if (!equivalent_failures(failure, first_failure)) {
             // Only the first failure is delivered; later ones would vanish.
             report_unhandled_failure("additional worker failure", failure);
         }
@@ -618,8 +613,8 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
         const current_worker_guard owner(*this);
         shutdown_handler();
     }
-    if (deferred_failure != nullptr) {
-        std::rethrow_exception(deferred_failure);
+    if (first_failure && !failure_handler) {
+        std::rethrow_exception(first_failure);
     }
 }
 
@@ -1086,7 +1081,6 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
     bool post_wakeup = false;
     bool track_defer = false;
     std::vector<std::coroutine_handle<>> candidate;
-    std::vector<std::coroutine_handle<>> retired_resumes;
     {
         std::unique_lock lock(mutex_);
         for (;;) {
@@ -1115,9 +1109,8 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
                 return false;
             }
             if (candidate.size() > resumes_.capacity()) {
-                resumes_.adopt_grown_storage(std::move(candidate), retired_resumes);
+                resumes_.adopt_grown_storage(candidate);
             }
-            candidate.clear();
         }
     }
     if (post_wakeup) {
@@ -1139,91 +1132,46 @@ bool worker_dispatcher::route_completion_failure(const std::exception_ptr& failu
 
 void worker_dispatcher::drain_completions() {
     constexpr std::size_t max_completion_batch = 128;
-    struct drain_guard final {
-        explicit drain_guard(bool& flag, bool& defer_flag) noexcept :
-            flag_(flag),
-            defer_flag_(defer_flag),
-            previous_(std::exchange(flag, true)),
-            previous_defer_(std::exchange(defer_flag, false)) {}
-        drain_guard(const drain_guard&) = delete;
-        drain_guard& operator=(const drain_guard&) = delete;
-        void finish() noexcept {
-            if (std::exchange(active_, false)) {
-                flag_ = previous_;
-                defer_flag_ = previous_defer_;
-            }
-        }
-        ~drain_guard() {
-            finish();
-        }
-        bool& flag_;
-        bool& defer_flag_;
-        bool active_{true};
-        bool previous_;
-        bool previous_defer_;
-    } active_guard(draining_completions_, defer_posted_during_drain_);
-
     // Splice up to max_completion_batch items in one critical section while
     // preserving alternating fairness between intrusive completions and resumes.
     worker_completion_node* spliced_head = nullptr;
-    std::size_t spliced_completions = 0;
+    worker_completion_node* spliced_tail = nullptr;
+    std::size_t remaining_completions = 0;
     std::array<std::coroutine_handle<>, max_completion_batch> spliced_resumes{};
     std::size_t spliced_resume_count = 0;
     bool next_prefer_resume = false;
     {
         const std::lock_guard lock(mutex_);
         next_prefer_resume = prefer_resume_;
-        const std::size_t avail_c = completion_count_;
-        const std::size_t avail_r = resumes_.size();
-        std::size_t take_c = 0;
-        std::size_t take_r = 0;
-        if (avail_r == 0) {
-            take_c = (std::min)(avail_c, max_completion_batch);
-        } else if (avail_c == 0) {
-            take_r = (std::min)(avail_r, max_completion_batch);
-        } else {
-            constexpr std::size_t half_batch = max_completion_batch / 2;
-            if (avail_c + avail_r <= max_completion_batch) {
-                take_c = avail_c;
-                take_r = avail_r;
-            } else if (avail_r < half_batch) {
-                take_r = avail_r;
-                take_c = max_completion_batch - take_r;
-            } else if (avail_c < half_batch) {
-                take_c = avail_c;
-                take_r = max_completion_batch - take_c;
-            } else {
-                take_c = half_batch;
-                take_r = half_batch;
-            }
-        }
-        if (take_c != 0) {
+        // Reserve at most half for resumes, then give either FIFO the other's slack.
+        const auto reserved = (std::min)(resumes_.size(), max_completion_batch / 2);
+        remaining_completions = (std::min)(completion_count_, max_completion_batch - reserved);
+        spliced_resume_count = (std::min)(resumes_.size(), max_completion_batch - remaining_completions);
+        if (remaining_completions != 0) {
             spliced_head = completion_head_;
-            spliced_completions = take_c;
-            if (take_c == completion_count_) {
+            if (remaining_completions == completion_count_) {
                 completion_head_ = nullptr;
-                completion_tail_ = nullptr;
+                spliced_tail = std::exchange(completion_tail_, nullptr);
             } else {
-                auto* tail = spliced_head;
-                for (std::size_t rem = take_c - 1; rem != 0; --rem) {
-                    tail = tail->next_;
+                spliced_tail = spliced_head;
+                for (std::size_t i = 1; i < remaining_completions; ++i) {
+                    spliced_tail = spliced_tail->next_;
                 }
-                completion_head_ = std::exchange(tail->next_, nullptr);
+                completion_head_ = std::exchange(spliced_tail->next_, nullptr);
             }
-            completion_count_ -= take_c;
+            completion_count_ -= remaining_completions;
         }
-        if (take_r != 0) {
-            for (std::size_t i = 0; i < take_r; ++i) {
-                spliced_resumes[i] = resumes_.pop_front();
-            }
-            resumes_.add_in_flight(take_r);
-            spliced_resume_count = take_r;
+        for (std::size_t i = 0; i < spliced_resume_count; ++i) {
+            spliced_resumes[i] = resumes_.pop_front();
         }
+        resumes_.add_in_flight(spliced_resume_count);
     }
 
     std::exception_ptr failure;
     std::size_t resume_index = 0;
-    std::size_t remaining_completions = spliced_completions;
+    // The wakeup stays reserved through dispatch, so a reentrant post cannot
+    // start a second batch before this one returns its unconsumed suffix.
+    local_defer_posted_ = false;
     while (spliced_head != nullptr || resume_index < spliced_resume_count) {
         if (resume_index < spliced_resume_count && (next_prefer_resume || spliced_head == nullptr)) {
             const auto resume = spliced_resumes[resume_index++];
@@ -1241,12 +1189,11 @@ void worker_dispatcher::drain_completions() {
             next_prefer_resume = true;
             node->run_(node);
         }
-        if (std::exchange(defer_posted_during_drain_, false)) {
+        if (local_defer_posted_) {
             break;
         }
     }
 
-    active_guard.finish();
     bool post_next = false;
     bool track_defer = false;
     waiter_node_type* callbacks = nullptr;
@@ -1255,20 +1202,14 @@ void worker_dispatcher::drain_completions() {
         std::lock_guard lock(mutex_);
         prefer_resume_ = next_prefer_resume;
         resumes_.finish_in_flight(spliced_resume_count);
-        if (resume_index < spliced_resume_count) {
-            for (std::size_t i = spliced_resume_count; i > resume_index; --i) {
-                resumes_.push_front_unchecked(spliced_resumes[i - 1]);
-            }
+        for (std::size_t i = spliced_resume_count; i > resume_index; --i) {
+            resumes_.push_front_unchecked(spliced_resumes[i - 1]);
         }
         if (spliced_head != nullptr) {
-            auto* tail = spliced_head;
-            while (tail->next_ != nullptr) {
-                tail = tail->next_;
-            }
-            tail->next_ = completion_head_;
+            spliced_tail->next_ = completion_head_;
             completion_head_ = spliced_head;
             if (completion_tail_ == nullptr) {
-                completion_tail_ = tail;
+                completion_tail_ = spliced_tail;
             }
             completion_count_ += remaining_completions;
         }

@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -395,47 +396,26 @@ TEST(Ruvia, worker_attachment_retires_abandoned_root_result_before_closing_clean
 }
 
 struct payload_tracker final {
-    void record_acquire() noexcept {
-        ++allocations_;
-        ++live_;
+    [[nodiscard]] std::size_t live() const noexcept {
+        return allocations_ - deallocations_;
     }
 
-    void record_release() noexcept {
-        ++deallocations_;
-        --live_;
-    }
-
-    [[nodiscard]] std::size_t allocation_count() const noexcept {
-        return allocations_;
-    }
-
-    [[nodiscard]] std::size_t deallocation_count() const noexcept {
-        return deallocations_;
-    }
-
-    [[nodiscard]] std::size_t live_allocations() const noexcept {
-        return live_;
-    }
-
-    std::size_t allocations_{0};
-    std::size_t deallocations_{0};
-    std::size_t live_{0};
+    std::size_t allocations_{};
+    std::size_t deallocations_{};
 };
 
 struct tracked_bytes final {
-    tracked_bytes(payload_tracker* tracker, std::size_t count, char fill) :
-        tracker_(tracker),
-        bytes_(count, fill) {
-        if (tracker_ != nullptr) {
-            tracker_->record_acquire();
-        }
+    tracked_bytes(payload_tracker& tracker, char fill) :
+        tracker_(&tracker),
+        bytes_(4096, fill) {
+        ++tracker_->allocations_;
     }
 
     tracked_bytes(const tracked_bytes& other) :
         tracker_(other.tracker_),
         bytes_(other.bytes_) {
-        if (tracker_ != nullptr && !bytes_.empty()) {
-            tracker_->record_acquire();
+        if (tracker_) {
+            ++tracker_->allocations_;
         }
     }
 
@@ -447,21 +427,13 @@ struct tracked_bytes final {
     tracked_bytes& operator=(tracked_bytes&&) = delete;
 
     ~tracked_bytes() {
-        if (tracker_ != nullptr && !bytes_.empty()) {
-            tracker_->record_release();
+        if (tracker_) {
+            ++tracker_->deallocations_;
         }
     }
 
-    [[nodiscard]] std::size_t size() const noexcept {
-        return bytes_.size();
-    }
-
-    [[nodiscard]] char front() const noexcept {
-        return bytes_.front();
-    }
-
-    [[nodiscard]] char back() const noexcept {
-        return bytes_.back();
+    [[nodiscard]] bool intact(char fill) const noexcept {
+        return bytes_.size() == 4096 && bytes_.front() == fill && bytes_.back() == fill;
     }
 
     payload_tracker* tracker_{nullptr};
@@ -469,22 +441,34 @@ struct tracked_bytes final {
 };
 
 struct post_payload final {
-    explicit post_payload(payload_tracker* resource) :
-        bytes_(resource, 4096, 'x') {}
+    explicit post_payload(payload_tracker& resource) :
+        bytes_(resource, 'x') {}
     post_payload(post_payload&&) noexcept = default;
     post_payload(const post_payload&) = delete;
     tracked_bytes bytes_;
 };
 
 struct reentrant_post_state final {
-    ruvia::event_loop* loop_;
-    std::unique_ptr<ruvia::event_loop_pool>* pool_;
-    std::promise<void>* completion_;
-    std::atomic_bool* payload_valid_;
+    std::unique_ptr<event_loop_pool> pool_{std::make_unique<event_loop_pool>(event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1})};
+    event_loop loop_{pool_->loop(0)};
+    std::promise<bool> completed_;
 
     void shut_down_loop() noexcept {
-        *loop_ = ruvia::event_loop{};
-        pool_->reset();
+        loop_ = {};
+        pool_.reset();
+    }
+
+    void retry(move_only_function<void()> task_value) {
+        auto completion = completed_.get_future();
+        event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
+        const auto loop = recovery.loop(0);
+        ASSERT_EQ(loop.worker().post(std::move(task_value)).status(), post_status::accepted);
+        recovery.start();
+        const auto status = completion.wait_for(std::chrono::seconds(5));
+        recovery.request_stop();
+        recovery.join();
+        ASSERT_EQ(status, std::future_status::ready);
+        EXPECT_TRUE(completion.get());
     }
 };
 
@@ -508,8 +492,7 @@ struct inline_reentrant_post_callable final {
     }
 
     void operator()() {
-        state_->payload_valid_->store(payload_.size() == 16 && payload_.front() == 'x' && payload_.back() == 'x', std::memory_order_release);
-        state_->completion_->set_value();
+        state_->completed_.set_value(payload_.size() == 16 && payload_.front() == 'x' && payload_.back() == 'x');
     }
 
     reentrant_post_state* state_;
@@ -517,9 +500,9 @@ struct inline_reentrant_post_callable final {
 };
 
 struct heap_reentrant_post_callable final {
-    explicit heap_reentrant_post_callable(reentrant_post_state& state_value, payload_tracker* resource) :
+    explicit heap_reentrant_post_callable(reentrant_post_state& state_value, payload_tracker& resource) :
         state_(&state_value),
-        payload_(resource, 4096, 'x') {}
+        payload_(resource, 'x') {}
     heap_reentrant_post_callable(const heap_reentrant_post_callable& other) :
         state_(other.state_),
         payload_(other.payload_) {
@@ -533,8 +516,7 @@ struct heap_reentrant_post_callable final {
     ~heap_reentrant_post_callable() = default;
 
     void operator()() {
-        state_->payload_valid_->store(payload_.size() == 4096 && payload_.front() == 'x' && payload_.back() == 'x', std::memory_order_release);
-        state_->completion_->set_value();
+        state_->completed_.set_value(payload_.intact('x'));
     }
 
     reentrant_post_state* state_;
@@ -542,8 +524,9 @@ struct heap_reentrant_post_callable final {
 };
 
 struct reentrant_worker_post_state final {
-    std::optional<ruvia::worker_ref> worker_;
-    std::unique_ptr<ruvia::event_loop_pool> pool_;
+    std::unique_ptr<event_loop_pool> pool_{std::make_unique<event_loop_pool>(event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1})};
+    const event_loop loop_{pool_->loop(0)};
+    std::optional<worker_ref> worker_{loop_.worker()};
     bool retired_{false};
     bool payload_valid_{false};
     bool erase_on_destroy_{false};
@@ -577,9 +560,9 @@ struct inline_worker_callable final {
 };
 
 struct heap_worker_callable final {
-    explicit heap_worker_callable(reentrant_worker_post_state& state_value, payload_tracker* resource) :
+    explicit heap_worker_callable(reentrant_worker_post_state& state_value, payload_tracker& resource) :
         state_(&state_value),
-        payload_(resource, 4096, 'h') {}
+        payload_(resource, 'h') {}
     heap_worker_callable(const heap_worker_callable& other) :
         state_(other.state_),
         payload_(other.payload_) {
@@ -587,7 +570,7 @@ struct heap_worker_callable final {
     }
     heap_worker_callable(heap_worker_callable&&) noexcept = default;
     void operator()() {
-        state_->payload_valid_ = payload_.size() == 4096 && payload_.front() == 'h' && payload_.back() == 'h';
+        state_->payload_valid_ = payload_.intact('h');
     }
     reentrant_worker_post_state* state_;
     tracked_bytes payload_;
@@ -614,69 +597,49 @@ struct erased_worker_callable final {
     std::array<char, 16> payload_{};
 };
 
-bool test_worker_ref_callable_lifetime() {
-    const auto run_rejected = [](ruvia::post_result<> rejected, bool& payload_valid) {
-        if (rejected != ruvia::post_status::stopping || rejected.rejected() == nullptr) {
-            return false;
-        }
+TEST(Ruvia, worker_ref_callable_lifetime) {
+    const auto run_rejected = [](post_result<> rejected) {
+        ASSERT_EQ(rejected.status(), post_status::stopping);
+        ASSERT_NE(rejected.rejected(), nullptr);
         auto task_value = std::move(rejected).take_rejected();
-        ruvia::event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
-        const auto recovery_loop = recovery.loop(0);
-        if (recovery_loop.worker().post(std::move(task_value)) != ruvia::post_status::accepted) {
-            return false;
-        }
+        event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
+        const auto loop = recovery.loop(0);
+        ASSERT_EQ(loop.worker().post(std::move(task_value)).status(), post_status::accepted);
         recovery.start();
         recovery.join();
-        return payload_valid;
     };
-
+    const auto check_retired = [&run_rejected](reentrant_worker_post_state& state, post_result<> rejected) {
+        ASSERT_TRUE(state.retired_);
+        EXPECT_FALSE(state.worker_);
+        EXPECT_FALSE(state.pool_);
+        run_rejected(std::move(rejected));
+        EXPECT_TRUE(state.payload_valid_);
+    };
     {
         reentrant_worker_post_state state;
-        state.pool_ = std::make_unique<ruvia::event_loop_pool>(ruvia::event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1});
-        const auto pool_loop = state.pool_->loop(0);
-        state.worker_.emplace(pool_loop.worker());
-        std::optional<inline_worker_callable> input;
-        input.emplace(state);
-        auto rejected = state.worker_->post(std::move(*input));
-        if (!state.retired_ || state.worker_ || state.pool_ || !run_rejected(std::move(rejected), state.payload_valid_)) {
-            return false;
-        }
+        inline_worker_callable input(state);
+        check_retired(state, state.worker_->post(std::move(input)));
     }
-
     payload_tracker resource;
     {
         reentrant_worker_post_state state;
-        state.pool_ = std::make_unique<ruvia::event_loop_pool>(ruvia::event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1});
-        const auto pool_loop = state.pool_->loop(0);
-        state.worker_.emplace(pool_loop.worker());
-        std::optional<heap_worker_callable> input;
-        input.emplace(state, &resource);
+        std::optional<heap_worker_callable> input(std::in_place, state, resource);
         auto rejected = state.worker_->post(*input);
         input.reset();
-        if (!state.retired_ || state.worker_ || state.pool_ || !run_rejected(std::move(rejected), state.payload_valid_) || resource.allocation_count() != resource.deallocation_count()) {
-            return false;
-        }
+        check_retired(state, std::move(rejected));
+        EXPECT_EQ(resource.live(), 0U);
     }
-
     {
         reentrant_worker_post_state state;
-        state.pool_ = std::make_unique<ruvia::event_loop_pool>(ruvia::event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1});
-        const auto pool_loop = state.pool_->loop(0);
-        state.worker_.emplace(pool_loop.worker());
-        ruvia::move_only_function<void()> input{erased_worker_callable(state)};
+        move_only_function<void()> input{erased_worker_callable(state)};
         state.erase_on_destroy_ = true;
-        auto rejected = state.worker_->post(std::move(input));
-        if (!state.retired_ || state.worker_ || state.pool_ || !run_rejected(std::move(rejected), state.payload_valid_)) {
-            return false;
-        }
+        check_retired(state, state.worker_->post(std::move(input)));
     }
-    if (resource.allocation_count() != resource.deallocation_count()) {
-        return false;
-    }
+    EXPECT_EQ(resource.live(), 0U);
 
     struct throw_on_copy final {
-        explicit throw_on_copy(payload_tracker* resource_value, const std::atomic<bool>& fail) :
-            bytes_(resource_value, 4096, 'c'),
+        explicit throw_on_copy(payload_tracker& resource_value, const std::atomic<bool>& fail) :
+            bytes_(resource_value, 'c'),
             fail_(fail) {}
         throw_on_copy(const throw_on_copy& other) :
             bytes_(other.bytes_),
@@ -691,8 +654,8 @@ bool test_worker_ref_callable_lifetime() {
         const std::atomic<bool>& fail_;
     };
     struct throw_on_move final {
-        explicit throw_on_move(payload_tracker* resource_value, const std::atomic<bool>& fail) :
-            bytes_(resource_value, 4096, 'm'),
+        explicit throw_on_move(payload_tracker& resource_value, const std::atomic<bool>& fail) :
+            bytes_(resource_value, 'm'),
             fail_(fail) {}
         throw_on_move(throw_on_move&& other) :
             bytes_(std::move(other.bytes_)),
@@ -708,39 +671,27 @@ bool test_worker_ref_callable_lifetime() {
 
     asio::io_context exception_context;
     auto exception_attachment = ruvia::event_loop_attachment(exception_context, {.queue_capacity_ = 1});
-    const auto loop_for_exception_worker = exception_attachment.loop();
-    const auto exception_worker = loop_for_exception_worker.worker();
+    const auto exception_loop = exception_attachment.loop();
+    const auto& exception_worker = exception_loop.worker();
     payload_tracker exception_resource;
     // Keep failure injection observable at runtime, including under whole-program optimization.
     std::atomic<bool> fail_construction{true};
     {
-        throw_on_copy copy_input(&exception_resource, fail_construction);
-        throw_on_move move_input(&exception_resource, fail_construction);
-        bool copy_threw = false;
-        bool move_threw = false;
-        try {
-            static_cast<void>(exception_worker.post(copy_input));
-        } catch (const std::runtime_error&) {
-            copy_threw = true;
-        }
-        try {
-            static_cast<void>(exception_worker.post(std::move(move_input)));
-        } catch (const std::runtime_error&) {
-            move_threw = true;
-        }
+        throw_on_copy copy_input(exception_resource, fail_construction);
+        throw_on_move move_input(exception_resource, fail_construction);
+        EXPECT_THROW((void)exception_worker.post(copy_input), std::runtime_error);
+        EXPECT_THROW((void)exception_worker.post(std::move(move_input)), std::runtime_error);
         fail_construction.store(false, std::memory_order_relaxed);
         const auto after_exception = exception_worker.post(copy_input);
         {
             const ruvia::event_loop_runner_guard runner(exception_attachment);
             exception_context.poll();
         }
-        if (!copy_threw || !move_threw || !exception_worker.valid() || !exception_worker.accepting() || after_exception != ruvia::post_status::accepted) {
-            return false;
-        }
+        EXPECT_TRUE(exception_worker.valid());
+        EXPECT_TRUE(exception_worker.accepting());
+        EXPECT_EQ(after_exception.status(), post_status::accepted);
     }
-    if (exception_resource.allocation_count() != exception_resource.deallocation_count()) {
-        return false;
-    }
+    EXPECT_EQ(exception_resource.live(), 0U);
 
     struct worker_reentry_state final {
         std::optional<ruvia::worker_ref>* source_;
@@ -769,7 +720,7 @@ bool test_worker_ref_callable_lifetime() {
     struct reentrant_worker_callable final {
         explicit reentrant_worker_callable(worker_reentry_state& state_value) :
             state_(&state_value),
-            payload_(state_value.resource_, 4096, 'v') {}
+            payload_(*state_value.resource_, 'v') {}
         reentrant_worker_callable(const reentrant_worker_callable& other) :
             state_(other.state_),
             payload_(other.payload_) {
@@ -781,42 +732,33 @@ bool test_worker_ref_callable_lifetime() {
             state_->retire();
         }
         void operator()() {
-            state_->payload_valid_ = payload_.size() == 4096 && payload_.front() == 'v' && payload_.back() == 'v';
+            state_->payload_valid_ = payload_.intact('v');
         }
         worker_reentry_state* state_;
         tracked_bytes payload_;
     };
 
-    const auto exercise_reentry = [](bool detach, bool use_copy) {
+    const auto exercise_reentry = [&run_rejected](bool detach, bool use_copy) {
         payload_tracker reentry_resource;
-        std::optional<asio::io_context> context;
-        context.emplace();
+        std::optional<asio::io_context> context(std::in_place);
         auto attachment = ruvia::event_loop_attachment(*context, {.queue_capacity_ = 1});
-        const auto loop_for_worker_value = attachment.loop();
-        const auto worker_value = loop_for_worker_value.worker();
-        std::optional<ruvia::worker_ref> source;
-        source.emplace(worker_value);
+        const auto loop = attachment.loop();
+        const auto& worker_value = loop.worker();
+        std::optional<worker_ref> source(worker_value);
         worker_reentry_state state_value{.source_ = &source, .context_ = &context, .attachment_ = &attachment, .detach_ = detach, .resource_ = &reentry_resource};
-        std::optional<reentrant_worker_callable> input;
-        input.emplace(state_value);
+        std::optional<reentrant_worker_callable> input(std::in_place, state_value);
         auto rejected = use_copy ? source->post(*input) : source->post(std::move(*input));
-        if (!state_value.retired_ || source || worker_value.valid() == detach || worker_value.accepting() || rejected != ruvia::post_status::stopping || rejected.rejected() == nullptr) {
-            return false;
-        }
-        auto task_value = std::move(rejected).take_rejected();
-        ruvia::event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
-        const auto recovery_loop = recovery.loop(0);
-        if (recovery_loop.worker().post(std::move(task_value)) != ruvia::post_status::accepted) {
-            return false;
-        }
-        recovery.start();
-        recovery.join();
+        ASSERT_TRUE(state_value.retired_);
+        EXPECT_FALSE(source);
+        EXPECT_NE(worker_value.valid(), detach);
+        EXPECT_FALSE(worker_value.accepting());
+        run_rejected(std::move(rejected));
         input.reset();
-        return state_value.payload_valid_ && reentry_resource.allocation_count() == reentry_resource.deallocation_count();
+        EXPECT_TRUE(state_value.payload_valid_);
+        EXPECT_EQ(reentry_resource.live(), 0U);
     };
-    if (!exercise_reentry(false, true) || !exercise_reentry(true, false)) {
-        return false;
-    }
+    exercise_reentry(false, true);
+    exercise_reentry(true, false);
 
     struct reserved_move_state final {
         const ruvia::worker_ref* worker_;
@@ -829,7 +771,7 @@ bool test_worker_ref_callable_lifetime() {
         explicit inline_reserved_move_callable(reserved_move_state& state_value) :
             state_(&state_value),
             payload_(std::make_unique<char[]>(16)) {
-            state_->resource_->record_acquire();
+            ++state_->resource_->allocations_;
             std::fill_n(payload_.get(), 16, 'r');
         }
         inline_reserved_move_callable(const inline_reserved_move_callable& other) :
@@ -844,7 +786,7 @@ bool test_worker_ref_callable_lifetime() {
         }
         ~inline_reserved_move_callable() {
             if (payload_ != nullptr) {
-                state_->resource_->record_release();
+                ++state_->resource_->deallocations_;
             }
         }
         void operator()() {
@@ -858,124 +800,112 @@ bool test_worker_ref_callable_lifetime() {
     // Stopping inside the reserved move keeps the admitted callback. Draining
     // the context runs it; destroying the unrun context detaches the worker and
     // releases it without invoking it.
-    const auto exercise_reserved_move = [](bool detach) {
+    for (const bool detach : {false, true}) {
         payload_tracker reserved_resource;
-        std::optional<asio::io_context> context;
-        context.emplace();
+        std::optional<asio::io_context> context(std::in_place);
         auto attachment = ruvia::event_loop_attachment(*context, {.queue_capacity_ = 1});
-        const auto loop_for_worker_value = attachment.loop();
-        const auto worker_value = loop_for_worker_value.worker();
+        const auto loop = attachment.loop();
+        const auto& worker_value = loop.worker();
         reserved_move_state state_value{.worker_ = &worker_value, .attachment_ = &attachment, .resource_ = &reserved_resource};
         // Copy into post's callable so its move probes admission, not argument construction.
-        if (const inline_reserved_move_callable input(state_value); worker_value.post(input) != ruvia::post_status::accepted) {
-            return false;
+        {
+            const inline_reserved_move_callable input(state_value);
+            ASSERT_EQ(worker_value.post(input).status(), post_status::accepted);
         }
-        if (!state_value.reservation_observed_ || reserved_resource.allocation_count() != reserved_resource.deallocation_count() + 1) {
-            return false;
-        }
+        EXPECT_TRUE(state_value.reservation_observed_);
+        EXPECT_EQ(reserved_resource.live(), 1U);
         if (detach) {
             context.reset();
         } else {
             context->run();
         }
-        return state_value.ran_ == !detach && !worker_value.valid() && reserved_resource.allocation_count() == reserved_resource.deallocation_count();
-    };
-    if (!exercise_reserved_move(false) || !exercise_reserved_move(true)) {
-        return false;
+        EXPECT_EQ(state_value.ran_, !detach);
+        EXPECT_FALSE(worker_value.valid());
+        EXPECT_EQ(reserved_resource.live(), 0U);
     }
 
     constexpr std::size_t repeated_posts = 64;
     payload_tracker repeated_resource;
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = repeated_posts + 2});
-    const auto loop_for_worker_value = attachment.loop();
-    const auto worker_value = loop_for_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     bool accepted_payload_valid = false;
-    if (!worker_value.valid() || !worker_value.accepting() || worker_value.post([] {}) != ruvia::post_status::accepted) {
-        return false;
-    }
-    auto accepted = worker_value.post([payload = post_payload(&repeated_resource), &accepted_payload_valid]() mutable {
-        accepted_payload_valid = payload.bytes_.size() == 4096 && payload.bytes_.front() == 'x' && payload.bytes_.back() == 'x';
+    ASSERT_TRUE(worker_value.valid());
+    ASSERT_TRUE(worker_value.accepting());
+    ASSERT_TRUE(worker_value.post([] {}).accepted());
+    auto accepted = worker_value.post([payload = post_payload(repeated_resource), &accepted_payload_valid] {
+        accepted_payload_valid = payload.bytes_.intact('x');
     });
-    if (accepted != ruvia::post_status::accepted) {
-        return false;
-    }
+    ASSERT_TRUE(accepted.accepted());
     for (std::size_t index = 0; index < repeated_posts; ++index) {
-        auto posted = worker_value.post([payload = post_payload(&repeated_resource)]() mutable {
-            if (payload.bytes_.size() != 4096 || payload.bytes_.front() != 'x') {
-                std::terminate();
-            }
+        auto posted = worker_value.post([payload = post_payload(repeated_resource)] {
+            EXPECT_TRUE(payload.bytes_.intact('x'));
         });
-        if (!posted.accepted()) {
-            return false;
-        }
+        ASSERT_TRUE(posted.accepted());
     }
     // Stop drains every accepted post before the attachment retires.
     attachment.request_stop();
     attachment.run();
-    if (!accepted_payload_valid || repeated_resource.allocation_count() != repeated_resource.deallocation_count()) {
-        return false;
-    }
+    EXPECT_TRUE(accepted_payload_valid);
+    EXPECT_EQ(repeated_resource.live(), 0U);
 
     asio::io_context full_context;
     auto full_attachment = ruvia::event_loop_attachment(full_context, {.queue_capacity_ = 1});
-    const auto loop_for_full_worker = full_attachment.loop();
-    const auto full_worker = loop_for_full_worker.worker();
+    const auto full_loop = full_attachment.loop();
+    const auto& full_worker = full_loop.worker();
     payload_tracker rejected_resource;
     bool retained_payload_valid = false;
-    if (full_worker.post([] {}) != ruvia::post_status::accepted) {
-        return false;
-    }
-    auto full = full_worker.post([payload = post_payload(&rejected_resource), &retained_payload_valid]() mutable {
-        retained_payload_valid = payload.bytes_.size() == 4096 && payload.bytes_.front() == 'x' && payload.bytes_.back() == 'x';
+    ASSERT_TRUE(full_worker.post([] {}).accepted());
+    auto full = full_worker.post([payload = post_payload(rejected_resource), &retained_payload_valid] {
+        retained_payload_valid = payload.bytes_.intact('x');
     });
-    if (full != ruvia::post_status::queue_full || full.rejected() == nullptr) {
-        return false;
-    }
+    ASSERT_EQ(full.status(), post_status::queue_full);
+    ASSERT_NE(full.rejected(), nullptr);
     auto retained = std::move(full).take_rejected();
     for (int attempt_value = 0; attempt_value < 3; ++attempt_value) {
         auto again = full_worker.post(std::move(retained));
-        if (again != ruvia::post_status::queue_full || again.rejected() == nullptr || rejected_resource.allocation_count() == rejected_resource.deallocation_count()) {
-            return false;
-        }
+        ASSERT_EQ(again.status(), post_status::queue_full);
+        ASSERT_NE(again.rejected(), nullptr);
+        EXPECT_NE(rejected_resource.live(), 0U);
         retained = std::move(again).take_rejected();
     }
     {
         const ruvia::event_loop_runner_guard runner(full_attachment);
         full_context.poll();
     }
-    const auto retried = full_worker.post(std::move(retained));
-    if (retried != ruvia::post_status::accepted) {
-        return false;
-    }
+    ASSERT_TRUE(full_worker.post(std::move(retained)).accepted());
     full_attachment.request_stop();
     full_attachment.run();
-    if (!retained_payload_valid || rejected_resource.allocation_count() != rejected_resource.deallocation_count()) {
-        return false;
-    }
+    EXPECT_TRUE(retained_payload_valid);
+    EXPECT_EQ(rejected_resource.live(), 0U);
 
     asio::io_context closed_context;
     auto closed_attachment = ruvia::event_loop_attachment(closed_context, {.queue_capacity_ = 1});
-    const auto loop_for_closed_worker = closed_attachment.loop();
-    const auto closed_worker = loop_for_closed_worker.worker();
+    const auto closed_loop = closed_attachment.loop();
+    const auto& closed_worker = closed_loop.worker();
     closed_attachment.request_stop();
-    if (!closed_worker.valid() || closed_worker.accepting() || closed_worker.post([] {}) != ruvia::post_status::stopping) {
-        return false;
-    }
+    EXPECT_TRUE(closed_worker.valid());
+    EXPECT_FALSE(closed_worker.accepting());
+    EXPECT_EQ(closed_worker.post([] {}).status(), post_status::stopping);
     closed_attachment.run();
-    if (closed_worker.valid() || closed_worker.accepting() || closed_attachment.valid()) {
-        return false;
-    }
-    ruvia::worker_ref invalid;
-    return !invalid.valid() && !invalid.accepting() && invalid.post([] {}) == ruvia::post_status::stopping && repeated_resource.allocation_count() > 0 && repeated_resource.allocation_count() == repeated_resource.deallocation_count();
+    EXPECT_FALSE(closed_worker.valid());
+    EXPECT_FALSE(closed_worker.accepting());
+    EXPECT_FALSE(closed_attachment.valid());
+    worker_ref invalid;
+    EXPECT_FALSE(invalid.valid());
+    EXPECT_FALSE(invalid.accepting());
+    EXPECT_EQ(invalid.post([] {}).status(), post_status::stopping);
+    EXPECT_GT(repeated_resource.allocations_, 0U);
+    EXPECT_EQ(repeated_resource.live(), 0U);
 }
 
-bool test_post_factory_keeps_endpoint_through_owner_retirement() {
+TEST(Ruvia, worker_post_factory_keeps_endpoint_through_owner_retirement) {
     auto context = std::make_unique<asio::io_context>();
     std::optional<ruvia::event_loop_attachment> attachment;
     attachment.emplace(ruvia::event_loop_attachment(*context, {.queue_capacity_ = 1}));
-    const auto loop_for_worker = attachment->loop();
-    auto worker = loop_for_worker.worker();
+    const auto loop = attachment->loop();
+    auto worker = loop.worker();
     auto payload = std::make_shared<int>(42);
     const std::weak_ptr<int> observed = payload;
     bool ran = false;
@@ -989,22 +919,26 @@ bool test_post_factory_keeps_endpoint_through_owner_retirement() {
     // Destroying the unrun context detaches the worker, which abandons the
     // admitted callback and releases its owned inputs.
     context.reset();
-    return status == ruvia::post_status::accepted && !attachment && !worker.valid() && !ran && observed.expired();
+    EXPECT_EQ(status, post_status::accepted);
+    EXPECT_FALSE(attachment);
+    EXPECT_FALSE(worker.valid());
+    EXPECT_FALSE(ran);
+    EXPECT_TRUE(observed.expired());
 }
 
-bool test_post_factory_exception_releases_admission() {
+TEST(Ruvia, worker_post_factory_exception_releases_admission) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
-    const auto loop_w_1_worker_value = attachment.loop();
-    const auto worker_value = loop_w_1_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     const auto expected = std::make_error_code(std::errc::argument_out_of_domain);
-    bool propagated = false;
     try {
-        static_cast<void>(worker_value.post_factory([&expected]() -> ruvia::move_only_function<void()> {
+        (void)worker_value.post_factory([&expected]() -> move_only_function<void()> {
             throw std::system_error(expected);
-        }));
+        });
+        ADD_FAILURE() << "post_factory swallowed the factory error";
     } catch (const std::system_error& error) {
-        propagated = error.code() == expected;
+        EXPECT_EQ(error.code(), expected);
     }
     const auto empty_task = []() -> ruvia::move_only_function<void()> {
         return {};
@@ -1018,14 +952,15 @@ bool test_post_factory_exception_releases_admission() {
     });
     attachment.request_stop();
     attachment.run();
-    return propagated && status == ruvia::post_status::accepted && ran;
+    EXPECT_EQ(status, post_status::accepted);
+    EXPECT_TRUE(ran);
 }
 
-bool test_post_factory_close_drains_admitted_callback() {
+TEST(Ruvia, worker_post_factory_close_drains_admitted_callback) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
-    const auto loop_w_2_worker_value = attachment.loop();
-    const auto worker_value = loop_w_2_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     int calls = 0;
     const auto status = worker_value.post_factory([&]() -> ruvia::move_only_function<void()> {
         attachment.request_stop();
@@ -1039,7 +974,10 @@ bool test_post_factory_close_drains_admitted_callback() {
         return [] {};
     });
     attachment.run();
-    return status == ruvia::post_status::accepted && calls == 1 && rejected == ruvia::post_status::stopping && !rejected_factory_called;
+    EXPECT_EQ(status, post_status::accepted);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(rejected, post_status::stopping);
+    EXPECT_FALSE(rejected_factory_called);
 }
 
 struct queue_destructor_state final {
@@ -1100,11 +1038,11 @@ struct cancellation_owner final {
     }
 };
 
-bool test_cancellation_reaches_worker_with_saturated_or_closed_queue(bool close) {
+void exercise_cancellation(bool close) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
-    const auto loop_w_3_worker_value = attachment.loop();
-    const auto worker_value = loop_w_3_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     cancellation_observation observed;
     cancellation_owner owner_value{worker_value, observed};
     auto queue = ruvia::make_worker_cancellation_target(owner_value, worker_value);
@@ -1112,35 +1050,38 @@ bool test_cancellation_reaches_worker_with_saturated_or_closed_queue(bool close)
     ruvia::stop_registration registration;
     source.token().register_callback(registration, ruvia::worker_cancellation_post(queue.get(), 7));
     unsigned normal_calls = 0;
-    const auto accepted = worker_value.post([&normal_calls] {
+    ASSERT_TRUE(worker_value.post([&normal_calls] {
         ++normal_calls;
-    });
-    if (!accepted.accepted()) {
-        return false;
-    }
+    }).accepted());
     if (close) {
         attachment.request_stop();
     }
-    const auto rejected = worker_value.post([] {});
-    if (rejected.status() != (close ? ruvia::post_status::stopping : ruvia::post_status::queue_full)) {
-        return false;
-    }
+    EXPECT_EQ(worker_value.post([] {}).status(), close ? post_status::stopping : post_status::queue_full);
     source.request_stop();
-    if (observed.calls_ != 0) {
-        return false;
-    }
+    EXPECT_EQ(observed.calls_, 0U);
     // Retirement drains the queued post and the deferred cancellation first.
     attachment.request_stop();
     attachment.run();
     queue->detach(owner_value);
-    return observed.calls_ == 1 && observed.operation_id_ == 7 && observed.on_worker_ && normal_calls == 1;
+    EXPECT_EQ(observed.calls_, 1U);
+    EXPECT_EQ(observed.operation_id_, 7U);
+    EXPECT_TRUE(observed.on_worker_);
+    EXPECT_EQ(normal_calls, 1U);
 }
 
-bool test_queued_cancellation_releases_queue_after_owner_retirement() {
+TEST(Ruvia, worker_cancellation_with_full_queue) {
+    exercise_cancellation(false);
+}
+
+TEST(Ruvia, worker_cancellation_with_closed_queue) {
+    exercise_cancellation(true);
+}
+
+TEST(Ruvia, worker_queued_cancellation_after_owner_retirement) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
-    const auto loop_w_4_worker_value = attachment.loop();
-    const auto worker_value = loop_w_4_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     cancellation_observation observed;
     auto owner_value = std::make_unique<cancellation_owner>(worker_value, observed);
     auto queue = ruvia::make_worker_cancellation_target(*owner_value, worker_value);
@@ -1153,17 +1094,19 @@ bool test_queued_cancellation_releases_queue_after_owner_retirement() {
     queue->detach(*owner_value);
     owner_value.reset();
     queue.reset();
-    const bool retained_by_post = !weak_queue.expired();
+    EXPECT_FALSE(weak_queue.expired());
     attachment.request_stop();
     attachment.run();
-    return retained_by_post && observed.owner_destroyed_ && observed.calls_ == 0 && weak_queue.expired();
+    EXPECT_TRUE(observed.owner_destroyed_);
+    EXPECT_EQ(observed.calls_, 0U);
+    EXPECT_TRUE(weak_queue.expired());
 }
 
-bool test_cancellation_after_endpoint_detach_does_not_touch_retired_owner() {
+TEST(Ruvia, worker_cancellation_after_endpoint_detach) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 1});
-    const auto loop_w_5_worker_value = attachment.loop();
-    const auto worker_value = loop_w_5_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     cancellation_observation observed;
     auto owner_value = std::make_unique<cancellation_owner>(worker_value, observed);
     auto queue = ruvia::make_worker_cancellation_target(*owner_value, worker_value);
@@ -1175,93 +1118,80 @@ bool test_cancellation_after_endpoint_detach_does_not_touch_retired_owner() {
     // Retiring the attachment detaches the endpoint before the stop request.
     attachment.request_stop();
     attachment.run();
-    if (worker_value.valid()) {
-        return false;
-    }
+    ASSERT_FALSE(worker_value.valid());
     source.request_stop();
     context.restart();
-    return observed.owner_destroyed_ && observed.calls_ == 0 && context.run() == 0;
+    EXPECT_TRUE(observed.owner_destroyed_);
+    EXPECT_EQ(observed.calls_, 0U);
+    EXPECT_EQ(context.run(), 0U);
 }
 
-bool test_attachment_escaped_worker_detaches_on_retirement() {
+TEST(Ruvia, worker_attachment_escaped_ref_detaches_on_retirement) {
     asio::io_context context;
-    std::optional<ruvia::worker_ref> escaped_worker;
+    worker_ref escaped_worker;
     {
         auto attachment = ruvia::event_loop_attachment(context, {.queue_capacity_ = 8});
         const auto loop = attachment.loop();
-        if (&ruvia::asio_context(loop) != &context || !loop.worker().valid()) {
-            return false;
-        }
-        escaped_worker.emplace(loop.worker());
+        EXPECT_EQ(&asio_context(loop), &context);
+        escaped_worker = loop.worker();
+        ASSERT_TRUE(escaped_worker.valid());
     }
     asio::post(context, [] {});
     context.run();
-    return escaped_worker && !escaped_worker->valid();
+    EXPECT_FALSE(escaped_worker.valid());
 }
 
-bool test_event_loop_post_borrow_and_rejected_callable_ownership() {
+TEST(Ruvia, worker_post_borrow_and_rejected_callable_ownership) {
     constexpr std::size_t repeated_posts = 64;
     payload_tracker resource;
-    std::atomic_bool invalid_payload_valid{false};
-    std::atomic_size_t repeated_valid{0};
-    std::atomic_size_t repeated_invalid{0};
+    bool invalid_payload_valid = false;
+    std::size_t repeated_valid = 0;
     std::promise<void> repeated_completed;
     auto repeated_completion = repeated_completed.get_future();
     ruvia::event_loop_pool accepting({.loop_count_ = 1, .queue_capacity_ = repeated_posts + 1});
     const auto loop = accepting.loop(0);
 
     const ruvia::event_loop empty_loop;
-    auto invalid = empty_loop.worker().post([payload = post_payload(&resource), &invalid_payload_valid]() mutable {
-        invalid_payload_valid.store(payload.bytes_.size() == 4096 && payload.bytes_.front() == 'x' && payload.bytes_.back() == 'x', std::memory_order_release);
+    auto invalid = empty_loop.worker().post([payload = post_payload(resource), &invalid_payload_valid] {
+        invalid_payload_valid = payload.bytes_.intact('x');
     });
-    if (invalid != ruvia::post_status::stopping || invalid.rejected() == nullptr || resource.allocation_count() == resource.deallocation_count()) {
-        return false;
-    }
+    ASSERT_EQ(invalid.status(), post_status::stopping);
+    ASSERT_NE(invalid.rejected(), nullptr);
+    EXPECT_NE(resource.live(), 0U);
     auto invalid_task = std::move(invalid).take_rejected();
-    if (resource.allocation_count() == resource.deallocation_count() || loop.worker().post(std::move(invalid_task)) != ruvia::post_status::accepted) {
-        return false;
-    }
+    EXPECT_NE(resource.live(), 0U);
+    ASSERT_TRUE(loop.worker().post(std::move(invalid_task)).accepted());
 
     for (std::size_t i = 0; i < repeated_posts; ++i) {
-        auto posted = loop.worker().post([payload = post_payload(&resource), i, &repeated_valid, &repeated_invalid, &repeated_completed]() mutable {
-            if (payload.bytes_.size() == 4096 && payload.bytes_.front() == 'x' && payload.bytes_.back() == 'x') {
-                repeated_valid.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                repeated_invalid.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (i + 1 == repeated_posts) {
+        ASSERT_TRUE(loop.worker().post([payload = post_payload(resource), &repeated_valid, &repeated_completed] {
+            EXPECT_TRUE(payload.bytes_.intact('x'));
+            if (++repeated_valid == repeated_posts) {
                 repeated_completed.set_value();
             }
-        });
-        if (!posted.accepted()) {
-            return false;
-        }
+        }).accepted());
     }
     accepting.start();
     repeated_completion.wait();
-    accepting.request_stop();
     accepting.join();
-    if (!invalid_payload_valid.load(std::memory_order_acquire) || repeated_valid.load(std::memory_order_relaxed) != repeated_posts || repeated_invalid.load(std::memory_order_relaxed) != 0 || resource.allocation_count() != resource.deallocation_count()) {
-        return false;
-    }
+    EXPECT_TRUE(invalid_payload_valid);
+    EXPECT_EQ(repeated_valid, repeated_posts);
+    EXPECT_EQ(resource.live(), 0U);
 
-    ruvia::event_loop closed;
+    event_loop closed;
     {
-        ruvia::event_loop_pool stopped({.loop_count_ = 1, .queue_capacity_ = 1});
+        event_loop_pool stopped({.loop_count_ = 1, .queue_capacity_ = 1});
         closed = stopped.loop(0);
         stopped.join();
     }
-    std::atomic_bool closed_payload_valid{false};
-    auto rejected = closed.worker().post([payload = post_payload(&resource), &closed_payload_valid]() mutable {
-        closed_payload_valid.store(payload.bytes_.size() == 4096 && payload.bytes_.front() == 'x' && payload.bytes_.back() == 'x', std::memory_order_release);
+    bool closed_payload_valid = false;
+    auto rejected = closed.worker().post([payload = post_payload(resource), &closed_payload_valid] {
+        closed_payload_valid = payload.bytes_.intact('x');
     });
-    if (rejected != ruvia::post_status::stopping || rejected.rejected() == nullptr || resource.allocation_count() == resource.deallocation_count()) {
-        return false;
-    }
+    ASSERT_EQ(rejected.status(), post_status::stopping);
+    ASSERT_NE(rejected.rejected(), nullptr);
+    EXPECT_NE(resource.live(), 0U);
     auto retry = std::move(rejected).take_rejected();
-    if (resource.allocation_count() == resource.deallocation_count()) {
-        return false;
-    }
+    EXPECT_NE(resource.live(), 0U);
     std::promise<void> recovered;
     auto recovered_future = recovered.get_future();
     ruvia::event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
@@ -1270,121 +1200,64 @@ bool test_event_loop_post_borrow_and_rejected_callable_ownership() {
         task();
         recovered.set_value();
     });
-    if (!recovered_post.accepted()) {
-        return false;
-    }
+    ASSERT_TRUE(recovered_post.accepted());
     recovery.start();
     recovered_future.wait();
     recovery.request_stop();
     recovery.join();
-    return closed_payload_valid.load(std::memory_order_acquire) && resource.allocation_count() == resource.deallocation_count();
+    EXPECT_TRUE(closed_payload_valid);
+    EXPECT_EQ(resource.live(), 0U);
 }
 
-bool test_event_loop_post_protects_reentrant_inline_move() {
-    std::promise<void> completed;
-    auto completion = completed.get_future();
-    std::atomic_bool payload_valid{false};
-    auto original_pool = std::make_unique<ruvia::event_loop_pool>(ruvia::event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1});
-    auto loop = original_pool->loop(0);
-    reentrant_post_state state_value{.loop_ = &loop, .pool_ = &original_pool, .completion_ = &completed, .payload_valid_ = &payload_valid};
-    std::optional<inline_reentrant_post_callable> input;
-    input.emplace(state_value);
-
-    auto rejected = loop.worker().post(std::move(*input));
-    if (rejected != ruvia::post_status::stopping || rejected.rejected() == nullptr || original_pool != nullptr || loop.worker().valid()) {
-        return false;
-    }
+TEST(Ruvia, worker_post_protects_reentrant_inline_move) {
+    reentrant_post_state state;
+    std::optional<inline_reentrant_post_callable> input(std::in_place, state);
+    auto rejected = state.loop_.worker().post(std::move(*input));
+    ASSERT_EQ(rejected.status(), post_status::stopping);
+    ASSERT_NE(rejected.rejected(), nullptr);
+    EXPECT_FALSE(state.pool_);
+    EXPECT_FALSE(state.loop_.worker().valid());
     auto retry = std::move(rejected).take_rejected();
     input.reset();
-    ruvia::event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
-    const auto recovery_loop = recovery.loop(0);
-    if (recovery_loop.worker().post(std::move(retry)) != ruvia::post_status::accepted) {
-        return false;
-    }
-    recovery.start();
-    if (completion.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        recovery.request_stop();
-        recovery.join();
-        return false;
-    }
-    recovery.request_stop();
-    recovery.join();
-    return payload_valid.load(std::memory_order_acquire);
+    state.retry(std::move(retry));
 }
 
-bool test_event_loop_post_protects_reentrant_heap_copy() {
+TEST(Ruvia, worker_post_protects_reentrant_heap_copy) {
     payload_tracker resource;
-    std::promise<void> completed;
-    auto completion = completed.get_future();
-    std::atomic_bool payload_valid{false};
-    auto original_pool = std::make_unique<ruvia::event_loop_pool>(ruvia::event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1});
-    auto loop = original_pool->loop(0);
-    reentrant_post_state state_value{.loop_ = &loop, .pool_ = &original_pool, .completion_ = &completed, .payload_valid_ = &payload_valid};
-    std::optional<heap_reentrant_post_callable> input;
-    input.emplace(state_value, &resource);
-    const auto callable_storage = resource.allocation_count() - resource.deallocation_count();
-    if (callable_storage == 0) {
-        return false;
-    }
-
-    auto rejected = loop.worker().post(*input);
-    if (rejected != ruvia::post_status::stopping || rejected.rejected() == nullptr || original_pool != nullptr || loop.worker().valid()) {
-        return false;
-    }
+    reentrant_post_state state;
+    std::optional<heap_reentrant_post_callable> input(std::in_place, state, resource);
+    const auto callable_storage = resource.live();
+    ASSERT_NE(callable_storage, 0U);
+    auto rejected = state.loop_.worker().post(*input);
+    ASSERT_EQ(rejected.status(), post_status::stopping);
+    ASSERT_NE(rejected.rejected(), nullptr);
+    EXPECT_FALSE(state.pool_);
+    EXPECT_FALSE(state.loop_.worker().valid());
     input.reset();
-    if (resource.allocation_count() - resource.deallocation_count() != callable_storage) {
-        return false;
-    }
+    EXPECT_EQ(resource.live(), callable_storage);
     auto retry = std::move(rejected).take_rejected();
-    if (resource.allocation_count() - resource.deallocation_count() != callable_storage) {
-        return false;
-    }
-    ruvia::event_loop_pool recovery({.loop_count_ = 1, .queue_capacity_ = 1});
-    const auto recovery_loop = recovery.loop(0);
-    if (recovery_loop.worker().post(std::move(retry)) != ruvia::post_status::accepted) {
-        return false;
-    }
-    recovery.start();
-    if (completion.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        recovery.request_stop();
-        recovery.join();
-        return false;
-    }
-    recovery.request_stop();
-    recovery.join();
-    return payload_valid.load(std::memory_order_acquire) && resource.allocation_count() == resource.deallocation_count();
+    EXPECT_EQ(resource.live(), callable_storage);
+    state.retry(std::move(retry));
+    EXPECT_EQ(resource.live(), 0U);
 }
 
-bool test_post_outcome_invariants_and_empty_callbacks() {
+TEST(Ruvia, worker_post_outcome_invariants_and_empty_callbacks) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
     // Results come only from real deliveries: an accepted one has nothing to return.
     auto accepted = loop.worker().post([] {});
-    bool accepted_take_rejected = false;
-    try {
-        static_cast<void>(std::move(accepted).take_rejected());
-    } catch (const std::logic_error&) {
-        accepted_take_rejected = true;
-    }
+    EXPECT_THROW((void)std::move(accepted).take_rejected(), std::logic_error);
+    EXPECT_TRUE(accepted.accepted());
     auto full = loop.worker().post([] {});
-    bool full_returns_task = full.status() == ruvia::post_status::queue_full && full.rejected() != nullptr && static_cast<bool>(std::move(full).take_rejected()) && full.rejected() == nullptr;
+    ASSERT_EQ(full.status(), post_status::queue_full);
+    ASSERT_NE(full.rejected(), nullptr);
+    EXPECT_TRUE(std::move(full).take_rejected());
+    EXPECT_EQ(full.rejected(), nullptr);
 
-    bool empty_post = false;
     using null_callback_type = void (*)();
-    try {
-        static_cast<void>(loop.worker().post(static_cast<null_callback_type>(nullptr)));
-    } catch (const std::invalid_argument&) {
-        empty_post = true;
-    }
-    bool empty_stop_callback = false;
-    using null_stop_callback_type = ruvia::move_only_function<ruvia::task<void>()>;
-    try {
-        static_cast<void>(loop.on_stop(null_stop_callback_type{}));
-    } catch (const std::invalid_argument&) {
-        empty_stop_callback = true;
-    }
+    EXPECT_THROW((void)loop.worker().post(static_cast<null_callback_type>(nullptr)), std::invalid_argument);
+    EXPECT_THROW((void)loop.on_stop(move_only_function<task<void>()>{}), std::invalid_argument);
     loops.join();
-    return accepted.accepted() && accepted_take_rejected && full_returns_task && empty_post && empty_stop_callback;
 }
 
 ruvia::task<void> wait_for_signal(ruvia::worker_signal& signal, bool& resumed, std::size_t& remaining, ruvia::event_loop_attachment& attachment) {
@@ -1399,36 +1272,20 @@ ruvia::task<void> wait_for_signal(ruvia::worker_signal& signal, bool& resumed, s
     }
 }
 
-bool test_worker_signal_is_worker_affine() {
-    bool invalid_worker_rejected = false;
-    ruvia::worker_ref invalid_worker;
-    try {
-        ruvia::worker_signal invalid(invalid_worker);
-    } catch (const std::invalid_argument&) {
-        invalid_worker_rejected = true;
-    }
+TEST(Ruvia, worker_signal_is_worker_affine) {
+    worker_ref invalid_worker;
+    EXPECT_THROW((void)worker_signal(invalid_worker), std::invalid_argument);
 
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
-    const auto loop_w_7_worker_ref_value = attachment.loop();
-    const auto worker_ref_value = loop_w_7_worker_ref_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_ref_value = loop.worker();
     ruvia::worker_signal first_signal(worker_ref_value);
     ruvia::worker_signal second_signal(worker_ref_value);
-    const bool worker_borrowed = &first_signal.worker() == &worker_ref_value;
-    bool wait_creation_rejected = false;
-    try {
-        static_cast<void>(first_signal.wait());
-    } catch (const std::logic_error&) {
-        wait_creation_rejected = true;
-    }
-    // notify() shares wait()'s affinity contract: a wrong thread throws, and
-    // the signal stays usable (no pending wake is recorded).
-    bool notify_rejected = false;
-    try {
-        first_signal.notify();
-    } catch (const std::logic_error&) {
-        notify_rejected = true;
-    }
+    EXPECT_EQ(&first_signal.worker(), &worker_ref_value);
+    EXPECT_THROW((void)first_signal.wait(), std::logic_error);
+    // A wrong-thread notify must not leave a pending wake.
+    EXPECT_THROW(first_signal.notify(), std::logic_error);
     bool first_resumed = false;
     bool second_resumed = false;
     std::size_t remaining = 2;
@@ -1439,7 +1296,8 @@ bool test_worker_signal_is_worker_affine() {
         second_signal.notify();
     });
     attachment.run();
-    return invalid_worker_rejected && worker_borrowed && wait_creation_rejected && notify_rejected && first_resumed && second_resumed;
+    EXPECT_TRUE(first_resumed);
+    EXPECT_TRUE(second_resumed);
 }
 
 ruvia::task<void> wait_signal_once(ruvia::worker_signal& signal, bool& resumed) {
@@ -1475,16 +1333,16 @@ ruvia::task<void> exercise_signal_pending_latch(ruvia::worker_signal& signal, ru
     attachment.request_stop();
 }
 
-bool test_worker_signal_pending_latch_survives_cold_wait_discard_and_scheduled_wake() {
+TEST(Ruvia, worker_signal_pending_latch_survives_discard_and_wake) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context);
-    const auto loop_w_8_worker_value = attachment.loop();
-    const auto worker_value = loop_w_8_worker_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_value = loop.worker();
     ruvia::worker_signal signal(worker_value);
     bool success = false;
     asio::co_spawn(context, ruvia::as_awaitable(exercise_signal_pending_latch(signal, attachment, success)), asio::detached);
     attachment.run();
-    return success;
+    EXPECT_TRUE(success);
 }
 
 ruvia::task<void> release_signal_after_wait(const ruvia::worker_ref& worker, ruvia::event_loop_attachment& attachment, bool& success) {
@@ -1506,23 +1364,23 @@ ruvia::task<void> release_signal_after_wait(const ruvia::worker_ref& worker, ruv
     attachment.request_stop();
 }
 
-bool test_completed_signal_wait_releases_owner() {
+TEST(Ruvia, worker_completed_signal_wait_releases_owner) {
     asio::io_context context;
     auto attachment = ruvia::event_loop_attachment(context);
-    const auto loop_w_9_worker = attachment.loop();
-    const auto worker = loop_w_9_worker.worker();
+    const auto loop = attachment.loop();
+    const auto& worker = loop.worker();
     bool success = false;
     asio::co_spawn(context, ruvia::as_awaitable(release_signal_after_wait(worker, attachment, success)), asio::detached);
     attachment.run();
-    return success;
+    EXPECT_TRUE(success);
 }
 
-bool test_worker_signal_has_no_arbitrary_waiter_limit() {
+TEST(Ruvia, worker_signal_has_no_waiter_limit) {
     constexpr std::size_t waiter_count = 16;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
-    const auto loop_w_10_worker_ref_value = attachment.loop();
-    const auto worker_ref_value = loop_w_10_worker_ref_value.worker();
+    const auto loop = attachment.loop();
+    const auto& worker_ref_value = loop.worker();
     ruvia::worker_signal signal(worker_ref_value);
     std::array<bool, waiter_count> resumed{};
     std::size_t remaining = waiter_count;
@@ -1534,12 +1392,7 @@ bool test_worker_signal_has_no_arbitrary_waiter_limit() {
         signal.notify();
     });
     attachment.run();
-    for (const bool value : resumed) {
-        if (!value) {
-            return false;
-        }
-    }
-    return true;
+    EXPECT_TRUE(std::ranges::all_of(resumed, std::identity{}));
 }
 
 ruvia::task<void> start_cold_signal_wait(ruvia::worker_signal::wait_operation cold_wait, bool& rejected) {
@@ -1550,13 +1403,13 @@ ruvia::task<void> start_cold_signal_wait(ruvia::worker_signal::wait_operation co
     }
 }
 
-bool test_worker_signal_rechecks_affinity_when_cold_wait_starts() {
+TEST(Ruvia, worker_signal_rechecks_cold_wait_affinity) {
     asio::io_context owner_context;
     asio::io_context other_context;
     auto owner_attachment = ruvia::event_loop_attachment(owner_context);
     auto other_attachment = ruvia::event_loop_attachment(other_context);
-    const auto loop_w_11_owner_worker = owner_attachment.loop();
-    const auto owner_worker = loop_w_11_owner_worker.worker();
+    const auto owner_loop = owner_attachment.loop();
+    const auto& owner_worker = owner_loop.worker();
     ruvia::worker_signal signal(owner_worker);
     std::optional<ruvia::worker_signal::wait_operation> cold_wait;
 
@@ -1565,9 +1418,7 @@ bool test_worker_signal_rechecks_affinity_when_cold_wait_starts() {
         owner_attachment.request_stop();
     });
     owner_attachment.run();
-    if (!cold_wait.has_value()) {
-        return false;
-    }
+    ASSERT_TRUE(cold_wait);
 
     bool rejected = false;
     asio::co_spawn(other_context, ruvia::as_awaitable(start_cold_signal_wait(std::move(*cold_wait), rejected)), asio::detached);
@@ -1576,86 +1427,81 @@ bool test_worker_signal_rechecks_affinity_when_cold_wait_starts() {
     });
     other_attachment.run();
     cold_wait.reset();
-    return rejected;
+    EXPECT_TRUE(rejected);
 }
 
-bool test_dispatch_and_affinity() {
+// The caller retains the loop and observes the result only after the owner joins.
+event_loop_stop_registration watch_stop_owner(const event_loop& loop, bool& on_owner) {
+    return loop.on_stop([&loop, &on_owner]() -> task<void> {
+        on_owner = loop.worker().is_current();
+        co_return;
+    });
+}
+
+TEST(Ruvia, worker_dispatch_and_affinity) {
     ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 4});
     const auto first = loops.loop(0);
     const auto second = loops.loop(1);
-    if (!first.worker().valid() || first.worker().id() == 0 || first.worker().id() == second.worker().id() || first.worker().is_current()) {
-        return false;
-    }
+    ASSERT_TRUE(first.worker().valid());
+    EXPECT_NE(first.worker().id(), 0U);
+    EXPECT_NE(first.worker().id(), second.worker().id());
+    EXPECT_FALSE(first.worker().is_current());
     constexpr std::string_view key = "device-42";
     const auto key_loop_first = loops.loop_for(key);
     const auto key_loop_second = loops.loop_for(key);
-    if (key_loop_first.worker().id() != key_loop_second.worker().id()) {
-        return false;
-    }
-    if (&ruvia::asio_context(first) != &ruvia::asio_executor(first).context()) {
-        return false;
-    }
+    EXPECT_EQ(key_loop_first.worker().id(), key_loop_second.worker().id());
+    EXPECT_EQ(&asio_context(first), &asio_executor(first).context());
     asio::ip::tcp::socket tcp(ruvia::asio_executor(first));
     asio::ip::udp::socket udp(ruvia::asio_executor(first));
-    if (&tcp.get_executor().context() != &ruvia::asio_context(first) || &udp.get_executor().context() != &ruvia::asio_context(first)) {
-        return false;
-    }
+    EXPECT_EQ(&tcp.get_executor().context(), &asio_context(first));
+    EXPECT_EQ(&udp.get_executor().context(), &asio_context(first));
 
     std::promise<bool> completed;
     auto result_value = completed.get_future();
-    std::atomic_bool stop_callback_ran{false};
-    std::atomic_bool stop_callback_on_loop{false};
-    auto stop_registration_value = first.on_stop([&]() -> ruvia::task<void> {
-        stop_callback_on_loop = first.worker().is_current();
-        stop_callback_ran = true;
-        co_return;
-    });
+    bool stopped_on_owner = false;
+    const auto registration = watch_stop_owner(first, stopped_on_owner);
     auto move_only = std::make_unique<int>(42);
-    if (first.worker().post([loop = first, value = std::move(move_only), completed = std::move(completed)]() mutable {
+    ASSERT_TRUE(first.worker().post([loop = first, value = std::move(move_only), completed = std::move(completed)]() mutable {
         completed.set_value(loop.worker().is_current() && *value == 42);
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
 
     loops.start();
     const bool success = result_value.get();
     loops.request_stop();
     loops.join();
-    return success && !stop_registration_value.registered() && stop_callback_ran && stop_callback_on_loop && first.worker().post([] {}) == ruvia::post_status::stopping;
+    EXPECT_TRUE(success);
+    EXPECT_FALSE(registration.registered());
+    EXPECT_TRUE(stopped_on_owner);
+    EXPECT_EQ(first.worker().post([] {}).status(), post_status::stopping);
 }
 
-bool test_bounded_queue() {
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 2});
-    const auto loop_1_worker_value = loops.loop(0);
-    const auto worker_value = loop_1_worker_value.worker();
+TEST(Ruvia, worker_bounded_queue) {
     std::atomic<int> calls{0};
     std::promise<void> completed;
     auto result_value = completed.get_future();
     std::promise<void> retried;
     auto retried_result = retried.get_future();
+    event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 2});
+    const auto loop = loops.loop(0);
+    const auto& worker_value = loop.worker();
 
-    if (worker_value.post([&] {
+    ASSERT_TRUE(worker_value.post([&calls] {
         ++calls;
-    }) != ruvia::post_status::accepted ||
-        worker_value.post([&] {
+    }).accepted());
+    ASSERT_TRUE(worker_value.post([&calls, &completed] {
         ++calls;
         completed.set_value();
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
     auto rejected = worker_value.post([value = std::make_unique<int>(9), &calls, &retried] {
         calls.fetch_add(*value);
         retried.set_value();
     });
-    if (rejected != ruvia::post_status::queue_full || rejected.rejected() == nullptr) {
-        return false;
-    }
+    ASSERT_EQ(rejected.status(), post_status::queue_full);
+    ASSERT_NE(rejected.rejected(), nullptr);
 
     loops.start();
     result_value.get();
-    if (worker_value.post(std::move(rejected).take_rejected()) != ruvia::post_status::accepted) {
-        return false;
-    }
+    ASSERT_TRUE(worker_value.post(std::move(rejected).take_rejected()).accepted());
     retried_result.get();
     loops.request_stop();
     loops.join();
@@ -1663,72 +1509,47 @@ bool test_bounded_queue() {
     auto stopped = worker_value.post([&recovered_after_stop] {
         recovered_after_stop = true;
     });
-    if (stopped != ruvia::post_status::stopping || stopped.rejected() == nullptr) {
-        return false;
-    }
-    auto stopped_task = std::move(stopped).take_rejected();
-    stopped_task();
-    return calls.load() == 11 && recovered_after_stop;
+    ASSERT_EQ(stopped.status(), post_status::stopping);
+    ASSERT_NE(stopped.rejected(), nullptr);
+    std::move(stopped).take_rejected()();
+    EXPECT_EQ(calls.load(), 11);
+    EXPECT_TRUE(recovered_after_stop);
 }
 
-bool test_external_event_loop_attachment() {
+TEST(Ruvia, worker_external_event_loop_attachment) {
     asio::io_context io_context;
     {
         auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 4});
         const auto loop = attachment.loop();
-        if (!attachment.valid() || !loop.worker().valid() || &ruvia::asio_context(loop) != &io_context) {
-            return false;
-        }
+        ASSERT_TRUE(attachment.valid());
+        ASSERT_TRUE(loop.worker().valid());
+        EXPECT_EQ(&asio_context(loop), &io_context);
 
         asio::ip::tcp::socket tcp(ruvia::asio_executor(loop));
         asio::ip::udp::socket udp(ruvia::asio_executor(loop));
-        if (&tcp.get_executor().context() != &io_context || &udp.get_executor().context() != &io_context) {
-            return false;
-        }
-
-        bool duplicate_rejected = false;
-        try {
-            auto duplicate = ruvia::event_loop_attachment(io_context);
-        } catch (const std::invalid_argument&) {
-            duplicate_rejected = true;
-        }
-        if (!duplicate_rejected) {
-            return false;
-        }
+        EXPECT_EQ(&tcp.get_executor().context(), &io_context);
+        EXPECT_EQ(&udp.get_executor().context(), &io_context);
+        EXPECT_THROW((void)event_loop_attachment(io_context), std::invalid_argument);
 
         std::promise<bool> completed;
         auto result_value = completed.get_future();
-        std::atomic_bool stop_callback_ran{false};
-        std::atomic_bool stop_callback_on_loop{false};
-        auto stop_registration_value = loop.on_stop([&]() -> ruvia::task<void> {
-            stop_callback_on_loop = loop.worker().is_current();
-            stop_callback_ran = true;
-            co_return;
-        });
-        if (loop.worker().post([loop, completed = std::move(completed)]() mutable {
+        bool stopped_on_owner = false;
+        const auto registration = watch_stop_owner(loop, stopped_on_owner);
+        ASSERT_TRUE(loop.worker().post([loop, completed = std::move(completed)]() mutable {
             completed.set_value(loop.worker().is_current());
-        }) != ruvia::post_status::accepted) {
-            return false;
-        }
+        }).accepted());
 
-        std::thread external_thread([&] {
+        std::jthread external_thread([&attachment] {
             attachment.run();
         });
-        bool dispatched_on_external_thread = false;
-        try {
-            dispatched_on_external_thread = result_value.get();
-            attachment.request_stop();
-            external_thread.join();
-        } catch (...) {
-            attachment.request_stop();
-            if (external_thread.joinable()) {
-                external_thread.join();
-            }
-            throw;
-        }
-        if (!dispatched_on_external_thread || stop_registration_value.registered() || !stop_callback_ran || !stop_callback_on_loop || loop.worker().valid() || loop.worker().post([] {}) != ruvia::post_status::stopping) {
-            return false;
-        }
+        result_value.wait();
+        attachment.request_stop();
+        external_thread.join();
+        EXPECT_TRUE(result_value.get());
+        EXPECT_FALSE(registration.registered());
+        EXPECT_TRUE(stopped_on_owner);
+        EXPECT_FALSE(loop.worker().valid());
+        EXPECT_EQ(loop.worker().post([] {}).status(), post_status::stopping);
     }
 
     io_context.restart();
@@ -1739,12 +1560,7 @@ bool test_external_event_loop_attachment() {
     }
 
     io_context.restart();
-    try {
-        auto invalid = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 0});
-    } catch (const std::invalid_argument&) {
-        return true;
-    }
-    return false;
+    EXPECT_THROW((void)event_loop_attachment(io_context, {.queue_capacity_ = 0}), std::invalid_argument);
 }
 
 ruvia::task<void> finish_shutdown_cleanup(ruvia::worker_ref worker_value, std::atomic_bool& finished) {
@@ -1753,7 +1569,16 @@ ruvia::task<void> finish_shutdown_cleanup(ruvia::worker_ref worker_value, std::a
     co_return;
 }
 
-bool test_pool_reported_failure_stops_every_loop_and_join_rethrows() {
+void expect_pool_failure(event_loop_pool& loops, std::string_view message) {
+    try {
+        loops.join();
+        ADD_FAILURE() << "join did not report: " << message;
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string_view(error.what()), message);
+    }
+}
+
+TEST(Ruvia, worker_pool_reported_failure_stops_every_loop_and_join_rethrows) {
     ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 4});
     const auto first = loops.loop(0);
     const auto second = loops.loop(1);
@@ -1767,26 +1592,20 @@ bool test_pool_reported_failure_stops_every_loop_and_join_rethrows() {
     });
     std::promise<void> reported;
     auto reported_result = reported.get_future();
-    if (first.worker().post([first, &reported] {
+    ASSERT_TRUE(first.worker().post([first, &reported] {
         first.report_failure(std::make_exception_ptr(std::runtime_error("reported runtime failure")));
         reported.set_value();
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
     loops.start();
-    if (reported_result.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        loops.request_stop();
-        loops.join();
-        return false;
-    }
-    const bool all_closed = !first.worker().accepting() && !second.worker().accepting();
-    bool original_failure_rethrown = false;
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        original_failure_rethrown = std::string_view(error.what()) == "reported runtime failure";
-    }
-    return !first_cleanup.registered() && !second_cleanup.registered() && all_closed && first_cleanup_finished.load(std::memory_order_acquire) && second_cleanup_finished.load(std::memory_order_acquire) && original_failure_rethrown;
+    const auto reported_status = reported_result.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(reported_status, std::future_status::ready);
+    EXPECT_FALSE(first.worker().accepting());
+    EXPECT_FALSE(second.worker().accepting());
+    expect_pool_failure(loops, "reported runtime failure");
+    EXPECT_FALSE(first_cleanup.registered());
+    EXPECT_FALSE(second_cleanup.registered());
+    EXPECT_TRUE(first_cleanup_finished.load(std::memory_order_acquire));
+    EXPECT_TRUE(second_cleanup_finished.load(std::memory_order_acquire));
 }
 
 struct failure_report_gate final {
@@ -1832,25 +1651,14 @@ private:
 };
 
 ruvia::task<void> report_pool_root_failure(ruvia::event_loop loop, failure_report_gate& gate_value) {
-    std::exception_ptr failure;
-    try {
-        throw gated_failure(gate_value);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    loop.report_failure(std::move(failure));
+    loop.report_failure(std::make_exception_ptr(gated_failure(gate_value)));
     co_return;
 }
 
-bool test_pool_failure_handoff_during_destructor_report() {
+TEST(Ruvia, worker_pool_failure_handoff_during_destructor_report) {
     failure_report_gate gate;
     auto second_failure_calls = std::make_shared<std::atomic_size_t>(0);
-    std::exception_ptr second_failure;
-    try {
-        throw counted_failure(second_failure_calls);
-    } catch (...) {
-        second_failure = std::current_exception();
-    }
+    const auto second_failure = std::make_exception_ptr(counted_failure(second_failure_calls));
     auto pool = std::make_unique<ruvia::event_loop_pool>(ruvia::event_loop_pool_options{.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = pool->loop(0);
     auto root = loop.submit(report_pool_root_failure(loop, gate)).take_value();
@@ -1881,30 +1689,23 @@ bool test_pool_failure_handoff_during_destructor_report() {
     gate.changed_.notify_all();
     destroyer.join();
 
-    return first_report_entered && !pool && gate.calls_.load(std::memory_order_relaxed) == 1 && second_failure_calls->load(std::memory_order_relaxed) == 1;
+    EXPECT_TRUE(first_report_entered);
+    EXPECT_FALSE(pool);
+    EXPECT_EQ(gate.calls_.load(std::memory_order_relaxed), 1U);
+    EXPECT_EQ(second_failure_calls->load(std::memory_order_relaxed), 1U);
 }
 
-bool test_pool_reports_distinct_failure_from_another_loop() {
+TEST(Ruvia, worker_pool_reports_distinct_failure_from_another_loop) {
     auto second_failure_calls = std::make_shared<std::atomic_size_t>(0);
-    std::exception_ptr second_failure;
-    try {
-        throw counted_failure(second_failure_calls);
-    } catch (...) {
-        second_failure = std::current_exception();
-    }
+    const auto second_failure = std::make_exception_ptr(counted_failure(second_failure_calls));
     ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 1});
     loops.loop(0).report_failure(std::make_exception_ptr(std::runtime_error("first loop failure")));
     loops.loop(1).report_failure(second_failure);
-    bool first_rethrown = false;
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        first_rethrown = std::string_view(error.what()) == "first loop failure";
-    }
-    return first_rethrown && second_failure_calls->load(std::memory_order_relaxed) == 1;
+    expect_pool_failure(loops, "first loop failure");
+    EXPECT_EQ(second_failure_calls->load(std::memory_order_relaxed), 1U);
 }
 
-bool test_worker_run_reports_failure_after_delivered_one() {
+TEST(Ruvia, worker_run_reports_failure_after_delivered_one) {
     auto second_failure_calls = std::make_shared<std::atomic_size_t>(0);
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
@@ -1914,36 +1715,30 @@ bool test_worker_run_reports_failure_after_delivered_one() {
     asio::post(io_context, [second_failure_calls] {
         throw counted_failure(second_failure_calls);
     });
-    bool first_rethrown = false;
     try {
         attachment.run();
+        FAIL() << "expected the first handler failure";
     } catch (const std::runtime_error& error) {
-        first_rethrown = std::string_view(error.what()) == "first handler failed";
+        EXPECT_STREQ(error.what(), "first handler failed");
     }
-    return first_rethrown && second_failure_calls->load(std::memory_order_relaxed) == 1;
+    EXPECT_EQ(second_failure_calls->load(std::memory_order_relaxed), 1U);
 }
 
-bool test_pool_failure_report_works_after_queue_closure() {
+TEST(Ruvia, worker_pool_failure_report_works_after_queue_closure) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
     std::atomic_bool queued_work_ran{false};
-    if (loop.worker().post([&] {
+    ASSERT_TRUE(loop.worker().post([&] {
         queued_work_ran.store(true, std::memory_order_release);
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
     loops.request_stop();
     loop.report_failure(std::make_exception_ptr(std::runtime_error("late runtime failure")));
-    bool failure_rethrown = false;
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        failure_rethrown = std::string_view(error.what()) == "late runtime failure";
-    }
-    return failure_rethrown && queued_work_ran.load(std::memory_order_acquire) && !loop.worker().valid();
+    expect_pool_failure(loops, "late runtime failure");
+    EXPECT_TRUE(queued_work_ran.load(std::memory_order_acquire));
+    EXPECT_FALSE(loop.worker().valid());
 }
 
-bool test_attachment_report_failure_keeps_native_run_ownership() {
+TEST(Ruvia, worker_attachment_report_failure_preserves_native_run_ownership) {
     const auto run = [](bool wrapped_run, bool receive_failure) {
         asio::io_context io_context;
         const auto expected = std::make_exception_ptr(std::runtime_error("attached report"));
@@ -1972,20 +1767,24 @@ bool test_attachment_report_failure_keeps_native_run_ownership() {
                 unrelated_work_ran = true;
             });
         });
-        bool native_run_threw = false;
-        try {
-            if (wrapped_run) {
-                attachment.run();
-            } else {
-                const ruvia::event_loop_runner_guard runner(attachment);
-                io_context.run();
-            }
-        } catch (...) {
-            native_run_threw = true;
+        if (wrapped_run) {
+            attachment.run();
+        } else {
+            const event_loop_runner_guard runner(attachment);
+            io_context.run();
         }
-        return !cleanup.registered() && report_returned && unrelated_work_ran && cleanup_finished.load(std::memory_order_acquire) && !native_run_threw && !loop.worker().valid() && reports == (receive_failure ? 1 : 0) && received == (receive_failure ? expected : nullptr);
+        EXPECT_FALSE(cleanup.registered());
+        EXPECT_TRUE(report_returned);
+        EXPECT_TRUE(unrelated_work_ran);
+        EXPECT_TRUE(cleanup_finished.load(std::memory_order_acquire));
+        EXPECT_FALSE(loop.worker().valid());
+        EXPECT_EQ(reports, receive_failure ? 1 : 0);
+        EXPECT_EQ(received, receive_failure ? expected : nullptr);
     };
-    return run(true, false) && run(false, false) && run(true, true) && run(false, true);
+    for (const bool receive_failure : {false, true}) {
+        run(true, receive_failure);
+        run(false, receive_failure);
+    }
 }
 
 ruvia::task<void> failed_abandoned_attachment_root() {
@@ -1993,7 +1792,7 @@ ruvia::task<void> failed_abandoned_attachment_root() {
     co_return;
 }
 
-bool test_abandoned_attachment_root_failure_retires(bool wrapped_run) {
+void exercise_abandoned_root_failure(bool wrapped_run) {
     asio::io_context io_context;
     int root_reports = 0;
     int stop_reports = 0;
@@ -2035,16 +1834,26 @@ bool test_abandoned_attachment_root_failure_retires(bool wrapped_run) {
         io_context.run();
     }
 
-    bool context_access_rejected = false;
-    try {
-        static_cast<void>(ruvia::asio_context(loop));
-    } catch (const std::logic_error&) {
-        context_access_rejected = true;
-    }
-    return unrelated_work_ran.load(std::memory_order_acquire) && !attachment.valid() && !loop.worker().valid() && context_access_rejected && root_reports == 1 && stop_reports == 1 && reports_on_runner && !cleanup.registered() && cleanup_finished.load(std::memory_order_acquire);
+    EXPECT_THROW((void)asio_context(loop), std::logic_error);
+    EXPECT_TRUE(unrelated_work_ran.load(std::memory_order_acquire));
+    EXPECT_FALSE(attachment.valid());
+    EXPECT_FALSE(loop.worker().valid());
+    EXPECT_EQ(root_reports, 1);
+    EXPECT_EQ(stop_reports, 1);
+    EXPECT_TRUE(reports_on_runner);
+    EXPECT_FALSE(cleanup.registered());
+    EXPECT_TRUE(cleanup_finished.load(std::memory_order_acquire));
 }
 
-bool test_attachment_run_failure_retires_through_async_cleanup() {
+TEST(Ruvia, worker_abandoned_attachment_failure_retires_native_run) {
+    exercise_abandoned_root_failure(false);
+}
+
+TEST(Ruvia, worker_abandoned_attachment_failure_retires_attachment_run) {
+    exercise_abandoned_root_failure(true);
+}
+
+TEST(Ruvia, worker_attachment_run_failure_retires_through_async_cleanup) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     const auto loop = attachment.loop();
@@ -2056,81 +1865,54 @@ bool test_attachment_run_failure_retires_through_async_cleanup() {
     asio::post(io_context, [] {
         throw std::runtime_error("attached handler failed");
     });
-    bool failure_propagated = false;
     try {
         attachment.run();
+        FAIL() << "expected the attached handler failure";
     } catch (const std::runtime_error& error) {
-        failure_propagated = std::string_view(error.what()) == "attached handler failed";
+        EXPECT_STREQ(error.what(), "attached handler failed");
     }
-    return !cleanup.registered() && cleanup_ran && failure_propagated && !loop.worker().valid();
+    EXPECT_FALSE(cleanup.registered());
+    EXPECT_TRUE(cleanup_ran);
+    EXPECT_FALSE(loop.worker().valid());
 }
 
-bool test_external_attachment_retains_state_until_context_cleanup() {
+TEST(Ruvia, worker_external_attachment_retains_state_until_cleanup) {
     asio::io_context io_context;
-    std::mutex gate_mutex;
-    std::condition_variable gate_changed;
-    bool entered = false;
-    bool release = false;
-    std::atomic_bool stop_callback_ran{false};
-    ruvia::event_loop_stop_registration stop_registration;
-    std::thread external_thread;
+    std::barrier gate(2);
+    bool stop_callback_ran = false;
+    event_loop_stop_registration stop_registration;
+    std::jthread external_thread;
 
     {
         auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 4});
-        stop_registration = attachment.loop().on_stop([&]() -> ruvia::task<void> {
-            stop_callback_ran.store(true, std::memory_order_release);
+        stop_registration = attachment.loop().on_stop([&stop_callback_ran]() -> task<void> {
+            stop_callback_ran = true;
             co_return;
         });
-        asio::post(io_context, [&] {
-            {
-                const std::lock_guard lock(gate_mutex);
-                entered = true;
-            }
-            gate_changed.notify_one();
-            std::unique_lock lock(gate_mutex);
-            gate_changed.wait(lock, [&] {
-                return release;
-            });
+        asio::post(io_context, [&gate] {
+            gate.arrive_and_wait();
+            gate.arrive_and_wait();
         });
-        external_thread = std::thread([&] {
+        external_thread = std::jthread([&io_context] {
             io_context.run();
         });
-        {
-            std::unique_lock lock(gate_mutex);
-            gate_changed.wait(lock, [&] {
-                return entered;
-            });
-        }
+        gate.arrive_and_wait();
     }
-
-    bool duplicate_rejected_while_cleanup_is_pending = false;
-    try {
-        auto duplicate = ruvia::event_loop_attachment(io_context);
-    } catch (const std::invalid_argument&) {
-        duplicate_rejected_while_cleanup_is_pending = true;
-    }
-
-    {
-        const std::lock_guard lock(gate_mutex);
-        release = true;
-    }
-    gate_changed.notify_one();
+    // The attachment is gone, but its owner cannot drain cleanup yet.
+    EXPECT_THROW((void)event_loop_attachment(io_context), std::invalid_argument);
+    gate.arrive_and_wait();
     external_thread.join();
     stop_registration.reset();
+    EXPECT_TRUE(stop_callback_ran);
 
-    bool reattached_after_cleanup = false;
-    try {
-        io_context.restart();
-        auto replacement = ruvia::event_loop_attachment(io_context);
-        replacement.request_stop();
-        replacement.run();
-        reattached_after_cleanup = true;
-    } catch (...) {
-    }
-    return duplicate_rejected_while_cleanup_is_pending && stop_callback_ran.load(std::memory_order_acquire) && reattached_after_cleanup;
+    io_context.restart();
+    event_loop_attachment replacement(io_context);
+    replacement.request_stop();
+    replacement.run();
+    EXPECT_FALSE(replacement.valid());
 }
 
-bool test_external_attachment_handles_context_destruction() {
+TEST(Ruvia, worker_external_attachment_handles_context_destruction) {
     auto io_context = std::make_unique<asio::io_context>();
     {
         // Register the timer service before Ruvia's external-context service;
@@ -2154,24 +1936,17 @@ bool test_external_attachment_handles_context_destruction() {
     }
     io_context.reset();
 
-    bool io_context_rejected = false;
-    try {
-        static_cast<void>(ruvia::asio_context(loop));
-    } catch (const std::logic_error&) {
-        io_context_rejected = true;
-    }
-    bool executor_rejected = false;
-    try {
-        static_cast<void>(ruvia::asio_executor(loop));
-    } catch (const std::logic_error&) {
-        executor_rejected = true;
-    }
-    const bool post_rejected = loop.worker().post([] {}) == ruvia::post_status::stopping;
+    EXPECT_TRUE(scheduled);
+    EXPECT_EQ(timer_outcome, worker_timer_status::cancelled);
+    EXPECT_THROW((void)asio_context(loop), std::logic_error);
+    EXPECT_THROW((void)asio_executor(loop), std::logic_error);
+    EXPECT_EQ(loop.worker().post([] {}).status(), post_status::stopping);
     attachment.request_stop();
-    return scheduled && timer_outcome == ruvia::worker_timer_status::cancelled && io_context_rejected && executor_rejected && post_rejected && !attachment.valid() && !loop.worker().valid();
+    EXPECT_FALSE(attachment.valid());
+    EXPECT_FALSE(loop.worker().valid());
 }
 
-bool test_stopped_attachment_with_queued_post_handles_context_destruction() {
+TEST(Ruvia, worker_stopped_attachment_queued_post_handles_context_destruction) {
     auto marker = std::make_shared<int>(0);
     const std::weak_ptr<int> observed = marker;
     {
@@ -2180,129 +1955,85 @@ bool test_stopped_attachment_with_queued_post_handles_context_destruction() {
         // A plain post holds no retirement lease, so stop() parks its idle
         // finalization behind it; destroying the unrun context abandons both.
         const auto post_loop = attachment.loop();
-        if (post_loop.worker().post([marker = std::move(marker)] {}) != ruvia::post_status::accepted) {
-            return false;
-        }
+        ASSERT_TRUE(post_loop.worker().post([marker = std::move(marker)] {}).accepted());
         attachment.request_stop();
     }
-    return observed.expired();
+    EXPECT_TRUE(observed.expired());
 }
 
-bool test_failure_propagation() {
+TEST(Ruvia, worker_failure_propagation) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
-    std::atomic_bool stop_callback_ran{false};
-    std::atomic_bool stop_callback_on_loop{false};
-    auto stop_registration_value = loop.on_stop([&]() -> ruvia::task<void> {
-        stop_callback_on_loop = loop.worker().is_current();
-        stop_callback_ran = true;
-        co_return;
-    });
-    if (loop.worker().post([] {
+    bool stopped_on_owner = false;
+    const auto registration = watch_stop_owner(loop, stopped_on_owner);
+    ASSERT_TRUE(loop.worker().post([] {
         throw std::runtime_error("posted task failed");
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
     loops.start();
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        return !stop_registration_value.registered() && stop_callback_ran && stop_callback_on_loop && std::string_view(error.what()) == "posted task failed";
-    }
-    return false;
+    expect_pool_failure(loops, "posted task failed");
+    EXPECT_FALSE(registration.registered());
+    EXPECT_TRUE(stopped_on_owner);
 }
 
-bool test_join_before_start_drains_on_owners() {
-    ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 1});
-    const auto first = loops.loop(0);
-    const auto second = loops.loop(1);
-    std::atomic<unsigned> task_calls{0};
-    std::atomic<unsigned> stop_calls{0};
-    std::atomic_bool tasks_on_owners{true};
-    std::atomic_bool stops_on_owners{true};
-
-    auto first_stop = first.on_stop([&]() -> ruvia::task<void> {
-        if (!first.worker().is_current()) {
-            stops_on_owners.store(false, std::memory_order_relaxed);
-        }
-        stop_calls.fetch_add(1, std::memory_order_relaxed);
-        co_return;
-    });
-    auto second_stop = second.on_stop([&]() -> ruvia::task<void> {
-        if (!second.worker().is_current()) {
-            stops_on_owners.store(false, std::memory_order_relaxed);
-        }
-        stop_calls.fetch_add(1, std::memory_order_relaxed);
-        co_return;
-    });
-    if (first.worker().post([&] {
-        if (!first.worker().is_current()) {
-            tasks_on_owners.store(false, std::memory_order_relaxed);
-        }
-        task_calls.fetch_add(1, std::memory_order_relaxed);
-    }) != ruvia::post_status::accepted ||
-        second.worker().post([&] {
-        if (!second.worker().is_current()) {
-            tasks_on_owners.store(false, std::memory_order_relaxed);
-        }
-        task_calls.fetch_add(1, std::memory_order_relaxed);
-    }) != ruvia::post_status::accepted) {
-        return false;
+TEST(Ruvia, worker_join_before_start_drains_on_owners) {
+    std::array<unsigned, 2> task_calls{};
+    std::array<unsigned, 2> stop_calls{};
+    event_loop_pool loops({.loop_count_ = task_calls.size(), .queue_capacity_ = 1});
+    std::array<event_loop_stop_registration, 2> stops;
+    for (std::size_t i = 0; i < stops.size(); ++i) {
+        const auto loop = loops.loop(i);
+        stops[i] = loop.on_stop([loop, i, &stop_calls]() -> task<void> {
+            EXPECT_TRUE(loop.worker().is_current());
+            ++stop_calls[i];
+            co_return;
+        });
+        ASSERT_TRUE(loop.worker().post([loop, i, &task_calls] {
+            EXPECT_TRUE(loop.worker().is_current());
+            ++task_calls[i];
+        }).accepted());
     }
 
     loops.join();
-    const bool rejected_after_join = first.worker().post([] {}) == ruvia::post_status::stopping && second.worker().post([] {}) == ruvia::post_status::stopping;
-    return !first_stop.registered() && !second_stop.registered() && rejected_after_join && task_calls.load(std::memory_order_relaxed) == 2 && stop_calls.load(std::memory_order_relaxed) == 2 && tasks_on_owners.load(std::memory_order_relaxed) && stops_on_owners.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < stops.size(); ++i) {
+        const auto loop = loops.loop(i);
+        EXPECT_FALSE(stops[i].registered());
+        EXPECT_EQ(loop.worker().post([] {}).status(), post_status::stopping);
+        EXPECT_EQ(task_calls[i], 1U);
+        EXPECT_EQ(stop_calls[i], 1U);
+    }
 }
 
-bool test_stop_before_start_propagates_failure() {
+TEST(Ruvia, worker_stop_before_start_propagates_failure) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
-    std::atomic_bool stop_on_owner{false};
-    auto stop_registration_value = loop.on_stop([&]() -> ruvia::task<void> {
-        stop_on_owner.store(loop.worker().is_current(), std::memory_order_release);
-        co_return;
-    });
-    if (loop.worker().post([] {
+    bool stopped_on_owner = false;
+    const auto registration = watch_stop_owner(loop, stopped_on_owner);
+    ASSERT_TRUE(loop.worker().post([] {
         throw std::runtime_error("pre-start task failed");
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
 
     loops.request_stop();
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        return !stop_registration_value.registered() && stop_on_owner.load(std::memory_order_acquire) && std::string_view(error.what()) == "pre-start task failed";
-    }
-    return false;
+    expect_pool_failure(loops, "pre-start task failed");
+    EXPECT_FALSE(registration.registered());
+    EXPECT_TRUE(stopped_on_owner);
 }
 
-bool test_join_rejects_pool_worker() {
+TEST(Ruvia, worker_join_rejects_pool_worker) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
     std::promise<bool> completed;
     auto result_value = completed.get_future();
-    if (loop.worker().post([&] {
-        bool rejected = false;
-        try {
-            loops.join();
-        } catch (const std::logic_error&) {
-            rejected = true;
-        }
-        completed.set_value(rejected && loop.worker().is_current());
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
-
+    ASSERT_TRUE(loop.worker().post([&loops, &completed, loop] {
+        EXPECT_THROW(loops.join(), std::logic_error);
+        completed.set_value(loop.worker().is_current());
+    }).accepted());
     loops.start();
-    const bool rejected = result_value.get();
+    EXPECT_TRUE(result_value.get());
     loops.request_stop();
     loops.join();
-    return rejected;
 }
 
-bool test_executor_failure_drains_shutdown_on_owners() {
+TEST(Ruvia, worker_executor_failure_drains_shutdown_on_owners) {
     struct abandon_probe final {
         explicit abandon_probe(std::atomic_bool& destroyed) noexcept :
             destroyed_(&destroyed) {}
@@ -2343,45 +2074,45 @@ bool test_executor_failure_drains_shutdown_on_owners() {
     asio::post(ruvia::asio_context(failed_loop), [] {
         throw std::runtime_error("executor handler failed");
     });
-    if (failed_loop.worker().post([probe = std::make_unique<abandon_probe>(abandoned_queue_destroyed), &abandoned_queue_ran] {
+    ASSERT_TRUE(failed_loop.worker().post([probe = std::make_unique<abandon_probe>(abandoned_queue_destroyed), &abandoned_queue_ran] {
         abandoned_queue_ran.store(true, std::memory_order_release);
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
 
     loops.start();
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        return !failed_stop.registered() && !peer_stop.registered() && std::string_view(error.what()) == "executor handler failed" && failed_stop_calls.load(std::memory_order_relaxed) == 1 && peer_stop_calls.load(std::memory_order_relaxed) == 1 && failed_stop_on_owner.load(std::memory_order_acquire) && peer_stop_on_owner.load(std::memory_order_acquire) && shutdown_continuation_drained.load(std::memory_order_acquire) && !abandoned_queue_ran.load(std::memory_order_acquire) && abandoned_queue_destroyed.load(std::memory_order_acquire);
-    }
-    return false;
+    expect_pool_failure(loops, "executor handler failed");
+    EXPECT_FALSE(failed_stop.registered());
+    EXPECT_FALSE(peer_stop.registered());
+    EXPECT_EQ(failed_stop_calls.load(std::memory_order_relaxed), 1U);
+    EXPECT_EQ(peer_stop_calls.load(std::memory_order_relaxed), 1U);
+    EXPECT_TRUE(failed_stop_on_owner.load(std::memory_order_acquire));
+    EXPECT_TRUE(peer_stop_on_owner.load(std::memory_order_acquire));
+    EXPECT_TRUE(shutdown_continuation_drained.load(std::memory_order_acquire));
+    EXPECT_FALSE(abandoned_queue_ran.load(std::memory_order_acquire));
+    EXPECT_TRUE(abandoned_queue_destroyed.load(std::memory_order_acquire));
 }
 
-bool test_escaped_worker_ref_becomes_detached_endpoint() {
+TEST(Ruvia, worker_escaped_ref_detaches) {
     ruvia::worker_ref worker;
-    ruvia::worker_id live_id = 0;
     {
         ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
         const auto pool_loop = loops.loop(0);
         worker = pool_loop.worker();
-        live_id = worker.id();
-        if (!worker.valid() || live_id == 0) {
-            return false;
-        }
+        ASSERT_TRUE(worker.valid());
+        EXPECT_NE(worker.id(), 0U);
     }
-
-    return !worker.valid() && !worker.accepting() && !worker.is_current() && worker.id() == 0 && worker.post([] {}) == ruvia::post_status::stopping;
+    EXPECT_FALSE(worker.valid());
+    EXPECT_FALSE(worker.accepting());
+    EXPECT_FALSE(worker.is_current());
+    EXPECT_EQ(worker.id(), 0U);
+    EXPECT_EQ(worker.post([] {}).status(), post_status::stopping);
 }
 
-bool test_abandoned_root_task_completes_when_queue_drain_fails() {
+TEST(Ruvia, worker_abandoned_root_task_completes_when_queue_drain_fails) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
     const auto loop = loops.loop(0);
-    if (loop.worker().post([] {
+    ASSERT_TRUE(loop.worker().post([] {
         throw std::runtime_error("boom");
-    }) != ruvia::post_status::accepted) {
-        return false;
-    }
+    }).accepted());
 
     auto root = loop.submit([]() -> ruvia::task<int> {
         co_return 42;
@@ -2389,31 +2120,19 @@ bool test_abandoned_root_task_completes_when_queue_drain_fails() {
                     .take_value();
     loops.start();
 
-    bool join_threw = false;
+    expect_pool_failure(loops, "boom");
     try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        join_threw = std::string_view(error.what()) == "boom";
-    } catch (...) {
-    }
-    if (!join_threw) {
-        return false;
-    }
-
-    try {
-        static_cast<void>(std::move(root).take_value());
-        return false;
-    } catch (const ruvia::event_loop_submit_rejected& error) {
-        return error.status() == ruvia::post_status::stopping;
-    } catch (...) {
-        return false;
+        (void)std::move(root).take_value();
+        FAIL() << "the abandoned root returned a result";
+    } catch (const event_loop_submit_rejected& error) {
+        EXPECT_EQ(error.status(), post_status::stopping);
     }
 }
 
 // A stop callback runs after every caller that could have received its
 // exception is gone. Dropping it would make a failed cleanup invisible, so the
 // pool records it as its first failure and join() rethrows it.
-bool test_stop_callback_factory_failure_does_not_skip_other_callbacks() {
+TEST(Ruvia, worker_stop_callback_factory_failure_keeps_other_callbacks_running) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 4});
     const auto loop = loops.loop(0);
     std::atomic_bool coroutine_callback_ran{false};
@@ -2427,17 +2146,13 @@ bool test_stop_callback_factory_failure_does_not_skip_other_callbacks() {
 
     loops.start();
     loops.request_stop();
-    bool rethrown = false;
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        rethrown = std::string_view(error.what()) == "stop factory failed";
-    } catch (...) {
-    }
-    return rethrown && coroutine_callback_ran.load(std::memory_order_acquire) && !factory_failure.registered() && !coroutine_callback.registered();
+    expect_pool_failure(loops, "stop factory failed");
+    EXPECT_TRUE(coroutine_callback_ran.load(std::memory_order_acquire));
+    EXPECT_FALSE(factory_failure.registered());
+    EXPECT_FALSE(coroutine_callback.registered());
 }
 
-bool test_stop_callback_failure_reaches_join() {
+TEST(Ruvia, worker_stop_callback_failure_reaches_join) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 2});
     const auto loop = loops.loop(0);
     std::atomic<unsigned> stop_calls{0};
@@ -2450,17 +2165,11 @@ bool test_stop_callback_failure_reaches_join() {
     loops.start();
     loops.request_stop();
 
-    bool rethrown = false;
-    try {
-        loops.join();
-    } catch (const std::runtime_error& error) {
-        rethrown = std::string_view(error.what()) == "stop callback failed";
-    } catch (...) {
-    }
-    return rethrown && stop_calls.load(std::memory_order_relaxed) == 1;
+    expect_pool_failure(loops, "stop callback failed");
+    EXPECT_EQ(stop_calls.load(std::memory_order_relaxed), 1U);
 }
 
-bool test_async_stop_callbacks_start_together_and_keep_captures_alive() {
+TEST(Ruvia, worker_async_stop_callbacks_start_together_and_keep_captures_alive) {
     struct callback final {
         std::atomic<unsigned>* started_;
         std::atomic<unsigned>* finished_;
@@ -2500,10 +2209,12 @@ bool test_async_stop_callbacks_start_together_and_keep_captures_alive() {
     first.reset();
     second.reset();
     loops.join();
-    return started.load(std::memory_order_acquire) == 2 && finished.load(std::memory_order_acquire) == 2 && observed_value == 3;
+    EXPECT_EQ(started.load(std::memory_order_acquire), 2U);
+    EXPECT_EQ(finished.load(std::memory_order_acquire), 2U);
+    EXPECT_EQ(observed_value, 3);
 }
 
-bool test_reset_stop_registration_cancels_deferred_unstarted_callback() {
+TEST(Ruvia, worker_reset_stop_registration_cancels_deferred_unstarted_callback) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     bool ran = false;
@@ -2514,10 +2225,11 @@ bool test_reset_stop_registration_cancels_deferred_unstarted_callback() {
     attachment.request_stop();
     reg.reset();
     attachment.run();
-    return !ran && !reg.registered();
+    EXPECT_FALSE(ran);
+    EXPECT_FALSE(reg.registered());
 }
 
-bool test_retired_stop_registration_cancels_deferred_callback(bool destroy) {
+void retire_deferred_callback(bool destroy) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     bool ran = false;
@@ -2534,12 +2246,21 @@ bool test_retired_stop_registration_cancels_deferred_callback(bool destroy) {
     } else {
         *registration = ruvia::event_loop_stop_registration{};
     }
-    const bool released_before_run = lifetime.expired();
+    EXPECT_TRUE(lifetime.expired());
     attachment.run();
-    return released_before_run && !ran && (!registration || !registration->registered());
+    EXPECT_FALSE(ran);
+    EXPECT_FALSE(registration && registration->registered());
 }
 
-bool test_move_stop_registration_preserves_incoming_callback() {
+TEST(Ruvia, worker_destroyed_stop_registration_cancels_deferred_callback) {
+    retire_deferred_callback(true);
+}
+
+TEST(Ruvia, worker_overwritten_stop_registration_cancels_deferred_callback) {
+    retire_deferred_callback(false);
+}
+
+TEST(Ruvia, worker_moved_stop_registration_preserves_incoming_callback) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     int observed = 0;
@@ -2560,12 +2281,17 @@ bool test_move_stop_registration_preserves_incoming_callback() {
     auto& alias = destination;
     destination = std::move(alias);
     auto transferred = std::move(destination);
-    const bool ownership_transferred = !source.registered() && !destination.registered() && transferred.registered() && old_lifetime.expired() && !new_lifetime.expired();
+    EXPECT_FALSE(source.registered());
+    EXPECT_FALSE(destination.registered());
+    EXPECT_TRUE(transferred.registered());
+    EXPECT_TRUE(old_lifetime.expired());
+    EXPECT_FALSE(new_lifetime.expired());
     attachment.run();
-    return ownership_transferred && observed == 10 && new_lifetime.expired();
+    EXPECT_EQ(observed, 10);
+    EXPECT_TRUE(new_lifetime.expired());
 }
 
-bool test_stop_registration_reentrant_retirement_preserves_replacement() {
+TEST(Ruvia, worker_stop_registration_reentrant_retirement_preserves_replacement) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     int observed = 0;
@@ -2603,12 +2329,13 @@ bool test_stop_registration_reentrant_retirement_preserves_replacement() {
     destination = attachment.loop().on_stop(callback(std::move(source), destination, replacement, observed));
     attachment.request_stop();
     destination = std::move(*owned_source);
-    const bool replacement_transferred = destination.registered() && !replacement.registered();
+    EXPECT_TRUE(destination.registered());
+    EXPECT_FALSE(replacement.registered());
     attachment.run();
-    return replacement_transferred && observed == 100;
+    EXPECT_EQ(observed, 100);
 }
 
-bool test_retired_started_stop_registration_keeps_capture(bool destroy, bool fail) {
+void retire_started_callback(bool destroy, bool fail) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 4});
     const auto loop = loops.loop(0);
     ruvia::worker_signal resume(loop.worker());
@@ -2637,19 +2364,35 @@ bool test_retired_started_stop_registration_keeps_capture(bool destroy, bool fai
     }));
     loops.start();
     loops.request_stop();
-    bool reported_failure = false;
-    try {
+    if (fail) {
+        expect_pool_failure(loops, "retired stop callback");
+    } else {
         loops.join();
-    } catch (const std::runtime_error& error) {
-        if (std::string_view(error.what()) != "retired stop callback") {
-            return false;
-        }
-        reported_failure = true;
     }
-    return retained_while_suspended && finished && observed == 42 && lifetime.expired() && reported_failure == fail && (!registration || !registration->registered());
+    EXPECT_TRUE(retained_while_suspended);
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(observed, 42);
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_FALSE(registration && registration->registered());
 }
 
-bool test_stop_registration_move_can_stop_attachment() {
+TEST(Ruvia, worker_destroyed_stop_registration_keeps_started_callback_alive) {
+    retire_started_callback(true, false);
+}
+
+TEST(Ruvia, worker_overwritten_stop_registration_keeps_started_callback_alive) {
+    retire_started_callback(false, false);
+}
+
+TEST(Ruvia, worker_destroyed_stop_registration_preserves_started_callback_failure) {
+    retire_started_callback(true, true);
+}
+
+TEST(Ruvia, worker_overwritten_stop_registration_preserves_started_callback_failure) {
+    retire_started_callback(false, true);
+}
+
+TEST(Ruvia, worker_stop_registration_move_can_stop_attachment) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context);
     bool armed = false;
@@ -2685,7 +2428,8 @@ bool test_stop_registration_move_can_stop_attachment() {
     armed = true;
     reg.reset();
     attachment.run();
-    return !ran && !reg.registered();
+    EXPECT_FALSE(ran);
+    EXPECT_FALSE(reg.registered());
 }
 
 ruvia::task<void> wait_for_shutdown_timer(const ruvia::worker_ref& worker_value, bool& child_done) {
@@ -2748,7 +2492,7 @@ struct root_heap_result final {
         values_(32, 42),
         elements_(values_.data()) {
         if (tracker_ != nullptr) {
-            tracker_->record_acquire();
+            ++tracker_->allocations_;
         }
     }
     root_heap_result(root_heap_result&& other) noexcept :
@@ -2758,7 +2502,7 @@ struct root_heap_result final {
     root_heap_result(const root_heap_result&) = delete;
     ~root_heap_result() {
         if (tracker_ != nullptr) {
-            tracker_->record_release();
+            ++tracker_->deallocations_;
         }
     }
     payload_tracker* tracker_{nullptr};
@@ -2770,7 +2514,7 @@ ruvia::task<root_heap_result> make_root_heap_result(payload_tracker* resource) {
     co_return root_heap_result(resource);
 }
 
-bool test_root_task_result_moves_outside_lock_and_preserves_reentrant_owner() {
+TEST(Ruvia, worker_root_result_moves_are_reentrant_and_preserve_owner) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
     const auto loop = loops.loop(0);
     std::optional<ruvia::root_task<root_get_move_probe>> root;
@@ -2784,31 +2528,30 @@ bool test_root_task_result_moves_outside_lock_and_preserves_reentrant_owner() {
     replacement->wait();
     trigger.store(true, std::memory_order_release);
     static_cast<void>(std::move(*root).take_value());
-    const bool replacement_survived = root->valid();
-    if (replacement_survived) {
-        static_cast<void>(std::move(*root).take_value());
-    }
+    ASSERT_TRUE(root->valid());
+    (void)std::move(*root).take_value();
     loops.join();
-    return !valid_during_move && replacement_survived && !root->valid();
+    EXPECT_FALSE(valid_during_move);
+    EXPECT_FALSE(root->valid());
 }
 
 ruvia::task<const int> immutable_root_result(const ruvia::worker_ref& worker_value) {
     co_return worker_value.is_current() ? 17 : -1;
 }
 
-bool test_root_task_delivers_const_result() {
+TEST(Ruvia, worker_root_task_delivers_const_result) {
     ruvia::event_loop_pool loops({.loop_count_ = 1});
-    const auto loop_2_worker_value = loops.loop(0);
-    const auto worker_value = loop_2_worker_value.worker();
-    auto root = loop_2_worker_value.submit(immutable_root_result(worker_value)).take_value();
+    const auto loop = loops.loop(0);
+    auto root = loop.submit(immutable_root_result(loop.worker())).take_value();
     loops.start();
     const auto value = std::move(root).take_value();
     loops.request_stop();
     loops.join();
-    return value == 17 && !root.valid();
+    EXPECT_EQ(value, 17);
+    EXPECT_FALSE(root.valid());
 }
 
-bool test_root_task_result_owns_heap_storage_past_pool_retirement() {
+TEST(Ruvia, worker_root_result_owns_heap_storage_past_pool_retirement) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 4});
     const auto loop = loops.loop(0);
     payload_tracker resource;
@@ -2817,19 +2560,19 @@ bool test_root_task_result_owns_heap_storage_past_pool_retirement() {
     root.wait();
     loops.request_stop();
     loops.join();
-    bool retained = false;
     {
         auto result_value = std::move(root).take_value();
-        const bool payload_retained = result_value.values_.data() == result_value.elements_;
-        const bool values_valid = result_value.values_.size() == 32 && std::all_of(result_value.values_.begin(), result_value.values_.end(), [](int value) {
+        EXPECT_EQ(result_value.values_.data(), result_value.elements_);
+        EXPECT_EQ(result_value.values_.size(), 32U);
+        EXPECT_TRUE(std::ranges::all_of(result_value.values_, [](int value) {
             return value == 42;
-        });
-        retained = values_valid && payload_retained && resource.live_allocations() > 0;
+        }));
+        EXPECT_GT(resource.live(), 0U);
     }
-    return retained && resource.live_allocations() == 0 && resource.allocation_count() == resource.deallocation_count();
+    EXPECT_EQ(resource.live(), 0U);
 }
 
-bool test_root_tasks_join_nested_scopes_during_stop() {
+TEST(Ruvia, worker_root_tasks_join_nested_scopes_during_stop) {
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
@@ -2840,59 +2583,17 @@ bool test_root_tasks_join_nested_scopes_during_stop() {
     bool root_done = false;
     auto root = loop.submit(root_shutdown_scope(worker_value, started, child_done, middle_done, root_done)).take_value();
     loops.start();
-    if (started_result.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        loops.request_stop();
-        loops.join();
-        return false;
-    }
+    EXPECT_EQ(started_result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     loops.request_stop();
     loops.join();
-    try {
-        std::move(root).take_value();
-    } catch (...) {
-        return false;
-    }
-    return child_done && middle_done && root_done;
+    std::move(root).take_value();
+    EXPECT_TRUE(child_done);
+    EXPECT_TRUE(middle_done);
+    EXPECT_TRUE(root_done);
 }
 
 }  // namespace ruvia::test::runtime_worker_tests
 
-TEST(Ruvia, worker_post_borrow_and_rejected_callable_ownership) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_event_loop_post_borrow_and_rejected_callable_ownership());
-}
-TEST(Ruvia, worker_post_protects_reentrant_inline_move) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_event_loop_post_protects_reentrant_inline_move());
-}
-TEST(Ruvia, worker_post_protects_reentrant_heap_copy) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_event_loop_post_protects_reentrant_heap_copy());
-}
-TEST(Ruvia, worker_ref_callable_lifetime) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_worker_ref_callable_lifetime());
-}
-TEST(Ruvia, worker_post_factory_keeps_endpoint_through_owner_retirement) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_post_factory_keeps_endpoint_through_owner_retirement());
-}
-TEST(Ruvia, worker_post_factory_exception_releases_admission) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_post_factory_exception_releases_admission());
-}
-TEST(Ruvia, worker_post_factory_close_drains_admitted_callback) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_post_factory_close_drains_admitted_callback());
-}
-TEST(Ruvia, worker_post_outcome_invariants_and_empty_callbacks) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_post_outcome_invariants_and_empty_callbacks());
-}
-TEST(Ruvia, worker_attachment_escaped_ref_detaches_on_retirement) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_attachment_escaped_worker_detaches_on_retirement());
-}
 TEST(Ruvia, worker_queue_callable_destruction_can_inspect_worker) {
     using namespace ruvia::test::runtime_worker_tests;
     const auto exercise = [](auto submit) {
@@ -2913,90 +2614,6 @@ TEST(Ruvia, worker_queue_callable_destruction_can_inspect_worker) {
     exercise([](const ruvia::event_loop& loop, queue_destructor_callback task) {
         return loop.defer_cleanup(std::move(task));
     });
-}
-TEST(Ruvia, worker_signal_is_worker_affine) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_worker_signal_is_worker_affine());
-}
-TEST(Ruvia, worker_signal_pending_latch_survives_discard_and_wake) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_worker_signal_pending_latch_survives_cold_wait_discard_and_scheduled_wake());
-}
-TEST(Ruvia, worker_completed_signal_wait_releases_owner) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_completed_signal_wait_releases_owner());
-}
-TEST(Ruvia, worker_signal_has_no_waiter_limit) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_worker_signal_has_no_arbitrary_waiter_limit());
-}
-TEST(Ruvia, worker_signal_rechecks_cold_wait_affinity) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_worker_signal_rechecks_affinity_when_cold_wait_starts());
-}
-TEST(Ruvia, worker_dispatch_and_affinity) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_dispatch_and_affinity());
-}
-TEST(Ruvia, worker_bounded_queue) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_bounded_queue());
-}
-TEST(Ruvia, worker_cancellation_with_full_queue) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_cancellation_reaches_worker_with_saturated_or_closed_queue(false));
-}
-TEST(Ruvia, worker_cancellation_with_closed_queue) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_cancellation_reaches_worker_with_saturated_or_closed_queue(true));
-}
-TEST(Ruvia, worker_queued_cancellation_after_owner_retirement) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_queued_cancellation_releases_queue_after_owner_retirement());
-}
-TEST(Ruvia, worker_cancellation_after_endpoint_detach) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_cancellation_after_endpoint_detach_does_not_touch_retired_owner());
-}
-TEST(Ruvia, worker_external_event_loop_attachment) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_external_event_loop_attachment());
-}
-TEST(Ruvia, worker_attachment_run_failure_retires_through_async_cleanup) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_attachment_run_failure_retires_through_async_cleanup());
-}
-TEST(Ruvia, worker_abandoned_attachment_failure_retires_native_run) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_abandoned_attachment_root_failure_retires(false));
-}
-TEST(Ruvia, worker_abandoned_attachment_failure_retires_attachment_run) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_abandoned_attachment_root_failure_retires(true));
-}
-TEST(Ruvia, worker_pool_reported_failure_stops_every_loop_and_join_rethrows) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_pool_reported_failure_stops_every_loop_and_join_rethrows());
-}
-TEST(Ruvia, worker_pool_failure_handoff_during_destructor_report) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_pool_failure_handoff_during_destructor_report());
-}
-TEST(Ruvia, worker_pool_reports_distinct_failure_from_another_loop) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_pool_reports_distinct_failure_from_another_loop());
-}
-TEST(Ruvia, worker_run_reports_failure_after_delivered_one) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_worker_run_reports_failure_after_delivered_one());
-}
-TEST(Ruvia, worker_pool_failure_report_works_after_queue_closure) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_pool_failure_report_works_after_queue_closure());
-}
-TEST(Ruvia, worker_attachment_report_failure_preserves_native_run_ownership) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_attachment_report_failure_keeps_native_run_ownership());
 }
 TEST(Ruvia, worker_attachment_only_reports_unconsumed_root_failures) {
     using namespace ruvia::test::runtime_worker_tests;
@@ -3093,10 +2710,6 @@ TEST(Ruvia, worker_attachment_failure_receiver_survives_reentrant_owner_destruct
     EXPECT_TRUE(observed.expired());
 }
 
-TEST(Ruvia, worker_external_attachment_retains_state_until_cleanup) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_external_attachment_retains_state_until_context_cleanup());
-}
 TEST(Ruvia, worker_attachment_can_reattach_before_previous_run_returns) {
     using namespace ruvia::test::runtime_worker_tests;
     asio::io_context context;
@@ -3147,50 +2760,6 @@ TEST(Ruvia, worker_attachment_can_reattach_before_previous_run_returns) {
     EXPECT_TRUE(timer_expired);
     EXPECT_FALSE(replacement->valid());
 }
-TEST(Ruvia, worker_external_attachment_handles_context_destruction) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_external_attachment_handles_context_destruction());
-}
-TEST(Ruvia, worker_stopped_attachment_queued_post_handles_context_destruction) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_stopped_attachment_with_queued_post_handles_context_destruction());
-}
-TEST(Ruvia, worker_failure_propagation) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_failure_propagation());
-}
-TEST(Ruvia, worker_join_before_start_drains_on_owners) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_join_before_start_drains_on_owners());
-}
-TEST(Ruvia, worker_stop_before_start_propagates_failure) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_stop_before_start_propagates_failure());
-}
-TEST(Ruvia, worker_join_rejects_pool_worker) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_join_rejects_pool_worker());
-}
-TEST(Ruvia, worker_executor_failure_drains_shutdown_on_owners) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_executor_failure_drains_shutdown_on_owners());
-}
-TEST(Ruvia, worker_escaped_ref_detaches) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_escaped_worker_ref_becomes_detached_endpoint());
-}
-TEST(Ruvia, worker_abandoned_root_task_completes_when_queue_drain_fails) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_abandoned_root_task_completes_when_queue_drain_fails());
-}
-TEST(Ruvia, worker_stop_callback_failure_reaches_join) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_stop_callback_failure_reaches_join());
-}
-TEST(Ruvia, worker_stop_callback_factory_failure_keeps_other_callbacks_running) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_stop_callback_factory_failure_does_not_skip_other_callbacks());
-}
 TEST(Ruvia, worker_stop_callback_rejects_empty_task_without_skipping_cleanup) {
     using namespace ruvia::test::runtime_worker_tests;
     ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 4});
@@ -3214,67 +2783,6 @@ TEST(Ruvia, worker_stop_callback_rejects_empty_task_without_skipping_cleanup) {
     loops.request_stop();
     EXPECT_THROW(loops.join(), std::logic_error);
     EXPECT_TRUE(cleaned_up);
-}
-
-TEST(Ruvia, worker_async_stop_callbacks_start_together_and_keep_captures_alive) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_async_stop_callbacks_start_together_and_keep_captures_alive());
-}
-TEST(Ruvia, worker_reset_stop_registration_cancels_deferred_unstarted_callback) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_reset_stop_registration_cancels_deferred_unstarted_callback());
-}
-TEST(Ruvia, worker_destroyed_stop_registration_cancels_deferred_callback) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_retired_stop_registration_cancels_deferred_callback(true));
-}
-TEST(Ruvia, worker_overwritten_stop_registration_cancels_deferred_callback) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_retired_stop_registration_cancels_deferred_callback(false));
-}
-TEST(Ruvia, worker_moved_stop_registration_preserves_incoming_callback) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_move_stop_registration_preserves_incoming_callback());
-}
-TEST(Ruvia, worker_stop_registration_reentrant_retirement_preserves_replacement) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_stop_registration_reentrant_retirement_preserves_replacement());
-}
-TEST(Ruvia, worker_destroyed_stop_registration_keeps_started_callback_alive) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(true, false));
-}
-TEST(Ruvia, worker_overwritten_stop_registration_keeps_started_callback_alive) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(false, false));
-}
-TEST(Ruvia, worker_destroyed_stop_registration_preserves_started_callback_failure) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(true, true));
-}
-TEST(Ruvia, worker_overwritten_stop_registration_preserves_started_callback_failure) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_retired_started_stop_registration_keeps_capture(false, true));
-}
-TEST(Ruvia, worker_stop_registration_move_can_stop_attachment) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_stop_registration_move_can_stop_attachment());
-}
-TEST(Ruvia, worker_root_tasks_join_nested_scopes_during_stop) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_root_tasks_join_nested_scopes_during_stop());
-}
-TEST(Ruvia, worker_root_result_moves_are_reentrant_and_preserve_owner) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_root_task_result_moves_outside_lock_and_preserves_reentrant_owner());
-}
-TEST(Ruvia, worker_root_result_owns_heap_storage_past_pool_retirement) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_root_task_result_owns_heap_storage_past_pool_retirement());
-}
-TEST(Ruvia, worker_root_task_delivers_const_result) {
-    using namespace ruvia::test::runtime_worker_tests;
-    EXPECT_TRUE(test_root_task_delivers_const_result());
 }
 
 namespace ruvia::test::runtime_worker_tests {

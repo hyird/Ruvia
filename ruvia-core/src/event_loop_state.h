@@ -1,11 +1,9 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <utility>
 #include <variant>
 #include <vector>
 
@@ -22,152 +20,6 @@ namespace ruvia::detail {
 class external_context_attachment_service;
 class event_loop_stop_listener;
 struct event_loop_state;
-
-// Retirement gate of one loop: root tasks, stop callbacks, and cleanup each
-// hold a pending count; finalize runs once the gate is sealed and drained.
-class event_loop_retirement final {
-public:
-    // At most once. The callable moves in after the slot is reserved and is
-    // claimed here when the gate sealed and drained in between.
-    [[nodiscard]] bool begin_stop(move_only_function<void() noexcept> finalize) noexcept {
-        {
-            const std::lock_guard lock(mutex_);
-            root_admission_closed_ = true;
-            if (sealed_ || finalized_ || finalize_slot_ != finalize_slot_type::empty) {
-                return false;
-            }
-            finalize_slot_ = finalize_slot_type::installing;
-        }
-        // The reservation keeps every other thread off finalize_ until it is
-        // published, so the callable's move runs without the gate mutex.
-        finalize_ = std::move(finalize);
-        bool abandoned = false;
-        bool claimed = false;
-        {
-            const std::lock_guard lock(mutex_);
-            finalize_slot_ = finalize_slot_type::installed;
-            abandoned = finalized_;
-            claimed = !abandoned && claim_finalize_locked();
-        }
-        if (abandoned) {
-            // close_admission() ran while the slot was reserved.
-            finalize_ = nullptr;
-        } else if (claimed) {
-            run_claimed_finalize();
-        }
-        return true;
-    }
-
-    // A stop callback joins the gate only before it is sealed.
-    void begin() noexcept {
-        const std::lock_guard lock(mutex_);
-        if (sealed_ || finalized_) {
-            std::terminate();
-        }
-        ++pending_;
-    }
-
-    [[nodiscard]] bool try_begin_cleanup() noexcept {
-        const std::lock_guard lock(mutex_);
-        if (finalized_) {
-            return false;
-        }
-        ++pending_;
-        return true;
-    }
-
-    [[nodiscard]] bool try_begin_root() noexcept {
-        const std::lock_guard lock(mutex_);
-        if (finalized_ || root_admission_closed_ || sealed_) {
-            return false;
-        }
-        ++pending_;
-        return true;
-    }
-
-    void finish() noexcept {
-        bool claimed = false;
-        {
-            const std::lock_guard lock(mutex_);
-            if (pending_ == 0) {
-                std::terminate();
-            }
-            --pending_;
-            claimed = claim_finalize_locked();
-        }
-        if (claimed) {
-            run_claimed_finalize();
-        }
-    }
-
-    [[nodiscard]] std::size_t pending() const noexcept {
-        const std::lock_guard lock(mutex_);
-        return pending_;
-    }
-
-    void close_admission() noexcept {
-        bool abandoned = false;
-        {
-            const std::lock_guard lock(mutex_);
-            root_admission_closed_ = true;
-            sealed_ = true;
-            // An installing begin_stop() observes finalized_ and drops its own
-            // callable; a claimed one already belongs to its claimer.
-            abandoned = !finalized_ && finalize_slot_ == finalize_slot_type::installed;
-            finalized_ = true;
-        }
-        if (abandoned) {
-            finalize_ = nullptr;
-        }
-    }
-
-    void seal() noexcept {
-        bool claimed = false;
-        {
-            const std::lock_guard lock(mutex_);
-            sealed_ = true;
-            claimed = claim_finalize_locked();
-        }
-        if (claimed) {
-            run_claimed_finalize();
-        }
-    }
-
-private:
-    enum class finalize_slot_type : unsigned char {
-        empty,
-        // Reserved by begin_stop(), which moves the callable in unlocked.
-        installing,
-        installed,
-    };
-
-    // Drain, seal, and a publishing begin_stop() claim finalization under the
-    // gate mutex; a slot still being installed is claimed by its installer.
-    [[nodiscard]] bool claim_finalize_locked() noexcept {
-        if (!sealed_ || pending_ != 0 || finalized_ || finalize_slot_ == finalize_slot_type::installing) {
-            return false;
-        }
-        finalized_ = true;
-        return true;
-    }
-
-    // The claim (or the abandonment) makes the caller the only thread that
-    // touches finalize_, so it is moved and invoked without the gate mutex.
-    void run_claimed_finalize() noexcept {
-        auto finalize = std::move(finalize_);
-        if (finalize) {
-            finalize();
-        }
-    }
-
-    mutable std::mutex mutex_;
-    std::size_t pending_{0};
-    bool root_admission_closed_{false};
-    bool sealed_{false};
-    bool finalized_{false};
-    finalize_slot_type finalize_slot_{finalize_slot_type::empty};
-    move_only_function<void() noexcept> finalize_;
-};
 
 // The single Ruvia attachment claim on a caller-owned io_context.
 class external_context_claim final {
@@ -213,12 +65,15 @@ struct borrowed_runtime final {
 
 using event_loop_blocking_pool = std::variant<blocking_pool*, std::shared_ptr<blocking_pool>>;
 
-// One loop's runtime and retirement. A pool loop owns a worker_runtime; an
-// attached loop owns the same worker stop chain over a caller-owned context;
-// a borrowed loop gates the stop admission of a standalone worker_runtime.
-// Both stop through stop(): it seals the retirement gate on the stopping
-// thread and requests the worker stop chain, whose owner-thread stop control
-// re-enters stop(); the drained gate finalizes the chain on the owner.
+enum class loop_work : unsigned char {
+    root,
+    stop_callback,
+    cleanup,
+};
+
+// Pool, attached and borrowed loops share one retirement gate. Stop closes
+// root admission; the owner's idle notification seals stop callbacks. Cleanup
+// can still join until the sealed gate drains and claims finalization.
 struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     using context_ownership_type = std::variant<worker_runtime, attached_context, borrowed_runtime>;
 
@@ -250,7 +105,8 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
 
     void stop() noexcept;
     void complete_stop_admission() noexcept;
-    void finalize_stop() noexcept;
+    [[nodiscard]] bool try_begin_work(loop_work kind) noexcept;
+    void finish_work() noexcept;
     // Asio service shutdown of an attached context: retires the worker before
     // the context destroys its scheduler.
     void shutdown_external_context() noexcept;
@@ -265,17 +121,27 @@ struct event_loop_state final : std::enable_shared_from_this<event_loop_state> {
     asio::io_context::executor_type executor_;
     worker_dispatcher& dispatcher_;
     const worker_ref& worker_;
-    std::atomic_bool stopping_{false};
     // Bound once before publication to the stable pool owner or weak attachment
     // owner. Root tasks and stop callbacks borrow it through the loop state
     // instead of copying it.
     move_only_function<void(std::exception_ptr) noexcept> failure_sink_;
-    event_loop_retirement retirement_;
 
 private:
-    void schedule_finalize_when_idle() noexcept;
-    void defer_finalize_stop(std::shared_ptr<event_loop_state> self) noexcept;
+    enum class retirement_phase : unsigned char {
+        open,
+        stopping,
+        sealed,
+        closed,
+    };
+    void seal_retirement() noexcept;
+    void defer_finalize_stop() noexcept;
+    void finalize_stop() noexcept;
     void cancel_unstarted_stop_listeners() noexcept;
+
+    // The stop transition and all three kinds of admission serialize here.
+    std::mutex retirement_mutex_;
+    retirement_phase phase_{retirement_phase::open};
+    std::size_t pending_work_{};
 
     std::mutex stop_listeners_mutex_;
     std::vector<std::weak_ptr<event_loop_stop_listener>> stop_listeners_;

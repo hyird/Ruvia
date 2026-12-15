@@ -1,6 +1,6 @@
 #include "ruvia/channel.h"
 
-#include <atomic>
+#include <array>
 #include <chrono>
 #include <coroutine>
 #include <initializer_list>
@@ -18,6 +18,7 @@
 #include <asio/post.hpp>
 #include <gtest/gtest.h>
 
+#include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
@@ -30,121 +31,76 @@
 
 namespace ruvia::test::channel_tests {
 
-struct rejection_move_state final {
-    ruvia::move_only_function<void()> close_;
-    std::binary_semaphore close_requested_{0};
-    std::binary_semaphore close_completed_{0};
-    bool observe_move_{true};
-    bool close_completed_during_move_{false};
-    bool same_thread_close_completed_{false};
-    int destroyed_{0};
-
-    void observe_move() {
-        if (!std::exchange(observe_move_, false)) {
-            return;
-        }
-        close_requested_.release();
-        // If the return-value move holds the channel lock, let it finish after
-        // this bounded wait so the closer can retire and the test can report.
-        close_completed_during_move_ = close_completed_.try_acquire_for(std::chrono::milliseconds(300));
-        if (close_completed_during_move_) {
-            close_();
-            same_thread_close_completed_ = true;
-        }
-    }
-};
-
 struct rejection_payload final {
-    explicit rejection_payload(int value, rejection_move_state* state = nullptr) :
+    explicit rejection_payload(int value, bounded_reentrant_close* move_close = nullptr, move_only_function<void()>* destroy = nullptr) :
         value_(std::make_unique<int>(value)),
-        state_(state) {}
-    rejection_payload(const rejection_payload&) = delete;
-    rejection_payload& operator=(const rejection_payload&) = delete;
+        move_close_(move_close),
+        destroy_(destroy) {}
     rejection_payload(rejection_payload&& other) :
-        state_(other.state_) {
-        if (state_ != nullptr) {
-            state_->observe_move();
+        move_close_(other.move_close_),
+        destroy_(other.destroy_) {
+        if (move_close_) {
+            move_close_->invoke();
         }
         value_ = std::move(other.value_);
     }
     ~rejection_payload() {
-        if (value_ && state_ != nullptr) {
-            ++state_->destroyed_;
-            state_->close_();
+        if (value_ && destroy_) {
+            (*destroy_)();
         }
     }
 
     std::unique_ptr<int> value_;
-    rejection_move_state* state_;
+    bounded_reentrant_close* move_close_;
+    move_only_function<void()>* destroy_;
 };
 
-bool test_rejected_payload_moves_can_close_the_channel() {
-    bool success = true;
+TEST(Ruvia, channel_rejected_payload_moves_can_close_channel) {
     for (const auto expected : {channel_send_status::closed, channel_send_status::full, channel_send_status::worker_stopping}) {
-        asio::io_context io_context;
-        auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        {
-            const auto worker_loop_0 = attachment.loop();
-            auto [sender, receiver] = make_channel<rejection_payload>(worker_loop_0.worker(), {.capacity_ = 1});
-            if (expected == channel_send_status::closed) {
-                sender.close();
-            } else if (expected == channel_send_status::full) {
-                success = sender.send(rejection_payload(11)).accepted() && success;
-            } else {
-                attachment.request_stop();
-            }
-            rejection_move_state state;
-            state.close_ = [&] {
-                sender.close();
-            };
-            std::thread closer([&] {
-                state.close_requested_.acquire();
-                sender.close();
-                state.close_completed_.release();
-            });
-            {
-                auto rejected = sender.send(rejection_payload(42, &state));
-                closer.join();
-                success = rejected == expected && expected == rejected && rejected != channel_send_status::sent && !rejected.accepted() && rejected.rejected() != nullptr && rejected.rejected()->value_ && *rejected.rejected()->value_ == 42 && state.close_completed_during_move_ && state.same_thread_close_completed_ && state.destroyed_ == 0 && success;
-                auto taken = std::move(rejected).take_rejected();
-                success = rejected.rejected() == nullptr && taken.value_ && *taken.value_ == 42 && success;
-            }
-            success = state.destroyed_ == 1 && success;
-            receiver.close();
+        SCOPED_TRACE(static_cast<int>(expected));
+        handoff_worker host;
+        auto [sender, receiver] = make_channel<rejection_payload>(host.loop_.worker(), {.capacity_ = 1});
+        if (expected == channel_send_status::closed) {
+            sender.close();
+        } else if (expected == channel_send_status::full) {
+            ASSERT_TRUE(sender.send(rejection_payload(11)).accepted());
+        } else {
+            host.attachment_.request_stop();
         }
+        int destroyed = 0;
+        bounded_reentrant_close move_close([&sender] {
+            sender.close();
+        });
+        move_only_function<void()> destroy = [&sender, &destroyed] {
+            ++destroyed;
+            sender.close();
+        };
+        {
+            auto rejected = sender.send(rejection_payload(42, &move_close, &destroy));
+            EXPECT_TRUE(move_close.join());
+            EXPECT_EQ(rejected, expected);
+            EXPECT_EQ(expected, rejected);
+            EXPECT_NE(rejected, channel_send_status::sent);
+            EXPECT_FALSE(rejected.accepted());
+            ASSERT_NE(rejected.rejected(), nullptr);
+            ASSERT_TRUE(rejected.rejected()->value_);
+            EXPECT_EQ(*rejected.rejected()->value_, 42);
+            EXPECT_EQ(destroyed, 0);
+            auto taken = std::move(rejected).take_rejected();
+            EXPECT_EQ(rejected.rejected(), nullptr);
+            ASSERT_TRUE(taken.value_);
+            EXPECT_EQ(*taken.value_, 42);
+        }
+        EXPECT_EQ(destroyed, 1);
+        receiver.close();
     }
-    return success;
 }
 
-class throwing_move final {
-public:
-    explicit throwing_move(int value) noexcept :
-        value_(value) {}
-
-    throwing_move(const throwing_move&) = delete;
-    throwing_move& operator=(const throwing_move&) = delete;
-    // This fixture intentionally models a move that can throw.
-    throwing_move(throwing_move&& other) noexcept(false) {
-        if (throw_on_move_.load(std::memory_order_relaxed)) {
-            throw std::runtime_error("requested move failure");
-        }
-        value_ = std::exchange(other.value_, 0);
-    }
-
-    [[nodiscard]] int value() const noexcept {
-        return value_;
-    }
-
-    static inline std::atomic_bool throw_on_move_{false};
-
-private:
-    int value_{0};
-};
-
-ruvia::task<void> receive_last(ruvia::channel_receiver<int>& receiver, bool& success) {
+task<void> receive_last(channel_receiver<int>& receiver) {
     const auto value = co_await receiver.receive();
     const auto closed = co_await receiver.receive();
-    success = value.has_value() && value.value() == 3 && closed.status() == ruvia::wait_status::closed;
+    EXPECT_EQ(value.has_value() ? value.value() : -1, 3);
+    EXPECT_EQ(closed.status(), wait_status::closed);
 }
 
 ruvia::task<void> receive_one(ruvia::channel_receiver<int>& receiver, int& value) {
@@ -154,82 +110,65 @@ ruvia::task<void> receive_one(ruvia::channel_receiver<int>& receiver, int& value
     }
 }
 
-ruvia::task<void> receive_queued_then_stopping(ruvia::event_loop_attachment& attachment, ruvia::channel_receiver<int>& receiver, bool& success) {
+task<void> receive_queued_then_stopping(event_loop_attachment& attachment, channel_receiver<int>& receiver) {
     const auto value = co_await receiver.receive();
     asio::post(ruvia::asio_executor(attachment.loop()), [&attachment] {
         attachment.request_stop();
     });
     const auto stopping = co_await receiver.receive();
-    success = value.has_value() && value.value() == 9 && stopping.status() == ruvia::wait_status::worker_stopping;
+    EXPECT_EQ(value.has_value() ? value.value() : -1, 9);
+    EXPECT_EQ(stopping.status(), wait_status::worker_stopping);
 }
 
-ruvia::task<void> receive_throwing_move(ruvia::channel_receiver<throwing_move>& receiver, bool& success) {
-    const auto result_value = co_await receiver.receive({.timeout_ = std::chrono::seconds(1)});
-    success = result_value.has_value() && result_value.value().value() == 6;
+task<void> receive_throwing_move(channel_receiver<throwing_move>& receiver) {
+    const auto result = co_await receiver.receive({.timeout_ = std::chrono::seconds(1)});
+    EXPECT_EQ(result.has_value() ? result.value().value_ : -1, 6);
 }
 
 // A receive whose move out of the dequeued slot fails must still release the
 // slot: the failed value is lost, later values and closure are unaffected.
-ruvia::task<void> receive_after_move_failure(ruvia::channel_sender<throwing_move> sender, ruvia::channel_receiver<throwing_move>& receiver, bool& success) {
-    bool move_failed = false;
-    throwing_move::throw_on_move_.store(true, std::memory_order_relaxed);
-    try {
-        static_cast<void>(co_await receiver.receive());
-    } catch (const std::runtime_error&) {
-        move_failed = true;
-    }
-    throwing_move::throw_on_move_.store(false, std::memory_order_relaxed);
+task<void> receive_after_move_failure(channel_sender<throwing_move> sender, channel_receiver<throwing_move>& receiver, bool& fail) {
+    fail = true;
+    EXPECT_THROW(static_cast<void>(co_await receiver.receive()), std::runtime_error);
+    fail = false;
     const auto next = co_await receiver.receive();
     sender.close();
     const auto closed = co_await receiver.receive();
-    success = move_failed && next.has_value() && next.value().value() == 2 && closed.status() == ruvia::wait_status::closed;
+    EXPECT_EQ(next.has_value() ? next.value().value_ : -1, 2);
+    EXPECT_EQ(closed.status(), wait_status::closed);
 }
 
-ruvia::task<void> receive_after_late_cancellation(ruvia::channel_receiver<int>& receiver, ruvia::stop_token stop_token_value, ruvia::stop_token next_stop_token, bool& success) {
-    const auto first = co_await receiver.receive({.stop_token_ = std::move(stop_token_value)});
-    const auto second = co_await receiver.receive({.stop_token_ = std::move(next_stop_token)});
-    success = first.has_value() && first.value() == 1 && second.has_value() && second.value() == 2;
+task<void> receive_after_late_cancellation(channel_receiver<int>& receiver, stop_token first_token, stop_token next_token) {
+    const auto first = co_await receiver.receive({.stop_token_ = std::move(first_token)});
+    const auto second = co_await receiver.receive({.stop_token_ = std::move(next_token)});
+    EXPECT_EQ(first.has_value() ? first.value() : -1, 1);
+    EXPECT_EQ(second.has_value() ? second.value() : -1, 2);
 }
 
-ruvia::task<void> receive_until_closed(ruvia::channel_receiver<int>& receiver, bool& success) {
-    const auto result_value = co_await receiver.receive({.timeout_ = std::chrono::seconds(1)});
-    success = result_value.status() == ruvia::wait_status::closed;
+task<void> record_receive(channel_receiver<int>& receiver, operation_options options, std::optional<wait_status>& status) {
+    status = (co_await receiver.receive(std::move(options))).status();
 }
 
-ruvia::channel_receiver<int>::receive_operation make_cold_receive_after_receiver_close(ruvia::worker_ref worker_value, bool timed, bool buffered = false) {
-    auto [sender, receiver] = ruvia::make_channel<int>(std::move(worker_value), {.capacity_ = 1});
+channel_receiver<int>::receive_operation cold_receive(const worker_ref& worker, bool buffered, operation_options options = {}) {
+    auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
     if (buffered && !sender.send(42).accepted()) {
         throw std::logic_error("could not queue the cold receive input");
     }
-    if (timed) {
-        return receiver.receive({.timeout_ = std::chrono::seconds(1)});
-    }
-    return receiver.receive();
+    return receiver.receive(std::move(options));
 }
 
-ruvia::task<void> verify_cold_receive_operations(ruvia::channel_receiver<int>::receive_operation receive, ruvia::channel_receiver<int>::receive_operation timed_receive, bool& success) {
-    const auto cold_closed = co_await std::move(receive);
-    const auto timed_cold_closed = co_await std::move(timed_receive);
-    success = cold_closed.status() == ruvia::wait_status::closed && timed_cold_closed.status() == ruvia::wait_status::closed;
-}
-
-ruvia::task<void> verify_channel_side_closure(ruvia::worker_ref worker_value, bool& success) {
-    auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-    if (!sender.send(42).accepted()) {
-        co_return;
-    }
+task<void> verify_channel_side_closure(worker_ref worker_value) {
+    auto [sender, receiver] = make_channel<int>(worker_value, {.capacity_ = 1});
+    EXPECT_TRUE(sender.send(42).accepted());
     auto cold_receive = receiver.receive();
     sender.close();
     const auto buffered = co_await std::move(cold_receive);
     const auto drained = co_await receiver.receive();
-    if (!buffered.has_value() || buffered.value() != 42 || drained.status() != ruvia::wait_status::closed) {
-        co_return;
-    }
+    EXPECT_EQ(buffered.has_value() ? buffered.value() : -1, 42);
+    EXPECT_EQ(drained.status(), wait_status::closed);
 
-    auto [retired_sender, retired_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-    if (!retired_sender.send(7).accepted()) {
-        co_return;
-    }
+    auto [retired_sender, retired_receiver] = make_channel<int>(worker_value, {.capacity_ = 1});
+    EXPECT_TRUE(retired_sender.send(7).accepted());
     auto receive = retired_receiver.receive();
     auto timed_receive = retired_receiver.receive({.timeout_ = std::chrono::seconds(1)});
     retired_sender.close();
@@ -237,22 +176,24 @@ ruvia::task<void> verify_channel_side_closure(ruvia::worker_ref worker_value, bo
     retired_receiver.close();
     const auto closed = co_await std::move(receive);
     const auto timed_closed = co_await std::move(timed_receive);
-    success = closed.status() == ruvia::wait_status::closed && timed_closed.status() == ruvia::wait_status::closed && retired_sender.send(8).status() == ruvia::channel_send_status::closed;
+    EXPECT_EQ(closed.status(), wait_status::closed);
+    EXPECT_EQ(timed_closed.status(), wait_status::closed);
+    EXPECT_EQ(retired_sender.send(8).status(), channel_send_status::closed);
 }
 
-ruvia::task<void> verify_receiver_retirement_after_worker_stop(ruvia::event_loop_attachment& attachment, bool& success) {
-    const auto worker_loop_1 = attachment.loop();
-    auto [sender, receiver] = ruvia::make_channel<int>(worker_loop_1.worker(), {.capacity_ = 1});
-    if (!sender.send(9).accepted()) {
-        co_return;
-    }
+task<void> verify_receiver_retirement_after_worker_stop(event_loop_attachment& attachment) {
+    const auto loop = attachment.loop();
+    auto [sender, receiver] = make_channel<int>(loop.worker(), {.capacity_ = 1});
+    EXPECT_TRUE(sender.send(9).accepted());
     auto receive = receiver.receive();
     auto timed_receive = receiver.receive({.timeout_ = std::chrono::seconds(1)});
     receiver.close();
     attachment.request_stop();
     const auto stopping = co_await std::move(receive);
     const auto timed_stopping = co_await std::move(timed_receive);
-    success = stopping.status() == ruvia::wait_status::worker_stopping && timed_stopping.status() == ruvia::wait_status::worker_stopping && sender.send(10).status() == ruvia::channel_send_status::worker_stopping;
+    EXPECT_EQ(stopping.status(), wait_status::worker_stopping);
+    EXPECT_EQ(timed_stopping.status(), wait_status::worker_stopping);
+    EXPECT_EQ(sender.send(10).status(), channel_send_status::worker_stopping);
 }
 
 struct buffered_payload final {
@@ -274,44 +215,37 @@ struct buffered_payload final {
     int* destructions_;
 };
 
-ruvia::task<void> verify_retired_payload_receive(ruvia::channel_receiver<buffered_payload>::receive_operation receive, bool& success) {
-    const auto result_value = co_await std::move(receive);
-    success = result_value.status() == ruvia::wait_status::closed && !result_value.has_value();
+task<void> verify_retired_payload_receive(channel_receiver<buffered_payload>::receive_operation receive) {
+    const auto result = co_await std::move(receive);
+    EXPECT_EQ(result.status(), wait_status::closed);
+    EXPECT_FALSE(result.has_value());
 }
 
-bool test_retired_receiver_storage_is_released() {
-    enum class cold_operation_retirement : std::uint8_t { absent,
+TEST(Ruvia, channel_retired_receiver_storage_is_released) {
+    enum class retirement { absent,
         discarded,
         completed };
-    bool success = true;
-    for (const auto retirement : {cold_operation_retirement::absent, cold_operation_retirement::discarded, cold_operation_retirement::completed}) {
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
+    for (const auto mode : {retirement::absent, retirement::discarded, retirement::completed}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        handoff_worker host;
         int destructions = 0;
-        std::optional<ruvia::channel_receiver<buffered_payload>::receive_operation> cold_receive;
+        std::optional<channel_receiver<buffered_payload>::receive_operation> cold;
         {
-            const auto worker_loop_2 = attachment.loop();
-            auto [sender, receiver] = ruvia::make_channel<buffered_payload>(worker_loop_2.worker(), {.capacity_ = 1});
-            success = sender.send(buffered_payload(destructions)).accepted() && success;
-            if (retirement != cold_operation_retirement::absent) {
-                cold_receive.emplace(receiver.receive());
+            auto [sender, receiver] = make_channel<buffered_payload>(host.loop_.worker(), {.capacity_ = 1});
+            ASSERT_TRUE(sender.send(buffered_payload(destructions)).accepted());
+            if (mode != retirement::absent) {
+                cold.emplace(receiver.receive());
             }
             receiver.close();
-            // Retirement destroys the buffered value while the sender still
-            // holds the shared state.
-            success = destructions == 1 && success;
+            // Retirement destroys the buffered value while the sender still holds the state.
+            EXPECT_EQ(destructions, 1);
         }
-        if (cold_receive) {
-            if (retirement == cold_operation_retirement::completed) {
-                bool closed = false;
-                ruvia::test::run_worker_tasks(attachment, verify_retired_payload_receive(std::move(*cold_receive), closed));
-                success = closed && success;
-            }
-            cold_receive.reset();
+        if (mode == retirement::completed) {
+            run_worker_tasks(host.attachment_, verify_retired_payload_receive(std::move(*cold)));
         }
-        success = destructions == 1 && success;
+        cold.reset();
+        EXPECT_EQ(destructions, 1);
     }
-    return success;
 }
 
 struct teardown_payload;
@@ -361,34 +295,32 @@ struct teardown_payload final {
 // Receiver retirement destroys buffered payloads whose destructors reenter the
 // channel: closing the sender must not deadlock on the queue lock, and dropping
 // every endpoint must not free the state while the drain is still running.
-bool test_retired_payload_destructors_can_tear_down_the_channel() {
-    bool success = true;
-    for (const bool release_endpoints : {false, true}) {
-        asio::io_context io_context;
-        auto attachment = event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        {
-            teardown_endpoints endpoints;
-            endpoints.release_endpoints_ = release_endpoints;
-            const auto worker_loop_3 = attachment.loop();
-            auto [sender, receiver] = make_channel<teardown_payload>(worker_loop_3.worker(), {.capacity_ = 2});
-            endpoints.sender_ = std::make_unique<channel_sender<teardown_payload>>(std::move(sender));
-            endpoints.receiver_ = std::make_unique<channel_receiver<teardown_payload>>(std::move(receiver));
-            success = endpoints.sender_->send(teardown_payload(endpoints)).accepted() && endpoints.sender_->send(teardown_payload(endpoints)).accepted() && success;
-            endpoints.armed_ = true;
-            endpoints.receiver_->close();
-            success = endpoints.armed_destructions_ == 2 && !endpoints.nested_destruction_ && success;
-            endpoints.armed_ = false;
-            if (release_endpoints) {
-                success = !endpoints.sender_ && !endpoints.receiver_ && success;
-            } else {
-                success = endpoints.sender_->send(teardown_payload(endpoints)).status() == channel_send_status::closed && success;
-            }
+TEST(Ruvia, channel_retired_payload_destructors_can_tear_down_channel) {
+    for (const bool release : {false, true}) {
+        SCOPED_TRACE(release);
+        handoff_worker host;
+        teardown_endpoints endpoints;
+        endpoints.release_endpoints_ = release;
+        auto [sender, receiver] = make_channel<teardown_payload>(host.loop_.worker(), {.capacity_ = 2});
+        endpoints.sender_ = std::make_unique<channel_sender<teardown_payload>>(std::move(sender));
+        endpoints.receiver_ = std::make_unique<channel_receiver<teardown_payload>>(std::move(receiver));
+        ASSERT_TRUE(endpoints.sender_->send(teardown_payload(endpoints)).accepted());
+        ASSERT_TRUE(endpoints.sender_->send(teardown_payload(endpoints)).accepted());
+        endpoints.armed_ = true;
+        endpoints.receiver_->close();
+        EXPECT_EQ(endpoints.armed_destructions_, 2);
+        EXPECT_FALSE(endpoints.nested_destruction_);
+        endpoints.armed_ = false;
+        if (release) {
+            EXPECT_FALSE(endpoints.sender_);
+            EXPECT_FALSE(endpoints.receiver_);
+        } else {
+            EXPECT_EQ(endpoints.sender_->send(teardown_payload(endpoints)).status(), channel_send_status::closed);
         }
     }
-    return success;
 }
 
-ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
+task<void> exercise(worker_ref worker_value) {
     {
         ruvia::stop_source source;
         auto [cancel_sender, cancel_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
@@ -402,13 +334,13 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
         }));
         const auto cancelled = co_await cancel_receiver.receive({.timeout_ = std::chrono::seconds(1), .stop_token_ = source.token()});
         stopper.join();
-        if (cancelled.status() != ruvia::wait_status::cancelled || !cancel_sender.send(5).accepted()) {
+        EXPECT_EQ(cancelled.status(), wait_status::cancelled);
+        if (!cancel_sender.send(5).accepted()) {
+            ADD_FAILURE() << "send after cancellation failed";
             co_return;
         }
         const auto recovered = co_await cancel_receiver.receive();
-        if (!recovered.has_value() || recovered.value() != 5) {
-            co_return;
-        }
+        EXPECT_EQ(recovered.has_value() ? recovered.value() : -1, 5);
     }
 
     {
@@ -416,19 +348,17 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
         source.request_stop();
         auto [cancel_sender, cancel_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
         const auto cancelled = co_await cancel_receiver.receive({.stop_token_ = source.token()});
-        if (cancelled.status() != ruvia::wait_status::cancelled) {
-            co_return;
-        }
+        EXPECT_EQ(cancelled.status(), wait_status::cancelled);
     }
 
     {
         ruvia::stop_source source;
         ruvia::stop_source next_source;
         auto [late_sender, late_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-        bool generation_safe = false;
-        ruvia::task_scope scope(worker_value);
-        scope.spawn(receive_after_late_cancellation(late_receiver, source.token(), next_source.token(), generation_safe));
+        task_scope scope(worker_value);
+        scope.spawn(receive_after_late_cancellation(late_receiver, source.token(), next_source.token()));
         if (!late_sender.send(1).accepted()) {
+            ADD_FAILURE() << "first send failed";
             late_receiver.close();
             co_await scope.join();
             co_return;
@@ -440,9 +370,6 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
             }
         }));
         co_await scope.join();
-        if (!generation_safe) {
-            co_return;
-        }
     }
 
     {
@@ -456,125 +383,75 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
         sender.close();
         co_await scope.join();
         const auto buffered = co_await receiver.receive();
-        if (!first_sent || !second_sent || full.status() != ruvia::channel_send_status::full || delivered != 1 || !buffered.has_value() || buffered.value() != 2) {
-            co_return;
-        }
+        EXPECT_TRUE(first_sent);
+        EXPECT_TRUE(second_sent);
+        EXPECT_EQ(full.status(), channel_send_status::full);
+        EXPECT_EQ(delivered, 1);
+        EXPECT_EQ(buffered.has_value() ? buffered.value() : -1, 2);
     }
 
     {
         ruvia::stop_source source;
         auto [same_stack_sender, same_stack_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-        bool first_cancelled = false;
-        ruvia::task_scope scope(worker_value);
-        scope.spawn([](ruvia::channel_receiver<int>& rx, ruvia::stop_token token, bool& cancelled) -> ruvia::task<void> {
-            const auto outcome = co_await rx.receive({.stop_token_ = std::move(token)});
-            cancelled = outcome.status() == ruvia::wait_status::cancelled;
-        }(same_stack_receiver, source.token(), first_cancelled));
+        std::optional<wait_status> status;
+        task_scope scope(worker_value);
+        scope.spawn(record_receive(same_stack_receiver, {.stop_token_ = source.token()}, status));
         source.request_stop();
         if (!same_stack_sender.send(77).accepted()) {
+            ADD_FAILURE() << "same-stack send failed";
             same_stack_receiver.close();
             co_await scope.join();
             co_return;
         }
         co_await scope.join();
         const auto queued = co_await same_stack_receiver.receive();
-        if (!first_cancelled || !queued.has_value() || queued.value() != 77) {
-            co_return;
-        }
+        EXPECT_EQ(status, wait_status::cancelled);
+        EXPECT_EQ(queued.has_value() ? queued.value() : -1, 77);
     }
     {
         auto [close_sender, close_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-        bool first_closed = false;
-        bool second_closed = false;
-        ruvia::task_scope scope(worker_value);
-        scope.spawn(receive_until_closed(close_receiver, first_closed));
-        scope.spawn(receive_until_closed(close_receiver, second_closed));
+        std::array<std::optional<wait_status>, 2> statuses;
+        task_scope scope(worker_value);
+        for (auto& status : statuses) {
+            scope.spawn(record_receive(close_receiver, {.timeout_ = std::chrono::seconds(1)}, status));
+        }
         close_receiver.close();
         co_await scope.join();
-        if (!first_closed || !second_closed || close_sender.send(7).status() != ruvia::channel_send_status::closed) {
-            co_return;
-        }
+        EXPECT_EQ(statuses[0], wait_status::closed);
+        EXPECT_EQ(statuses[1], wait_status::closed);
+        EXPECT_EQ(close_sender.send(7).status(), channel_send_status::closed);
     }
 
-    auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 2});
+    auto [sender, receiver] = make_channel<int>(worker_value, {.capacity_ = 2});
     auto active_receiver = std::move(receiver);
     const auto send1 = sender.send(1);
     const auto send2 = sender.send(2);
     const auto send3 = sender.send(99);
-    if (!send1.accepted() || !send2.accepted() || send3.status() != ruvia::channel_send_status::full || send3.rejected() == nullptr || *send3.rejected() != 99) {
+    EXPECT_EQ(send3.status(), channel_send_status::full);
+    EXPECT_EQ(send3.rejected() ? *send3.rejected() : -1, 99);
+    if (!send1.accepted() || !send2.accepted()) {
+        ADD_FAILURE() << "failed to fill both slots";
         co_return;
     }
 
     const auto first = co_await active_receiver.receive();
     const auto second = co_await active_receiver.receive();
-    if (!first.has_value() || first.value() != 1 || !second.has_value() || second.value() != 2) {
-        co_return;
-    }
-    const auto timeout = co_await active_receiver.receive({.timeout_ = std::chrono::milliseconds(1)});
-    if (timeout.status() != ruvia::wait_status::timed_out) {
-        co_return;
-    }
-    const auto passed_deadline = co_await active_receiver.receive({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})});
-    const auto deadline = co_await active_receiver.receive({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::milliseconds(1))});
-    if (passed_deadline.status() != ruvia::wait_status::timed_out || deadline.status() != ruvia::wait_status::timed_out) {
-        co_return;
-    }
-    try {
-        static_cast<void>(active_receiver.receive({.timeout_ = std::chrono::milliseconds(-1)}));
-        co_return;
-    } catch (const std::invalid_argument&) {
-    }
+    EXPECT_EQ(first.has_value() ? first.value() : -1, 1);
+    EXPECT_EQ(second.has_value() ? second.value() : -1, 2);
+    EXPECT_EQ((co_await active_receiver.receive({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
+    EXPECT_EQ((co_await active_receiver.receive({.timeout_ = operation_timeout(std::chrono::steady_clock::time_point{})})).status(), wait_status::timed_out);
+    EXPECT_EQ((co_await active_receiver.receive({.timeout_ = operation_timeout(std::chrono::steady_clock::now() + std::chrono::milliseconds(1))})).status(), wait_status::timed_out);
+    EXPECT_THROW(static_cast<void>(active_receiver.receive({.timeout_ = std::chrono::milliseconds(-1)})), std::invalid_argument);
 
-    ruvia::task_scope scope(worker_value);
-    scope.spawn(receive_last(active_receiver, success));
-    const bool sent = sender.send(3).accepted();
+    task_scope scope(worker_value);
+    scope.spawn(receive_last(active_receiver));
+    EXPECT_TRUE(sender.send(3).accepted());
     sender.close();
     co_await scope.join();
-    success = success && sent;
     const auto closed_send = sender.send(4);
-    if (closed_send.status() != ruvia::channel_send_status::closed || closed_send.rejected() == nullptr || *closed_send.rejected() != 4) {
-        success = false;
-    }
+    EXPECT_EQ(closed_send.status(), channel_send_status::closed);
+    EXPECT_EQ(closed_send.rejected() ? *closed_send.rejected() : -1, 4);
 }
-
-class bounded_reentrant_close final {
-public:
-    explicit bounded_reentrant_close(ruvia::move_only_function<void()> close) :
-        close_(std::move(close)),
-        closer_([this] {
-            requested_.acquire();
-            close_();
-            completed_.release();
-        }) {}
-
-    ~bounded_reentrant_close() {
-        if (!requested_callback_) {
-            requested_.release();
-        }
-        closer_.join();
-    }
-
-    void invoke() {
-        requested_callback_ = true;
-        requested_.release();
-        completed_during_callback_ = completed_.try_acquire_for(std::chrono::milliseconds(300));
-        if (completed_during_callback_) {
-            close_();
-        }
-    }
-
-    [[nodiscard]] bool completed_during_callback() const noexcept {
-        return completed_during_callback_;
-    }
-
-private:
-    ruvia::move_only_function<void()> close_;
-    std::binary_semaphore requested_{0};
-    std::binary_semaphore completed_{0};
-    bool requested_callback_{false};
-    bool completed_during_callback_{false};
-    std::thread closer_;
-};
 
 struct reentrant_payload final {
     int value_;
@@ -605,68 +482,67 @@ struct reentrant_payload final {
     }
 };
 
-ruvia::task<void> verify_reentrant_receive(ruvia::channel_receiver<reentrant_payload>& receiver, bool& success) {
+task<void> verify_reentrant_receive(channel_receiver<reentrant_payload>& receiver) {
     const auto first = co_await receiver.receive();
     const auto second = co_await receiver.receive();
     const auto closed = co_await receiver.receive();
-    success = first.has_value() && first.value().value_ == 1 && second.has_value() && second.value().value_ == 2 && closed.status() == ruvia::wait_status::closed;
+    EXPECT_EQ(first.has_value() ? first.value().value_ : -1, 1);
+    EXPECT_EQ(second.has_value() ? second.value().value_ : -1, 2);
+    EXPECT_EQ(closed.status(), wait_status::closed);
 }
 
-bool test_reentrant_payload_moves_and_destruction() {
-    asio::io_context io;
-    auto attachment = ruvia::event_loop_attachment(io, {.queue_capacity_ = 8});
-    bool success = true;
+TEST(Ruvia, channel_reentrant_payload_moves_and_destruction) {
+    handoff_worker host;
     {
-        const auto worker_loop_4 = attachment.loop();
-        auto [sender, receiver] = ruvia::make_channel<reentrant_payload>(worker_loop_4.worker(), {.capacity_ = 1});
-        bounded_reentrant_close move_close([&] {
+        auto [sender, receiver] = make_channel<reentrant_payload>(host.loop_.worker(), {.capacity_ = 1});
+        bounded_reentrant_close move_close([&sender] {
             sender.close();
         });
-        ruvia::move_only_function<void()> on_move = [&] {
+        move_only_function<void()> on_move = [&move_close] {
             move_close.invoke();
         };
-        ruvia::move_only_function<void()> on_destroy;
+        move_only_function<void()> on_destroy;
         const auto result = sender.send(reentrant_payload(42, on_move, on_destroy));
-        success = result.status() == ruvia::channel_send_status::closed && result.rejected() != nullptr && result.rejected()->value_ == 42 && move_close.completed_during_callback();
+        EXPECT_EQ(result.status(), channel_send_status::closed);
+        EXPECT_EQ(result.rejected() ? result.rejected()->value_ : -1, 42);
+        EXPECT_TRUE(move_close.join());
         receiver.close();
     }
     {
-        const auto worker_loop_5 = attachment.loop();
-        auto [sender, receiver] = ruvia::make_channel<reentrant_payload>(worker_loop_5.worker(), {.capacity_ = 2});
-        bounded_reentrant_close move_close([&] {
+        auto [sender, receiver] = make_channel<reentrant_payload>(host.loop_.worker(), {.capacity_ = 2});
+        const auto close = [&sender] {
             sender.close();
-        });
-        bounded_reentrant_close destroy_close([&] {
-            sender.close();
-        });
-        ruvia::move_only_function<void()> on_move;
-        ruvia::move_only_function<void()> on_destroy;
-        success = sender.send(reentrant_payload(1, on_move, on_destroy)).accepted() && success;
-        success = sender.send(reentrant_payload(2, on_move, on_destroy)).accepted() && success;
-        on_move = [&] {
+        };
+        bounded_reentrant_close move_close(close);
+        bounded_reentrant_close destroy_close(close);
+        move_only_function<void()> on_move;
+        move_only_function<void()> on_destroy;
+        EXPECT_TRUE(sender.send(reentrant_payload(1, on_move, on_destroy)).accepted());
+        EXPECT_TRUE(sender.send(reentrant_payload(2, on_move, on_destroy)).accepted());
+        on_move = [&move_close] {
             move_close.invoke();
         };
-        on_destroy = [&] {
+        on_destroy = [&destroy_close] {
             destroy_close.invoke();
         };
-        bool received = false;
-        ruvia::test::run_worker_tasks(attachment, verify_reentrant_receive(receiver, received));
-        success = received && !on_move && !on_destroy && move_close.completed_during_callback() && destroy_close.completed_during_callback() && success;
+        run_worker_tasks(host.attachment_, verify_reentrant_receive(receiver));
+        EXPECT_FALSE(on_move);
+        EXPECT_FALSE(on_destroy);
+        EXPECT_TRUE(move_close.join());
+        EXPECT_TRUE(destroy_close.join());
     }
-    return success;
 }
 
-ruvia::task<void> verify_commit_order(ruvia::channel_receiver<reentrant_payload>& receiver, bool& success) {
+task<void> verify_commit_order(channel_receiver<reentrant_payload>& receiver) {
     const auto first = co_await receiver.receive();
     const auto second = co_await receiver.receive();
-    success = first.has_value() && first.value().value_ == 2 && second.has_value() && second.value().value_ == 1;
+    EXPECT_EQ(first.has_value() ? first.value().value_ : -1, 2);
+    EXPECT_EQ(second.has_value() ? second.value().value_ : -1, 1);
 }
 
-bool test_send_reservation_does_not_block_other_producers() {
-    asio::io_context io;
-    auto attachment = ruvia::event_loop_attachment(io, {.queue_capacity_ = 8});
-    const auto worker_loop_6 = attachment.loop();
-    auto [sender, receiver] = ruvia::make_channel<reentrant_payload>(worker_loop_6.worker(), {.capacity_ = 2});
+TEST(Ruvia, channel_send_reservation_does_not_block_other_producers) {
+    handoff_worker host;
+    auto [sender, receiver] = make_channel<reentrant_payload>(host.loop_.worker(), {.capacity_ = 2});
     std::binary_semaphore entered{0};
     std::binary_semaphore proceed{0};
     std::binary_semaphore second_completed{0};
@@ -691,37 +567,34 @@ bool test_send_reservation_does_not_block_other_producers() {
     producer.join();
     second_producer.join();
     sender.close();
-    bool ordered = false;
-    ruvia::test::run_worker_tasks(attachment, verify_commit_order(receiver, ordered));
+    run_worker_tasks(host.attachment_, verify_commit_order(receiver));
     receiver.close();
-    return first_sent && second_sent && concurrent && ordered;
+    EXPECT_TRUE(first_sent);
+    EXPECT_TRUE(second_sent);
+    EXPECT_TRUE(concurrent);
 }
 
-ruvia::task<void> verify_send_wait_admission(ruvia::worker_ref worker_value, bool& success) {
-    auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-    if (!(co_await sender.send_wait(1)).accepted() || sender.send(9).status() != ruvia::channel_send_status::full) {
-        co_return;
-    }
+task<void> verify_send_wait_admission(worker_ref worker) {
+    auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
+    EXPECT_TRUE((co_await sender.send_wait(1)).accepted());
+    EXPECT_EQ(sender.send(9).status(), channel_send_status::full);
+
     // Waiting senders take released slots in FIFO order.
-    auto second = ruvia::channel_send_status::full;
-    auto third = ruvia::channel_send_status::full;
-    ruvia::task_scope scope(worker_value);
-    scope.spawn([](ruvia::channel_sender<int> s, ruvia::channel_send_status& out) -> ruvia::task<void> {
-        out = (co_await s.send_wait(2)).status();
-    }(sender, second));
-    scope.spawn([](ruvia::channel_sender<int> s, ruvia::channel_send_status& out) -> ruvia::task<void> {
-        out = (co_await s.send_wait(3)).status();
-    }(sender, third));
-    int values[3]{};
-    for (auto& value : values) {
-        auto received = co_await receiver.receive({.timeout_ = std::chrono::seconds(30)});
-        if (!received.has_value()) {
-            co_return;
-        }
-        value = received.value();
+    std::array<std::optional<channel_send_status>, 2> statuses;
+    task_scope scope(worker);
+    int value = 2;
+    for (auto& status : statuses) {
+        scope.spawn([](channel_sender<int> tx, int item, std::optional<channel_send_status>& out) -> task<void> {
+            out = (co_await tx.send_wait(std::move(item))).status();
+        }(sender, value++, status));
+    }
+    for (const int expected : {1, 2, 3}) {
+        const auto received = co_await receiver.receive({.timeout_ = std::chrono::seconds(30)});
+        EXPECT_EQ(received.has_value() ? received.value() : -1, expected);
     }
     co_await scope.join();
-    success = values[0] == 1 && values[1] == 2 && values[2] == 3 && second == ruvia::channel_send_status::sent && third == ruvia::channel_send_status::sent;
+    EXPECT_EQ(statuses[0], channel_send_status::sent);
+    EXPECT_EQ(statuses[1], channel_send_status::sent);
 }
 
 ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_ref worker_value) {
@@ -1081,11 +954,12 @@ ruvia::task<void> verify_channel_waits_expire_before_close(ruvia::worker_ref wor
 }
 
 ruvia::task<void> verify_send_wait_survives_payload_move_failure(ruvia::worker_ref worker_value) {
-    auto [sender, receiver] = ruvia::make_channel<throwing_move>(worker_value, {.capacity_ = 1});
-    auto operation = sender.send_wait(throwing_move(42));
-    throwing_move::throw_on_move_.store(true, std::memory_order_relaxed);
+    bool fail = false;
+    auto [sender, receiver] = make_channel<throwing_move>(worker_value, {.capacity_ = 1});
+    auto operation = sender.send_wait(throwing_move(42, fail));
+    fail = true;
     EXPECT_THROW(static_cast<void>(decltype(operation)(std::move(operation))), std::runtime_error);
-    throwing_move::throw_on_move_.store(false, std::memory_order_relaxed);
+    fail = false;
 
     auto transferred = std::move(operation);
     EXPECT_THROW(static_cast<void>(operation.await_ready()), std::logic_error);
@@ -1093,34 +967,28 @@ ruvia::task<void> verify_send_wait_survives_payload_move_failure(ruvia::worker_r
     EXPECT_EQ(sent.status(), ruvia::channel_send_status::sent);
     if (sent.accepted()) {
         const auto received = co_await receiver.receive({.timeout_ = std::chrono::seconds(1)});
-        EXPECT_TRUE(received.has_value());
-        if (received.has_value()) {
-            EXPECT_EQ(received.value().value(), 42);
-        }
+        EXPECT_EQ(received.has_value() ? received.value().value_ : -1, 42);
     }
 }
 
-ruvia::task<void> verify_send_wait_returns_undelivered_values(ruvia::worker_ref worker_value, bool& success) {
+task<void> verify_send_wait_returns_undelivered_values(worker_ref worker_value) {
     using value_type = std::unique_ptr<int>;
-    using ruvia::channel_send_status;
-    const auto returned = [](ruvia::channel_send_result<value_type>& result, channel_send_status status, int expected) {
-        if (result.status() != status || result.rejected() == nullptr) {
-            return false;
-        }
+    const auto returned = [](channel_send_result<value_type>& result, channel_send_status status, int expected) {
+        SCOPED_TRACE(expected);
+        EXPECT_EQ(result.status(), status);
+        ASSERT_NE(result.rejected(), nullptr);
         const auto value = std::move(result).take_rejected();
-        return value != nullptr && *value == expected;
+        ASSERT_NE(value, nullptr);
+        EXPECT_EQ(*value, expected);
     };
     auto [sender, receiver] = ruvia::make_channel<value_type>(worker_value, {.capacity_ = 1});
     ruvia::stop_source stopped;
     stopped.request_stop();
     auto cancelled_empty = co_await sender.send_wait(std::make_unique<int>(7), {.stop_token_ = stopped.token()});
     auto expired_empty = co_await sender.send_wait(std::make_unique<int>(8), {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})});
-    if (!returned(cancelled_empty, channel_send_status::cancelled, 7) || !returned(expired_empty, channel_send_status::timed_out, 8)) {
-        co_return;
-    }
-    if (!sender.send(std::make_unique<int>(0)).accepted()) {
-        co_return;
-    }
+    returned(cancelled_empty, channel_send_status::cancelled, 7);
+    returned(expired_empty, channel_send_status::timed_out, 8);
+    EXPECT_TRUE(sender.send(std::make_unique<int>(0)).accepted());
     auto timed = co_await sender.send_wait(std::make_unique<int>(1), {.timeout_ = std::chrono::milliseconds(5)});
     auto passed = co_await sender.send_wait(std::make_unique<int>(2), {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})});
     auto already_cancelled = co_await sender.send_wait(std::make_unique<int>(3), {.stop_token_ = stopped.token()});
@@ -1137,123 +1005,96 @@ ruvia::task<void> verify_send_wait_returns_undelivered_values(ruvia::worker_ref 
     auto closed = co_await sender.send_wait(std::make_unique<int>(6));
     // The buffered value still drains after closure.
     auto drained = co_await receiver.receive({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{}), .stop_token_ = stopped.token()});
-    success = returned(timed, channel_send_status::timed_out, 1) && returned(passed, channel_send_status::timed_out, 2) && returned(already_cancelled, channel_send_status::cancelled, 3) && returned(cancelled, channel_send_status::cancelled, 4) && returned(unbound, channel_send_status::closed, 5) && returned(closed, channel_send_status::closed, 6) && drained.has_value() && *drained.value() == 0;
+    returned(timed, channel_send_status::timed_out, 1);
+    returned(passed, channel_send_status::timed_out, 2);
+    returned(already_cancelled, channel_send_status::cancelled, 3);
+    returned(cancelled, channel_send_status::cancelled, 4);
+    returned(unbound, channel_send_status::closed, 5);
+    returned(closed, channel_send_status::closed, 6);
+    EXPECT_EQ(drained.has_value() && drained.value() ? *drained.value() : -1, 0);
 }
 
-ruvia::task<void> verify_send_wait_observes_worker_stop(ruvia::event_loop_attachment& attachment, ruvia::worker_ref worker_value, bool& success) {
-    auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-    if (!sender.send(0).accepted()) {
-        co_return;
-    }
+task<void> verify_send_wait_observes_worker_stop(event_loop_attachment& attachment, worker_ref worker_value) {
+    auto [sender, receiver] = make_channel<int>(worker_value, {.capacity_ = 1});
+    EXPECT_TRUE(sender.send(0).accepted());
     static_cast<void>(worker_value.post([&attachment] {
         attachment.request_stop();
     }));
     auto stopping = co_await sender.send_wait(7);
-    success = stopping.status() == ruvia::channel_send_status::worker_stopping && stopping.rejected() != nullptr && *stopping.rejected() == 7;
+    EXPECT_EQ(stopping.status(), channel_send_status::worker_stopping);
+    EXPECT_EQ(stopping.rejected() ? *stopping.rejected() : -1, 7);
 }
 
-}  // namespace ruvia::test::channel_tests
-
 TEST(Ruvia, channel_lifecycle) {
-    using namespace ruvia::test::channel_tests;
-    bool success = false;
-    bool cold_receive_operations_safe = false;
-    bool buffered_cold_receive_operations_safe = false;
-    bool channel_side_closure = false;
     {
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        const auto loop_for_worker_value = attachment.loop();
-        const auto worker_value = loop_for_worker_value.worker();
-        auto cold_receive = make_cold_receive_after_receiver_close(worker_value, false);
-        auto timed_cold_receive = make_cold_receive_after_receiver_close(worker_value, true);
-        auto buffered_cold_receive = make_cold_receive_after_receiver_close(worker_value, false, true);
-        auto buffered_timed_cold_receive = make_cold_receive_after_receiver_close(worker_value, true, true);
-        ruvia::test::run_worker_tasks(attachment, exercise(worker_value, success), verify_cold_receive_operations(std::move(cold_receive), std::move(timed_cold_receive), cold_receive_operations_safe), verify_cold_receive_operations(std::move(buffered_cold_receive), std::move(buffered_timed_cold_receive), buffered_cold_receive_operations_safe), verify_channel_side_closure(worker_value, channel_side_closure));
+        handoff_worker host;
+        const auto worker = host.loop_.worker();
+        const operation_options timed{.timeout_ = std::chrono::seconds(1)};
+        std::array empty{cold_receive(worker, false), cold_receive(worker, false, timed)};
+        std::array buffered{cold_receive(worker, true), cold_receive(worker, true, timed)};
+        run_worker_tasks(host.attachment_, exercise(worker), verify_cold_waits(std::move(empty)),
+            verify_cold_waits(std::move(buffered)), verify_channel_side_closure(worker));
     }
-
-    bool retired_receiver_stopping = false;
     {
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        ruvia::test::run_worker_tasks(attachment, verify_receiver_retirement_after_worker_stop(attachment, retired_receiver_stopping));
+        handoff_worker host;
+        run_worker_tasks(host.attachment_, verify_receiver_retirement_after_worker_stop(host.attachment_));
     }
-
-    bool worker_stopping = false;
-    bool stopping_send = false;
     {
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        const auto loop_for_worker_value = attachment.loop();
-        const auto worker_value = loop_for_worker_value.worker();
-        auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-        ruvia::channel_sender<int> empty_sender;
+        handoff_worker host;
+        const auto worker = host.loop_.worker();
+        auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
+        channel_sender<int> empty_sender;
         ASSERT_FALSE(empty_sender.valid());
         ASSERT_TRUE(sender.valid());
         ASSERT_TRUE(receiver.valid());
-        auto [cap_sender, cap_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 2});
+        auto [cap_sender, cap_receiver] = make_channel<int>(worker, {.capacity_ = 2});
         ASSERT_TRUE(cap_sender.valid());
         ASSERT_TRUE(cap_receiver.valid());
         cap_receiver.close();
         ASSERT_TRUE(sender.send(9).accepted());
-        ruvia::test::run_worker_tasks(attachment, receive_queued_then_stopping(attachment, receiver, worker_stopping));
+        run_worker_tasks(host.attachment_, receive_queued_then_stopping(host.attachment_, receiver));
         sender.close();
-        const auto stopping_result = sender.send(10);
-        stopping_send = stopping_result.status() == ruvia::channel_send_status::worker_stopping && stopping_result.rejected() != nullptr && *stopping_result.rejected() == 10;
+        const auto stopping = sender.send(10);
+        EXPECT_EQ(stopping.status(), channel_send_status::worker_stopping);
+        EXPECT_EQ(stopping.rejected() ? *stopping.rejected() : -1, 10);
     }
-
-    bool move_failed = false;
-    bool recovered_value = false;
-    bool recovered_send = false;
     {
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        const auto loop_for_worker_value = attachment.loop();
-        const auto worker_value = loop_for_worker_value.worker();
-        auto [sender, receiver] = ruvia::make_channel<throwing_move>(worker_value, {.capacity_ = 1});
+        handoff_worker host;
+        bool fail = true;
+        bool move_failed = false;
+        bool recovered_send = false;
+        auto [sender, receiver] = make_channel<throwing_move>(host.loop_.worker(), {.capacity_ = 1});
         std::binary_semaphore receiver_scheduled{0};
-        asio::post(io_context, [&receiver_scheduled] {
+        asio::post(host.io_, [&receiver_scheduled] {
             receiver_scheduled.release();
         });
-        std::thread sending_thread([&] {
+        std::jthread sending_thread([&] {
             receiver_scheduled.acquire();
-            throwing_move::throw_on_move_.store(true, std::memory_order_relaxed);
             try {
-                static_cast<void>(sender.send(throwing_move(5)));
+                static_cast<void>(sender.send(throwing_move(5, fail)));
             } catch (const std::runtime_error&) {
                 move_failed = true;
             }
-            throwing_move::throw_on_move_.store(false, std::memory_order_relaxed);
-            recovered_send = sender.send(throwing_move(6)).accepted();
+            fail = false;
+            recovered_send = sender.send(throwing_move(6, fail)).accepted();
         });
-        ruvia::test::run_worker_tasks(attachment, receive_throwing_move(receiver, recovered_value));
+        run_worker_tasks(host.attachment_, receive_throwing_move(receiver));
         sending_thread.join();
         sender.close();
+        EXPECT_TRUE(move_failed);
+        EXPECT_TRUE(recovered_send);
     }
-
-    bool failed_receive_move_releases_slot = false;
     {
-        asio::io_context io_context;
-        auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-        const auto worker_loop_7 = attachment.loop();
-        auto [sender, receiver] = ruvia::make_channel<throwing_move>(worker_loop_7.worker(), {.capacity_ = 2});
-        ASSERT_TRUE(sender.send(throwing_move(1)).accepted());
-        ASSERT_TRUE(sender.send(throwing_move(2)).accepted());
-        ruvia::test::run_worker_tasks(attachment, receive_after_move_failure(std::move(sender), receiver, failed_receive_move_releases_slot));
+        handoff_worker host;
+        bool fail = false;
+        auto [sender, receiver] = make_channel<throwing_move>(host.loop_.worker(), {.capacity_ = 2});
+        ASSERT_TRUE(sender.send(throwing_move(1, fail)).accepted());
+        ASSERT_TRUE(sender.send(throwing_move(2, fail)).accepted());
+        run_worker_tasks(host.attachment_, receive_after_move_failure(std::move(sender), receiver, fail));
     }
-
-    EXPECT_TRUE(success);
-    EXPECT_TRUE(cold_receive_operations_safe);
-    EXPECT_TRUE(buffered_cold_receive_operations_safe);
-    EXPECT_TRUE(channel_side_closure);
-    EXPECT_TRUE(retired_receiver_stopping);
-    EXPECT_TRUE(worker_stopping);
-    EXPECT_TRUE(stopping_send);
-    EXPECT_TRUE(move_failed);
-    EXPECT_TRUE(recovered_value);
-    EXPECT_TRUE(recovered_send);
-    EXPECT_TRUE(failed_receive_move_releases_slot);
 }
+
+}  // namespace ruvia::test::channel_tests
 
 TEST(Ruvia, channel_send_pins_state_during_reentrant_rebinding) {
     using namespace ruvia::test::channel_tests;
@@ -1289,10 +1130,6 @@ TEST(Ruvia, channel_send_pins_state_during_reentrant_rebinding) {
     }
 }
 
-TEST(Ruvia, channel_rejected_payload_moves_can_close_channel) {
-    EXPECT_TRUE(ruvia::test::channel_tests::test_rejected_payload_moves_can_close_the_channel());
-}
-
 TEST(Ruvia, channel_treats_empty_callable_as_payload) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -1326,22 +1163,6 @@ TEST(Ruvia, channel_treats_empty_callable_as_payload) {
     ruvia::test::run_worker_tasks(attachment, exercise(loop.worker()));
 }
 
-TEST(Ruvia, channel_retired_receiver_storage_is_released) {
-    EXPECT_TRUE(ruvia::test::channel_tests::test_retired_receiver_storage_is_released());
-}
-
-TEST(Ruvia, channel_retired_payload_destructors_can_tear_down_channel) {
-    EXPECT_TRUE(ruvia::test::channel_tests::test_retired_payload_destructors_can_tear_down_the_channel());
-}
-
-TEST(Ruvia, channel_reentrant_payload_moves_and_destruction) {
-    EXPECT_TRUE(ruvia::test::channel_tests::test_reentrant_payload_moves_and_destruction());
-}
-
-TEST(Ruvia, channel_send_reservation_does_not_block_other_producers) {
-    EXPECT_TRUE(ruvia::test::channel_tests::test_send_reservation_does_not_block_other_producers());
-}
-
 TEST(Ruvia, channel_send_wait_waits_for_space_and_returns_undelivered_values) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
@@ -1353,11 +1174,8 @@ TEST(Ruvia, channel_send_wait_waits_for_space_and_returns_undelivered_values) {
         auto operation = sender.send_wait(1);
         EXPECT_THROW(static_cast<void>(operation.await_ready()), std::logic_error);
     }
-    bool admission = false;
-    bool undelivered = false;
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_admission(worker_value, admission), ruvia::test::channel_tests::verify_send_wait_returns_undelivered_values(worker_value, undelivered));
-    EXPECT_TRUE(admission);
-    EXPECT_TRUE(undelivered);
+    using namespace ruvia::test::channel_tests;
+    ruvia::test::run_worker_tasks(attachment, verify_send_wait_admission(worker_value), verify_send_wait_returns_undelivered_values(worker_value));
 }
 
 TEST(Ruvia, channel_refills_to_capacity_after_drain) {
@@ -1647,13 +1465,8 @@ TEST(Ruvia, channel_send_wait_keeps_channel_after_failed_move) {
 }
 
 TEST(Ruvia, channel_send_wait_observes_worker_stop) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
-    const auto loop_for_worker_value = attachment.loop();
-    const auto worker_value = loop_for_worker_value.worker();
-    bool success = false;
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::channel_tests::verify_send_wait_observes_worker_stop(attachment, worker_value, success));
-    EXPECT_TRUE(success);
+    ruvia::test::handoff_worker host(16);
+    ruvia::test::run_worker_tasks(host.attachment_, ruvia::test::channel_tests::verify_send_wait_observes_worker_stop(host.attachment_, host.loop_.worker()));
 }
 
 TEST(Ruvia, channel_send_wait_rejects_when_awaiting_worker_stops) {
@@ -1742,27 +1555,7 @@ TEST(Ruvia, channel_send_wait_resumes_on_the_awaiting_worker) {
 }
 
 TEST(Ruvia, channel_receive_awaiter_reclaims_ready_node_when_destroyed_before_resume) {
-    struct destroyed_probe final {
-        int* destroyed_{nullptr};
-        bool armed_{true};
-
-        explicit destroyed_probe(int& destroyed) noexcept :
-            destroyed_(&destroyed) {}
-        destroyed_probe(destroyed_probe&& other) noexcept :
-            destroyed_(other.destroyed_),
-            armed_(std::exchange(other.armed_, false)) {}
-        destroyed_probe& operator=(destroyed_probe&& other) noexcept {
-            destroyed_ = other.destroyed_;
-            armed_ = std::exchange(other.armed_, false);
-            return *this;
-        }
-        ~destroyed_probe() {
-            if (armed_ && destroyed_ != nullptr) {
-                ++*destroyed_;
-            }
-        }
-    };
-
+    using ruvia::test::destroyed_probe;
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
     const auto loop = attachment.loop();
@@ -1789,27 +1582,26 @@ TEST(Ruvia, channel_concurrent_receivers_complete_in_fifo_order) {
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
     std::vector<int> received_order;
-    bool all_ok = false;
     const auto exercise = [&]() -> ruvia::task<void> {
         auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 2});
-        auto reader = [&](int expected) -> ruvia::task<void> {
+        const auto reader = [&](int expected) -> ruvia::task<void> {
             const auto result = co_await receiver.receive();
-            if (result.has_value() && result.value() == expected) {
+            EXPECT_EQ(result.has_value() ? result.value() : -1, expected);
+            if (result.has_value()) {
                 received_order.push_back(result.value());
             }
         };
         ruvia::task_scope scope(worker);
-        scope.spawn(reader(10));
-        scope.spawn(reader(20));
-        scope.spawn(reader(30));
-        EXPECT_TRUE(sender.send(10).accepted());
-        EXPECT_TRUE(sender.send(20).accepted());
-        EXPECT_TRUE(sender.send(30).accepted());
+        for (const int value : {10, 20, 30}) {
+            scope.spawn(reader(value));
+        }
+        for (const int value : {10, 20, 30}) {
+            EXPECT_TRUE(sender.send(int{value}).accepted());
+        }
         co_await scope.join();
-        all_ok = received_order == std::vector<int>{10, 20, 30};
     };
     ruvia::test::run_worker_tasks(attachment, exercise());
-    EXPECT_TRUE(all_ok);
+    EXPECT_EQ(received_order, (std::vector<int>{10, 20, 30}));
 }
 
 TEST(Ruvia, channel_receivers_resume_in_send_order_across_threads) {
@@ -1859,114 +1651,99 @@ TEST(Ruvia, channel_receivers_resume_in_send_order_across_threads) {
     EXPECT_EQ(received, (std::vector<int>{10, 20}));
 }
 
+namespace ruvia::test::channel_tests {
+
 TEST(Ruvia, channel_concurrent_receivers_skip_cancelled_and_timed_out_head) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
-    std::optional<ruvia::wait_status> cancelled_status;
-    std::optional<ruvia::wait_status> timed_out_status;
+    handoff_worker host(16);
+    const auto worker = host.loop_.worker();
+    std::optional<wait_status> cancelled_status;
+    std::optional<wait_status> timed_out_status;
     std::optional<int> live_value;
-    const auto exercise = [&]() -> ruvia::task<void> {
-        auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 1});
-        ruvia::stop_source cancel_head;
-        ruvia::task_scope scope(worker);
-        auto cancel_child = [](ruvia::channel_receiver<int>& rx, ruvia::stop_token token, std::optional<ruvia::wait_status>& status_out) -> ruvia::task<void> {
-            status_out = (co_await rx.receive({.stop_token_ = std::move(token)})).status();
-        };
-        auto timeout_child = [](ruvia::channel_receiver<int>& rx, std::optional<ruvia::wait_status>& status_out) -> ruvia::task<void> {
-            status_out = (co_await rx.receive({.timeout_ = std::chrono::milliseconds(1)})).status();
-        };
-        auto live_child = [](ruvia::channel_receiver<int>& rx, std::optional<int>& value_out) -> ruvia::task<void> {
+    const auto exercise = [&]() -> task<void> {
+        auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
+        stop_source cancel_head;
+        task_scope scope(worker);
+        scope.spawn(record_receive(receiver, {.stop_token_ = cancel_head.token()}, cancelled_status));
+        scope.spawn(record_receive(receiver, {.timeout_ = std::chrono::milliseconds(1)}, timed_out_status));
+        scope.spawn([](channel_receiver<int>& rx, std::optional<int>& value) -> task<void> {
             const auto outcome = co_await rx.receive({.timeout_ = std::chrono::seconds(10)});
             if (outcome.has_value()) {
-                value_out = outcome.value();
+                value = outcome.value();
             }
-        };
-        scope.spawn(cancel_child(receiver, cancel_head.token(), cancelled_status));
-        scope.spawn(timeout_child(receiver, timed_out_status));
-        scope.spawn(live_child(receiver, live_value));
+        }(receiver, live_value));
         cancel_head.request_stop();
-        static_cast<void>(co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10)));
+        static_cast<void>(co_await sleep_for(worker, std::chrono::milliseconds(10)));
         EXPECT_TRUE(sender.send(42).accepted());
         co_await scope.join();
     };
-    ruvia::test::run_worker_tasks(attachment, exercise());
-    EXPECT_EQ(cancelled_status, ruvia::wait_status::cancelled);
-    EXPECT_EQ(timed_out_status, ruvia::wait_status::timed_out);
+    run_worker_tasks(host.attachment_, exercise());
+    EXPECT_EQ(cancelled_status, wait_status::cancelled);
+    EXPECT_EQ(timed_out_status, wait_status::timed_out);
     EXPECT_EQ(live_value, 42);
 }
 
 TEST(Ruvia, channel_concurrent_receivers_all_observe_worker_stopping) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 16});
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
-    std::optional<ruvia::wait_status> first_status;
-    std::optional<ruvia::wait_status> second_status;
-    const auto exercise = [&]() -> ruvia::task<void> {
-        auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 1});
-        ruvia::task_scope scope(worker);
-        auto wait_stop_child = [](ruvia::channel_receiver<int>& rx, std::optional<ruvia::wait_status>& status_out) -> ruvia::task<void> {
-            status_out = (co_await rx.receive()).status();
-        };
-        scope.spawn(wait_stop_child(receiver, first_status));
-        scope.spawn(wait_stop_child(receiver, second_status));
-        attachment.request_stop();
+    handoff_worker host(16);
+    const auto worker = host.loop_.worker();
+    std::array<std::optional<wait_status>, 2> statuses;
+    const auto exercise = [&]() -> task<void> {
+        auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
+        task_scope scope(worker);
+        for (auto& status : statuses) {
+            scope.spawn(record_receive(receiver, {}, status));
+        }
+        host.attachment_.request_stop();
         co_await scope.join();
-        static_cast<void>(sender);
     };
-    ruvia::test::run_worker_tasks(attachment, exercise());
-    EXPECT_EQ(first_status, ruvia::wait_status::worker_stopping);
-    EXPECT_EQ(second_status, ruvia::wait_status::worker_stopping);
+    run_worker_tasks(host.attachment_, exercise());
+    EXPECT_EQ(statuses[0], wait_status::worker_stopping);
+    EXPECT_EQ(statuses[1], wait_status::worker_stopping);
+}
+
+void poll_worker(handoff_worker& host) {
+    const event_loop_runner_guard runner(host.attachment_);
+    host.io_.poll();
+}
+
+void drain_worker(handoff_worker& host) {
+    const event_loop_runner_guard runner(host.attachment_);
+    while (host.io_.poll() != 0U) {
+    }
 }
 
 TEST(Ruvia, channel_foreign_untimed_send_wait_observes_sender_worker_stopping) {
-    asio::io_context receiving_context;
-    asio::io_context sending_context;
-    auto receiving_attachment = ruvia::event_loop_attachment(receiving_context, {.queue_capacity_ = 8});
-    auto sending_attachment = ruvia::event_loop_attachment(sending_context, {.queue_capacity_ = 8});
-    const auto receiving = receiving_attachment.loop();
-    const auto sending = sending_attachment.loop();
-    auto [sender, receiver] = ruvia::make_channel<int>(receiving.worker(), {.capacity_ = 1});
-    {
-        const ruvia::event_loop_runner_guard runner(receiving_attachment);
-        receiving_context.poll();
-    }
+    handoff_worker receiving;
+    handoff_worker sending;
+    auto [sender, receiver] = make_channel<int>(receiving.loop_.worker(), {.capacity_ = 1});
+    poll_worker(receiving);
     ASSERT_TRUE(sender.send(1).accepted());
 
-    std::optional<ruvia::channel_send_status> status;
-    auto send_task_fn = [](ruvia::channel_sender<int>& tx, std::optional<ruvia::channel_send_status>& out_status) -> ruvia::task<void> {
-        // Untimed send_wait must still observe sender worker stopping without
-        // arming a sentinel timer entry.
-        const auto result = co_await tx.send_wait(2);
-        out_status = result.status();
-    };
-    auto sending_task = sending.submit(send_task_fn(sender, status)).take_value();
-    {
-        const ruvia::event_loop_runner_guard runner(sending_attachment);
-        sending_context.poll();
-    }
-    sending_attachment.request_stop();
-    sending_attachment.run();
-    std::move(sending_task).take_value();
-    EXPECT_EQ(status, ruvia::channel_send_status::worker_stopping);
+    std::optional<channel_send_status> status;
+    // Untimed send_wait must observe worker stopping without a sentinel timer.
+    auto pending = sending.loop_.submit([](channel_sender<int>& tx, std::optional<channel_send_status>& out) -> task<void> {
+        out = (co_await tx.send_wait(2)).status();
+    }(sender, status))
+                       .take_value();
+    poll_worker(sending);
+    sending.attachment_.request_stop();
+    sending.attachment_.run();
+    std::move(pending).take_value();
+    EXPECT_EQ(status, channel_send_status::worker_stopping);
 
-    receiving_attachment.request_stop();
-    receiving_attachment.run();
+    receiving.attachment_.request_stop();
+    receiving.attachment_.run();
 }
 
-namespace ruvia::test::channel_tests {
+struct send_observation final {
+    std::optional<channel_send_status> status_;
+    std::optional<int> rejected_;
+};
 
-[[nodiscard]] ruvia::task<void> await_rejected_send_wait(
-    ruvia::channel_sender<int> tx,
-    int payload,
-    std::optional<ruvia::channel_send_status>& out_status,
-    std::optional<int>& out_rejected) {
+[[nodiscard]] task<void> await_rejected_send_wait(channel_sender<int> tx, int payload, send_observation& out) {
     auto result = co_await tx.send_wait(payload);
-    out_status = result.status();
+    out.status_ = result.status();
     if (!result.accepted()) {
-        out_rejected = std::move(result).take_rejected();
+        out.rejected_ = std::move(result).take_rejected();
     }
 }
 
@@ -2038,160 +1815,111 @@ TEST(Ruvia, channel_completed_foreign_send_wait_does_not_retain_retired_worker) 
     receiving_attachment.run();
 }
 
+namespace ruvia::test::channel_tests {
+
 TEST(Ruvia, channel_foreign_worker_watchers_clean_up_across_stopped_workers) {
-    asio::io_context receiving_context;
-    auto receiving_attachment = ruvia::event_loop_attachment(receiving_context, {.queue_capacity_ = 16});
-    const auto receiving = receiving_attachment.loop();
-    auto [sender, receiver] = ruvia::make_channel<int>(receiving.worker(), {.capacity_ = 1});
+    handoff_worker receiving(16);
+    auto [sender, receiver] = make_channel<int>(receiving.loop_.worker(), {.capacity_ = 1});
     ASSERT_TRUE(sender.send(1).accepted());
 
     for (int round = 0; round < 16; ++round) {
-        asio::io_context sending_context;
-        auto sending_attachment = ruvia::event_loop_attachment(sending_context, {.queue_capacity_ = 8});
-        const auto sending = sending_attachment.loop();
-
-        std::optional<ruvia::channel_send_status> waited_status;
-        std::optional<int> waited_rejected;
-        std::optional<ruvia::channel_send_status> post_stop_status;
-        std::optional<int> post_stop_rejected;
-
-        const auto stop_reg = sending.on_stop([tx = sender, &post_stop_status, &post_stop_rejected]() mutable {
-            return ruvia::test::channel_tests::await_rejected_send_wait(std::move(tx), 999, post_stop_status, post_stop_rejected);
+        SCOPED_TRACE(round);
+        handoff_worker sending;
+        send_observation waited;
+        send_observation post_stop;
+        const auto stop_reg = sending.loop_.on_stop([tx = sender, &post_stop]() mutable {
+            return await_rejected_send_wait(std::move(tx), 999, post_stop);
         });
-        auto sending_task = sending.submit(ruvia::test::channel_tests::await_rejected_send_wait(sender, round + 100, waited_status, waited_rejected)).take_value();
-        {
-            const ruvia::event_loop_runner_guard runner(sending_attachment);
-            sending_context.poll();
-        }
-        EXPECT_FALSE(sending_task.ready());
+        auto pending = sending.loop_.submit(await_rejected_send_wait(sender, round + 100, waited)).take_value();
+        poll_worker(sending);
+        EXPECT_FALSE(pending.ready());
 
-        sending_attachment.request_stop();
-        sending_attachment.run();
-        std::move(sending_task).take_value();
+        sending.attachment_.request_stop();
+        sending.attachment_.run();
+        std::move(pending).take_value();
 
-        EXPECT_EQ(waited_status, ruvia::channel_send_status::worker_stopping);
-        EXPECT_EQ(waited_rejected, round + 100);
-        EXPECT_EQ(post_stop_status, ruvia::channel_send_status::worker_stopping);
-        EXPECT_EQ(post_stop_rejected, 999);
+        EXPECT_EQ(waited.status_, channel_send_status::worker_stopping);
+        EXPECT_EQ(waited.rejected_, round + 100);
+        EXPECT_EQ(post_stop.status_, channel_send_status::worker_stopping);
+        EXPECT_EQ(post_stop.rejected_, 999);
     }
 
-    // Channel remains healthy after repeated foreign worker stops and watcher cleanup.
-    auto first = receiving.submit(ruvia::test::channel_tests::receive_one_value(receiver)).take_value();
-    {
-        const ruvia::event_loop_runner_guard runner(receiving_attachment);
-        while (receiving_context.poll() != 0U) {
-        }
-    }
+    // The channel can still drain and refill after repeated foreign worker stops.
+    auto first = receiving.loop_.submit(receive_one_value(receiver)).take_value();
+    drain_worker(receiving);
     EXPECT_EQ(std::move(first).take_value(), 1);
-
     ASSERT_TRUE(sender.send(77).accepted());
-    auto second = receiving.submit(ruvia::test::channel_tests::receive_one_value(receiver)).take_value();
-    {
-        const ruvia::event_loop_runner_guard runner(receiving_attachment);
-        while (receiving_context.poll() != 0U) {
-        }
-    }
+    auto second = receiving.loop_.submit(receive_one_value(receiver)).take_value();
+    drain_worker(receiving);
     EXPECT_EQ(std::move(second).take_value(), 77);
-    receiving_attachment.request_stop();
-    receiving_attachment.run();
+    receiving.attachment_.request_stop();
+    receiving.attachment_.run();
 }
 
 TEST(Ruvia, channel_close_and_owner_stop_release_foreign_worker_watchers) {
-    // Closing the channel retires every registered foreign worker watcher before the foreign workers stop.
+    // Close while both foreign workers are still live.
     {
-        asio::io_context receiving_context;
-        asio::io_context sending_a_context;
-        asio::io_context sending_b_context;
-        auto receiving_attachment = ruvia::event_loop_attachment(receiving_context, {.queue_capacity_ = 8});
-        auto sending_a_attachment = ruvia::event_loop_attachment(sending_a_context, {.queue_capacity_ = 8});
-        auto sending_b_attachment = ruvia::event_loop_attachment(sending_b_context, {.queue_capacity_ = 8});
-        const auto receiving_loop = receiving_attachment.loop();
-        auto [sender, receiver] = ruvia::make_channel<int>(receiving_loop.worker(), {.capacity_ = 1});
+        handoff_worker receiving;
+        handoff_worker sending_a;
+        handoff_worker sending_b;
+        auto [sender, receiver] = make_channel<int>(receiving.loop_.worker(), {.capacity_ = 1});
         ASSERT_TRUE(sender.send(10).accepted());
 
-        std::optional<ruvia::channel_send_status> status_a;
-        std::optional<int> rejected_a;
-        std::optional<ruvia::channel_send_status> status_b;
-        std::optional<int> rejected_b;
-        auto task_a = sending_a_attachment.loop().submit(ruvia::test::channel_tests::await_rejected_send_wait(sender, 11, status_a, rejected_a)).take_value();
-        auto task_b = sending_b_attachment.loop().submit(ruvia::test::channel_tests::await_rejected_send_wait(sender, 12, status_b, rejected_b)).take_value();
-        {
-            const ruvia::event_loop_runner_guard runner_a(sending_a_attachment);
-            sending_a_context.poll();
-        }
-        {
-            const ruvia::event_loop_runner_guard runner_b(sending_b_attachment);
-            sending_b_context.poll();
-        }
+        send_observation a;
+        send_observation b;
+        auto task_a = sending_a.loop_.submit(await_rejected_send_wait(sender, 11, a)).take_value();
+        auto task_b = sending_b.loop_.submit(await_rejected_send_wait(sender, 12, b)).take_value();
+        poll_worker(sending_a);
+        poll_worker(sending_b);
         EXPECT_FALSE(task_a.ready());
         EXPECT_FALSE(task_b.ready());
 
         sender.close();
-        {
-            const ruvia::event_loop_runner_guard runner_a(sending_a_attachment);
-            while (sending_a_context.poll() != 0U) {
-            }
-        }
-        {
-            const ruvia::event_loop_runner_guard runner_b(sending_b_attachment);
-            while (sending_b_context.poll() != 0U) {
-            }
-        }
+        drain_worker(sending_a);
+        drain_worker(sending_b);
         ASSERT_TRUE(task_a.ready());
         ASSERT_TRUE(task_b.ready());
         std::move(task_a).take_value();
         std::move(task_b).take_value();
-        EXPECT_EQ(status_a, ruvia::channel_send_status::closed);
-        EXPECT_EQ(rejected_a, 11);
-        EXPECT_EQ(status_b, ruvia::channel_send_status::closed);
-        EXPECT_EQ(rejected_b, 12);
+        EXPECT_EQ(a.status_, channel_send_status::closed);
+        EXPECT_EQ(a.rejected_, 11);
+        EXPECT_EQ(b.status_, channel_send_status::closed);
+        EXPECT_EQ(b.rejected_, 12);
 
-        sending_a_attachment.request_stop();
-        sending_a_attachment.run();
-        sending_b_attachment.request_stop();
-        sending_b_attachment.run();
+        sending_a.attachment_.request_stop();
+        sending_a.attachment_.run();
+        sending_b.attachment_.request_stop();
+        sending_b.attachment_.run();
         receiver.close();
-        receiving_attachment.request_stop();
-        receiving_attachment.run();
+        receiving.attachment_.request_stop();
+        receiving.attachment_.run();
     }
 
-    // Stopping the channel's owner worker also retires every registered foreign worker watcher.
+    // Stopping the channel's owner also retires the foreign worker watcher.
     {
-        asio::io_context receiving_context;
-        asio::io_context sending_context;
-        auto receiving_attachment = ruvia::event_loop_attachment(receiving_context, {.queue_capacity_ = 8});
-        auto sending_attachment = ruvia::event_loop_attachment(sending_context, {.queue_capacity_ = 8});
-        const auto receiving_loop = receiving_attachment.loop();
-        auto [sender, receiver] = ruvia::make_channel<int>(receiving_loop.worker(), {.capacity_ = 1});
+        handoff_worker receiving;
+        handoff_worker sending;
+        auto [sender, receiver] = make_channel<int>(receiving.loop_.worker(), {.capacity_ = 1});
         ASSERT_TRUE(sender.send(20).accepted());
 
-        std::optional<ruvia::channel_send_status> status;
-        std::optional<int> rejected;
-        auto task = sending_attachment.loop().submit(ruvia::test::channel_tests::await_rejected_send_wait(sender, 21, status, rejected)).take_value();
-        {
-            const ruvia::event_loop_runner_guard runner(sending_attachment);
-            sending_context.poll();
-        }
-        EXPECT_FALSE(task.ready());
+        send_observation observed;
+        auto pending = sending.loop_.submit(await_rejected_send_wait(sender, 21, observed)).take_value();
+        poll_worker(sending);
+        EXPECT_FALSE(pending.ready());
 
-        receiving_attachment.request_stop();
-        receiving_attachment.run();
-
-        {
-            const ruvia::event_loop_runner_guard runner(sending_attachment);
-            while (sending_context.poll() != 0U) {
-            }
-        }
-        ASSERT_TRUE(task.ready());
-        std::move(task).take_value();
-        EXPECT_EQ(status, ruvia::channel_send_status::worker_stopping);
-        EXPECT_EQ(rejected, 21);
-
-        sending_attachment.request_stop();
-        sending_attachment.run();
-        static_cast<void>(receiver);
+        receiving.attachment_.request_stop();
+        receiving.attachment_.run();
+        drain_worker(sending);
+        ASSERT_TRUE(pending.ready());
+        std::move(pending).take_value();
+        EXPECT_EQ(observed.status_, channel_send_status::worker_stopping);
+        EXPECT_EQ(observed.rejected_, 21);
+        sending.attachment_.request_stop();
+        sending.attachment_.run();
     }
 }
+
+}  // namespace ruvia::test::channel_tests
 
 TEST(Ruvia, channel_sender_moves_transfer_the_binding) {
     struct payload;
