@@ -7,38 +7,29 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <gtest/gtest.h>
 
 TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extraction) {
-    const auto parsed = ruvia::json_object::parse("{\"id\":42,\"name\":\"ruvia\",\"tags\":[\"http\",\"db\"],\"nested\":{\"ok\":true}}");
-    ASSERT_TRUE(parsed.has_value());
-    const auto& obj = parsed.value();
-    const auto id = obj.get<std::int64_t>("id").take_value();
+    const auto obj = ruvia::json_object::parse(R"({"id":42,"name":"ruvia","tags":["http","db"],"nested":{"ok":true}})").value();
+    EXPECT_EQ(obj.get<std::int64_t>("id").take_value(), 42);
     const auto name = obj.get<ruvia::string>("name").take_value();
-    const auto tags = obj.get<ruvia::array<ruvia::string>>("tags").take_value();
-    const auto nested = obj.get<ruvia::json_object>("nested").take_value();
-    ASSERT_TRUE(id.has_value());
-    EXPECT_EQ(*id, 42);
-    ASSERT_TRUE(name.has_value());
+    ASSERT_TRUE(name);
     EXPECT_EQ(name->view(), "ruvia");
-    ASSERT_TRUE(tags.has_value());
-    ASSERT_EQ(tags->size(), std::size_t{2});
+    const auto tags = obj.get<ruvia::array<ruvia::string>>("tags").take_value();
+    ASSERT_TRUE(tags);
+    ASSERT_EQ(tags->size(), 2U);
     EXPECT_EQ((*tags)[0].view(), "http");
     EXPECT_EQ((*tags)[1].view(), "db");
-    ASSERT_TRUE(nested.has_value());
-    const auto ok = nested->get<bool>("ok").take_value();
-    ASSERT_TRUE(ok.has_value());
-    EXPECT_TRUE(*ok);
+    const auto nested = obj.get<ruvia::json_object>("nested").take_value();
+    ASSERT_TRUE(nested);
+    EXPECT_EQ(nested->get<bool>("ok").take_value(), true);
     std::string nested_wire;
     ruvia::append_json(nested_wire, *nested);
     EXPECT_EQ(nested_wire, "{\"ok\":true}");
 
     const auto scalar = ruvia::json_value::parse("125").value();
-    const auto num = scalar.get<std::uint32_t>();
-    ASSERT_TRUE(num.has_value());
-    EXPECT_EQ(*num, 125U);
+    EXPECT_EQ(scalar.get<std::uint32_t>(), 125U);
 }
 
 TEST(Ruvia, json_value_extracts_exact_decimal_from_exponent_notation) {
@@ -285,16 +276,15 @@ TEST(Ruvia, json_object_indexed_lookup_preserves_tightened_budgets_and_detects_d
         .max_representation_bytes_ = 4096,
         .max_scanned_tokens_ = 128,
     };
-    const auto parsed = ruvia::json_object::parse(body, tight);
-    ASSERT_TRUE(parsed.has_value());
-    const auto& obj = parsed.value();
+    const auto obj = ruvia::json_object::parse(body, tight).value();
 
     EXPECT_EQ(obj.get<int>("k0").take_value(), 0);
     EXPECT_EQ(obj.get<int>("k31").take_value(), 310);
     EXPECT_EQ(obj.get<int>("esc").take_value(), 77);
     EXPECT_EQ(obj.get<int>("missing").status(), ruvia::unique_lookup_status::absent);
-    EXPECT_EQ(obj.get<int>("dup").status(), ruvia::unique_lookup_status::repeated);
-    EXPECT_FALSE(obj.get<int>("dup").take_value().has_value());
+    auto duplicate = obj.get<int>("dup");
+    EXPECT_EQ(duplicate.status(), ruvia::unique_lookup_status::repeated);
+    EXPECT_FALSE(std::move(duplicate).take_value());
 
     const auto items = obj.get<ruvia::array<int>>("items").take_value();
     ASSERT_TRUE(items.has_value());
@@ -304,10 +294,8 @@ TEST(Ruvia, json_object_indexed_lookup_preserves_tightened_budgets_and_detects_d
     ASSERT_TRUE(sub_items.has_value());
     EXPECT_TRUE(sub_items->get<ruvia::array<int>>().has_value());
 
-    const auto strict_elements = ruvia::json_object::parse(R"({"items":[1,2]})", {.max_array_elements_ = 2, .max_representation_bytes_ = 4096});
-    ASSERT_TRUE(strict_elements.has_value());
-    const auto within_elements = strict_elements.value().get<ruvia::array<int>>("items").take_value();
-    EXPECT_TRUE(within_elements.has_value());
+    const auto strict = ruvia::json_object::parse(R"({"items":[1,2]})", {.max_array_elements_ = 2, .max_representation_bytes_ = 4096}).value();
+    EXPECT_TRUE(strict.get<ruvia::array<int>>("items").take_value());
 
     // Tight byte quota from parse() must propagate into .get<ruvia::string>() rather than reverting to defaults.
     const std::string tight_text_json = std::string(R"({"small":"abc","long":")") + std::string(1024, 'z') + R"("})";
@@ -370,24 +358,32 @@ TEST(Ruvia, json_value_indexes_each_wide_object_in_a_sequence_independently) {
     EXPECT_EQ(i, 64);
 }
 
+namespace {
+
+void expect_pointer_text(const ruvia::json_value& root, std::string_view path, std::string_view expected) {
+    SCOPED_TRACE(path);
+    int calls = 0;
+    EXPECT_TRUE(root.visit_pointer(path, [&](const ruvia::json_value& value) {
+        ++calls;
+        EXPECT_EQ(value.view(), expected);
+    }));
+    EXPECT_EQ(calls, 1);
+}
+
+}  // namespace
+
 TEST(Ruvia, json_codec_preserves_siblings_across_nested_wide_containers_and_escaped_keys) {
     const auto doc = ruvia::json_model_codec<ruvia::json_value>::parse(
         R"( [0,1,2,3,4,5,6,7,8,[9,10],{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"\u0078":{"\u0079":42},"tail":11},12] )");
     ASSERT_TRUE(doc);
-    EXPECT_TRUE(doc->visit_pointer("/9/1", [](const auto& value) {
-        EXPECT_EQ(value.view(), "10");
-    }));
+    expect_pointer_text(*doc, "/9/1", "10");
     EXPECT_TRUE(doc->visit_pointer("/10", [](const ruvia::json_value& object) {
         const auto copy = object.clone();
         EXPECT_EQ(copy.get<int>("i").take_value(), 9);
-        EXPECT_TRUE(copy.visit_pointer("/x/y", [](const auto& value) {
-            EXPECT_EQ(value.view(), "42");
-        }));
+        expect_pointer_text(copy, "/x/y", "42");
         EXPECT_EQ(copy.get<int>("tail").take_value(), 11);
     }));
-    EXPECT_TRUE(doc->visit_pointer("/11", [](const auto& value) {
-        EXPECT_EQ(value.view(), "12");
-    }));
+    expect_pointer_text(*doc, "/11", "12");
 }
 
 TEST(Ruvia, json_value_clones_mixed_width_objects_with_escaped_and_repeated_names) {
@@ -413,12 +409,8 @@ TEST(Ruvia, json_value_clones_mixed_width_objects_with_escaped_and_repeated_name
         EXPECT_EQ(row.get<int>("a/b").take_value(), 1);
         EXPECT_EQ(row.get<int>("customer.settings.home.notification.enabled").take_value(), 4);
         EXPECT_EQ(row.get<int>("customer.settings.work.notification.enabled").take_value(), 5);
-        EXPECT_TRUE(row.visit_pointer("/a~1b", [](const auto& value) {
-            EXPECT_EQ(value.view(), "1");
-        }));
-        EXPECT_TRUE(row.visit_pointer("/~0", [](const auto& value) {
-            EXPECT_EQ(value.view(), "2");
-        }));
+        expect_pointer_text(row, "/a~1b", "1");
+        expect_pointer_text(row, "/~0", "2");
         EXPECT_EQ(row.get<int>("dup").status(), ruvia::unique_lookup_status::repeated);
         EXPECT_EQ(row.get<int>("absent").status(), ruvia::unique_lookup_status::absent);
         ++count;
@@ -453,15 +445,9 @@ TEST(Ruvia, json_value_keeps_parent_keys_and_array_positions_across_nested_wide_
     const auto items = root->get<ruvia::json_value>("long-parent-key/part\tend").take_value();
     ASSERT_TRUE(items);
     const auto copy = items->clone();
-    EXPECT_TRUE(copy.visit_pointer("/9/long-child-key~1part\tend", [](const auto& value) {
-        EXPECT_EQ(value.view(), "9");
-    }));
-    EXPECT_TRUE(copy.visit_pointer("/10/9", [](const auto& value) {
-        EXPECT_EQ(value.view(), "9");
-    }));
-    EXPECT_TRUE(copy.visit_pointer("/11", [](const auto& value) {
-        EXPECT_EQ(value.view(), "11");
-    }));
+    expect_pointer_text(copy, "/9/long-child-key~1part\tend", "9");
+    expect_pointer_text(copy, "/10/9", "9");
+    expect_pointer_text(copy, "/11", "11");
     EXPECT_EQ(root->get<int>("tail").take_value(), 12);
 }
 
@@ -478,9 +464,7 @@ TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_documen
     }
     EXPECT_EQ(copy.view(), subtree);
     EXPECT_EQ(copy.get<int>("").take_value(), 3);
-    EXPECT_TRUE(copy.visit_pointer("/é~1z", [](const auto& number) {
-        EXPECT_EQ(number.view(), "5");
-    }));
+    expect_pointer_text(copy, "/é~1z", "5");
     EXPECT_EQ(copy.get<int>("f").take_value(), 6);
     EXPECT_EQ(copy.get<int>("x/y").status(), ruvia::unique_lookup_status::repeated);
     EXPECT_FALSE(copy.visit_pointer("/x~1y", [](const auto&) {
@@ -491,9 +475,7 @@ TEST(Ruvia, json_value_clones_nested_indexes_independently_of_the_parent_documen
     }));
     EXPECT_TRUE(copy.visit_pointer("/b", [](const ruvia::json_value& items) {
         const auto nested = items.clone();
-        EXPECT_TRUE(nested.visit_pointer("/0/a~1b/m~0n", [](const auto& number) {
-            EXPECT_EQ(number.view(), "42");
-        }));
+        expect_pointer_text(nested, "/0/a~1b/m~0n", "42");
         EXPECT_TRUE(nested.visit_pointer("/1", [](const auto& value) {
             EXPECT_TRUE(value.clone().is_null());
         }));
@@ -515,115 +497,69 @@ TEST(Ruvia, json_object_clone_rebases_a_trimmed_borrowed_root) {
 }
 
 TEST(Ruvia, json_value_visit_pointer_reads_nested_and_escaped_targets_without_copy) {
-    const auto parsed = ruvia::json_value::parse(R"({"user":{"count":42,"tags":["fast","zero"]},"escaped":{"a/b":{"m~n":true}}})");
-    ASSERT_TRUE(parsed.has_value());
-    const auto& root = parsed.value();
-    const char* const root_begin = root.view().data();
-    const char* const root_end = root_begin + root.view().size();
-
-    bool visited_root = false;
-    EXPECT_TRUE(root.visit_pointer("", [&](const ruvia::json_value& visited) {
-        visited_root = true;
-        EXPECT_EQ(&visited, &root);
-        EXPECT_EQ(visited.view().data(), root_begin);
-    }));
-    EXPECT_TRUE(visited_root);
-
-    bool visited_user = false;
-    EXPECT_TRUE(root.visit_pointer("/user", [&](const ruvia::json_value& visited) {
-        visited_user = true;
-        EXPECT_TRUE(visited.is_object());
-        EXPECT_GE(visited.view().data(), root_begin);
-        EXPECT_LE(visited.view().data() + visited.view().size(), root_end);
-        EXPECT_EQ(visited.view(), R"({"count":42,"tags":["fast","zero"]})");
-    }));
-    EXPECT_TRUE(visited_user);
-
-    bool visited_count = false;
-    EXPECT_TRUE(root.visit_pointer("/user/count", [&](const ruvia::json_value& visited) {
-        visited_count = true;
-        EXPECT_GE(visited.view().data(), root_begin);
-        EXPECT_LE(visited.view().data() + visited.view().size(), root_end);
-        EXPECT_EQ(visited.get<int>(), 42);
-    }));
-    EXPECT_TRUE(visited_count);
-
-    bool visited_tag = false;
-    EXPECT_TRUE(root.visit_pointer("/user/tags/1", [&](const ruvia::json_value& visited) {
-        visited_tag = true;
-        EXPECT_TRUE(visited.is_string());
-        EXPECT_GE(visited.view().data(), root_begin);
-        EXPECT_LE(visited.view().data() + visited.view().size(), root_end);
-        const auto text = visited.get<ruvia::string>();
-        ASSERT_TRUE(text.has_value());
-        EXPECT_EQ(text->view(), "zero");
-    }));
-    EXPECT_TRUE(visited_tag);
-
-    bool visited_escaped = false;
-    EXPECT_TRUE(root.visit_pointer("/escaped/a~1b/m~0n", [&](const ruvia::json_value& visited) {
-        visited_escaped = true;
-        EXPECT_GE(visited.view().data(), root_begin);
-        EXPECT_LE(visited.view().data() + visited.view().size(), root_end);
-        EXPECT_EQ(visited.get<bool>(), true);
-    }));
-    EXPECT_TRUE(visited_escaped);
-
-    bool visited_missing = false;
-    const auto mark_visited = [&](const ruvia::json_value&) {
-        visited_missing = true;
+    const auto root = ruvia::json_value::parse(R"({"user":{"count":42,"tags":["fast","zero"]},"escaped":{"a/b":{"m~n":true}}})").value();
+    const auto check = [&](std::string_view path, std::string_view expected, const auto& inspect) {
+        SCOPED_TRACE(path);
+        const auto offset = root.view().find(expected);
+        ASSERT_NE(offset, std::string_view::npos);
+        int calls = 0;
+        EXPECT_TRUE(root.visit_pointer(path, [&](const ruvia::json_value& visited) {
+            ++calls;
+            EXPECT_EQ(visited.view().data(), root.view().data() + offset);
+            EXPECT_EQ(visited.view(), expected);
+            inspect(visited);
+        }));
+        EXPECT_EQ(calls, 1);
     };
-    EXPECT_FALSE(root.visit_pointer("/user/missing", mark_visited));
-    EXPECT_FALSE(root.visit_pointer("/user/tags/9", mark_visited));
-    EXPECT_FALSE(root.visit_pointer("user", mark_visited));
-    EXPECT_FALSE(root.visit_pointer("/user/tags/-", mark_visited));
-    EXPECT_FALSE(root.visit_pointer("/escaped/bad~2", mark_visited));
-    EXPECT_FALSE(visited_missing);
+    check("", root.view(), [&](const ruvia::json_value& value) {
+        EXPECT_EQ(&value, &root);
+    });
+    check("/user", R"({"count":42,"tags":["fast","zero"]})", [](const ruvia::json_value& value) {
+        EXPECT_TRUE(value.is_object());
+    });
+    check("/user/count", "42", [](const ruvia::json_value& value) {
+        EXPECT_EQ(value.get<int>(), 42);
+    });
+    check("/user/tags/1", R"("zero")", [](const ruvia::json_value& value) {
+        EXPECT_TRUE(value.is_string());
+        const auto text = value.get<ruvia::string>();
+        ASSERT_TRUE(text);
+        EXPECT_EQ(text->view(), "zero");
+    });
+    check("/escaped/a~1b/m~0n", "true", [](const ruvia::json_value& value) {
+        EXPECT_EQ(value.get<bool>(), true);
+    });
+    for (const auto path : {"/user/missing", "/user/tags/9", "user", "/user/tags/-", "/escaped/bad~2"}) {
+        SCOPED_TRACE(path);
+        EXPECT_FALSE(root.visit_pointer(path, [](const ruvia::json_value&) {
+            ADD_FAILURE() << "unexpected visit";
+        }));
+    }
 }
 
 TEST(Ruvia, append_json_into_prereserved_buffer_avoids_reallocation) {
-    const auto value_parsed = ruvia::json_value::parse(R"({"nested":{"items":[1,2,3],"flag":true}})");
-    const auto object_parsed = ruvia::json_object::parse(R"({"name":"ruvia","ok":false})");
-    ASSERT_TRUE(value_parsed.has_value());
-    ASSERT_TRUE(object_parsed.has_value());
-
-    const auto& value = value_parsed.value();
-    const auto& object = object_parsed.value();
-    const ruvia::json_value empty_value;
-    const ruvia::json_object empty_object;
-
-    constexpr std::string_view expected_items = "[1,2,3]";
-    const std::size_t required = std::string_view("{\"v\":").size() + value.view().size() + std::string_view(",\"o\":").size() + object.view().size() + std::string_view(",\"n\":").size() + expected_items.size() + std::string_view(",\"ev\":null,\"eo\":{}}").size();
-
+    const auto value = ruvia::json_value::parse(R"({"nested":{"items":[1,2,3],"flag":true}})").value();
+    const auto object = ruvia::json_object::parse(R"({"name":"ruvia","ok":false})").value();
+    constexpr std::string_view expected = R"({"v":{"nested":{"items":[1,2,3],"flag":true}},"o":{"name":"ruvia","ok":false},"n":[1,2,3],"ev":null,"eo":{}})";
     std::string output;
-    output.reserve(required + 32U);
-    const std::size_t reserved_capacity = output.capacity();
-    const char* const reserved_data = output.data();
-
-    output.append("{\"v\":");
-    ruvia::append_json(output, value);
-    EXPECT_EQ(output.capacity(), reserved_capacity);
-    EXPECT_EQ(output.data(), reserved_data);
-
-    output.append(",\"o\":");
-    ruvia::append_json(output, object);
-    EXPECT_EQ(output.capacity(), reserved_capacity);
-    EXPECT_EQ(output.data(), reserved_data);
-
-    output.append(",\"n\":");
+    output.reserve(expected.size() + 32U);
+    const auto capacity = output.capacity();
+    const auto* storage = output.data();
+    const auto append = [&](std::string_view prefix, const auto& token) {
+        output.append(prefix);
+        ruvia::append_json(output, token);
+        EXPECT_EQ(output.capacity(), capacity);
+        EXPECT_EQ(output.data(), storage);
+    };
+    append(R"({"v":)", value);
+    append(R"(,"o":)", object);
     ASSERT_TRUE(value.visit_pointer("/nested/items", [&](const ruvia::json_value& visited) {
-        ruvia::append_json(output, visited);
+        append(R"(,"n":)", visited);
     }));
-    EXPECT_EQ(output.capacity(), reserved_capacity);
-    EXPECT_EQ(output.data(), reserved_data);
-
-    output.append(",\"ev\":");
-    ruvia::append_json(output, empty_value);
-    output.append(",\"eo\":");
-    ruvia::append_json(output, empty_object);
+    append(R"(,"ev":)", ruvia::json_value{});
+    append(R"(,"eo":)", ruvia::json_object{});
     output.push_back('}');
-
-    EXPECT_EQ(output.capacity(), reserved_capacity);
-    EXPECT_EQ(output.data(), reserved_data);
-    EXPECT_EQ(output, R"({"v":{"nested":{"items":[1,2,3],"flag":true}},"o":{"name":"ruvia","ok":false},"n":[1,2,3],"ev":null,"eo":{}})");
+    EXPECT_EQ(output.capacity(), capacity);
+    EXPECT_EQ(output.data(), storage);
+    EXPECT_EQ(output, expected);
 }

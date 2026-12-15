@@ -61,10 +61,8 @@ RUVIA_MODEL(string_rules_model,
         RUVIA_EACH(RUVIA_MIN(0, "score must be >= 0"))));
 
 inline void validate_range_order(const auto& m, auto& v) {
-    if (m.template has_value<"min_val">() && m.template has_value<"max_val">()) {
-        if (m.template get<"min_val">() > m.template get<"max_val">()) {
-            v.add("max_val", "invalid_range", "max_val must be >= min_val");
-        }
+    if (m.template has_value<"min_val">() && m.template has_value<"max_val">() && m.template get<"min_val">() > m.template get<"max_val">()) {
+        v.add("max_val", "invalid_range", "max_val must be >= min_val");
     }
 }
 
@@ -182,6 +180,7 @@ TEST(RuviaHttpModel, model_rfc3339_rejects_offsets_that_leave_the_writable_year_
 
 TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_bytes_roundtrip) {
     using namespace ruvia::test_model_ns;
+    using namespace std::chrono;
 
     constexpr std::string_view json_in = R"({
         "userId": "550E8400-E29B-41D4-A716-446655440000",
@@ -210,39 +209,40 @@ TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_byte
     ASSERT_TRUE(m.optional<"tax_rate">().has_value());
     EXPECT_EQ(*m.optional<"tax_rate">(), ruvia::decimal("0.0750"));
     EXPECT_EQ(m.get<"status_code">(), order_status::paid);
-    EXPECT_EQ(m.get<"birth_date">(), (std::chrono::year{1995} / 12 / 31));
-    // 10:30:00.250+02:00 == 08:30:00.250Z
-    const auto expected_tp = std::chrono::sys_days{std::chrono::year{2026} / 5 / 1} + std::chrono::hours{8} + std::chrono::minutes{30} + std::chrono::milliseconds{250};
-    EXPECT_EQ(m.get<"created_at">(), expected_tp);
-    // Defaulted optional field returns direct const uint32_t&!
+    EXPECT_EQ(m.get<"birth_date">(), (year{1995} / 12 / 31));
+    EXPECT_EQ(m.get<"created_at">(), sys_days{year{2026} / 5 / 1} + 8h + 30min + 250ms);
     EXPECT_EQ(m.get<"page_size">(), 20U);
 
-    ASSERT_TRUE(m.get<"raw_b64">().has_value());
-    EXPECT_EQ(m.get<"raw_b64">()->size(), std::size_t{2});
-    EXPECT_EQ((*m.get<"raw_b64">())[0], std::byte{0xFB});
-    EXPECT_EQ((*m.get<"raw_b64">())[1], std::byte{0xFF});
+    const auto& raw = m.get<"raw_b64">();
+    ASSERT_TRUE(raw.has_value());
+    ASSERT_EQ(raw->size(), 2U);
+    EXPECT_EQ((*raw)[0], std::byte{0xFB});
+    EXPECT_EQ((*raw)[1], std::byte{0xFF});
     ASSERT_TRUE(m.get<"raw_b64url">().has_value());
-    EXPECT_EQ(*m.get<"raw_b64url">(), *m.get<"raw_b64">());
-    ASSERT_TRUE(m.get<"raw_hex">().has_value());
-    EXPECT_EQ(m.get<"raw_hex">()->size(), std::size_t{3});
-    EXPECT_EQ((*m.get<"raw_hex">())[1], std::byte{0xAB});
+    EXPECT_EQ(*m.get<"raw_b64url">(), *raw);
+    const auto& hex = m.get<"raw_hex">();
+    ASSERT_TRUE(hex.has_value());
+    ASSERT_EQ(hex->size(), 3U);
+    EXPECT_EQ((*hex)[1], std::byte{0xAB});
 
-    // Deep clone + JSON serialization roundtrip
     auto cloned = m.clone();
-    const std::string out_json = ruvia::to_json(cloned);
-    EXPECT_NE(out_json.find(R"("snowflakeId":"9007199254740993")"), std::string::npos);
-    EXPECT_NE(out_json.find(R"("unitPrice":"12345.6789")"), std::string::npos);
-    EXPECT_NE(out_json.find(R"("taxRate":0.075)"), std::string::npos);
-    EXPECT_NE(out_json.find(R"("createdAt":"2026-05-01T08:30:00.250Z")"), std::string::npos);
-    EXPECT_NE(out_json.find(R"("rawB64":"+/8=")"), std::string::npos);
-    EXPECT_NE(out_json.find(R"("rawB64url":"-_8")"), std::string::npos);
-    EXPECT_NE(out_json.find(R"("rawHex":"01abff")"), std::string::npos);
+    const auto out_json = ruvia::to_json(cloned);
+    for (const auto field : {
+             R"("snowflakeId":"9007199254740993")",
+             R"("unitPrice":"12345.6789")",
+             R"("taxRate":0.075)",
+             R"("createdAt":"2026-05-01T08:30:00.250Z")",
+             R"("rawB64":"+/8=")",
+             R"("rawB64url":"-_8")",
+             R"("rawHex":"01abff")",
+         }) {
+        EXPECT_NE(out_json.find(field), std::string::npos) << field;
+    }
 
     const auto reparsed = ruvia::parse_json<scalar_and_rich_model>(out_json);
     ASSERT_TRUE(reparsed.has_value());
     EXPECT_EQ(reparsed.value().get<"snowflake_id">(), 9007199254740993LL);
 
-    // outbound_bytes zero-copy handoff from ruvia::bytes && and ruvia::string &&
     auto taken_b64 = std::move(cloned).take<"raw_b64">();
     ASSERT_TRUE(taken_b64.has_value());
     ruvia::outbound_bytes ob(std::move(*taken_b64));
@@ -298,8 +298,6 @@ TEST(RuviaHttpModel, rfc9562_uuid_text_roundtrips_through_json_and_form) {
 TEST(RuviaHttpModel, utf8_chars_vs_bytes_aliases_each_rules_and_cross_field_validate) {
     using namespace ruvia::test_model_ns;
 
-    // "你好" is 2 UTF-8 codepoints (passes MIN_CHARS(2)..MAX_CHARS(4)) and 6 UTF-8 bytes (passes MAX_BYTES(12)),
-    // accepted via RUVIA_ALIAS("nick")!
     const auto ok = ruvia::parse_json<string_rules_model>(R"({
         "nick": "你好",
         "external_ref": "550e8400-e29b-41d4-a716-446655440000",
@@ -307,25 +305,26 @@ TEST(RuviaHttpModel, utf8_chars_vs_bytes_aliases_each_rules_and_cross_field_vali
         "scores": {"alice": 10, "bob": 0}
     })");
     ASSERT_TRUE(ok.has_value());
-    EXPECT_EQ(ok.value().get<"display_name">().view(), "你好");
-    ASSERT_TRUE(ok.value().get<"scores">().has_value());
-    ASSERT_NE(ok.value().get<"scores">()->find("alice"), nullptr);
-    EXPECT_EQ(*ok.value().get<"scores">()->find("alice"), 10);
+    EXPECT_EQ(ok->get<"display_name">().view(), "你好");
+    const auto& scores = ok->get<"scores">();
+    ASSERT_TRUE(scores.has_value());
+    const auto* alice = scores->find("alice");
+    ASSERT_NE(alice, nullptr);
+    EXPECT_EQ(*alice, 10);
 
-    // "你" is 3 bytes (>= 2 bytes!) but only 1 UTF-8 char -> fails MIN_CHARS(2)!
-    const auto too_few_chars = ruvia::parse_json<string_rules_model>(R"({"display_name": "你"})");
-    ASSERT_FALSE(too_few_chars.has_value());
-    ASSERT_EQ(too_few_chars.error().issues().size(), std::size_t{1});
-    EXPECT_EQ(too_few_chars.error().issues()[0].field(), "display_name");
-    EXPECT_EQ(too_few_chars.error().issues()[0].message(), "at least 2 chars");
+    // One codepoint in three bytes, or four codepoints in sixteen bytes.
+    for (const auto& [input, message] : {
+             std::pair{R"({"display_name": "你"})", "at least 2 chars"},
+             std::pair{R"({"display_name": "😀😀😀😀"})", "at most 12 bytes"},
+         }) {
+        SCOPED_TRACE(input);
+        const auto result = ruvia::parse_json<string_rules_model>(input);
+        ASSERT_FALSE(result.has_value());
+        ASSERT_EQ(result.error().issues().size(), 1U);
+        EXPECT_EQ(result.error().issues().front().field(), "display_name");
+        EXPECT_EQ(result.error().issues().front().message(), message);
+    }
 
-    // 4 4-byte emoji ("😀😀😀😀") = 4 chars (passes MAX_CHARS(4)) but 16 bytes -> fails MAX_BYTES(12)!
-    const auto too_many_bytes = ruvia::parse_json<string_rules_model>(R"({"display_name": "😀😀😀😀"})");
-    ASSERT_FALSE(too_many_bytes.has_value());
-    ASSERT_EQ(too_many_bytes.error().issues().size(), std::size_t{1});
-    EXPECT_EQ(too_many_bytes.error().issues()[0].message(), "at most 12 bytes");
-
-    // Element rules RUVIA_EACH on array & map report exact indexed/keyed paths!
     const auto bad_elems = ruvia::parse_json<string_rules_model>(R"({
         "display_name": "abcd",
         "external_ref": "not-a-uuid",
@@ -340,7 +339,6 @@ TEST(RuviaHttpModel, utf8_chars_vs_bytes_aliases_each_rules_and_cross_field_vali
     EXPECT_EQ(issues[1].field(), "tags[1]");
     EXPECT_EQ(issues[2].field(), "scores.mallory");
 
-    // Cross-field RUVIA_MODEL_VALIDATE
     const auto bad_range = ruvia::parse_json<range_filter_model>(R"({"min_val": 50, "max_val": 10})");
     ASSERT_FALSE(bad_range.has_value());
     ASSERT_EQ(bad_range.error().issues().size(), std::size_t{1});
@@ -363,12 +361,10 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     ASSERT_FALSE(unknown_tag.error().issues().empty());
     EXPECT_EQ(unknown_tag.error().issues()[0].code(), "one_of");
 
-    // Bugfix 1: to_json throws std::logic_error when a REQUIRED field is unset!
     range_filter_model incomplete;
     incomplete.set<"min_val">(1);
     EXPECT_THROW((void)ruvia::to_json(incomplete), std::logic_error);
 
-    // Bugfix 2: Nested model validation error paths inside array & map!
     const auto bad_nested = ruvia::parse_json<nested_parent>(R"({
         "children": [{"age": 21}, {"age": 12}],
         "by_key": {"teen": {"age": 15}}
@@ -378,7 +374,6 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     EXPECT_EQ(bad_nested.error().issues()[0].field(), "children[1].age");
     EXPECT_EQ(bad_nested.error().issues()[1].field(), "by_key.teen.age");
 
-    // Bugfix 3: reject_unknown_fields_ collects ALL unknown fields across the object!
     const auto unknown_res = ruvia::parse_json<range_filter_model>(
         R"({"extra_a": [1, 2, {"deep": true}], "min_val": 1, "extra_b": "skip", "max_val": 5})",
         {.reject_unknown_fields_ = true});
@@ -395,9 +390,7 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     EXPECT_EQ(escaped.value().view(), "0123456789abcdef\"xy");
 
     EXPECT_THROW((void)ruvia::parse_json<ruvia::string>(escaped_wire, {.max_representation_bytes_ = 0}), std::invalid_argument);
-    const auto escaped_without_budget = ruvia::parse_json<ruvia::string>(
-        escaped_wire, {.max_representation_bytes_ = 1});
-    EXPECT_FALSE(escaped_without_budget.has_value());
+    EXPECT_FALSE(ruvia::parse_json<ruvia::string>(escaped_wire, {.max_representation_bytes_ = 1}).has_value());
 
     // parse_json owns string fields independently of the source buffer.
     std::string backing = R"({"display_name": "zero"})";
@@ -406,17 +399,18 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     backing.replace(backing.find("zero"), 4, "muta");
     EXPECT_EQ(parsed_owned.value().get<"display_name">().view(), "zero");
 
-    // Repeated-key array<T> in parse_form!
     const auto form = ruvia::parse_form<form_array_model>("id=10&tag=alpha&id=20&tag=beta&id=30");
     ASSERT_TRUE(form.has_value());
-    ASSERT_EQ(form.value().get<"id">().size(), std::size_t{3});
-    EXPECT_EQ(form.value().get<"id">()[0], 10);
-    EXPECT_EQ(form.value().get<"id">()[1], 20);
-    EXPECT_EQ(form.value().get<"id">()[2], 30);
-    ASSERT_TRUE(form.value().get<"tag">().has_value());
-    ASSERT_EQ(form.value().get<"tag">()->size(), std::size_t{2});
-    EXPECT_EQ((*form.value().get<"tag">())[0].view(), "alpha");
-    EXPECT_EQ((*form.value().get<"tag">())[1].view(), "beta");
+    const auto& ids = form->get<"id">();
+    ASSERT_EQ(ids.size(), 3U);
+    EXPECT_EQ(ids[0], 10);
+    EXPECT_EQ(ids[1], 20);
+    EXPECT_EQ(ids[2], 30);
+    const auto& tags = form->get<"tag">();
+    ASSERT_TRUE(tags.has_value());
+    ASSERT_EQ(tags->size(), 2U);
+    EXPECT_EQ((*tags)[0].view(), "alpha");
+    EXPECT_EQ((*tags)[1].view(), "beta");
 
     const auto wrong_item = ruvia::parse_form<form_array_model>("id=10&id=invalid");
     ASSERT_FALSE(wrong_item.has_value());
@@ -480,8 +474,9 @@ TEST(Ruvia, model_decimal_scale_overflow_uint64_bounds_tagged_variant_self_move_
     ASSERT_NE(tagged.get_if<variant_alpha>(), nullptr);
     EXPECT_EQ(tagged.get_if<variant_alpha>()->get<"text">().view(), "self-owned-payload-exceeding-sso-buffer");
 
-    EXPECT_THROW((void)ruvia::to_json(ruvia::civil_date{std::chrono::year{10000}, std::chrono::January, std::chrono::day{1}}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::to_json(ruvia::civil_date{std::chrono::year{-1}, std::chrono::January, std::chrono::day{1}}), std::invalid_argument);
+    for (const int year : {10000, -1}) {
+        EXPECT_THROW((void)ruvia::to_json(std::chrono::year{year} / 1 / 1), std::invalid_argument) << year;
+    }
 }
 
 TEST(RuviaHttpModel, tagged_variant_roundtrips_declared_and_empty_discriminator_keys) {
@@ -640,11 +635,11 @@ TEST(RuviaHttpModel, macro_free_model_and_validator_check_report_the_same_rule_i
     ASSERT_EQ(rejected.error().issues().size(), std::size_t{1});
     EXPECT_EQ(rejected.error().issues()[0], ruvia::validation_issue({.field_ = "emailAddress", .code_ = "email", .message_ = "bad email"}));
 
-    std::vector<ruvia::string> tags;
+    signup_form form;
+    form.set<"email">("a@b.co");
+    auto& tags = form.ensure<"tags">();
     tags.emplace_back("ok");
     tags.emplace_back("x");
-    signup_form form;
-    form.set<"email">("a@b.co").set<"tags">(ruvia::array<ruvia::string>(std::move(tags)));
     ruvia::validator model_checks;
     ruvia::validate_model(form, model_checks);
     ruvia::validator direct_checks;
@@ -664,17 +659,18 @@ TEST(Ruvia, model_map_erase_works_on_parsed_json_strings) {
     EXPECT_TRUE(values.erase("beta"));
     EXPECT_FALSE(values.erase("beta"));
     EXPECT_EQ(values.size(), std::size_t{2});
-    ASSERT_NE(values.find("alpha"), nullptr);
-    EXPECT_EQ(values.find("alpha")->view(), "one");
-    ASSERT_NE(values.find("gamma"), nullptr);
-    EXPECT_EQ(values.find("gamma")->view(), "three");
+    for (const auto& [key, expected] : {std::pair{"alpha", "one"}, std::pair{"gamma", "three"}}) {
+        const auto* value = values.find(key);
+        ASSERT_NE(value, nullptr) << key;
+        EXPECT_EQ(value->view(), expected);
+    }
 }
 
 TEST(RuviaHttpModel, one_of_rule_accepts_listed_values_and_rejects_others) {
     using ruvia::test_model_ns::plan_tier_model;
 
-    for (const std::string_view allowed : {"free", "pro"}) {
-        const auto parsed = ruvia::parse_json<plan_tier_model>(std::string(R"({"tier":")") + std::string(allowed) + R"("})");
+    for (const auto allowed : {"free", "pro"}) {
+        const auto parsed = ruvia::parse_json<plan_tier_model>(std::string(R"({"tier":")") + allowed + R"("})");
         ASSERT_TRUE(parsed.has_value());
         EXPECT_EQ(parsed.value().get<"tier">().view(), allowed);
     }
@@ -759,8 +755,9 @@ TEST(RuviaHttpModel, map_large_indexed_operations_uniqueness_equality_and_erase_
     for (int index = 149; index >= 0; --index) {
         const std::string key = "key_" + std::to_string(index);
         EXPECT_TRUE(values.contains(key));
-        ASSERT_NE(values.find(key), nullptr);
-        EXPECT_EQ(*values.find(key), index * 3);
+        const auto* value = values.find(key);
+        ASSERT_NE(value, nullptr);
+        EXPECT_EQ(*value, index * 3);
         reversed.insert_or_assign(key, index * 3);
     }
     EXPECT_TRUE(values == reversed);
@@ -810,10 +807,7 @@ TEST(RuviaHttpModel, parse_form_rejects_unknown_fields_when_configured) {
 }
 
 TEST(RuviaHttpModel, parse_form_enforces_element_and_token_quotas_against_flood) {
-    std::string flood = "title=ok";
-    for (int index = 0; index < 8; ++index) {
-        flood += "&a=";
-    }
+    constexpr std::string_view flood = "title=ok&a=&a=&a=&a=&a=&a=&a=&a=";
 
     const auto within_limit = ruvia::parse_form<form_security_model>(flood, {.max_array_elements_ = 8});
     ASSERT_TRUE(within_limit.has_value());
@@ -831,51 +825,43 @@ TEST(RuviaHttpModel, parse_form_enforces_element_and_token_quotas_against_flood)
 }
 
 TEST(RuviaHttpModel, parse_form_rejects_malformed_utf8_and_embedded_nul_in_strings) {
-    const std::string raw_nul_scalar("title=ab\0cd", 11);
-    const std::string raw_bad_utf8_scalar = "title=ok\xFF";
-    for (const std::string_view body : {
-             std::string_view("title=hello%00world"),
-             std::string_view(raw_nul_scalar),
-             std::string_view("title=%FF"),
-             std::string_view("title=%E4%BD"),
-             std::string_view("title=%ED%A0%80"),
-             std::string_view(raw_bad_utf8_scalar),
+    using namespace std::string_view_literals;
+    for (const auto& [body, field] : {
+             std::pair{"title=hello%00world"sv, "title"},
+             std::pair{"title=ab\0cd"sv, "title"},
+             std::pair{"title=%FF"sv, "title"},
+             std::pair{"title=%E4%BD"sv, "title"},
+             std::pair{"title=%ED%A0%80"sv, "title"},
+             std::pair{"title=ok\xFF"sv, "title"},
+             std::pair{"title=valid&a=first&a=bad%00nul"sv, "a[1]"},
+             std::pair{"title=valid&a=first&a=%C0%AF"sv, "a[1]"},
          }) {
+        SCOPED_TRACE(body);
         const auto result = ruvia::parse_form<form_security_model>(body);
-        ASSERT_FALSE(result.has_value()) << body;
+        ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
         ASSERT_EQ(result.error().issues().size(), 1U);
-        EXPECT_EQ(result.error().issues()[0].field(), "title");
-        EXPECT_EQ(result.error().issues()[0].code(), "invalid_type");
-    }
-
-    for (const std::string_view body : {
-             std::string_view("title=valid&a=first&a=bad%00nul"),
-             std::string_view("title=valid&a=first&a=%C0%AF"),
-         }) {
-        const auto result = ruvia::parse_form<form_security_model>(body);
-        ASSERT_FALSE(result.has_value()) << body;
-        EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
-        ASSERT_EQ(result.error().issues().size(), 1U);
-        EXPECT_EQ(result.error().issues()[0].field(), "a[1]");
-        EXPECT_EQ(result.error().issues()[0].code(), "invalid_type");
+        EXPECT_EQ(result.error().issues().front().field(), field);
+        EXPECT_EQ(result.error().issues().front().code(), "invalid_type");
     }
 }
 
 TEST(RuviaHttpModel, model_parse_options_zero_quotas_throw_invalid_argument) {
-    const auto token = ruvia::json_object::parse(R"({"title":"ok"})").value();
-    const auto val_token = ruvia::json_value::parse(R"({"title":"ok"})").value();
-    for (const ruvia::model_parse_options bad_options : {
-             ruvia::model_parse_options{.max_array_elements_ = 0},
-             ruvia::model_parse_options{.max_representation_bytes_ = 0},
-             ruvia::model_parse_options{.max_scanned_tokens_ = 0},
+    using ruvia::model_parse_options;
+    constexpr std::string_view json = R"({"title":"ok"})";
+    const auto token = ruvia::json_object::parse(json).value();
+    const auto val_token = ruvia::json_value::parse(json).value();
+    for (const auto& bad_options : {
+             model_parse_options{.max_array_elements_ = 0},
+             model_parse_options{.max_representation_bytes_ = 0},
+             model_parse_options{.max_scanned_tokens_ = 0},
          }) {
-        EXPECT_THROW((void)ruvia::parse_json<form_security_model>(R"({"title":"ok"})", bad_options), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::parse_json<form_security_model>(json, bad_options), std::invalid_argument);
         EXPECT_THROW((void)ruvia::parse_form<form_security_model>("title=ok", bad_options), std::invalid_argument);
         EXPECT_THROW((void)ruvia::from_json<form_security_model>(token, bad_options), std::invalid_argument);
         EXPECT_THROW((void)ruvia::from_json<form_security_model>(val_token, bad_options), std::invalid_argument);
         EXPECT_THROW((void)ruvia::json_value::parse("[1]", bad_options), std::invalid_argument);
-        EXPECT_THROW((void)ruvia::json_object::parse(R"({"title":"ok"})", bad_options), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::json_object::parse(json, bad_options), std::invalid_argument);
     }
 }
 
@@ -903,26 +889,23 @@ TEST(RuviaHttpModel, parse_form_distinguishes_duplicate_scalars_from_failed_arra
     ASSERT_FALSE(parsed.has_value());
     const auto& issues = parsed.error().issues();
     ASSERT_EQ(issues.size(), 2U);
-    EXPECT_TRUE(std::ranges::any_of(issues, [](const auto& issue) {
-        return issue.field() == "title" && issue.code() == "duplicate";
-    }));
-    EXPECT_TRUE(std::ranges::any_of(issues, [](const auto& issue) {
-        return issue.field() == "a[1]" && issue.code() == "invalid_type";
-    }));
+    for (const auto& [field, code] : {std::pair{"title", "duplicate"}, std::pair{"a[1]", "invalid_type"}}) {
+        EXPECT_TRUE(std::ranges::any_of(issues, [&](const auto& issue) {
+            return issue.field() == field && issue.code() == code;
+        })) << field;
+    }
 }
 
 TEST(RuviaHttpModel, parse_form_decoded_byte_budget_blocks_plus_encoded_amplification) {
     const std::string plus_value = "+" + std::string(700, 'a');
     const ruvia::model_parse_options tight{.max_representation_bytes_ = sizeof(form_security_model) + 300};
 
-    const auto over_string = ruvia::parse_form<form_security_model>("title=" + plus_value, tight);
-    ASSERT_FALSE(over_string.has_value());
-    EXPECT_EQ(over_string.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+    for (const auto& body : {"title=" + plus_value, "title=ok&" + plus_value + "=1"}) {
+        const auto result = ruvia::parse_form<form_security_model>(body, tight);
+        ASSERT_FALSE(result.has_value()) << body;
+        EXPECT_EQ(result.error().code(), ruvia::model_parse_error::code_type::invalid_format);
+    }
 
-    const auto over_name = ruvia::parse_form<form_security_model>("title=ok&" + plus_value + "=1", tight);
-    ASSERT_FALSE(over_name.has_value());
-    EXPECT_EQ(over_name.error().code(), ruvia::model_parse_error::code_type::invalid_format);
-
-    const auto over_scalar = ruvia::parse_form<ruvia::test_model_ns::enabled_flags_model>("flags=" + plus_value, {.max_representation_bytes_ = sizeof(ruvia::test_model_ns::enabled_flags_model) + 300});
-    ASSERT_FALSE(over_scalar.has_value());
+    using ruvia::test_model_ns::enabled_flags_model;
+    EXPECT_FALSE(ruvia::parse_form<enabled_flags_model>("flags=" + plus_value, {.max_representation_bytes_ = sizeof(enabled_flags_model) + 300}).has_value());
 }

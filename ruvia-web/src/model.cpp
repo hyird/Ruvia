@@ -247,12 +247,15 @@ void json_parse_budget::add_issue(const model::model_path& target, std::string_v
     }
 }
 
-void json_parse_budget::record_unknown_field() {
+void json_parse_budget::record_unknown_field(std::size_t depth, std::string_view key) {
     if (!reject_unknown_fields_) {
         return;
     }
-    unknown_rejected_ = true;
-    add_issue(path(), "unknown_field", "is not declared");
+    if (exempt_top_level_jwt_claims_ && depth == 0 && key.size() == 3 &&
+        (key == "iss" || key == "sub" || key == "aud" || key == "exp" || key == "nbf" || key == "iat" || key == "jti")) {
+        return;
+    }
+    add_issue(model::model_path(path(), key), "unknown_field", "is not declared");
 }
 
 bool json_parse_budget::consume_bytes(std::size_t bytes_value) noexcept {
@@ -1047,13 +1050,13 @@ std::shared_ptr<json_document> extract_indexed_json_subtree_with_budget(const in
     return doc;
 }
 
-bool skip_indexed_json_subtree_with_budget(const indexed_json_cursor& cursor, json_parse_budget& budget) noexcept {
+bool json_parse_budget::skip_value(const indexed_json_cursor& cursor, std::size_t) noexcept {
     if (!cursor.doc_ || cursor.node().child_count() == 0) {
-        return budget.consume_scanned_token();
+        return consume_scanned_token();
     }
     const auto& doc = *cursor.doc_;
     if (cursor.node_index_ == 0) {
-        return charge_subtree(budget, doc.nodes_.size(), doc.members_.size());
+        return charge_subtree(*this, doc.nodes_.size(), doc.members_.size());
     }
     const auto nodes = subtree_nodes(doc, cursor.node_index_);
     std::size_t members = 0;
@@ -1062,7 +1065,7 @@ bool skip_indexed_json_subtree_with_budget(const indexed_json_cursor& cursor, js
             members += node.child_count();
         }
     }
-    return charge_subtree(budget, nodes.size(), members);
+    return charge_subtree(*this, nodes.size(), members);
 }
 
 json_indexing_wire_sink::json_indexing_wire_sink() :
