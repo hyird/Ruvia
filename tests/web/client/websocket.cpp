@@ -518,7 +518,7 @@ TEST(Ruvia, websocket_client_handshake_sends_heads_beyond_the_retained_buffer) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
-    // Larger than the handshake head buffer first tried, within the limit.
+    // Larger than the retained write buffer, within the header limit.
     const std::string large_value(20 * 1024, 'v');
     std::exception_ptr peer_failure;
     bool received_large_header = false;

@@ -18,6 +18,7 @@
 #include <asio/ssl/error.hpp>
 
 #include "connection_lifecycle.h"
+#include "http1_client_output.h"
 #include "http_client_connection.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
@@ -52,21 +53,10 @@
 namespace ruvia::detail {
 namespace {
 
-constexpr std::size_t max_client_request_head_bytes = max_http_header_bytes + 1024;
 constexpr std::size_t response_read_chunk_bytes = 16384;
 constexpr std::size_t max_response_read_chunk_bytes = 65536;
 
-template <typename prepare_type>
-[[nodiscard]] http1_client_request_prepare_result prepare_http1_request_head(http_io_buffer& buffer, std::size_t max_head_bytes, const prepare_type& prepare) {
-    auto first = prepare(buffer.prepare((std::max)(buffer.capacity(), http_retained_string_bytes)));
-    const auto* too_small = std::get_if<http1_client_request_buffer_too_small>(&first);
-    if (too_small == nullptr || too_small->required_head_bytes() > max_head_bytes) {
-        return first;
-    }
-    return prepare(buffer.prepare(too_small->required_head_bytes()));
-}
-
-[[nodiscard]] http1_client_request_prepare_result prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, const http_client_response_state& exchange, http_io_buffer& write_buffer) {
+[[nodiscard]] http1_client_request_prepare_result prepare_client_head(http_client_pool& pool, const http_client_request_storage& request, const http_client_response_state& exchange, http_client_connection& connection) {
     client_prepared_request_scratch scratch;
     auto head = pool.policy().prepare_request(request, exchange, scratch);
     auto origin = request.route().origin_;
@@ -80,50 +70,39 @@ template <typename prepare_type>
         origin = http_origin_view(pool.config().scheme_, options);
     }
     const auto target_policy = pool.config().request_target_policy_;
-    const auto prepare = [&](std::span<char> buffer) {
-        if (const auto* websocket = request.websocket()) {
-            return prepare_http1_websocket_client_request(origin, head.target_, websocket->key_, websocket->negotiation_, head.headers_, buffer, head.field_source_, target_policy);
-        }
-        return prepare_http1_client_request(origin, head, buffer, {.request_target_policy_ = target_policy});
-    };
-    return prepare_http1_request_head(write_buffer, max_client_request_head_bytes, prepare);
+    const http1_client_send_buffer output{connection.write_buffer_, connection.transport_.secure() ? http_retained_string_bytes : 0};
+    if (const auto* websocket = request.websocket()) {
+        return encode_http1_websocket_request(origin, head.target_, websocket->key_, websocket->negotiation_, head.headers_, output, head.field_source_, target_policy);
+    }
+    return encode_http1_client_request(origin, head, output, {.request_target_policy_ = target_policy});
 }
 
 [[nodiscard]] std::array<asio::const_buffer, 1> single_part(std::string_view bytes) noexcept {
     return {asio::buffer(bytes)};
 }
 
-[[nodiscard]] std::span<const asio::const_buffer> coalesce_tls_write_parts(bool secure, http_io_buffer& write_buffer, std::span<asio::const_buffer> parts) {
-    std::size_t non_empty = 0;
-    std::size_t total_bytes = 0;
-    for (const auto& part : parts) {
-        if (part.size() == 0) {
-            continue;
-        }
-        ++non_empty;
-        if (part.size() > http_retained_string_bytes - total_bytes) {
-            return parts;
-        }
-        total_bytes += part.size();
+[[nodiscard]] std::span<const asio::const_buffer> prepare_upload_chunk(http_client_connection& connection, const http1_request_content_writer::chunk& chunk, std::span<asio::const_buffer, 3> parts) {
+    const auto prefix = chunk.prefix();
+    const auto payload = chunk.payload();
+    if (prefix.empty()) {
+        parts[0] = asio::buffer(payload);
+        return parts.first(1);
     }
-    if (!secure || non_empty <= 1) {
+    const auto suffix = chunk.suffix();
+    const auto overhead = prefix.size() + suffix.size();
+    if (!connection.transport_.secure() || payload.size() > http_retained_string_bytes - overhead) {
+        parts[0] = asio::buffer(prefix);
+        parts[1] = asio::buffer(payload);
+        parts[2] = asio::buffer(suffix);
         return parts;
     }
-    write_buffer.clear();
-    const auto first = parts.front();
-    const auto prepared = write_buffer.prepare(total_bytes);
-    if (static_cast<const char*>(first.data()) == prepared.data()) {
-        write_buffer.commit(first.size());
-    } else if (first.size() != 0) {
-        std::memcpy(prepared.data(), first.data(), first.size());
-        write_buffer.commit(first.size());
-    }
-    for (const auto& part : parts.subspan(1)) {
-        if (part.size() != 0) {
-            write_buffer.append(std::string_view(static_cast<const char*>(part.data()), part.size()));
-        }
-    }
-    parts[0] = asio::buffer(write_buffer.view());
+    // A framed chunk has a nonempty payload. All three sources are
+    // independent of the connection's completed head or previous chunk.
+    const auto output = prepare_http1_client_write(connection.write_buffer_, overhead + payload.size());
+    std::memcpy(output.data(), prefix.data(), prefix.size());
+    std::memcpy(output.data() + prefix.size(), payload.data(), payload.size());
+    std::memcpy(output.data() + prefix.size() + payload.size(), suffix.data(), suffix.size());
+    parts[0] = asio::buffer(output);
     return parts.first(1);
 }
 
@@ -226,22 +205,19 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
 
     auto* const upload = state_value.upload();
     auto& write_buffer = connection_.write_buffer_;
-    write_buffer.clear();
-    auto prepared_result = prepare_client_head(pool_, request, state_value, write_buffer);
-    auto* prepared = std::get_if<prepared_http1_client_request>(&prepared_result);
-    if (!prepared) {
-        const auto* failure = std::get_if<http1_client_request_prepare_error>(&prepared_result);
-        throw http_client_error(make_error_code(http_client_errc::invalid_request), failure != nullptr ? http1_client_request_prepare_error_message(*failure) : std::string_view("HTTP request head is too large"));
+    auto prepared_result = prepare_client_head(pool_, request, state_value, connection_);
+    if (const auto* failure = std::get_if<http1_client_request_prepare_error>(&prepared_result)) {
+        throw http_client_error(make_error_code(http_client_errc::invalid_request), http1_client_request_prepare_error_message(*failure));
     }
-    http1_client_response_parser parser(std::move(*prepared).take_exchange_state());
-    const auto* known = prepared->content().known_length_content();
-    const auto immediate_bytes = known != nullptr && !prepared->continue_gated() ? known->text().value_or(std::string_view{}) : std::string_view{};
+    auto& prepared = std::get<prepared_http1_client_request>(prepared_result);
+    http1_client_response_parser parser(std::move(prepared).take_exchange_state());
+    const auto immediate_bytes = http1_immediate_content(prepared.content(), prepared.continue_gated());
     const bool immediate_content = !immediate_bytes.empty();
 #ifdef RUVIA_ENABLE_HTTP3
     state_value.note_alt_svc_request_start();
 #endif
     if (!immediate_content) {
-        co_await write(single_part(prepared->head()));
+        co_await write(single_part(prepared.head()));
         write_buffer.clear_retaining_small();
     }
     if (upload == nullptr && !immediate_content) {
@@ -258,11 +234,14 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     restart_inactivity();
     std::array<asio::const_buffer, 2> parts;
     if (immediate_content) {
-        parts = {asio::buffer(prepared->head()), asio::buffer(immediate_bytes)};
-        const auto write_parts = coalesce_tls_write_parts(connection_.transport_.secure(), write_buffer, parts);
-        writers.spawn(write_immediate(write_parts, parser, immediate_completed, writer_failure));
+        parts[0] = asio::buffer(write_buffer.view());
+        const bool separate = write_buffer.size() == prepared.head().size();
+        if (separate) {
+            parts[1] = asio::buffer(immediate_bytes);
+        }
+        writers.spawn(write_immediate(std::span(parts).first(separate ? 2 : 1), parser, immediate_completed, writer_failure));
     } else {
-        writers.spawn(write_upload(state_value, http1_request_content_writer(*prepared), parser, writer_failure));
+        writers.spawn(write_upload(state_value, http1_request_content_writer(prepared), parser, writer_failure));
     }
     worker_timer_registration upload_completion_timer;
     std::exception_ptr receive_failure;
@@ -726,27 +705,20 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 if (!chunk) {
                     throw http_client_error(make_error_code(http_client_errc::invalid_request), "HTTP upload content length mismatch");
                 }
-                const auto& planned = *chunk;
-                std::array<asio::const_buffer, 3> parts{asio::buffer(planned.prefix()), asio::buffer(planned.payload()), asio::buffer(planned.suffix())};
-                const auto write_parts = coalesce_tls_write_parts(connection_.transport_.secure(), connection_.write_buffer_, parts);
+                std::array<asio::const_buffer, 3> parts;
+                const auto write_parts = prepare_upload_chunk(connection_, *chunk, parts);
                 co_await write(write_parts);
                 if (shared_inactivity_armed_) {
                     deadlines_.on_send_progress(state_value.informational_active());
                     restart_inactivity();
                 }
-                if (write_parts.size() == 1) {
-                    connection_.write_buffer_.clear_retaining_small();
-                }
                 writer.commit_chunk();
                 upload.output_.acknowledge_chunk();
                 continue;
             }
-            const auto required_bytes = http1_last_chunk_prefix.size() + http1_trailer_section_terminator.size() + upload.trailers_.storage_bytes() + upload.trailers_.size() * http_field_line_overhead;
-            constexpr std::size_t inline_ending_bytes = 256;
-            std::array<char, inline_ending_bytes> inline_ending;
-            http_io_buffer scratch;
-            const auto finish_buffer = required_bytes <= inline_ending.size() ? std::span<char>(inline_ending.data(), required_bytes) : scratch.prepare(required_bytes);
             const auto ending = [&] {
+                const auto required_bytes = upload.config_.content_length_ ? 0 : http1_last_chunk_prefix.size() + http1_trailer_section_terminator.size() + upload.trailers_.storage_bytes() + upload.trailers_.size() * http_field_line_overhead;
+                const auto finish_buffer = prepare_http1_client_write(connection_.write_buffer_, required_bytes);
                 const inline_http_header_views trailers(upload.trailers_);
                 return writer.plan_finish(finish_buffer, trailers.view());
             }();
@@ -766,6 +738,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             } completion(upload);
             if (const auto bytes = *ending; !bytes.empty()) {
                 co_await write(single_part(bytes));
+                connection_.write_buffer_.clear_retaining_small();
             }
             writer.commit_finish();
             const auto completed = parser.complete_request_content();

@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include "http1_client_output.h"
 #include "http1_client_request_fields.h"
 #include "http_connection_fields.h"
 #include "http_field_kind.h"
@@ -224,7 +225,7 @@ struct request_head_write_plan final {
     return content;
 }
 
-[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, std::span<char> head_buffer, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers = {}) {
+[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers = {}) {
     if (!detail::is_valid_http_request_field_source(field_source)) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
     }
@@ -299,7 +300,8 @@ struct request_head_write_plan final {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
     }
     const auto head_bytes = head_budget.bytes();
-    if (head_buffer.size() < head_bytes) {
+    const auto* fixed = std::get_if<std::span<char>>(&destination);
+    if (fixed != nullptr && fixed->size() < head_bytes) {
         return detail::http1_client_request_prepare_result_access::buffer_too_small(head_bytes);
     }
 
@@ -311,20 +313,38 @@ struct request_head_write_plan final {
     const auto content_state = expect_continue ? detail::http1_client_initial_content_state::awaiting_continue : (content_indication == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
     auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, effective_close_policy, content_state, std::move(offered_upgrade_protocols));
     const request_head_write_plan write_plan{origin.host(), port_value, method, absolute_scheme, emitted_target, headers, content_length_value, connect, explicit_content, expect_continue, generate_connection_close};
-    const auto output = head_buffer.first(head_bytes);
-    // Descriptors and every borrowed string are consumed before the output is
-    // overwritten when the caller's request storage aliases the head buffer.
-    detail::write_http_wire(output, detail::http_wire_inputs_overlap(std::string_view(output.data(), output.size()), headers, {method, target, origin.host()}), [&write_plan](char* destination) noexcept {
-        return write_request_head(destination, write_plan);
-    });
-    const auto head = std::string_view(head_buffer.data(), head_bytes);
+    std::string_view head;
+    if (fixed != nullptr) {
+        const auto output = fixed->first(head_bytes);
+        head = std::string_view(output.data(), head_bytes);
+        detail::write_http_wire(output, detail::http_wire_inputs_overlap(head, headers, {method, target, origin.host()}), [&write_plan](char* cursor) noexcept {
+            return write_request_head(cursor, write_plan);
+        });
+    } else {
+        // The driver can allocate once, after measurement. No request view
+        // borrows its buffer, so growth cannot invalidate an encoder input.
+        const auto& [buffer, limit] = std::get<detail::http1_client_send_buffer>(destination);
+        std::string_view tail;
+        if (head_bytes < limit) {
+            const auto bytes = detail::http1_immediate_content(content, expect_continue);
+            if (bytes.size() <= limit - head_bytes) {
+                tail = bytes;
+            }
+        }
+        const auto output = detail::prepare_http1_client_write(buffer, head_bytes + tail.size());
+        auto* const end = write_request_head(output.data(), write_plan);
+        detail::check_http_wire_end(end, output.data() + head_bytes);
+        detail::http_raw_wire_sink(end).append(tail);
+        buffer.commit(output.size());
+        head = std::string_view(output.data(), head_bytes);
+    }
     return detail::http1_client_request_prepare_result_access::prepared(head, content, expect_continue, std::move(exchange_state));
 }
 
 // CONNECT (RFC 9110 section 9.3.6): the tunnel destination is the head's
 // authority, which needs a non-empty, nonzero port, emitted in authority-form
 // as both the request-target and the generated Host.
-[[nodiscard]] http1_client_request_prepare_result prepare_connect_request(const http_request_head_view& request, std::span<char> head_buffer, http1_client_request_wire_policy policy) {
+[[nodiscard]] http1_client_request_prepare_result prepare_connect_request(const http_request_head_view& request, const detail::http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
     if (request.content_.without_content() == nullptr) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
     }
@@ -345,7 +365,7 @@ struct request_head_write_plan final {
 // RFC 9298 section 3.2: GET with Connection: Upgrade and Upgrade: connect-udp.
 // The caller's fields may not carry either; Host remains owned by the writer
 // and joins only the CONNECT-UDP validation.
-[[nodiscard]] http1_client_request_prepare_result prepare_connect_udp_request(const http_origin_view& origin, const http_request_head_view& request, std::span<char> head_buffer, http1_client_request_wire_policy policy) {
+[[nodiscard]] http1_client_request_prepare_result prepare_connect_udp_request(const http_origin_view& origin, const http_request_head_view& request, const detail::http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
     if (request.content_.without_content() == nullptr) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
     }
@@ -434,6 +454,10 @@ std::string_view http1_client_request_prepare_error_message(http1_client_request
 }
 
 http1_client_request_prepare_result prepare_http1_client_request(const http_origin_view& origin, const http_request_head_view& request, std::span<char> head_buffer, http1_client_request_wire_policy policy) {
+    return detail::encode_http1_client_request(origin, request, head_buffer, policy);
+}
+
+http1_client_request_prepare_result detail::encode_http1_client_request(const http_origin_view& origin, const http_request_head_view& request, const http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
     const auto kind = request.kind();
     if (const auto error = validate_wire_policy(policy, request.expectation_, kind == http_request_head_kind::connect)) {
         return detail::http1_client_request_prepare_result_access::failure(*error);

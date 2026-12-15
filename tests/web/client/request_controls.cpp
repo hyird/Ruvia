@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <asio.hpp>
+#include <asio/ssl/stream.hpp>
 #include <gtest/gtest.h>
 #include <tl/expected.hpp>
 
@@ -1480,12 +1481,14 @@ TEST(Ruvia, http1_client_borrowed_small_chunk_pauses_read_inactivity_until_next_
     }
 }
 
+namespace http_client_request_controls_test {
+
 // Every HTTP/1.1 request framing of the public client, sent serially over one
 // reused connection: no content sends no framing field, explicit and declared
 // lengths send Content-Length with exactly that many raw bytes, and unknown
 // lengths send chunked content ending in its last chunk and trailer section.
 // Each request must end exactly where the next one begins.
-TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundaries) {
+void exercise_request_framing(ruvia::test::tls_identity* tls) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto loop_for_worker = attachment.loop();
@@ -1493,15 +1496,19 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
     asio::ip::tcp::acceptor peer(io, {asio::ip::make_address("127.0.0.1"), 0});
     asio::ip::tcp::socket socket(io);
     const auto host = "Host: 127.0.0.1:" + std::to_string(peer.local_endpoint().port()) + "\r\n";
+    // Cross the TLS coalescing boundary with both buffered and chunked content.
+    const std::string small(512, 's');
+    const std::string large(4096, 'l');
     const std::vector<std::string> expected{
-        "GET /get HTTP/1.1\r\n" + host + "\r\n",
         "HEAD /head HTTP/1.1\r\n" + host + "\r\n",
         "POST /none HTTP/1.1\r\n" + host + "\r\n",
         "POST /empty HTTP/1.1\r\n" + host + "Content-Length: 0\r\n\r\n",
-        "PUT /buffered HTTP/1.1\r\n" + host + "Content-Length: 7\r\n\r\npayload",
+        "PUT /buffered HTTP/1.1\r\n" + host + "Content-Length: 512\r\n\r\n" + small,
+        "PUT /large HTTP/1.1\r\n" + host + "Content-Length: 4096\r\n\r\n" + large,
         "POST /known HTTP/1.1\r\n" + host + "Content-Length: 6\r\n\r\nabcdef",
         "POST /zero HTTP/1.1\r\n" + host + "Content-Length: 0\r\n\r\n",
-        "POST /chunked HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\nx-end: done\r\n\r\n",
+        "POST /chunked HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n\r\n200\r\n" + small + "\r\n1000\r\n" + large + "\r\n3\r\ndef\r\n0\r\nx-end: " + large + "\r\n\r\n",
+        "GET /get HTTP/1.1\r\n" + host + "\r\n",
     };
     std::vector<std::string> received;
     std::string trailing;
@@ -1509,22 +1516,31 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
     bool peer_done = false;
     bool stopping = false;
     std::exception_ptr peer_failure;
-    const auto serve = [&]() -> asio::awaitable<void> {
-        co_await peer.async_accept(socket, asio::use_awaitable);
+    const auto read_requests = [&](auto& stream) -> asio::awaitable<void> {
         std::string input;
         for (const auto& request : expected) {
             if (input.size() < request.size()) {
-                co_await asio::async_read(socket, asio::dynamic_buffer(input), asio::transfer_exactly(request.size() - input.size()), asio::use_awaitable);
+                co_await asio::async_read(stream, asio::dynamic_buffer(input), asio::transfer_exactly(request.size() - input.size()), asio::use_awaitable);
             }
             received.push_back(input.substr(0, request.size()));
             input.erase(0, request.size());
             constexpr std::string_view reply = "HTTP/1.1 204 No Content\r\n\r\n";
-            co_await asio::async_write(socket, asio::buffer(reply), asio::use_awaitable);
+            co_await asio::async_write(stream, asio::buffer(reply), asio::use_awaitable);
         }
         // Client shutdown ends the reused connection; nothing else was sent.
         std::error_code ended;
-        co_await asio::async_read(socket, asio::dynamic_buffer(input), asio::transfer_at_least(1), asio::redirect_error(asio::use_awaitable, ended));
+        co_await asio::async_read(stream, asio::dynamic_buffer(input), asio::transfer_at_least(1), asio::redirect_error(asio::use_awaitable, ended));
         trailing = std::move(input);
+    };
+    const auto serve = [&]() -> asio::awaitable<void> {
+        co_await peer.async_accept(socket, asio::use_awaitable);
+        if (tls) {
+            asio::ssl::stream<asio::ip::tcp::socket&> stream(socket, tls->context_);
+            co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+            co_await read_requests(stream);
+        } else {
+            co_await read_requests(socket);
+        }
     };
     asio::co_spawn(io, serve(), [&](std::exception_ptr error) {
         if (!stopping) {
@@ -1537,21 +1553,25 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
     std::vector<ruvia::http_client_connection_info> connections;
     std::size_t sent_bytes = 0;
     const auto run = [&]() -> ruvia::task<void> {
-        const auto url = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+        const auto url = (tls ? "https://127.0.0.1:" : "http://127.0.0.1:") + std::to_string(peer.local_endpoint().port());
         // One connection slot: each request waits for the previous exchange to
         // release it, so reuse depends only on that exchange's framing.
-        ruvia::http_client client(attachment.loop(), {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .user_agent_ = ""});
+        ruvia::http_client_config config{.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .user_agent_ = ""};
+        if (tls) {
+            config.tls_.ca_file_ = tls->ca_file_;
+        }
+        ruvia::http_client client(attachment.loop(), config);
         const auto origin_ref = client.ref();
         const auto observe = [&](const ruvia::http_client_response& response) {
             EXPECT_EQ(response.status().value(), 204);
             connections.push_back(response.connection_info());
         };
         try {
-            observe(unwrap_client(co_await origin_ref.get("/get").send()));
             observe(unwrap_client(co_await origin_ref.head("/head").send()));
             observe(unwrap_client(co_await origin_ref.post("/none").send()));
             observe(unwrap_client(co_await origin_ref.post("/empty").body("").send()));
-            observe(unwrap_client(co_await origin_ref.put("/buffered").body("payload").send()));
+            observe(unwrap_client(co_await origin_ref.put("/buffered").body(small).send()));
+            observe(unwrap_client(co_await origin_ref.put("/large").body(large).send()));
             {
                 auto exchange = unwrap_client(co_await origin_ref.post("/known").upload({.content_length_ = ruvia::http_content_length(6)}));
                 check_client(co_await exchange.body().write("abc"));
@@ -1566,12 +1586,14 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
             }
             {
                 auto exchange = unwrap_client(co_await origin_ref.post("/chunked").upload());
-                check_client(co_await exchange.body().write("abc"));
+                check_client(co_await exchange.body().write(small));
+                check_client(co_await exchange.body().write(large));
                 check_client(co_await exchange.body().write("def"));
-                const std::array trailers{ruvia::http_header_view{"x-end", "done"}};
+                const std::array trailers{ruvia::http_header_view{"x-end", large}};
                 check_client(co_await exchange.body().finish(trailers));
                 observe(unwrap_client(co_await exchange.response()));
             }
+            observe(unwrap_client(co_await origin_ref.get("/get").send()));
             sent_bytes = origin_ref.stats().plaintext_bytes_sent_;
         } catch (...) {
             failure = std::current_exception();
@@ -1609,6 +1631,17 @@ TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundari
         EXPECT_EQ(connections[index].id_, connections.front().id_);
         EXPECT_EQ(connections[index].reused_, index != 0);
     }
+}
+
+}  // namespace http_client_request_controls_test
+
+TEST(Ruvia, http1_client_request_framing_reuses_one_connection_at_exact_boundaries) {
+    http_client_request_controls_test::exercise_request_framing(nullptr);
+}
+
+TEST(Ruvia, http1_tls_client_preserves_request_boundaries_across_write_sizes) {
+    ruvia::test::tls_identity identity("localhost", "IP:127.0.0.1", true);
+    http_client_request_controls_test::exercise_request_framing(&identity);
 }
 
 TEST(Ruvia, http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection) {
