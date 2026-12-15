@@ -1,513 +1,46 @@
 #pragma once
 
-#include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
-#include <variant>
 
 #include "http_binary_message.h"
-#include "ruvia/http2_connection.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_request_expectation.h"
 
 namespace ruvia::detail {
-
-class http2_stream_state;
-
-// Only abnormal whole-stream termination owns a close source. This covers a local
-// or peer RST_STREAM as well as a GOAWAY last-stream-id exclusion; GOAWAY is not a
-// reset, so naming this alternative after RST_STREAM would be protocol-inaccurate.
-// Open and normally ended states cannot expose a close source.
-class http2_stream_aborted final {
-public:
-    [[nodiscard]] constexpr http_stream_close_source source() const noexcept {
-        return source_;
-    }
-
-private:
-    friend class http2_local_send_state;
-
-    explicit constexpr http2_stream_aborted(http_stream_close_source source_value) noexcept :
-        source_(source_value) {}
-
-    http_stream_close_source source_;
-};
-
-// Local frame permission is one exclusive protocol state. Request content,
-// response content and tunnel DATA are deliberately distinct, so a separate
-// message-kind enum cannot contradict the active phase.
-class http2_local_send_state final {
-    enum class phase_type : std::uint8_t {
-        head_pending,
-        request_content_open,
-        response_content_open,
-        connect_pending,
-        tunnel_open,
-        end_stream_committed,
-    };
-    friend class http2_stream_state;
-
-    constexpr http2_local_send_state() noexcept = default;
-
-    [[nodiscard]] bool begin_request_content() noexcept {
-        if (head_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::request_content_open;
-        return true;
-    }
-
-    [[nodiscard]] bool begin_response_content() noexcept {
-        if (head_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::response_content_open;
-        return true;
-    }
-
-    [[nodiscard]] bool begin_connect_request() noexcept {
-        if (head_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::connect_pending;
-        return true;
-    }
-
-    // A client opens from connect-pending after a peer 2xx; a server opens from
-    // head-pending when it submits that 2xx. The owning stream validates the
-    // separate CONNECT semantic state before calling this transition.
-    [[nodiscard]] bool open_tunnel() noexcept {
-        if (head_pending() == nullptr && connect_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::tunnel_open;
-        return true;
-    }
-
-    [[nodiscard]] bool commit_head_end_stream() noexcept {
-        if (head_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::end_stream_committed;
-        return true;
-    }
-
-    [[nodiscard]] bool reject_connect() noexcept {
-        if (connect_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::end_stream_committed;
-        return true;
-    }
-
-    [[nodiscard]] bool commit_end_stream() noexcept {
-        if (!content_open()) {
-            return false;
-        }
-        state_ = phase_type::end_stream_committed;
-        return true;
-    }
-
-    [[nodiscard]] bool abort(http_stream_close_source source_value) noexcept {
-        if ((source_value != http_stream_close_source::local && source_value != http_stream_close_source::peer && source_value != http_stream_close_source::peer_goaway) || aborted() != nullptr) {
-            return false;
-        }
-        state_ = http2_stream_aborted(source_value);
-        return true;
-    }
-
-public:
-    [[nodiscard]] constexpr const void* head_pending() const& noexcept {
-        return has_phase(phase_type::head_pending) ? this : nullptr;
-    }
-    const void* head_pending() const&& = delete;
-
-    [[nodiscard]] constexpr const void* request_content_open() const& noexcept {
-        return has_phase(phase_type::request_content_open) ? this : nullptr;
-    }
-    const void* request_content_open() const&& = delete;
-
-    [[nodiscard]] constexpr const void* response_content_open() const& noexcept {
-        return has_phase(phase_type::response_content_open) ? this : nullptr;
-    }
-    const void* response_content_open() const&& = delete;
-
-    [[nodiscard]] constexpr const void* connect_pending() const& noexcept {
-        return has_phase(phase_type::connect_pending) ? this : nullptr;
-    }
-    const void* connect_pending() const&& = delete;
-
-    [[nodiscard]] constexpr const void* tunnel_open() const& noexcept {
-        return has_phase(phase_type::tunnel_open) ? this : nullptr;
-    }
-    const void* tunnel_open() const&& = delete;
-
-    [[nodiscard]] constexpr const void* end_stream_committed() const& noexcept {
-        return has_phase(phase_type::end_stream_committed) ? this : nullptr;
-    }
-    const void* end_stream_committed() const&& = delete;
-
-    [[nodiscard]] constexpr const http2_stream_aborted* aborted() const& noexcept {
-        return std::get_if<http2_stream_aborted>(&state_);
-    }
-    const http2_stream_aborted* aborted() const&& = delete;
-
-private:
-    [[nodiscard]] constexpr bool has_phase(phase_type phase) const noexcept {
-        const auto* current = std::get_if<phase_type>(&state_);
-        return current != nullptr && *current == phase;
-    }
-
-    [[nodiscard]] bool content_open() const noexcept {
-        return request_content_open() != nullptr || response_content_open() != nullptr || tunnel_open() != nullptr;
-    }
-
-    std::variant<phase_type, http2_stream_aborted> state_{phase_type::head_pending};
-};
-
-// A server decoded CONNECT without END_STREAM and has not accepted or rejected it.
-// DATA is forbidden until that decision selects tunnel or rejection semantics.
-class http2_remote_connect_pending final {
-public:
-    [[nodiscard]] constexpr bool saw_tunnel_data() const noexcept {
-        return saw_tunnel_data_;
-    }
-
-private:
-    friend class http2_remote_receive_state;
-
-    constexpr http2_remote_connect_pending() noexcept = default;
-
-    constexpr void mark_tunnel_data() noexcept {
-        saw_tunnel_data_ = true;
-    }
-
-    bool saw_tunnel_data_{false};
-};
-
-// A server decoded CONNECT and then observed END_STREAM on its HEADERS or on a
-// DATA frame. The peer send half is closed while the application still owns the
-// accept/reject decision.
-class http2_remote_connect_pending_end_stream final {
-public:
-    [[nodiscard]] constexpr bool ended_without_tunnel_data() const noexcept {
-        return ended_without_tunnel_data_;
-    }
-
-private:
-    friend class http2_remote_receive_state;
-
-    explicit constexpr http2_remote_connect_pending_end_stream(bool ended_without_tunnel_data) noexcept :
-        ended_without_tunnel_data_(ended_without_tunnel_data) {}
-
-    bool ended_without_tunnel_data_{false};
-};
-
-// Remote frame permission and peer-half lifecycle are one exclusive protocol state.
-// In particular, HTTP CONNECT content completion is not conflated with END_STREAM:
-// an accepted tunnel can keep receiving DATA and replenishing its stream window, while
-// a pending/rejected CONNECT accepts empty framing DATA until the peer sends END_STREAM.
-class http2_remote_receive_state final {
-    enum class phase_type : std::uint8_t {
-        head_pending,
-        head_end_stream_pending,
-        content_open,
-        connect_rejected_awaiting_end_stream,
-        tunnel_open,
-        end_stream,
-        aborted,
-    };
-    friend class http2_stream_state;
-
-    constexpr http2_remote_receive_state() noexcept = default;
-
-    [[nodiscard]] bool record_head_end_stream() noexcept {
-        if (head_pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::head_end_stream_pending;
-        return true;
-    }
-
-    [[nodiscard]] bool finalize_content_head() noexcept {
-        if (head_pending() != nullptr) {
-            state_ = phase_type::content_open;
-            return true;
-        }
-        if (head_end_stream_pending() != nullptr) {
-            state_ = phase_type::end_stream;
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool finalize_connect_head() noexcept {
-        if (head_pending() != nullptr) {
-            state_ = http2_remote_connect_pending();
-            return true;
-        }
-        if (head_end_stream_pending() != nullptr) {
-            state_ = http2_remote_connect_pending_end_stream(true);
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool can_accept_connect() const noexcept {
-        return head_pending() != nullptr || head_end_stream_pending() != nullptr || connect_pending() != nullptr || connect_pending_end_stream() != nullptr;
-    }
-
-    [[nodiscard]] bool accept_connect() noexcept {
-        if (head_pending() != nullptr || connect_pending() != nullptr) {
-            state_ = phase_type::tunnel_open;
-            return true;
-        }
-        if (head_end_stream_pending() != nullptr || connect_pending_end_stream() != nullptr) {
-            state_ = phase_type::end_stream;
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool can_reject_connect() const noexcept {
-        return can_accept_connect();
-    }
-
-    [[nodiscard]] bool reject_connect() noexcept {
-        // Client role: a non-2xx CONNECT response resumes ordinary response-content
-        // semantics. Server role: a rejected CONNECT request has no content, but its
-        // peer send half can remain open until an empty DATA(END_STREAM) arrives.
-        if (head_pending() != nullptr) {
-            state_ = phase_type::content_open;
-            return true;
-        }
-        if (head_end_stream_pending() != nullptr || connect_pending_end_stream() != nullptr) {
-            state_ = phase_type::end_stream;
-            return true;
-        }
-        if (connect_pending() != nullptr) {
-            state_ = phase_type::connect_rejected_awaiting_end_stream;
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool finish_content() noexcept {
-        if (content_open() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::end_stream;
-        return true;
-    }
-
-    // RFC 8441 section 5 / RFC 6455 section 4.1: whether the peer half-closed
-    // without ever sending tunnel data depends on the whole pending phase, not
-    // on how the octets were split across DATA frames.
-    [[nodiscard]] bool mark_connect_tunnel_data() noexcept {
-        auto* pending = std::get_if<http2_remote_connect_pending>(&state_);
-        if (pending == nullptr) {
-            return false;
-        }
-        pending->mark_tunnel_data();
-        return true;
-    }
-
-    [[nodiscard]] bool finish_pending_connect() noexcept {
-        auto* pending = std::get_if<http2_remote_connect_pending>(&state_);
-        if (pending == nullptr) {
-            return false;
-        }
-        state_ = http2_remote_connect_pending_end_stream(!pending->saw_tunnel_data());
-        return true;
-    }
-
-    [[nodiscard]] bool finish_tunnel() noexcept {
-        if (tunnel_open() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::end_stream;
-        return true;
-    }
-
-    [[nodiscard]] bool finish_rejected_connect() noexcept {
-        if (connect_rejected_awaiting_end_stream() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::end_stream;
-        return true;
-    }
-
-    [[nodiscard]] bool abort() noexcept {
-        if (aborted() != nullptr) {
-            return false;
-        }
-        state_ = phase_type::aborted;
-        return true;
-    }
-
-public:
-    [[nodiscard]] constexpr const void* head_pending() const& noexcept {
-        return has_phase(phase_type::head_pending) ? this : nullptr;
-    }
-    const void* head_pending() const&& = delete;
-
-    [[nodiscard]] constexpr const void* head_end_stream_pending() const& noexcept {
-        return has_phase(phase_type::head_end_stream_pending) ? this : nullptr;
-    }
-    const void* head_end_stream_pending() const&& = delete;
-
-    [[nodiscard]] constexpr const void* content_open() const& noexcept {
-        return has_phase(phase_type::content_open) ? this : nullptr;
-    }
-    const void* content_open() const&& = delete;
-
-    [[nodiscard]] constexpr const http2_remote_connect_pending* connect_pending() const& noexcept {
-        return std::get_if<http2_remote_connect_pending>(&state_);
-    }
-    const http2_remote_connect_pending* connect_pending() const&& = delete;
-
-    [[nodiscard]] constexpr const http2_remote_connect_pending_end_stream* connect_pending_end_stream() const& noexcept {
-        return std::get_if<http2_remote_connect_pending_end_stream>(&state_);
-    }
-    const http2_remote_connect_pending_end_stream* connect_pending_end_stream() const&& = delete;
-
-    [[nodiscard]] constexpr const void* connect_rejected_awaiting_end_stream() const& noexcept {
-        return has_phase(phase_type::connect_rejected_awaiting_end_stream) ? this : nullptr;
-    }
-    const void* connect_rejected_awaiting_end_stream() const&& = delete;
-
-    [[nodiscard]] constexpr const void* tunnel_open() const& noexcept {
-        return has_phase(phase_type::tunnel_open) ? this : nullptr;
-    }
-    const void* tunnel_open() const&& = delete;
-
-    [[nodiscard]] constexpr const void* end_stream() const& noexcept {
-        return has_phase(phase_type::end_stream) ? this : nullptr;
-    }
-    const void* end_stream() const&& = delete;
-
-    [[nodiscard]] constexpr const void* aborted() const& noexcept {
-        return has_phase(phase_type::aborted) ? this : nullptr;
-    }
-    const void* aborted() const&& = delete;
-
-private:
-    [[nodiscard]] constexpr bool has_phase(phase_type phase) const noexcept {
-        const auto* current = std::get_if<phase_type>(&state_);
-        return current != nullptr && *current == phase;
-    }
-
-    std::variant<phase_type, http2_remote_connect_pending, http2_remote_connect_pending_end_stream> state_{phase_type::head_pending};
-};
-
-enum class http2_connect_form : std::uint8_t { standard,
-    extended };
-
-// The CONNECT form matters while validating/dispatching the request and choosing
-// its dedicated acceptance path. After a final response, :protocol on the retained
-// request state is the authoritative Extended CONNECT signal; rejected responses
-// resume ordinary HTTP response-body semantics. Consequently, only pending owns a
-// form payload.
-class http2_connect_pending final {
-public:
-    [[nodiscard]] constexpr http2_connect_form form() const noexcept {
-        return form_;
-    }
-
-private:
-    friend class http2_tunnel_state;
-
-    explicit constexpr http2_connect_pending(http2_connect_form form) noexcept :
-        form_(form) {}
-
-    http2_connect_form form_;
-};
-
-// CONNECT is exactly one of four protocol phases.
-class http2_tunnel_state final {
-    enum class phase_type : std::uint8_t { not_connect,
-        open,
-        rejected };
-
-public:
-    constexpr http2_tunnel_state() noexcept = default;
-
-    [[nodiscard]] bool begin(http2_connect_form form) noexcept {
-        if ((form != http2_connect_form::standard && form != http2_connect_form::extended) || not_connect() == nullptr) {
-            return false;
-        }
-        state_ = http2_connect_pending(form);
-        return true;
-    }
-
-    [[nodiscard]] bool accept() noexcept {
-        if (pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::open;
-        return true;
-    }
-
-    [[nodiscard]] bool reject() noexcept {
-        if (pending() == nullptr) {
-            return false;
-        }
-        state_ = phase_type::rejected;
-        return true;
-    }
-
-    [[nodiscard]] constexpr const void* not_connect() const& noexcept {
-        return has_phase(phase_type::not_connect) ? this : nullptr;
-    }
-    const void* not_connect() const&& = delete;
-
-    [[nodiscard]] constexpr const http2_connect_pending* pending() const& noexcept {
-        return std::get_if<http2_connect_pending>(&state_);
-    }
-    const http2_connect_pending* pending() const&& = delete;
-
-    [[nodiscard]] constexpr const void* open() const& noexcept {
-        return has_phase(phase_type::open) ? this : nullptr;
-    }
-    const void* open() const&& = delete;
-
-    [[nodiscard]] constexpr const void* rejected() const& noexcept {
-        return has_phase(phase_type::rejected) ? this : nullptr;
-    }
-    const void* rejected() const&& = delete;
-
-private:
-    [[nodiscard]] constexpr bool has_phase(phase_type phase) const noexcept {
-        const auto* current = std::get_if<phase_type>(&state_);
-        return current != nullptr && *current == phase;
-    }
-
-    std::variant<phase_type, http2_connect_pending> state_{phase_type::not_connect};
-};
 
 enum class http2_push_reservation : std::uint8_t { none,
     local,
     remote };
 
-// Ruvia's message-level view of one stream: content accounting, semantic
-// half-states, and minimal method/tunnel metadata. Inbound request headers write
-// straight into the pending event's arena instead of residing on the stream.
-class http2_stream_state final {
-    std::uint32_t id_{0};
-    // Received DATA bytes delivered to the owner and not yet acknowledged.
-    std::uint32_t window_debt_{0};
-    http_remote_content_state remote_content_;
-    http_local_content_state local_content_;
-    http2_push_reservation push_reservation_{http2_push_reservation::none};
-    http2_local_send_state local_send_;
-    http2_remote_receive_state remote_receive_;
-    bool peer_concurrency_slot_held_{false};
-    bool websocket_requested_ : 1 {false};
-    bool has_informational_response_ : 1 {false};
-    bool completion_counted_ : 1 {false};
-    http_known_method known_method_{http_known_method::unknown};
-    http2_tunnel_state tunnel_state_;
-    http_request_continue_gate request_continue_gate_;
+enum class http2_send_phase : std::uint8_t {
+    head_pending,
+    request_content,
+    response_content,
+    connect_pending,
+    connect_fin_pending,
+    tunnel,
+    ended,
+    aborted,
+};
 
+enum class http2_receive_phase : std::uint8_t {
+    head_pending,
+    head_end_pending,
+    content,
+    connect_pending,
+    rejected_connect,
+    tunnel,
+    ended,
+    tunnel_ended,
+};
+
+// nghttp2 owns wire admission. Commit each accepted head or FIN here, so a
+// CONNECT decision changes both halves together and has no third lifecycle.
+class http2_stream_state final {
 public:
     explicit http2_stream_state(std::uint32_t stream_id) noexcept :
         id_(stream_id) {}
@@ -515,8 +48,48 @@ public:
     http2_stream_state& operator=(const http2_stream_state&) = delete;
     http2_stream_state(http2_stream_state&&) = delete;
     http2_stream_state& operator=(http2_stream_state&&) = delete;
-    void reserve_push(http2_push_reservation reservation) noexcept {
+
+    [[nodiscard]] std::uint32_t id() const noexcept {
+        return id_;
+    }
+    [[nodiscard]] http_known_method request_known_method() const noexcept {
+        return known_method_;
+    }
+    [[nodiscard]] http2_send_phase local_send() const noexcept {
+        return send_;
+    }
+    [[nodiscard]] http2_receive_phase remote_receive() const noexcept {
+        return receive_;
+    }
+    [[nodiscard]] bool local_data_open() const noexcept {
+        return send_ == http2_send_phase::request_content || send_ == http2_send_phase::response_content || send_ == http2_send_phase::tunnel;
+    }
+    [[nodiscard]] bool remote_head_pending() const noexcept {
+        return receive_ == http2_receive_phase::head_pending || receive_ == http2_receive_phase::head_end_pending;
+    }
+    [[nodiscard]] bool peer_half_closed() const noexcept {
+        return receive_ == http2_receive_phase::head_end_pending || receive_ == http2_receive_phase::ended || receive_ == http2_receive_phase::tunnel_ended;
+    }
+    [[nodiscard]] bool is_aborted() const noexcept {
+        return send_ == http2_send_phase::aborted;
+    }
+    // Protocol closure releases concurrency, not outstanding DATA credit.
+    [[nodiscard]] bool closed() const noexcept {
+        return is_aborted() || (send_ == http2_send_phase::ended && peer_half_closed());
+    }
+    void abort() noexcept {
+        send_ = http2_send_phase::aborted;
+        receive_ = http2_receive_phase::ended;
+    }
+
+    void reserve_push(http2_push_reservation reservation, http_known_method method) noexcept {
         push_reservation_ = reservation;
+        known_method_ = method;
+        if (reservation == http2_push_reservation::local) {
+            receive_ = http2_receive_phase::ended;
+        } else {
+            send_ = http2_send_phase::ended;
+        }
     }
     void activate_push() noexcept {
         push_reservation_ = http2_push_reservation::none;
@@ -525,255 +98,144 @@ public:
         return push_reservation_;
     }
 
-    [[nodiscard]] std::uint32_t id() const noexcept {
-        return id_;
+    // HEADERS can close the peer half before the last CONTINUATION arrives.
+    void record_remote_head_end_stream() noexcept {
+        receive_ = http2_receive_phase::head_end_pending;
     }
-
-    [[nodiscard]] bool completion_counted() const noexcept {
-        return completion_counted_;
-    }
-
-    void mark_completion_counted() noexcept {
-        completion_counted_ = true;
-    }
-
-    void add_window_debt(std::uint32_t bytes_value) noexcept {
-        window_debt_ += bytes_value;
-    }
-
-    [[nodiscard]] std::uint32_t window_debt() const noexcept {
-        return window_debt_;
-    }
-
-    [[nodiscard]] std::uint32_t take_window_debt() noexcept {
-        return std::exchange(window_debt_, 0);
-    }
-
-    [[nodiscard]] bool take_window_debt(std::uint32_t bytes_value) noexcept {
-        if (bytes_value == 0 || bytes_value > window_debt_) {
+    [[nodiscard]] bool receive_request_head(const binary_request_head_decoder& decoder) noexcept {
+        const auto& head = decoder.head();
+        const auto length = head.declared_content_length();
+        if (length && !std::in_range<std::size_t>(*length)) {
             return false;
         }
-        window_debt_ -= bytes_value;
+        known_method_ = decoder.known_method();
+        if (is_connect()) {
+            websocket_requested_ = head.connect_protocol() == "websocket";
+        } else if (length) {
+            remote_content_ = http_remote_content_state(length);
+        }
+        if (peer_half_closed()) {
+            receive_ = http2_receive_phase::ended;
+        } else {
+            receive_ = is_connect() ? http2_receive_phase::connect_pending : http2_receive_phase::content;
+        }
         return true;
     }
-
+    void receive_response_content(const http_remote_content_state& content) noexcept {
+        remote_content_ = content;
+        receive_ = peer_half_closed() ? http2_receive_phase::ended : http2_receive_phase::content;
+        if (send_ == http2_send_phase::connect_pending) {
+            // A non-2xx response leaves the client owing an empty DATA FIN.
+            send_ = http2_send_phase::connect_fin_pending;
+        }
+    }
+    void finish_remote_data() noexcept {
+        receive_ = receive_ == http2_receive_phase::tunnel ? http2_receive_phase::tunnel_ended : http2_receive_phase::ended;
+    }
+    // A stream awaiting trailers may have already received its entire body.
+    [[nodiscard]] bool request_content_pending() const noexcept {
+        return receive_ == http2_receive_phase::content && remote_content_.can_deliver_more();
+    }
     [[nodiscard]] http_remote_content_state& remote_content() & noexcept RUVIA_LIFETIMEBOUND {
         return remote_content_;
     }
 
+    void send_request_head(http_known_method method, const http_binary_request_content& content, http_client_request_expectation expectation) noexcept {
+        known_method_ = method;
+        if (content.ends_with_head()) {
+            send_ = http2_send_phase::ended;
+        } else {
+            local_content_ = http_local_content_state(content.declared_length());
+            request_continue_gate_.begin(expectation);
+            send_ = http2_send_phase::request_content;
+        }
+    }
+    void send_response_head(http_stream_end end, std::optional<std::uint64_t> length) noexcept {
+        if (receive_ == http2_receive_phase::connect_pending) {
+            receive_ = http2_receive_phase::rejected_connect;
+        }
+        if (http_stream_ends(end)) {
+            send_ = http2_send_phase::ended;
+        } else {
+            local_content_ = http_local_content_state(length);
+            send_ = http2_send_phase::response_content;
+        }
+    }
+    void commit_local_end_stream() noexcept {
+        send_ = http2_send_phase::ended;
+    }
     [[nodiscard]] http_local_content_state& local_content() & noexcept RUVIA_LIFETIMEBOUND {
         return local_content_;
     }
-
-    [[nodiscard]] bool is_aborted() const noexcept {
-        return local_send_.aborted() != nullptr;
-    }
-
-    [[nodiscard]] const http2_local_send_state& local_send() const& noexcept {
-        return local_send_;
-    }
-    [[nodiscard]] const http2_local_send_state& local_send() const&& = delete;
-
-    [[nodiscard]] const http2_remote_receive_state& remote_receive() const& noexcept {
-        return remote_receive_;
-    }
-    [[nodiscard]] const http2_remote_receive_state& remote_receive() const&& = delete;
-
-    [[nodiscard]] bool hold_peer_concurrency_slot() noexcept {
-        if (peer_concurrency_slot_held_) {
-            return false;
-        }
-        peer_concurrency_slot_held_ = true;
-        return true;
-    }
-
-    [[nodiscard]] bool release_peer_concurrency_slot() noexcept {
-        if (!peer_concurrency_slot_held_) {
-            return false;
-        }
-        peer_concurrency_slot_held_ = false;
-        return true;
-    }
-
-    // Aborting closes both halves together; a stream is never half-aborted.
-    [[nodiscard]] bool abort(http_stream_close_source source_value) noexcept {
-        if (remote_receive_.aborted() != nullptr) {
-            return false;
-        }
-        if (!local_send_.abort(source_value)) {
-            return false;
-        }
-        return remote_receive_.abort();
-    }
-
-    [[nodiscard]] bool record_remote_head_end_stream() noexcept {
-        return remote_receive_.record_head_end_stream();
-    }
-
-    [[nodiscard]] bool finalize_remote_content_head() noexcept {
-        if (tunnel_state_.not_connect() == nullptr) {
-            return false;
-        }
-        return remote_receive_.finalize_content_head();
-    }
-
-    [[nodiscard]] bool finalize_remote_connect_head() noexcept {
-        if (tunnel_state_.pending() == nullptr) {
-            return false;
-        }
-        return remote_receive_.finalize_connect_head();
-    }
-
-    [[nodiscard]] bool finish_remote_content() noexcept {
-        return remote_receive_.finish_content();
-    }
-
-    [[nodiscard]] bool mark_remote_connect_tunnel_data() noexcept {
-        if (tunnel_state_.pending() == nullptr) {
-            return false;
-        }
-        return remote_receive_.mark_connect_tunnel_data();
-    }
-
-    [[nodiscard]] bool finish_remote_pending_connect() noexcept {
-        if (tunnel_state_.pending() == nullptr) {
-            return false;
-        }
-        return remote_receive_.finish_pending_connect();
-    }
-
-    [[nodiscard]] bool finish_remote_tunnel() noexcept {
-        if (tunnel_state_.open() == nullptr) {
-            return false;
-        }
-        return remote_receive_.finish_tunnel();
-    }
-
-    [[nodiscard]] bool finish_remote_rejected_connect() noexcept {
-        if (tunnel_state_.rejected() == nullptr) {
-            return false;
-        }
-        return remote_receive_.finish_rejected_connect();
-    }
-
-    [[nodiscard]] bool begin_local_request_content() noexcept {
-        return local_send_.begin_request_content();
-    }
-
     [[nodiscard]] http_request_continue_gate& request_continue_gate() & noexcept RUVIA_LIFETIMEBOUND {
         return request_continue_gate_;
     }
 
-    [[nodiscard]] bool begin_local_response_content() noexcept {
-        return local_send_.begin_response_content();
+    [[nodiscard]] bool is_connect() const noexcept {
+        return known_method_ == http_known_method::connect;
+    }
+    void send_connect_request() noexcept {
+        known_method_ = http_known_method::connect;
+        send_ = http2_send_phase::connect_pending;
+    }
+    // The server still owes a decision even after optimistic DATA carried FIN.
+    [[nodiscard]] bool connect_response_pending() const noexcept {
+        return is_connect() && send_ == http2_send_phase::head_pending;
+    }
+    void mark_remote_connect_tunnel_data() noexcept {
+        saw_tunnel_data_ = true;
+    }
+    [[nodiscard]] bool websocket_connect_ready() const noexcept {
+        return connect_response_pending() && websocket_requested_ && (!peer_half_closed() || saw_tunnel_data_);
+    }
+    void accept_connect() noexcept {
+        send_ = http2_send_phase::tunnel;
+        receive_ = peer_half_closed() ? http2_receive_phase::tunnel_ended : http2_receive_phase::tunnel;
+    }
+    [[nodiscard]] bool tunnel_established() const noexcept {
+        return receive_ == http2_receive_phase::tunnel || receive_ == http2_receive_phase::tunnel_ended;
     }
 
-    [[nodiscard]] bool commit_local_head_end_stream() noexcept {
-        return local_send_.commit_head_end_stream();
+    void add_window_debt(std::uint32_t bytes) noexcept {
+        window_debt_ += bytes;
     }
-
-    [[nodiscard]] bool begin_local_connect_request() noexcept {
-        if (tunnel_state_.pending() == nullptr) {
+    [[nodiscard]] std::uint32_t window_debt() const noexcept {
+        return window_debt_;
+    }
+    [[nodiscard]] bool take_window_debt(std::uint32_t bytes) noexcept {
+        if (bytes > window_debt_) {
             return false;
         }
-        return local_send_.begin_connect_request();
+        window_debt_ -= bytes;
+        return true;
     }
-
-    [[nodiscard]] bool open_local_connect_tunnel() noexcept {
-        if (tunnel_state_.open() == nullptr) {
-            return false;
-        }
-        return local_send_.open_tunnel();
+    [[nodiscard]] bool hold_peer_concurrency_slot() noexcept {
+        return !std::exchange(peer_concurrency_slot_held_, true);
     }
-
-    [[nodiscard]] bool reject_local_connect() noexcept {
-        if (tunnel_state_.rejected() == nullptr) {
-            return false;
-        }
-        return local_send_.reject_connect();
+    [[nodiscard]] bool release_peer_concurrency_slot() noexcept {
+        return std::exchange(peer_concurrency_slot_held_, false);
     }
-
-    [[nodiscard]] bool commit_local_end_stream() noexcept {
-        return local_send_.commit_end_stream();
-    }
-
-    // A stream awaiting trailers may have already received its entire body.
-    [[nodiscard]] bool request_content_pending() const noexcept {
-        return remote_receive_.content_open() != nullptr && remote_content_.can_deliver_more();
-    }
-
-    [[nodiscard]] http_known_method request_known_method() const noexcept {
-        return known_method_;
-    }
-
-    void set_request_known_method(http_known_method known) noexcept {
-        known_method_ = known;
-    }
-
-    [[nodiscard]] bool protocol_is_websocket() const noexcept {
-        return websocket_requested_;
-    }
-
-    void set_websocket_requested(bool requested) noexcept {
-        websocket_requested_ = requested;
-    }
-
-    [[nodiscard]] bool begin_standard_connect() noexcept {
-        return tunnel_state_.begin(http2_connect_form::standard);
-    }
-
-    [[nodiscard]] bool begin_extended_connect() noexcept {
-        return tunnel_state_.begin(http2_connect_form::extended);
-    }
-
-    [[nodiscard]] bool accept_connect() noexcept {
-        if (tunnel_state_.pending() == nullptr || !remote_receive_.can_accept_connect()) {
-            return false;
-        }
-        if (!tunnel_state_.accept()) {
-            return false;
-        }
-        return remote_receive_.accept_connect();
-    }
-
-    [[nodiscard]] bool reject_connect() noexcept {
-        if (tunnel_state_.pending() == nullptr || !remote_receive_.can_reject_connect()) {
-            return false;
-        }
-        if (!tunnel_state_.reject()) {
-            return false;
-        }
-        return remote_receive_.reject_connect();
-    }
-
-    [[nodiscard]] const http2_tunnel_state& tunnel() const& noexcept {
-        return tunnel_state_;
-    }
-
     [[nodiscard]] bool has_informational_response() const noexcept {
         return has_informational_response_;
     }
-
     void mark_informational_response() noexcept {
         has_informational_response_ = true;
     }
+
+private:
+    std::uint32_t id_;
+    std::uint32_t window_debt_{0};
+    http_remote_content_state remote_content_;
+    http_local_content_state local_content_;
+    http_request_continue_gate request_continue_gate_;
+    http_known_method known_method_{http_known_method::unknown};
+    http2_send_phase send_{http2_send_phase::head_pending};
+    http2_receive_phase receive_{http2_receive_phase::head_pending};
+    http2_push_reservation push_reservation_{http2_push_reservation::none};
+    bool peer_concurrency_slot_held_{false};
+    bool websocket_requested_ : 1 {false};
+    bool saw_tunnel_data_ : 1 {false};
+    bool has_informational_response_ : 1 {false};
 };
 
-// Cross-phase queries over the exclusive remote-receive alternatives.
-[[nodiscard]] inline bool http2_remote_final_head_decoded(const http2_stream_state& stream) noexcept {
-    const auto& remote = stream.remote_receive();
-    return remote.head_pending() == nullptr && remote.head_end_stream_pending() == nullptr;
-}
-
-[[nodiscard]] inline bool http2_remote_peer_half_closed(const http2_stream_state& stream) noexcept {
-    const auto& remote = stream.remote_receive();
-    return remote.head_end_stream_pending() != nullptr || remote.connect_pending_end_stream() != nullptr || remote.end_stream() != nullptr || remote.aborted() != nullptr;
-}
-
-// Protocol closure is independent of whether delivered DATA credit remains.
-// A reset closes both halves immediately; otherwise both peer END_STREAM and a
-// committed local END_STREAM are required.
-[[nodiscard]] inline bool http2_stream_is_closed(const http2_stream_state& stream) noexcept {
-    return stream.is_aborted() || (http2_remote_peer_half_closed(stream) && stream.local_send().end_stream_committed() != nullptr);
-}
 }  // namespace ruvia::detail

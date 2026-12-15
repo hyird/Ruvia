@@ -60,7 +60,7 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
     if (frame.headers.cat == NGHTTP2_HCAT_REQUEST) {
         const auto* drain = local_connection_state_.graceful_drain();
         const bool beyond_round_trip = drain != nullptr && drain->awaiting_round_trip() && stream_id > drain->round_trip_stream_limit();
-        auto* stream = beyond_round_trip || (drain != nullptr && stream_id > drain->last_stream_id()) ? nullptr : create_stream(stream_id);
+        auto* stream = beyond_round_trip || (drain != nullptr && stream_id > drain->last_stream_id()) ? nullptr : streams_.create(stream_id);
         if (stream == nullptr) {
             // RFC 9113 §8.7: refused before any processing; the client may
             // retry. The refusal is queued ahead of a final GOAWAY because
@@ -75,7 +75,7 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
         last_peer_stream_id_ = stream_id;
         highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, stream_id);
         if (end_stream) {
-            (void)stream->record_remote_head_end_stream();
+            stream->record_remote_head_end_stream();
         }
         auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
         block.decoder_.emplace<binary_request_head_decoder>(stream_id, http_protocol_version::http2);
@@ -89,7 +89,7 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
     }
     // CONNECT has no trailers, and a second initial head or a trailer section
     // without END_STREAM is malformed (RFC 9113 §8.1, §8.5).
-    if (stream->tunnel().open() != nullptr || stream->tunnel().pending() != nullptr || stream->remote_receive().content_open() == nullptr || !end_stream) {
+    if (stream->remote_receive() != http2_receive_phase::content || !end_stream) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
@@ -104,17 +104,17 @@ int http2_engine::begin_response_headers(const nghttp2_frame& frame) {
     if (stream == nullptr || stream->is_aborted()) {
         return 0;
     }
-    if (!http2_remote_final_head_decoded(*stream)) {
+    if (stream->remote_head_pending()) {
         // nghttp2 already enforced SETTINGS_MAX_CONCURRENT_STREAMS for a pushed
         // response opening its stream (RFC 9113 §5.1.2).
         if (end_stream) {
-            (void)stream->record_remote_head_end_stream();
+            stream->record_remote_head_end_stream();
         }
         auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
         block.decoder_.emplace<binary_response_head_decoder>(http_protocol_version::http2, stream->request_known_method());
         return 0;
     }
-    if (stream->tunnel().open() != nullptr || stream->remote_receive().content_open() == nullptr || !end_stream) {
+    if (stream->remote_receive() != http2_receive_phase::content || !end_stream) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
@@ -137,7 +137,7 @@ int http2_engine::begin_push_promise(const nghttp2_frame& frame) {
     block.associated_stream_id_ = associated_id;
     block.promised_stream_id_ = promised_id;
     block.decoder_.emplace<binary_request_head_decoder>(promised_id, http_protocol_version::http2);
-    block.reject_connected_tunnel_ = parent != nullptr && parent->tunnel().open() != nullptr;
+    block.reject_connected_tunnel_ = parent != nullptr && parent->tunnel_established();
     return 0;
 }
 
@@ -190,7 +190,7 @@ void http2_engine::finish_header_block() {
     }
     auto& stream = *block.stream_;
     if (auto* request = std::get_if<binary_request_head_decoder>(&block.decoder_)) {
-        if (!finish_request_head(stream, *request)) {
+        if (!request->finalize({.stream_ended_ = stream.peer_half_closed(), .enable_connect_protocol_ = local_settings_.enable_connect_protocol_ != 0 && peer_settings_.has_value()}) || !stream.receive_request_head(*request)) {
             reject_header_block(stream.id(), true);
             return;
         }
@@ -218,28 +218,8 @@ void http2_engine::finish_header_block() {
     refund_non_progress_frames(0);
 }
 
-bool http2_engine::finish_request_head(http2_stream_state& stream, binary_request_head_decoder& decoder) {
-    if (!decoder.finalize({.stream_ended_ = stream.remote_receive().head_end_stream_pending() != nullptr, .enable_connect_protocol_ = local_settings_.enable_connect_protocol_ != 0 && peer_settings_.has_value()})) {
-        return false;
-    }
-    const auto& head = decoder.head();
-    stream.set_request_known_method(decoder.known_method());
-    stream.set_websocket_requested(head.connect_protocol() == "websocket");
-    if (head.connect()) {
-        const bool connected = head.protocol().empty() ? stream.begin_standard_connect() : stream.begin_extended_connect();
-        return connected && stream.finalize_remote_connect_head();
-    }
-    if (const auto length = head.declared_content_length()) {
-        if (!std::in_range<std::size_t>(*length)) {
-            return false;
-        }
-        stream.remote_content() = http_remote_content_state(length);
-    }
-    return stream.finalize_remote_content_head();
-}
-
 bool http2_engine::finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder) {
-    const bool head_ended = stream.remote_receive().head_end_stream_pending() != nullptr;
+    const bool head_ended = stream.peer_half_closed();
     if (decoder.is_informational()) {
         // A 1xx cannot carry END_STREAM. The remote state stays head-pending so
         // the next HEADERS decodes as another head.
@@ -260,29 +240,21 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, binary_respo
     if (!response) {
         return false;
     }
-    stream.remote_content() = response->content_;
-    if (stream.tunnel().pending() != nullptr) {
-        if (decoder.content_semantics() == http_response_content_semantics::connect_tunnel) {
-            if (!stream.accept_connect()) {
-                return false;
-            }
-            (void)stream.open_local_connect_tunnel();
-        } else {
-            if (!stream.reject_connect()) {
-                return false;
-            }
+    if (decoder.content_semantics() == http_response_content_semantics::connect_tunnel) {
+        stream.accept_connect();
+    } else {
+        stream.receive_response_content(response->content_);
+        if (stream.local_send() == http2_send_phase::connect_fin_pending) {
             // A rejected CONNECT ends the client's send half with an empty
             // DATA(END_STREAM); nghttp2 holds it until flow control admits it.
             nghttp2_data_provider2 provider{};
             provider.source.ptr = nullptr;
             provider.read_callback = &http2_engine::read_outbound_data;
             check_nghttp2(nghttp2_submit_data2(session_.get(), NGHTTP2_FLAG_END_STREAM, static_cast<std::int32_t>(stream.id()), &provider));
-            if (can_send_empty_end_stream(stream.id())) {
-                (void)stream.reject_local_connect();
+            if (native_send_window(stream.id()).available_ != 0) {
+                stream.commit_local_end_stream();
             }
         }
-    } else if (!stream.finalize_remote_content_head()) {
-        return false;
     }
     stream.activate_push();
     progress_.mark_stream(stream.id());
@@ -291,12 +263,13 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, binary_respo
 }
 
 bool http2_engine::finish_trailers(http2_stream_state& stream, binary_trailer_decoder& decoder) {
-    if (!stream.remote_content().terminal_length_valid() || !stream.finish_remote_content()) {
+    if (!stream.remote_content().terminal_length_valid()) {
         return false;
     }
+    stream.finish_remote_data();
     const auto stream_id = stream.id();
     events_.push(http2_event(http_stream_event_access::make<http_stream_message_end_event>(stream_id, std::move(decoder.fields_), stream.remote_content().message_content_semantics(), decoder.budget_)));
-    retire_stream_if_complete(&stream);
+    retire_stream_if_complete(stream);
     return true;
 }
 
@@ -313,7 +286,7 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     } else if (!decoder.finalize({.stream_ended_ = true, .enable_connect_protocol_ = false}) || (decoder.known_method() != http_known_method::get && decoder.known_method() != http_known_method::head)) {
         refusal = http2_error_code::protocol_error;
     }
-    auto* stream = refusal ? nullptr : create_stream(promised_id);
+    auto* stream = refusal ? nullptr : streams_.create(promised_id);
     if (stream == nullptr) {
         if (block.reject_connected_tunnel_) {
             reset_stream_for_peer_error(associated_id, http2_error_code::protocol_error);
@@ -328,9 +301,7 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     request.authority_ = http_stream_request_head_access::raw_authority(head);
     request.target_ = head.path();
     request.headers_ = decoder.extract_push_headers();
-    stream->set_request_known_method(decoder.known_method());
-    (void)stream->commit_local_head_end_stream();
-    stream->reserve_push(http2_push_reservation::remote);
+    stream->reserve_push(http2_push_reservation::remote, decoder.known_method());
     ++received_stream_progress_;
     refund_non_progress_frames(0);
     events_.push(http2_event(http2_push_promise_event{associated_id, promised_id, std::move(request)}));
@@ -348,40 +319,32 @@ void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
 
 void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event) {
     const auto stream_id = stream.id();
-    const bool remote_closed = http2_remote_peer_half_closed(stream);
     discard_idle_priorities_before(stream_id);
     if (!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id) {
         http_stream_request_head_access::set_priority_update(head_event, idle_priorities_.back().fields_);
         idle_priorities_.pop_back();
     }
     events_.push(http2_event(std::move(head_event)));
-    if (stream.tunnel().pending() != nullptr) {
-        // CONNECT has no request content; the typed remote state owns any later
-        // tunnel-end signal, so a generic message_end would be misleading.
-        return;
-    }
-    if (remote_closed) {
+    // A CONNECT FIN is published as tunnel_end only after acceptance.
+    if (stream.peer_half_closed() && !stream.is_connect()) {
         events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
     }
-    retire_stream_if_complete(&stream);
 }
 
 void http2_engine::emit_final_response_head(http2_stream_state& stream, http_client_response_head head) {
     const auto stream_id = stream.id();
-    const bool remote_closed = http2_remote_peer_half_closed(stream);
+    const bool remote_closed = stream.peer_half_closed();
     const auto request_content_signal = stream.request_continue_gate().on_final();
     events_.push(http2_event(http_stream_event_access::make<http_stream_response_head_event>(stream_id, std::move(head), request_content_signal, remote_closed)));
-    if (stream.tunnel().open() != nullptr) {
-        if (remote_closed) {
-            events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
-        }
-        retire_stream_if_complete(&stream);
+    if (!remote_closed) {
         return;
     }
-    if (remote_closed) {
+    if (stream.tunnel_established()) {
+        events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
+    } else {
         events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
     }
-    retire_stream_if_complete(&stream);
+    retire_stream_if_complete(stream);
 }
 
 // --- DATA ----------------------------------------------------------------------
@@ -412,28 +375,24 @@ int http2_engine::on_data_chunk_recv(std::uint8_t, std::uint32_t stream_id, std:
         stream->add_window_debt(size);
         return 0;
     };
-    const auto& remote = stream->remote_receive();
-    if (remote.head_pending() != nullptr || remote.head_end_stream_pending() != nullptr) {
-        return drop(http2_error_code::protocol_error);
-    }
-    if (remote.connect_pending() != nullptr) {
-        // RFC 9113 §8.5 makes every DATA after a CONNECT request tunnel data, and
-        // RFC 9298 §5 (as updated by RFC 9931 §6.3) lets a client send it before
-        // the 2xx. The owner holds the credit until it consumes the bytes after
-        // accepting.
-        (void)stream->mark_remote_connect_tunnel_data();
-        return publish_data(http_stream_data_kind::tunnel);
-    }
-    if (remote.connect_rejected_awaiting_end_stream() != nullptr) {
-        // A rejected CONNECT's further DATA is discarded and its credit returned.
-        consume_received(stream_id, data.size());
-        return 0;
-    }
-    if (remote.tunnel_open() != nullptr) {
-        return publish_data(http_stream_data_kind::tunnel);
-    }
-    if (remote.content_open() == nullptr) {
-        return drop(http2_error_code::stream_closed);
+    switch (stream->remote_receive()) {
+        case http2_receive_phase::content:
+            break;
+        case http2_receive_phase::connect_pending:
+            // Optimistic tunnel DATA (RFC 9298 §5, updated by RFC 9931 §6.3).
+            stream->mark_remote_connect_tunnel_data();
+            [[fallthrough]];
+        case http2_receive_phase::tunnel:
+            return publish_data(http_stream_data_kind::tunnel);
+        case http2_receive_phase::rejected_connect:
+            consume_received(stream_id, data.size());
+            return 0;
+        case http2_receive_phase::head_pending:
+        case http2_receive_phase::head_end_pending:
+            return drop(http2_error_code::protocol_error);
+        case http2_receive_phase::ended:
+        case http2_receive_phase::tunnel_ended:
+            return drop(http2_error_code::stream_closed);
     }
     switch (stream->remote_content().account(data.size())) {
         case http_remote_content_accounting_result::deliver:
@@ -451,28 +410,31 @@ int http2_engine::on_data_chunk_recv(std::uint8_t, std::uint32_t stream_id, std:
 
 void http2_engine::finish_data_frame(http2_stream_state& stream) {
     const auto stream_id = stream.id();
-    const auto& remote = stream.remote_receive();
-    if (remote.connect_pending() != nullptr) {
-        (void)stream.finish_remote_pending_connect();
-    } else if (remote.connect_rejected_awaiting_end_stream() != nullptr) {
-        (void)stream.finish_remote_rejected_connect();
-    } else if (remote.tunnel_open() != nullptr) {
-        (void)stream.finish_remote_tunnel();
-        events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
-    } else if (remote.content_open() != nullptr) {
-        if (!stream.remote_content().terminal_length_valid()) {
-            // Content-Length mismatch (RFC 9113 §8.1.1): the delivered chunks
-            // stand, the stream is malformed.
+    const auto phase = stream.remote_receive();
+    switch (phase) {
+        case http2_receive_phase::content:
+            // Content-Length mismatch invalidates the message, not the chunks
+            // already delivered (RFC 9113 §8.1.1).
+            if (!stream.remote_content().terminal_length_valid()) {
+                reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
+                return;
+            }
+            break;
+        case http2_receive_phase::connect_pending:
+        case http2_receive_phase::rejected_connect:
+        case http2_receive_phase::tunnel:
+            break;
+        default:
             reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
             return;
-        }
-        (void)stream.finish_remote_content();
-        events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
-    } else {
-        reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
-        return;
     }
-    retire_stream_if_complete(&stream);
+    stream.finish_remote_data();
+    if (phase == http2_receive_phase::tunnel) {
+        events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
+    } else if (phase == http2_receive_phase::content) {
+        events_.push_message_end(stream_id, stream.remote_content().message_content_semantics());
+    }
+    retire_stream_if_complete(stream);
 }
 
 }  // namespace ruvia::detail

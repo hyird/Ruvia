@@ -46,22 +46,6 @@
 
 namespace ruvia::detail {
 
-[[nodiscard]] inline bool http2_is_pending_websocket_connect(const http2_stream_state& stream) noexcept {
-    const auto* pending = stream.tunnel().pending();
-    return pending != nullptr && pending->form() == http2_connect_form::extended && stream.protocol_is_websocket();
-}
-
-[[nodiscard]] inline bool http2_websocket_connect_remote_head_ended(const http2_stream_state& stream) noexcept {
-    const auto& remote = stream.remote_receive();
-    const auto* pending_end = remote.connect_pending_end_stream();
-    return remote.head_end_stream_pending() != nullptr || (pending_end != nullptr && pending_end->ended_without_tunnel_data());
-}
-
-// The request decoder already rejected a nonzero CONNECT Content-Length.
-[[nodiscard]] inline bool http2_websocket_connect_ready(const http2_stream_state& stream) noexcept {
-    return http2_is_pending_websocket_connect(stream) && http2_remote_final_head_decoded(stream) && !http2_websocket_connect_remote_head_ended(stream);
-}
-
 // Queue record for DATA events whose public form binds receive flow-control
 // credit to the connection owner endpoint when the event is taken.
 // The bytes borrow the accepted feed() input until the next consuming feed().
@@ -458,11 +442,7 @@ public:
     http2_feed_status feed(input_type&&) = delete;
     [[nodiscard]] std::optional<http2_event> next_event(http_received_data_target& credit_target) &;
 
-    // Access a tracked stream for validation or snapshot refresh.
-    [[nodiscard]] http2_stream_state* stream(std::uint32_t stream_id) & noexcept;
-    [[nodiscard]] http2_stream_state* stream(std::uint32_t) && = delete;
-    // New outbound work is closed after a fatal connection error.
-    [[nodiscard]] http2_stream_state* find_outbound_stream(std::uint32_t stream_id) noexcept;
+    [[nodiscard]] bool websocket_connect_ready(std::uint32_t stream_id) const noexcept;
     [[nodiscard]] http2_stream_receive_status stream_receive_status(std::uint32_t stream_id) const noexcept;
 
     // --- outbound --------------------------------------------------------------
@@ -637,7 +617,6 @@ private:
     int begin_response_headers(const nghttp2_frame& frame);
     int begin_push_promise(const nghttp2_frame& frame);
     void finish_header_block();
-    [[nodiscard]] bool finish_request_head(http2_stream_state& stream, binary_request_head_decoder& decoder);
     [[nodiscard]] bool finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder);
     [[nodiscard]] bool finish_trailers(http2_stream_state& stream, binary_trailer_decoder& decoder);
     void finish_push_promise(header_block_type& block);
@@ -666,19 +645,17 @@ private:
     void emit_final_response_head(http2_stream_state& stream, http_client_response_head head);
 
     // --- stream lifecycle -------------------------------------------------------
-    [[nodiscard]] http2_stream_state* create_stream(std::uint32_t stream_id);
+    [[nodiscard]] http2_stream_state* find_outbound_stream(std::uint32_t stream_id) noexcept;
     [[nodiscard]] std::optional<http_submit_status> local_request_admission_error() const noexcept;
     // Queues the staged request fields as the next client stream's HEADERS.
     // A failure consumes neither a stream identifier nor a concurrency slot.
     template <typename prepare_type>
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(http_stream_end end_stream, const prepare_type& prepare);
+    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(const prepare_type& prepare);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_regular_request_head(const http_request_head_view& request);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
     [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(const http_request_head_view& request, std::string_view authority);
-    void release_local_request_stream_if_closed(http2_stream_state& stream) noexcept;
-    void release_local_request_stream(http2_stream_state& stream) noexcept;
-    void retire_stream_if_complete(http2_stream_state* stream) noexcept;
-    [[nodiscard]] bool release_received_data(std::uint32_t stream_id, std::uint32_t bytes);
+    // Called on a half-close or abort, never on credit return. Can erase stream.
+    void retire_stream_if_complete(http2_stream_state& stream) noexcept;
     // Return consumed receive credit to nghttp2's WINDOW_UPDATE accounting.
     void consume_received(std::uint32_t stream_id, std::size_t bytes);
 
@@ -698,10 +675,8 @@ private:
     // straight into output_. A null source is the empty END_STREAM a rejected
     // client CONNECT owes, which may wait for flow-control credit inside nghttp2.
     static nghttp2_ssize read_outbound_data(nghttp2_session* session, std::int32_t stream_id, std::uint8_t* buffer, std::size_t length, std::uint32_t* data_flags, nghttp2_data_source* source, void* user_data) noexcept;
-    // An empty END_STREAM DATA frame needs positive connection and stream send
-    // windows (nghttp2 defers zero-window DATA).
-    [[nodiscard]] bool can_send_empty_end_stream(std::uint32_t stream_id) const noexcept;
-    [[nodiscard]] std::int32_t connection_send_window() const noexcept;
+    // Submission has already admitted the stream; only query nghttp2's windows.
+    [[nodiscard]] http2_send_window_state native_send_window(std::uint32_t stream_id) const noexcept;
     [[nodiscard]] std::uint32_t peer_setting(nghttp2_settings_id id) const noexcept;
 
     // Peer-induced output is bounded without a clock; every limit ends in

@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "http2_engine.h"
-#include "http2_stream_state.h"
 #include "http_binary_message.h"
 #include "http_field_kind.h"
 #include "http_received_data_target.h"
@@ -190,8 +189,7 @@ http2_connection& http2_connection::operator=(http2_connection&&) noexcept = def
 
 websocket_handshake_validation_result http2_connection::validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    const auto* stream = native_id ? impl_->connection_.stream(*native_id) : nullptr;
-    if (stream == nullptr || !detail::http2_websocket_connect_ready(*stream)) {
+    if (!native_id || !impl_->connection_.websocket_connect_ready(*native_id)) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     // RFC 8441 section 5: :protocol supersedes the RFC 6455 key exchange, so
