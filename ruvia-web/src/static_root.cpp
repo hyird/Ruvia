@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <variant>
 #include <vector>
 
+#include "fnv1a.h"
 #include "response_file.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_content_codec.h"
@@ -43,62 +45,90 @@ constexpr std::array<static_precompression_sidecar, 3> static_precompression_sid
     {".gz", http_content_coding::gzip},
 }};
 
-// Validate decoded segments without resolving dot segments or decoding twice.
-// A final separator names a directory; only interior backslashes need storage.
-[[nodiscard]] std::optional<std::string_view> normalize_static_relative_path(std::string_view input, std::string& storage) {
+enum class static_path_match : std::uint8_t { file,
+    directory,
+    either };
+
+struct static_path_key final {
+    std::string_view text_;
+    std::uint64_t hash_;
+    static_path_match match_;
+    bool backslashes_{false};
+
+    [[nodiscard]] bool matches(std::string_view indexed) const noexcept {
+        if (!backslashes_) {
+            return text_ == indexed;
+        }
+        return std::ranges::equal(text_, indexed, [](char input, char stored) noexcept {
+            return (input == '\\' ? '/' : input) == stored;
+        });
+    }
+};
+
+// Validate decoded segments and hash the normalized bytes in the same pass.
+// Only resolve folds separators; find uses the exact bytes of the URL key.
+[[nodiscard]] std::optional<static_path_key> normalize_static_relative_path(std::string_view input RUVIA_LIFETIMEBOUND) noexcept {
+    static_path_key key{input, detail::fnv1a_offset_basis, static_path_match::either};
     if (input.empty()) {
-        return input;
+        return key;
     }
     const auto first = input.front();
-    const bool drive = input.size() >= 2 && input[1] == ':' && ((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'));
-    if (first == '/' || first == '\\' || drive) {
+    if (input.size() >= 2 && input[1] == ':' && ((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'))) {
         return std::nullopt;
     }
-
-    constexpr std::string_view stop_bytes("/\\\0", 3);
-    bool backslash = false;
-    std::size_t cursor = 0;
-    while (cursor < input.size()) {
-        const auto stop = input.find_first_of(stop_bytes, cursor);
-        const auto end = stop == std::string_view::npos ? input.size() : stop;
-        const auto segment = input.substr(cursor, end - cursor);
-        if (segment.empty() || segment == "." || segment == "..") {
+    const auto invalid_segment = [](std::string_view segment) noexcept {
+        return segment.empty() || segment == "." || segment == "..";
+    };
+    std::size_t begin = 0;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        auto byte = input[i];
+        if (byte == '\0') {
             return std::nullopt;
         }
-        if (stop == std::string_view::npos) {
-            break;
+        if (byte == '/' || byte == '\\') {
+            if (invalid_segment(input.substr(begin, i - begin))) {
+                return std::nullopt;
+            }
+            begin = i + 1;
+            if (begin == input.size()) {
+                key.text_.remove_suffix(1);
+                key.match_ = static_path_match::directory;
+                return key;
+            }
+            key.backslashes_ |= byte == '\\';
+            byte = '/';
         }
-        if (input[stop] == '\0') {
-            return std::nullopt;
-        }
-        if (stop + 1 == input.size()) {
-            input.remove_suffix(1);
-            break;
-        }
-        backslash = backslash || input[stop] == '\\';
-        cursor = stop + 1;
+        key.hash_ = detail::fnv1a_accumulate_byte(key.hash_, static_cast<unsigned char>(byte));
     }
-    if (!backslash) {
-        return input;
+    if (invalid_segment(input.substr(begin))) {
+        return std::nullopt;
     }
-    storage.assign(input);
-    std::ranges::replace(storage, '\\', '/');
-    return storage;
+    return key;
 }
 
-template <typename entry_type, typename projection_type>
-[[nodiscard]] const entry_type* find_static_index_entry(const std::vector<entry_type>& entries, std::string_view key, projection_type projection) noexcept {
-    constexpr std::size_t linear_lookup_limit = 8;
-    if (entries.size() <= linear_lookup_limit) {
-        for (const auto& entry : entries) {
-            if (projection(entry) == key) {
-                return &entry;
-            }
-        }
+constexpr auto vacant_path = std::string_view::npos;
+
+[[nodiscard]] const detail::static_root_entry* find_static_root_entry(const detail::static_root_state& state, const static_path_key& key) noexcept {
+    const auto& slots = state.path_slots_;
+    if (slots.empty()) {
         return nullptr;
     }
-    const auto iter = std::ranges::lower_bound(entries, key, {}, projection);
-    return iter != entries.end() && projection(*iter) == key ? &*iter : nullptr;
+    const auto mask = slots.size() - 1;
+    for (auto slot = static_cast<std::size_t>(key.hash_) & mask; slots[slot] != vacant_path; slot = (slot + 1) & mask) {
+        const auto index = slots[slot];
+        if (index < state.entries_.size()) {
+            const auto& file = state.entries_[index];
+            if (key.match_ != static_path_match::directory && key.matches(file.relative_path_)) {
+                return &file;
+            }
+        } else {
+            const auto& directory = state.directories_[index - state.entries_.size()];
+            if (key.match_ != static_path_match::file && key.matches(directory.relative_path_)) {
+                return directory.index_;
+            }
+        }
+    }
+    return nullptr;
 }
 
 // A relative path (generic '/'-separated form) whose first component or any
@@ -118,21 +148,12 @@ template <typename entry_type, typename projection_type>
     return canonical_root;
 }
 
-[[nodiscard]] std::string_view entry_path(const detail::static_root_entry& entry) noexcept {
-    return entry.relative_path();
-}
-
-[[nodiscard]] const detail::static_root_entry* find_static_root_entry(const detail::static_root_state& state, std::string_view relative_path) noexcept {
-    const auto* entry = find_static_index_entry(state.entries_, relative_path, entry_path);
-    return entry != nullptr && entry->directly_servable_ ? entry : nullptr;
-}
-
 // Paths and configuration determine the MIME type and visibility. Validators,
 // directory links and encoded bytes are derived after change detection.
 [[nodiscard]] bool same_static_root_entry_metadata(const detail::static_root_entry& left, const detail::static_root_entry& right) noexcept {
     const auto& a = left.snapshot_;
     const auto& b = right.snapshot_;
-    return left.file_path_ == right.file_path_ && a.identity_ == b.identity_ && a.size_ == b.size_ && a.modified_token_ == b.modified_token_ && a.modified_seconds_ == b.modified_seconds_;
+    return left.relative_path_ == right.relative_path_ && a.identity_ == b.identity_ && a.size_ == b.size_ && a.modified_token_ == b.modified_token_ && a.modified_seconds_ == b.modified_seconds_;
 }
 
 [[nodiscard]] const detail::static_root_variant* find_variant(const detail::static_root_entry& entry, http_content_coding coding) noexcept {
@@ -143,8 +164,9 @@ template <typename entry_type, typename projection_type>
 // Directory indexes and fresh sidecars are properties of the snapshot, not
 // the request. Resolve both only once, after the entry vector stops moving.
 void link_static_files(detail::static_root_state& state) {
+    auto path_count = state.servable_count_;
     for (const auto& entry : state.entries_) {
-        const auto path = entry.relative_path();
+        const std::string_view path = entry.relative_path_;
         const auto& index = state.config_.index_file_;
         if (entry.directly_servable_ && !index.empty() && path.ends_with(index)) {
             const auto prefix = path.substr(0, path.size() - index.size());
@@ -155,6 +177,7 @@ void link_static_files(detail::static_root_state& state) {
                 // the next lexicographic neighbour.
                 if (dir != state.directories_.end() && dir->relative_path_ == parent) {
                     dir->index_ = &entry;
+                    ++path_count;
                 }
             }
         }
@@ -164,8 +187,8 @@ void link_static_files(detail::static_root_state& state) {
                 continue;
             }
             const auto stem = path.substr(0, path.size() - sidecar.suffix_.size());
-            const auto base = std::ranges::lower_bound(state.entries_, stem, {}, entry_path);
-            if (base != state.entries_.end() && base->relative_path() == stem && base->directly_servable_) {
+            const auto base = std::ranges::lower_bound(state.entries_, stem, {}, &detail::static_root_entry::relative_path_);
+            if (base != state.entries_.end() && base->relative_path_ == stem && base->directly_servable_) {
                 const auto& encoded = entry.snapshot_;
                 const auto& plain = base->snapshot_;
                 if (std::tie(encoded.modified_seconds_, encoded.modified_token_) >= std::tie(plain.modified_seconds_, plain.modified_token_)) {
@@ -176,13 +199,41 @@ void link_static_files(detail::static_root_state& state) {
             break;
         }
     }
+
+    // Keep URL order for residency and refresh. Only build the request index
+    // when publishing a changed snapshot; probing always has a vacant slot.
+    if (path_count == 0) {
+        return;
+    }
+    auto& slots = state.path_slots_;
+    slots.assign(std::bit_ceil(path_count + path_count / 2 + 1), vacant_path);
+    const auto mask = slots.size() - 1;
+    const auto insert = [&](std::string_view path, std::size_t index) noexcept {
+        auto slot = static_cast<std::size_t>(detail::fnv1a_accumulate(detail::fnv1a_offset_basis, path)) & mask;
+        while (slots[slot] != vacant_path) {
+            slot = (slot + 1) & mask;
+        }
+        slots[slot] = index;
+    };
+    for (std::size_t i = 0; i < state.entries_.size(); ++i) {
+        const auto& file = state.entries_[i];
+        if (file.directly_servable_) {
+            insert(file.relative_path_, i);
+        }
+    }
+    for (std::size_t i = 0; i < state.directories_.size(); ++i) {
+        const auto& directory = state.directories_[i];
+        if (directory.index_ != nullptr) {
+            insert(directory.relative_path_, state.entries_.size() + i);
+        }
+    }
 }
 
 // POSIX opens beneath the retained root descriptor. Windows opens the
 // canonical native path and checks the resulting handle against the index.
 [[nodiscard]] detail::native_file_descriptor open_static_root_file([[maybe_unused]] const detail::static_root_state& state, const detail::static_root_entry& entry, std::error_code& ec) noexcept {
 #if defined(__unix__)
-    return detail::open_native_file_beneath(state.root_directory_->get(), entry.file_path_.c_str() + entry.relative_offset_, ec);
+    return detail::open_native_file_beneath(state.root_directory_->get(), entry.relative_path_.c_str(), ec);
 #else
     return detail::open_native_file(entry.file_path_.c_str(), ec);
 #endif
@@ -212,29 +263,19 @@ void link_static_files(detail::static_root_state& state) {
 
 }  // namespace
 
-detail::static_root_access::lookup_result detail::static_root_access::resolve(const static_root& root, std::string_view relative) {
-    const bool directory_slash = relative.ends_with('/') || relative.ends_with('\\');
-    std::string storage;
-    const auto normalized = normalize_static_relative_path(relative, storage);
-    if (!normalized) {
+detail::static_root_access::lookup_result detail::static_root_access::resolve(const static_root& root, std::string_view relative) noexcept {
+    const auto key = normalize_static_relative_path(relative);
+    if (!key) {
         return {.status_ = static_root_lookup_status::invalid_path};
     }
     const auto& state = *root.state_;
-    if (normalized->empty() && state.config_.index_file_.empty()) {
+    if (relative.empty() && state.config_.index_file_.empty()) {
         return {.status_ = static_root_lookup_status::no_directory_index};
     }
-    if (!directory_slash && !normalized->empty()) {
-        if (const auto* file = find_static_root_entry(state, *normalized)) {
-            return {.status_ = static_root_lookup_status::found, .entry_ = file};
-        }
+    if (const auto* entry = find_static_root_entry(state, *key)) {
+        return {.status_ = static_root_lookup_status::found, .entry_ = entry};
     }
-    const auto* dir = find_static_index_entry(state.directories_, *normalized, [](const static_root_directory& directory) noexcept {
-        return std::string_view(directory.relative_path_);
-    });
-    if (dir == nullptr || dir->index_ == nullptr) {
-        return {};
-    }
-    return {.status_ = static_root_lookup_status::found, .entry_ = dir->index_};
+    return {};
 }
 
 namespace {
@@ -291,16 +332,16 @@ void detail::static_root_access::seal(static_root& root, const static_root* prev
     const bool keep_resident = resident.enabled();
     const bool prepare_compressed = precompression.enabled();
     const bool emit_validators = state.config_.response_validators_ == static_response_validator_policy::emit;
-    const auto prior = previous == nullptr ? std::span<const static_root_entry>{} : std::span<const static_root_entry>(previous->state_->entries_);
+    const auto prior = previous != nullptr && previous->state_->root_ == state.root_ ? std::span<const static_root_entry>(previous->state_->entries_) : std::span<const static_root_entry>{};
     std::size_t cursor = 0;
     auto remaining = resident.budget_bytes_;
     for (auto& entry : state.entries_) {
         // Both generations are in URL order. Merge them without a separate
         // binary search for every file retained across a refresh.
-        while (cursor < prior.size() && prior[cursor].relative_path() < entry.relative_path()) {
+        while (cursor < prior.size() && prior[cursor].relative_path_ < entry.relative_path_) {
             ++cursor;
         }
-        const auto* reusable = cursor < prior.size() && prior[cursor].relative_path() == entry.relative_path() && same_static_root_entry_metadata(entry, prior[cursor]) ? &prior[cursor] : nullptr;
+        const auto* reusable = cursor < prior.size() && same_static_root_entry_metadata(entry, prior[cursor]) ? &prior[cursor] : nullptr;
         const auto& snapshot = entry.snapshot_;
         if (emit_validators) {
             if (reusable != nullptr) {
@@ -325,28 +366,6 @@ void detail::static_root_access::seal(static_root& root, const static_root* prev
             install_entry_variants(state, entry, reusable, precompression);
         }
     }
-}
-
-detail::static_root_entry_open detail::static_root_access::entry_open(const static_root_state& state_value, const static_root_entry& entry, bool checked) {
-#if defined(__unix__)
-    return static_root_entry_open(state_value.root_directory_, http_native_path_string(entry.relative_path()), entry.snapshot_.identity_, entry.snapshot_.size_, checked);
-#else
-    (void)state_value;
-    return static_root_entry_open(entry.file_path_, entry.snapshot_.identity_, entry.snapshot_.size_, checked);
-#endif
-}
-
-http_response_file_descriptor detail::static_root_entry_open::operator()() const noexcept {
-    std::error_code ec;
-#if defined(__unix__)
-    auto input = detail::open_native_file_beneath(root_directory_->get(), open_path_.c_str(), ec);
-#else
-    auto input = detail::open_native_file(open_path_.c_str(), ec);
-#endif
-    if (ec || (checked_ && detail::validate_native_file(input.get(), identity_, size_))) {
-        return {};
-    }
-    return adopt_response_file_descriptor(std::move(input));
 }
 
 bool detail::static_root_access::same_snapshot(const static_root& left, const static_root& right) noexcept {
@@ -465,11 +484,11 @@ namespace {
         // opens it: a directory swapped for a symlink after it was listed
         // fails the snapshot instead of indexing a file outside the root.
         detail::static_root_entry entry;
-        http_assign_native_path(entry.file_path_, file_path);
 #if defined(__unix__)
-        entry.relative_offset_ = relative_offset;
+        entry.relative_path_ = relative;
 #else
         entry.relative_path_ = std::move(relative);
+        http_assign_native_path(entry.file_path_, file_path);
 #endif
         ec.clear();
         {
@@ -494,7 +513,7 @@ namespace {
     if (ec) {
         throw std::filesystem::filesystem_error("iterate static file root", canonical_root, ec);
     }
-    std::ranges::sort(state_value.entries_, {}, entry_path);
+    std::ranges::sort(state_value.entries_, {}, &detail::static_root_entry::relative_path_);
     constexpr auto directory_path = &detail::static_root_directory::relative_path_;
     std::ranges::sort(state_value.directories_, {}, directory_path);
     state_value.directories_.erase(std::ranges::unique(state_value.directories_, {}, directory_path).begin(), state_value.directories_.end());
@@ -602,7 +621,7 @@ std::optional<static_file_metadata> static_root::find(std::string_view relative_
     if (!state_) {
         return std::nullopt;
     }
-    const auto* entry = find_static_root_entry(*state_, relative_path);
+    const auto* entry = find_static_root_entry(*state_, {relative_path, detail::fnv1a_accumulate(detail::fnv1a_offset_basis, relative_path), static_path_match::file});
     return entry ? std::optional<static_file_metadata>(to_static_file_metadata(*state_, *entry)) : std::nullopt;
 }
 
@@ -655,9 +674,14 @@ constexpr auto default_static_file_types = std::to_array<std::string_view>({
 });
 
 const static_root_mime_type_storage* find_static_mime_type(const std::vector<static_root_mime_type_storage>& mime_types, std::string_view extension) noexcept {
-    return find_static_index_entry(mime_types, extension, [](const static_root_mime_type_storage& mime) noexcept {
-        return std::string_view(mime.extension_);
-    });
+    constexpr std::size_t linear_lookup_limit = 8;
+    constexpr auto key = &static_root_mime_type_storage::extension_;
+    if (mime_types.size() <= linear_lookup_limit) {
+        const auto it = std::ranges::find(mime_types, extension, key);
+        return it != mime_types.end() ? &*it : nullptr;
+    }
+    const auto it = std::ranges::lower_bound(mime_types, extension, {}, key);
+    return it != mime_types.end() && it->extension_ == extension ? &*it : nullptr;
 }
 
 [[nodiscard]] bool valid_static_name(std::string_view name) noexcept {

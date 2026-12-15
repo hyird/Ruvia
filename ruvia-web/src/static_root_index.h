@@ -133,13 +133,10 @@ struct static_file_representation final {
 };
 
 struct static_root_entry final {
-    http_native_path_string file_path_;
-#if defined(__unix__)
-    // The URL key is a suffix of the native path. Store the offset, not a
-    // self-reference that would break when sorting short strings.
-    std::size_t relative_offset_{0};
-#else
+    // On POSIX the URL key is also the NUL-terminated path beneath the root fd.
     std::string relative_path_;
+#if defined(_WIN32)
+    http_native_path_string file_path_;
 #endif
     // Borrows a literal or the nonmovable snapshot's sealed configuration.
     std::string_view content_type_;
@@ -150,15 +147,6 @@ struct static_root_entry final {
     http_response_coding_candidates codings_{http_response_coding_candidates::identity_only()};
     std::vector<static_root_variant> variants_;
     std::shared_ptr<const std::string> resident_bytes_;
-
-    [[nodiscard]] std::string_view relative_path() const& noexcept RUVIA_LIFETIMEBOUND {
-#if defined(__unix__)
-        return {file_path_.data() + relative_offset_, file_path_.size() - relative_offset_};
-#else
-        return relative_path_;
-#endif
-    }
-    std::string_view relative_path() const&& = delete;
 
     [[nodiscard]] std::optional<static_file_representation> select(const http_response_coding_selection& selection) const& noexcept;
     std::optional<static_file_representation> select(const http_response_coding_selection&) const&& = delete;
@@ -176,12 +164,12 @@ struct static_root_state final {
     // relocate entries after that point, even while preparing resident bytes.
     std::vector<static_root_entry> entries_;
     std::vector<static_root_directory> directories_;
+    // The sealed lookup indexes the concatenation of files and directories.
+    // Only directly servable files and directories with an index have slots.
+    std::vector<std::size_t> path_slots_;
     std::size_t servable_count_{0};
 #if defined(__unix__)
-    // The indexed root, opened once: the index snapshot and each request
-    // open entries beneath it. Shared with every static_root_entry_open, so
-    // an open still running on the blocking pool after its request gave up
-    // never uses a descriptor this snapshot already closed.
+    // An abandoned pool open retains the root fd, not the whole snapshot.
     std::shared_ptr<const native_file_descriptor> root_directory_;
     // The directory instance root_directory_ names; the index was built from
     // the same one.
@@ -197,46 +185,6 @@ struct static_root_state final {
     static_root_state& operator=(static_root_state&&) = delete;
 };
 
-// One indexed file's open for a response, owning everything it reads: it runs
-// on the blocking pool and may outlive the request -- and the snapshot -- that
-// started it. On POSIX it opens beneath the snapshot's retained root directory
-// without following a symlink in any component; on Windows it opens the
-// canonical path, the identity check against the index being its guard.
-class static_root_entry_open final {
-public:
-    // The opened handle; empty when the open failed or, for a checked open,
-    // when the handle no longer holds the indexed identity and size.
-    [[nodiscard]] http_response_file_descriptor operator()() const noexcept;
-
-private:
-    friend class static_root_access;
-
-#if defined(__unix__)
-    static_root_entry_open(std::shared_ptr<const native_file_descriptor> root_directory, http_native_path_string open_path, http_response_file_identity identity, std::uint64_t size, bool checked) noexcept :
-        root_directory_(std::move(root_directory)),
-        open_path_(std::move(open_path)),
-        identity_(identity),
-        size_(size),
-        checked_(checked) {}
-#else
-    static_root_entry_open(http_native_path_string open_path, http_response_file_identity identity, std::uint64_t size, bool checked) noexcept :
-        open_path_(std::move(open_path)),
-        identity_(identity),
-        size_(size),
-        checked_(checked) {}
-#endif
-
-#if defined(__unix__)
-    std::shared_ptr<const native_file_descriptor> root_directory_;
-#endif
-    // Beneath the root on POSIX, the canonical path on Windows; in the
-    // synchronized process resource, since the pool thread may free it.
-    http_native_path_string open_path_;
-    http_response_file_identity identity_;
-    std::uint64_t size_;
-    bool checked_;
-};
-
 class static_root_access final {
 public:
     [[nodiscard]] static static_root make(const std::filesystem::path& root, static_root_config_storage config);
@@ -244,13 +192,12 @@ public:
         return root.state_->config_;
     }
 
-    // Only the snapshot is borrowed. Neither the request path nor any
-    // normalization scratch is needed after lookup.
+    // Only the snapshot is borrowed, never the request path.
     struct lookup_result final {
         static_root_lookup_status status_{static_root_lookup_status::not_found};
         const static_root_entry* entry_{nullptr};
     };
-    [[nodiscard]] static lookup_result resolve(const static_root& root RUVIA_LIFETIMEBOUND, std::string_view relative);
+    [[nodiscard]] static lookup_result resolve(const static_root& root RUVIA_LIFETIMEBOUND, std::string_view relative) noexcept;
     [[nodiscard]] static bool same_snapshot(const static_root& left, const static_root& right) noexcept;
     // Bind directory and encoding links once, then populate validators and
     // resident bytes. Only matching files can reuse previously published bytes.
@@ -258,11 +205,6 @@ public:
     [[nodiscard]] static std::shared_ptr<const static_root_state> state_owner(const static_root& root) noexcept {
         return root.state_;
     }
-    // The open of the entry's file for one response, run by the caller on the
-    // blocking pool. `checked` also verifies the opened handle against the
-    // indexed identity and size, for a response that sends none of its bytes
-    // and so is never checked by the transport.
-    [[nodiscard]] static static_root_entry_open entry_open(const static_root_state& state_value, const static_root_entry& entry, bool checked);
 };
 
 template <typename char_value_type>

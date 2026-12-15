@@ -136,13 +136,10 @@ template <typename value_type>
     return std::move(result).take_value();
 }
 
-// The validated handle travels with the path. An indexed path is copied only
-// when a file body is published; a direct open has already paid for ownership.
+// Both direct and indexed opens transfer their path with the opened handle.
 class file_response_path final {
-    using native_path_type = std::variant<http_native_path_view, http_native_path_string>;
-
 public:
-    file_response_path(native_path_type path, http_response_file_identity identity, http_response_file_descriptor opened) :
+    file_response_path(http_native_path_string path, http_response_file_identity identity, http_response_file_descriptor opened) :
         path_(std::move(path)),
         identity_(identity),
         opened_(std::move(opened)) {
@@ -152,22 +149,15 @@ public:
     }
 
     void set_body(http_response& response, std::uint64_t size, std::uint64_t offset, std::uint64_t length) {
-        response.file_body(take_path(), http_file_slice{.size_ = size, .offset_ = offset, .length_ = length}, identity_, std::move(opened_));
+        response.file_body(std::move(path_), http_file_slice{.size_ = size, .offset_ = offset, .length_ = length}, identity_, std::move(opened_));
     }
 
     void set_multipart_body(http_response& response, std::uint64_t size, http_multipart_byte_range_plan&& plan) {
-        response.multipart_file_body(take_path(), size, identity_, std::move(plan), std::move(opened_));
+        response.multipart_file_body(std::move(path_), size, identity_, std::move(plan), std::move(opened_));
     }
 
 private:
-    [[nodiscard]] http_native_path_string take_path() {
-        if (auto* owned = std::get_if<http_native_path_string>(&path_)) {
-            return std::move(*owned);
-        }
-        return http_native_path_string(std::get<http_native_path_view>(path_));
-    }
-
-    native_path_type path_;
+    http_native_path_string path_;
     http_response_file_identity identity_;
     http_response_file_descriptor opened_;
 };
@@ -352,6 +342,10 @@ struct file_validators final {
         });
 }
 
+enum class file_delivery : std::uint8_t { metadata_only,
+    head,
+    content };
+
 // The validators and the RFC 9110 response one file response's request
 // selects, decided from the source alone, before any file is opened. The
 // validator views may borrow this object's storage, so it stays where it was
@@ -376,11 +370,13 @@ public:
         return representation_;
     }
 
-    // Whether the response sends the file's bytes. A HEAD, 304, 412 or 416
-    // only describes them, so no transport read ever checks the file behind
-    // such a response; its open has to.
-    [[nodiscard]] bool sends_file_bytes() const noexcept {
-        return !head_ && representation_.precondition_failed() == nullptr && representation_.not_modified() == nullptr && representation_.range_unsatisfiable() == nullptr;
+    // HEAD still publishes the file descriptor, unlike a 304, 412 or 416.
+    // Neither causes a transport read, so the open must check the identity.
+    [[nodiscard]] file_delivery delivery() const noexcept {
+        if (representation_.precondition_failed() || representation_.not_modified() || representation_.range_unsatisfiable()) {
+            return file_delivery::metadata_only;
+        }
+        return head_ ? file_delivery::head : file_delivery::content;
     }
 
 private:
@@ -600,6 +596,56 @@ void apply_file_response_state(const http_response& head, const file_response_so
     co_return response;
 }
 
+// A pool open may outlive the request. Own only the selected path and the
+// resources needed to open it, not a lease on the entire snapshot.
+class indexed_file_open final {
+public:
+    indexed_file_open([[maybe_unused]] const detail::static_root_state& state, const detail::static_root_entry& entry, file_delivery delivery) :
+        identity_(entry.snapshot_.identity_),
+        size_(entry.snapshot_.size_),
+        check_identity_(delivery != file_delivery::content) {
+#if defined(__unix__)
+        root_directory_ = state.root_directory_;
+        // The response owns the canonical path, but open beneath the retained
+        // root fd using only its relative suffix, never the absolute string.
+        if (delivery != file_delivery::metadata_only) {
+            path_.reserve(state.root_.size() + 1 + entry.relative_path_.size());
+            path_.append(state.root_);
+            if (!path_.ends_with('/')) {
+                path_.push_back('/');
+            }
+            relative_offset_ = path_.size();
+        }
+        path_.append(entry.relative_path_);
+#else
+        path_ = entry.file_path_;
+#endif
+    }
+
+    [[nodiscard]] std::optional<file_response_path> operator()() {
+        std::error_code ec;
+#if defined(__unix__)
+        auto input = detail::open_native_file_beneath(root_directory_->get(), path_.c_str() + relative_offset_, ec);
+#else
+        auto input = detail::open_native_file(path_.c_str(), ec);
+#endif
+        if (ec || (check_identity_ && detail::validate_native_file(input.get(), identity_, size_))) {
+            return std::nullopt;
+        }
+        return file_response_path(std::move(path_), identity_, detail::adopt_response_file_descriptor(std::move(input)));
+    }
+
+private:
+    http_response_file_identity identity_;
+    std::uint64_t size_;
+    bool check_identity_;
+#if defined(__unix__)
+    std::shared_ptr<const detail::native_file_descriptor> root_directory_;
+    std::size_t relative_offset_{0};
+#endif
+    http_native_path_string path_;
+};
+
 // static_file once its representation is selected. `state_owner` pins the
 // immutable snapshot so moving or destroying the caller's `static_root` after
 // creating the cold task cannot dangle `served` or `base_type`.
@@ -612,14 +658,14 @@ void apply_file_response_state(const http_response& head, const file_response_so
     // that cannot be opened is gone or no longer where the index found it,
     // and its path is never resolved another way. A response that sends none
     // of its bytes checks the opened handle against the index there too.
-    auto opening = run_file_open(context_value, detail::static_root_access::entry_open(*state_owner, served_entry, !planned.sends_file_bytes()));
+    auto opening = run_file_open(context_value, indexed_file_open(*state_owner, served_entry, planned.delivery()));
     auto opened_file = co_await std::move(opening);
     auto open_result = take_file_open(context_value, std::move(opened_file));
     if (!open_result || !*open_result) {
         auto recovery = detail::context_access::make_error_response(context_value, open_result ? static_file_changed_error() : open_result.error());
         co_return co_await std::move(recovery);
     }
-    auto body = file_response_body_source::file(file_response_path(http_native_path_view(served_entry.file_path_), served_entry.snapshot_.identity_, std::move(*open_result)));
+    auto body = file_response_body_source::file(std::move(**open_result));
     auto built = make_file_response(head, source_value, body, planned);
     if (!built) {
         auto recovery = detail::context_access::make_error_response(context_value, built.error());
@@ -653,9 +699,7 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     // relative_path_ is a decoded file path -- a wildcard capture from
     // req().param("*") is passed as is -- so it is never percent-decoded here:
     // a second decode would turn "%252E%252E" into a ".." no route or path
-    // scope ever saw. normalize_static_relative_path rejects "." and ".."
-    // segments, absolute paths and NUL, and the lookup is a byte-exact
-    // index compare that never joins the path onto the filesystem.
+    // scope ever saw. Only indexed names, never request bytes, reach the open.
     const auto resolved = detail::static_root_access::resolve(root, options.relative_path_.view());
     if (resolved.status_ == detail::static_root_lookup_status::invalid_path || resolved.status_ == detail::static_root_lookup_status::no_directory_index) {
         return make_error_response(context_value, invalid_static_file_path_error());

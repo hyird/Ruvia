@@ -997,7 +997,7 @@ TEST(Ruvia, static_selected_encodings_revalidate_only_their_own_representation) 
     ASSERT_TRUE((std::ofstream(sidecar, std::ios::binary) << *encoded).good());
     fs::last_write_time(path, fs::last_write_time(sidecar) - std::chrono::hours(1));
     // Surround the real gzip variant and the absent brotli variant with
-    // similarly named entries in a large enough index to use binary lookup.
+    // similarly named entries that must not be mistaken for sidecars.
     for (const char* decoy : {"a.txt", "asset-.txt", "asset.txt.b.txt", "asset.txt.br.txt", "asset.txt.g.txt", "asset.txt.gz.txt", "z.txt"}) {
         ASSERT_TRUE((std::ofstream(directory.path() / decoy, std::ios::binary) << "not a sidecar").good());
     }
@@ -1763,6 +1763,13 @@ TEST(Ruvia, static_root_lookup_resolves_indexes_and_rejects_hidden_or_escaping_p
     ASSERT_TRUE(resolved_index.has_value());
     EXPECT_EQ(resolved_index->size_, std::uint64_t{14});
 
+    EXPECT_FALSE(root.find("docs"));
+    EXPECT_FALSE(root.find("docs\\index.html"));
+    const auto normalized = root.resolve("docs\\index.html");
+    ASSERT_TRUE(normalized);
+    EXPECT_EQ(normalized->etag_, resolved_index->etag_);
+    EXPECT_FALSE(root.resolve("app.js/"));
+    EXPECT_FALSE(root.resolve("app.js\\"));
     EXPECT_FALSE(root.resolve("/docs/").has_value());
     EXPECT_FALSE(root.resolve("../app.js").has_value());
     EXPECT_FALSE(root.resolve(".env").has_value());
@@ -1908,7 +1915,7 @@ TEST(Ruvia, static_file_directory_root_index_and_403) {
     }
 }
 
-TEST(Ruvia, static_file_directory_indexes_survive_path_normalization_storage_growth) {
+TEST(Ruvia, static_file_directory_indexes_resolve_mixed_separators_and_long_names) {
     namespace fs = std::filesystem;
     constexpr std::string_view index = "directory-index-document.html";
     constexpr std::string_view long_directory = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/nested-directory";
