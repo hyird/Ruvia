@@ -4306,7 +4306,20 @@ TEST(Ruvia, http3_websocket_client_request_round_trips_the_negotiation) {
     EXPECT_EQ(peers.client_.submit_websocket_request_head(0, negotiation, "https", "example.test", "/ws"), ruvia::http_submit_status::peer_settings_pending);
     http3_event_log settings;
     ASSERT_TRUE(peers.to_client(settings));
-    ASSERT_EQ(peers.client_.submit_websocket_request_head(0, negotiation, "https", "example.test", "/ws"), ruvia::http_submit_status::accepted);
+    // A duplicate across the negotiation and application fields is still
+    // one invalid offer. A rejected offer leaves this stream ID available.
+    std::array<ruvia::http_header_view, 40> fields;
+    fields.fill(ruvia::http_header_view{"X-Note", "note"});
+    fields.front() = ruvia::http_header_view{"User-Agent", "client"};
+    fields.back() = ruvia::http_header_view{"Sec-WebSocket-Protocol", "chat.v1"};
+    EXPECT_EQ(peers.client_.submit_websocket_request_head(0, negotiation, "https", "example.test", "/ws", fields), ruvia::http_submit_status::invalid_message);
+
+    std::string name = "X-Trace";
+    std::string value = "request";
+    fields.back() = ruvia::http_header_view{name, value};
+    ASSERT_EQ(peers.client_.submit_websocket_request_head(0, negotiation, "https", "example.test", "/ws", fields), ruvia::http_submit_status::accepted);
+    name.front() = 'Y';
+    value.front() = 'X';
     std::optional<ruvia::http_stream_request_head_event> head;
     ASSERT_TRUE(peers.to_server([&](ruvia::http3_event& event) {
         if (auto* received = event.request_head()) {
@@ -4315,6 +4328,8 @@ TEST(Ruvia, http3_websocket_client_request_round_trips_the_negotiation) {
     }));
     ASSERT_TRUE(head.has_value());
     const auto request = head->build_request();
+    EXPECT_EQ(request.header("user-agent"), "client");
+    EXPECT_EQ(request.header("x-trace"), "request");
     const auto validation = peers.server_.validate_websocket_handshake(0, request);
     ASSERT_TRUE(validation.has_value());
     ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, request, validation, {.supported_subprotocols_ = subprotocols}).has_value());

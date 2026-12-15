@@ -639,7 +639,7 @@ namespace {
     if (!is_valid_http_header_value(value)) {
         throw std::invalid_argument("invalid HTTP header value");
     }
-    const auto field = detail::classify_http_field_name(key);
+    const auto& field = detail::classify_http_field_name(key);
     const auto known_bit = field.response_bit_;
     const auto kind = field.kind_;
     detail::http_connection_options connection_options;
@@ -1369,7 +1369,7 @@ http_response_header& http_response_headers::prepare_header_value_storage(std::s
 }
 
 std::optional<std::string_view> http_response_headers::header(std::string_view name) const& noexcept {
-    if (const auto index = find_header_index(name, detail::classify_response_header_name(name))) {
+    if (const auto index = find_header_index(name, detail::classify_http_field_name(name).response_bit_)) {
         return data()[*index].value();
     }
     return std::nullopt;
@@ -1480,7 +1480,7 @@ void http_response_headers::remove_header(std::string_view key) {
     if (!is_valid_http_header_name(key)) {
         throw std::invalid_argument("invalid HTTP header name");
     }
-    (void)remove_header_validated(key, detail::classify_response_header_name(key));
+    (void)remove_header_validated(key, detail::classify_http_field_name(key).response_bit_);
 }
 
 void http_response_headers::append_occurrence(http_response_header prepared) {

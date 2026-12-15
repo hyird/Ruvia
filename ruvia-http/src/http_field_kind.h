@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <string_view>
 
 #include "ruvia/http_header.h"
@@ -142,9 +141,22 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
     return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
 }
 
+// Registry entries have static storage. An empty name denotes an extension;
+// only registered names can outlive the input without a backend copy.
 struct http_field_classification final {
+    std::string_view name_{};
     http_field_kind kind_{http_field_kind::other};
     std::uint32_t response_bit_{0};
+
+    // A match already proves token syntax, including for mixed case.
+    [[nodiscard]] bool valid_name(std::string_view input) const noexcept {
+        return !name_.empty() || is_valid_http_header_name(input);
+    }
+
+    // RFC 7541 §7.1.3 / RFC 9204 §4.2.1.
+    [[nodiscard]] constexpr bool never_indexed() const noexcept {
+        return kind_ == http_field_kind::authorization || kind_ == http_field_kind::proxy_authorization || kind_ == http_field_kind::cookie || response_bit_ == response_header_set_cookie;
+    }
 
     // RFC 9113 §8.2.2 / RFC 9114 §4.2. The response bit also identifies
     // Keep-Alive and Proxy-Connection, which have no request cache slot.
@@ -162,20 +174,10 @@ struct http_field_classification final {
     }
 };
 
-[[nodiscard]] http_field_classification classify_http_field_name(std::string_view name) noexcept;
-// Unlike application-owned names, a binary wire name must be a lowercase token.
-[[nodiscard]] std::optional<http_field_classification> parse_binary_field_name(std::string_view name) noexcept;
-[[nodiscard]] http_field_kind classify_http_field(std::string_view name) noexcept;
-[[nodiscard]] std::uint32_t classify_response_header_name(std::string_view name) noexcept;
-
-// RFC 7541 §7.1.3 / RFC 9204 §4.2.1: credential-bearing fields use the
-// never-indexed literal so an intermediary never places them in a shared dynamic table.
-[[nodiscard]] inline bool http_field_never_indexed(std::string_view name) noexcept {
-    const auto field = classify_http_field_name(name);
-    return field.kind_ == http_field_kind::authorization || field.kind_ == http_field_kind::proxy_authorization || field.kind_ == http_field_kind::cookie || field.response_bit_ == response_header_set_cookie;
-}
-
-[[nodiscard]] std::string_view response_known_header_lowercase_name(std::uint32_t known_bit) noexcept;
+[[nodiscard]] const http_field_classification& classify_http_field_name(std::string_view name) noexcept;
+// Null denotes invalid wire syntax, not an unregistered lowercase token.
+[[nodiscard]] const http_field_classification* parse_binary_field_name(std::string_view name) noexcept;
+[[nodiscard]] const http_field_classification& response_known_header(std::uint32_t known_bit) noexcept;
 
 [[nodiscard]] constexpr bool is_valid_http_protocol_version(http_protocol_version version) noexcept {
     switch (version) {

@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string_view>
 
 #include "http_field_kind.h"
@@ -53,8 +52,8 @@ private:
     return http_request_trailer_status::accepted;
 }
 
-[[nodiscard]] bool forbidden_request_trailer(std::string_view name, http_field_classification field) noexcept;
-[[nodiscard]] bool forbidden_response_trailer(std::string_view name, http_field_classification field) noexcept;
+[[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
+[[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
 
 // Incremental sender validation for a version-neutral interim head. Recipients
 // use their version's field syntax and message-boundary rules instead: 1xx
@@ -62,24 +61,24 @@ private:
 // RFC 9113 section 8.1.1).
 class http_interim_response_sender_validator final {
 public:
-    [[nodiscard]] std::optional<http_field_classification> validate(std::string_view name, std::string_view value) noexcept {
-        if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
-            return std::nullopt;
+    [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept {
+        const auto& field = classify_http_field_name(name);
+        if (!field.valid_name(name) || !is_valid_http_header_value(value)) {
+            return nullptr;
         }
-        const auto field = classify_http_field_name(name);
         const auto kind = field.kind_;
         if (kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::trailer) {
-            return std::nullopt;
+            return nullptr;
         }
         if (validate_response_field(kind, value, fields_) != response_field_status::ok) {
-            return std::nullopt;
+            return nullptr;
         }
         const auto bit = field.response_bit_;
         if ((known_bits_ & bit) != 0 && response_header_append_forbidden(bit)) {
-            return std::nullopt;
+            return nullptr;
         }
         known_bits_ |= bit;
-        return field;
+        return &field;
     }
 
 private:
@@ -224,7 +223,7 @@ private:
 // The authoritative semantic check for one request field, shared by the
 // HTTP/1 and HTTP/2 request writers (role sender) and request
 // recipients (role recipient). Callers classify the name once with
-// classify_http_field() and keep version-specific concerns themselves:
+// classify_http_field_name() and keep version-specific concerns themselves:
 // framing state (Content-Length values on receipt, Transfer-Encoding,
 // Connection, Upgrade), Host/:authority agreement, cookie joining, and parsing
 // accepted Expect members.

@@ -564,7 +564,7 @@ bool finish_http1_client_request_fields(const http1_client_request_field_facts& 
 
 bool analyze_http1_client_request_fields(std::span<const http_header_view> headers, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error, http_request_field_source source) noexcept {
     for (const auto& header : headers) {
-        if (!analyze_http1_client_request_field(header, detail::classify_http_field(header.name()), facts, error, source)) {
+        if (!analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()).kind_, facts, error, source)) {
             return false;
         }
     }

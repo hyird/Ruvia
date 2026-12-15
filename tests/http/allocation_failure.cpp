@@ -59,6 +59,7 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/proxy_protocol.h"
 #include "ruvia/url_encoding.h"
+#include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_connection.h"
 
 // Replacement operators belong only to this isolated test executable.
@@ -507,6 +508,28 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         SCOPED_TRACE(index);
         (void)exercise(index);
     }
+}
+
+TEST(Ruvia, http2_websocket_rejects_excess_fields_before_allocating_or_opening_a_stream) {
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server({.enable_connect_protocol_ = true});
+    std::string settings;
+    (void)server.drain_output_batch((std::numeric_limits<std::size_t>::max)(), settings);
+    ASSERT_EQ(client.feed(settings), ruvia::http2_feed_status::accepted);
+
+    // The negotiation's version and the synthesized Host both count.
+    const ruvia::websocket_client_negotiation negotiation({});
+    std::array<ruvia::http_header_view, ruvia::max_http_header_fields - 1> fields;
+    fields.fill(ruvia::http_header_view{"X-Test", "value"});
+    const auto rejected = [&] {
+        const allocation_scope fault(0);
+        return client.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", fields);
+    }();
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ruvia::http_submit_status::invalid_message);
+    const auto accepted = client.submit_websocket_request_head(negotiation, "https", "example.test", "/ws");
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(*accepted, 1U);
 }
 
 TEST(Ruvia, http2_outbound_hpack_allocation_failures_preserve_state_and_reclaim_memory) {

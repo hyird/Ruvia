@@ -33,7 +33,7 @@ http_request& http_request::operator=(http_request&& other) noexcept {
 }
 
 std::optional<std::string_view> http_request::header(std::string_view name) const& noexcept {
-    const auto kind = detail::classify_http_field(name);
+    const auto kind = detail::classify_http_field_name(name).kind_;
     const auto fields = headers();
     if (kind != detail::http_field_kind::other) {
         const auto index = headers_.first_index(detail::http_field_kind_known_slot(kind));
@@ -53,7 +53,7 @@ std::optional<std::string_view> http_request::header(std::string_view name) cons
 }
 
 http_unique_field_lookup http_request::unique_header(std::string_view name) const& noexcept {
-    const auto kind = detail::classify_http_field(name);
+    const auto kind = detail::classify_http_field_name(name).kind_;
     if (kind != detail::http_field_kind::other) {
         return detail::http_request_access::unique_known_header(*this, kind);
     }

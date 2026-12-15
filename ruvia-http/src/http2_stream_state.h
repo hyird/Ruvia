@@ -140,13 +140,15 @@ public:
         return remote_content_;
     }
 
-    void send_request_head(http_known_method method, const http_binary_request_content& content, http_client_request_expectation expectation) noexcept {
-        known_method_ = method;
-        if (content.ends_with_head()) {
+    void send_request_head(const binary_request_plan& plan) noexcept {
+        known_method_ = plan.method_;
+        if (is_connect()) {
+            send_ = http2_send_phase::connect_pending;
+        } else if (plan.ends_with_head_) {
             send_ = http2_send_phase::ended;
         } else {
-            local_content_ = http_local_content_state(content.declared_length());
-            request_continue_gate_.begin(expectation);
+            local_content_ = http_local_content_state(plan.declared_length_);
+            request_continue_gate_.begin(plan.request_.expectation_);
             send_ = http2_send_phase::request_content;
         }
     }
@@ -173,10 +175,6 @@ public:
 
     [[nodiscard]] bool is_connect() const noexcept {
         return known_method_ == http_known_method::connect;
-    }
-    void send_connect_request() noexcept {
-        known_method_ = http_known_method::connect;
-        send_ = http2_send_phase::connect_pending;
     }
     // The server still owes a decision even after optimistic DATA carried FIN.
     [[nodiscard]] bool connect_response_pending() const noexcept {

@@ -22,7 +22,7 @@ http_conditional_headers get_http_conditional_headers(const http_header_range_vi
     http_unique_field_lookup range;
     http_unique_field_lookup if_range;
     for (const auto field : headers) {
-        switch (detail::classify_http_field(field.name())) {
+        switch (detail::classify_http_field_name(field.name()).kind_) {
             case detail::http_field_kind::if_unmodified_since:
                 if_unmodified_since.add_occurrence(field.value());
                 break;
@@ -73,7 +73,7 @@ http_etag_preconditions get_http_etag_preconditions(const http_header_range_view
     // to comma-joining their values (RFC 9110 §5.3). Fold them line by line and
     // retain whole-list validity without allocating a joined string.
     for (const auto field : headers) {
-        switch (detail::classify_http_field(field.name())) {
+        switch (detail::classify_http_field_name(field.name()).kind_) {
             case detail::http_field_kind::if_match:
                 result.if_match_.update(field.value(), etag, true);
                 break;

@@ -19,11 +19,16 @@
 #include "http_uri_syntax.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_request_content_plan.h"
+#include "ruvia/http_request_expectation.h"
+#include "ruvia/http_request_head_view.h"
+#include "websocket_negotiation.h"
 
 namespace ruvia {
 
@@ -129,7 +134,147 @@ http_request http_stream_request_head_event::build_request(borrowed_text body) c
 
 namespace detail {
 
-http_stream_request_head_event http_stream_request_head_access::build_outbound_push(http_stream_id stream_id, const http_request_head_view& request, http_known_method known_method, std::string_view authority) {
+http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_request_target_policy target_policy, http_submit_status extended_connect) noexcept {
+    constexpr auto invalid = http_submit_status::invalid_message;
+    const auto method = request_.method_.view();
+    const auto scheme = request_.scheme_.view();
+    const auto path = request_.target_.view();
+    binary_field_section_size budget(limit);
+    auto content = http_request_content_indication::no_content;
+    if (method_ == http_known_method::connect) {
+        // CONNECT DATA belongs to the tunnel, not to a request body.
+        if (!request_.content_.without_content() || request_.expectation_ != http_client_request_expectation::none) {
+            return invalid;
+        }
+        ends_with_head_ = false;
+        if (!authority_) {
+            authority_.emplace();
+        }
+        if (!request_.protocol_) {
+            if (!is_valid_http_connect_authority(*authority_) || !budget.add(":method", method) || !budget.add(":authority", *authority_)) {
+                return invalid;
+            }
+            return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
+        }
+        if (extended_connect != http_submit_status::accepted) {
+            return extended_connect;
+        }
+        protocol_ = http_canonical_extended_connect_protocol(*request_.protocol_);
+        if (!is_valid_http_header_name(*request_.protocol_) || (protocol_ == "websocket" && !is_http_request_scheme(scheme)) || !budget.add(":protocol", protocol_)) {
+            return invalid;
+        }
+    } else {
+        // Protocol upgrades other than extended CONNECT belong to HTTP/1.
+        if (request_.protocol_ || (method_ == http_known_method::unknown && !is_valid_http_method_token(method))) {
+            return invalid;
+        }
+        if (const auto length = request_.content_.declared_length()) {
+            declared_length_ = length->value();
+            if (method != "TRACE") {
+                length_size_ = format_decimal(length_, *declared_length_).size();
+            }
+        }
+        // A streaming zero permits trailers, but not DATA or 100-continue.
+        ends_with_head_ = !request_.content_.streaming_content() && declared_length_.value_or(0) == 0;
+        if (declared_length_ ? *declared_length_ != 0 : !ends_with_head_) {
+            content = http_request_content_indication::will_follow;
+        }
+        if (!is_valid_http_client_expectation(request_.expectation_, content) || (request_.expectation_ == http_client_request_expectation::continue_ && !budget.add("expect", http_continue_expectation_token)) || (length_size_ != 0 && !budget.add("content-length", content_length()))) {
+            return invalid;
+        }
+    }
+
+    // RFC 9113 §8.3.1 / RFC 9114 §4.3.1: asterisk-form omits :authority.
+    if (!is_valid_uri_scheme(scheme) || !binary_request_has_required_authority(scheme, path, authority_.has_value()) || (authority_ && (path == "*" || !is_valid_binary_request_authority(scheme, *authority_))) ||
+        !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_http_origin_form_target(path, target_policy))) {
+        return invalid;
+    }
+    if (!budget.add(":method", method) || !budget.add(":scheme", scheme) || (authority_ && !budget.add(":authority", *authority_)) || !budget.add(":path", path)) {
+        return invalid;
+    }
+    return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
+}
+
+bool binary_request_plan::prepare_push(http_request_target_policy target_policy) noexcept {
+    // RFC 9113 §8.4: promises carry :authority, even when the scheme
+    // permits an empty authority, and never carry request content.
+    if ((method_ != http_known_method::get && method_ != http_known_method::head) || request_.protocol_ || !request_.content_.without_content()) {
+        return false;
+    }
+    if (!authority_) {
+        authority_.emplace();
+    }
+    return prepare(max_http_header_bytes, target_policy, http_submit_status::accepted) == http_submit_status::accepted;
+}
+
+bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept {
+    const auto source = request_.field_source_;
+    if (!is_valid_http_request_field_source(source)) {
+        return false;
+    }
+    const bool connect = method_ == http_known_method::connect;
+    const bool allow_host = !connect || (!protocol_.empty() && protocol_ != "websocket");
+    const auto scheme = connect && protocol_.empty() ? std::string_view{} : request_.scheme_.view();
+    std::optional<websocket_request_header_validator> websocket;
+    if (protocol_ == "websocket") {
+        websocket.emplace(http_field_list_role::sender);
+    }
+    request_field_state fields{request_field_framing::binary};
+    std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
+    bool has_cookie = false;
+    const auto accept = [&](std::string_view name, std::string_view value) noexcept {
+        if (!budget.add(name, value)) {
+            return false;
+        }
+        const auto& field = classify_http_field_name(name);
+        if (field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
+            return false;
+        }
+        const auto kind = field.kind_;
+        // CONNECT has no request trailers, but TE describes the response.
+        if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || validate_request_field(kind, value, http_field_list_role::sender, fields, source) != request_field_status::ok) {
+            return false;
+        }
+        if (kind == http_field_kind::host && authority_ && !authority_matches_host(*authority_, value, http_uri_scheme_default_port(scheme))) {
+            return false;
+        }
+        if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
+            return false;
+        }
+        if (kind == http_field_kind::cookie) {
+            has_cookie = has_cookie || !value.empty();
+        } else if (++materialized > max_http_header_fields) {
+            return false;
+        }
+        names_.record(field);
+        return true;
+    };
+    for (const auto& field : offer_) {
+        if (!accept(field.name(), field.value())) {
+            return false;
+        }
+    }
+    for (const auto& field : request_.headers_) {
+        if (!accept(field.name(), field.value())) {
+            return false;
+        }
+    }
+    // The byte budget charges every crumb; the decoded field count charges
+    // one joined Cookie and a synthesized Host when needed.
+    materialized += static_cast<std::size_t>(has_cookie);
+    if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !fields.seen(http_field_kind::host) && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
+        return false;
+    }
+    if (content == http_request_content_indication::no_content) {
+        return true;
+    }
+    const auto semantics = classify_http_request_content_semantics(request_.method_);
+    return semantics != http_request_content_semantics::forbidden && (source == http_request_field_source::forwarded || semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
+}
+
+http_stream_request_head_event http_stream_request_head_access::build_outbound_push(http_stream_id stream_id, const binary_request_plan& plan) {
+    const auto& request = plan.request_;
+    const auto authority = *plan.authority_;
     http_stream_request_head_event event;
     event.stream_id_ = stream_id;
     event.protocol_version_ = http_protocol_version::http2;
@@ -159,14 +304,16 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
     event.scheme_ = append_slice(request.scheme_);
     event.authority_ = append_slice(authority);
     event.path_ = append_slice(request.target_);
-    event.known_method_ = known_method;
+    event.known_method_ = plan.method_;
     event.has_authority_ = true;
 
     event.cookie_.offset_ = static_cast<std::uint32_t>(event.storage_.size());
     event.storage_.resize(event.storage_.size() + cookie_bytes);
     event.headers_.reserve(regular_count);
+    std::size_t index = 0;
     for (const auto& header : request.headers_) {
-        const auto kind = classify_http_field(header.name());
+        const auto& field = plan.names_.at(index++, header.name());
+        const auto kind = field.kind_;
         if (kind == http_field_kind::cookie) {
             const auto value = header.value();
             if (!value.empty()) {
@@ -181,9 +328,13 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
             }
             continue;
         }
-        const auto name_offset = event.storage_.size();
-        event.append_header(header.name(), header.value(), kind);
-        http_ascii_lowercase_in_place(event.storage_.data() + name_offset, header.name().size());
+        if (field.name_.empty()) {
+            const auto name_offset = event.storage_.size();
+            event.append_header(header.name(), header.value(), kind);
+            http_ascii_lowercase_in_place(event.storage_.data() + name_offset, header.name().size());
+        } else {
+            event.append_header(field.name_, header.value(), kind);
+        }
     }
     event.synthesize_host_ = !event.has_host_ && !authority.empty() && binary_authority_can_supply_host(request.scheme_, authority);
     return event;

@@ -18,7 +18,7 @@ namespace ruvia::detail {
 
 [[nodiscard]] std::string_view choose_websocket_subprotocol(const websocket_subprotocol_set& offered, std::span<const std::string_view> supported) noexcept;
 [[nodiscard]] std::string_view choose_websocket_subprotocol(const http_request& request, std::span<const std::string_view> supported) noexcept;
-void validate_websocket_response_header(const http_header_view& header);
+const http_field_classification& validate_websocket_response_header(const http_header_view& header);
 [[nodiscard]] websocket_compression websocket_negotiate_permessage_deflate(const http_request& request, websocket_server_deflate_options config);
 
 // Request-side Sec-WebSocket-* field checks. A recipient (server) skips a

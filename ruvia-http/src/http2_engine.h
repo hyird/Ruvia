@@ -511,7 +511,7 @@ public:
 
     // --- client role -------------------------------------------------------------
     [[nodiscard]] std::size_t available_local_request_streams(std::size_t local_limit) const noexcept;
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_request_head(const http_request_head_view& request);
+    [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request, std::span<const http_header> offer = {});
 
     // A DATA event borrows bytes from the accepted input and retains the matching
     // receive-window debt; destroying its credit hands the bytes to
@@ -647,13 +647,6 @@ private:
     // --- stream lifecycle -------------------------------------------------------
     [[nodiscard]] http2_stream_state* find_outbound_stream(std::uint32_t stream_id) noexcept;
     [[nodiscard]] std::optional<http_submit_status> local_request_admission_error() const noexcept;
-    // Queues the staged request fields as the next client stream's HEADERS.
-    // A failure consumes neither a stream identifier nor a concurrency slot.
-    template <typename prepare_type>
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_local_request_head(const prepare_type& prepare);
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_regular_request_head(const http_request_head_view& request);
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_connect_request_head(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
-    [[nodiscard]] tl::expected<std::uint32_t, http_submit_status> submit_extended_connect_request_head(const http_request_head_view& request, std::string_view authority);
     // Called on a half-close or abort, never on credit return. Can erase stream.
     void retire_stream_if_complete(http2_stream_state& stream) noexcept;
     // Return consumed receive credit to nghttp2's WINDOW_UPDATE accounting.

@@ -381,10 +381,7 @@ public:
     };
 
     [[nodiscard]] http_submit_status submit_head(stream_state& stream, std::span<const nghttp3_nv> fields, head_content content);
-    [[nodiscard]] http_submit_status submit_request_fields(std::int64_t stream_id, std::span<const nghttp3_nv> fields, http_known_method method, head_content content, http_client_request_expectation expectation = http_client_request_expectation::none);
-    [[nodiscard]] http_submit_status submit_regular_request(std::int64_t stream_id, const http_request_head_view& request);
-    [[nodiscard]] http_submit_status submit_connect_request(std::int64_t stream_id, std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source);
-    [[nodiscard]] http_submit_status submit_extended_connect_request(std::int64_t stream_id, const http_request_head_view& request, std::string_view authority);
+    [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
     [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
     [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;

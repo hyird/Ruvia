@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -32,7 +33,6 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
-#include "ruvia/websocket_client_handshake.h"
 #include "websocket_negotiation.h"
 
 // Message semantics shared by HTTP/2 and HTTP/3: binary field-section sizing,
@@ -66,22 +66,6 @@ namespace ruvia::detail {
 // scheme; other extended protocols retain the full RFC 3986 space.
 [[nodiscard]] inline bool is_valid_extended_connect_scheme(std::string_view protocol, std::string_view scheme) noexcept {
     return http_canonical_extended_connect_protocol(protocol) != "websocket" || is_http_request_scheme(scheme);
-}
-
-// The one Extended CONNECT WebSocket bootstrap field list for HTTP/2 (RFC
-// 8441) and HTTP/3 (RFC 9220): the negotiation's Sec-WebSocket-* request
-// fields, then the application headers. The descriptors borrow both.
-[[nodiscard]] inline http_header_descriptor_storage<http_header_view> stage_websocket_extended_connect_fields(const websocket_client_negotiation& negotiation, std::span<const http_header_view> headers) {
-    const auto negotiation_fields = negotiation.request_fields();
-    http_header_descriptor_storage<http_header_view> staged;
-    staged.reserve(negotiation_fields.size() + headers.size());
-    for (const auto& field : negotiation_fields) {
-        staged.append(http_header_view{field.name(), field.value()});
-    }
-    for (const auto& field : headers) {
-        staged.append(field);
-    }
-    return staged;
 }
 
 // RFC 9113 §6.5.2 / RFC 9114 §4.2.2: decoded fields, including
@@ -216,7 +200,7 @@ private:
 };
 
 // Cross-field constraints only. Decoded :path syntax is already checked;
-// senders combine this predicate with the origin-form grammar below.
+// senders also check the origin-form grammar.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
     if (path == "*") {
         return method == http_known_method::options;
@@ -224,179 +208,57 @@ private:
     return path.starts_with('/') || !is_http_request_scheme(scheme);
 }
 
-[[nodiscard]] inline bool http_binary_is_valid_regular_request_path(http_known_method method, std::string_view scheme, std::string_view path, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
-    if (!is_valid_http_request_target_policy(target_policy)) {
-        return false;
-    }
-    return http_binary_request_path_matches_method_and_scheme(method, scheme, path) && (path.empty() || path == "*" || is_valid_http_origin_form_target(path, target_policy));
-}
-
-[[nodiscard]] inline bool http_binary_is_valid_extended_connect_path(std::string_view scheme, std::string_view path, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
-    if (!is_valid_http_request_target_policy(target_policy)) {
-        return false;
-    }
-    return http_binary_request_path_matches_method_and_scheme(http_known_method::connect, scheme, path) && (path.empty() || is_valid_http_origin_form_target(path, target_policy));
-}
-
-[[nodiscard]] inline bool http_binary_is_valid_outbound_method(std::string_view method, http_known_method known_method) noexcept {
-    if (known_method == http_known_method::connect) {
-        return false;
-    }
-    return known_method != http_known_method::unknown || is_valid_http_method_token(method);
-}
-
-enum class binary_request_header_mode : std::uint8_t {
-    regular,
-    connect,
-    extended_connect,
-    websocket_connect,
-};
-
-[[nodiscard]] inline bool http_binary_are_valid_outbound_request_headers(std::optional<std::string_view> authority, std::string_view scheme, std::span<const http_header_view> headers, binary_request_header_mode mode, binary_field_section_size& section_size, request_field_state& fields, http_request_field_source source, std::size_t materialized_field_count = 0) noexcept {
-    if (!is_valid_http_request_field_source(source)) {
-        return false;
-    }
-    const bool allow_host = mode == binary_request_header_mode::regular || mode == binary_request_header_mode::extended_connect;
-    const bool allow_trailers = mode == binary_request_header_mode::regular;
-    const bool websocket_connect = mode == binary_request_header_mode::websocket_connect;
-    websocket_request_header_validator websocket_headers(http_field_list_role::sender);
-    bool has_cookie = false;
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        const auto& header = headers[i];
-        const auto field = classify_http_field_name(header.name());
-        if (field.connection_specific() || !is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value()) || !section_size.add(header.name(), header.value())) {
-            return false;
-        }
-        const auto kind = field.kind_;
-        // CONNECT has no request trailers, but TE describes the response.
-        if ((!allow_trailers && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host)) {
-            return false;
-        }
-        // Content-Length and Expect belong exclusively to the typed request
-        // content and expectation plans; the validator refuses raw fields.
-        if (validate_request_field(kind, header.value(), http_field_list_role::sender, fields, source) != request_field_status::ok) {
-            return false;
-        }
-        if (kind == http_field_kind::host && authority.has_value() && !authority_matches_host(*authority, header.value(), http_uri_scheme_default_port(scheme))) {
-            return false;
-        }
-        // Host is already refused for websocket extended CONNECT by the outbound field
-        // check (:authority is the sole target authority there).
-        if (websocket_connect && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(header.name(), "sec-websocket-accept")) || !websocket_headers.observe_header(kind, header.value()))) {
-            return false;
-        }
-        if (kind == http_field_kind::cookie) {
-            has_cookie = has_cookie || !header.value().empty();
-        } else {
-            ++materialized_field_count;
-        }
-    }
-    // Match the decoded request: Cookie crumbs become one field and Host may
-    // be synthesized from :authority. Neither changes the wire byte budget.
-    const bool synthesize_host = !fields.seen(http_field_kind::host) && authority && binary_authority_can_supply_host(scheme, *authority);
-    return materialized_field_count + static_cast<std::size_t>(has_cookie) + static_cast<std::size_t>(synthesize_host) <= max_http_header_fields &&
-        (!websocket_connect || websocket_headers.client_offers_valid());
-}
-
-// The one outbound standard CONNECT request check for HTTP/2 (RFC 9113
-// section 8.5) and HTTP/3 (RFC 9114 section 4.4): an authority-form target
-// and application fields without Host or Trailer, sized against `limit`.
-[[nodiscard]] inline bool http_binary_is_valid_outbound_connect_request(std::string_view authority, std::span<const http_header_view> headers, http_request_field_source source, std::uint64_t limit) noexcept {
-    binary_field_section_size section_size(limit);
-    request_field_state fields{request_field_framing::binary};
-    return is_valid_http_connect_authority(authority) && section_size.add(":method", "CONNECT") && section_size.add(":authority", authority) &&
-        http_binary_are_valid_outbound_request_headers(authority, {}, headers, binary_request_header_mode::connect, section_size, fields, source);
-}
-
-// The one outbound extended CONNECT request check for HTTP/2 (RFC 8441
-// section 4) and HTTP/3 (RFC 9220 section 3): :protocol token, scheme,
-// authority, path and application fields, with every field sized against
-// `limit`. Returns the :protocol value to send, or no value for an invalid
-// request. A websocket request needs an HTTP(S) scheme, carries no Host field
-// and offers a valid WebSocket handshake.
-[[nodiscard]] inline std::optional<std::string_view> http_binary_validate_extended_connect_request(std::string_view protocol, std::string_view scheme, std::string_view authority, std::string_view path, std::span<const http_header_view> headers, http_request_field_source source, std::uint64_t limit, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
-    const auto encoded_protocol = http_canonical_extended_connect_protocol(protocol);
-    const bool websocket = encoded_protocol == "websocket";
-    const auto header_mode = websocket ? binary_request_header_mode::websocket_connect : binary_request_header_mode::extended_connect;
-    const auto default_port = http_uri_scheme_default_port(scheme);
-    binary_field_section_size section_size(limit);
-    request_field_state fields{request_field_framing::binary};
-    if (!is_valid_http_header_name(protocol) || !is_valid_uri_scheme(scheme) || (websocket && default_port == 0) || !is_valid_binary_request_authority(scheme, authority) || !http_binary_is_valid_extended_connect_path(scheme, path, target_policy) || !section_size.add(":method", "CONNECT") || !section_size.add(":protocol", encoded_protocol) || !section_size.add(":scheme", scheme) || !section_size.add(":authority", authority) || !section_size.add(":path", path) ||
-        !http_binary_are_valid_outbound_request_headers(authority, scheme, headers, header_mode, section_size, fields, source)) {
-        return std::nullopt;
-    }
-    return encoded_protocol;
-}
-
-class http_binary_request_content final {
+// Keep preflight allocation-free even for rejected sections. Cookie crumbs
+// can outnumber the materialized field limit; only look up the overflow again.
+class binary_field_names final {
 public:
-    explicit http_binary_request_content(const http_request_content_plan& content) noexcept {
-        if (const auto* fixed = content.known_length_content()) {
-            declared_length_ = fixed->length().value();
-            ends_with_head_ = *declared_length_ == 0;
-        } else if (const auto* streaming = content.streaming_content()) {
-            if (const auto length = streaming->expected_length()) {
-                declared_length_ = length->value();
-            }
-            // Streaming zero has no DATA payload, but can still send trailers.
-            ends_with_head_ = false;
+    void record(const http_field_classification& field) noexcept {
+        if (size_ < names_.size()) {
+            names_[size_++] = &field;
         }
     }
 
-    [[nodiscard]] bool ends_with_head() const noexcept {
-        return ends_with_head_;
-    }
-
-    [[nodiscard]] std::optional<std::uint64_t> declared_length() const noexcept {
-        return declared_length_;
-    }
-
-    [[nodiscard]] http_request_content_indication indication() const noexcept {
-        const bool has_content = declared_length_ ? *declared_length_ != 0 : !ends_with_head_;
-        return has_content ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
-    }
-
-    [[nodiscard]] std::string_view content_length_field(std::string_view method, std::span<char, max_decimal_size> output RUVIA_LIFETIMEBOUND) const noexcept {
-        return declared_length_ && method != "TRACE" ? format_decimal(output, *declared_length_) : std::string_view{};
+    [[nodiscard]] const http_field_classification& at(std::size_t index, std::string_view name) const noexcept {
+        return index < size_ ? *names_[index] : classify_http_field_name(name);
     }
 
 private:
-    std::optional<std::uint64_t> declared_length_;
-    bool ends_with_head_{true};
+    std::array<const http_field_classification*, 32> names_;
+    std::size_t size_{0};
 };
 
-[[nodiscard]] inline bool http_binary_is_valid_outbound_regular_request_head(const http_request_head_view& request, http_known_method known_method, std::optional<std::string_view> authority, http_request_content_indication content_indication, std::string_view content_length_value, std::uint64_t limit, http_request_target_policy target_policy) noexcept {
-    const auto method = request.method_.view();
-    const auto scheme = request.scheme_.view();
-    const auto path = request.target_.view();
-    if (!http_binary_is_valid_outbound_method(method, known_method) || !is_valid_uri_scheme(scheme) || (authority.has_value() && !is_valid_binary_request_authority(scheme, *authority)) || !http_binary_is_valid_regular_request_path(known_method, scheme, path, target_policy) || !binary_request_has_required_authority(scheme, path, authority.has_value())) {
-        return false;
+// One synchronous submission. The WebSocket offer precedes application
+// fields on the wire, but each stays in its original owner's storage.
+struct binary_request_plan final {
+    explicit binary_request_plan(const http_request_head_view& request RUVIA_LIFETIMEBOUND, std::span<const http_header> offer = {}) noexcept :
+        request_(request),
+        offer_(offer),
+        method_(classify_http_method(request.method_)),
+        authority_(request.authority_ ? std::optional(request.authority_->view()) : std::nullopt) {}
+
+    [[nodiscard]] http_submit_status prepare(std::uint64_t limit, http_request_target_policy target_policy, http_submit_status extended_connect) noexcept;
+    [[nodiscard]] bool prepare_push(http_request_target_policy target_policy) noexcept;
+
+    [[nodiscard]] std::string_view content_length() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {length_.data(), length_size_};
     }
-    // An asterisk-form target carries no authority information; binary senders
-    // omit :authority (RFC 9113 §8.3.1 / RFC 9114 §4.3.1).
-    if (path == "*" && authority.has_value()) {
-        return false;
-    }
-    binary_field_section_size section_size(limit);
-    const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
-    if (!is_valid_http_client_expectation(request.expectation_, content_indication) || !section_size.add(":method", method) || !section_size.add(":scheme", scheme) || (authority.has_value() && !section_size.add(":authority", *authority)) || !section_size.add(":path", path) || (expect_continue && !section_size.add("expect", http_continue_expectation_token))) {
-        return false;
-    }
-    request_field_state fields{request_field_framing::binary};
-    const auto generated_field_count = static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!content_length_value.empty());
-    if (!http_binary_are_valid_outbound_request_headers(authority, scheme, request.headers_, binary_request_header_mode::regular, section_size, fields, request.field_source_, generated_field_count)) {
-        return false;
-    }
-    if (!content_length_value.empty() && !section_size.add("content-length", content_length_value)) {
-        return false;
-    }
-    if (content_indication == http_request_content_indication::no_content) {
-        return true;
-    }
-    const auto content_semantics = classify_http_request_content_semantics(method);
-    // RFC 9110 section 9.3.7 applies the Content-Type requirement to generation.
-    return content_semantics != http_request_content_semantics::forbidden && (request.field_source_ == http_request_field_source::forwarded || content_semantics != http_request_content_semantics::content_type_required || fields.seen(http_field_kind::content_type));
-}
+    std::string_view content_length() const&& = delete;
+
+    const http_request_head_view& request_;
+    const std::span<const http_header> offer_;
+    const http_known_method method_;
+    std::optional<std::string_view> authority_;
+    std::string_view protocol_;
+    std::optional<std::uint64_t> declared_length_;
+    bool ends_with_head_{true};
+    binary_field_names names_;
+
+private:
+    [[nodiscard]] bool prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept;
+
+    std::array<char, max_decimal_size> length_;
+    std::size_t length_size_{0};
+};
 
 [[nodiscard]] inline std::optional<http_priority_fields> parse_http_binary_response_priority(const http_response_headers& headers) noexcept {
     const auto parsed = parse_http_priority(headers);
@@ -459,7 +321,7 @@ struct http_stream_request_head_access final {
         return event.has_authority_ ? event.slice(event.authority_) : std::string_view{};
     }
 
-    [[nodiscard]] static http_stream_request_head_event build_outbound_push(http_stream_id stream_id, const http_request_head_view& request, http_known_method known_method, std::string_view authority);
+    [[nodiscard]] static http_stream_request_head_event build_outbound_push(http_stream_id stream_id, const binary_request_plan& plan);
 };
 
 // Shared incremental decoder/validator for inbound HTTP/2 and HTTP/3 request heads.

@@ -33,7 +33,7 @@ enum class http_connection_option : std::uint8_t { close = 1U << 0,
 // (http_connection_option_names_protected_field) rejects the framing and Host
 // nominations.
 [[nodiscard]] inline bool http_connection_option_conflicts_with_managed_field(std::string_view option) noexcept {
-    const auto field = classify_http_field_name(option);
+    const auto& field = classify_http_field_name(option);
     switch (field.kind_) {
         case http_field_kind::other:
             if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host")) {
@@ -96,7 +96,7 @@ enum class http_connection_field_role : std::uint8_t {
 // End-to-end fields such as Authorization, Cookie, Origin, or Set-Cookie
 // remain prohibited for senders, not 400-rejected on receipt.
 [[nodiscard]] inline bool http_connection_option_names_protected_field(std::string_view option, http_connection_field_role recipient) noexcept {
-    switch (classify_http_field(option)) {
+    switch (classify_http_field_name(option).kind_) {
         case http_field_kind::content_length:
         case http_field_kind::transfer_encoding:
             return true;

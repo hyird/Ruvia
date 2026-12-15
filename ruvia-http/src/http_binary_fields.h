@@ -46,40 +46,38 @@ public:
     }
     std::span<const nv_type> nv() const&& = delete;
 
-    // Request validation, including the decoded section budget, is complete.
-    void prepare_regular_request(const http_request_head_view& request, std::optional<std::string_view> authority, std::string_view content_length) {
+    // Only a validated plan reaches native descriptor allocation.
+    void prepare_request(const binary_request_plan& plan) {
+        const auto& request = plan.request_;
+        const bool standard_connect = plan.method_ == http_known_method::connect && plan.protocol_.empty();
         const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
-        fields_.reserve(request.headers_.size() + 3U + static_cast<std::size_t>(authority.has_value()) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!content_length.empty()));
+        const auto length = plan.content_length();
+        const auto pseudo_count = standard_connect ? 2U : 3U + static_cast<unsigned>(plan.authority_.has_value()) + static_cast<unsigned>(!plan.protocol_.empty());
+        fields_.reserve(pseudo_count + plan.offer_.size() + request.headers_.size() + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!length.empty()));
         add(":method", request.method_, no_copy_name_flag);
-        add(":scheme", request.scheme_, no_copy_name_flag);
-        if (authority.has_value()) {
-            add(":authority", *authority, no_copy_name_flag);
+        if (!plan.protocol_.empty()) {
+            add(":protocol", plan.protocol_, no_copy_name_flag);
         }
-        add(":path", request.target_, no_copy_name_flag);
-        add_fields(request.headers_);
+        if (!standard_connect) {
+            add(":scheme", request.scheme_, no_copy_name_flag);
+        }
+        if (plan.authority_) {
+            add(":authority", *plan.authority_, no_copy_name_flag);
+        }
+        if (!standard_connect) {
+            add(":path", request.target_, no_copy_name_flag);
+        }
+        std::size_t index = 0;
+        for (const auto& field : plan.offer_) {
+            add_field(field.name(), field.value(), plan.names_.at(index++, field.name()));
+        }
+        add_fields(request.headers_, plan.names_, index);
         if (expect_continue) {
             add("expect", http_continue_expectation_token, no_copy_name_flag);
         }
-        if (!content_length.empty()) {
-            add("content-length", content_length, no_copy_name_flag);
+        if (!length.empty()) {
+            add("content-length", length, no_copy_name_flag);
         }
-    }
-
-    void prepare_connect_request(std::string_view authority, std::span<const http_header_view> headers) {
-        fields_.reserve(headers.size() + 2);
-        add(":method", "CONNECT", no_copy_name_flag);
-        add(":authority", authority, no_copy_name_flag);
-        add_fields(headers);
-    }
-
-    void prepare_extended_connect_request(const http_request_head_view& request, std::string_view authority, std::string_view protocol) {
-        fields_.reserve(request.headers_.size() + 5);
-        add(":method", "CONNECT", no_copy_name_flag);
-        add(":protocol", protocol, no_copy_name_flag);
-        add(":scheme", request.scheme_, no_copy_name_flag);
-        add(":authority", authority, no_copy_name_flag);
-        add(":path", request.target_, no_copy_name_flag);
-        add_fields(request.headers_);
     }
 
     [[nodiscard]] bool prepare_interim_response(const http_interim_response_head& response, std::uint64_t limit) {
@@ -91,15 +89,17 @@ public:
             return false;
         }
         http_interim_response_sender_validator validator;
+        binary_field_names names;
         for (const auto& field : headers) {
-            const auto classification = validator.validate(field.name(), field.value());
+            const auto* classification = validator.validate(field.name(), field.value());
             if (!classification || classification->forbidden_in_binary_response() || !section_size.add(field.name(), field.value())) {
                 return false;
             }
+            names.record(*classification);
         }
         fields_.reserve(headers.size() + 1);
         add(":status", status, no_copy_name_flag);
-        add_fields(headers);
+        add_fields(headers, names);
         return true;
     }
 
@@ -150,12 +150,8 @@ public:
             if ((bit & writer_framed_bits) != 0) {
                 continue;
             }
-            if (bit == 0) {
-                add_field(header.name(), header.value());
-            } else {
-                const auto flags = bit == response_header_set_cookie ? static_cast<std::uint8_t>(no_copy_name_flag | never_index_flag) : no_copy_name_flag;
-                add(response_known_header_lowercase_name(bit), header.value(), flags);
-            }
+            const auto& field = bit == 0 ? classify_http_field_name(header.name()) : response_known_header(bit);
+            add_field(header.name(), header.value(), field);
         }
         if (!date.empty()) {
             add("date", date, no_copy_name_flag);
@@ -174,12 +170,14 @@ public:
         if (headers.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
             return false;
         }
+        binary_field_names names;
         for (const auto& field : headers) {
-            validate_websocket_response_header(field);
+            const auto& classification = validate_websocket_response_header(field);
             if (!section_size.add(field.name(), field.value())) {
                 return false;
             }
-            if (generated_date && http_ascii_equals_ignore_case(field.name(), "date")) {
+            names.record(classification);
+            if (classification.response_bit_ == response_header_date) {
                 generated_date.reset();
             }
         }
@@ -200,7 +198,7 @@ public:
         if (!extensions.empty()) {
             add("sec-websocket-extensions", extensions, no_copy_name_flag);
         }
-        add_fields(headers);
+        add_fields(headers, names);
         return true;
     }
 
@@ -243,13 +241,18 @@ private:
         });
     }
 
-    void add_field(std::string_view name, std::string_view value) {
-        add(name, value, http_field_never_indexed(name) ? never_index_flag : 0);
+    void add_field(std::string_view name, std::string_view value, const http_field_classification& field) {
+        if (field.name_.empty()) {
+            add(name, value, 0);
+            return;
+        }
+        const auto flags = field.never_indexed() ? static_cast<std::uint8_t>(no_copy_name_flag | never_index_flag) : no_copy_name_flag;
+        add(field.name_, value, flags);
     }
 
-    void add_fields(std::span<const http_header_view> fields) {
+    void add_fields(std::span<const http_header_view> fields, const binary_field_names& names, std::size_t index = 0) {
         for (const auto& field : fields) {
-            add_field(field.name(), field.value());
+            add_field(field.name(), field.value(), names.at(index++, field.name()));
         }
     }
 
@@ -262,7 +265,9 @@ private:
             }
         }
         fields_.reserve(trailers.size());
-        add_fields(trailers);
+        for (const auto& field : trailers) {
+            add_field(field.name(), field.value(), classify_http_field_name(field.name()));
+        }
         return true;
     }
 

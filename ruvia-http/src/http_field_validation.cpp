@@ -167,11 +167,8 @@ bool is_http_protocol_managed_request_field(std::string_view name) noexcept {
 }
 
 bool is_valid_http_request_application_field(std::string_view name, std::string_view value) noexcept {
-    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
-        return false;
-    }
-    const auto field = detail::classify_http_field_name(name);
-    if (field.managed_by_request_writer()) {
+    const auto& field = detail::classify_http_field_name(name);
+    if (!field.valid_name(name) || !is_valid_http_header_value(value) || field.managed_by_request_writer()) {
         return false;
     }
     // TE 是唯一按 HTTP 版本区分的请求字段语义，已由托管字段边界排除。
@@ -206,7 +203,7 @@ namespace {
 // Shared request/response restrictions (RFC 9110 section 6.5.1): fields that
 // control framing, routing, authentication or representation interpretation.
 // Direction-specific permissions are composed below and by response policy.
-bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_field_classification field) noexcept {
+bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const http_field_classification& field) noexcept {
     switch (field.kind_) {
         case http_field_kind::host:
         case http_field_kind::content_length:
@@ -252,11 +249,11 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, http_f
 }  // namespace
 
 // Accept-Ranges is permitted in response trailers, not request trailers.
-bool forbidden_request_trailer(std::string_view name, http_field_classification field) noexcept {
+bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept {
     return is_forbidden_trailer_name_in_either_direction(name, field) || field.kind_ == http_field_kind::access_control_request_headers || field.kind_ == http_field_kind::access_control_request_method || field.kind_ == http_field_kind::origin || field.response_bit_ == response_header_accept_ranges;
 }
 
-bool forbidden_response_trailer(std::string_view name, http_field_classification field) noexcept {
+bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept {
     // Of our managed response fields, only ETag (RFC 9110 §8.8.3) and
     // Accept-Ranges (§14.3) are permitted in trailers.
     if (field.response_bit_ != 0 && field.response_bit_ != response_header_etag && field.response_bit_ != response_header_accept_ranges) {
@@ -358,11 +355,9 @@ response_field_status validate_response_field(http_field_kind kind, std::string_
 namespace ruvia {
 
 bool is_valid_http_response_field(std::string_view name, std::string_view value) noexcept {
-    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
-        return false;
-    }
+    const auto& field = detail::classify_http_field_name(name);
     detail::response_field_state state;
-    return detail::validate_response_field(detail::classify_http_field(name), value, state) == detail::response_field_status::ok;
+    return field.valid_name(name) && is_valid_http_header_value(value) && detail::validate_response_field(field.kind_, value, state) == detail::response_field_status::ok;
 }
 
 http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers) {

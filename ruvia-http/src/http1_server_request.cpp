@@ -363,7 +363,7 @@ namespace {
         if (!budget.add_field(header.name(), header.value())) {
             return tl::unexpected(http_parse_error::header_too_large);
         }
-        const auto kind = detail::classify_http_field(header.name());
+        const auto kind = detail::classify_http_field_name(header.name()).kind_;
         if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
@@ -507,7 +507,7 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
         if (!field) {
             return http_parse_error::invalid_header;
         }
-        const auto kind = classify_http_field(field->name());
+        const auto kind = classify_http_field_name(field->name()).kind_;
         if (const auto error = apply_request_header(kind, field->value(), version, block)) {
             return error;
         }

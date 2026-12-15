@@ -104,7 +104,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
         if (!is_valid_http_header_name(field.name()) || !is_valid_http_header_value(field.value())) {
             return tl::unexpected(syntax_error);
         }
-        const auto classification = detail::classify_http_field_name(field.name());
+        const auto& classification = detail::classify_http_field_name(field.name());
         const auto kind = classification.kind_;
         if (classification.connection_specific()) {
             found.http2_forbidden_ = true;

@@ -266,7 +266,7 @@ public:
 
 private:
     [[nodiscard]] static nghttp2_nv make_nv(std::string_view name, std::string_view value, bool never_index = false) noexcept {
-        const bool sensitive = never_index || http_field_never_indexed(name);
+        const bool sensitive = never_index || classify_http_field_name(name).never_indexed();
         return {
             .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
             .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),

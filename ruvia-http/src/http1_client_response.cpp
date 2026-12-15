@@ -413,7 +413,7 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
             value_source = *unfolded_;
             value = value_source.substr(start, *size);
         }
-        const auto kind = classify_http_field(name);
+        const auto kind = classify_http_field_name(name).kind_;
         headers_.append({http1_field_slice::from(field_section, name), http1_field_slice::from(value_source, value), folded});
         total_field_bytes_ += name.size() + value.size();
 

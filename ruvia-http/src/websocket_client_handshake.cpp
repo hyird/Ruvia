@@ -84,7 +84,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
     std::size_t selected = 0;
     bool extensions_present = false;
     for (const auto& field : fields_value) {
-        const auto classification = detail::classify_http_field_name(field.name());
+        const auto& classification = detail::classify_http_field_name(field.name());
         const auto kind = classification.kind_;
         if (kind == detail::http_field_kind::sec_websocket_protocol) {
             ++selected;
@@ -290,7 +290,7 @@ namespace {
 // writer owns every protocol-managed field (Host, framing, Expect and the
 // Upgrade/Connection pair) and the handshake generates every Sec-WebSocket-*
 // field.
-bool is_reserved_handshake_header(std::string_view name, detail::http_field_classification field) noexcept {
+bool is_reserved_handshake_header(std::string_view name, const detail::http_field_classification& field) noexcept {
     switch (field.kind_) {
         case detail::http_field_kind::sec_websocket_key:
         case detail::http_field_kind::sec_websocket_version:
@@ -309,7 +309,7 @@ void validate_websocket_client_handshake_headers(argument_list<http_header_view>
     detail::http1_client_request_field_facts facts;
     http1_client_request_prepare_error error{};
     for (const auto& header : headers.span()) {
-        const auto field = detail::classify_http_field_name(header.name());
+        const auto& field = detail::classify_http_field_name(header.name());
         if (is_reserved_handshake_header(header.name(), field)) {
             throw std::invalid_argument("invalid or reserved WebSocket handshake header");
         }
@@ -354,7 +354,7 @@ tl::expected<websocket_client_negotiation_result_view, websocket_client_handshak
     http_upgrade_protocols upgrade_protocols;
     detail::http_connection_options connection_options;
     for (const auto& header : response.head().headers()) {
-        switch (detail::classify_http_field(header.name())) {
+        switch (detail::classify_http_field_name(header.name()).kind_) {
             case detail::http_field_kind::upgrade:
                 if (upgrade_protocols.parse_field(header.value(), http_field_list_role::recipient, [&websocket_found](const http_upgrade_protocol& protocol) noexcept {
                     if (websocket_found || !detail::is_websocket_upgrade_protocol(protocol)) {

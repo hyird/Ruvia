@@ -238,24 +238,21 @@ bool http2_connection::wants_write() const noexcept {
 }
 
 tl::expected<http_stream_id, http_submit_status> http2_connection::submit_request_head(const http_request_head_view& request) {
-    const auto result = impl_->connection_.submit_request_head(request);
-    if (result) {
-        return static_cast<http_stream_id>(*result);
-    }
-    return tl::unexpected(result.error());
+    return impl_->connection_.submit_request_head(request);
 }
 
 tl::expected<http_stream_id, http_submit_status> http2_connection::submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
-    const auto staged_headers = detail::stage_websocket_extended_connect_fields(negotiation, headers.view());
-    return submit_request_head({
-        .method_ = "CONNECT",
-        .protocol_ = "websocket",
-        .scheme_ = scheme,
-        .authority_ = authority,
-        .target_ = target,
-        .headers_ = staged_headers.view(),
-        .field_source_ = source,
-    });
+    return impl_->connection_.submit_request_head(
+        {
+            .method_ = "CONNECT",
+            .protocol_ = "websocket",
+            .scheme_ = scheme,
+            .authority_ = authority,
+            .target_ = target,
+            .headers_ = headers,
+            .field_source_ = source,
+        },
+        negotiation.request_fields());
 }
 
 http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, std::string_view bytes_value, http_stream_end end_stream, std::size_t max_payload_bytes) {

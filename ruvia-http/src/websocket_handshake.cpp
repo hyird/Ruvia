@@ -278,18 +278,19 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
     return {};
 }
 
-void validate_websocket_response_header(const http_header_view& header) {
+const http_field_classification& validate_websocket_response_header(const http_header_view& header) {
     const auto name = header.name();
-    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(header.value())) {
+    const auto& field = classify_http_field_name(name);
+    if (!field.valid_name(name) || !is_valid_http_header_value(header.value())) {
         throw std::invalid_argument("invalid WebSocket handshake response header");
     }
     // Every Sec-WebSocket-* name is handshake-owned, even unknown ones.
     static constexpr std::string_view sec_websocket_prefix = "sec-websocket-";
-    const auto field = classify_http_field_name(name);
     const bool is_sec_websocket = name.size() >= sec_websocket_prefix.size() && http_ascii_equals_ignore_case(name.substr(0, sec_websocket_prefix.size()), sec_websocket_prefix);
     if ((field.kind_ != http_field_kind::host && field.kind_ != http_field_kind::expect && field.managed_by_request_writer()) || is_sec_websocket) {
         throw std::invalid_argument("WebSocket handshake controls this response header");
     }
+    return field;
 }
 
 websocket_handshake_validation_result validate_extended_connect_websocket_headers(const http_request& request, websocket_handshake_validation_options options) noexcept {
