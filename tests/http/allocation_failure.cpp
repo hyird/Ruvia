@@ -841,6 +841,60 @@ TEST(Ruvia, cors_policy_assignment_never_mixes_grants_on_allocation_failure) {
     EXPECT_TRUE(current.allows_request_header("x-new"));
 }
 
+TEST(Ruvia, cors_preflight_allocation_failure_leaves_no_partial_grant) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug containers allocate in noexcept operations";
+    }
+    const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
+        .allowed_origins_ = {"https://client.example"},
+        .reflect_request_headers_ = true,
+        .allow_credentials_ = true,
+        .max_age_ = std::chrono::seconds{600},
+    });
+    const std::array fields{
+        ruvia::http_header_view{"Origin", "https://client.example"},
+        ruvia::http_header_view{"Access-Control-Request-Method", "POST"},
+        ruvia::http_header_view{"Access-Control-Request-Headers", "X-Token, X-Region"},
+    };
+    const auto request = ruvia::make_http_request("OPTIONS", "/", fields, {}).value();
+    for (const bool cloned : {false, true}) {
+        ruvia::http_response response;
+        response.header("Vary", "*");
+        response.header("Allow", "GET, POST, OPTIONS");
+        response.header("X-Trace", "original");
+        response.header("X-Region", "west");
+        if (cloned) {
+            response.commit_headers(response.headers().clone());
+        }
+        for (std::size_t failure = 0;; ++failure) {
+            const auto before = live_allocations.load();
+            try {
+                const allocation_scope scope(failure);
+                (void)policy.apply_response_headers(request, response);
+                break;
+            } catch (const std::bad_alloc&) {
+                EXPECT_EQ(live_allocations.load(), before);
+                EXPECT_EQ(response.headers().size(), 4U);
+                EXPECT_EQ(response.header("Vary"), "*");
+                EXPECT_EQ(response.header("Allow"), "GET, POST, OPTIONS");
+                EXPECT_FALSE(response.header("Access-Control-Allow-Origin"));
+                EXPECT_FALSE(response.header("Access-Control-Allow-Credentials"));
+                EXPECT_FALSE(response.header("Access-Control-Allow-Methods"));
+                EXPECT_FALSE(response.header("Access-Control-Allow-Headers"));
+                EXPECT_FALSE(response.header("Access-Control-Max-Age"));
+            }
+        }
+        response.remove_header("Allow");
+        EXPECT_EQ(response.header("Access-Control-Allow-Methods"), "GET, POST, OPTIONS");
+        EXPECT_EQ(response.header("Access-Control-Allow-Origin"), "https://client.example");
+        EXPECT_EQ(response.header("Access-Control-Allow-Credentials"), "true");
+        EXPECT_EQ(response.header("Access-Control-Allow-Headers"), "X-Token, X-Region");
+        EXPECT_EQ(response.header("Access-Control-Max-Age"), "600");
+        EXPECT_EQ(response.header("X-Trace"), "original");
+        EXPECT_EQ(response.header("X-Region"), "west");
+    }
+}
+
 TEST(Ruvia, response_coding_reuses_header_room_freed_by_identity_metadata) {
     ruvia::http_response response;
     constexpr std::array<std::string_view, 4> other_fields{"X-First", "X-Second", "X-Third", "X-Fourth"};

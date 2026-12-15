@@ -18,6 +18,7 @@
 #include "http_field_text.h"
 #include "http_message_access.h"
 #include "http_uri_syntax.h"
+#include "response_header_batch.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
@@ -66,8 +67,8 @@ consteval auto make_cors_header_bytes(const char (&name)[name_length], const cha
     return bytes;
 }
 
-constexpr char preflight_vary[] = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
-constexpr auto preflight_vary_bytes = make_cors_header_bytes("Vary", preflight_vary);
+constexpr auto& preflight_vary_bytes = detail::http_response_header_access::preflight_vary_bytes;
+constexpr auto preflight_vary = std::string_view(preflight_vary_bytes).substr(std::string_view("Vary").size());
 
 }  // namespace
 
@@ -528,7 +529,7 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight_fields(const pre
     if (!max_age_.empty()) {
         headers.emplace_back("Access-Control-Max-Age", max_age_);
     }
-    headers.push_back(http_header(preflight_vary_bytes.data(), 4U, sizeof(preflight_vary) - 1));
+    headers.push_back(http_header(preflight_vary_bytes, std::string_view("Vary").size(), preflight_vary.size()));
 
     return http_cors_preflight_result(true, std::move(headers));
 }
@@ -538,8 +539,8 @@ http_cors_preflight_result http_cors_policy::evaluate_preflight(const http_reque
         return {};
     }
     const preflight_fields preflight{
-        .origin_ = request.unique_header("Origin"),
-        .requested_method_ = request.unique_header("Access-Control-Request-Method"),
+        .origin_ = detail::http_request_access::unique_known_header(request, detail::http_field_kind::origin),
+        .requested_method_ = detail::http_request_access::unique_known_header(request, detail::http_field_kind::access_control_request_method),
     };
     return evaluate_preflight_fields(preflight, request, max_requested_headers);
 }
@@ -576,14 +577,16 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
         "Access-Control-Request-Method",
         "Access-Control-Request-Headers",
     };
+    using batch = detail::http_response_header_batch_access;
     const auto existing = detail::response_known_header_bits(response);
     if ((existing & detail::response_header_vary) == 0) {
-        response.header("Vary", options ? std::string_view(preflight_vary) : vary_tokens.front());
+        const batch::known_field vary{{"Vary", options ? preflight_vary : vary_tokens.front()}, detail::response_header_vary};
+        batch::set_known(response, {&vary, 1});
     } else {
         merge_http_vary_tokens(response, std::span(vary_tokens).first(options ? vary_tokens.size() : 1U));
     }
 
-    const auto origin_field = request.unique_header("Origin");
+    const auto origin_field = detail::http_request_access::unique_known_header(request, detail::http_field_kind::origin);
     if (origin_field.status_ == unique_lookup_status::repeated) {
         return false;
     }
@@ -591,7 +594,7 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
     if (origin.has_value() && !allows_origin(*origin)) {
         return false;
     }
-    const auto method_field = options ? request.unique_header("Access-Control-Request-Method") : http_unique_field_lookup{};
+    const auto method_field = options ? detail::http_request_access::unique_known_header(request, detail::http_field_kind::access_control_request_method) : http_unique_field_lookup{};
     if (method_field.status_ == unique_lookup_status::repeated) {
         return false;
     }
@@ -606,60 +609,38 @@ bool http_cors_policy::apply_response_headers(const http_request& request, http_
         return false;
     }
 
-    std::array<http_header_view, 5> additions;
+    // The policy, request and original Allow line own the text until publication.
+    std::array<batch::known_field, 5> additions;
     std::size_t count = 0;
-    const auto add = [&additions, &count](std::string_view name, std::string_view value) noexcept {
-        additions[count++] = http_header_view(name, value);
-    };
-    bool has_allow_origin = (existing & detail::response_header_access_control_allow_origin) != 0;
-    if (!has_allow_origin) {
-        if (allow_any_origin_) {
-            add("Access-Control-Allow-Origin", "*");
-            has_allow_origin = true;
-        } else if (origin.has_value()) {
-            add("Access-Control-Allow-Origin", *origin);
-            has_allow_origin = true;
-        } else if (exact_origins_.size() == 1 && suffix_rules_.empty()) {
-            add("Access-Control-Allow-Origin", exact_origins_.front());
-            has_allow_origin = true;
+    const auto add = [&](std::uint32_t bit, std::string_view name, std::string_view value) noexcept {
+        if ((existing & bit) == 0 && !value.empty()) {
+            additions[count++] = {{name, value}, bit};
         }
+    };
+    auto allowed_origin = allow_any_origin_ ? std::string_view("*") : origin.value_or(std::string_view{});
+    if (allowed_origin.empty() && exact_origins_.size() == 1 && suffix_rules_.empty()) {
+        allowed_origin = exact_origins_.front();
     }
-    if (has_allow_origin && allow_credentials_ && (existing & detail::response_header_access_control_allow_credentials) == 0) {
-        add("Access-Control-Allow-Credentials", "true");
+    const bool has_allow_origin = !allowed_origin.empty() || (existing & detail::response_header_access_control_allow_origin) != 0;
+    add(detail::response_header_access_control_allow_origin, "Access-Control-Allow-Origin", allowed_origin);
+    if (has_allow_origin && allow_credentials_) {
+        add(detail::response_header_access_control_allow_credentials, "Access-Control-Allow-Credentials", "true");
     }
 
     if (preflight) {
-        if ((existing & detail::response_header_access_control_allow_methods) == 0) {
-            if (!allowed_methods_.text().empty()) {
-                add("Access-Control-Allow-Methods", allowed_methods_.text());
-            } else if (const auto allow = detail::http_response_header_state_access::known_header_value(response.headers(), detail::response_header_allow); !allow.empty()) {
-                add("Access-Control-Allow-Methods", allow);
-            } else {
-                add("Access-Control-Allow-Methods", *requested_method);
-            }
+        auto methods = allowed_methods_.text();
+        if (methods.empty() && (existing & detail::response_header_access_control_allow_methods) == 0) {
+            methods = detail::http_response_header_state_access::known_header_value(response.headers(), detail::response_header_allow);
         }
-        if (add_allow_headers) {
-            const auto allowed = reflect_request_headers_ ? reflected_headers.view() : allowed_headers_.text();
-            if (!allowed.empty()) {
-                add("Access-Control-Allow-Headers", allowed);
-            }
-        }
-        if (!max_age_.empty() && (existing & detail::response_header_access_control_max_age) == 0) {
-            add("Access-Control-Max-Age", max_age_);
-        }
-    } else if (has_allow_origin && !joined_expose_headers_.empty() && (existing & detail::response_header_access_control_expose_headers) == 0) {
-        add("Access-Control-Expose-Headers", joined_expose_headers_);
+        add(detail::response_header_access_control_allow_methods, "Access-Control-Allow-Methods", methods.empty() ? *requested_method : methods);
+        add(detail::response_header_access_control_allow_headers, "Access-Control-Allow-Headers", reflect_request_headers_ ? reflected_headers.view() : allowed_headers_.text());
+        add(detail::response_header_access_control_max_age, "Access-Control-Max-Age", max_age_);
+    } else if (has_allow_origin) {
+        add(detail::response_header_access_control_expose_headers, "Access-Control-Expose-Headers", joined_expose_headers_);
     }
 
-    if (count == 1) {
-        response.header(additions[0].name(), additions[0].value());
-    } else if (count > 1) {
-        // Allow may borrow the original block, which stays alive until commit.
-        editable_http_headers(response).transact([fields = std::span(additions).first(count)](editable_http_headers candidate) {
-            for (const auto field : fields) {
-                candidate.set(field.name(), field.value());
-            }
-        }, count);
+    if (count != 0) {
+        batch::set_known(response, std::span(additions).first(count));
     }
     return true;
 }

@@ -103,7 +103,7 @@ inline constexpr auto content_type_headers = static_response_headers("Content-Ty
             return find_static_response_header(headers, value);
         }
         case response_header_vary: {
-            static constexpr auto headers = static_response_headers("Vary", response_header_vary, "Vary*", "VaryAccept-Encoding", "VaryOrigin", "VaryAccess-Control-Request-Headers", "VaryAccess-Control-Request-Method");
+            static constexpr auto headers = static_response_headers("Vary", response_header_vary, "Vary*", "VaryAccept-Encoding", "VaryOrigin", "VaryAccess-Control-Request-Headers", "VaryAccess-Control-Request-Method", http_response_header_access::preflight_vary_bytes);
             return find_static_response_header(headers, value);
         }
         case response_header_access_control_allow_origin: {
@@ -678,6 +678,7 @@ namespace {
 // edits one slot; consecutive additions share a single source range.
 class http_response_headers::descriptor_stage final {
     using source_range = std::span<const http_response_header>;
+    using known_field = detail::http_response_header_batch_access::known_field;
 
     struct overwrite final {
         const char* name_;
@@ -686,7 +687,7 @@ class http_response_headers::descriptor_stage final {
 
     struct staged_edit final {
         std::size_t index_;
-        std::variant<overwrite, source_range, http_response_header> field_;
+        std::variant<overwrite, source_range, http_response_header, const known_field*> field_;
     };
 
     // Validated names are nonempty and contiguous with their values.
@@ -946,20 +947,29 @@ public:
         }
     }
 
-    // Stages an upsert of a distinct known header, collapsing duplicate lines.
-    void stage_known(std::string_view name, std::string_view value, std::uint32_t known_bit) {
-        const auto first = owner_.find_header_index(name, known_bit);
-        if (const auto static_header = owner_.make_static_header(name, value, known_bit)) {
-            stage_prepared_known(*static_header, first);
-            return;
-        }
-        if (first && original_[*first].owned_ && original_[*first].name_size_ == name.size() && original_[*first].value_size_ == value.size() && !detail::response_header_storage_overlaps(original_[*first], value)) {
-            collapse_replaced_slot(*first, known_bit);
+    // Distinct known fields and their text stay alive through commit.
+    void stage_known(const known_field& input) {
+        const auto name = input.line_.name();
+        const auto value = input.line_.value();
+        const auto first = owner_.find_header_index(name, input.bit_);
+        if (const auto builtin = owner_.make_static_header(name, value, input.bit_)) {
+            stage_prepared_known(*builtin, first);
+        } else if (first && original_[*first].owned_ && original_[*first].name_size_ == name.size() && original_[*first].value_size_ == value.size() && !detail::response_header_storage_overlaps(original_[*first], value)) {
+            collapse_replaced_slot(*first, input.bit_);
             edits_.append({*first, overwrite{name.data(), value.data()}});
-            return;
+        } else if (owner_.bulk_) {
+            stage_prepared_known(owner_.make_owned_header(name, value, input.bit_), first);
+        } else {
+            packed_.add(name.size() + value.size());
+            if (first) {
+                collapse_replaced_slot(*first, input.bit_);
+            } else {
+                ++additions_;
+            }
+            edits_.append({first.value_or(original_.size()), &input});
         }
-        stage_prepared_known(owner_.make_owned_header(name, value, known_bit), first);
     }
+    void stage_known(const known_field&&) = delete;
 
     void stage_weak_etag(std::string_view strong_etag) {
         const auto first = owner_.find_header_index("ETag", detail::response_header_etag);
@@ -1112,6 +1122,18 @@ private:
 
     void publish(std::unique_ptr<char[]> block) noexcept {
         auto* cursor = block.get();
+        // A generated value may borrow a field about to be erased or replaced.
+        // Resolve those slices before the first mutation, not at append time.
+        if (block) {
+            for (auto& edit : edits_.mutable_view()) {
+                if (const auto* pending = std::get_if<const known_field*>(&edit.field_)) {
+                    const auto& input = **pending;
+                    auto field = detail::http_response_header_access::make(nullptr, static_cast<std::uint32_t>(input.line_.name().size()), 0, input.bit_, false);
+                    packed_.copy(field, input.line_, cursor);
+                    edit.field_ = field;
+                }
+            }
+        }
         const auto append_index = original_.size();
         for (const auto& edit : edits_.view()) {
             if (edit.index_ == append_index) {
@@ -1267,15 +1289,18 @@ void http_response_headers::apply_content_encoding_headers(std::string_view cont
         removed_bits |= detail::response_header_etag;
     }
 
+    using known_field = detail::http_response_header_batch_access::known_field;
+    const known_field encoding{{"Content-Encoding", content_encoding}, detail::response_header_content_encoding};
+    std::array<char, max_decimal_size> length_digits;
+    const known_field length{{"Content-Length", encoded_body_size ? format_decimal(length_digits, *encoded_body_size) : std::string_view{}}, detail::response_header_content_length};
     descriptor_stage update(*this);
     update.mark_remove_known_headers(removed_bits);
-    update.stage_known("Content-Encoding", content_encoding, detail::response_header_content_encoding);
+    update.stage_known(encoding);
     if (etag_well_formed && !detail::http_is_weak_etag(current_etag)) {
         update.stage_weak_etag(current_etag);
     }
-    std::array<char, max_decimal_size> length_digits;
     if (encoded_body_size) {
-        update.stage_known("Content-Length", format_decimal(length_digits, *encoded_body_size), detail::response_header_content_length);
+        update.stage_known(length);
     }
     update.commit();
 }
@@ -1368,6 +1393,22 @@ void http_response_headers::rebuild_known_header_index() noexcept {
 
 void http_response_headers::content_type(http_content_type type) {
     publish_header(detail::static_content_type_header(type));
+}
+
+void detail::http_response_header_batch_access::set_known(http_response& response, std::span<const known_field> fields) {
+    auto& headers = response.headers_;
+    if (fields.size() == 1) {
+        const auto& [line, bit] = fields.front();
+        detail::validate_response_header_storage_size(line.name().size(), line.value().size());
+        http_response_headers::descriptor_stage::write_field(headers, line.name(), line.value(), bit, false);
+        return;
+    }
+    http_response_headers::descriptor_stage stage(headers);
+    for (const auto& field : fields) {
+        detail::validate_response_header_storage_size(field.line_.name().size(), field.line_.value().size());
+        stage.stage_known(field);
+    }
+    stage.commit();
 }
 
 void detail::http_response_header_batch_access::set_content_type(http_response& response, http_content_type content_type) {

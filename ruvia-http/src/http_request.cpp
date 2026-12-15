@@ -54,19 +54,11 @@ std::optional<std::string_view> http_request::header(std::string_view name) cons
 
 http_unique_field_lookup http_request::unique_header(std::string_view name) const& noexcept {
     const auto kind = detail::classify_http_field(name);
-    const auto fields = headers();
     if (kind != detail::http_field_kind::other) {
-        const auto known_slot = detail::http_field_kind_known_slot(kind);
-        const auto index = headers_.first_index(known_slot);
-        if (index == fields.size()) {
-            return {};
-        }
-        if (headers_.has_repeated_known_slot(known_slot)) {
-            return {.status_ = unique_lookup_status::repeated};
-        }
-        return {.status_ = unique_lookup_status::found, .value_ = fields[index].value()};
+        return detail::http_request_access::unique_known_header(*this, kind);
     }
 
+    const auto fields = headers();
     http_unique_field_lookup result;
     for (std::size_t index = 0; index < fields.size() && result.status_ != unique_lookup_status::repeated; ++index) {
         if (headers_.kind_at(index) == detail::http_field_kind::other && http_ascii_equals_ignore_case(fields[index].name(), name)) {

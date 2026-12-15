@@ -1429,6 +1429,18 @@ TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
     EXPECT_FALSE(prepared.has_value());
 }
 
+TEST(Ruvia, response_coding_copies_a_token_borrowed_from_the_replaced_length) {
+    ruvia::http_response response;
+    response.header("Content-Length", "123");
+    // A numeric token is a legal extension coding. The old length is replaced
+    // in the same transaction that adds the coding.
+    const auto coding = response.header("Content-Length").value();
+    response.replace_body_with_content_encoding(std::string(456, 'x'), coding);
+    EXPECT_EQ(response.header("Content-Encoding"), "123");
+    EXPECT_EQ(response.header("Content-Length"), "456");
+    EXPECT_EQ(response.body().size(), 456U);
+}
+
 TEST(Ruvia, apply_content_encoding_drops_malformed_etag_and_weakens_strong_etag) {
     for (const std::string_view malformed : {"unquoted", R"("a" "b")"}) {
         ruvia::http_response response;

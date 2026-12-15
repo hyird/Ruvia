@@ -47,6 +47,18 @@ struct http_request_access final {
         return request.headers_.has_repeated_known_slot(http_field_kind_known_slot(name));
     }
 
+    [[nodiscard]] static http_unique_field_lookup unique_known_header(const http_request& request, http_field_kind name) noexcept {
+        const auto slot = http_field_kind_known_slot(name);
+        const auto index = request.headers_.first_index(slot);
+        if (index == request.headers_.size_) {
+            return {};
+        }
+        if (request.headers_.has_repeated_known_slot(slot)) {
+            return {.status_ = unique_lookup_status::repeated};
+        }
+        return {.status_ = unique_lookup_status::found, .value_ = request.headers()[index].value()};
+    }
+
     template <typename visitor_type>
     static bool visit_known_headers(const http_request& request, http_field_kind name, visitor_type&& visitor) {
         const auto slot = http_field_kind_known_slot(name);
@@ -257,6 +269,9 @@ struct http_response_header_state_access final {
 };
 
 struct http_response_header_access final {
+    // Shared static name/value storage for owning preflight results and responses.
+    static constexpr char preflight_vary_bytes[] = "VaryOrigin, Access-Control-Request-Method, Access-Control-Request-Headers";
+
     [[nodiscard]] static constexpr http_response_header make(const char* bytes_value, std::uint32_t name_size, std::uint32_t value_size, std::uint32_t known_bit, bool owned) noexcept {
         http_response_header header_value{};
         header_value.bytes_ = bytes_value;
