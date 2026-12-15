@@ -331,13 +331,8 @@ public:
         }
     }
 
-    template <typename event_type>
-    void publish(event_type&& event) {
-        events_.push(http3_event(std::forward<event_type>(event)));
-    }
-
     void publish_action(std::int64_t stream_id, http3_transport_action action, http3_error_code error, http3_transport_action_origin origin) {
-        publish(http3_transport_action_event(static_cast<http_stream_id>(stream_id), action, error, origin));
+        events_.push(http3_transport_action_event(static_cast<http_stream_id>(stream_id), action, error, origin));
     }
 
     [[nodiscard]] stream_state& ensure_stream(std::int64_t stream_id) {
@@ -437,7 +432,7 @@ public:
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
     std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
-    detail::http_stream_event_queue<http3_event, http_stream_data_event> events_;
+    detail::http_stream_event_queue<http3_event, http_stream_data_event, http3_goaway_event, http3_transport_action_event, http3_deferred_consume_event> events_;
     // The borrowed slots outlive all streams, including on connection failure.
     std::optional<detail::binary_header_decoder> inline_header_;
     std::optional<detail::binary_trailer_decoder> inline_trailers_;

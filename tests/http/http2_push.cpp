@@ -1436,36 +1436,54 @@ TEST(Ruvia, http2_priority_update_zero_length_on_client_yields_protocol_error) {
     EXPECT_TRUE(client.connection_error() == ruvia::http2_error_code::protocol_error);
 }
 
-TEST(Ruvia, http2_priority_update_on_idle_stream_is_attached_to_snapshot_and_cleaned_up_on_release) {
+TEST(Ruvia, http2_request_snapshot_uses_only_the_last_idle_priority_in_wire_order) {
     ruvia::test::output_relay relay;
-    auto client = ruvia::http2_connection::client({});
-    auto server = ruvia::http2_connection::server({});
+    auto client = ruvia::http2_connection::client();
+    auto server = ruvia::http2_connection::server();
     relay.transfer(client, server);
     relay.transfer(server, client);
     relay.transfer(client, server);
 
-    EXPECT_TRUE(client.submit_priority_update(1, {.urgency_ = 1, .incremental_ = true}) == ruvia::http_submit_status::accepted);
-    const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.authority_ = "example.test", .target_ = "/prio"});
-    EXPECT_TRUE(submitted.has_value());
+    ASSERT_EQ(client.submit_priority_update(1, {.urgency_ = 4}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(client.submit_priority_update(5, {.urgency_ = 2}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(client.submit_priority_update(1, {.urgency_ = 1, .incremental_ = true}), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}));
+    ASSERT_EQ(client.submit_priority_update(1, {.urgency_ = 7}), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(client.submit_data(1, "x", ruvia::http_stream_end::end_stream, 1).consumed_bytes_, 1U);
+    ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test"}));
+    ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test"}));
     relay.transfer(client, server);
 
-    std::optional<ruvia::http_stream_request_head_event> req_head;
-    while (auto ev = server.next_event()) {
-        if (auto* rh = ev->request_head()) {
-            req_head.emplace(std::move(*rh));
-        }
+    for (const auto id : {1U, 5U, 1U}) {
+        const auto event = server.next_event();
+        ASSERT_TRUE(event && event->priority_update());
+        EXPECT_EQ(event->priority_update()->element_id_, id);
     }
-    EXPECT_TRUE(req_head.has_value());
-    if (req_head) {
-        EXPECT_TRUE(req_head->snapshot().priority_update_.has_value());
-        if (req_head->snapshot().priority_update_) {
-            EXPECT_EQ(req_head->snapshot().priority_update_->request_priority().urgency_, std::uint8_t{1});
-            EXPECT_TRUE(req_head->snapshot().priority_update_->request_priority().incremental_);
+    for (const auto id : {1U, 3U, 5U}) {
+        const auto event = server.next_event();
+        ASSERT_TRUE(event && event->request_head());
+        EXPECT_EQ(event->request_head()->stream_id(), id);
+        const auto& fields = event->request_head()->snapshot().priority_update_;
+        if (id == 3) {
+            EXPECT_FALSE(fields);
+        } else {
+            ASSERT_TRUE(fields);
+            EXPECT_EQ(fields->request_priority().urgency_, id == 1 ? 1U : 2U);
+            EXPECT_EQ(fields->request_priority().incremental_, id == 1);
         }
-        ruvia::http_response resp;
-        resp.status(ruvia::http_status::no_content);
-        (void)server.submit_response_head(1, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp));
+        if (id == 1) {
+            const auto update = server.next_event();
+            ASSERT_TRUE(update && update->priority_update());
+            EXPECT_EQ(update->priority_update()->fields_.urgency_, 7U);
+            const auto data = server.next_event();
+            ASSERT_TRUE(data && data->data());
+            EXPECT_EQ(data->data()->text(), "x");
+        }
+        const auto end = server.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), id);
     }
+    EXPECT_FALSE(server.next_event());
 }
 
 namespace {

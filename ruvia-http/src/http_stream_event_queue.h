@@ -1,8 +1,10 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "http_field_text.h"
@@ -12,18 +14,29 @@
 
 namespace ruvia::detail {
 
-// DATA and trailerless ends need not occupy full head/SETTINGS slots. Only
-// the other events and ends store their wire positions; all gaps are DATA.
+// Only payloads and signals store their wire positions; all gaps are DATA.
+// The first signal stays inline, without reserving a full head/SETTINGS slot.
 // Appending a close or FIN mid-drain never renumbers earlier entries.
-template <typename event_type, typename chunk_type>
+template <typename event_type, typename chunk_type, typename... protocol_signals>
 class http_stream_event_queue final {
+    struct message_end final {
+        http_stream_id stream_id_;
+        http_message_content_semantics semantics_;
+    };
+
+    using signal_type = std::variant<message_end, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, protocol_signals...>;
+
 public:
     [[nodiscard]] bool empty() const noexcept {
         return batch_size() == 0;
     }
 
-    void reserve_event() {
-        reserve_geometric(events_, events_.size() + 1);
+    void reserve_signals(std::size_t additional) {
+        signals_.reserve(signals_.size() + additional);
+    }
+
+    void push(signal_type signal) {
+        signals_.push({batch_size(), std::move(signal)});
     }
 
     void push(event_type&& event) {
@@ -37,7 +50,15 @@ public:
     // A real trailer section retains its original budget even if every
     // field was filtered out. Only an absent section takes this path.
     void push_message_end(http_stream_id id, http_message_content_semantics semantics) {
-        ends_.push({batch_size(), id, semantics});
+        // A head immediately followed by FIN needs only one wire position.
+        // Keep the ID explicit: adjacent events can belong to different streams.
+        if (!events_.empty() && events_.back().position_ + 1 == batch_size() && !events_.back().end_semantics_) {
+            auto& last = events_.back();
+            last.end_stream_id_ = id;
+            last.end_semantics_ = semantics;
+            return;
+        }
+        push(message_end{id, semantics});
     }
 
     template <typename make_event_type>
@@ -47,24 +68,42 @@ public:
         if (count == 0) {
             return result;
         }
+        const auto deliver_end = [&](http_stream_id id, http_message_content_semantics semantics) {
+            result.emplace(make_event(http_stream_event_access::make<http_stream_message_end_event>(id, http_field_block{}, semantics)));
+        };
         if (event_offset_ < events_.size() && events_[event_offset_].position_ == position_) {
-            result.emplace(std::move(events_[event_offset_].event_));
+            auto& entry = events_[event_offset_];
+            if (entry.payload_delivered_) {
+                deliver_end(entry.end_stream_id_, *entry.end_semantics_);
+            } else {
+                result.emplace(std::move(entry.event_));
+                if (entry.end_semantics_) {
+                    // Keep this slot current until both deliveries are complete.
+                    entry.payload_delivered_ = true;
+                    return result;
+                }
+            }
             ++event_offset_;
-        } else if (end_offset_ < ends_.size() && ends_[end_offset_].position_ == position_) {
-            const auto& end = ends_[end_offset_];
-            result.emplace(make_event(http_stream_event_access::make<http_stream_message_end_event>(end.stream_id_, http_field_block{}, end.semantics_)));
-            ++end_offset_;
+        } else if (signal_offset_ < signals_.size() && signals_[signal_offset_].position_ == position_) {
+            std::visit([&]<typename value_type>(value_type& signal) {
+                if constexpr (std::same_as<value_type, message_end>) {
+                    deliver_end(signal.stream_id_, signal.semantics_);
+                } else {
+                    result.emplace(make_event(std::move(signal)));
+                }
+            }, signals_[signal_offset_].value_);
+            ++signal_offset_;
         } else {
             // Bind any outstanding credit before committing consumption.
-            auto& chunk = chunks_[position_ - event_offset_ - end_offset_];
+            auto& chunk = chunks_[position_ - event_offset_ - signal_offset_];
             result.emplace(make_event(std::move(chunk)));
         }
         if (++position_ == count) {
             clear_batch(events_);
             chunks_.clear();
-            ends_.clear();
+            signals_.clear();
             event_offset_ = 0;
-            end_offset_ = 0;
+            signal_offset_ = 0;
             position_ = 0;
         }
         return result;
@@ -74,16 +113,18 @@ private:
     struct ordered_event final {
         std::size_t position_;
         event_type event_;
+        http_stream_id end_stream_id_{};
+        std::optional<http_message_content_semantics> end_semantics_{};
+        bool payload_delivered_{false};
     };
 
-    struct message_end final {
+    struct ordered_signal final {
         std::size_t position_;
-        http_stream_id stream_id_;
-        http_message_content_semantics semantics_;
+        signal_type value_;
     };
 
     [[nodiscard]] std::size_t batch_size() const noexcept {
-        return events_.size() + chunks_.size() + ends_.size();
+        return events_.size() + chunks_.size() + signals_.size();
     }
 
     template <typename entry_type>
@@ -103,6 +144,12 @@ private:
     public:
         [[nodiscard]] std::size_t size() const noexcept {
             return static_cast<std::size_t>(first_.has_value()) + more_.size();
+        }
+
+        void reserve(std::size_t count) {
+            if (count > 1) {
+                reserve_geometric(more_, count - 1);
+            }
         }
 
         void push(entry_type&& entry) {
@@ -129,9 +176,9 @@ private:
 
     std::vector<ordered_event> events_;
     inline_batch<chunk_type> chunks_;
-    inline_batch<message_end> ends_;
+    inline_batch<ordered_signal> signals_;
     std::size_t event_offset_{0};
-    std::size_t end_offset_{0};
+    std::size_t signal_offset_{0};
     std::size_t position_{0};
 };
 

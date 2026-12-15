@@ -2,16 +2,12 @@
 
 #include <cassert>
 #include <cstdint>
-#include <optional>
 #include <utility>
 #include <variant>
-
-#include <nghttp2/nghttp2.h>
 
 #include "http_binary_message.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_message.h"
-#include "ruvia/http_priority.h"
 
 namespace ruvia::detail {
 
@@ -509,7 +505,6 @@ class http2_stream_state final {
     bool has_informational_response_ : 1 {false};
     bool completion_counted_ : 1 {false};
     http_known_method known_method_{http_known_method::unknown};
-    std::optional<http_priority_fields> priority_update_;
     http2_tunnel_state tunnel_state_;
     http_request_continue_gate request_continue_gate_;
 
@@ -761,18 +756,6 @@ public:
 
     void mark_informational_response() noexcept {
         has_informational_response_ = true;
-    }
-
-    [[nodiscard]] const std::optional<http_priority_fields>& priority_update() const& noexcept {
-        return priority_update_;
-    }
-
-    void set_priority_update(http_priority_fields fields) noexcept {
-        priority_update_ = fields;
-    }
-
-    [[nodiscard]] std::optional<http_priority_fields> take_priority_update() noexcept {
-        return std::exchange(priority_update_, std::nullopt);
     }
 };
 

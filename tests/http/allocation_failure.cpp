@@ -447,9 +447,22 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         std::string block;
         ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
         ruvia::hpack_encoder::encode_header(block, ":authority", "example.test:443");
-        std::string wire(ruvia::http2_frame_header_bytes, '\0');
-        require(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(wire)), static_cast<std::uint32_t>(block.size()), ruvia::http2_frame_type::headers, end_headers_and_stream, stream_id), "could not encode CONNECT head");
-        wire.append(block);
+        std::string wire;
+        const auto append_frame = [&wire](std::uint32_t id, ruvia::http2_frame_type type, std::uint8_t flags, std::string_view payload) {
+            const auto offset = wire.size();
+            wire.resize(offset + ruvia::http2_frame_header_bytes);
+            require(ruvia::encode_http2_frame_header(ruvia::as_mutable_bytes(std::span(wire).subspan(offset)), static_cast<std::uint32_t>(payload.size()), type, flags, id), "could not encode request frame");
+            wire.append(payload);
+        };
+        append_frame(stream_id, ruvia::http2_frame_type::headers, end_headers_and_stream, block);
+        // Acceptance appends a FIN behind another request's still-queued DATA and end.
+        block.clear();
+        ruvia::hpack_encoder::encode_header(block, ":method", "POST");
+        ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
+        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+        ruvia::hpack_encoder::encode_header(block, ":path", "/");
+        append_frame(3, ruvia::http2_frame_type::headers, 0x4, block);
+        append_frame(3, ruvia::http2_frame_type::data, 0x1, "x");
         require(server.feed(wire) == ruvia::http2_feed_status::accepted, "CONNECT was not received");
         const auto request = server.next_event();
         require(request && request->request_head() && request->request_head()->stream_ended(), "missing half-closed CONNECT request");
@@ -472,10 +485,15 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
                 return allocations;
             }
             EXPECT_FALSE(server.wants_write());
-            EXPECT_FALSE(server.next_event());
             submitted = server.submit_connect_response_head(stream_id, response);
         }
         require(submitted == ruvia::http_submit_status::accepted, "live connection lost its retryable CONNECT acceptance");
+        const auto post = server.next_event();
+        require(post && post->request_head() && post->request_head()->stream_id() == 3, "lost queued POST head");
+        const auto data = server.next_event();
+        require(data && data->data() && data->data()->text() == "x", "lost queued POST data");
+        const auto post_end = server.next_event();
+        require(post_end && post_end->message_end() && post_end->message_end()->stream_id() == 3, "CONNECT overtook queued POST end");
         const auto end = server.next_event();
         require(end && end->tunnel_end() && end->tunnel_end()->stream_id() == stream_id, "accepted CONNECT lost its receive end");
         EXPECT_FALSE(server.next_event());

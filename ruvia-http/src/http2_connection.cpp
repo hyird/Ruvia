@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -732,7 +733,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
                 progress_.mark_stream(static_cast<http_stream_id>(static_cast<std::uint32_t>(frame.hd.stream_id)));
             }
             if (receive_frame_metadata_) {
-                publish(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
+                events_.push(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
             }
             break;
         case NGHTTP2_PRIORITY_UPDATE:
@@ -769,7 +770,7 @@ void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
         settings.entries_[index] = http2_setting_entry{.id_ = static_cast<http2_setting_id>(frame.settings.iv[index].settings_id), .value_ = frame.settings.iv[index].value};
     }
     settings.size_ = count;
-    publish(std::move(settings));
+    events_.push(http2_event(std::move(settings)));
 }
 
 void http2_engine::on_ping_frame(const nghttp2_frame& frame) {
@@ -808,20 +809,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // A GOAWAY boundary can cover more live streams than the concurrency budget:
     // reserved push promises hold no concurrency slot (RFC 9113 §5.1.2, §8.4.2)
     // yet remain open and must be closed here.
-    std::array<std::uint32_t, 512> inline_unprocessed{};
-    std::size_t inline_count = 0;
-    std::vector<std::uint32_t> overflow_unprocessed;
-    const auto record_unprocessed = [&](std::uint32_t id) {
-        if (!overflow_unprocessed.empty()) {
-            overflow_unprocessed.push_back(id);
-        } else if (inline_count < inline_unprocessed.size()) {
-            inline_unprocessed[inline_count++] = id;
-        } else {
-            overflow_unprocessed.reserve(streams_.size());
-            overflow_unprocessed.assign(inline_unprocessed.begin(), inline_unprocessed.end());
-            overflow_unprocessed.push_back(id);
-        }
-    };
+    http_header_descriptor_storage<std::uint32_t, 512> candidates;
     if (role_ == http_connection_role::client) {
         bool response_started_above_last = false;
         streams_.for_each([&](http2_stream_state& stream) {
@@ -834,7 +822,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
                 response_started_above_last = true;
                 return;
             }
-            record_unprocessed(stream.id());
+            candidates.append(stream.id());
         });
         if (response_started_above_last) {
             fail_connection(http2_error_code::protocol_error);
@@ -843,12 +831,13 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     } else {
         streams_.for_each([&](http2_stream_state& stream) {
             if ((stream.id() & 1U) == 0 && stream.id() > goaway.last_stream_id() && !http2_stream_is_closed(stream)) {
-                record_unprocessed(stream.id());
+                candidates.append(stream.id());
             }
         });
     }
-    const std::span<std::uint32_t> unprocessed_stream_ids = overflow_unprocessed.empty() ? std::span<std::uint32_t>(inline_unprocessed.data(), inline_count) : std::span<std::uint32_t>(overflow_unprocessed);
+    auto unprocessed_stream_ids = candidates.mutable_view();
     std::ranges::sort(unprocessed_stream_ids);
+    events_.reserve_signals(1 + unprocessed_stream_ids.size());
 
     // A valid peer GOAWAY is graceful shutdown, not a local connection error. Its
     // sender opens no further streams (RFC 9113 §6.8), so our directional GOAWAY
@@ -860,7 +849,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     }
     peer_goaway_ = goaway;
     progress_.mark_wake_all();
-    publish(goaway);
+    events_.push(goaway);
     for (const auto stream_id : unprocessed_stream_ids) {
         auto* stream = streams_.find(stream_id);
         if (role_ == http_connection_role::server) {
@@ -870,7 +859,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
         // Higher locally initiated streams were never processed and can be
         // replayed on a new connection (RFC 9113 §8.7).
         if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
-            publish(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
+            events_.push(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
         }
     }
 }
@@ -892,7 +881,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
         }
         auto advertisement = decode_http_origin_advertisement(payload);
         if (advertisement) {
-            publish(std::move(*advertisement));
+            events_.push(http2_event(std::move(*advertisement)));
         }
         return;
     }
@@ -906,7 +895,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
     }
     auto advertisement = decode_http2_alternative_service(stream_id, payload);
     if (advertisement) {
-        publish(std::move(*advertisement));
+        events_.push(http2_event(std::move(*advertisement)));
     }
 }
 
@@ -924,36 +913,28 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
     if (!parsed) {
         return;  // A malformed Priority field does not prioritize a stream.
     }
-    const auto fields = *parsed;
-    auto* stream = streams_.find(id);
-    const bool idle = stream == nullptr && (id & 1U) != 0 && id > highest_peer_stream_id_;
-    if (stream != nullptr) {
-        if (http2_stream_is_closed(*stream) || stream->local_send().end_stream_committed() != nullptr) {
-            return;
-        }
-        stream->set_priority_update(fields);
-    } else if (idle) {
-        const auto existing = std::ranges::find_if(priorities_, [id](const auto& entry_value) noexcept {
-            return entry_value.stream_id_ == id;
-        });
-        if (existing != priorities_.end()) {
-            existing->fields_ = fields;
+    if ((id & 1U) != 0 && id > highest_peer_stream_id_) {
+        // Rejected HEADERS advance the high-water mark without publishing a head.
+        discard_idle_priorities_before(highest_peer_stream_id_ + 1U);
+        const auto entry = std::ranges::lower_bound(idle_priorities_, id, std::ranges::greater{}, &idle_priority_entry::stream_id_);
+        if (entry != idle_priorities_.end() && entry->stream_id_ == id) {
+            entry->fields_ = *parsed;
         } else {
-            // Signals for identifiers the peer skipped become unreachable once a
-            // higher stream opens; drop those only when the table would grow.
-            std::erase_if(priorities_, [this](const auto& entry_value) noexcept {
-                return entry_value.stream_id_ <= highest_peer_stream_id_;
-            });
-            if (priorities_.size() >= local_settings_.max_concurrent_streams_) {
+            if (idle_priorities_.size() >= local_settings_.max_concurrent_streams_) {
                 return;
             }
-            priorities_.push_back({id, fields});
+            idle_priorities_.insert(entry, {id, *parsed});
         }
     } else {
-        return;
+        // A PRIORITY_UPDATE cannot interrupt a field block (RFC 9113 §4.3).
+        // An open stream's snapshot is final; only the event changes priority.
+        const auto* stream = streams_.find(id);
+        if (stream == nullptr || http2_stream_is_closed(*stream) || stream->local_send().end_stream_committed() != nullptr) {
+            return;
+        }
     }
     progress_.mark_stream(id);
-    publish(http_priority_update{id, (id & 1U) == 0, fields});
+    events_.push(http_priority_update{id, (id & 1U) == 0, *parsed});
 }
 
 void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
@@ -967,7 +948,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     if (stream != nullptr && !http2_stream_is_closed(*stream)) {
         if (refused_request) {
             if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
-                publish(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
+                events_.push(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
             }
         } else {
             (void)close_stream(stream, http_stream_close_source::peer, error);
@@ -1278,14 +1259,9 @@ void http2_engine::retire_stream_if_complete(http2_stream_state* stream) noexcep
         ++completed_responses_;
     }
     release_local_request_stream(*stream);
-    const auto stream_id = stream->id();
-    std::erase_if(priorities_, [stream_id](const auto& entry_value) noexcept {
-        return entry_value.stream_id_ == stream_id;
-    });
-    if (stream->window_debt() != 0) {
-        return;
+    if (stream->window_debt() == 0) {
+        streams_.remove(stream->id());
     }
-    streams_.remove(stream_id);
 }
 
 bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_source source_value, http2_error_code error, close_notification_type notification) {
@@ -1302,7 +1278,7 @@ bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_so
     // aborted record alive until its debt is returned.
     retire_stream_if_complete(stream);
     if (notification == close_notification_type::emit_event) {
-        publish(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
+        events_.push(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
     }
     return true;
 }

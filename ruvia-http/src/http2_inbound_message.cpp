@@ -46,7 +46,7 @@ int http2_engine::on_begin_headers(const nghttp2_frame& frame) {
     if (frame.hd.type == NGHTTP2_HEADERS && receive_frame_metadata_ && (frame.hd.flags & NGHTTP2_FLAG_PRIORITY) != 0) {
         // RFC 9113 §5.3.2 priority fields are advisory metadata, queued ahead
         // of every event the frame produces.
-        publish(http2_received_priority{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .stream_dependency_ = static_cast<std::uint32_t>(frame.headers.pri_spec.stream_id), .weight_ = static_cast<std::uint16_t>(frame.headers.pri_spec.weight), .exclusive_ = frame.headers.pri_spec.exclusive != 0});
+        events_.push(http2_received_priority{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .stream_dependency_ = static_cast<std::uint32_t>(frame.headers.pri_spec.stream_id), .weight_ = static_cast<std::uint16_t>(frame.headers.pri_spec.weight), .exclusive_ = frame.headers.pri_spec.exclusive != 0});
     }
     if (role_ == http_connection_role::server) {
         return begin_request_headers(frame);
@@ -253,7 +253,7 @@ bool http2_engine::finish_response_head(http2_stream_state& stream, binary_respo
         if (signal.has_value()) {
             progress_.mark_stream(stream.id());
         }
-        publish(http_stream_event_access::make<http_stream_informational_head_event>(stream.id(), std::move(*head), signal));
+        events_.push(http2_event(http_stream_event_access::make<http_stream_informational_head_event>(stream.id(), std::move(*head), signal)));
         return true;
     }
     auto response = decoder.finalize_final(head_ended);
@@ -295,7 +295,7 @@ bool http2_engine::finish_trailers(http2_stream_state& stream, binary_trailer_de
         return false;
     }
     const auto stream_id = stream.id();
-    publish(http_stream_event_access::make<http_stream_message_end_event>(stream_id, std::move(decoder.fields_), stream.remote_content().message_content_semantics(), decoder.budget_));
+    events_.push(http2_event(http_stream_event_access::make<http_stream_message_end_event>(stream_id, std::move(decoder.fields_), stream.remote_content().message_content_semantics(), decoder.budget_)));
     retire_stream_if_complete(&stream);
     return true;
 }
@@ -333,7 +333,7 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     stream->reserve_push(http2_push_reservation::remote);
     ++received_stream_progress_;
     refund_non_progress_frames(0);
-    publish(http2_push_promise_event{associated_id, promised_id, std::move(request)});
+    events_.push(http2_event(http2_push_promise_event{associated_id, promised_id, std::move(request)}));
 }
 
 void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
@@ -349,19 +349,12 @@ void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
 void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event) {
     const auto stream_id = stream.id();
     const bool remote_closed = http2_remote_peer_half_closed(stream);
-    if (!priorities_.empty()) {
-        const auto priority = std::ranges::find_if(priorities_, [stream_id](const auto& entry_value) noexcept {
-            return entry_value.stream_id_ == stream_id;
-        });
-        if (priority != priorities_.end()) {
-            http_stream_request_head_access::set_priority_update(head_event, priority->fields_);
-            priorities_.erase(priority);
-        }
+    discard_idle_priorities_before(stream_id);
+    if (!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id) {
+        http_stream_request_head_access::set_priority_update(head_event, idle_priorities_.back().fields_);
+        idle_priorities_.pop_back();
     }
-    if (auto stream_priority = stream.take_priority_update()) {
-        http_stream_request_head_access::set_priority_update(head_event, *stream_priority);
-    }
-    publish(std::move(head_event));
+    events_.push(http2_event(std::move(head_event)));
     if (stream.tunnel().pending() != nullptr) {
         // CONNECT has no request content; the typed remote state owns any later
         // tunnel-end signal, so a generic message_end would be misleading.
@@ -377,10 +370,10 @@ void http2_engine::emit_final_response_head(http2_stream_state& stream, http_cli
     const auto stream_id = stream.id();
     const bool remote_closed = http2_remote_peer_half_closed(stream);
     const auto request_content_signal = stream.request_continue_gate().on_final();
-    publish(http_stream_event_access::make<http_stream_response_head_event>(stream_id, std::move(head), request_content_signal, remote_closed));
+    events_.push(http2_event(http_stream_event_access::make<http_stream_response_head_event>(stream_id, std::move(head), request_content_signal, remote_closed)));
     if (stream.tunnel().open() != nullptr) {
         if (remote_closed) {
-            publish(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
+            events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
         }
         retire_stream_if_complete(&stream);
         return;
@@ -465,7 +458,7 @@ void http2_engine::finish_data_frame(http2_stream_state& stream) {
         (void)stream.finish_remote_rejected_connect();
     } else if (remote.tunnel_open() != nullptr) {
         (void)stream.finish_remote_tunnel();
-        publish(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
+        events_.push(http_stream_event_access::make<http_stream_tunnel_end_event>(stream_id));
     } else if (remote.content_open() != nullptr) {
         if (!stream.remote_content().terminal_length_valid()) {
             // Content-Length mismatch (RFC 9113 §8.1.1): the delivered chunks

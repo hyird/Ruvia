@@ -615,9 +615,9 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     if (stream != nullptr && !stream->read_aborted_ && (stream->received_head_ || (impl_->role_ == http_connection_role::client && stream->head_submitted()))) {
         const auto content = payload.subspan(parsed->encoded_bytes_);
         if (impl_->own_data_events_) {
-            impl_->publish(http3_datagram_event(id, std::vector<std::byte>(content.begin(), content.end())));
+            impl_->events_.push(http3_event(http3_datagram_event(id, std::vector<std::byte>(content.begin(), content.end()))));
         } else {
-            impl_->publish(http3_datagram_event(id, content));
+            impl_->events_.push(http3_event(http3_datagram_event(id, content)));
         }
     }
     return {};

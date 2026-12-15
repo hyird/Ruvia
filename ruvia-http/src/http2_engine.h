@@ -655,9 +655,10 @@ private:
     // request-head budget for a server's initial head.
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 
-    template <typename event_type>
-    void publish(event_type&& event) {
-        events_.push(http2_event(std::forward<event_type>(event)));
+    void discard_idle_priorities_before(std::uint32_t stream_id) noexcept {
+        while (!idle_priorities_.empty() && idle_priorities_.back().stream_id_ < stream_id) {
+            idle_priorities_.pop_back();
+        }
     }
 
     // Emit message_head (and message_end when the peer already ended the stream).
@@ -739,13 +740,14 @@ private:
     http2_output_buffer output_;
     outbound_data_type outbound_data_;
     http2_stream_table streams_;
-    // RFC 9218 priority signals received for streams the peer has not opened yet.
+    // Descending ID: opening a request consumes the smallest pending IDs
+    // from the back, including skipped streams (RFC 9113 §5.1.1).
     struct idle_priority_entry final {
-        std::uint32_t stream_id_{0};
-        http_priority_fields fields_{};
+        std::uint32_t stream_id_;
+        http_priority_fields fields_;
     };
-    std::vector<idle_priority_entry> priorities_;
-    http_stream_event_queue<http2_event, http2_data_record> events_;
+    std::vector<idle_priority_entry> idle_priorities_;
+    http_stream_event_queue<http2_event, http2_data_record, http2_goaway_event, http_priority_update, http2_received_window_update, http2_received_priority> events_;
     std::vector<std::uint32_t> owner_resets_;
     std::string extension_payload_;
     std::optional<header_block_type> header_block_;
