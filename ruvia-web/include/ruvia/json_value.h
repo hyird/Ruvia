@@ -401,7 +401,7 @@ private:
 // Charge vector storage before it grows, including unused capacity, without
 // charging again as subsequent entries fill that capacity.
 template <typename entry_type>
-[[nodiscard]] bool reserve_json_entries(std::vector<entry_type>& entries, std::size_t additional, json_parse_budget& budget) {
+[[nodiscard]] bool reserve_json_entries(std::vector<entry_type>& entries, std::size_t additional, json_parse_budget& budget, std::size_t max_growth = (std::numeric_limits<std::size_t>::max)()) {
     const auto capacity = entries.capacity();
     if (additional <= capacity - entries.size()) {
         return true;
@@ -410,7 +410,8 @@ template <typename entry_type>
     if (additional > limit - entries.size()) {
         return false;
     }
-    const auto next = (std::max)(entries.size() + additional, capacity + (std::min)(capacity, limit - capacity));
+    const auto growth = (std::min)({capacity, max_growth, limit - capacity});
+    const auto next = (std::max)(entries.size() + additional, capacity + growth);
     if (!budget.consume_bytes((next - capacity) * sizeof(entry_type))) {
         return false;
     }
@@ -624,8 +625,8 @@ struct json_document final {
     std::string decoded_keys_;
     std::vector<json_index_node> nodes_;
     std::vector<json_index_member> members_;
-    // Irregular arrays store relative node offsets. Unsorted wide objects
-    // store the first wire-order member followed by its lookup permutation.
+    // Irregular arrays store relative node offsets. An indirect object starts
+    // with its first wire-order member, then key tags or a lookup permutation.
     std::vector<std::uint32_t> child_offsets_;
 
     [[nodiscard]] std::uint32_t array_element(std::uint32_t array, std::uint32_t position) const noexcept {
@@ -711,7 +712,7 @@ public:
     }
 
     // The returned slot is valid until the next append or publication.
-    [[nodiscard]] json_index_node* append(json_parse_budget* budget);
+    [[nodiscard]] json_index_node* append(json_parse_budget* budget, std::size_t remaining_bytes = (std::numeric_limits<std::uint32_t>::max)());
     [[nodiscard]] bool publish(json_parse_budget* budget, std::size_t additional = 0);
 
 private:

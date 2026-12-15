@@ -227,7 +227,8 @@ TEST(Ruvia, json_value_does_not_retain_discarded_padding_beyond_its_budget) {
 TEST(Ruvia, json_value_budget_covers_indexes_even_when_the_wire_is_borrowed) {
     std::string array = "[0";
     std::string object = R"({"0":0)";
-    for (int i = 1; i < 32; ++i) {
+    // The records themselves must exceed the budget, independent of spare capacity.
+    for (int i = 1; i < 64; ++i) {
         array += ",0";
         object.append(",\"").append(std::to_string(i)).append("\":0");
     }
@@ -335,6 +336,18 @@ TEST(Ruvia, json_value_extraction_shares_element_limits_without_precharging_dyna
     EXPECT_EQ(first->at("b"), 2);
 }
 
+TEST(Ruvia, json_object_rejects_ambiguous_lookups_on_either_side_of_a_sorted_match) {
+    constexpr std::string_view cases[]{
+        R"({"a":0,"b":1,"c":2,"d":3,"e":4,"\u0065":5,"f":6,"g":7,"h":8,"i":9})",
+        R"({"a":0,"b":1,"c":2,"d":3,"da":4,"e":5,"\u0065":6,"g":7,"h":8,"i":9})",
+    };
+    for (const auto wire : cases) {
+        const auto object = ruvia::json_object::parse(wire).value();
+        EXPECT_EQ(object.get<int>("e").status(), ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(object.get<int>("i").take_value(), 9);
+    }
+}
+
 TEST(Ruvia, json_value_indexes_each_wide_object_in_a_sequence_independently) {
     std::string input = "[";
     for (int i = 0; i < 64; ++i) {
@@ -375,6 +388,43 @@ TEST(Ruvia, json_codec_preserves_siblings_across_nested_wide_containers_and_esca
     EXPECT_TRUE(doc->visit_pointer("/11", [](const auto& value) {
         EXPECT_EQ(value.view(), "12");
     }));
+}
+
+TEST(Ruvia, json_value_clones_mixed_width_objects_with_escaped_and_repeated_names) {
+    const auto copy = [] {
+        std::string wire = R"({"before":[0,[1],2],"rows":[)";
+        for (int count : {63, 64, 65}) {
+            if (count != 63) {
+                wire.push_back(',');
+            }
+            wire.append(R"({"z":0,"a\/b":1,"\u007e":2,"dup":3,"customer.settings.home.notification.enabled":4,"customer.settings.work.notification.enabled":5,)");
+            for (int i = 6; i < count - 1; ++i) {
+                wire.append("\"field").append(std::to_string(i)).append("\":").append(std::to_string(i)).push_back(',');
+            }
+            wire.append(R"("\u0064up":4})");
+        }
+        wire.append(R"(],"after":[[0],1,2]})");
+        const auto root = ruvia::json_value::parse(wire).value();
+        return root.get<ruvia::json_value>("rows").take_value().value().clone();
+    }();
+    int count = 63;
+    ASSERT_TRUE(copy.for_each_element([&](const ruvia::json_value& row) {
+        EXPECT_EQ(row.get<int>("field" + std::to_string(count - 2)).take_value(), count - 2);
+        EXPECT_EQ(row.get<int>("a/b").take_value(), 1);
+        EXPECT_EQ(row.get<int>("customer.settings.home.notification.enabled").take_value(), 4);
+        EXPECT_EQ(row.get<int>("customer.settings.work.notification.enabled").take_value(), 5);
+        EXPECT_TRUE(row.visit_pointer("/a~1b", [](const auto& value) {
+            EXPECT_EQ(value.view(), "1");
+        }));
+        EXPECT_TRUE(row.visit_pointer("/~0", [](const auto& value) {
+            EXPECT_EQ(value.view(), "2");
+        }));
+        EXPECT_EQ(row.get<int>("dup").status(), ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(row.get<int>("absent").status(), ruvia::unique_lookup_status::absent);
+        ++count;
+        return true;
+    }));
+    EXPECT_EQ(count, 66);
 }
 
 TEST(Ruvia, json_value_locates_wide_array_rows_before_and_after_a_short_row) {
