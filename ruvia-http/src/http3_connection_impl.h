@@ -337,6 +337,15 @@ public:
         return streams_.find(stream_id);
     }
 
+    [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
+        if (connection_error_ || !enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
+            return false;
+        }
+        const auto native_id = detail::try_http3_stream_id(stream_id);
+        const auto* stream = native_id ? find_stream(*native_id) : nullptr;
+        return stream && !stream->write_aborted();
+    }
+
     void abandon_header_block(stream_state& stream) noexcept;
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
 

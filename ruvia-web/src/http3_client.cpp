@@ -23,6 +23,7 @@
 
 #include "client_happy_eyeballs.h"
 #include "http3_client_connection.h"
+#include "http3_datagram_queue.h"
 #include "http3_quic_driver.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
@@ -891,22 +892,12 @@ public:
             return;
         }
         auto& datagrams = *tunnel->http3_datagrams_;
-        const auto bound = pool_.config().max_response_bytes_;
-        const auto available = bound - (std::min)(bound, datagrams.bytes_);
-        const auto payload_bytes = value.bytes().size();
-        if (datagrams.queue_.size() >= 64 || payload_bytes > available) {
+        const auto bytes = value.bytes().size();
+        http_client_in_flight_reservation reservation(&response.memory_domain());
+        if (!datagrams.can_push(bytes, pool_.config().max_response_bytes_) || !reservation.try_resize_to(bytes)) {
             return;
         }
-        if (!datagrams.reservation_.try_resize_to(datagrams.bytes_ + payload_bytes)) {
-            return;
-        }
-        try {
-            datagrams.queue_.push_back(std::move(value).take_text());
-        } catch (...) {
-            datagrams.reservation_.shrink_to(datagrams.bytes_);
-            throw;
-        }
-        datagrams.bytes_ += payload_bytes;
+        datagrams.push(std::move(reservation), std::move(value).take_text());
         read_progress(item);
         response.body_signal_.notify();
     }
@@ -2066,8 +2057,8 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
     ex.connection_generation_ = self.generation_;
     self.capture_connection_info(response, self.requests_ != 0);
     if (request.udp_tunnel()) {
-        if (auto* const tunnel = response.tunnel()) {
-            (void)tunnel->ensure_http3_datagrams(response.memory_domain());
+        if (auto* const tunnel = response.tunnel(); tunnel && !tunnel->http3_datagrams_) {
+            tunnel->http3_datagrams_ = http_client_charged_box<http3_datagram_queue<http_client_in_flight_reservation>>(response.memory_domain());
         }
     }
     for (unsigned attempt = 0; attempt != 2; ++attempt) {
@@ -2367,26 +2358,13 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
     if (!item || &item->response_ != &response || ex->connection_generation_ != self.generation_ || tunnel == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream is closed");
     }
-    if (bytes.size() > self.quic_->max_datagram_payload_size(*item->id_) || !tunnel->http3_native_datagrams_) {
+    if (!tunnel->http3_native_datagrams_) {
         co_return false;
     }
     const auto bound = item->deadlines_.single_write_deadline();
     worker_timer_registration timer;
-    if (const auto deadline = bound.deadline()) {
-        (void)timer.schedule(self.pool_.worker(), *deadline, [&self](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                self.changed_.notify();
-            }
-        });
-    }
     const auto stream_id = *item->id_;
     for (;;) {
-        const auto* current_ex = response.exchange_control();
-        item = current_ex != nullptr ? self.active_streams_.find(stream_id) : nullptr;
-        if (!item || &item->response_ != &response || current_ex->connection_generation_ != self.generation_) {
-            response.rethrow_response_failure();
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream retired");
-        }
         self.check(*item);
         if (bound.expired()) {
             self.cancel(*item, std::make_error_code(std::errc::timed_out));
@@ -2399,10 +2377,28 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
             self.writer_.notify();
             co_return true;
         }
+        if (status == http3_quic_status::invalid_state) {
+            co_return false;
+        }
         if (status != http3_quic_status::would_block) {
             throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 datagram submission failed");
         }
+        // Only a blocked submission needs a wakeup. Keep the original
+        // deadline and reacquire the stream after each suspension.
+        if (const auto deadline = bound.deadline(); deadline && !timer.registered()) {
+            (void)timer.schedule(self.pool_.worker(), *deadline, [&self](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::expired) {
+                    self.changed_.notify();
+                }
+            });
+        }
         co_await self.changed_.wait();
+        const auto* current_ex = response.exchange_control();
+        item = current_ex != nullptr ? self.active_streams_.find(stream_id) : nullptr;
+        if (!item || &item->response_ != &response || current_ex->connection_generation_ != self.generation_) {
+            response.rethrow_response_failure();
+            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 datagram stream retired");
+        }
     }
 }
 

@@ -184,10 +184,13 @@ public:
         return stream_id_;
     }
     [[nodiscard]] byte_view bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (const auto* borrowed = std::get_if<byte_view>(&payload_)) {
-            return *borrowed;
+        if (const auto* owned = std::get_if<std::vector<std::byte>>(&payload_)) {
+            return *owned;
         }
-        return byte_view(std::get<std::vector<std::byte>>(payload_));
+        if (const auto* small = std::get_if<inline_payload>(&payload_)) {
+            return byte_view(small->bytes_).first(small->size_);
+        }
+        return std::get<byte_view>(payload_);
     }
     byte_view bytes() const&& = delete;
     [[nodiscard]] std::string_view text() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -200,27 +203,30 @@ public:
             payload_ = byte_view{};
             return result;
         }
-        const auto borrowed = std::get<byte_view>(payload_);
+        const auto view = bytes();
+        std::vector<std::byte> result(view.begin(), view.end());
         payload_ = byte_view{};
-        return std::vector<std::byte>(borrowed.begin(), borrowed.end());
+        return result;
     }
     [[nodiscard]] std::string take_text() && {
-        const auto view = text();
-        std::string result(view);
+        std::string result(text());
         payload_ = byte_view{};
         return result;
     }
 
 private:
     friend class http3_connection;
-    http3_datagram_event(http_stream_id stream_id, byte_view borrowed) noexcept :
-        stream_id_(stream_id),
-        payload_(borrowed) {}
-    http3_datagram_event(http_stream_id stream_id, std::vector<std::byte> owned) noexcept :
-        stream_id_(stream_id),
-        payload_(std::move(owned)) {}
+    // Use the vector's footprint for short packets. A view into the event
+    // itself would dangle as soon as the queue moves it.
+    static constexpr std::size_t inline_capacity = sizeof(std::vector<std::byte>) - sizeof(std::uint8_t);
+    struct inline_payload final {
+        std::array<std::byte, inline_capacity> bytes_{};
+        std::uint8_t size_{};
+    };
+
+    http3_datagram_event(http_stream_id stream_id, byte_view payload, bool own_bytes);
     http_stream_id stream_id_;
-    std::variant<byte_view, std::vector<std::byte>> payload_;
+    std::variant<std::vector<std::byte>, inline_payload, byte_view> payload_;
 };
 
 // One codec event. Exactly one accessor returns non-null.

@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
-#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -60,6 +59,7 @@
 #include "ruvia/http2_connection.h"
 #endif
 #ifdef RUVIA_ENABLE_HTTP3
+#include "http3_datagram_queue.h"
 #include "ruvia/http3_connection.h"
 #endif
 
@@ -742,35 +742,18 @@ private:
     bool active_{false};
 };
 
-#ifdef RUVIA_ENABLE_HTTP3
-struct http_client_http3_datagram_state final {
-    explicit http_client_http3_datagram_state(http_client_response_memory_domain& domain) noexcept :
-        reservation_(&domain) {}
-
-    std::deque<std::string> queue_{};
-    std::size_t bytes_{0};
-    http_client_in_flight_reservation reservation_;
-};
-#endif
-
 // Optional heavy mode for CONNECT, CONNECT-UDP, HTTP/1.1 Upgrade and WebSocket.
 class http_client_tunnel_state final {
 public:
     http_client_tunnel_state(http_client_response_state& response, http_client_tunnel_config config, bool udp);
 #ifdef RUVIA_ENABLE_HTTP3
     void bind_native_datagrams() noexcept;
-    [[nodiscard]] http_client_http3_datagram_state& ensure_http3_datagrams(http_client_response_memory_domain& domain) {
-        if (!http3_datagrams_) {
-            http3_datagrams_ = http_client_charged_box<http_client_http3_datagram_state>(domain, domain);
-        }
-        return *http3_datagrams_;
-    }
 #endif
     std::vector<http_header> request_headers_;
     http_client_output_queue output_;
     http_client_tunnel_config config_;
 #ifdef RUVIA_ENABLE_HTTP3
-    http_client_charged_box<http_client_http3_datagram_state> http3_datagrams_{};
+    http_client_charged_box<http3_datagram_queue<http_client_in_flight_reservation>> http3_datagrams_{};
     bool http3_native_datagrams_{false};
 #endif
     bool udp_;

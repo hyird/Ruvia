@@ -1744,13 +1744,10 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
             release_response_data(state);
             co_return result;
         }
-        if (auto* const tunnel = state.tunnel(); tunnel != nullptr && tunnel->http3_datagrams_ && !tunnel->http3_datagrams_->queue_.empty()) {
-            auto& datagrams = *tunnel->http3_datagrams_;
-            http_tunnel_input result{std::move(datagrams.queue_.front()), true};
-            datagrams.bytes_ -= result.bytes_.size();
-            datagrams.reservation_.shrink_to(datagrams.bytes_);
-            datagrams.queue_.pop_front();
-            co_return result;
+        if (auto* const tunnel = state.tunnel(); tunnel && tunnel->http3_datagrams_) {
+            if (auto payload = tunnel->http3_datagrams_->take_payload()) {
+                co_return http_tunnel_input{std::move(*payload), true};
+            }
         }
         state.rethrow_response_failure();
         if (state.pool_closed_ || state.abandoned_) {

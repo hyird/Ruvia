@@ -7,15 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
-#include <vector>
 
 #include <ngtcp2/ngtcp2.h>
 
@@ -28,7 +27,9 @@
 #endif
 
 #include "http3_connection_impl.h"
+#include "http3_datagram_queue.h"
 #include "http_c_library_memory.h"
+#include "ruvia/quic_varint.h"
 
 namespace ruvia {
 
@@ -215,10 +216,16 @@ public:
         closing,
         draining,
     };
-    struct queued_datagram final {
-        http_stream_id stream_id_;
-        std::vector<std::byte> bytes_;
-    };
+
+    [[nodiscard]] std::size_t datagram_payload_limit(std::size_t prefix_size) const noexcept {
+        const auto* remote = ngtcp2_conn_get_remote_transport_params2(connection_.get());
+        constexpr std::size_t packet_overhead = 96;
+        constexpr std::uint64_t frame_overhead = 9;
+        if (remote == nullptr || max_udp_payload_size_ <= packet_overhead + prefix_size || remote->max_datagram_frame_size <= frame_overhead + prefix_size) {
+            return 0;
+        }
+        return static_cast<std::size_t>((std::min)(static_cast<std::uint64_t>(max_udp_payload_size_ - packet_overhead - prefix_size), remote->max_datagram_frame_size - frame_overhead - prefix_size));
+    }
 
     impl(http_connection_role role, const engine_options& options) :
         role_(role),
@@ -490,8 +497,7 @@ public:
         control_stream_count_ = 0;
         http3_started_ = false;
         early_http3_ = false;
-        datagrams_.reset();
-        pending_datagram_bytes_ = 0;
+        datagrams_.clear();
     }
 
     // An exception cannot cross ngtcp2 or a noexcept stream command: it is
@@ -625,8 +631,7 @@ public:
     ngtcp2_ccerr close_error_{};
     detail::http3_engine_options http3_options_;
     http3_connection http3_;
-    std::optional<std::deque<queued_datagram>> datagrams_;
-    std::size_t pending_datagram_bytes_{0};
+    detail::http3_datagram_queue<http_stream_id> datagrams_;
     bool datagram_turn_{true};
     bool early_http3_{false};
     bool packet_input_{false};
@@ -889,38 +894,32 @@ http3_quic_result http3_quic_connection::migrate(const http3_quic_path& path, qu
 }
 
 std::size_t http3_quic_connection::max_datagram_payload_size(http_stream_id stream_id) const noexcept {
-    const auto prefix = impl_->http3_.datagram_prefix(stream_id);
-    const auto* remote = ngtcp2_conn_get_remote_transport_params2(impl_->connection_.get());
-    constexpr std::size_t packet_overhead = 96;
-    constexpr std::uint64_t frame_overhead = 9;
-    if (!prefix || remote == nullptr || impl_->state_ != impl::close_state::open || impl_->max_udp_payload_size_ <= packet_overhead + prefix->size_ || remote->max_datagram_frame_size <= frame_overhead + prefix->size_) {
+    if (impl_->state_ != impl::close_state::open || !impl_->http3_.impl_->can_send_datagram(stream_id)) {
         return 0;
     }
-    return static_cast<std::size_t>((std::min)(static_cast<std::uint64_t>(impl_->max_udp_payload_size_ - packet_overhead - prefix->size_), remote->max_datagram_frame_size - frame_overhead - prefix->size_));
+    return impl_->datagram_payload_limit(quic_varint_size(stream_id / 4));
 }
 
 http3_quic_status http3_quic_connection::submit_datagram(http_stream_id stream_id, byte_view payload) {
     if (impl_->state_ != impl::close_state::open) {
         return http3_quic_status::closed;
     }
-    const auto maximum = max_datagram_payload_size(stream_id);
+    const auto prefix = impl_->http3_.datagram_prefix(stream_id);
+    const auto maximum = prefix ? impl_->datagram_payload_limit(prefix->size_) : 0;
     if (maximum == 0 || payload.size() > maximum) {
         return http3_quic_status::invalid_state;
     }
-    const auto prefix = *impl_->http3_.datagram_prefix(stream_id);
-    const auto bytes = prefix.size_ + payload.size();
-    if ((impl_->datagrams_ && impl_->datagrams_->size() >= 64) || bytes > impl_->max_pending_datagram_bytes_ - impl_->pending_datagram_bytes_) {
+    const auto bytes = prefix->size_ + payload.size();
+    if (!impl_->datagrams_.can_push(bytes, impl_->max_pending_datagram_bytes_)) {
         return http3_quic_status::would_block;
     }
-    if (!impl_->datagrams_) {
-        impl_->datagrams_.emplace();
-    }
-    std::vector<std::byte> owned;
+    std::string owned;
     owned.reserve(bytes);
-    owned.insert(owned.end(), prefix.bytes().begin(), prefix.bytes().end());
-    owned.insert(owned.end(), payload.begin(), payload.end());
-    impl_->datagrams_->push_back({stream_id, std::move(owned)});
-    impl_->pending_datagram_bytes_ += bytes;
+    owned.append(as_chars(prefix->bytes()));
+    if (!payload.empty()) {
+        owned.append(as_chars(payload));
+    }
+    impl_->datagrams_.push(stream_id, std::move(owned));
     return http3_quic_status::accepted;
 }
 
@@ -1005,20 +1004,20 @@ http3_quic_datagram_result http3_quic_connection::next_datagram(std::span<std::b
         ngtcp2_pkt_info packet_info{};
         ngtcp2_ssize written = 0;
 
-        if (impl_->http3_started_) {
-            while (impl_->datagrams_ && !impl_->datagrams_->empty() && !impl_->http3_.datagram_prefix(impl_->datagrams_->front().stream_id_)) {
-                impl_->pending_datagram_bytes_ -= impl_->datagrams_->front().bytes_.size();
-                impl_->datagrams_->pop_front();
-            }
+        auto* queued = impl_->http3_started_ ? impl_->datagrams_.front() : nullptr;
+        // A queued stream can retire before its turn. Recheck liveness, not
+        // the Quarter Stream ID already encoded in the packet.
+        while (queued && !impl_->http3_.impl_->can_send_datagram(queued->context_)) {
+            impl_->datagrams_.pop_front();
+            queued = impl_->datagrams_.front();
         }
-        if (impl_->http3_started_ && impl_->datagrams_ && !impl_->datagrams_->empty() && (impl_->datagram_turn_ || pending.status_ == http3_transport_status::would_block)) {
-            auto& datagram = impl_->datagrams_->front().bytes_;
+        if (queued && (impl_->datagram_turn_ || pending.status_ == http3_transport_status::would_block)) {
+            auto& datagram = queued->payload_;
             const ngtcp2_vec vector{reinterpret_cast<std::uint8_t*>(datagram.data()), datagram.size()};
             int accepted = 0;
             written = ngtcp2_conn_writev_datagram(impl_->connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
             if (accepted != 0) {
-                impl_->pending_datagram_bytes_ -= datagram.size();
-                impl_->datagrams_->pop_front();
+                impl_->datagrams_.pop_front();
             }
             impl_->datagram_turn_ = false;
             impl_->rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);

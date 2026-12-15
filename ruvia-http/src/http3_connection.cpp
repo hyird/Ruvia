@@ -597,6 +597,21 @@ http3_transport_status http3_connection::unblock_stream(http_stream_id stream_id
     return status;
 }
 
+http3_datagram_event::http3_datagram_event(http_stream_id stream_id, byte_view payload, bool own_bytes) :
+    stream_id_(stream_id),
+    payload_(payload) {
+    if (!own_bytes) {
+        return;
+    }
+    if (payload.size() > inline_capacity) {
+        payload_.emplace<std::vector<std::byte>>(payload.begin(), payload.end());
+        return;
+    }
+    auto& small = payload_.emplace<inline_payload>();
+    small.size_ = static_cast<std::uint8_t>(payload.size());
+    std::ranges::copy(payload, small.bytes_.begin());
+}
+
 http3_transport_result http3_connection::read_datagram(std::span<const std::byte> payload) & {
     if (impl_->connection_error_) {
         return {.status_ = http3_transport_status::closed, .error_code_ = impl_->connection_error_};
@@ -614,11 +629,7 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     const auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
     if (stream != nullptr && !stream->read_aborted_ && (stream->received_head_ || (impl_->role_ == http_connection_role::client && stream->head_submitted()))) {
         const auto content = payload.subspan(parsed->encoded_bytes_);
-        if (impl_->own_data_events_) {
-            impl_->events_.push(http3_event(http3_datagram_event(id, std::vector<std::byte>(content.begin(), content.end()))));
-        } else {
-            impl_->events_.push(http3_event(http3_datagram_event(id, content)));
-        }
+        impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
     }
     return {};
 }

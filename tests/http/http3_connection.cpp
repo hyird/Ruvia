@@ -1654,11 +1654,15 @@ TEST(Ruvia, http3_settings_and_datagrams_are_negotiated_and_stream_scoped) {
     EXPECT_TRUE(prefix && prefix->size_ == 1 && prefix->bytes_[0] == std::byte{0});
     const std::string wire("\0\0echo", 6);
     EXPECT_TRUE(peers.server_.read_datagram(http3_bytes(wire)).status_ == ruvia::http3_transport_status::accepted);
-    // Public input calls must drain the prior owned event before appending more.
+    // Public input calls must drain the prior event before appending more.
     EXPECT_TRUE(peers.server_.read_datagram(http3_bytes(wire)).status_ == ruvia::http3_transport_status::events_pending);
     auto event = peers.server_.next_event();
-    const auto* datagram = event ? event->datagram() : nullptr;
-    EXPECT_TRUE(datagram && datagram->stream_id() == 0 && datagram->text() == std::string_view("\0echo", 5));
+    auto* datagram = event ? event->datagram() : nullptr;
+    ASSERT_NE(datagram, nullptr);
+    EXPECT_EQ(datagram->stream_id(), 0U);
+    EXPECT_EQ(datagram->bytes().data(), http3_bytes(wire).data() + 1);
+    EXPECT_EQ(std::move(*datagram).take_text(), std::string_view("\0echo", 5));
+    EXPECT_TRUE(datagram->bytes().empty());
     EXPECT_TRUE(!peers.server_.next_event());
     // An unknown request stream is dropped, not retained for future streams.
     const std::string unknown("\1\0echo", 6);
@@ -1670,6 +1674,33 @@ TEST(Ruvia, http3_settings_and_datagrams_are_negotiated_and_stream_scoped) {
     EXPECT_TRUE(!peers.server_.datagram_prefix(0));
     EXPECT_TRUE(peers.server_.read_datagram(http3_bytes(wire)).status_ == ruvia::http3_transport_status::accepted);
     EXPECT_TRUE(!peers.server_.next_event());
+}
+
+TEST(Ruvia, http3_owned_datagrams_survive_input_reuse_and_transfer_binary_payloads) {
+    http3_peers peers({.enable_h3_datagram_ = true, .own_data_events_ = true}, {.enable_h3_datagram_ = true});
+    ASSERT_TRUE(peers.bind());
+    http3_event_log log;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, false, log));
+    for (const auto size : {0U, 8U, 1024U}) {
+        SCOPED_TRACE(size);
+        std::string payload(size, '\xff');
+        if (!payload.empty()) {
+            payload.front() = '\0';
+        }
+        auto wire = std::string(1, '\0') + payload;
+        ASSERT_EQ(peers.server_.read_datagram(http3_bytes(wire)).status_, ruvia::http3_transport_status::accepted);
+        std::ranges::fill(wire, '\0');
+        auto first = peers.server_.next_event();
+        ASSERT_TRUE(first && first->datagram());
+        ASSERT_EQ(peers.server_.read_datagram(http3_bytes(wire)).status_, ruvia::http3_transport_status::accepted);
+        auto second = peers.server_.next_event();
+        ASSERT_TRUE(second && second->datagram());
+        const auto bytes = http3_bytes(payload);
+        EXPECT_EQ(std::move(*first->datagram()).take_bytes(), std::vector<std::byte>(bytes.begin(), bytes.end()));
+        EXPECT_TRUE(first->datagram()->bytes().empty());
+        EXPECT_EQ(std::move(*second->datagram()).take_text(), std::string(size, '\0'));
+        EXPECT_TRUE(second->datagram()->text().empty());
+    }
 }
 
 TEST(Ruvia, http3_datagram_truncated_prefix_and_disabled_setting_are_connection_errors) {

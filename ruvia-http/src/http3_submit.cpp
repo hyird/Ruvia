@@ -620,20 +620,12 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
 }
 
 std::optional<http3_datagram_prefix> http3_connection::datagram_prefix(http_stream_id stream_id) const noexcept {
-    const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (!native_id) {
+    if (!impl_->can_send_datagram(stream_id)) {
         return std::nullopt;
     }
-    const auto* stream = impl_->find_stream(*native_id);
-    if (impl_->connection_error_ || !impl_->enable_h3_datagram_ || !impl_->peer_settings_ || !impl_->peer_settings_->h3_datagram_ || (*native_id & 3) != 0 || stream == nullptr || stream->write_aborted()) {
-        return std::nullopt;
-    }
+    // A live QUIC stream's quarter ID always fits the eight-byte prefix.
     http3_datagram_prefix prefix;
-    const auto encoded = encode_quic_varint(mutable_byte_view(prefix.bytes_), stream_id / 4);
-    if (!encoded) {
-        return std::nullopt;
-    }
-    prefix.size_ = *encoded;
+    prefix.size_ = *encode_quic_varint(mutable_byte_view(prefix.bytes_), stream_id / 4);
     return prefix;
 }
 

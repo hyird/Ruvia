@@ -87,7 +87,12 @@ constexpr auto stateless_reset_secret = [] {
     });
     return secret;
 }();
-constexpr auto default_max_request_streams = ruvia::http3_quic_server_http_options{}.max_concurrent_streams_;
+
+struct quic_pair_options final {
+    std::size_t max_request_streams_{ruvia::http3_quic_server_http_options{}.max_concurrent_streams_};
+    std::size_t max_pending_datagram_bytes_{ruvia::http3_quic_client_options{}.max_pending_datagram_bytes_};
+    ruvia::http3_quic_server_http_options http3_{};
+};
 
 // One server connection accepted from a client's first Initial packet the
 // way a listener does it (RFC 9000 §7.2, §7.3), composed from the public
@@ -96,7 +101,7 @@ constexpr auto default_max_request_streams = ruvia::http3_quic_server_http_optio
 // stateless reset token, and no active migration.
 class quic_server_session final {
 public:
-    quic_server_session(SSL_CTX* context, const ruvia::http3_quic_path& path, std::span<const std::byte> initial, ruvia::quic_timestamp now, std::size_t max_request_streams = default_max_request_streams, std::size_t max_http_streams = default_max_request_streams) :
+    quic_server_session(SSL_CTX* context, const ruvia::http3_quic_path& path, std::span<const std::byte> initial, ruvia::quic_timestamp now, const quic_pair_options& options = {}) :
         tls_(ruvia::http3_quic_tls_session::server(*context)) {
         ngtcp2_pkt_hd header{};
         if (ngtcp2_accept(&header, reinterpret_cast<const std::uint8_t*>(initial.data()), initial.size()) != 0) {
@@ -110,7 +115,6 @@ public:
         stateless_reset_token_ = *reset_token;
         const ruvia::quic_cid destination(std::as_bytes(std::span(header.scid.data, header.scid.datalen)));
         const ruvia::quic_cid original_destination(std::as_bytes(std::span(header.dcid.data, header.dcid.datalen)));
-        const ruvia::http3_quic_server_http_options http3{.max_concurrent_streams_ = max_http_streams};
         connection_.emplace(ruvia::http3_quic_connection::server({
             .configure_crypto_callbacks_ = ruvia::install_http3_quic_server_crypto_callbacks,
             .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
@@ -122,11 +126,12 @@ public:
             .initial_path_ = path,
             .version_ = header.version,
             .initial_timestamp_ = now,
-            .initial_max_streams_bidi_ = max_request_streams,
-            .http3_ = http3,
+            .initial_max_streams_bidi_ = options.max_request_streams_,
+            .max_pending_datagram_bytes_ = options.max_pending_datagram_bytes_,
+            .http3_ = options.http3_,
         }));
         tls_.bind(*connection_);
-        tls_.bind_server_resumption(header.version, http3, ruvia::http3_quic_early_data::disabled);
+        tls_.bind_server_resumption(header.version, options.http3_, ruvia::http3_quic_early_data::disabled);
     }
 
     quic_server_session(const quic_server_session&) = delete;
@@ -168,7 +173,7 @@ ruvia::ip_endpoint loopback_endpoint(std::uint16_t port) {
 // a manually advanced clock: no sockets, no wall time, no loss.
 class in_memory_h3_pair final {
 public:
-    explicit in_memory_h3_pair(ruvia::test::tls_identity& identity, std::size_t max_request_streams = default_max_request_streams, std::size_t max_http_streams = default_max_request_streams) :
+    explicit in_memory_h3_pair(ruvia::test::tls_identity& identity, const quic_pair_options& options = {}) :
         client_address_(loopback_endpoint(50000)),
         server_address_(loopback_endpoint(443)),
         client_path_{
@@ -188,6 +193,8 @@ public:
             .destination_connection_id_ = client_initial_destination_,
             .initial_path_ = client_path_,
             .initial_timestamp_ = now_,
+            .max_pending_datagram_bytes_ = options.max_pending_datagram_bytes_,
+            .http3_ = {.enable_h3_datagram_ = options.http3_.enable_h3_datagram_},
         }));
         client_tls_.bind(*client_);
 
@@ -198,7 +205,7 @@ public:
         }
         drain_events(*client_, client_events_);
         const std::span<const std::byte> initial_bytes(initial_buffer.data(), initial.written_bytes_);
-        server_.emplace(identity.context_.native_handle(), server_path_, initial_bytes, now_, max_request_streams, max_http_streams);
+        server_.emplace(identity.context_.native_handle(), server_path_, initial_bytes, now_, options);
         last_server_receive_ = server().receive_datagram(server_path_, initial.ecn_, initial_bytes, now_).status_;
         drain_events(server(), server_events_);
     }
@@ -482,12 +489,73 @@ TEST(Ruvia, http3_quic_server_accepts_a_client_initial_and_serves_a_request_in_m
     EXPECT_TRUE(!pair.server().closed());
 }
 
+TEST(Ruvia, http3_quic_datagram_backpressure_preserves_boundaries_and_releases_capacity) {
+    using status = ruvia::http3_quic_status;
+    ruvia::test::tls_identity identity("localhost");
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
+    constexpr std::size_t pending_bytes = 128;
+    in_memory_h3_pair pair(identity, {.max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.enable_h3_datagram_ = true}});
+    pair.exchange();
+    auto& client = pair.client();
+    ASSERT_EQ(client.start_http3(), status::accepted);
+    ASSERT_EQ(pair.server().start_http3(), status::accepted);
+    pair.exchange();
+    const auto id = client.open_request_stream();
+    ASSERT_TRUE(id);
+    ASSERT_EQ(client.http3().submit_request_head(*id, {.method_ = "CONNECT", .authority_ = "localhost:443"}), ruvia::http_submit_status::accepted);
+    pair.exchange();
+    ASSERT_TRUE(take_request_head(pair.server_events_, *id));
+    const auto maximum = client.max_datagram_payload_size(*id);
+    ASSERT_GT(maximum, 0U);
+    std::string packet(maximum + 1, 'x');
+    EXPECT_EQ(client.submit_datagram(*id, ruvia::as_bytes(packet)), status::invalid_state);
+
+    // The first burst leaves the FIFO off its starting position. An empty
+    // datagram is a packet in its own right, including at the count limit.
+    for (const unsigned count : {3U, 64U}) {
+        pair.server_events_.clear();
+        for (unsigned i = 0; i < count; ++i) {
+            packet.assign(i == 0 ? 0U : 1U, static_cast<char>(i));
+            ASSERT_EQ(client.submit_datagram(*id, ruvia::as_bytes(packet)), status::accepted);
+        }
+        if (count == 64) {
+            EXPECT_EQ(client.submit_datagram(*id, {}), status::would_block);
+        }
+        pair.exchange();
+        unsigned received = 0;
+        for (const auto& event : pair.server_events_) {
+            if (const auto* datagram = event.datagram()) {
+                EXPECT_EQ(datagram->stream_id(), *id);
+                EXPECT_EQ(datagram->text(), std::string(received == 0 ? 0U : 1U, static_cast<char>(received)));
+                ++received;
+            }
+        }
+        EXPECT_EQ(received, count);
+    }
+
+    // The byte limit includes the Quarter Stream ID even for empty packets.
+    packet.assign(pending_bytes - 1, 'x');
+    ASSERT_EQ(client.submit_datagram(*id, ruvia::as_bytes(packet)), status::accepted);
+    EXPECT_EQ(client.submit_datagram(*id, {}), status::would_block);
+    client.reset_stream(*id, ruvia::http3_error_code::request_cancelled);
+    EXPECT_EQ(client.max_datagram_payload_size(*id), 0U);
+    pair.server_events_.clear();
+    pair.exchange();
+    EXPECT_FALSE(std::ranges::any_of(pair.server_events_, [](const auto& event) {
+        return event.datagram() != nullptr;
+    }));
+    const auto next = client.open_request_stream();
+    ASSERT_TRUE(next);
+    ASSERT_EQ(client.http3().submit_request_head(*next, {.authority_ = "localhost"}), ruvia::http_submit_status::accepted);
+    EXPECT_EQ(client.submit_datagram(*next, ruvia::as_bytes(packet)), status::accepted);
+}
+
 TEST(Ruvia, http3_quic_initial_request_credit_is_independent_of_http_concurrency) {
     ruvia::test::tls_identity identity("localhost");
     ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
     for (const std::size_t initial : {0U, 1U}) {
         SCOPED_TRACE(initial);
-        in_memory_h3_pair pair(identity, initial);
+        in_memory_h3_pair pair(identity, {.max_request_streams_ = initial});
         pair.exchange();
         ASSERT_EQ(pair.client().start_http3(), ruvia::http3_quic_status::accepted);
         ASSERT_EQ(pair.server().start_http3(), ruvia::http3_quic_status::accepted);
@@ -565,7 +633,7 @@ TEST(Ruvia, http3_quic_server_drains_with_goaway_then_closes_the_connection_grac
 TEST(Ruvia, http3_quic_returned_stream_credit_does_not_reopen_admission_after_goaway) {
     ruvia::test::tls_identity identity("localhost");
     ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
-    in_memory_h3_pair pair(identity, 1, 1);
+    in_memory_h3_pair pair(identity, {.max_request_streams_ = 1, .http3_ = {.max_concurrent_streams_ = 1}});
     pair.exchange();
     ASSERT_EQ(pair.client().start_http3(), ruvia::http3_quic_status::accepted);
     ASSERT_EQ(pair.server().start_http3(), ruvia::http3_quic_status::accepted);
