@@ -16,10 +16,20 @@
 #include <type_traits>
 #include <utility>
 
+#include "fnv1a.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_status.h"
 
 namespace ruvia::detail {
+
+[[nodiscard]] constexpr std::uint64_t http_ascii_case_insensitive_hash(std::string_view text) noexcept {
+    auto hash = fnv1a_offset_basis;
+    for (const char byte : text) {
+        hash = fnv1a_accumulate_byte(hash, http_ascii_to_lower(static_cast<unsigned char>(byte)));
+    }
+    return hash;
+}
 
 struct http_field_name_member final {
     std::optional<std::string_view> name_;

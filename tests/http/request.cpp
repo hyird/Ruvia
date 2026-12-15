@@ -1688,6 +1688,11 @@ TEST(Ruvia, http_accept_match_charset_uses_registered_aliases_before_wildcard) {
     custom.update_token("x-example, *;q=0", "X-Example", mode);
     EXPECT_EQ(custom.quality(), 1000);
 
+    // This IANA alias requires quoting in a media parameter, not a token.
+    ruvia::http_accept_match parameter_only;
+    parameter_only.update_token("ISO_8859-1:1987;q=0, *;q=0.6", "latin1", mode);
+    EXPECT_EQ(parameter_only.quality(), 600);
+
     ruvia::http_accept_match generic_token;
     generic_token.update_token("latin1, *;q=0.1", "ISO-8859-1", ruvia::http_accept_token_match_mode::exact);
     EXPECT_EQ(generic_token.quality(), 100);
@@ -1890,6 +1895,14 @@ TEST(Ruvia, http_accept_match_media_parameter_lookup_handles_order_and_quoted_va
         match.update_media_type(field, offered);
         EXPECT_EQ(match.quality(), 800);
     }
+}
+
+TEST(Ruvia, http_accept_match_distinguishes_parameter_prefixes_and_empty_values) {
+    constexpr std::string_view offered = R"(application/example;type="";typed="a=b")";
+    ruvia::http_accept_match match;
+    match.update_media_type(R"(application/example;TYPED="a=b";TYPE="";q=0.3, application/example;type="a=b";q=0.9)", offered);
+    EXPECT_EQ(match.quality(), 300);
+    EXPECT_FALSE(ruvia::is_valid_http_content_type_field_value(R"(application/example;type="";typed="a=b";Type=other)"));
 }
 
 TEST(Ruvia, http_accept_match_plain_text_parameters_ignore_value_case) {

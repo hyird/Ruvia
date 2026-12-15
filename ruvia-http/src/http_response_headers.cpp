@@ -16,7 +16,6 @@
 #include <variant>
 #include <vector>
 
-#include "fnv1a.h"
 #include "http_connection_fields.h"
 #include "http_content_range_wire.h"
 #include "http_field_kind.h"
@@ -796,10 +795,7 @@ public:
                 const auto first = owner.find_header_index(name, bit);
                 return first ? owner.data() + *first : nullptr;
             }
-            auto hash = detail::fnv1a_offset_basis;
-            for (const char byte : name) {
-                hash = detail::fnv1a_accumulate_byte(hash, http_ascii_to_lower(static_cast<unsigned char>(byte)));
-            }
+            const auto hash = detail::http_ascii_case_insensitive_hash(name);
             const auto insert = [&]<typename index_type>(index_type* names) -> http_response_header* {
                 auto slot = static_cast<std::size_t>(hash) & (slots - 1);
                 while (names[slot] != 0) {

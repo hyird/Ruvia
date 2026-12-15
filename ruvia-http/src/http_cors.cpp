@@ -208,14 +208,10 @@ http_cors_policy::allow_list<kind>::allow_list(std::span<const std::string> toke
 
 template <http_cors_policy::token_kind kind>
 std::uint64_t http_cors_policy::allow_list<kind>::token_hash(std::string_view token) noexcept {
-    auto hash = detail::fnv1a_offset_basis;
     if constexpr (kind == token_kind::method) {
-        return detail::fnv1a_accumulate(hash, token);
+        return detail::fnv1a_accumulate(detail::fnv1a_offset_basis, token);
     } else {
-        for (const char byte : token) {
-            hash = detail::fnv1a_accumulate_byte(hash, http_ascii_to_lower(static_cast<unsigned char>(byte)));
-        }
-        return hash;
+        return detail::http_ascii_case_insensitive_hash(token);
     }
 }
 
