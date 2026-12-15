@@ -19,9 +19,12 @@
 namespace ruvia::detail {
 
 struct http1_client_request_field_facts final {
+    explicit http1_client_request_field_facts(http_request_field_source source) noexcept :
+        fields_(request_field_framing::http1, http_field_list_role::sender, source) {}
+
     // The caller's fields, charged by the shared field-section rule.
     http_field_section_budget section_;
-    detail::request_field_state fields_{detail::request_field_framing::http1};
+    request_field_state fields_;
     detail::http_connection_options connection_options_;
     http_upgrade_protocols upgrade_protocols_;
     std::string_view first_upgrade_value_{};
@@ -32,7 +35,7 @@ struct http1_client_request_field_facts final {
     bool has_trailer_{false};
 };
 
-[[nodiscard]] bool analyze_http1_client_request_field(http_header_view header, detail::http_field_kind kind, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error, http_request_field_source source = http_request_field_source::generated) noexcept;
+[[nodiscard]] bool analyze_http1_client_request_field(http_header_view header, const http_field_classification& field, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept;
 
 [[nodiscard]] bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept;
 

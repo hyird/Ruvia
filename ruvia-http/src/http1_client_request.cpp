@@ -37,10 +37,6 @@
 
 namespace ruvia::detail {
 
-// Validate every field and collect the facts the encoder needs. Returns false
-// with `error` set on the first field that cannot be sent.
-[[nodiscard]] bool analyze_http1_client_request_fields(std::span<const http_header_view> headers, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error, http_request_field_source source) noexcept;
-
 struct http1_client_request_prepare_result_access final {
     using result_type = http1_client_request_prepare_result;
 
@@ -230,7 +226,7 @@ struct request_head_write_plan final {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
     }
     const bool connect = known_method == http_known_method::connect;
-    detail::http1_client_request_field_facts header_facts;
+    detail::http1_client_request_field_facts header_facts(field_source);
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
     const auto content = http1_wire_content(requested_content);
     const bool explicit_content = content.without_content() == nullptr;
@@ -238,7 +234,12 @@ struct request_head_write_plan final {
     const bool has_declared_length = declared.has_value();
     const std::uint64_t declared_bytes = has_declared_length ? declared->value() : 0;
     const bool chunked = explicit_content && !has_declared_length;
-    if (!detail::analyze_http1_client_request_fields(headers, header_facts, error, field_source)) {
+    for (const auto& header : headers) {
+        if (!detail::analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()), header_facts, error)) {
+            return detail::http1_client_request_prepare_result_access::failure(error);
+        }
+    }
+    if (!detail::finish_http1_client_request_fields(header_facts, error)) {
         return detail::http1_client_request_prepare_result_access::failure(error);
     }
     // A sender that will generate trailer fields SHOULD declare them (RFC 9110
@@ -490,10 +491,11 @@ http1_client_request_prepare_result detail::encode_http1_client_request(const ht
 
 namespace ruvia::detail {
 
-bool analyze_http1_client_request_field(http_header_view header, detail::http_field_kind kind, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error, http_request_field_source source) noexcept {
+bool analyze_http1_client_request_field(http_header_view header, const http_field_classification& field, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept {
     const auto name = header.name();
     const auto value = header.value();
-    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
+    const auto kind = field.kind_;
+    if (!field.valid_name(name) || !is_valid_http_header_value(value)) {
         error = http1_client_request_prepare_error::invalid_header;
         return false;
     }
@@ -509,7 +511,7 @@ bool analyze_http1_client_request_field(http_header_view header, detail::http_fi
         default:
             break;
     }
-    switch (detail::validate_request_field(kind, value, http_field_list_role::sender, facts.fields_, source)) {
+    switch (facts.fields_.validate(kind, value)) {
         case detail::request_field_status::ok:
             break;
         case detail::request_field_status::invalid:
@@ -525,8 +527,7 @@ bool analyze_http1_client_request_field(http_header_view header, detail::http_fi
             return false;
         }
     } else if (kind == detail::http_field_kind::upgrade) {
-        const auto role = source == http_request_field_source::forwarded ? http_field_list_role::recipient : http_field_list_role::sender;
-        if (facts.upgrade_protocols_.parse_field(value, role) != http_field_list_parse_status::ok) {
+        if (facts.upgrade_protocols_.parse_field(value, facts.fields_.application_role()) != http_field_list_parse_status::ok) {
             error = http1_client_request_prepare_error::invalid_upgrade;
             return false;
         }
@@ -560,15 +561,6 @@ bool finish_http1_client_request_fields(const http1_client_request_field_facts& 
         return false;
     }
     return true;
-}
-
-bool analyze_http1_client_request_fields(std::span<const http_header_view> headers, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error, http_request_field_source source) noexcept {
-    for (const auto& header : headers) {
-        if (!analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()).kind_, facts, error, source)) {
-            return false;
-        }
-    }
-    return finish_http1_client_request_fields(facts, error);
 }
 
 }  // namespace ruvia::detail

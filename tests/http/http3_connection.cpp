@@ -2354,6 +2354,32 @@ TEST(Ruvia, http3_request_head_keeps_cookie_crumbs_after_moving) {
     }
 }
 
+TEST(Ruvia, http3_request_head_keeps_wide_fields_and_host_past_64_kib) {
+    http3_peers peers({.max_field_section_size_ = 2 * ruvia::max_http_header_bytes});
+    ASSERT_TRUE(peers.bind());
+    const std::string name(256, 'n');
+    const auto prefix = std::string_view(name).substr(0, 255);
+    const std::string value(ruvia::max_http_header_bytes, 'v');
+    const std::array fields{
+        http3_wire_field{":method", "GET"},
+        http3_wire_field{":scheme", "https"},
+        http3_wire_field{":path", "/"},
+        http3_wire_field{prefix, prefix},
+        http3_wire_field{name, ""},
+        http3_wire_field{"x-large", value},
+        http3_wire_field{"host", "example.test"},
+        http3_wire_field{"x-last", "end"},
+    };
+    const auto received = receive_request(peers, fields, true);
+    ASSERT_TRUE(received.head_);
+    const auto request = received.head_->build_request();
+    EXPECT_EQ(request.header(prefix), prefix);
+    EXPECT_EQ(request.header(name), "");
+    EXPECT_EQ(request.header("x-large"), value);
+    EXPECT_EQ(request.authority(), "example.test");
+    EXPECT_EQ(request.header("x-last"), "end");
+}
+
 TEST(Ruvia, http3_request_head_bounds_single_and_joined_cookie_values) {
     for (const bool split : {false, true}) {
         for (const std::size_t excess : {std::size_t{0}, std::size_t{1}}) {

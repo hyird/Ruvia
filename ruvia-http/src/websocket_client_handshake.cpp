@@ -306,14 +306,14 @@ bool is_reserved_handshake_header(std::string_view name, const detail::http_fiel
 }  // namespace
 
 void validate_websocket_client_handshake_headers(argument_list<http_header_view> headers) {
-    detail::http1_client_request_field_facts facts;
+    detail::http1_client_request_field_facts facts(http_request_field_source::generated);
     http1_client_request_prepare_error error{};
     for (const auto& header : headers.span()) {
         const auto& field = detail::classify_http_field_name(header.name());
         if (is_reserved_handshake_header(header.name(), field)) {
             throw std::invalid_argument("invalid or reserved WebSocket handshake header");
         }
-        if (!detail::analyze_http1_client_request_field(header, field.kind_, facts, error)) {
+        if (!detail::analyze_http1_client_request_field(header, field, facts, error)) {
             throw std::invalid_argument(std::string(http1_client_request_prepare_error_message(error)));
         }
     }

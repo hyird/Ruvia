@@ -4,7 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -322,7 +322,7 @@ struct http_stream_request_snapshot final {
 };
 
 // A validated HTTP/2 or HTTP/3 request head (RFC 9113 §8.3, RFC 9114 §4.3.1),
-// published as a standalone value object with one contiguous text arena (`storage_`)
+// published as a standalone value object with one contiguous text buffer
 // and zero resident header state kept on the stream engine.
 // References, views and the result of build_request() borrow this event.
 // Moving or destroying the event ends those borrows; reacquire them from the
@@ -422,29 +422,34 @@ private:
         std::uint32_t size_{0};
     };
 
-    // Regular fields are read in order. The only gap between them is the
-    // joined Cookie value, whose position and final length live in cookie_.
-    struct header_slice final {
-        std::uint32_t name_size_;
-        std::uint32_t value_size_;
-        detail::http_field_kind kind_;
-    };
-
     http_stream_request_head_event() noexcept = default;
-    [[nodiscard]] std::string_view slice(text_slice value) const noexcept {
-        return std::string_view(storage_).substr(value.offset_, value.size_);
+    [[nodiscard]] const char* bytes() const noexcept {
+        return overflow_ ? overflow_.get() : local_.data();
     }
-
+    [[nodiscard]] char* bytes() noexcept {
+        return overflow_ ? overflow_.get() : local_.data();
+    }
+    [[nodiscard]] std::string_view slice(text_slice value) const noexcept {
+        return {bytes() + value.offset_, value.size_};
+    }
+    void grow(std::size_t capacity);
+    void reserve_append(std::size_t additional);
+    [[nodiscard]] text_slice append_text(std::string_view text);
     void append_header(std::string_view name, std::string_view value, detail::http_field_kind kind);
     [[nodiscard]] std::size_t regular_fields_offset() const noexcept;
-    [[nodiscard]] http_header_view read_header(const header_slice& header, std::size_t& offset) const noexcept;
+    template <typename visitor_type>
+    void visit_headers(const visitor_type& visit) const;
 
-    std::string storage_;
-    std::vector<header_slice> headers_;
-    std::array<http2_request_pseudo_header, 5> pseudo_header_order_{};
-    std::uint8_t pseudo_header_count_{0};
+    // Text grows from the front and the field directory from the back.
+    // Offsets from either end survive growth and moving the event. The
+    // joined Cookie is the only gap between regular fields.
+    std::array<char, 32> local_;
+    std::unique_ptr<char[]> overflow_;
+    std::size_t capacity_{local_.size()};
+    std::uint32_t text_size_{0};
+    std::uint16_t directory_size_{0};
+    std::uint16_t header_count_{0};
     http_stream_id stream_id_{0};
-    http_protocol_version protocol_version_{http_protocol_version::http2};
     text_slice method_{};
     text_slice scheme_{};
     text_slice authority_{};
@@ -452,6 +457,9 @@ private:
     text_slice path_{};
     text_slice protocol_{};
     text_slice cookie_{};
+    std::array<http2_request_pseudo_header, 5> pseudo_header_order_{};
+    std::uint8_t pseudo_header_count_{0};
+    http_protocol_version protocol_version_{http_protocol_version::http2};
     http_stream_request_snapshot snapshot_{};
     http_request_expectations expectations_{};
     bool has_authority_{false};

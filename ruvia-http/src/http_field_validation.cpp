@@ -84,40 +84,31 @@ template <typename forbidden_name_type>
     }) == http_field_list_parse_status::ok;
 }
 
-[[nodiscard]] bool is_valid_te(std::string_view value, http_field_list_role role, request_field_framing framing) noexcept {
-    if (framing == request_field_framing::binary) {
-        return is_valid_binary_http_te_field_value(value, role);
-    }
-    return is_valid_http_te_field_value(value, role);
-}
+}  // namespace
 
-[[nodiscard]] bool is_valid_value(http_field_kind kind, std::string_view value, http_field_list_role role, request_field_framing framing, http_request_field_source source) noexcept {
-    // RFC 9110 sections 2.2 and 5.6.1: forwarding is not generation. Reuse the
-    // recipient value rules only for end-to-end application metadata. Ownership
-    // and singleton checks below still use the actual sender role.
-    const auto application_role = source == http_request_field_source::forwarded ? http_field_list_role::recipient : role;
+bool request_field_state::valid_value(http_field_kind kind, std::string_view value) const noexcept {
     switch (kind) {
         case http_field_kind::origin:
-            return application_role == http_field_list_role::recipient || is_valid_http_origin_field_value(value);
+            return application_role_ == http_field_list_role::recipient || is_valid_http_origin_field_value(value);
         case http_field_kind::access_control_request_method:
-            return application_role == http_field_list_role::recipient || is_valid_http_method_token(value);
+            return application_role_ == http_field_list_role::recipient || is_valid_http_method_token(value);
         case http_field_kind::access_control_request_headers:
-            return application_role == http_field_list_role::recipient || is_valid_http_cors_request_header_names(value);
+            return application_role_ == http_field_list_role::recipient || is_valid_http_cors_request_header_names(value);
         case http_field_kind::content_type:
             // Recipients interpret media types at the application boundary.
-            return application_role == http_field_list_role::recipient || is_valid_http_content_type_field_value(value);
+            return application_role_ == http_field_list_role::recipient || is_valid_http_content_type_field_value(value);
         case http_field_kind::content_encoding:
             // Admission leaves received metadata to the decoder. Forwarding
             // validates the recipient list grammar, not arbitrary nonempty text.
-            return role == http_field_list_role::recipient || is_valid_http_content_encoding_field_value(value, application_role);
+            return role_ == http_field_list_role::recipient || is_valid_http_content_encoding_field_value(value, application_role_);
         case http_field_kind::trailer:
             // The declaration neither frames content nor authorizes actual trailers.
-            return role == http_field_list_role::recipient || is_valid_http_request_trailer_field_value(value, role);
+            return role_ == http_field_list_role::recipient || is_valid_http_request_trailer_field_value(value, role_);
         case http_field_kind::te:
-            return is_valid_te(value, role, framing);
+            return framing_ == request_field_framing::binary ? is_valid_binary_http_te_field_value(value, role_) : is_valid_http_te_field_value(value, role_);
         case http_field_kind::expect:
             // Binary field semantics feed the existing 417/ignore policy, not malformed-message rejection.
-            return framing == request_field_framing::binary || is_valid_received_http_expect_field_value(value);
+            return framing_ == request_field_framing::binary || is_valid_received_http_expect_field_value(value);
         case http_field_kind::host:
             return is_valid_host_header(value);
         default:
@@ -125,20 +116,15 @@ template <typename forbidden_name_type>
     }
 }
 
-}  // namespace
-
 bool request_field_state::seen(http_field_kind kind) const noexcept {
     return (seen_ & once_only_bit(kind)) != 0;
 }
 
-request_field_status validate_request_field(http_field_kind kind, std::string_view value, http_field_list_role role, request_field_state& state, http_request_field_source source) noexcept {
-    if (!is_valid_http_request_field_source(source)) {
-        return request_field_status::invalid;
-    }
-    if (role == http_field_list_role::sender && (kind == http_field_kind::expect || kind == http_field_kind::content_length)) {
+request_field_status request_field_state::validate_known(http_field_kind kind, std::string_view value) noexcept {
+    if (role_ == http_field_list_role::sender && (kind == http_field_kind::expect || kind == http_field_kind::content_length)) {
         return request_field_status::managed_by_sender;
     }
-    if (!is_valid_value(kind, value, role, state.framing_, source)) {
+    if (!valid_value(kind, value)) {
         return request_field_status::invalid;
     }
     // Invalid date conditions, including repeated field lines, are ignored
@@ -146,14 +132,14 @@ request_field_status validate_request_field(http_field_kind kind, std::string_vi
     // A repeated User-Agent violates only the sender rule of RFC 9110 section
     // 5.3 and controls no framing, routing or access, so recipients keep its
     // lines. Senders still cannot generate these singleton fields more than once.
-    if (role == http_field_list_role::recipient && (kind == http_field_kind::if_modified_since || kind == http_field_kind::if_unmodified_since || kind == http_field_kind::user_agent)) {
+    if (role_ == http_field_list_role::recipient && (kind == http_field_kind::if_modified_since || kind == http_field_kind::if_unmodified_since || kind == http_field_kind::user_agent)) {
         return request_field_status::ok;
     }
     if (const auto bit = once_only_bit(kind); bit != 0) {
-        if ((state.seen_ & bit) != 0) {
+        if ((seen_ & bit) != 0) {
             return request_field_status::invalid;
         }
-        state.seen_ |= bit;
+        seen_ |= bit;
     }
     return request_field_status::ok;
 }
@@ -173,8 +159,8 @@ bool is_valid_http_request_application_field(std::string_view name, std::string_
     }
     // TE 是唯一按 HTTP 版本区分的请求字段语义，已由托管字段边界排除。
     // 每次只检查一个字段；重复检测由调用方持有的字段集合负责。
-    detail::request_field_state state(detail::request_field_framing::http1);
-    return detail::validate_request_field(field.kind_, value, http_field_list_role::sender, state) == detail::request_field_status::ok;
+    detail::request_field_state state(detail::request_field_framing::http1, http_field_list_role::sender);
+    return state.validate(field.kind_, value) == detail::request_field_status::ok;
 }
 
 void http_request_expectations::update(std::string_view value) noexcept {

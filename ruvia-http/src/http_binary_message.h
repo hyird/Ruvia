@@ -325,8 +325,7 @@ struct http_stream_request_head_access final {
 };
 
 // Shared incremental decoder/validator for inbound HTTP/2 and HTTP/3 request heads.
-// Writes field bytes directly into http_stream_request_head_event's single contiguous
-// arena as fields arrive and validates syntax/semantics per field before buffering.
+// Validate each field before appending to the event's owned buffer.
 class binary_request_head_decoder final {
 public:
     struct completion_options final {
@@ -356,7 +355,7 @@ private:
     [[nodiscard]] bool append_cookie(std::string_view value);
 
     http_stream_request_head_event event_;
-    request_field_state request_fields_{request_field_framing::binary};
+    request_field_state request_fields_{request_field_framing::binary, http_field_list_role::recipient};
     http_content_length_state content_length_;
     std::string cookie_suffix_;
     bool authority_is_host_{false};

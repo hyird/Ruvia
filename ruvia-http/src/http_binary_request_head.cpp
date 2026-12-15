@@ -1,9 +1,10 @@
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -31,14 +32,28 @@
 #include "websocket_negotiation.h"
 
 namespace ruvia {
+namespace {
+
+// Private in-memory records, never sent on the wire. A field name is
+// nonempty, so zero can introduce two full-width, unaligned lengths.
+constexpr std::size_t short_record = 3;
+constexpr std::size_t wide_record = 2 + 2 * sizeof(std::uint32_t);
+static_assert(max_http_header_fields * wide_record <= UINT16_MAX);
+constexpr auto max_text_bytes = (std::min)(std::size_t{UINT32_MAX}, SIZE_MAX - max_http_header_fields * wide_record);
+
+[[nodiscard]] constexpr std::size_t field_record_size(std::size_t name, std::size_t value) noexcept {
+    return name <= UINT8_MAX && value <= UINT8_MAX ? short_record : wide_record;
+}
+
+}  // namespace
 
 http_stream_request_head_event::http_stream_request_head_event(http_stream_request_head_event&& other) noexcept :
-    storage_(std::move(other.storage_)),
-    headers_(std::move(other.headers_)),
-    pseudo_header_order_(other.pseudo_header_order_),
-    pseudo_header_count_(std::exchange(other.pseudo_header_count_, std::uint8_t{0})),
+    overflow_(std::move(other.overflow_)),
+    capacity_(std::exchange(other.capacity_, other.local_.size())),
+    text_size_(std::exchange(other.text_size_, 0)),
+    directory_size_(std::exchange(other.directory_size_, 0)),
+    header_count_(std::exchange(other.header_count_, 0)),
     stream_id_(std::exchange(other.stream_id_, http_stream_id{0})),
-    protocol_version_(other.protocol_version_),
     method_(std::exchange(other.method_, text_slice{})),
     scheme_(std::exchange(other.scheme_, text_slice{})),
     authority_(std::exchange(other.authority_, text_slice{})),
@@ -46,25 +61,80 @@ http_stream_request_head_event::http_stream_request_head_event(http_stream_reque
     path_(std::exchange(other.path_, text_slice{})),
     protocol_(std::exchange(other.protocol_, text_slice{})),
     cookie_(std::exchange(other.cookie_, text_slice{})),
+    pseudo_header_order_(other.pseudo_header_order_),
+    pseudo_header_count_(std::exchange(other.pseudo_header_count_, std::uint8_t{0})),
+    protocol_version_(other.protocol_version_),
     snapshot_(std::exchange(other.snapshot_, http_stream_request_snapshot{})),
     expectations_(std::exchange(other.expectations_, http_request_expectations{})),
     has_authority_(std::exchange(other.has_authority_, false)),
     has_host_(std::exchange(other.has_host_, false)),
     known_method_(std::exchange(other.known_method_, http_known_method::unknown)),
     synthesize_host_(std::exchange(other.synthesize_host_, false)),
-    early_data_(std::exchange(other.early_data_, false)) {}
+    early_data_(std::exchange(other.early_data_, false)) {
+    if (!overflow_) {
+        std::memcpy(local_.data(), other.local_.data(), local_.size());
+    }
+}
 
-// Both producers bound the entire text arena before narrowing lengths.
+void http_stream_request_head_event::grow(std::size_t capacity) {
+    auto next = std::make_unique_for_overwrite<char[]>(capacity);
+    const auto* current = bytes();
+    std::memcpy(next.get(), current, text_size_);
+    if (directory_size_ != 0) {
+        std::memcpy(next.get() + capacity - directory_size_, current + capacity_ - directory_size_, directory_size_);
+    }
+    overflow_.swap(next);
+    capacity_ = capacity;
+}
+
+void http_stream_request_head_event::reserve_append(std::size_t additional) {
+    const auto required = text_size_ + additional + directory_size_;
+    if (required > capacity_) {
+        // A large first field should not force a second copy as soon as
+        // one more small field arrives.
+        constexpr std::size_t headroom = 128;
+        grow((std::max)(saturating_add(required, headroom), saturating_add(capacity_, capacity_)));
+    }
+}
+
+http_stream_request_head_event::text_slice http_stream_request_head_event::append_text(std::string_view text) {
+    reserve_append(text.size());
+    const text_slice result{text_size_, static_cast<std::uint32_t>(text.size())};
+    if (!text.empty()) {
+        std::memcpy(bytes() + text_size_, text.data(), text.size());
+        text_size_ += result.size_;
+    }
+    return result;
+}
+
+// Both producers bound the text before narrowing. Keep classification next
+// to the lengths so materialization never has to look up a name again.
 void http_stream_request_head_event::append_header(std::string_view name, std::string_view value, detail::http_field_kind kind) {
-    const auto name_size = static_cast<std::uint32_t>(name.size());
-    const auto value_size = static_cast<std::uint32_t>(value.size());
-    headers_.push_back({name_size, value_size, kind});
-    storage_.append(name);
+    const auto width = field_record_size(name.size(), value.size());
+    reserve_append(name.size() + value.size() + width);
+    auto* const storage = bytes();
+    auto* const record = storage + capacity_ - directory_size_;
+    record[-1] = static_cast<char>(kind);
+    if (width == short_record) {
+        record[-2] = static_cast<char>(name.size());
+        record[-3] = static_cast<char>(value.size());
+    } else {
+        record[-2] = 0;
+        const std::array lengths{static_cast<std::uint32_t>(name.size()), static_cast<std::uint32_t>(value.size())};
+        std::memcpy(record - wide_record, lengths.data(), wide_record - 2);
+    }
+    std::memcpy(storage + text_size_, name.data(), name.size());
+    const auto value_offset = text_size_ + name.size();
+    if (!value.empty()) {
+        std::memcpy(storage + value_offset, value.data(), value.size());
+    }
     if (kind == detail::http_field_kind::host) {
         has_host_ = true;
-        host_ = {static_cast<std::uint32_t>(storage_.size()), value_size};
+        host_ = {static_cast<std::uint32_t>(value_offset), static_cast<std::uint32_t>(value.size())};
     }
-    storage_.append(value);
+    text_size_ = static_cast<std::uint32_t>(value_offset + value.size());
+    directory_size_ += static_cast<std::uint16_t>(width);
+    ++header_count_;
 }
 
 std::size_t http_stream_request_head_event::regular_fields_offset() const noexcept {
@@ -72,13 +142,31 @@ std::size_t http_stream_request_head_event::regular_fields_offset() const noexce
     return method_.size_ + scheme_.size_ + authority_.size_ + path_.size_ + protocol_.size_;
 }
 
-http_header_view http_stream_request_head_event::read_header(const header_slice& header, std::size_t& offset) const noexcept {
-    if (offset == cookie_.offset_) {
-        offset += cookie_.size_;
+template <typename visitor_type>
+void http_stream_request_head_event::visit_headers(const visitor_type& visit) const {
+    const auto* const storage = bytes();
+    const auto* record = storage + capacity_;
+    auto offset = regular_fields_offset();
+    for (std::size_t i = 0; i < header_count_; ++i) {
+        const auto kind = static_cast<detail::http_field_kind>(record[-1]);
+        std::size_t name_size = static_cast<unsigned char>(record[-2]);
+        std::size_t value_size = static_cast<unsigned char>(record[-3]);
+        if (name_size == 0) {
+            record -= wide_record;
+            std::array<std::uint32_t, 2> lengths;
+            std::memcpy(lengths.data(), record, wide_record - 2);
+            name_size = lengths[0];
+            value_size = lengths[1];
+        } else {
+            record -= short_record;
+        }
+        if (offset == cookie_.offset_) {
+            offset += cookie_.size_;
+        }
+        const auto* name = storage + offset;
+        visit(http_header_view{std::string_view(name, name_size), std::string_view(name + name_size, value_size)}, kind);
+        offset += name_size + value_size;
     }
-    const auto* name = storage_.data() + offset;
-    offset += header.name_size_ + header.value_size_;
-    return {std::string_view(name, header.name_size_), std::string_view(name + header.name_size_, header.value_size_)};
 }
 
 http_stream_request_view http_stream_request_head_event::request_view() const& noexcept {
@@ -118,11 +206,10 @@ http_request http_stream_request_head_event::build_request(borrowed_text body) c
     }
     http_request_access::set_body(request, as_bytes(body.view()));
 
-    http_request_access::header_writer writer(request, headers_.size() + static_cast<std::size_t>(synthesize_host_) + static_cast<std::size_t>(cookie_.size_ != 0));
-    auto offset = regular_fields_offset();
-    for (const auto& header : headers_) {
-        writer.append(read_header(header, offset), header.kind_);
-    }
+    http_request_access::header_writer writer(request, header_count_ + static_cast<std::size_t>(synthesize_host_) + static_cast<std::size_t>(cookie_.size_ != 0));
+    visit_headers([&writer](http_header_view field, http_field_kind kind) noexcept {
+        writer.append(field, kind);
+    });
     if (synthesize_host_) {
         writer.append(http_header_view{"host", slice(authority_)}, http_field_kind::host);
     }
@@ -219,7 +306,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     if (protocol_ == "websocket") {
         websocket.emplace(http_field_list_role::sender);
     }
-    request_field_state fields{request_field_framing::binary};
+    request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source};
     std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
     bool has_cookie = false;
     const auto accept = [&](std::string_view name, std::string_view value) noexcept {
@@ -232,7 +319,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         }
         const auto kind = field.kind_;
         // CONNECT has no request trailers, but TE describes the response.
-        if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || validate_request_field(kind, value, http_field_list_role::sender, fields, source) != request_field_status::ok) {
+        if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
             return false;
         }
         if (kind == http_field_kind::host && authority_ && !authority_matches_host(*authority_, value, http_uri_scheme_default_port(scheme))) {
@@ -281,43 +368,37 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
     event.snapshot_.initial_end_stream_ = true;
 
     std::size_t total_bytes = request.method_.size() + request.scheme_.size() + authority.size() + request.target_.size();
-    std::size_t regular_count = 0;
     // Every wire field was charged 32 bytes in addition to its name and
-    // value, so the joined Cookie and all offsets fit the validated budget.
+    // value, so the directory and joined Cookie fit the validated budget.
     std::size_t cookie_bytes = 0;
+    std::size_t index = 0;
     for (const auto& header : request.headers_) {
-        if (!http_ascii_equals_ignore_case(header.name(), "cookie")) {
-            total_bytes += header.name().size() + header.value().size();
-            ++regular_count;
+        if (plan.names_.at(index++, header.name()).kind_ != http_field_kind::cookie) {
+            total_bytes += field_record_size(header.name().size(), header.value().size()) + header.name().size() + header.value().size();
         } else if (!header.value().empty()) {
             cookie_bytes += header.value().size() + (cookie_bytes == 0 ? 0U : 2U);
         }
     }
-    event.storage_.reserve(total_bytes + cookie_bytes);
-    const auto append_slice = [&event](std::string_view text) noexcept {
-        const auto offset = static_cast<std::uint32_t>(event.storage_.size());
-        event.storage_.append(text);
-        return http_stream_request_head_event::text_slice{offset, static_cast<std::uint32_t>(text.size())};
-    };
-
-    event.method_ = append_slice(request.method_);
-    event.scheme_ = append_slice(request.scheme_);
-    event.authority_ = append_slice(authority);
-    event.path_ = append_slice(request.target_);
+    if (total_bytes + cookie_bytes > event.capacity_) {
+        event.grow(total_bytes + cookie_bytes);
+    }
+    event.method_ = event.append_text(request.method_);
+    event.scheme_ = event.append_text(request.scheme_);
+    event.authority_ = event.append_text(authority);
+    event.path_ = event.append_text(request.target_);
     event.known_method_ = plan.method_;
     event.has_authority_ = true;
 
-    event.cookie_.offset_ = static_cast<std::uint32_t>(event.storage_.size());
-    event.storage_.resize(event.storage_.size() + cookie_bytes);
-    event.headers_.reserve(regular_count);
-    std::size_t index = 0;
+    event.cookie_.offset_ = event.text_size_;
+    event.text_size_ += static_cast<std::uint32_t>(cookie_bytes);
+    index = 0;
     for (const auto& header : request.headers_) {
         const auto& field = plan.names_.at(index++, header.name());
         const auto kind = field.kind_;
         if (kind == http_field_kind::cookie) {
             const auto value = header.value();
             if (!value.empty()) {
-                auto* cookie = event.storage_.data() + event.cookie_.offset_;
+                auto* cookie = event.bytes() + event.cookie_.offset_;
                 auto& used = event.cookie_.size_;
                 if (used != 0) {
                     cookie[used++] = ';';
@@ -329,9 +410,9 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
             continue;
         }
         if (field.name_.empty()) {
-            const auto name_offset = event.storage_.size();
+            const auto name_offset = event.text_size_;
             event.append_header(header.name(), header.value(), kind);
-            http_ascii_lowercase_in_place(event.storage_.data() + name_offset, header.name().size());
+            http_ascii_lowercase_in_place(event.bytes() + name_offset, header.name().size());
         } else {
             event.append_header(field.name_, header.value(), kind);
         }
@@ -347,14 +428,10 @@ binary_request_head_decoder::binary_request_head_decoder(http_stream_id stream_i
 }
 
 bool binary_request_head_decoder::append_storage_text(std::string_view text, http_stream_request_head_event::text_slice& slice) {
-    constexpr auto max_u32 = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
-    if (text.size() > max_u32 - event_.storage_.size()) {
+    if (text.size() > max_text_bytes - event_.text_size_) {
         return false;
     }
-    reserve_geometric(event_.storage_, event_.storage_.size() + text.size());
-    const auto offset = static_cast<std::uint32_t>(event_.storage_.size());
-    event_.storage_.append(text);
-    slice = {.offset_ = offset, .size_ = static_cast<std::uint32_t>(text.size())};
+    slice = event_.append_text(text);
     return true;
 }
 
@@ -374,17 +451,21 @@ bool binary_request_head_decoder::append_cookie(std::string_view value) {
     if (used > max_http_header_bytes - separator.size() || value.size() > max_http_header_bytes - separator.size() - used) {
         return false;
     }
-    const bool contiguous = cookie.offset_ + cookie.size_ == event_.storage_.size();
-    auto& destination = contiguous ? event_.storage_ : cookie_suffix_;
     const auto added = separator.size() + value.size();
-    if (contiguous && added > (std::numeric_limits<std::uint32_t>::max)() - destination.size()) {
-        return false;
-    }
-    reserve_geometric(destination, destination.size() + added);
-    destination.append(separator);
-    destination.append(value);
-    if (contiguous) {
+    if (cookie.offset_ + cookie.size_ == event_.text_size_) {
+        if (added > max_text_bytes - event_.text_size_) {
+            return false;
+        }
+        event_.reserve_append(added);
+        auto* out = event_.bytes() + event_.text_size_;
+        std::memcpy(out, separator.data(), separator.size());
+        std::memcpy(out + separator.size(), value.data(), value.size());
+        event_.text_size_ += static_cast<std::uint32_t>(added);
         cookie.size_ += static_cast<std::uint32_t>(added);
+    } else {
+        reserve_geometric(cookie_suffix_, cookie_suffix_.size() + added);
+        cookie_suffix_.append(separator);
+        cookie_suffix_.append(value);
     }
     return true;
 }
@@ -457,7 +538,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
     }
     regular_seen_ = true;
     const auto kind = field->kind_;
-    if (validate_request_field(kind, value, http_field_list_role::recipient, request_fields_) != request_field_status::ok) {
+    if (request_fields_.validate(kind, value) != request_field_status::ok) {
         return false;
     }
     switch (kind) {
@@ -483,20 +564,9 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             break;
     }
 
-    if (event_.headers_.size() >= max_http_header_fields) {
+    const auto remaining = max_text_bytes - event_.text_size_;
+    if (event_.header_count_ >= max_http_header_fields || name.size() > remaining || value.size() > remaining - name.size()) {
         return false;
-    }
-    constexpr auto max_u32 = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
-    if (name.size() > max_u32 - event_.storage_.size() || value.size() > max_u32 - event_.storage_.size() - name.size()) {
-        return false;
-    }
-    if (event_.headers_.empty()) {
-        event_.headers_.reserve(16);
-    }
-    const auto required = event_.storage_.size() + name.size() + value.size();
-    if (required > event_.storage_.capacity()) {
-        constexpr std::size_t initial_field_bytes = 128;
-        reserve_geometric(event_.storage_, (std::max)(initial_field_bytes, required));
     }
     event_.append_header(name, value, kind);
     return true;
@@ -539,17 +609,21 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         return false;
     }
     event_.synthesize_host_ = !event_.has_host_ && authority_is_host_;
-    if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(event_.cookie_.size_ != 0) > max_http_header_fields) {
+    if (event_.header_count_ + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(event_.cookie_.size_ != 0) > max_http_header_fields) {
         return false;
     }
 
     if (!cookie_suffix_.empty()) {
-        if (cookie_suffix_.size() > (std::numeric_limits<std::uint32_t>::max)() - event_.storage_.size()) {
+        if (cookie_suffix_.size() > max_text_bytes - event_.text_size_) {
             return false;
         }
         const auto insert_at = event_.cookie_.offset_ + event_.cookie_.size_;
         const auto shift = static_cast<std::uint32_t>(cookie_suffix_.size());
-        event_.storage_.insert(insert_at, cookie_suffix_);
+        event_.reserve_append(shift);
+        auto* out = event_.bytes() + insert_at;
+        std::memmove(out + shift, out, event_.text_size_ - insert_at);
+        std::memcpy(out, cookie_suffix_.data(), shift);
+        event_.text_size_ += shift;
         event_.cookie_.size_ += shift;
         // Only Host has an absolute slice in the regular field region.
         if (event_.host_.offset_ >= insert_at) {
@@ -572,14 +646,12 @@ bool binary_request_head_decoder::finalize(completion_options options) {
 
 http_field_block binary_request_head_decoder::extract_push_headers() const {
     const auto cookie_value = event_.slice(event_.cookie_);
-    auto offset = event_.regular_fields_offset();
-    const auto total_bytes = event_.storage_.size() - offset + (cookie_value.empty() ? 0 : std::string_view("cookie").size());
+    const auto total_bytes = event_.text_size_ - event_.regular_fields_offset() + (cookie_value.empty() ? 0 : std::string_view("cookie").size());
     http_field_block block;
-    block.reserve(event_.headers_.size() + static_cast<std::size_t>(!cookie_value.empty()), total_bytes);
-    for (const auto& header : event_.headers_) {
-        const auto field = event_.read_header(header, offset);
+    block.reserve(event_.header_count_ + static_cast<std::size_t>(!cookie_value.empty()), total_bytes);
+    event_.visit_headers([&block](http_header_view field, http_field_kind) {
         http_field_block_access::append_reserved(block, field.name(), field.value());
-    }
+    });
     if (!cookie_value.empty()) {
         http_field_block_access::append_reserved(block, "cookie", cookie_value);
     }

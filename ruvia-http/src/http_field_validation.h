@@ -202,31 +202,39 @@ enum class request_field_status : std::uint8_t {
     managed_by_sender,
 };
 
-// Per field section: which once-only fields were seen, plus the framing whose
-// TE rules apply. One instance spans exactly one request header section.
+// One policy and one set of singleton bits per request header section.
+// Writers check the source before starting the section, even for zero fields.
 class request_field_state final {
 public:
-    explicit request_field_state(request_field_framing framing) noexcept :
-        framing_(framing) {}
+    explicit request_field_state(request_field_framing framing, http_field_list_role role, http_request_field_source source = http_request_field_source::generated) noexcept :
+        framing_(framing),
+        role_(role),
+        application_role_(source == http_request_field_source::forwarded ? http_field_list_role::recipient : role) {}
+
+    // RFC 9110 §§2.2, 5.6.1: forwarding reuses received value grammar,
+    // not recipient rules for protocol ownership or repeated fields.
+    [[nodiscard]] http_field_list_role application_role() const noexcept {
+        return application_role_;
+    }
+
+    // Callers check wire syntax and connection-specific rules. A field with
+    // no request identity needs neither a value parser nor a singleton bit.
+    [[nodiscard]] request_field_status validate(http_field_kind kind, std::string_view value) noexcept {
+        return kind == http_field_kind::other ? request_field_status::ok : validate_known(kind, value);
+    }
 
     // True once a field that may occur only once (Host and every
     // singleton_request_header_bit() kind) has been validated.
     [[nodiscard]] bool seen(http_field_kind kind) const noexcept;
 
 private:
-    friend request_field_status validate_request_field(http_field_kind kind, std::string_view value, http_field_list_role role, request_field_state& state, http_request_field_source source) noexcept;
+    [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
+    [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
     std::uint32_t seen_{0};
     request_field_framing framing_;
+    http_field_list_role role_;
+    http_field_list_role application_role_;
 };
-
-// The authoritative semantic check for one request field, shared by the
-// HTTP/1 and HTTP/2 request writers (role sender) and request
-// recipients (role recipient). Callers classify the name once with
-// classify_http_field_name() and keep version-specific concerns themselves:
-// framing state (Content-Length values on receipt, Transfer-Encoding,
-// Connection, Upgrade), Host/:authority agreement, cookie joining, and parsing
-// accepted Expect members.
-[[nodiscard]] request_field_status validate_request_field(http_field_kind kind, std::string_view value, http_field_list_role role, request_field_state& state, http_request_field_source source = http_request_field_source::generated) noexcept;
 
 }  // namespace ruvia::detail

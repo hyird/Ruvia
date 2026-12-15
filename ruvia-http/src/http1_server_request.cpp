@@ -39,7 +39,7 @@ struct parsed_request_line final {
 struct parsed_request_header_block final {
     http_connection_options connection_options_;
     http_content_length_state content_length_;
-    request_field_state fields_{request_field_framing::http1};
+    request_field_state fields_{request_field_framing::http1, http_field_list_role::recipient};
     http_transfer_encoding_state transfer_encoding_;
     http_request_expectations expectations_;
 };
@@ -354,17 +354,18 @@ namespace {
     // fields such as Range or If-Range make the request invalid instead of
     // resolving to one of their lines.
     http_field_section_budget budget;
-    detail::request_field_state fields(binary_framing ? detail::request_field_framing::binary : detail::request_field_framing::http1);
+    detail::request_field_state fields(binary_framing ? detail::request_field_framing::binary : detail::request_field_framing::http1, http_field_list_role::recipient);
     http_request_access::header_writer writer(request, (std::min)(headers.size(), max_http_header_fields));
     for (const auto& header : headers) {
-        if (!is_valid_http_header_name(header.name()) || !is_valid_http_header_value(header.value())) {
+        const auto& field = detail::classify_http_field_name(header.name());
+        if (!field.valid_name(header.name()) || !is_valid_http_header_value(header.value())) {
             return tl::unexpected(http_parse_error::invalid_header);
         }
         if (!budget.add_field(header.name(), header.value())) {
             return tl::unexpected(http_parse_error::header_too_large);
         }
-        const auto kind = detail::classify_http_field_name(header.name()).kind_;
-        if (detail::validate_request_field(kind, header.value(), http_field_list_role::recipient, fields) != detail::request_field_status::ok) {
+        const auto kind = field.kind_;
+        if (fields.validate(kind, header.value()) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
         if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, header.value(), detail::http_uri_scheme_default_port(target_view.scheme_))) {
@@ -457,7 +458,7 @@ tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::stri
 // parsed into typed state on the block. Finding the bytes is the loop's job
 // below; every rule about what they mean is here.
 [[nodiscard]] std::optional<http_parse_error> apply_request_header(http_field_kind kind, std::string_view value, http_protocol_version version, parsed_request_header_block& block) {
-    if (validate_request_field(kind, value, http_field_list_role::recipient, block.fields_) != request_field_status::ok) {
+    if (block.fields_.validate(kind, value) != request_field_status::ok) {
         return kind == http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header;
     }
     switch (kind) {
