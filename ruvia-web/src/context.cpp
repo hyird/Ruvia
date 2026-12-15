@@ -26,7 +26,6 @@
 #include <asio/error.hpp>
 
 #include "connection_lifecycle.h"
-#include "content_decode_pipeline.h"
 #include "context_access.h"
 #include "http_content_decode.h"
 #include "http_field_snapshot.h"
@@ -50,7 +49,6 @@
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
-#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_representation.h"
@@ -1742,21 +1740,31 @@ class decoded_request_body_pipeline final {
 public:
     decoded_request_body_pipeline(const context_services& services, std::span<const http_content_coding> codings) :
         codec_memory_(services.inbound_buffers()),
-        edge_reservation_(services.inbound_buffers()),
-        output_reservation_(services.inbound_buffers()),
-        decoder_(codings, {.max_decoded_bytes_ = services.max_decoded_request_body_bytes(), .memory_ = codec_memory_.get()}) {
-        auto bytes = std::clamp(services.max_decoded_request_body_bytes(), std::size_t{1}, content_decode_pipeline::chunk_bytes);
+        windows_(services.inbound_buffers()),
+        decoder_(codings, {.max_decoded_bytes_ = services.max_decoded_request_body_bytes(), .memory_ = codec_memory_.get()}, windows_),
+        window_limit_(std::clamp(services.max_decoded_request_body_bytes(), std::size_t{1}, streamed_content_decoder::chunk_bytes)) {
         if (auto* account = services.inbound_buffers()) {
-            bytes = (std::min)(bytes, (std::max)(std::size_t{256}, account->available()));
+            window_limit_ = (std::min)(window_limit_, (std::max)(std::size_t{256}, account->available()));
         }
-        inbound_reserve(output_, output_reservation_, bytes);
+    }
+
+    // Scratch never crosses a suspension. A small first chunk need not pin
+    // a full output window until the next body read.
+    [[nodiscard]] http_content_decode_result decode() {
+        std::array<char, streamed_content_decoder::chunk_bytes> scratch;
+        const auto target = output_.prepare(std::span(scratch).first(window_limit_));
+        const auto step = decoder_.decode(pending_, target, window_limit_);
+        if (const auto* chunk = step.get_if<decode_output>()) {
+            return {step.consumed_bytes(), decode_output(output_.retain(chunk->text(), window_limit_, decoder_))};
+        }
+        return step;
     }
 
     request_codec_memory codec_memory_;
-    inbound_buffer_reservation edge_reservation_;
-    inbound_buffer_reservation output_reservation_;
-    content_decode_pipeline decoder_;
-    http_io_buffer output_;
+    inbound_buffer_reservation windows_;
+    streamed_content_decoder decoder_;
+    std::size_t window_limit_;
+    streamed_content_decoder::window output_;
     // Borrows the request or raw_encoded_ between reads, never a live I/O buffer.
     std::string_view pending_;
 };
@@ -1880,8 +1888,7 @@ task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::rea
         }
 
         auto& pending = pipeline_->pending_;
-        const auto scratch = pipeline_->output_.prepare_spare();
-        const auto step = pipeline_->decoder_.decode(pending, scratch, scratch.size(), pipeline_->edge_reservation_);
+        const auto step = pipeline_->decode();
         pending.remove_prefix(step.consumed_bytes());
         if (pending.empty()) {
             pending = {};

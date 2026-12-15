@@ -21,10 +21,10 @@
 
 #include <tl/expected.hpp>
 
-#include "content_decode_pipeline.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
+#include "http_content_decode.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
@@ -326,7 +326,7 @@ public:
     http_client_content_decoder(http_client_response_memory_domain& domain, std::span<const http_content_coding> codings, std::size_t max_decoded_bytes, std::size_t max_decompression_ratio) :
         output_reservation_(&domain),
         edge_reservation_(&domain),
-        pipeline_(std::in_place, codings, http_content_decode_options{.max_decoded_bytes_ = max_decoded_bytes}, max_decompression_ratio) {}
+        pipeline_(std::in_place, codings, http_content_decode_options{.max_decoded_bytes_ = max_decoded_bytes}, edge_reservation_, max_decompression_ratio) {}
 
     [[nodiscard]] bool finished() const noexcept {
         return !pipeline_;
@@ -342,7 +342,7 @@ public:
     std::string_view output() const&& = delete;
 
     void clear_output() noexcept {
-        output_.clear_retaining_small(content_decode_pipeline::chunk_bytes);
+        output_.clear_retaining_small(streamed_content_decoder::chunk_bytes);
         output_reservation_.shrink_to(output_.capacity());
     }
 
@@ -360,7 +360,7 @@ public:
     }
 
     [[nodiscard]] std::size_t pump(std::string_view wire, bool wire_eof, std::size_t stop_at) {
-        std::array<char, content_decode_pipeline::chunk_bytes> scratch;
+        std::array<char, streamed_content_decoder::chunk_bytes> scratch;
         const auto initial = wire.size();
         while (output_.size() < stop_at) {
             if (wire.empty() && !has_pending_work()) {
@@ -373,7 +373,7 @@ public:
             const bool direct = spare.size() >= scratch.size();
             const auto target = direct ? spare.first(scratch.size()) : std::span<char>(scratch);
             const auto room = (std::min)(stop_at - output_.size(), target.size());
-            const auto step = pipeline_->decode(wire, target, room, edge_reservation_);
+            const auto step = pipeline_->decode(wire, target, room);
             wire.remove_prefix(step.consumed_bytes());
             if (const auto* chunk = step.get_if<decode_output>()) {
                 if (direct) {
@@ -410,7 +410,7 @@ private:
     http_client_in_flight_reservation output_reservation_;
     http_client_in_flight_reservation edge_reservation_;
     http_io_buffer output_;
-    std::optional<content_decode_pipeline> pipeline_;
+    std::optional<streamed_content_decoder> pipeline_;
 };
 
 // Configures incremental Content-Encoding decoding at head arrival so
@@ -655,7 +655,7 @@ const std::error_category& http_client_category() noexcept {
 
 namespace {
 
-constexpr std::size_t response_body_read_chunk_bytes = detail::content_decode_pipeline::chunk_bytes;
+constexpr std::size_t response_body_read_chunk_bytes = detail::streamed_content_decoder::chunk_bytes;
 
 void check_response_operation_affinity(void* target) noexcept {
     const auto& state_value = *static_cast<const detail::http_client_response_state*>(target);

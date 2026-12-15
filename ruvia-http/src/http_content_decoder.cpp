@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -16,6 +18,7 @@
 #include "http_compression_codec.h"
 #include "http_content_decode.h"
 #include "http_field_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_content_codec.h"
 
 namespace ruvia {
@@ -28,6 +31,7 @@ struct native_decode_step final {
     std::size_t consumed_;
     std::size_t produced_;
     bool complete_;
+    bool drain_pending_;
     std::optional<http_content_decode_error> failure_;
 };
 
@@ -45,7 +49,7 @@ struct native_decode_step final {
         throw http_content_codec_error("zlib content decoding failed");
     }
     const auto failure = status == Z_DATA_ERROR || status == Z_NEED_DICT ? invalid_native_content : std::nullopt;
-    return {supplied - stream.avail_in, output_bytes - stream.avail_out, status == Z_STREAM_END, failure};
+    return {supplied - stream.avail_in, output_bytes - stream.avail_out, status == Z_STREAM_END, status == Z_OK && stream.avail_out == 0, failure};
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::brotli_decoder_stream& decoder, std::string_view input, std::span<char> output) {
@@ -61,7 +65,7 @@ struct native_decode_step final {
     if (decoder.native_budget_exceeded()) {
         failure = http_content_decode_error::decoded_size_exceeded;
     }
-    return {input.size() - available_input, output.size() - available_output, status == BROTLI_DECODER_RESULT_SUCCESS, failure};
+    return {input.size() - available_input, output.size() - available_output, status == BROTLI_DECODER_RESULT_SUCCESS, status == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT, failure};
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::zstd_decoder_stream& decoder, std::string_view input, std::span<char> output) {
@@ -74,16 +78,16 @@ struct native_decode_step final {
         throw http_content_codec_error(ZSTD_getErrorName(status));
     }
     const auto failure = invalid ? invalid_native_content : std::nullopt;
-    return {in.pos, out.pos, status == 0, failure};
+    return {in.pos, out.pos, status == 0, status != 0 && out.pos == out.size, failure};
 }
 
 }  // namespace
 
 namespace detail {
 
-http_content_decoder_stream::http_content_decoder_stream(http_content_coding coding, http_content_decode_options options) :
-    coding_(coding),
-    options_(options) {
+http_content_decoder_stream::http_content_decoder_stream(http_content_coding coding, const http_content_decode_options& options) :
+    options_(options),
+    coding_(coding) {
     initialize();
 }
 
@@ -155,7 +159,9 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
             // zstd starts the next concatenated frame automatically.
             boundary_ = false;
         }
-        if (!received_input_ && input.empty()) {
+        // Only a full native output window can leave bytes to drain without
+        // more input. Terminal errors and member boundaries take priority.
+        if (!drain_pending_ && consumed == input.size()) {
             return {consumed, decode_need_input{}};
         }
         char probe;
@@ -168,6 +174,7 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
         consumed += step.consumed_;
         received_input_ = received_input_ || step.consumed_ != 0;
         boundary_ = step.complete_;
+        drain_pending_ = step.drain_pending_;
         if (probing && step.produced_ != 0) {
             return fail(consumed, http_content_decode_error::decoded_size_exceeded);
         }
@@ -238,81 +245,124 @@ void http_content_decoder_stream::reset() {
     decoded_bytes_ = 0;
     received_input_ = false;
     boundary_ = false;
+    drain_pending_ = false;
     failure_ = http_content_decode_error::invalid_content;
     phase_ = codec_state::active;
 }
 
-http_decode_chain::http_decode_chain(std::span<const http_content_coding> codings, http_content_decode_options options, input_kind kind) :
-    first_(std::in_place, codings.back(), options),
-    edges_(codings.size() > 1 ? std::make_unique_for_overwrite<edge[]>(codings.size() - 1) : nullptr),
-    edge_count_(codings.size() - 1),
+template <decode_input source>
+http_decode_chain<source>::http_decode_chain(std::span<const http_content_coding> codings, http_content_decode_options options) :
     options_(options),
-    kind_(kind) {
+    first_(std::in_place, codings.back(), options_),
+    edges_(codings.size() > 1 ? std::make_unique_for_overwrite<edge[]>(codings.size() - 1) : nullptr),
+    edge_count_(static_cast<std::uint8_t>(codings.size() - 1)) {
     for (std::size_t i = 0; i < edge_count_; ++i) {
-        auto& edge_value = edges_[i];
-        edge_value.coding_ = codings[edge_count_ - i - 1];
-        if (kind_ == input_kind::incremental) {
-            edge_value.downstream_.emplace(edge_value.coding_, options_);
+        auto& next = edges_[i];
+        next.coding_ = codings[edge_count_ - i - 1];
+        if constexpr (source != decode_input::complete) {
+            next.downstream_.emplace(next.coding_, options_);
         }
     }
 }
 
-http_content_decode_result http_decode_chain::decode(std::string_view wire, std::span<char> output) {
+template <decode_input source>
+http_content_decode_result http_decode_chain<source>::decode(std::string_view wire, output_type output) {
     const auto initial = wire.size();
-    while (first_live_ <= edge_count_) {
+    while (source != decode_input::complete || first_live_ <= edge_count_) {
         auto* const previous = cursor_ == 0 ? nullptr : &edges_[cursor_ - 1];
         auto* const next = cursor_ == edge_count_ ? nullptr : &edges_[cursor_];
         auto& input = previous ? previous->pending_ : wire;
         auto& stage = previous ? previous->downstream_ : first_;
-        if (!stage) {
-            // A nonempty representation must supply a frame to every layer.
-            if (input.empty()) {
-                return {initial - wire.size(), http_content_decode_failure(http_content_decode_error::invalid_content)};
+        if constexpr (source == decode_input::complete) {
+            if (!stage) {
+                // A nonempty representation must supply a frame to every layer.
+                if (input.empty()) {
+                    return {initial - wire.size(), http_content_decode_failure(http_content_decode_error::invalid_content)};
+                }
+                stage.emplace(previous->coding_, options_);
             }
-            stage.emplace(previous->coding_, options_);
         }
-        const auto step = stage->decode(input, next ? std::span<char>(next->scratch_) : output);
+
+        std::span<char> target;
+        if constexpr (source == decode_input::streamed) {
+            target = next ? next->window_.prepare(output.scratch_) : output.scratch_.first(output.limit_);
+        } else {
+            target = next ? std::span<char>(next->window_) : output;
+        }
+        const http_content_decode_result step = stage->decode(input, target);
         input.remove_prefix(step.consumed_bytes());
         const auto consumed = initial - wire.size();
         const auto* chunk = step.get_if<decode_output>();
-        if (step.holds<http_content_decode_failure>() || (kind_ == input_kind::complete && stage->state() == codec_state::failed)) {
-            // A native call can deliver bytes and an error together. Only an
-            // incremental consumer may observe that prefix before the failure.
+        if (step.holds<http_content_decode_failure>() || (source == decode_input::complete && stage->state() == codec_state::failed)) {
+            // Only an incremental consumer may observe valid output delivered
+            // alongside a native data error, before the typed failure.
             return {consumed, http_content_decode_failure(stage->failure_)};
         }
         if (!chunk && !input.empty()) {
-            // An already finished inner decoder cannot accept a later suffix.
             return {consumed, http_content_decode_failure(http_content_decode_error::invalid_content)};
         }
-
-        // At a known EOF, a frame boundary commits even when the last call
-        // produced output. Its bytes live in the edge, not the native stream.
-        if (kind_ == input_kind::complete && cursor_ == first_live_ && input.empty() && (!chunk || stage->boundary_)) {
-            const auto end = stage->finish_input(empty_coded_input::reject);
-            if (end.holds<http_content_decode_failure>()) {
-                return end.with_consumed_bytes(consumed);
+        if constexpr (source == decode_input::complete) {
+            // At known EOF the last chunk lives in the edge, not the codec.
+            if (cursor_ == first_live_ && input.empty() && (!chunk || stage->boundary_)) {
+                const http_content_decode_result end = stage->finish_input(empty_coded_input::reject);
+                if (end.holds<http_content_decode_failure>()) {
+                    return end.with_consumed_bytes(consumed);
+                }
+                stage.reset();
+                ++first_live_;
             }
-            stage.reset();
-            ++first_live_;
+        } else if constexpr (source == decode_input::streamed) {
+            auto& stream = output.stream_;
+            if (stream.max_ratio_ != 0) {
+                if (!previous) {
+                    stream.wire_bytes_ = saturating_add(stream.wire_bytes_, step.consumed_bytes());
+                }
+                if (chunk && stream.exceeds_ratio(stage->decoded_bytes_)) {
+                    stream.ratio_exceeded_ = true;
+                    return {consumed, http_content_decode_failure(http_content_decode_error::decoded_size_exceeded)};
+                }
+            }
         }
+
         if (chunk) {
             if (!next) {
+                if constexpr (source == decode_input::streamed) {
+                    // Resume at the deepest stage with unread bytes, buffered
+                    // output or a deferred error, not at an exhausted decoder.
+                    while (cursor_ != 0) {
+                        const auto& incoming = edges_[cursor_ - 1];
+                        if (!incoming.pending_.empty() || incoming.downstream_->needs_drain()) {
+                            break;
+                        }
+                        --cursor_;
+                    }
+                    output.stream_.draining_ = cursor_ != 0 || first_->needs_drain();
+                }
                 return {consumed, *chunk};
             }
-            next->pending_ = chunk->text();
+            if constexpr (source == decode_input::streamed) {
+                next->pending_ = next->window_.retain(chunk->text(), output.scratch_.size(), output.stream_);
+            } else {
+                next->pending_ = chunk->text();
+            }
             ++cursor_;
-        } else if (cursor_ < first_live_) {
-            // Propagate EOF even through a layer that produced no last chunk.
+        } else if (source == decode_input::complete && cursor_ < first_live_) {
+            // Propagate EOF through a layer that produced no last chunk.
             ++cursor_;
         } else if (cursor_ != 0) {
             --cursor_;
         } else {
-            // All edges are drained. Only a self-terminating outer stream can
-            // finish a transfer before the caller commits the framing EOF.
-            if (step.holds<decode_complete>()) {
-                for (std::size_t i = 0; i < edge_count_; ++i) {
-                    if (edges_[i].downstream_->state() != codec_state::finished) {
-                        return {consumed, decode_need_input{}};
+            if constexpr (source == decode_input::streamed) {
+                // A self-terminating coding may still be followed by invalid
+                // bytes. Only the transport can commit the representation EOF.
+                output.stream_.draining_ = false;
+                return {consumed, decode_need_input{}};
+            } else if constexpr (source == decode_input::transfer) {
+                if (step.holds<decode_complete>()) {
+                    for (std::size_t i = 0; i < edge_count_; ++i) {
+                        if (edges_[i].downstream_->state() != codec_state::finished) {
+                            return {consumed, decode_need_input{}};
+                        }
                     }
                 }
             }
@@ -322,16 +372,22 @@ http_content_decode_result http_decode_chain::decode(std::string_view wire, std:
     return {initial - wire.size(), decode_complete{}};
 }
 
-http_content_decode_result http_decode_chain::finish_input() noexcept {
-    for (std::size_t i = 0; i < edge_count_; ++i) {
-        if (!edges_[i].pending_.empty()) {
-            return {0, decode_need_input{}};
+template <decode_input source>
+http_content_decode_result http_decode_chain<source>::finish_input() noexcept
+    requires(source != decode_input::complete)
+{
+    if constexpr (source == decode_input::transfer) {
+        // Only the public transfer decoder can receive EOF before draining.
+        for (std::size_t i = 0; i < edge_count_; ++i) {
+            if (!edges_[i].pending_.empty()) {
+                return {0, decode_need_input{}};
+            }
         }
     }
-    const auto empty_input = first_->received_input() ? empty_coded_input::reject : empty_coded_input::allow;
+    const auto empty_input = first_->received_input_ ? empty_coded_input::reject : empty_coded_input::allow;
     for (std::size_t i = 0; i <= edge_count_; ++i) {
         auto& stage = i == 0 ? first_ : edges_[i - 1].downstream_;
-        const auto end = stage->finish_input(empty_input);
+        const http_content_decode_result end = stage->finish_input(empty_input);
         if (end.holds<http_content_decode_failure>()) {
             return end;
         }
@@ -339,18 +395,90 @@ http_content_decode_result http_decode_chain::finish_input() noexcept {
     return {0, decode_complete{}};
 }
 
-void http_decode_chain::reset() {
+template <decode_input source>
+void http_decode_chain<source>::reset()
+    requires(source == decode_input::transfer)
+{
     first_->reset();
     for (std::size_t i = 0; i < edge_count_; ++i) {
-        auto& edge_value = edges_[i];
-        edge_value.pending_ = {};
-        edge_value.downstream_->reset();
+        auto& next = edges_[i];
+        next.pending_ = {};
+        next.downstream_->reset();
     }
     cursor_ = 0;
 }
 
+template class http_decode_chain<decode_input::transfer>;
+
+streamed_content_decoder::streamed_content_decoder(std::span<const http_content_coding> codings, http_content_decode_options options, std::size_t max_ratio, void* context, resize_function resize) :
+    options_(options),
+    max_ratio_(max_ratio),
+    reservation_(context),
+    resize_(resize),
+    count_(static_cast<std::uint8_t>(codings.size())) {
+    // With a shared budget, charge native state before the caller sizes
+    // its output window against the remaining allowance.
+    if (options.memory_ != nullptr) {
+        chain_ = std::make_unique<http_decode_chain<decode_input::streamed>>(codings, options);
+    } else {
+        std::ranges::copy(codings, codings_.begin());
+    }
+}
+
+streamed_content_decoder::~streamed_content_decoder() = default;
+
+std::span<char> streamed_content_decoder::window::prepare(std::span<char> scratch) const noexcept {
+    return capacity_ >= scratch.size() ? std::span<char>(bytes_.get(), scratch.size()) : scratch;
+}
+
+std::string_view streamed_content_decoder::window::retain(std::string_view chunk, std::size_t limit, streamed_content_decoder& stream) {
+    if (chunk.data() == bytes_.get()) {
+        return chunk;
+    }
+    if (capacity_ < chunk.size()) {
+        // No unread bytes survive a refill. Release the old window before
+        // reserving its replacement, even on tight budgets.
+        const auto capacity = (std::min)(std::bit_ceil(chunk.size()), limit);
+        const auto total = stream.retained_bytes_ - capacity_ + capacity;
+        bytes_.reset();
+        capacity_ = 0;
+        stream.resize_(stream.reservation_, total);
+        bytes_ = std::make_unique_for_overwrite<char[]>(capacity);
+        capacity_ = capacity;
+        stream.retained_bytes_ = total;
+    }
+    std::memcpy(bytes_.get(), chunk.data(), chunk.size());
+    return {bytes_.get(), chunk.size()};
+}
+
+bool streamed_content_decoder::exceeds_ratio(std::size_t decoded) const noexcept {
+    constexpr std::size_t grace_bytes = 1024 * 1024;
+    if (decoded <= grace_bytes) {
+        return false;
+    }
+    const auto denominator = (std::max)(std::size_t{1}, wire_bytes_);
+    return denominator <= (std::numeric_limits<std::size_t>::max)() / max_ratio_ && decoded > denominator * max_ratio_;
+}
+
+http_content_decode_result streamed_content_decoder::decode(std::string_view wire, std::span<char> scratch, std::size_t output_limit) {
+    if (!chain_) {
+        chain_ = std::make_unique<http_decode_chain<decode_input::streamed>>(std::span(codings_).first(count_), options_);
+    }
+    return chain_->decode(wire, {scratch, output_limit, *this});
+}
+
+std::optional<http_content_decode_error> streamed_content_decoder::finish_input() noexcept {
+    if (chain_) {
+        const auto end = chain_->finish_input();
+        if (const auto* failure = end.get_if<http_content_decode_failure>()) {
+            return failure->error();
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<http_content_decode_error> decode_content_layers(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options, decoded_content_sink sink) {
-    http_decode_chain chain(codings, options, http_decode_chain::input_kind::complete);
+    http_decode_chain<decode_input::complete> chain(codings, options);
     std::array<char, 16384> scratch;
     for (;;) {
         const auto step = chain.decode(input, scratch);
@@ -369,7 +497,9 @@ std::optional<http_content_decode_error> decode_content_layers(std::span<const h
 
 struct http_content_decoder::impl_type final {
     impl_type(http_content_coding coding, http_content_decode_options options) :
-        stream_(coding, options) {}
+        options_(options),
+        stream_(coding, options_) {}
+    const http_content_decode_options options_;
     detail::http_content_decoder_stream stream_;
 };
 

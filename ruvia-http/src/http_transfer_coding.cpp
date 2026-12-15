@@ -14,7 +14,7 @@ namespace ruvia {
 
 struct http_transfer_coding_stack_decoder::impl_type final {
     impl_type(std::span<const http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) :
-        chain_(codings, {.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory}, detail::http_decode_chain::input_kind::incremental) {}
+        chain_(codings, {.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory}) {}
 
     [[nodiscard]] http_transfer_coding_decode_result publish(http_transfer_coding_decode_result step) noexcept {
         if (const auto* failure = step.get_if<http_transfer_coding_decode_failure>()) {
@@ -33,7 +33,7 @@ struct http_transfer_coding_stack_decoder::impl_type final {
         return {0, decode_complete{}};
     }
 
-    detail::http_decode_chain chain_;
+    detail::http_decode_chain<detail::decode_input::transfer> chain_;
     codec_state state_{codec_state::active};
     http_content_decode_error failure_{http_content_decode_error::invalid_content};
 };

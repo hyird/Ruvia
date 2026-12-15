@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -361,8 +362,9 @@ enum class empty_coded_input {
 // a separate allocation. There is exactly one incremental decode loop.
 class http_content_decoder_stream final {
 public:
-    // The caller has already validated the coding and the native memory budget.
-    http_content_decoder_stream(http_content_coding coding, http_content_decode_options options);
+    // The pinned owner keeps one validated configuration for all its stages.
+    http_content_decoder_stream(http_content_coding coding, const http_content_decode_options& options);
+    http_content_decoder_stream(http_content_coding, const http_content_decode_options&&) = delete;
     ~http_content_decoder_stream() = default;
     http_content_decoder_stream(const http_content_decoder_stream&) = delete;
     http_content_decoder_stream& operator=(const http_content_decoder_stream&) = delete;
@@ -374,46 +376,55 @@ public:
     [[nodiscard]] codec_state state() const noexcept {
         return phase_;
     }
-    [[nodiscard]] bool received_input() const noexcept {
-        return received_input_;
-    }
     void reset();
 
 private:
     friend class ::ruvia::http_content_decoder;
+    template <decode_input>
     friend class http_decode_chain;
 
+    [[nodiscard]] bool needs_drain() const noexcept {
+        return drain_pending_ || phase_ == codec_state::failed;
+    }
     void initialize();
     [[nodiscard]] http_content_decode_result decode_active(std::string_view input, std::span<char> output);
     [[nodiscard]] http_content_decode_result fail(std::size_t consumed, http_content_decode_error error) noexcept;
     using decoder_stream = std::variant<zlib_inflate_stream, brotli_decoder_stream, zstd_decoder_stream>;
-    http_content_coding coding_;
-    http_content_decode_options options_;
+    const http_content_decode_options& options_;
     std::optional<decoder_stream> stream_;
+    std::size_t decoded_bytes_{0};
+    http_content_coding coding_;
     codec_state phase_{codec_state::active};
     http_content_decode_error failure_{http_content_decode_error::invalid_content};
-    std::size_t decoded_bytes_{0};
     bool received_input_{false};
     bool boundary_{false};
+    bool drain_pending_{false};
 };
 
-// Validated, nonempty, non-identity codings in application order. A transfer
-// stack owns every codec across resets. Complete input instead permits lazy
-// construction and early retirement on opposite ends of the same chain.
+// The caller validates a nonempty, non-identity stack in application order.
+// Transfer decoding keeps its codecs across resets. Known EOF permits early
+// retirement; streamed content retains only the windows charged to its owner.
+template <decode_input source>
 class http_decode_chain final {
 public:
-    enum class input_kind { incremental,
-        complete };
+    http_decode_chain(std::span<const http_content_coding> codings, http_content_decode_options options);
 
-    http_decode_chain(std::span<const http_content_coding> codings, http_content_decode_options options, input_kind kind);
+    struct streamed_output final {
+        std::span<char> scratch_;
+        std::size_t limit_;
+        streamed_content_decoder& stream_;
+    };
+    using output_type = std::conditional_t<source == decode_input::streamed, streamed_output, std::span<char>>;
 
-    [[nodiscard]] http_content_decode_result decode(std::string_view wire, std::span<char> output);
-    [[nodiscard]] http_content_decode_result finish_input() noexcept;
-    void reset();
+    [[nodiscard]] http_content_decode_result decode(std::string_view wire, output_type output);
+    [[nodiscard]] http_content_decode_result finish_input() noexcept
+        requires(source != decode_input::complete);
+    void reset()
+        requires(source == decode_input::transfer);
 
 private:
     struct edge final {
-        std::array<char, decode_edge_bytes> scratch_;
+        std::conditional_t<source == decode_input::streamed, streamed_content_decoder::window, std::array<char, decode_edge_bytes>> window_;
         std::string_view pending_{};
         std::optional<http_content_decoder_stream> downstream_;
         http_content_coding coding_;
@@ -421,13 +432,13 @@ private:
 
     // A single coding needs no edge allocation. Only the current stage may
     // refill its outgoing edge; downstream has consumed it before we resume.
+    const http_content_decode_options options_;
     std::optional<http_content_decoder_stream> first_;
     std::unique_ptr<edge[]> edges_;
-    std::size_t edge_count_;
-    std::size_t cursor_{0};
-    std::size_t first_live_{0};
-    http_content_decode_options options_;
-    input_kind kind_;
+    static_assert(max_content_codings <= (std::numeric_limits<std::uint8_t>::max)());
+    std::uint8_t edge_count_;
+    std::uint8_t cursor_{0};
+    std::uint8_t first_live_{0};
 };
 
 }  // namespace ruvia::detail

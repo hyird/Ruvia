@@ -2035,6 +2035,13 @@ TEST(Ruvia, streamed_content_decoding_finishes_only_at_the_framed_request_end) {
     expect_invalid_coding(exchange("deflate, gzip", {member, gzip_compress("!")}));
     expect_invalid_coding(exchange("deflate, gzip", {std::string_view(member).substr(0, member.size() - 1)}));
     expect_invalid_coding(exchange("deflate, gzip", {gzip_compress("")}));
+
+    // The transport and outer stream can both end while the second inner
+    // member still needs to be read.
+    const auto members = zlib_deflate_compress(gzip_compress("pay") + gzip_compress("load"));
+    const auto concatenated = exchange("gzip, deflate", {members});
+    EXPECT_TRUE(concatenated.ends_with("\r\n\r\npayload;ok")) << concatenated;
+
     const auto empty = exchange("deflate, gzip", {});
     EXPECT_TRUE(empty.starts_with("HTTP/1.1 200 ")) << empty;
     EXPECT_TRUE(empty.ends_with("\r\n\r\n;ok")) << empty;
