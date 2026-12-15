@@ -1260,6 +1260,9 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
         "$3::real AS single, $4::double precision AS dbl, "
         "$5::numeric(28,9) AS exact, $5::numeric(29,10) AS padded_over_limit, $6::numeric AS missing, "
         "0.000::numeric AS zero, 1.25::numeric AS fractional, "
+        "-0.0000000000000000000000000001::numeric AS smallest, "
+        "1000000000000000000000000000::numeric AS implicit_groups, "
+        "(-1.2345)::numeric(90,80) AS wide_fraction, "
         "1234567890123456789.12340000::numeric AS scaled, "
         "12345678901234567890123456789::numeric AS oversized, "
         "0.00000000000000000000000000001::numeric AS excess_scale, "
@@ -1305,6 +1308,9 @@ TEST(Ruvia, db_postgresql_live_prepared_numeric_conversions) {
             EXPECT_EQ(row.at("zero").as<decimal>(), decimal{});
             EXPECT_EQ(row.at("zero").as<std::string>(), "0.000");
             EXPECT_EQ(row.at("fractional").as<double>(), 1.25);
+            EXPECT_EQ(row.at("smallest").as<decimal>(), decimal("-0.0000000000000000000000000001"));
+            EXPECT_EQ(row.at("implicit_groups").as<decimal>(), decimal("1000000000000000000000000000"));
+            EXPECT_EQ(row.at("wide_fraction").raw_text(), "-1.2345" + std::string(76, '0'));
             check_error.template operator()<std::int64_t>(row.at("fractional"), conversion_error::code_type::invalid_format);
             EXPECT_EQ(row.at("oversized").raw_text(), excess_precision);
             check_error.template operator()<decimal>(row.at("oversized"), conversion_error::code_type::out_of_range);

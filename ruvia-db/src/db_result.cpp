@@ -1043,7 +1043,14 @@ void decode_postgresql_bytea_into(std::vector<std::byte>& decoded, std::string_v
         if (digit == std::string_view::npos) {
             return;
         }
-        decoded.reserve(decoded.size() + (text.size() - digit) / 2);
+        // Grow the shared result once for this field's upper bound. Unlike
+        // exact reserve per cell, resize amortizes growth across prior rows.
+        const auto bound = (text.size() - digit) / 2;
+        if (bound > decoded.max_size() - decoded.size()) {
+            throw std::length_error("database binary result exceeds its maximum size");
+        }
+        auto written = decoded.size();
+        decoded.resize(written + bound);
         for (; digit < text.size();) {
             const auto high = decode_hex_nibble(text[digit]);
             if (high < 0 && whitespace.find(text[digit]) != std::string_view::npos) {
@@ -1057,15 +1064,18 @@ void decode_postgresql_bytea_into(std::vector<std::byte>& decoded, std::string_v
             if ((high | low) < 0) {
                 throw conversion_error(conversion_error::code_type::invalid_format, "malformed bytea hex literal");
             }
-            decoded.push_back(static_cast<std::byte>((high << 4) | low));
+            decoded[written++] = static_cast<std::byte>((high << 4) | low);
             digit += 2;
         }
+        decoded.resize(written);
         return;
     }
-    decoded.reserve(decoded.size() + text.size());
     for (std::size_t i = 0; i < text.size();) {
         if (text[i] != '\\') {
-            decoded.push_back(static_cast<std::byte>(static_cast<unsigned char>(text[i++])));
+            const auto slash = text.find('\\', i + 1);
+            const auto run = as_bytes(text.substr(i, slash - i));
+            decoded.insert(decoded.end(), run.begin(), run.end());
+            i += run.size();
             continue;
         }
         if (i + 1 < text.size() && text[i + 1] == '\\') {

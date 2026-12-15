@@ -32,7 +32,6 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/http_header.h"
 
 namespace ruvia::detail {
 namespace {
@@ -56,38 +55,16 @@ constexpr unsigned int pg_xml_oid = 142;
 constexpr unsigned int pg_cidr_oid = 650;
 constexpr unsigned int pg_float4_oid = 700;
 constexpr unsigned int pg_float8_oid = 701;
-constexpr unsigned int pg_unknown_oid = 705;
 constexpr unsigned int pg_inet_oid = 869;
-constexpr unsigned int pg_bool_array_oid = 1000;
-constexpr unsigned int pg_bytea_array_oid = 1001;
-constexpr unsigned int pg_char_array_oid = 1002;
-constexpr unsigned int pg_name_array_oid = 1003;
-constexpr unsigned int pg_int2_array_oid = 1005;
-constexpr unsigned int pg_int4_array_oid = 1007;
-constexpr unsigned int pg_text_array_oid = 1009;
-constexpr unsigned int pg_bpchar_array_oid = 1014;
-constexpr unsigned int pg_varchar_array_oid = 1015;
-constexpr unsigned int pg_int8_array_oid = 1016;
-constexpr unsigned int pg_float4_array_oid = 1021;
-constexpr unsigned int pg_float8_array_oid = 1022;
-constexpr unsigned int pg_oid_array_oid = 1028;
 constexpr unsigned int pg_bpchar_oid = 1042;
 constexpr unsigned int pg_varchar_oid = 1043;
 constexpr unsigned int pg_date_oid = 1082;
 constexpr unsigned int pg_time_oid = 1083;
 constexpr unsigned int pg_timestamp_oid = 1114;
-constexpr unsigned int pg_timestamp_array_oid = 1115;
-constexpr unsigned int pg_date_array_oid = 1182;
 constexpr unsigned int pg_timestamptz_oid = 1184;
-constexpr unsigned int pg_timestamptz_array_oid = 1185;
-constexpr unsigned int pg_numeric_array_oid = 1231;
 constexpr unsigned int pg_numeric_oid = 1700;
-constexpr unsigned int pg_cstring_oid = 2275;
 constexpr unsigned int pg_uuid_oid = 2950;
-constexpr unsigned int pg_uuid_array_oid = 2951;
 constexpr unsigned int pg_jsonb_oid = 3802;
-constexpr unsigned int pg_jsonb_array_oid = 3807;
-constexpr unsigned int pg_first_normal_oid = 16384;
 
 // PostgreSQL epoch 2000-01-01 00:00:00 UTC relative to Unix 1970-01-01 00:00:00 UTC.
 constexpr std::int64_t pg_epoch_days_offset = 10957LL;
@@ -96,8 +73,6 @@ constexpr std::int64_t pg_epoch_micros_offset = pg_epoch_days_offset * 86'400'00
 constexpr std::chrono::days pg_calendar_cycle{146097};
 constexpr std::int64_t min_chrono_unix_days = std::chrono::sys_days{(std::chrono::year::min)() / std::chrono::January / std::chrono::day{1}}.time_since_epoch().count();
 constexpr std::int64_t max_chrono_unix_days = std::chrono::sys_days{(std::chrono::year::max)() / std::chrono::December / std::chrono::day{31}}.time_since_epoch().count();
-constexpr std::int64_t min_four_digit_unix_days = std::chrono::sys_days{std::chrono::year{0} / std::chrono::January / std::chrono::day{1}}.time_since_epoch().count();
-constexpr std::int64_t max_four_digit_unix_days = std::chrono::sys_days{std::chrono::year{9999} / std::chrono::December / std::chrono::day{31}}.time_since_epoch().count();
 
 // slot 已包含四位年份的 ISO 日期（或时间戳）。PG 没有公元 0 年。
 [[nodiscard]] std::size_t replace_pg_calendar_year(char* slot, std::size_t length, int year) noexcept {
@@ -316,257 +291,185 @@ void populate_postgresql_column_names(std::vector<std::string>& column_names, PG
     }
 }
 
-[[nodiscard]] bool postgresql_text_oid(unsigned int oid) noexcept {
-    return oid == pg_text_oid || oid == pg_varchar_oid || oid == pg_bpchar_oid ||
-        oid == pg_char_oid || oid == pg_name_oid || oid == pg_json_oid ||
-        oid == pg_xml_oid || oid == pg_unknown_oid || oid == pg_cstring_oid;
-}
-
-[[nodiscard]] bool postgresql_known_array_oid(unsigned int oid) noexcept {
-    switch (oid) {
-        case pg_bool_array_oid:
-        case pg_bytea_array_oid:
-        case pg_char_array_oid:
-        case pg_name_array_oid:
-        case pg_int2_array_oid:
-        case pg_int4_array_oid:
-        case pg_text_array_oid:
-        case pg_bpchar_array_oid:
-        case pg_varchar_array_oid:
-        case pg_int8_array_oid:
-        case pg_float4_array_oid:
-        case pg_float8_array_oid:
-        case pg_oid_array_oid:
-        case pg_timestamp_array_oid:
-        case pg_date_array_oid:
-        case pg_timestamptz_array_oid:
-        case pg_numeric_array_oid:
-        case pg_uuid_array_oid:
-        case pg_jsonb_array_oid:
-            return true;
-        default:
-            return false;
-    }
-}
-
-[[nodiscard]] bool postgresql_all_columns_binary_safe(std::span<const unsigned int> oids) noexcept {
-    if (oids.empty()) {
-        return false;
-    }
-    for (const auto oid : oids) {
-        switch (oid) {
-            case pg_bool_oid:
-            case pg_int2_oid:
-            case pg_int4_oid:
-            case pg_int8_oid:
-            case pg_oid_oid:
-            case pg_xid_oid:
-            case pg_cid_oid:
-            case pg_float4_oid:
-            case pg_float8_oid:
-            case pg_bytea_oid:
-            case pg_uuid_oid:
-            case pg_date_oid:
-            case pg_timestamp_oid:
-            case pg_timestamptz_oid:
-            case pg_numeric_oid:
-            case pg_text_oid:
-            case pg_varchar_oid:
-            case pg_bpchar_oid:
-            case pg_name_oid:
-            case pg_char_oid:
-            case pg_json_oid:
-            case pg_jsonb_oid:
-            case pg_xml_oid:
-            case pg_inet_oid:
-            case pg_cidr_oid:
-            case pg_time_oid:
-                break;
-            default:
-                return false;
-        }
-    }
-    return true;
-}
-
-template <typename sink_type>
-void append_four_digit_group(sink_type& out, std::uint16_t digit, bool trim_leading_zeros) {
-    const std::array<char, 4> chars{
-        static_cast<char>('0' + (digit / 1000U) % 10U),
-        static_cast<char>('0' + (digit / 100U) % 10U),
-        static_cast<char>('0' + (digit / 10U) % 10U),
-        static_cast<char>('0' + digit % 10U),
-    };
-    if (trim_leading_zeros) {
-        std::size_t start = 0;
-        while (start < 3U && chars[start] == '0') {
-            ++start;
-        }
-        out.append(chars.data() + start, 4U - start);
-    } else {
-        out.append(chars.data(), 4U);
-    }
-}
-
-struct pg_binary_numeric_header final {
-    std::uint16_t ndigits_{0};
-    std::int16_t weight_{0};
-    std::uint16_t sign_{0};
-    std::uint16_t dscale_{0};
+// Bind selects one format for the entire result. Keep that choice and the
+// decoder for each actual RowDescription in the same OID table. Arrays and
+// user-defined types need the server's text output, including session settings.
+enum class pg_field_codec : std::uint8_t {
+    text,
+    text_bytea,
+    text_bool,
+    text_int2,
+    text_int4,
+    text_int8,
+    text_uint4,
+    text_float4,
+    text_float8,
+    text_uuid,
+    text_date,
+    text_timestamp,
+    text_numeric,
+    binary_bytea,
+    binary_bool,
+    binary_int2,
+    binary_int4,
+    binary_int8,
+    binary_uint4,
+    binary_float4,
+    binary_float8,
+    binary_uuid,
+    binary_date,
+    binary_timestamp,
+    binary_numeric,
+    binary_jsonb,
+    binary_inet,
+    binary_time,
+    unsupported_binary,
 };
 
-[[nodiscard]] pg_binary_numeric_header parse_pg_binary_numeric_header(const std::byte* data, std::size_t len) {
-    if (len < 8U || (len & 1U) != 0U) {
-        throw postgresql_protocol_failure("PostgreSQL binary numeric has invalid length");
-    }
-    const auto ndigits = read_be_u16(data + 0);
-    const auto weight = read_be_i16(data + 2);
-    const auto sign = read_be_u16(data + 4);
-    const auto dscale = read_be_u16(data + 6);
-    if (len != 8U + static_cast<std::size_t>(ndigits) * 2U) {
-        throw postgresql_protocol_failure("PostgreSQL binary numeric digit count mismatch");
-    }
-    if (sign != 0x0000U && sign != 0x4000U && sign != 0xC000U && sign != 0xD000U && sign != 0xF000U) {
-        throw postgresql_protocol_failure("PostgreSQL binary numeric has unsupported sign");
-    }
-    return {ndigits, weight, sign, dscale};
-}
+struct pg_column_codecs final {
+    pg_field_codec text_;
+    pg_field_codec binary_;
+};
 
-template <typename sink_type>
-void format_pg_binary_numeric_digits(const std::byte* data, pg_binary_numeric_header header, sink_type& out) {
-    if (header.sign_ == 0x4000U && header.ndigits_ > 0) {
-        out.push_back('-');
+[[nodiscard]] constexpr pg_column_codecs pg_codecs_for(unsigned int oid) noexcept {
+    using enum pg_field_codec;
+    switch (oid) {
+        case pg_bytea_oid:
+            return {text_bytea, binary_bytea};
+        case pg_bool_oid:
+            return {text_bool, binary_bool};
+        case pg_int2_oid:
+            return {text_int2, binary_int2};
+        case pg_int4_oid:
+            return {text_int4, binary_int4};
+        case pg_int8_oid:
+            return {text_int8, binary_int8};
+        case pg_oid_oid:
+        case pg_xid_oid:
+        case pg_cid_oid:
+            return {text_uint4, binary_uint4};
+        case pg_float4_oid:
+            return {text_float4, binary_float4};
+        case pg_float8_oid:
+            return {text_float8, binary_float8};
+        case pg_uuid_oid:
+            return {text_uuid, binary_uuid};
+        case pg_date_oid:
+            return {text_date, binary_date};
+        case pg_timestamp_oid:
+        case pg_timestamptz_oid:
+            return {text_timestamp, binary_timestamp};
+        case pg_numeric_oid:
+            return {text_numeric, binary_numeric};
+        case pg_jsonb_oid:
+            return {text, binary_jsonb};
+        case pg_inet_oid:
+        case pg_cidr_oid:
+            return {text, binary_inet};
+        case pg_time_oid:
+            return {text, binary_time};
+        case pg_text_oid:
+        case pg_varchar_oid:
+        case pg_bpchar_oid:
+        case pg_name_oid:
+        case pg_char_oid:
+        case pg_json_oid:
+        case pg_xml_oid:
+            return {text, text};
+        default:
+            return {text, unsupported_binary};
     }
-
-    std::size_t idx = 0;
-    if (header.weight_ < 0) {
-        out.push_back('0');
-    } else {
-        for (std::int16_t w = header.weight_; w >= 0; --w) {
-            std::uint16_t d = 0;
-            if (idx < header.ndigits_) {
-                d = read_be_u16(data + 8U + idx * 2U);
-                if (d >= 10000U) {
-                    throw postgresql_protocol_failure("PostgreSQL binary numeric digit out of range");
-                }
-                ++idx;
-            }
-            append_four_digit_group(out, d, w == header.weight_);
-        }
-    }
-
-    if (header.dscale_ > 0) {
-        out.push_back('.');
-        std::size_t frac_written = 0;
-        std::int16_t leading_zero_groups = header.weight_ < -1 ? static_cast<std::int16_t>(-header.weight_ - 1) : 0;
-        while (leading_zero_groups > 0 && frac_written < header.dscale_) {
-            const auto take = static_cast<std::size_t>((std::min<std::size_t>)(4U, header.dscale_ - frac_written));
-            out.append(take, '0');
-            frac_written += take;
-            --leading_zero_groups;
-        }
-        while (frac_written < header.dscale_) {
-            std::uint16_t d = 0;
-            if (idx < header.ndigits_) {
-                d = read_be_u16(data + 8U + idx * 2U);
-                if (d >= 10000U) {
-                    throw postgresql_protocol_failure("PostgreSQL binary numeric digit out of range");
-                }
-                ++idx;
-            }
-            const std::array<char, 4> group{
-                static_cast<char>('0' + (d / 1000U) % 10U),
-                static_cast<char>('0' + (d / 100U) % 10U),
-                static_cast<char>('0' + (d / 10U) % 10U),
-                static_cast<char>('0' + d % 10U),
-            };
-            const auto take = static_cast<std::size_t>((std::min<std::size_t>)(4U, header.dscale_ - frac_written));
-            out.append(group.data(), take);
-            frac_written += take;
-        }
-    }
-}
-
-[[nodiscard]] std::string format_pg_binary_numeric_text(const std::byte* data, std::size_t len) {
-    const auto header = parse_pg_binary_numeric_header(data, len);
-    if (header.sign_ == 0xC000U) {
-        return "NaN";
-    }
-    if (header.sign_ == 0xD000U) {
-        return "Infinity";
-    }
-    if (header.sign_ == 0xF000U) {
-        return "-Infinity";
-    }
-    std::string out;
-    format_pg_binary_numeric_digits(data, header, out);
-    return out;
 }
 
 void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* data, std::size_t len) {
-    const auto header = parse_pg_binary_numeric_header(data, len);
-    if (header.sign_ == 0xC000U) {
-        db_result_access::append_text(storage, "NaN");
-        return;
+    if (len < 8U || (len & 1U) != 0U) {
+        throw postgresql_protocol_failure("PostgreSQL binary numeric has invalid length");
     }
-    if (header.sign_ == 0xD000U) {
-        db_result_access::append_text(storage, "Infinity");
-        return;
+    const int ndigits = read_be_u16(data);
+    const int first_weight = read_be_i16(data + 2);
+    const auto sign = read_be_u16(data + 4);
+    const int scale = read_be_u16(data + 6);
+    if (len != 8U + static_cast<std::size_t>(ndigits) * 2U) {
+        throw postgresql_protocol_failure("PostgreSQL binary numeric digit count mismatch");
     }
-    if (header.sign_ == 0xF000U) {
-        db_result_access::append_text(storage, "-Infinity");
-        return;
+    switch (sign) {
+        case 0x0000U:
+        case 0x4000U:
+            break;
+        case 0xC000U:
+            return db_result_access::append_text(storage, "NaN");
+        case 0xD000U:
+            return db_result_access::append_text(storage, "Infinity");
+        case 0xF000U:
+            return db_result_access::append_text(storage, "-Infinity");
+        default:
+            throw postgresql_protocol_failure("PostgreSQL binary numeric has unsupported sign");
     }
-    struct stack_numeric_sink final {
-        std::array<char, 64> buf_{};
-        std::size_t size_{0};
-        bool overflow_{false};
 
-        void push_back(char ch) noexcept {
-            if (size_ < buf_.size()) {
-                buf_[size_++] = ch;
-            } else {
-                overflow_ = true;
+    // PostgreSQL stores base-10000 groups, omitting leading and trailing
+    // zero groups. Weight zero is the group immediately before the point.
+    const auto group = [data, first_weight, ndigits](int weight) -> std::uint16_t {
+        const int index = first_weight - weight;
+        if (index < 0 || index >= ndigits) {
+            return 0;
+        }
+        const auto value = read_be_u16(data + 8U + static_cast<std::size_t>(index) * 2U);
+        if (value >= 10000U) {
+            throw postgresql_protocol_failure("PostgreSQL binary numeric digit out of range");
+        }
+        return value;
+    };
+    const int highest = (std::max)(0, first_weight);
+    const int lowest = -((scale + 3) / 4);
+    const auto first = group(highest);
+    const auto integer_digits = static_cast<std::size_t>(highest) * 4U + decimal_size(first);
+    const bool negative = sign == 0x4000U && ndigits != 0;
+
+    // The zero before the point is free; all fractional positions count.
+    // 28 digits fit in 96 bits. Keep the low 32 separate so a whole group
+    // can be accumulated without a non-standard 128-bit intermediate.
+    static_assert(decimal::max_digits <= 28);
+    const auto precision = (highest == 0 && first == 0 ? 0U : integer_digits) + static_cast<std::size_t>(scale);
+    if (precision <= decimal::max_digits) {
+        std::uint64_t upper = 0;
+        std::uint32_t lower = first;
+        for (int weight = highest - 1; weight >= lowest; --weight) {
+            auto value = group(weight);
+            std::uint64_t base = 10000;
+            for (int padding = -4 * weight - scale; padding > 0; --padding) {
+                value /= 10;
+                base /= 10;
             }
+            const auto next = lower * base + value;
+            lower = static_cast<std::uint32_t>(next);
+            upper = upper * base + (next >> 32);
         }
-        void append(const char* ptr, std::size_t count) noexcept {
-            if (count <= buf_.size() - size_) {
-                for (std::size_t i = 0; i < count; ++i) {
-                    buf_[size_++] = ptr[i];
-                }
-            } else {
-                overflow_ = true;
-            }
-        }
-        void append(std::size_t count, char ch) noexcept {
-            if (count <= buf_.size() - size_) {
-                for (std::size_t i = 0; i < count; ++i) {
-                    buf_[size_++] = ch;
-                }
-            } else {
-                overflow_ = true;
-            }
-        }
-        [[nodiscard]] std::string_view view() const noexcept {
-            return {buf_.data(), size_};
-        }
-    } stack_out;
-    format_pg_binary_numeric_digits(data, header, stack_out);
-    if (!stack_out.overflow_) {
-        const auto text = stack_out.view();
-        if (const auto parsed = decimal::try_parse(text); parsed.has_value()) {
-            db_result_access::append_decimal(storage, *parsed);
-        } else {
-            db_result_access::append_text(storage, text);
-        }
+        db_result_access::append_decimal(storage, decimal_parse_access::from_parts(upper >> 32, (upper << 32) | lower, static_cast<std::uint8_t>(scale), negative));
         return;
     }
-    std::string formatted;
-    format_pg_binary_numeric_digits(data, header, formatted);
-    if (const auto parsed = decimal::try_parse(formatted); parsed.has_value()) {
-        db_result_access::append_decimal(storage, *parsed);
-    } else {
-        db_result_access::append_text(storage, formatted);
+
+    // Wider values retain their exact spelling in the result's own storage.
+    auto& text = storage.text_arena_;
+    const auto offset = text.size();
+    try {
+        if (negative) {
+            text.push_back('-');
+        }
+        append_decimal(text, first);
+        for (int weight = highest - 1; weight >= lowest; --weight) {
+            if (weight == -1) {
+                text.push_back('.');
+            }
+            std::array<char, 4> digits;
+            write_padded_decimal(digits, group(weight));
+            const auto count = (std::min)(4, scale + 4 * (weight + 1));
+            text.append(digits.data(), static_cast<std::size_t>(count));
+        }
+        // Both weight and scale are 16-bit fields.
+        storage.cells_.push_back({offset, static_cast<std::uint32_t>(text.size() - offset), db_cell_kind::wire_text});
+    } catch (...) {
+        text.resize(offset);
+        throw;
     }
 }
 
@@ -666,281 +569,6 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     throw postgresql_protocol_failure("PostgreSQL binary inet has unsupported address family");
 }
 
-void append_pg_array_quoted(std::string& out, std::string_view raw) {
-    bool needs_quotes = raw.empty() || http_ascii_equals_ignore_case(raw, "null");
-    if (!needs_quotes) {
-        for (unsigned char ch : raw) {
-            if (ch <= ' ' || ch == '"' || ch == '\\' || ch == '{' || ch == '}' || ch == ',') {
-                needs_quotes = true;
-                break;
-            }
-        }
-    }
-    if (!needs_quotes) {
-        out.append(raw);
-        return;
-    }
-    out.push_back('"');
-    for (char ch : raw) {
-        if (ch == '"' || ch == '\\') {
-            out.push_back('\\');
-        }
-        out.push_back(ch);
-    }
-    out.push_back('"');
-}
-
-[[nodiscard]] std::string format_pg_binary_scalar_for_array(unsigned int elem_oid, const std::byte* data, std::size_t len, bool& quote) {
-    quote = false;
-    switch (elem_oid) {
-        case pg_bool_oid:
-            if (len != 1U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array bool element invalid length");
-            }
-            return std::to_integer<std::uint8_t>(data[0]) != 0 ? "t" : "f";
-        case pg_int2_oid:
-            if (len != 2U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array int2 element invalid length");
-            }
-            {
-                std::string s;
-                append_decimal(s, static_cast<std::int64_t>(read_be_i16(data)));
-                return s;
-            }
-        case pg_int4_oid:
-            if (len != 4U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array int4 element invalid length");
-            }
-            {
-                std::string s;
-                append_decimal(s, static_cast<std::int64_t>(read_be_i32(data)));
-                return s;
-            }
-        case pg_int8_oid:
-            if (len != 8U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array int8 element invalid length");
-            }
-            {
-                std::string s;
-                append_decimal(s, read_be_i64(data));
-                return s;
-            }
-        case pg_oid_oid:
-            if (len != 4U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array oid element invalid length");
-            }
-            {
-                std::string s;
-                append_decimal(s, static_cast<std::uint64_t>(read_be_u32(data)));
-                return s;
-            }
-        case pg_float4_oid:
-            if (len != 4U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array float4 element invalid length");
-            }
-            {
-                std::array<char, 64> buf{};
-                const float val = std::bit_cast<float>(read_be_u32(data));
-                if (!std::isfinite(val)) {
-                    quote = true;
-                    return std::isnan(val) ? "NaN" : (val < 0 ? "-Infinity" : "Infinity");
-                }
-                const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), val);
-                return std::string(buf.data(), res.ptr);
-            }
-        case pg_float8_oid:
-            if (len != 8U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array float8 element invalid length");
-            }
-            {
-                std::array<char, 64> buf{};
-                const double val = std::bit_cast<double>(read_be_u64(data));
-                if (!std::isfinite(val)) {
-                    quote = true;
-                    return std::isnan(val) ? "NaN" : (val < 0 ? "-Infinity" : "Infinity");
-                }
-                const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), val);
-                return std::string(buf.data(), res.ptr);
-            }
-        case pg_numeric_oid:
-            return format_pg_binary_numeric_text(data, len);
-        case pg_date_oid:
-            if (len != 4U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array date element invalid length");
-            }
-            {
-                const auto days = read_be_i32(data);
-                if (days == (std::numeric_limits<std::int32_t>::max)()) {
-                    return "infinity";
-                }
-                if (days == (std::numeric_limits<std::int32_t>::min)()) {
-                    return "-infinity";
-                }
-                const std::int64_t unix_days = static_cast<std::int64_t>(days) + pg_epoch_days_offset;
-                if (unix_days > min_four_digit_unix_days && unix_days <= max_four_digit_unix_days) {
-                    const civil_date ymd{std::chrono::sys_days{std::chrono::days{unix_days}}};
-                    if (ymd.year() > std::chrono::year{0}) {
-                        std::string s;
-                        append_civil_date(s, ymd);
-                        return s;
-                    }
-                }
-                std::string s = format_pg_wide_date_text(std::chrono::days{unix_days});
-                if (s.find(' ') != std::string::npos) {
-                    quote = true;
-                }
-                return s;
-            }
-        case pg_timestamp_oid:
-        case pg_timestamptz_oid:
-            if (len != 8U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array timestamp element invalid length");
-            }
-            {
-                const auto us = read_be_i64(data);
-                if (us == (std::numeric_limits<std::int64_t>::max)()) {
-                    return "infinity";
-                }
-                if (us == (std::numeric_limits<std::int64_t>::min)()) {
-                    return "-infinity";
-                }
-                quote = true;
-                const auto tp = decode_pg_binary_timestamp(us);
-                std::array<char, rfc3339_utc_max_size> buf{};
-                if (const auto text = format_rfc3339_utc_to(tp, buf, rfc3339_subsecond_precision::microseconds)) {
-                    return std::string(*text);
-                }
-                std::array<char, postgresql_params::value_slot_size> slot{};
-                encode_pg_timestamp(slot.data(), tp);
-                return std::string(slot.data());
-            }
-        case pg_uuid_oid:
-            if (len != 16U) {
-                throw postgresql_protocol_failure("PostgreSQL binary array uuid element invalid length");
-            }
-            return ::ruvia::uuid(std::span<const std::byte, 16>(data, 16)).to_string();
-        case pg_bytea_oid: {
-            constexpr char hex_digits[] = "0123456789abcdef";
-            quote = true;
-            std::string s;
-            s.reserve(2U + len * 2U);
-            s.append("\\x");
-            for (std::size_t i = 0; i < len; ++i) {
-                const auto b = std::to_integer<std::uint8_t>(data[i]);
-                s.push_back(hex_digits[b >> 4]);
-                s.push_back(hex_digits[b & 0xfU]);
-            }
-            return s;
-        }
-        case pg_jsonb_oid:
-            if (len == 0U || std::to_integer<std::uint8_t>(data[0]) != 1U) {
-                throw postgresql_protocol_failure("PostgreSQL binary jsonb array element has invalid version");
-            }
-            quote = true;
-            return std::string(reinterpret_cast<const char*>(data + 1), len - 1U);
-        default:
-            quote = true;
-            return std::string(reinterpret_cast<const char*>(data), len);
-    }
-}
-
-void append_pg_binary_array_dimension(
-    std::string& out,
-    const std::byte* data,
-    std::size_t len,
-    std::size_t& offset,
-    unsigned int elem_oid,
-    std::span<const std::int32_t> dims,
-    std::size_t dim_index) {
-    out.push_back('{');
-    const std::int32_t count = dims[dim_index];
-    const bool leaf = dim_index + 1U == dims.size();
-    for (std::int32_t i = 0; i < count; ++i) {
-        if (i > 0) {
-            out.push_back(',');
-        }
-        if (!leaf) {
-            append_pg_binary_array_dimension(out, data, len, offset, elem_oid, dims, dim_index + 1U);
-            continue;
-        }
-        if (offset + 4U > len) {
-            throw postgresql_protocol_failure("PostgreSQL binary array element header truncated");
-        }
-        const auto elem_len = read_be_i32(data + offset);
-        offset += 4U;
-        if (elem_len == -1) {
-            out.append("NULL");
-            continue;
-        }
-        if (elem_len < 0 || offset + static_cast<std::size_t>(elem_len) > len) {
-            throw postgresql_protocol_failure("PostgreSQL binary array element payload truncated");
-        }
-        bool quote = false;
-        const std::string formatted = format_pg_binary_scalar_for_array(elem_oid, data + offset, static_cast<std::size_t>(elem_len), quote);
-        offset += static_cast<std::size_t>(elem_len);
-        if (quote) {
-            append_pg_array_quoted(out, formatted);
-        } else {
-            out.append(formatted);
-        }
-    }
-    out.push_back('}');
-}
-
-[[nodiscard]] std::string format_pg_binary_array_text(const std::byte* data, std::size_t len) {
-    if (len < 12U) {
-        throw postgresql_protocol_failure("PostgreSQL binary array header truncated");
-    }
-    const auto ndim = read_be_i32(data + 0);
-    const auto has_null = read_be_i32(data + 4);
-    const auto elem_oid = read_be_u32(data + 8);
-    if (ndim < 0 || ndim > 6 || (has_null != 0 && has_null != 1)) {
-        throw postgresql_protocol_failure("PostgreSQL binary array dimensions unsupported");
-    }
-    if (ndim == 0) {
-        if (len != 12U) {
-            throw postgresql_protocol_failure("PostgreSQL empty binary array has trailing bytes");
-        }
-        return "{}";
-    }
-    const std::size_t dim_count = static_cast<std::size_t>(ndim);
-    const std::size_t header_bytes = 12U + dim_count * 8U;
-    if (len < header_bytes) {
-        throw postgresql_protocol_failure("PostgreSQL binary array dimension header truncated");
-    }
-    std::array<std::int32_t, 6> dims{};
-    std::array<std::int32_t, 6> lbounds{};
-    bool non_default_lbound = false;
-    std::size_t offset = 12U;
-    for (std::size_t d = 0; d < dim_count; ++d) {
-        dims[d] = read_be_i32(data + offset);
-        lbounds[d] = read_be_i32(data + offset + 4U);
-        offset += 8U;
-        if (dims[d] <= 0) {
-            throw postgresql_protocol_failure("PostgreSQL binary array dimension must be positive");
-        }
-        if (lbounds[d] != 1) {
-            non_default_lbound = true;
-        }
-    }
-    std::string out;
-    if (non_default_lbound) {
-        for (std::size_t d = 0; d < dim_count; ++d) {
-            out.push_back('[');
-            append_decimal(out, static_cast<std::int64_t>(lbounds[d]));
-            out.push_back(':');
-            append_decimal(out, static_cast<std::int64_t>(lbounds[d]) + dims[d] - 1);
-            out.push_back(']');
-        }
-        out.push_back('=');
-    }
-    append_pg_binary_array_dimension(out, data, len, offset, elem_oid, std::span<const std::int32_t>(dims.data(), dim_count), 0);
-    if (offset != len) {
-        throw postgresql_protocol_failure("PostgreSQL binary array has unconsumed trailing bytes");
-    }
-    return out;
-}
-
 template <typename float_type>
 [[nodiscard]] std::optional<float_type> try_parse_pg_text_float(std::string_view raw) noexcept {
     if (const auto parsed = parse_text_scalar<float_type>(raw)) {
@@ -958,98 +586,12 @@ template <typename float_type>
     return std::nullopt;
 }
 
-void append_pg_text_field(db_rows_storage& storage, unsigned int oid, std::string_view raw) {
-    switch (oid) {
-        case pg_bytea_oid:
-            try {
-                append_unescaped_postgresql_bytea(storage, raw);
-            } catch (const conversion_error& err) {
-                throw postgresql_protocol_failure(err.what());
-            }
-            return;
-        case pg_bool_oid:
-            if (raw == "t" || raw == "true") {
-                db_result_access::append_bool(storage, true);
-                return;
-            }
-            if (raw == "f" || raw == "false") {
-                db_result_access::append_bool(storage, false);
-                return;
-            }
-            break;
-        case pg_int2_oid:
-            if (const auto parsed = parse_text_scalar<std::int16_t>(raw)) {
-                db_result_access::append_signed(storage, static_cast<std::int64_t>(*parsed));
-                return;
-            }
-            break;
-        case pg_int4_oid:
-            if (const auto parsed = parse_text_scalar<std::int32_t>(raw)) {
-                db_result_access::append_signed(storage, static_cast<std::int64_t>(*parsed));
-                return;
-            }
-            break;
-        case pg_int8_oid:
-            if (const auto parsed = parse_text_scalar<std::int64_t>(raw)) {
-                db_result_access::append_signed(storage, *parsed);
-                return;
-            }
-            break;
-        case pg_oid_oid:
-        case pg_xid_oid:
-        case pg_cid_oid:
-            if (const auto parsed = parse_text_scalar<std::uint32_t>(raw)) {
-                db_result_access::append_unsigned(storage, static_cast<std::uint64_t>(*parsed));
-                return;
-            }
-            break;
-        case pg_float4_oid:
-            if (const auto parsed = try_parse_pg_text_float<float>(raw)) {
-                db_result_access::append_float(storage, *parsed);
-                return;
-            }
-            break;
-        case pg_float8_oid:
-            if (const auto parsed = try_parse_pg_text_float<double>(raw)) {
-                db_result_access::append_double(storage, *parsed);
-                return;
-            }
-            break;
-        case pg_uuid_oid:
-            if (const auto parsed = ::ruvia::uuid::try_parse(raw)) {
-                const auto octets = parsed->bytes();
-                db_result_access::append_uuid(storage, octets);
-                return;
-            }
-            break;
-        case pg_date_oid:
-            if (const auto parsed = parse_pg_date(raw)) {
-                db_result_access::append_date(storage, *parsed);
-                return;
-            }
-            break;
-        case pg_timestamp_oid:
-        case pg_timestamptz_oid:
-            if (const auto parsed = parse_text_scalar<utc_microseconds>(raw)) {
-                if (try_rfc3339_microseconds(*parsed).has_value()) {
-                    db_result_access::append_timestamp(storage, *parsed);
-                    return;
-                }
-            }
-            break;
-        case pg_numeric_oid:
-            if (const auto parsed = decimal::try_parse(raw)) {
-                db_result_access::append_decimal(storage, *parsed);
-                return;
-            }
-            break;
-        default:
-            break;
-    }
-    db_result_access::append_text(storage, raw);
+[[nodiscard]] pg_field_codec pg_result_codec(const PGresult& result, int column) noexcept {
+    const auto codecs = pg_codecs_for(PQftype(&result, column));
+    return PQfformat(&result, column) == 0 ? codecs.text_ : codecs.binary_;
 }
 
-void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int row_index, int field_index) {
+void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int row_index, int field_index, pg_field_codec codec) {
     if (PQgetisnull(&result_value, row_index, field_index) != 0) {
         db_result_access::append_null(storage);
         return;
@@ -1060,68 +602,143 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
         throw postgresql_protocol_failure("PostgreSQL result reported negative field length");
     }
     const auto len = static_cast<std::size_t>(raw_length);
-    const unsigned int oid = PQftype(&result_value, field_index);
-    if (PQfformat(&result_value, field_index) == 0) {
-        append_pg_text_field(storage, oid, std::string_view(raw_ptr, len));
-        return;
-    }
-
+    const std::string_view raw(raw_ptr, len);
     const auto* bytes = reinterpret_cast<const std::byte*>(raw_ptr);
-    switch (oid) {
-        case pg_bool_oid:
+    switch (codec) {
+        case pg_field_codec::text:
+            break;
+        case pg_field_codec::text_bytea:
+            try {
+                append_unescaped_postgresql_bytea(storage, raw);
+            } catch (const conversion_error& err) {
+                throw postgresql_protocol_failure(err.what());
+            }
+            return;
+        case pg_field_codec::text_bool:
+            if (raw == "t" || raw == "true") {
+                db_result_access::append_bool(storage, true);
+                return;
+            }
+            if (raw == "f" || raw == "false") {
+                db_result_access::append_bool(storage, false);
+                return;
+            }
+            break;
+        case pg_field_codec::text_int2:
+            if (const auto parsed = parse_text_scalar<std::int16_t>(raw)) {
+                db_result_access::append_signed(storage, static_cast<std::int64_t>(*parsed));
+                return;
+            }
+            break;
+        case pg_field_codec::text_int4:
+            if (const auto parsed = parse_text_scalar<std::int32_t>(raw)) {
+                db_result_access::append_signed(storage, static_cast<std::int64_t>(*parsed));
+                return;
+            }
+            break;
+        case pg_field_codec::text_int8:
+            if (const auto parsed = parse_text_scalar<std::int64_t>(raw)) {
+                db_result_access::append_signed(storage, *parsed);
+                return;
+            }
+            break;
+        case pg_field_codec::text_uint4:
+            if (const auto parsed = parse_text_scalar<std::uint32_t>(raw)) {
+                db_result_access::append_unsigned(storage, static_cast<std::uint64_t>(*parsed));
+                return;
+            }
+            break;
+        case pg_field_codec::text_float4:
+            if (const auto parsed = try_parse_pg_text_float<float>(raw)) {
+                db_result_access::append_float(storage, *parsed);
+                return;
+            }
+            break;
+        case pg_field_codec::text_float8:
+            if (const auto parsed = try_parse_pg_text_float<double>(raw)) {
+                db_result_access::append_double(storage, *parsed);
+                return;
+            }
+            break;
+        case pg_field_codec::text_uuid:
+            if (const auto parsed = ::ruvia::uuid::try_parse(raw)) {
+                const auto octets = parsed->bytes();
+                db_result_access::append_uuid(storage, octets);
+                return;
+            }
+            break;
+        case pg_field_codec::text_date:
+            if (const auto parsed = parse_pg_date(raw)) {
+                db_result_access::append_date(storage, *parsed);
+                return;
+            }
+            break;
+        case pg_field_codec::text_timestamp:
+            if (const auto parsed = parse_text_scalar<utc_microseconds>(raw)) {
+                if (try_rfc3339_microseconds(*parsed).has_value()) {
+                    db_result_access::append_timestamp(storage, *parsed);
+                    return;
+                }
+            }
+            break;
+        case pg_field_codec::text_numeric:
+            if (const auto parsed = decimal::try_parse(raw)) {
+                db_result_access::append_decimal(storage, *parsed);
+                return;
+            }
+            break;
+        case pg_field_codec::binary_bool:
             if (len != 1U) {
                 throw postgresql_protocol_failure("PostgreSQL binary bool has invalid length");
             }
             db_result_access::append_bool(storage, std::to_integer<std::uint8_t>(bytes[0]) != 0);
             return;
-        case pg_int2_oid:
+        case pg_field_codec::binary_int2:
             if (len != 2U) {
                 throw postgresql_protocol_failure("PostgreSQL binary int2 has invalid length");
             }
             db_result_access::append_signed(storage, static_cast<std::int64_t>(read_be_i16(bytes)));
             return;
-        case pg_int4_oid:
+        case pg_field_codec::binary_int4:
             if (len != 4U) {
                 throw postgresql_protocol_failure("PostgreSQL binary int4 has invalid length");
             }
             db_result_access::append_signed(storage, static_cast<std::int64_t>(read_be_i32(bytes)));
             return;
-        case pg_int8_oid:
+        case pg_field_codec::binary_int8:
             if (len != 8U) {
                 throw postgresql_protocol_failure("PostgreSQL binary int8 has invalid length");
             }
             db_result_access::append_signed(storage, read_be_i64(bytes));
             return;
-        case pg_oid_oid:
-        case pg_xid_oid:
-        case pg_cid_oid:
+        case pg_field_codec::binary_uint4:
             if (len != 4U) {
                 throw postgresql_protocol_failure("PostgreSQL binary unsigned 32-bit id has invalid length");
             }
             db_result_access::append_unsigned(storage, static_cast<std::uint64_t>(read_be_u32(bytes)));
             return;
-        case pg_float4_oid:
+        case pg_field_codec::binary_float4:
             if (len != 4U) {
                 throw postgresql_protocol_failure("PostgreSQL binary float4 has invalid length");
             }
             db_result_access::append_float(storage, std::bit_cast<float>(read_be_u32(bytes)));
             return;
-        case pg_float8_oid:
+        case pg_field_codec::binary_float8:
             if (len != 8U) {
                 throw postgresql_protocol_failure("PostgreSQL binary float8 has invalid length");
             }
             db_result_access::append_double(storage, std::bit_cast<double>(read_be_u64(bytes)));
             return;
-        case pg_bytea_oid:
+        case pg_field_codec::binary_bytea:
             db_result_access::append_bytes(storage, byte_view(bytes, len));
             return;
-        case pg_uuid_oid:
+        case pg_field_codec::binary_uuid:
             if (len != 16U) {
                 throw postgresql_protocol_failure("PostgreSQL binary uuid has invalid length");
             }
             db_result_access::append_uuid(storage, byte_view(bytes, 16U));
             return;
-        case pg_date_oid:
+        case pg_field_codec::binary_date:
             if (len != 4U) {
                 throw postgresql_protocol_failure("PostgreSQL binary date has invalid length");
             }
@@ -1140,8 +757,7 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 }
             }
             return;
-        case pg_timestamp_oid:
-        case pg_timestamptz_oid:
+        case pg_field_codec::binary_timestamp:
             if (len != 8U) {
                 throw postgresql_protocol_failure("PostgreSQL binary timestamp has invalid length");
             }
@@ -1156,20 +772,19 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 }
             }
             return;
-        case pg_numeric_oid:
+        case pg_field_codec::binary_numeric:
             append_pg_binary_numeric_field(storage, bytes, len);
             return;
-        case pg_jsonb_oid:
+        case pg_field_codec::binary_jsonb:
             if (len == 0U || std::to_integer<std::uint8_t>(bytes[0]) != 1U) {
                 throw postgresql_protocol_failure("PostgreSQL binary jsonb version unsupported");
             }
             db_result_access::append_text(storage, std::string_view(raw_ptr + 1, len - 1U));
             return;
-        case pg_inet_oid:
-        case pg_cidr_oid:
+        case pg_field_codec::binary_inet:
             db_result_access::append_text(storage, format_pg_binary_inet(bytes, len));
             return;
-        case pg_time_oid:
+        case pg_field_codec::binary_time:
             if (len != 8U) {
                 throw postgresql_protocol_failure("PostgreSQL binary time has invalid length");
             }
@@ -1215,39 +830,18 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 db_result_access::append_text(storage, text);
             }
             return;
-        default:
-            if (postgresql_text_oid(oid)) {
-                db_result_access::append_text(storage, std::string_view(raw_ptr, len));
-                return;
-            }
-            if (postgresql_known_array_oid(oid)) {
-                db_result_access::append_text(storage, format_pg_binary_array_text(bytes, len));
-                return;
-            }
-            if (oid >= pg_first_normal_oid) {
-                // User-defined types (such as ENUM labels created by schema DDL
-                // or custom arrays): decode 1-D arrays if array header matches,
-                // otherwise enum/citext wire format is UTF-8 label bytes.
-                const std::string_view raw_sv(raw_ptr, len);
-                if (len >= 12U && raw_sv.find('\0') != std::string_view::npos) {
-                    const auto ndim = read_be_i32(bytes);
-                    const auto has_null = read_be_i32(bytes + 4);
-                    if ((ndim == 0 || ndim == 1) && (has_null == 0 || has_null == 1)) {
-                        try {
-                            db_result_access::append_text(storage, format_pg_binary_array_text(bytes, len));
-                            return;
-                        } catch (const db_error&) {
-                        }
-                    }
-                }
-                if (raw_sv.find('\0') == std::string_view::npos) {
-                    db_result_access::append_text(storage, raw_sv);
-                    return;
-                }
-            }
-            db_result_access::append_bytes(storage, byte_view(bytes, len));
-            return;
+        case pg_field_codec::unsupported_binary:
+            throw postgresql_protocol_failure("PostgreSQL returned a binary field without a negotiated decoder");
     }
+    db_result_access::append_text(storage, raw);
+}
+
+void append_pg_single_row(db_rows_storage& storage, const PGresult& result, std::size_t field_count) {
+    for (std::size_t field = 0; field < field_count; ++field) {
+        const int column = static_cast<int>(field);
+        append_pg_field(storage, result, 0, column, pg_result_codec(result, column));
+    }
+    db_result_access::finish_row(storage);
 }
 
 void materialize_result_storage(db_rows& output, PGresult& result_value) {
@@ -1261,10 +855,24 @@ void materialize_result_storage(db_rows& output, PGresult& result_value) {
     db_result_access::reserve_result(storage, row_count, field_count);
     populate_postgresql_column_names(storage.column_names_, result_value, field_count);
     db_result_access::finalize_columns(storage);
-    for (std::size_t row = 0; row < row_count; ++row) {
-        const int r = static_cast<int>(row);
+    if (row_count == 0) {
+        return;
+    }
+    if (row_count == 1) {
+        append_pg_single_row(storage, result_value, field_count);
+        return;
+    }
+
+    // RowDescription is constant across the PGresult, not across executions.
+    std::array<pg_field_codec, 64> local;
+    const auto wide = field_count > local.size() ? std::make_unique_for_overwrite<pg_field_codec[]>(field_count) : nullptr;
+    auto* const codecs = wide ? wide.get() : local.data();
+    for (std::size_t field = 0; field < field_count; ++field) {
+        codecs[field] = pg_result_codec(result_value, static_cast<int>(field));
+    }
+    for (int row = 0; row < raw_rows; ++row) {
         for (std::size_t field = 0; field < field_count; ++field) {
-            append_pg_field(storage, result_value, r, static_cast<int>(field));
+            append_pg_field(storage, result_value, row, static_cast<int>(field), codecs[field]);
         }
         db_result_access::finish_row(storage);
     }
@@ -1276,10 +884,7 @@ void materialize_stream_single_row(PGresult& result_value, db_rows_storage& row_
         throw postgresql_protocol_failure("PostgreSQL stream row does not match its result metadata");
     }
     db_result_access::clear_stream_row(row_storage);
-    for (std::size_t field = 0; field < field_count; ++field) {
-        append_pg_field(row_storage, result_value, 0, static_cast<int>(field));
-    }
-    db_result_access::finish_row(row_storage);
+    append_pg_single_row(row_storage, result_value, field_count);
 }
 
 struct postgresql_result_deleter final {
@@ -1450,26 +1055,28 @@ void remember_sql_error(pg_conn& connection, const PGresult& result_value, std::
     return true;
 }
 
-void store_postgresql_column_oids(std::vector<unsigned int>& target, const PGresult& result_value) {
-    const auto field_count = postgresql_field_count(result_value);
-    target.resize(field_count);
-    for (std::size_t i = 0; i < field_count; ++i) {
-        target[i] = static_cast<unsigned int>(PQftype(&result_value, static_cast<int>(i)));
-    }
-}
-
 void apply_postgresql_describe_result(
     postgresql_cached_statement& payload,
     const PGresult& result_value,
     std::uint64_t describe_ddl_epoch,
     bool check_existing_drift,
     bool& column_drift) {
-    if (check_existing_drift && payload.has_describe_ && !postgresql_column_oids_match(result_value, payload.column_oids_)) {
-        column_drift = true;
-        return;
+    if (check_existing_drift && payload.result_format_ != postgresql_result_format::undescribed) {
+        if (!postgresql_column_oids_match(result_value, payload.column_oids_)) {
+            column_drift = true;
+            return;
+        }
+    } else {
+        const auto count = postgresql_field_count(result_value);
+        payload.column_oids_.resize(count);
+        bool binary = count != 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto oid = PQftype(&result_value, static_cast<int>(i));
+            payload.column_oids_[i] = oid;
+            binary = binary && pg_codecs_for(oid).binary_ != pg_field_codec::unsupported_binary;
+        }
+        payload.result_format_ = binary ? postgresql_result_format::binary : postgresql_result_format::text;
     }
-    store_postgresql_column_oids(payload.column_oids_, result_value);
-    payload.has_describe_ = true;
     payload.verified_ddl_epoch_ = describe_ddl_epoch;
 }
 
@@ -1506,7 +1113,7 @@ void verify_postgresql_tuple_oids(
     if (!flight.statement_.has_value()) {
         return;
     }
-    if (const auto* payload = statements.payload(*flight.statement_); payload != nullptr && payload->has_describe_) {
+    if (const auto* payload = statements.payload(*flight.statement_); payload != nullptr && payload->result_format_ != postgresql_result_format::undescribed) {
         if (!postgresql_column_oids_match(result_value, payload->column_oids_)) {
             column_drift = true;
         }
@@ -1712,8 +1319,8 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
     postgresql_flight flight;
     flight.statement_ = lookup.statement_;
     flight.parses_ = lookup.inserted_;
-    const auto* payload = statements.payload(*lookup.statement_);
-    const char* name = payload->name_.data();
+    const auto& payload = *statements.payload(*lookup.statement_);
+    const char* name = payload.name_.data();
     if (lookup.evicted_.has_value()) {
         if (PQsendClosePrepared(connection, lookup.evicted_->name_.data()) == 0) {
             throw queue_failure("PQsendClosePrepared");
@@ -1722,7 +1329,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
         ++flight.setup_commands_;
     }
     const auto send_epoch = pool.ddl_epoch();
-    const bool epoch_drifted = !lookup.inserted_ && payload != nullptr && payload->verified_ddl_epoch_ != send_epoch;
+    const bool epoch_drifted = !lookup.inserted_ && payload.verified_ddl_epoch_ != send_epoch;
     if (lookup.inserted_) {
         if (PQsendClosePrepared(connection, name) == 0) {
             throw queue_failure("PQsendClosePrepared");
@@ -1746,7 +1353,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
         flight.describe_ddl_epoch_ = send_epoch;
         ++flight.setup_commands_;
     }
-    const int result_format = (!lookup.inserted_ && !epoch_drifted && payload != nullptr && payload->has_describe_ && postgresql_all_columns_binary_safe(payload->column_oids_)) ? 1 : 0;
+    const int result_format = !epoch_drifted && payload.result_format_ == postgresql_result_format::binary ? 1 : 0;
     if (PQsendQueryPrepared(connection, name, count, values, lengths, formats, result_format) == 0) {
         throw queue_failure("PQsendQueryPrepared");
     }

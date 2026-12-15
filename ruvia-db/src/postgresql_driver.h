@@ -100,11 +100,17 @@ struct postgresql_params final {
 // the expected Describe column OIDs and verified pool DDL epoch.
 using postgresql_statement_name = std::array<char, 39>;
 
+enum class postgresql_result_format : std::uint8_t {
+    undescribed,
+    text,
+    binary,
+};
+
 struct postgresql_cached_statement final {
     postgresql_statement_name name_{};
+    postgresql_result_format result_format_{postgresql_result_format::undescribed};
     std::vector<unsigned int> column_oids_{};
     std::uint64_t verified_ddl_epoch_{0};
-    bool has_describe_{false};
 };
 
 using postgresql_statement_cache = db_statement_cache<postgresql_cached_statement>;
