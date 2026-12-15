@@ -3,10 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <deque>
 #include <memory>
-#include <optional>
 #include <utility>
 #include <variant>
 
@@ -39,16 +38,8 @@ class http3_output_chunk {
     };
 
 public:
-    explicit http3_output_chunk(outbound_bytes&& owned) noexcept :
-        storage_(std::move(owned)) {}
-
-    explicit http3_output_chunk(std::size_t size) :
-        storage_(std::in_place_type<inline_run>, size) {
-        if (size > inline_capacity) {
-            storage_.emplace<heap_run>(std::make_unique_for_overwrite<std::byte[]>(size), size, size);
-        }
-    }
-
+    http3_output_chunk() noexcept :
+        storage_(std::in_place_type<inline_run>, std::size_t{0}) {}
     http3_output_chunk(const http3_output_chunk&) = delete;
     http3_output_chunk& operator=(const http3_output_chunk&) = delete;
     http3_output_chunk(http3_output_chunk&&) = delete;
@@ -70,6 +61,23 @@ public:
     }
 
 private:
+    void emplace(outbound_bytes&& owned) noexcept {
+        storage_.emplace<outbound_bytes>(std::move(owned));
+    }
+
+    // Vacant slots always hold an empty inline run.
+    void emplace(std::size_t size) {
+        if (size <= inline_capacity) {
+            std::get<inline_run>(storage_).size_ = size;
+        } else {
+            storage_.emplace<heap_run>(std::make_unique_for_overwrite<std::byte[]>(size), size, size);
+        }
+    }
+
+    void reset() noexcept {
+        storage_.emplace<inline_run>(std::size_t{0});
+    }
+
     // Only for initializing the newly enqueued copy.
     [[nodiscard]] mutable_byte_view writable_bytes() & noexcept RUVIA_LIFETIMEBOUND {
         if (auto* local = std::get_if<inline_run>(&storage_)) {
@@ -113,11 +121,45 @@ private:
 // pins its address until ACK, even if QUIC initially commits zero bytes.
 template <typename chunk_type>
 class http3_output_queue final {
+    // Appends, offers and ACKs advance independently. Keep their cursors on
+    // stable blocks; a sliding ACK window can wrap within the same block.
+    struct block final {
+        static constexpr unsigned capacity = 16;
+
+        [[nodiscard]] chunk_type& at(unsigned position) noexcept {
+            return chunks_[position % capacity];
+        }
+
+        std::array<chunk_type, capacity> chunks_;
+        std::unique_ptr<block> next_;
+        // Only the head links back to the tail. Ownership runs forward.
+        block* previous_{nullptr};
+        // [begin, provided) is pinned, [provided, end) is still editable.
+        // Rebase all three together when the front wraps.
+        std::uint16_t begin_{0};
+        std::uint16_t provided_{0};
+        std::uint16_t end_{0};
+    };
+
 public:
+    http3_output_queue() = default;
+    http3_output_queue(const http3_output_queue&) = delete;
+    http3_output_queue& operator=(const http3_output_queue&) = delete;
+    http3_output_queue(http3_output_queue&&) = delete;
+    http3_output_queue& operator=(http3_output_queue&&) = delete;
+
+    ~http3_output_queue() {
+        // Never recurse through an outstanding stream's block chain.
+        while (head_) {
+            auto retired = std::move(head_);
+            head_ = std::move(retired->next_);
+        }
+    }
+
     // Fill the returned suffix before offering it or appending again.
     [[nodiscard]] mutable_byte_view append_copy(std::size_t size) & RUVIA_LIFETIMEBOUND {
-        if (auto* tail = size < http3_output_chunk::max_run_bytes ? pending_tail() : nullptr) {
-            if (const auto dst = tail->try_extend(size); !dst.empty()) {
+        if (size < http3_output_chunk::max_run_bytes && has_unprovided()) {
+            if (const auto dst = pending_tail().try_extend(size); !dst.empty()) {
                 return dst;
             }
         }
@@ -129,67 +171,123 @@ public:
     }
 
     [[nodiscard]] bool has_unprovided() const noexcept {
-        return provided_ < static_cast<std::size_t>(first_.has_value()) + (overflow_ ? overflow_->size() : 0);
+        return first_state_ == state::pending || reader_;
     }
 
-    [[nodiscard]] chunk_type* pending_tail() noexcept {
-        if (!has_unprovided()) {
-            return nullptr;
+    [[nodiscard]] chunk_type& pending_tail() noexcept {
+        if (!head_) {
+            return first_;
         }
-        return has_overflow() ? &overflow_->back() : &*first_;
+        auto& tail = *head_->previous_;
+        return tail.at(tail.end_ - 1);
     }
 
     [[nodiscard]] chunk_type& provide() noexcept {
-        const auto index = provided_++;
-        if (first_ && index == 0) {
-            return *first_;
+        if (first_state_ == state::pending) {
+            first_state_ = state::offered;
+            return first_;
         }
-        return (*overflow_)[index - static_cast<std::size_t>(first_.has_value())];
+        auto& current = *reader_;
+        auto& chunk = current.at(current.provided_++);
+        if (current.provided_ == current.end_) {
+            reader_ = current.next_.get();
+        }
+        return chunk;
     }
 
     [[nodiscard]] const chunk_type* in_flight() const noexcept {
-        if (provided_ == 0) {
-            return nullptr;
+        if (first_state_ != state::empty) {
+            return first_state_ == state::offered ? &first_ : nullptr;
         }
-        return first_ ? &*first_ : &overflow_->front();
+        return head_ && head_->provided_ != head_->begin_ ? &head_->at(head_->begin_) : nullptr;
     }
 
     void pop_front() noexcept {
-        if (first_) {
+        if (first_state_ != state::empty) {
             first_.reset();
-        } else {
-            overflow_->pop_front();
+            first_state_ = state::empty;
+            return;
         }
-        --provided_;
+        auto& front = *head_;
+        auto& chunk = front.at(front.begin_++);
+        if (front.begin_ == front.end_) {
+            auto retired = std::move(head_);
+            head_ = std::move(retired->next_);
+            if (head_) {
+                head_->previous_ = retired->previous_;
+            }
+            return;
+        }
+        chunk.reset();
+        if (front.begin_ == block::capacity) {
+            front.begin_ = 0;
+            front.provided_ -= block::capacity;
+            front.end_ -= block::capacity;
+        }
     }
 
     void pop_back() noexcept {
-        if (has_overflow()) {
-            overflow_->pop_back();
-        } else {
+        if (!head_) {
             first_.reset();
+            first_state_ = state::empty;
+            return;
+        }
+        auto& tail = *head_->previous_;
+        --tail.end_;
+        if (reader_ == &tail && tail.provided_ == tail.end_) {
+            reader_ = nullptr;
+        }
+        if (tail.end_ != tail.begin_) {
+            tail.at(tail.end_).reset();
+        } else if (&tail == head_.get()) {
+            head_.reset();
+        } else {
+            head_->previous_ = tail.previous_;
+            tail.previous_->next_.reset();
         }
     }
 
 private:
     template <typename value_type>
     chunk_type& emplace_back(value_type&& value) {
-        if (!first_ && !has_overflow()) {
-            return first_.emplace(std::forward<value_type>(value));
+        if (first_state_ == state::empty && !head_) {
+            first_.emplace(std::forward<value_type>(value));
+            first_state_ = state::pending;
+            return first_;
         }
-        if (!overflow_) {
-            overflow_ = std::make_unique<std::deque<chunk_type>>();
+        auto* tail = head_ ? head_->previous_ : nullptr;
+        if (tail && tail->end_ < tail->begin_ + block::capacity) {
+            auto& chunk = tail->at(tail->end_);
+            chunk.emplace(std::forward<value_type>(value));
+            if (!reader_) {
+                reader_ = tail;
+            }
+            ++tail->end_;
+            return chunk;
         }
-        return overflow_->emplace_back(std::forward<value_type>(value));
+        auto next = std::make_unique_for_overwrite<block>();
+        auto& chunk = next->at(0);
+        chunk.emplace(std::forward<value_type>(value));
+        next->end_ = 1;
+        next->previous_ = tail;
+        if (!reader_) {
+            reader_ = next.get();
+        }
+        auto& link = tail ? tail->next_ : head_;
+        link = std::move(next);
+        head_->previous_ = link.get();
+        return chunk;
     }
 
-    [[nodiscard]] bool has_overflow() const noexcept {
-        return overflow_ && !overflow_->empty();
-    }
-
-    std::optional<chunk_type> first_;
-    std::unique_ptr<std::deque<chunk_type>> overflow_;
-    std::size_t provided_{0};
+    enum class state : std::uint8_t {
+        empty,
+        pending,
+        offered,
+    };
+    chunk_type first_;
+    std::unique_ptr<block> head_;
+    block* reader_{nullptr};
+    state first_state_{state::empty};
 };
 
 }  // namespace ruvia::detail

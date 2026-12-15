@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -20,10 +19,7 @@ namespace ruvia::detail {
 // when QUIC first accepts bytes, not when they are queued or offered.
 class http3_control_extension_output final {
     struct origin_run final : http3_output_chunk {
-        using http3_output_chunk::http3_output_chunk;
-
-        // A peek pins the bytes, but only a commit assigns a wire interval.
-        std::uint64_t wire_begin_{(std::numeric_limits<std::uint64_t>::max)()};
+        std::uint64_t wire_begin_{0};
     };
 
 public:

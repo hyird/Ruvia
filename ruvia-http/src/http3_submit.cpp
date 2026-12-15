@@ -52,12 +52,13 @@ void http3_connection::impl::body_output::append(byte_view bytes, outbound_bytes
 }
 
 void http3_connection::impl::body_output::discard_unprovided(outbound_bytes* restore) noexcept {
-    while (auto* last = chunks_.pending_tail()) {
-        pending_bytes_ -= last->bytes().size();
+    while (chunks_.has_unprovided()) {
+        auto& last = chunks_.pending_tail();
+        pending_bytes_ -= last.bytes().size();
         // A failed resume has exactly one new chunk: the reader had stalled
         // for lack of data. Give an adopted payload back before unlinking it.
         if (restore != nullptr) {
-            *restore = std::move(*last).take_owner();
+            *restore = std::move(last).take_owner();
         }
         chunks_.pop_back();
     }

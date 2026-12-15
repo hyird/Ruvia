@@ -66,13 +66,18 @@ int http3_control_extension_output::acknowledge(nghttp3_conn* connection, std::i
     // bounded the ACK by committed bytes, including any partial last frame.
     const auto end = ack_offset_ + bytes;
     while (const auto* current = runs_ ? runs_->in_flight() : nullptr) {
-        if (current->wire_begin_ >= end) {
+        // An offer pins a reusable slot, but only a commit assigns its interval.
+        if ((current == writing_ && written_ == 0) || current->wire_begin_ >= end) {
             break;
         }
         const auto run_end = current->wire_begin_ + current->bytes().size();
         const auto covered = (std::min)(run_end, end) - (std::max)(current->wire_begin_, ack_offset_);
         pending_bytes_ -= static_cast<std::size_t>(covered);
         bytes -= covered;
+        if (pending_bytes_ == 0) {
+            runs_.reset();
+            break;
+        }
         if (run_end > end) {
             break;
         }

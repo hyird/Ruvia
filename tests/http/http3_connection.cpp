@@ -3754,6 +3754,42 @@ TEST(Ruvia, http3_partial_body_ack_preserves_later_chunks_and_reset_discards_onl
     EXPECT_EQ(peers.client_.unacknowledged_data_bytes(0), 0U);
 }
 
+TEST(Ruvia, http3_rolling_acks_keep_later_data_pinned_across_a_write_reset) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.bind());
+    http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
+    auto& client = peers.client_;
+
+    // Keep one delivery in flight. Grow the backlog after the ACK window
+    // has slid, then cancel a second burst before the reader sees it.
+    std::vector<http3_withheld_acknowledgement> in_flight;
+    std::string expected;
+    constexpr unsigned burst = 64;
+    for (unsigned round = 0; round <= burst; ++round) {
+        const auto count = round == burst ? burst : 1U;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto value = static_cast<unsigned char>(expected.size());
+            expected.push_back(static_cast<char>(value));
+            ASSERT_EQ(client.submit_data(0, std::vector<std::byte>{std::byte{value}}).consumed_bytes_, 1U);
+        }
+        std::vector<http3_withheld_acknowledgement> next;
+        ASSERT_TRUE(relay_http3(client, peers.server_, server, peers.timestamp_, &next));
+        ASSERT_TRUE(acknowledge_http3(client, in_flight));
+        in_flight = std::move(next);
+        ASSERT_EQ(client.unacknowledged_data_bytes(0), count);
+    }
+    EXPECT_EQ(server.data(0), expected);
+
+    for (unsigned i = 0; i < burst; ++i) {
+        ASSERT_EQ(client.submit_data(0, std::string(64, 'x')).consumed_bytes_, 64U);
+    }
+    ASSERT_EQ(client.shutdown_stream_write(0), ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(client.unacknowledged_data_bytes(0), burst);
+    ASSERT_TRUE(acknowledge_http3(client, in_flight));
+    EXPECT_EQ(client.unacknowledged_data_bytes(0), 0U);
+}
+
 TEST(Ruvia, http3_transport_backpressure_preserves_data_trailers_and_fin) {
     http3_peers peers({.max_stream_output_bytes_ = 4}, {.qpack_max_dtable_capacity_ = 0});
     ASSERT_TRUE(peers.bind());
