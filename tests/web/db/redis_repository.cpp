@@ -651,6 +651,54 @@ TEST(Ruvia, redis_repository_live_duplicate_insert_preserves_projected_entity) {
     });
 }
 
+RUVIA_REDIS_ENTITY(redis_projection_row, "projection", RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(id, std::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(score, std::int32_t, ruvia::redis_column_options{.nullable_ = true}));
+
+TEST(Ruvia, redis_repository_live_projection_owns_order_and_checks_hidden_identity) {
+    with_live_redis_repository([](ruvia::redis_client& connected) -> ruvia::task<void> {
+        constexpr std::string_view id("a\0b", 3);
+        const auto executor = connected.executor();
+        const auto repo = executor.repository<redis_projection_row>();
+        redis_projection_row row;
+        row.set<"id">(id).set<"name">("Ada");
+        EXPECT_EQ((co_await repo.insert(row)).affected_entities(), 1U);
+
+        auto lookup = [&] {
+            std::string field = "name";
+            const std::array<ruvia::borrowed_text, 2> projection{"score", field};
+            return repo.find_first({.where_ = redis_projection_row::column<"id">() == id, .select_ = projection});
+        }();
+        const auto projected = co_await std::move(lookup);
+        EXPECT_TRUE(projected.has_value());
+        if (projected) {
+            EXPECT_FALSE(projected->is_set<"id">());
+            EXPECT_TRUE(projected->is_null<"score">());
+            EXPECT_EQ(projected->get<"name">(), "Ada");
+            EXPECT_FALSE(projected->is_dirty<"name">());
+        }
+
+        constexpr std::array<std::string_view, 2> explicit_key{"score", "id"};
+        const auto keyed = co_await repo.find_by_id(id, explicit_key);
+        EXPECT_TRUE(keyed.has_value());
+        if (keyed) {
+            EXPECT_EQ(keyed->get<"id">(), id);
+            EXPECT_FALSE(keyed->is_set<"name">());
+        }
+
+        const auto key = std::string("projection:").append(id);
+        (void)co_await executor.hset(key, "id", "different");
+        constexpr std::array<std::string_view, 1> name_only{"name"};
+        try {
+            (void)co_await repo.find_by_id(id, name_only);
+            ADD_FAILURE() << "accepted a mismatched unselected primary key";
+        } catch (const ruvia::redis_error& error) {
+            EXPECT_EQ(error.code(), ruvia::backend_error_code::protocol_error);
+        }
+        (void)co_await executor.del(key);
+        EXPECT_FALSE((co_await repo.find_by_id(id, name_only)).has_value());
+        EXPECT_FALSE((co_await repo.find_by_id(id, explicit_key)).has_value());
+    });
+}
+
 TEST(Ruvia, redis_repository_live_sorted_pages_reflect_native_hash_update) {
     const auto mapping = ruvia::redis_search_mapping::create<redis_search_page_row>({
         .indexes_ = {
@@ -988,6 +1036,9 @@ TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
         EXPECT_TRUE(throws_invalid_argument([&] {
             (void)repository.find_first({.where_ = test_redis_user::column<"id">() == ""});
         }));
+        EXPECT_TRUE(throws_invalid_argument([&] {
+            (void)repository.find_by_id("u-1", {"name", "name"});
+        }));
         for (const auto invalid : {std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::min() + 5, std::int64_t{-1}}) {
             EXPECT_TRUE(throws_invalid_argument([&] {
                 (void)repository.find_first({.limit_ = invalid});
@@ -1090,6 +1141,22 @@ TEST(Ruvia, redis_predicate_self_combination_preserves_operands) {
     }
 }
 
+TEST(Ruvia, redis_predicate_preserves_nested_right_groups_and_copied_lists) {
+    const auto mapping = ruvia::redis_search_mapping::create<redis_query_user>({
+        .indexes_ = {{.column_ = "age", .kind_ = redis_index_kind::numeric}, {.column_ = "email", .kind_ = redis_index_kind::text}},
+    });
+    constexpr auto age = redis_query_user::column<"age">();
+    constexpr auto email = redis_query_user::column<"email">();
+    auto group = age.between(18, 65) || !(email.matches(" \talpha \n") && age.in({21, 42}));
+    const auto copy = group;
+    group.and_where(group);
+    const auto nested = mapping.compile_find({.where_ = (age == 7) && copy});
+    EXPECT_EQ(nested.arguments()[2], "(@age:[7 7] (@age:[18 65]|-((@email:(alpha) (@age:[21 21]|@age:[42 42])))))");
+    const auto repeated = mapping.compile_find({.where_ = group});
+    const auto original = mapping.compile_find({.where_ = copy});
+    EXPECT_EQ(repeated.arguments()[2], "(" + original.arguments()[2] + " " + original.arguments()[2] + ")");
+}
+
 TEST(Ruvia, redis_predicate_negation_and_entity_column_name) {
     static_assert(redis_query_user::column_name<"email">() == "email");
     const auto mapping = ruvia::redis_search_mapping::create<redis_query_user>({
@@ -1165,6 +1232,8 @@ TEST(Ruvia, redis_search_mapping_rejects_invalid_schema_and_query_fields_offline
     EXPECT_THROW((void)mapping.compile_find({.where_ = redis_query_user::column<"age">() == std::uint64_t{9007199254740992}}), std::invalid_argument);
     EXPECT_THROW((void)mapping.compile_find({.order_ = redis_query_user::column<"age">().asc()}, ruvia::redis_search_mode::count), std::invalid_argument);
     EXPECT_THROW((void)mapping.compile_find({.order_ = redis_query_user::column<"age">().asc()}), std::invalid_argument);
+    constexpr std::array<ruvia::borrowed_text, 2> duplicate{"email", "email"};
+    EXPECT_THROW((void)mapping.compile_find({.select_ = duplicate}, ruvia::redis_search_mode::count), std::invalid_argument);
     const auto no_indexes = mapping_type::create<redis_query_user>();
     EXPECT_THROW((void)no_indexes.compile_create_index(), std::invalid_argument);
 }

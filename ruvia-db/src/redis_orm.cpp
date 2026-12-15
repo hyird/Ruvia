@@ -21,13 +21,6 @@
 
 namespace ruvia::detail {
 
-struct redis_predicate_access final {
-    // Null for an empty predicate.
-    static const redis_predicate_storage* storage(const redis_predicate& predicate) noexcept {
-        return predicate.storage_.get();
-    }
-};
-
 namespace {
 
 // ARGV: mode, ttl policy, milliseconds, required count, required names,
@@ -180,8 +173,6 @@ std::string tag_sort_field(std::string_view column) {
     return result;
 }
 
-using node_kind = redis_predicate_node::kind_type;
-
 [[noreturn]] void throw_inexact_redis_number() {
     throw std::invalid_argument("numeric search values must be finite and within the exact integer range of Redis Search");
 }
@@ -262,14 +253,18 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
     const std::span<char, redis_scalar_scratch_size> scratch(buffer.data() + 1, redis_scalar_scratch_size);
     std::string_view number;
     switch (value.kind()) {
-        case redis_literal_kind::signed_integer:
-            require_redis_exact_number(static_cast<double>(value.signed_value()));
-            number = encode_redis_number(value.signed_value(), scratch);
+        case redis_literal_kind::signed_integer: {
+            const auto integer = value.signed_value();
+            require_redis_exact_number(static_cast<double>(integer));
+            number = encode_redis_number(integer, scratch);
             break;
-        case redis_literal_kind::unsigned_integer:
-            require_redis_exact_number(static_cast<double>(value.unsigned_value()));
-            number = encode_redis_number(value.unsigned_value(), scratch);
+        }
+        case redis_literal_kind::unsigned_integer: {
+            const auto integer = value.unsigned_value();
+            require_redis_exact_number(static_cast<double>(integer));
+            number = encode_redis_number(integer, scratch);
             break;
+        }
         case redis_literal_kind::real: {
             const double real = value.real_value();
             require_redis_exact_number(real);
@@ -342,19 +337,14 @@ using redis_numeric_bound_buffer = std::array<char, redis_scalar_scratch_size + 
 // a literal, the IN list or the BETWEEN lower bound.
 struct redis_column_comparison final {
     const redis_column_info& column_;
-    const redis_predicate_node& operand_;
     redis_index_kind index_kind_;
 };
 
-[[nodiscard]] redis_column_comparison column_comparison(const redis_mapping& mapping, std::span<const redis_predicate_node> nodes, const redis_predicate_node& node) {
-    if (node.operands_.size() < 2U || nodes[node.operands_[0]].kind_ != node_kind::field) {
-        throw std::logic_error("invalid Redis predicate expression");
-    }
-    const auto& field = nodes[node.operands_[0]];
-    validate_entity_prefix(mapping.prefix_, field.entity_prefix_);
-    const auto& column = find_column_info(mapping.columns_, field.field_);
+[[nodiscard]] redis_column_comparison column_comparison(const redis_mapping& mapping, const redis_predicate_node& node) {
+    validate_entity_prefix(mapping.prefix_, node.entity_prefix_);
+    const auto& column = find_column_info(mapping.columns_, node.field_);
     const auto ordinal = static_cast<std::size_t>(&column - mapping.columns_.data());
-    return {column, nodes[node.operands_[1]], mapping.column_index_kinds_[ordinal]};
+    return {column, mapping.column_index_kinds_[ordinal]};
 }
 
 [[nodiscard]] bool needs_text_escape(unsigned char ch) noexcept {
@@ -493,73 +483,65 @@ void append_escaped_text_word(std::string& output, std::string_view token) {
     }
 }
 
-void append_escaped_text_tokens(std::string& output, std::string_view raw, bool wrap_prefix, bool wrap_suffix, bool wrap_group_always) {
+void append_escaped_text_tokens(std::string& output, std::string_view raw, redis_predicate_op operation) {
     if (raw.empty()) {
         throw std::invalid_argument("Redis TEXT query must not be empty");
     }
-    auto for_each_token = [raw](auto&& emit) {
-        std::size_t pos = 0;
-        while (pos < raw.size()) {
-            while (pos < raw.size() && is_text_whitespace(static_cast<unsigned char>(raw[pos]))) {
-                ++pos;
-            }
-            const std::size_t start = pos;
-            while (pos < raw.size() && !is_text_whitespace(static_cast<unsigned char>(raw[pos]))) {
-                ++pos;
-            }
-            if (pos > start) {
-                emit(raw.substr(start, pos - start));
-            }
+    const auto skip_space = [&raw] {
+        while (!raw.empty() && is_text_whitespace(static_cast<unsigned char>(raw.front()))) {
+            raw.remove_prefix(1);
         }
     };
-    std::size_t count = 0;
-    for_each_token([&](std::string_view) noexcept {
-        ++count;
-    });
-    if (count == 0U) {
+    skip_space();
+    if (raw.empty()) {
         throw std::invalid_argument("Redis TEXT query must contain at least one token");
     }
-    const bool group = wrap_group_always || count > 1U;
-    if (group) {
-        output.push_back('(');
-    }
+    // The first token's trailing whitespace settles whether a group is needed.
+    bool group = false;
     bool first = true;
-    for_each_token([&](std::string_view token) {
-        if (!first) {
+    while (!raw.empty()) {
+        std::size_t length = 1;
+        while (length < raw.size() && !is_text_whitespace(static_cast<unsigned char>(raw[length]))) {
+            ++length;
+        }
+        const auto token = raw.substr(0, length);
+        raw.remove_prefix(length);
+        skip_space();
+        if (first) {
+            group = operation == redis_predicate_op::matches || !raw.empty();
+            if (group) {
+                output.push_back('(');
+            }
+            first = false;
+        } else {
             output.push_back(' ');
         }
-        first = false;
-        if (wrap_prefix) {
+        if (operation == redis_predicate_op::contains) {
             output.push_back('*');
         }
         append_escaped_text_word(output, token);
-        if (wrap_suffix) {
+        if (operation != redis_predicate_op::matches) {
             output.push_back('*');
         }
-    });
+    }
     if (group) {
         output.push_back(')');
     }
 }
 
-void append_text_term(std::string& output, std::string_view field, std::string_view raw, redis_binary_operator operation) {
-    output.reserve(output.size() + 8U + field.size() + raw.size());
+void append_text_term(std::string& output, std::string_view field, std::string_view raw, redis_predicate_op operation) {
     output.push_back('@');
     output.append(field);
     output.push_back(':');
     switch (operation) {
-        case redis_binary_operator::equal:
-        case redis_binary_operator::not_equal:
+        case redis_predicate_op::equal:
+        case redis_predicate_op::not_equal:
             append_escaped_text_phrase(output, raw);
             return;
-        case redis_binary_operator::matches:
-            append_escaped_text_tokens(output, raw, false, false, true);
-            return;
-        case redis_binary_operator::starts_with:
-            append_escaped_text_tokens(output, raw, false, true, false);
-            return;
-        case redis_binary_operator::contains:
-            append_escaped_text_tokens(output, raw, true, true, false);
+        case redis_predicate_op::matches:
+        case redis_predicate_op::starts_with:
+        case redis_predicate_op::contains:
+            append_escaped_text_tokens(output, raw, operation);
             return;
         default:
             throw std::invalid_argument("unsupported Redis TEXT predicate");
@@ -568,7 +550,6 @@ void append_text_term(std::string& output, std::string_view field, std::string_v
 
 // `@field:[low high]`; a bound prefixed with '(' is exclusive.
 void append_numeric_range(std::string& output, std::string_view field, std::string_view low, std::string_view high) {
-    output.reserve(output.size() + 5U + field.size() + low.size() + high.size());
     output.push_back('@');
     output.append(field);
     output.append(":[");
@@ -597,32 +578,32 @@ void append_presence(std::string& output, std::string_view field, redis_index_ki
 }
 
 // `field IS NULL` / `field IS NOT NULL`
-void append_null_comparison(std::string& output, std::string_view field, redis_index_kind kind, redis_binary_operator operation, const char* unsupported) {
-    if (operation == redis_binary_operator::equal) {
+void append_null_comparison(std::string& output, std::string_view field, redis_index_kind kind, redis_predicate_op operation, const char* unsupported) {
+    if (operation == redis_predicate_op::equal) {
         if (kind == redis_index_kind::numeric) {
             output.push_back('-');
             append_numeric_range(output, field, "-inf", "+inf");
         } else {
             append_ismissing(output, field, kind);
         }
-    } else if (operation == redis_binary_operator::not_equal) {
+    } else if (operation == redis_predicate_op::not_equal) {
         append_presence(output, field, kind);
     } else {
         throw std::invalid_argument(unsupported);
     }
 }
 
-void append_tag_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_column_kind column_kind, redis_binary_operator operation) {
+void append_tag_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_column_kind column_kind, redis_predicate_op operation) {
     if (value.kind() == redis_literal_kind::null) {
         append_null_comparison(output, field, redis_index_kind::tag, operation, "unsupported NULL TAG comparison");
         return;
     }
     const auto raw = raw_tag_value(value, column_kind);
     switch (operation) {
-        case redis_binary_operator::equal:
+        case redis_predicate_op::equal:
             append_tag_term(output, field, raw);
             return;
-        case redis_binary_operator::not_equal:
+        case redis_predicate_op::not_equal:
             output.push_back('(');
             append_presence(output, field, redis_index_kind::tag);
             output.append(" -");
@@ -634,7 +615,7 @@ void append_tag_comparison(std::string& output, std::string_view field, const re
     }
 }
 
-void append_text_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_binary_operator operation) {
+void append_text_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_predicate_op operation) {
     if (value.kind() == redis_literal_kind::null) {
         append_null_comparison(output, field, redis_index_kind::text, operation, "unsupported NULL TEXT comparison");
         return;
@@ -643,32 +624,31 @@ void append_text_comparison(std::string& output, std::string_view field, const r
         throw std::invalid_argument("Redis TEXT predicate requires a string value");
     }
     const auto raw = value.text();
-    if (operation == redis_binary_operator::not_equal) {
+    if (operation == redis_predicate_op::not_equal) {
         output.push_back('(');
         append_presence(output, field, redis_index_kind::text);
         output.append(" -");
-        append_text_term(output, field, raw, redis_binary_operator::equal);
+        append_text_term(output, field, raw, redis_predicate_op::equal);
         output.push_back(')');
         return;
     }
     append_text_term(output, field, raw, operation);
 }
 
-void append_numeric_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_binary_operator operation) {
+void append_numeric_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_predicate_op operation) {
     if (value.kind() == redis_literal_kind::null) {
         append_null_comparison(output, field, redis_index_kind::numeric, operation, "unsupported NULL NUMERIC comparison");
         return;
     }
     redis_numeric_bound_buffer number_buffer;
     switch (operation) {
-        case redis_binary_operator::equal: {
+        case redis_predicate_op::equal: {
             const auto number = format_canonical_numeric(number_buffer, value);
             append_numeric_range(output, field, number, number);
             return;
         }
-        case redis_binary_operator::not_equal: {
+        case redis_predicate_op::not_equal: {
             const auto number = format_canonical_numeric(number_buffer, value);
-            output.reserve(output.size() + 23U + field.size() * 2U + number.size() * 2U);
             output.push_back('(');
             append_numeric_range(output, field, "-inf", "+inf");
             output.append(" -");
@@ -676,22 +656,22 @@ void append_numeric_comparison(std::string& output, std::string_view field, cons
             output.push_back(')');
             return;
         }
-        case redis_binary_operator::less: {
+        case redis_predicate_op::less: {
             const auto number = format_canonical_numeric(number_buffer, value, true);
             append_numeric_range(output, field, "-inf", number);
             return;
         }
-        case redis_binary_operator::less_equal: {
+        case redis_predicate_op::less_equal: {
             const auto number = format_canonical_numeric(number_buffer, value);
             append_numeric_range(output, field, "-inf", number);
             return;
         }
-        case redis_binary_operator::greater: {
+        case redis_predicate_op::greater: {
             const auto number = format_canonical_numeric(number_buffer, value, true);
             append_numeric_range(output, field, number, "+inf");
             return;
         }
-        case redis_binary_operator::greater_equal: {
+        case redis_predicate_op::greater_equal: {
             const auto number = format_canonical_numeric(number_buffer, value);
             append_numeric_range(output, field, number, "+inf");
             return;
@@ -701,90 +681,74 @@ void append_numeric_comparison(std::string& output, std::string_view field, cons
     }
 }
 
+// A scalar can fit in the string's inline storage. An IN node, however,
+// emits a separate field expression for each literal in its list.
+void reserve_query_terms(std::string& output, std::size_t count) {
+    constexpr std::size_t estimated_term_bytes = 24;
+    if (count > 1 && count <= (output.max_size() - output.size()) / estimated_term_bytes) {
+        output.reserve(output.size() + count * estimated_term_bytes);
+    }
+}
+
 // Compiles one predicate tree against one repository mapping.
 class redis_query_compiler final {
 public:
     redis_query_compiler(const redis_mapping& mapping) noexcept :
         mapping_(mapping) {}
 
-    void append_predicate(std::string& output, const redis_predicate_storage& predicate) const {
-        append_expression(output, predicate.nodes_, predicate.nodes_[predicate.root_], 0U);
-    }
-
-    void validate_sort_field(std::string_view field) const {
-        (void)find_column_info(mapping_.columns_, field);
-        if (!mapping_.sortable(field)) {
-            throw std::invalid_argument("Redis order column is not sortable");
-        }
-    }
-
-    [[nodiscard]] std::string sort_field(std::string_view field) const {
-        validate_sort_field(field);
-        if (mapping_.index_kind(field) == redis_index_kind::tag) {
-            return tag_sort_field(field);
-        }
-        return std::string(field);
-    }
-
-private:
-    using nodes_type = std::span<const redis_predicate_node>;
-
-    void append_expression(std::string& output, nodes_type nodes, const redis_predicate_node& node, std::size_t depth) const {
+    void append_predicate(std::string& output, std::span<const redis_predicate_node> nodes, std::size_t depth = 0) const {
         constexpr std::size_t max_depth = 64U;
         if (depth > max_depth) {
             throw std::invalid_argument("Redis predicate nesting is too deep");
         }
-        if (node.kind_ == node_kind::between) {
-            append_between(output, nodes, node);
-            return;
-        }
-        if (node.kind_ == node_kind::logical_not) {
-            if (node.operands_.empty()) {
-                throw std::logic_error("invalid Redis predicate expression");
-            }
-            output.append("-(");
-            append_expression(output, nodes, nodes[node.operands_[0]], depth + 1U);
-            output.push_back(')');
-            return;
-        }
-        switch (node.binary_) {
-            case redis_binary_operator::logical_and:
-            case redis_binary_operator::logical_or:
-                if (node.operands_.size() < 2U) {
-                    throw std::logic_error("invalid Redis predicate expression");
-                }
-                output.push_back('(');
-                append_expression(output, nodes, nodes[node.operands_[0]], depth + 1U);
-                output.push_back(node.binary_ == redis_binary_operator::logical_and ? ' ' : '|');
-                append_expression(output, nodes, nodes[node.operands_[1]], depth + 1U);
+        const auto& node = nodes.back();
+        const auto children = nodes.first(nodes.size() - 1);
+        switch (node.operation_) {
+            case redis_predicate_op::logical_not:
+                output.append("-(");
+                append_predicate(output, children, depth + 1);
                 output.push_back(')');
                 return;
-            case redis_binary_operator::in:
-            case redis_binary_operator::not_in:
-                append_in_list(output, nodes, node);
+            case redis_predicate_op::logical_and:
+            case redis_predicate_op::logical_or: {
+                const auto right_size = std::get<std::size_t>(node.operand_);
+                output.push_back('(');
+                append_predicate(output, children.first(children.size() - right_size), depth + 1);
+                output.push_back(node.operation_ == redis_predicate_op::logical_and ? ' ' : '|');
+                append_predicate(output, children.last(right_size), depth + 1);
+                output.push_back(')');
+                return;
+            }
+            case redis_predicate_op::between:
+                append_between(output, node);
+                return;
+            case redis_predicate_op::in:
+            case redis_predicate_op::not_in:
+                append_in_list(output, node);
                 return;
             default:
-                append_comparison(output, nodes, node);
+                append_comparison(output, node);
                 return;
         }
     }
 
-    void append_comparison(std::string& output, nodes_type nodes, const redis_predicate_node& node) const {
-        const auto comparison = column_comparison(mapping_, nodes, node);
+private:
+    void append_comparison(std::string& output, const redis_predicate_node& node) const {
+        const auto comparison = column_comparison(mapping_, node);
         const auto field = comparison.column_.name_;
-        const auto& value = comparison.operand_.literal_;
+        const auto& value = std::get<redis_literal>(node.operand_);
         if (comparison.column_.primary_key_ && comparison.column_.kind_ == redis_column_kind::text && value.kind() == redis_literal_kind::string && value.text().empty()) {
             throw std::invalid_argument("Redis primary key cannot be empty");
         }
         switch (require_index_kind(comparison.index_kind_)) {
             case redis_index_kind::tag:
-                append_tag_comparison(output, field, value, comparison.column_.kind_, node.binary_);
+                append_tag_comparison(output, field, value, comparison.column_.kind_, node.operation_);
                 return;
             case redis_index_kind::text:
-                append_text_comparison(output, field, value, node.binary_);
+                append_text_comparison(output, field, value, node.operation_);
                 return;
             case redis_index_kind::numeric:
-                append_numeric_comparison(output, field, value, node.binary_);
+                append_numeric_comparison(output, field, value, node.operation_);
                 return;
             default:
                 break;
@@ -792,11 +756,11 @@ private:
         throw std::invalid_argument("Redis query column has unsupported index kind");
     }
 
-    void append_in_list(std::string& output, nodes_type nodes, const redis_predicate_node& node) const {
-        const auto comparison = column_comparison(mapping_, nodes, node);
+    void append_in_list(std::string& output, const redis_predicate_node& node) const {
+        const auto comparison = column_comparison(mapping_, node);
         const auto field = comparison.column_.name_;
-        const auto& items = comparison.operand_.operands_;
-        const bool negated = node.binary_ == redis_binary_operator::not_in;
+        const auto& items = std::get<std::vector<redis_literal>>(node.operand_);
+        const bool negated = node.operation_ == redis_predicate_op::not_in;
         const auto kind = require_index_kind(comparison.index_kind_);
         if (items.empty() && negated) {
             append_presence(output, field, kind);
@@ -813,13 +777,14 @@ private:
                 output.append(":{n}");
             } else {
                 output.push_back('(');
-                append_text_term(output, field, "_ruvia_empty", redis_binary_operator::equal);
+                append_text_term(output, field, "_ruvia_empty", redis_predicate_op::equal);
                 output.append(" -");
-                append_text_term(output, field, "_ruvia_empty", redis_binary_operator::equal);
+                append_text_term(output, field, "_ruvia_empty", redis_predicate_op::equal);
                 output.push_back(')');
             }
             return;
         }
+        reserve_query_terms(output, items.size());
         output.push_back('(');
         if (negated) {
             append_presence(output, field, kind);
@@ -829,7 +794,7 @@ private:
             if (index != 0U) {
                 output.push_back('|');
             }
-            const auto& value = nodes[items[index]].literal_;
+            const auto& value = items[index];
             if (value.kind() == redis_literal_kind::null) {
                 throw std::invalid_argument("Redis IN list requires non-null literal values");
             }
@@ -842,7 +807,7 @@ private:
                 if (value.kind() != redis_literal_kind::string) {
                     throw std::invalid_argument("Redis TEXT IN list requires string values");
                 }
-                append_text_term(output, field, value.text(), redis_binary_operator::equal);
+                append_text_term(output, field, value.text(), redis_predicate_op::equal);
             } else {
                 redis_numeric_bound_buffer number_buffer;
                 const auto number = format_canonical_numeric(number_buffer, value);
@@ -855,14 +820,12 @@ private:
         }
     }
 
-    void append_between(std::string& output, nodes_type nodes, const redis_predicate_node& node) const {
-        const auto comparison = column_comparison(mapping_, nodes, node);
-        if (node.operands_.size() < 3U) {
-            throw std::logic_error("invalid Redis predicate expression");
-        }
+    void append_between(std::string& output, const redis_predicate_node& node) const {
+        const auto comparison = column_comparison(mapping_, node);
         const auto field = comparison.column_.name_;
-        const auto& lower = comparison.operand_.literal_;
-        const auto& upper = nodes[node.operands_[2]].literal_;
+        const auto& bounds = std::get<std::vector<redis_literal>>(node.operand_);
+        const auto& lower = bounds[0];
+        const auto& upper = bounds[1];
         if (require_index_kind(comparison.index_kind_) != redis_index_kind::numeric || lower.kind() == redis_literal_kind::null || upper.kind() == redis_literal_kind::null) {
             throw std::invalid_argument("Redis BETWEEN requires a NUMERIC indexed column");
         }
@@ -906,6 +869,14 @@ void require_exact_numeric_text(std::string_view value) {
 
 }  // namespace
 
+std::size_t redis_projection_column(std::span<const redis_column_info> columns, std::string_view name) {
+    if (name.empty()) {
+        throw std::invalid_argument("Redis projection field name must not be empty");
+    }
+    const auto& column = find_column_info(columns, name);
+    return static_cast<std::size_t>(&column - columns.data());
+}
+
 redis_mapping normalize_redis_mapping(std::span<const redis_column_info> columns, std::string_view prefix, const redis_repository_config& config) {
     if (prefix.empty()) {
         throw std::invalid_argument("Redis entity prefix cannot be empty");
@@ -935,7 +906,7 @@ redis_mapping normalize_redis_mapping(std::span<const redis_column_info> columns
             throw std::invalid_argument("invalid Redis index column name");
         }
         require_index_fits_column(index.kind_, column->kind_);
-        result_value.indexes_.push_back({std::string(field), index.kind_, index.sortable_});
+        result_value.indexes_.push_back({column->name_, index.kind_, index.sortable_});
         column_index_kind = index.kind_;
     }
     return result_value;
@@ -945,13 +916,7 @@ redis_mapping normalize_redis_mapping(std::span<const redis_column_info> columns
 
 namespace ruvia {
 
-redis_search_mapping::redis_search_mapping(const redis_search_mapping& other) :
-    mapping_{other.mapping_.columns_, std::string(other.mapping_.prefix_), std::string(other.mapping_.storage_prefix_), std::vector<detail::redis_index_definition>{}, std::vector<redis_index_kind>(other.mapping_.column_index_kinds_)} {
-    mapping_.indexes_.reserve(other.mapping_.indexes_.size());
-    for (const auto& index : other.mapping_.indexes_) {
-        mapping_.indexes_.push_back({std::string(index.column_), index.kind_, index.sortable_});
-    }
-}
+redis_search_mapping::redis_search_mapping(const redis_search_mapping& other) = default;
 
 redis_search_mapping& redis_search_mapping::operator=(const redis_search_mapping& other) {
     if (this != &other) {
@@ -983,14 +948,16 @@ void redis_search_mapping::require_valid() const {
 }
 
 redis_compiled_command redis_search_mapping::compile_find(const redis_find_options& options, redis_search_mode mode) const {
+    std::vector<std::uint8_t> projection(options.select_.empty() ? 0 : mapping_.columns_.size());
+    return redis_compiled_command(compile_search(options, mode, projection));
+}
+
+std::vector<std::string> redis_search_mapping::compile_search(const redis_find_options& options, redis_search_mode mode, std::span<std::uint8_t> projection) const {
     require_valid();
     const auto& mapping = mapping_;
     const detail::redis_query_compiler compiler(mapping);
     const auto offset = options.offset_ ? options.offset_->value() : 0U;
     const auto requested_limit = options.limit_ ? options.limit_->value() : redis_find_default_limit;
-    if (!std::in_range<std::int64_t>(offset) || !std::in_range<std::int64_t>(requested_limit)) {
-        throw std::invalid_argument("Redis search offset and limit must fit in 64-bit signed range");
-    }
     std::uint64_t limit = requested_limit;
     switch (mode) {
         case redis_search_mode::rows:
@@ -1007,10 +974,12 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
     std::optional<std::string> sort_field_name;
     if (options.order_.has_value()) {
         const auto& order = *options.order_;
-        if (limit == 0) {
-            compiler.validate_sort_field(order.column());
-        } else {
-            sort_field_name = compiler.sort_field(order.column());
+        const auto index = std::ranges::find(mapping.indexes_, order.column(), &detail::redis_index_definition::column_);
+        if (index == mapping.indexes_.end() || !index->sortable_) {
+            throw std::invalid_argument("Redis order column is not sortable");
+        }
+        if (limit != 0) {
+            sort_field_name = index->kind_ == redis_index_kind::tag ? detail::tag_sort_field(index->column_) : std::string(index->column_);
         }
         switch (order.direction()) {
             case order_direction::asc:
@@ -1020,25 +989,18 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
                 throw std::invalid_argument("invalid Redis order direction");
         }
     }
-    std::vector<std::string_view> selected_fields;
-    if (!options.select_.empty()) {
-        selected_fields.reserve(options.select_.size());
-        for (const auto& item : options.select_.view()) {
-            const auto field_name = item.view();
-            if (field_name.empty()) {
-                throw std::invalid_argument("Redis projection field name must not be empty");
-            }
-            (void)detail::find_column_info(mapping.columns_, field_name);
-            if (std::ranges::find(selected_fields, field_name) != selected_fields.end()) {
-                throw std::invalid_argument("duplicate Redis projection field");
-            }
-            selected_fields.push_back(field_name);
+    const auto selected_fields = options.select_.view();
+    for (const auto& item : selected_fields) {
+        const auto index = detail::redis_projection_column(mapping.columns_, item.view());
+        if (std::exchange(projection[index], 1) != 0) {
+            throw std::invalid_argument("duplicate Redis projection field");
         }
     }
     std::string query;
-    if (const auto* predicate = detail::redis_predicate_access::storage(options.where_)) {
-        query.reserve(predicate->nodes_.size() * 24U);
-        compiler.append_predicate(query, *predicate);
+    const auto& nodes = options.where_.nodes_;
+    if (!nodes.empty()) {
+        detail::reserve_query_terms(query, nodes.size());
+        compiler.append_predicate(query, nodes);
     } else {
         query = "*";
     }
@@ -1064,8 +1026,8 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
         std::string encoded_return_count;
         append_decimal(encoded_return_count, selected_fields.size());
         args.emplace_back(std::move(encoded_return_count));
-        for (const auto field_name : selected_fields) {
-            args.emplace_back(field_name);
+        for (const auto& field_name : selected_fields) {
+            args.emplace_back(field_name.view());
         }
     }
     if (sort_field_name.has_value()) {
@@ -1075,7 +1037,7 @@ redis_compiled_command redis_search_mapping::compile_find(const redis_find_optio
     }
     args.emplace_back("DIALECT");
     args.emplace_back("2");
-    return redis_compiled_command(std::move(args));
+    return args;
 }
 
 redis_compiled_command redis_search_mapping::compile_create_index() const {
@@ -1165,19 +1127,15 @@ redis_compiled_command redis_search_mapping::compile_drop_index() const {
 namespace ruvia::detail {
 
 std::optional<std::string_view> redis_primary_key(const redis_mapping& mapping, const redis_predicate& predicate, std::span<char, redis_scalar_scratch_size> scratch) {
-    const auto* storage = redis_predicate_access::storage(predicate);
-    if (storage == nullptr) {
+    if (predicate.empty() || predicate.nodes_.back().operation_ != redis_predicate_op::equal) {
         return std::nullopt;
     }
-    const auto& root = storage->nodes_[storage->root_];
-    if (root.kind_ != node_kind::binary || root.binary_ != redis_binary_operator::equal) {
-        return std::nullopt;
-    }
-    const auto comparison = column_comparison(mapping, storage->nodes_, root);
+    const auto& root = predicate.nodes_.back();
+    const auto comparison = column_comparison(mapping, root);
     if (!comparison.column_.primary_key_) {
         return std::nullopt;
     }
-    const auto& value = comparison.operand_.literal_;
+    const auto& value = std::get<redis_literal>(root.operand_);
     if (value.kind() == redis_literal_kind::null) {
         throw std::invalid_argument("Redis primary key cannot be NULL");
     }
@@ -1327,63 +1285,15 @@ bool redis_literal::boolean_value() const noexcept {
     return std::get<bool>(storage_);
 }
 
-redis_predicate_node::redis_predicate_node(kind_type kind) noexcept :
-    kind_(kind) {}
-
-redis_predicate_node::redis_predicate_node(redis_literal&& value) noexcept :
-    kind_(kind_type::literal),
-    literal_(std::move(value)) {}
-
-redis_predicate_node::redis_predicate_node(const redis_predicate_node& other, std::size_t offset) :
-    kind_(other.kind_),
-    binary_(other.binary_),
-    field_(other.field_),
-    entity_prefix_(other.entity_prefix_),
-    literal_(other.literal_),
-    operands_(other.operands_) {
-    for (auto& operand : operands_) {
-        operand += offset;
-    }
-}
-
-redis_predicate_storage::redis_predicate_storage(std::size_t initial_capacity) {
-    if (initial_capacity != 0) {
-        nodes_.reserve(initial_capacity);
-    }
-}
-
-std::size_t redis_predicate_storage::add(redis_predicate_node::kind_type kind) {
-    nodes_.emplace_back(kind);
-    return nodes_.size() - 1;
-}
-
-redis_index_kind redis_mapping::index_kind(std::string_view column) const noexcept {
-    for (const auto& index : indexes_) {
-        if (index.column_ == column) {
-            return index.kind_;
-        }
-    }
-    return redis_index_kind{};
-}
-
-bool redis_mapping::sortable(std::string_view column) const noexcept {
-    for (const auto& index : indexes_) {
-        if (index.column_ == column) {
-            return index.sortable_;
-        }
-    }
-    return false;
-}
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
-redis_predicate::redis_predicate(const redis_predicate& other) {
-    if (other.storage_) {
-        storage_ = std::make_unique<detail::redis_predicate_storage>(*other.storage_);
-    }
+redis_predicate::redis_predicate(detail::redis_predicate_node node) {
+    nodes_.push_back(std::move(node));
 }
+
+redis_predicate::redis_predicate(const redis_predicate& other) = default;
 
 redis_predicate& redis_predicate::operator=(const redis_predicate& other) {
     if (this != &other) {
@@ -1393,11 +1303,11 @@ redis_predicate& redis_predicate::operator=(const redis_predicate& other) {
 }
 
 bool redis_predicate::empty() const noexcept {
-    return storage_ == nullptr;
+    return nodes_.empty();
 }
 
 redis_predicate& redis_predicate::and_where(const redis_predicate& other) & {
-    return combine(detail::redis_binary_operator::logical_and, other);
+    return combine(detail::redis_predicate_op::logical_and, other);
 }
 
 redis_predicate&& redis_predicate::and_where(const redis_predicate& other) && {
@@ -1405,7 +1315,7 @@ redis_predicate&& redis_predicate::and_where(const redis_predicate& other) && {
 }
 
 redis_predicate& redis_predicate::or_where(const redis_predicate& other) & {
-    return combine(detail::redis_binary_operator::logical_or, other);
+    return combine(detail::redis_predicate_op::logical_or, other);
 }
 
 redis_predicate&& redis_predicate::or_where(const redis_predicate& other) && {
@@ -1413,12 +1323,12 @@ redis_predicate&& redis_predicate::or_where(const redis_predicate& other) && {
 }
 
 redis_predicate operator&&(redis_predicate left, const redis_predicate& right) {
-    left.append(detail::redis_binary_operator::logical_and, right);
+    left.append(detail::redis_predicate_op::logical_and, right);
     return left;
 }
 
 redis_predicate operator||(redis_predicate left, const redis_predicate& right) {
-    left.append(detail::redis_binary_operator::logical_or, right);
+    left.append(detail::redis_predicate_op::logical_or, right);
     return left;
 }
 
@@ -1426,21 +1336,12 @@ redis_predicate redis_predicate::operator!() const {
     if (empty()) {
         throw std::invalid_argument("cannot negate an empty Redis predicate");
     }
-    redis_predicate result(*this);
-    auto& storage = *result.storage_;
-    const auto operand = storage.root_;
-    storage.root_ = storage.add(detail::redis_predicate_node::kind_type::logical_not);
-    storage.nodes_[storage.root_].operands_ = {operand};
-    return result;
-}
-
-redis_predicate redis_predicate::create(std::size_t initial_capacity) {
     redis_predicate result;
-    result.storage_ = std::make_unique<detail::redis_predicate_storage>(initial_capacity);
+    result.append(detail::redis_predicate_op::logical_not, *this);
     return result;
 }
 
-redis_predicate& redis_predicate::combine(detail::redis_binary_operator operation, const redis_predicate& other) {
+redis_predicate& redis_predicate::combine(detail::redis_predicate_op operation, const redis_predicate& other) {
     if (other.empty()) {
         throw std::invalid_argument("cannot combine empty Redis predicates");
     }
@@ -1452,31 +1353,33 @@ redis_predicate& redis_predicate::combine(detail::redis_binary_operator operatio
     return *this;
 }
 
-void redis_predicate::append(detail::redis_binary_operator operation, const redis_predicate& right) {
-    if (empty() || right.empty()) {
+void redis_predicate::append(detail::redis_predicate_op operation, const redis_predicate& right) {
+    if (operation != detail::redis_predicate_op::logical_not && (empty() || right.empty())) {
         throw std::invalid_argument("cannot combine empty Redis predicates");
     }
-    auto& storage = *storage_;
-    const auto left_root = storage.root_;
-    const auto offset = storage.nodes_.size();
-    const auto right_root = right.storage_->root_ + offset;
-    const auto count = right.storage_->nodes_.size();
-    detail::redis_predicate_node root_node(detail::redis_predicate_node::kind_type::binary);
-    root_node.binary_ = operation;
-    root_node.operands_ = {left_root, right_root};
-    storage.nodes_.reserve(offset + count + 1);
+    const auto previous = nodes_.size();
+    const auto count = right.nodes_.size();
+    const auto available = nodes_.max_size() - previous;
+    if (count >= available) {
+        throw std::length_error("Redis predicate is too large");
+    }
+    const auto required = previous + count + 1;
+    if (required > nodes_.capacity()) {
+        nodes_.reserve(previous + (std::max)(count + 1, (std::min)(previous, available)));
+    }
+    // right may be *this. Copy only the original prefix, never a self-range
+    // insert; a failed literal copy must leave the old root intact.
     try {
         for (std::size_t index = 0; index < count; ++index) {
-            storage.nodes_.emplace_back(right.storage_->nodes_[index], offset);
+            nodes_.push_back(right.nodes_[index]);
         }
-        storage.nodes_.push_back(std::move(root_node));
     } catch (...) {
-        while (storage.nodes_.size() > offset) {
-            storage.nodes_.pop_back();
+        while (nodes_.size() > previous) {
+            nodes_.pop_back();
         }
         throw;
     }
-    storage.root_ = storage.nodes_.size() - 1;
+    nodes_.push_back({operation, count});
 }
 
 }  // namespace ruvia
