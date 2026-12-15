@@ -481,6 +481,19 @@ struct http_response_headers::set_cookie_storage_key final {
     std::string_view domain_;
     bool partitioned_;
 
+    [[nodiscard]] static std::optional<set_cookie_storage_key> parse(std::string_view value) noexcept {
+        const auto parsed = parse_set_cookie(value);
+        if (!parsed || !is_valid_http_header_name(parsed->name())) {
+            return std::nullopt;
+        }
+        return set_cookie_storage_key{
+            .name_ = parsed->name(),
+            .path_ = parsed->path(),
+            .domain_ = parsed->domain(),
+            .partitioned_ = parsed->has(http_set_cookie_attribute::partitioned),
+        };
+    }
+
     [[nodiscard]] bool matches(std::string_view value) const noexcept {
         // Stored field values have no leading OWS. Reject unrelated names
         // before parsing attributes; the parser handles OWS before '='.
@@ -598,16 +611,8 @@ http_response_header* http_response_headers::find_set_cookie_header(std::string_
     if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
         return nullptr;
     }
-    const auto parsed = parse_set_cookie(value);
-    if (!parsed || !is_valid_http_header_name(parsed->name())) {
-        return nullptr;
-    }
-    return find_set_cookie_header({
-        .name_ = parsed->name(),
-        .path_ = parsed->path(),
-        .domain_ = parsed->domain(),
-        .partitioned_ = parsed->has(http_set_cookie_attribute::partitioned),
-    });
+    const auto key = set_cookie_storage_key::parse(value);
+    return key ? find_set_cookie_header(*key) : nullptr;
 }
 
 http_response_header* http_response_headers::find_set_cookie_header(const set_cookie_storage_key& key) noexcept {
@@ -626,22 +631,26 @@ http_response_header* http_response_headers::find_set_cookie_header(const set_co
 
 namespace {
 
-// Every insertion path validates one field line completely, so a serialized
-// head only re-checks the rules that span several lines. Returns the field's
-// known bit.
-[[nodiscard]] std::uint32_t validate_response_header_field(std::string_view key, std::string_view value) {
+[[nodiscard]] const detail::http_field_classification& classify_response_header(std::string_view key, std::string_view value) {
     // Check the descriptor's representable storage before any grammar scan;
     // callers may provide a view over a bounded buffer with a hostile length.
     detail::validate_response_header_storage_size(key.size(), value.size());
-    if (!is_valid_http_header_name(key)) {
+    const auto& field = detail::classify_http_field_name(key);
+    if (!field.valid_name(key)) {
         throw std::invalid_argument("invalid HTTP header name");
     }
+    return field;
+}
+
+// Library constants have already been checked. Every other field, including
+// a cookie later superseded in the same batch, passes this boundary once.
+void validate_response_header_value(detail::http_field_kind kind, std::string_view value) {
     if (!is_valid_http_header_value(value)) {
         throw std::invalid_argument("invalid HTTP header value");
     }
-    const auto& field = detail::classify_http_field_name(key);
-    const auto known_bit = field.response_bit_;
-    const auto kind = field.kind_;
+    if (kind == detail::http_field_kind::other) {
+        return;
+    }
     detail::http_connection_options connection_options;
     http_upgrade_protocols upgrade_protocols;
     switch (detail::parse_http_response_control_field(kind, value, connection_options, upgrade_protocols)) {
@@ -658,7 +667,6 @@ namespace {
     if (detail::validate_response_field(kind, value, fields) != detail::response_field_status::ok) {
         throw std::invalid_argument("invalid HTTP response field value");
     }
-    return known_bit;
 }
 
 [[nodiscard]] bool response_header_mode_appends(http_response_header_mode mode) {
@@ -759,131 +767,191 @@ public:
         std::size_t count_{0};
     };
 
-    static void apply_fields(http_response_headers& owner, std::span<const http_header_view> fields, std::size_t additional_fields) {
-        const auto count = fields.size();
-        const auto available = owner.heap_.max_size() - owner.size();
-        if (count > available || additional_fields > available - count) {
-            throw std::length_error("HTTP response header table is too large");
+    // Slots never move while names are indexed. An inherited slot borrows
+    // original[i] until replaced; an input slot borrows the winning field.
+    struct batch_slot final {
+        const http_header_view* input_;
+        const char* shared_text_;
+        std::uint32_t bit_;
+        bool append_;
+        bool removed_;
+        bool canonical_cookie_;
+
+        [[nodiscard]] http_header_view text(source_range original, std::size_t index) const noexcept {
+            if (!input_) {
+                return {original[index].name(), original[index].value()};
+            }
+            return canonical_cookie_ ? http_header_view{"Set-Cookie", input_->value()} : *input_;
         }
-        // A default may already be present. Never spill an inline table just
-        // for that hint; once spilled, avoid growing twice for the same head.
-        const auto required = owner.size() + count;
-        if (required > inline_capacity) {
-            owner.reserve(required + additional_fields);
+    };
+
+    // The first slot survives a replacement with the same case-folded key.
+    // Only extension names need hashing; small batches use a linear scan.
+    class batch_index final {
+    public:
+        batch_index(source_range original, std::size_t limit) :
+            original_(original),
+            capacity_(limit <= inline_capacity ? 0 : std::bit_ceil(limit * 2)) {
+            static_assert(max_http_header_fields <= (std::numeric_limits<std::uint16_t>::max)());
+            if (capacity_ <= local_.size()) {
+                std::fill_n(local_.begin(), capacity_, std::uint16_t{0});
+            } else {
+                overflow_ = std::make_unique<std::size_t[]>(capacity_);
+            }
         }
-        auto inherited = owner.size();
-        // A fresh table only grows, so index the retained lines directly.
-        // Replacing inherited lines may compact the table: index the immutable
-        // inputs in that case and resolve the destination only on a repeat.
-        const bool fresh = inherited == 0;
-        const auto slots = fresh && count <= inline_capacity ? 0 : std::bit_ceil(count * 2);
-        std::array<std::uint16_t, 2 * max_http_header_fields> local;
-        static_assert(max_http_header_fields <= (std::numeric_limits<std::uint16_t>::max)());
-        std::unique_ptr<std::size_t[]> overflow;
-        if (slots <= local.size()) {
-            std::fill_n(local.begin(), slots, std::uint16_t{0});
-        } else {
-            overflow = std::make_unique<std::size_t[]>(slots);
-        }
-        std::uint32_t seen = 0;
-        const auto previous_line = [&](std::size_t i, std::uint32_t bit) -> http_response_header* {
-            const auto name = fields[i].name();
-            if (slots == 0 || bit != 0) {
-                if (!fresh && (std::exchange(seen, seen | bit) & bit) == 0) {
-                    return nullptr;
+
+        // A miss records the slot the caller is about to append.
+        [[nodiscard]] std::size_t first(std::span<const batch_slot> slots, std::string_view name, std::uint32_t bit) noexcept {
+            if (bit != 0) {
+                auto& index = known_[std::countr_zero(bit)];
+                if ((seen_ & bit) == 0) {
+                    seen_ |= bit;
+                    index = slots.size();
                 }
-                const auto first = owner.find_header_index(name, bit);
-                return first ? owner.data() + *first : nullptr;
+                return index;
+            }
+            if (capacity_ == 0) {
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    if (slots[i].bit_ == 0 && http_ascii_equals_ignore_case(slots[i].text(original_, i).name(), name)) {
+                        return i;
+                    }
+                }
+                return slots.size();
             }
             const auto hash = detail::http_ascii_case_insensitive_hash(name);
-            const auto insert = [&]<typename index_type>(index_type* names) -> http_response_header* {
-                auto slot = static_cast<std::size_t>(hash) & (slots - 1);
+            const auto insert = [&]<typename index_type>(index_type* names) {
+                auto slot = static_cast<std::size_t>(hash) & (capacity_ - 1);
                 while (names[slot] != 0) {
                     const auto index = static_cast<std::size_t>(names[slot]) - 1;
-                    const auto previous = fresh ? owner.data()[index].name() : fields[index].name();
-                    if (http_ascii_equals_ignore_case(previous, name)) {
-                        return owner.data() + (fresh ? index : *owner.find_header_index(name, bit));
+                    if (http_ascii_equals_ignore_case(slots[index].text(original_, index).name(), name)) {
+                        return index;
                     }
-                    slot = (slot + 1) & (slots - 1);
+                    slot = (slot + 1) & (capacity_ - 1);
                 }
-                names[slot] = static_cast<index_type>((fresh ? owner.size() : i) + 1);
-                return nullptr;
+                names[slot] = static_cast<index_type>(slots.size() + 1);
+                return slots.size();
             };
-            return overflow ? insert(overflow.get()) : insert(local.data());
-        };
+            return overflow_ ? insert(overflow_.get()) : insert(local_.data());
+        }
 
-        // Only the inherited prefix can shrink. The new suffix is in input
-        // order; replacements and coalesced cookies consume no suffix slot.
-        enum class action : std::uint8_t {
-            replaced,
-            stored,
-            copy,
-        };
-        detail::http_header_descriptor_storage<action, max_http_header_fields> actions;
-        actions.reserve(count);
-        text_plan packed;
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto name = fields[i].name();
-            const auto value = fields[i].value();
-            const auto bit = validate_response_header_field(name, value);
-            auto* const first = previous_line(i, bit);
-            if (bit == detail::response_header_set_cookie) {
-                const auto before = owner.size();
-                write_field(owner, name, value, bit, first != nullptr);
-                if (before > owner.size()) {
-                    inherited -= before - owner.size();
-                }
-                actions.append(before < owner.size() ? action::stored : action::replaced);
+    private:
+        source_range original_;
+        std::size_t capacity_;
+        std::uint32_t seen_{0};
+        std::array<std::size_t, std::bit_width(detail::response_header_proxy_connection)> known_;
+        std::array<std::uint16_t, 2 * max_http_header_fields> local_;
+        std::unique_ptr<std::size_t[]> overflow_;
+    };
+
+    static void build_fields(http_response_headers& result, source_range original, std::span<const http_header_view> fields, std::size_t additional_fields, std::uint32_t discard_bits) {
+        const auto available = result.heap_.max_size() - original.size();
+        if (fields.size() > available || additional_fields > available - fields.size()) {
+            throw std::length_error("HTTP response header table is too large");
+        }
+        const auto limit = original.size() + fields.size();
+        std::array<batch_slot, 64> local_plan;
+        const auto storage = limit > local_plan.size() ? std::make_unique_for_overwrite<batch_slot[]>(limit) : nullptr;
+        const std::span plan(storage ? storage.get() : local_plan.data(), limit);
+        batch_index names(original, limit);
+        std::size_t used = 0;
+        std::size_t removed = 0;
+        for (const auto& field : original) {
+            const bool discard = (field.known_bit_ & discard_bits) != 0;
+            if (discard) {
+                ++removed;
+            } else {
+                (void)names.first(plan.first(used), field.name(), field.known_bit_);
+            }
+            plan[used++] = {nullptr, field.owned_ ? nullptr : field.bytes_, field.known_bit_, field.append_, discard, false};
+        }
+        for (const auto& field : fields) {
+            const auto& classification = classify_response_header(field.name(), field.value());
+            const auto bit = classification.response_bit_;
+            const auto builtin = make_static_header(field.name(), field.value(), bit);
+            if (!builtin) {
+                validate_response_header_value(classification.kind_, field.value());
+            }
+            batch_slot incoming{&field, builtin ? builtin->bytes_ : nullptr, bit, false, false, false};
+            const auto first = names.first(plan.first(used), field.name(), bit);
+            if (first == used) {
+                plan[used++] = incoming;
                 continue;
             }
-            if (first != nullptr) {
-                require_appendable(bit);
-                first->append_ = true;
-            } else if (inherited != 0) {
-                auto* const end = owner.data() + inherited;
-                auto* const existing = std::find_if(owner.data(), end, [&](const http_response_header& field) {
-                    return detail::response_header_matches(field, name, bit);
-                });
-                if (existing != end) {
-                    const auto before = owner.size();
-                    owner.replace_header(*existing, owner.make_header(name, value, bit));
-                    inherited -= before - owner.size();
-                    actions.append(action::replaced);
-                    continue;
+            auto& retained = plan[first];
+            if (!retained.input_) {
+                retained = incoming;
+                continue;
+            }
+            require_appendable(bit);
+            retained.append_ = true;
+            incoming.append_ = true;
+            if (bit == detail::response_header_set_cookie) {
+                incoming.canonical_cookie_ = true;
+                if (const auto key = set_cookie_storage_key::parse(field.value())) {
+                    const auto candidates = plan.subspan(first, used - first);
+                    const auto match = std::ranges::find_if(candidates, [&](const batch_slot& slot) noexcept {
+                        return slot.bit_ == bit && slot.input_ && key->matches(slot.input_->value());
+                    });
+                    if (match != candidates.end()) {
+                        *match = incoming;
+                        continue;
+                    }
                 }
             }
-
-            // No value lookup is needed for non-cookie additions. Borrow
-            // names just until the one allocation for their text succeeds.
-            auto field = make_static_header(name, value, bit);
-            if (field || owner.bulk_) {
-                if (!field) {
-                    field = owner.make_owned_header(name, value, bit);
-                }
-                actions.append(action::stored);
-            } else {
-                packed.add(name.size() + value.size());
-                field = detail::http_response_header_access::make(name.data(), static_cast<std::uint32_t>(name.size()), 0, bit, false);
-                actions.append(action::copy);
-            }
-            field->append_ = first != nullptr;
-            owner.record_known_header_index(bit, owner.size());
-            owner.append_prepared_header(*field);
+            plan[used++] = incoming;
         }
+
+        // Collapse displaced siblings once, without moving any indexed slot.
+        for (std::size_t i = 0; i < original.size(); ++i) {
+            auto& slot = plan[i];
+            if (slot.removed_ || slot.input_ || !slot.append_) {
+                continue;
+            }
+            const auto first = names.first(plan.first(used), original[i].name(), slot.bit_);
+            if (plan[first].input_) {
+                slot.removed_ = true;
+                ++removed;
+            }
+        }
+        const auto count = used - removed;
+        if (count > inline_capacity) {
+            result.reserve(count + additional_fields);
+        }
+        pack_fields(result, original, plan.first(used));
+    }
+
+    static void pack_fields(http_response_headers& result, source_range original, std::span<const batch_slot> plan) {
+        text_plan packed;
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const auto& slot = plan[i];
+            if (slot.removed_) {
+                continue;
+            }
+            const auto line = slot.text(original, i);
+            if (!slot.shared_text_) {
+                packed.add(line.name().size() + line.value().size());
+            }
+            auto field = detail::http_response_header_access::make(slot.shared_text_, static_cast<std::uint32_t>(line.name().size()), static_cast<std::uint32_t>(line.value().size()), slot.bit_, false);
+            field.append_ = slot.append_;
+            result.record_known_header_index(slot.bit_, result.size());
+            result.append_prepared_header(field);
+        }
+        // Null descriptors own nothing if allocation fails. Only surviving
+        // dynamic text is copied, into one independently owned allocation.
         auto block = packed.allocate();
         if (block) {
             auto* cursor = block.get();
-            auto* destination = owner.data() + inherited;
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto step = actions.view()[i];
-                if (step == action::copy) {
-                    packed.copy(*destination, fields[i], cursor);
+            auto* destination = result.data();
+            for (std::size_t i = 0; i < plan.size(); ++i) {
+                if (plan[i].removed_) {
+                    continue;
                 }
-                if (step != action::replaced) {
-                    ++destination;
+                if (!destination->bytes_) {
+                    packed.copy(*destination, plan[i].text(original, i), cursor);
                 }
+                ++destination;
             }
-            packed.commit(owner, std::move(block));
+            packed.commit(result, std::move(block));
         }
     }
 
@@ -1454,25 +1522,30 @@ void http_response_headers::publish_header(http_response_header prepared) {
 }
 
 void http_response_headers::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
-    const auto known_bit = validate_response_header_field(key, value);
-    descriptor_stage::write_field(*this, key, value, known_bit, response_header_mode_appends(mode));
+    const auto& field = classify_response_header(key, value);
+    validate_response_header_value(field.kind_, value);
+    descriptor_stage::write_field(*this, key, value, field.response_bit_, response_header_mode_appends(mode));
 }
 
-void detail::http_response_header_batch_access::apply_fields(http_response_headers& candidate, std::span<const http_header_view> fields, std::size_t additional_fields) {
-    // With at most one name comparison, direct writes cost less than staging.
-    if (fields.size() > 2) {
-        http_response_headers::descriptor_stage::apply_fields(candidate, fields, additional_fields);
+void detail::http_response_header_batch_access::apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields) {
+    auto& headers = response.headers_;
+    if (fields.size() == 1) {
+        headers.header(fields.front().name(), fields.front().value());
         return;
     }
-    if (!fields.empty()) {
-        const auto& first = fields.front();
-        candidate.header(first.name(), first.value());
-        if (fields.size() == 2) {
-            const auto& second = fields.back();
-            const auto mode = http_ascii_equals_ignore_case(first.name(), second.name()) ? http_response_header_mode::append : http_response_header_mode::replace;
-            candidate.header(second.name(), second.value(), mode);
-        }
+    if (headers.empty()) {
+        http_response_headers::descriptor_stage::build_fields(headers, {}, fields, additional_fields, 0);
+        return;
     }
+    http_response_headers staged;
+    http_response_headers::descriptor_stage::build_fields(staged, {headers.begin(), headers.size()}, fields, additional_fields, 0);
+    headers.commit(std::move(staged));
+}
+
+http_response_headers detail::http_response_header_batch_access::forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields) {
+    http_response_headers staged;
+    http_response_headers::descriptor_stage::build_fields(staged, {downstream.begin(), downstream.size()}, fields, 0, response_header_content_length | response_header_transfer_encoding);
+    return staged;
 }
 
 void http_response_headers::remove_header(std::string_view key) {

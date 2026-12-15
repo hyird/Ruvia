@@ -9,13 +9,13 @@
 namespace ruvia::detail {
 
 struct http_response_header_batch_access final {
-    // The caller owns an unpublished candidate and discards it on failure. Input
-    // names and values are independent of that candidate and borrowed only here.
-    // The first line replaces existing values; subsequent lines append in order.
-    static void apply_fields(http_response_headers& candidate, std::span<const http_header_view> fields, std::size_t additional_fields = 0);
-    static void apply_fields(http_response& candidate, std::span<const http_header_view> fields, std::size_t additional_fields) {
-        apply_fields(candidate.headers_, fields, additional_fields);
-    }
+    // The caller discards this unpublished response on failure. The first
+    // line replaces inherited values; later lines append in input order.
+    static void apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields);
+
+    // The upstream message supplies its own framing. Keep the downstream
+    // head intact until the caller can publish status and headers together.
+    [[nodiscard]] static http_response_headers forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields);
 
     // Distinct, already validated fields produced by the protocol layer.
     // Unlike apply_fields, this commits atomically to a live response.

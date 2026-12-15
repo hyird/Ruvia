@@ -192,12 +192,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (length) {
         forwarded.push_back({"content-length", format_decimal(digits, *length)});
     }
-    auto staged = head.headers().empty() ? http_response_headers{} : head.headers().clone(forwarded.view().size());
-    if (!staged.empty()) {
-        staged.remove_header("content-length");
-        staged.remove_header("transfer-encoding");
-    }
-    detail::http_response_header_batch_access::apply_fields(staged, forwarded.view());
+    auto staged = detail::http_response_header_batch_access::forwarded_fields(head.headers(), forwarded.view());
     head.status(status);
     head.commit_headers(std::move(staged));
 }

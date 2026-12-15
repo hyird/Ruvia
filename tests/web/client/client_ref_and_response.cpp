@@ -739,9 +739,14 @@ public:
     ruvia::task<void> pipe(ruvia::context& c) {
         auto response = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
         auto forwarding = response.pipe_to(c);
-        // The first upstream Link replaces both stale lines; only subsequent
-        // upstream occurrences append. An unrelated local field survives.
-        const std::array fields{ruvia::http_header_view{"link", "</stale>"}, ruvia::http_header_view{"X-Local", "preserved"}, ruvia::http_header_view{"LINK", "</also-stale>"}};
+        // Replacing one group must not collapse an interleaved local group.
+        const std::array fields{
+            ruvia::http_header_view{"link", "</stale>"},
+            ruvia::http_header_view{"X-Local", "preserved"},
+            ruvia::http_header_view{"LINK", "</also-stale>"},
+            ruvia::http_header_view{"X-LOCAL", "second"},
+            ruvia::http_header_view{"Content-Type", "text/plain"},
+        };
         (void)c.stream({.headers_ = fields});
         auto moved = std::move(response);
         check_client(co_await std::move(forwarding));
@@ -1044,14 +1049,13 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                 EXPECT_EQ(piped.header("x-local"), "preserved");
                 EXPECT_TRUE(piped.header("content-type") == "application/octet-stream");
                 EXPECT_TRUE(piped.header("date") == "Thu, 01 Jan 1970 00:00:00 GMT");
-                std::size_t links = 0;
+                std::vector<std::string_view> forwarded_lines;
                 for (const auto& field : piped.headers()) {
-                    if (ruvia::http_ascii_equals_ignore_case(field.name(), "link")) {
-                        EXPECT_EQ(field.value(), links == 0 ? "</first>; rel=preload" : "</second>; rel=preload");
-                        ++links;
+                    if (ruvia::http_ascii_equals_ignore_case(field.name(), "link") || ruvia::http_ascii_equals_ignore_case(field.name(), "x-local")) {
+                        forwarded_lines.push_back(field.value());
                     }
                 }
-                EXPECT_EQ(links, std::size_t{2});
+                EXPECT_EQ(forwarded_lines, (std::vector<std::string_view>{"</first>; rel=preload", "preserved", "second", "</second>; rel=preload"}));
                 const auto contents = unwrap_client(co_await piped.bytes());
                 EXPECT_EQ(contents.text(), "firstsecond");
                 EXPECT_TRUE(piped.trailer("x-finished") == "yes");
