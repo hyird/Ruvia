@@ -377,6 +377,25 @@ TEST(Ruvia, json_codec_preserves_siblings_across_nested_wide_containers_and_esca
     }));
 }
 
+TEST(Ruvia, json_value_locates_wide_array_rows_before_and_after_a_short_row) {
+    std::string prefix = "[";
+    for (int i = 0; i < 256; ++i) {
+        prefix.append("0,");
+    }
+    const auto rows = prefix + "41]," + prefix + "42]," + prefix + "43]";
+    const auto parsed = ruvia::json_value::parse("[[" + rows + "],[" + rows + ",[7]," + prefix + "44]]]");
+    ASSERT_TRUE(parsed);
+    const auto check = [&](std::string_view path, int expected) {
+        EXPECT_TRUE(parsed->visit_pointer(path, [&](const ruvia::json_value& value) {
+            EXPECT_EQ(value.get<int>(), expected);
+        })) << path;
+    };
+    check("/0/2/256", 43);
+    check("/1/1/256", 42);
+    check("/1/3/0", 7);
+    check("/1/4/256", 44);
+}
+
 TEST(Ruvia, json_value_keeps_parent_keys_and_array_positions_across_nested_wide_siblings) {
     const auto root = ruvia::json_value::parse(
         R"({"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"long-parent-key\u002fpart\tend":[0,[1],2,3,4,5,6,7,8,{"long-child-key\u002fpart\tend":9,"j":10,"k":11,"l":12,"m":13,"n":14,"o":15,"p":16,"q":17},[0,[1],2,3,4,5,6,7,8,9],11],"t\u0061il":12})");

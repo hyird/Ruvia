@@ -897,13 +897,13 @@ template <typename variant_type>
         return std::nullopt;
     };
 
-    if (!cursor.doc_ || cursor.node().child_count_ == 0) {
+    if (!cursor.doc_ || cursor.node().child_count() == 0) {
         return reject_discriminator("required", "is required");
     }
 
     const auto& doc = *cursor.doc_;
     const auto& node = cursor.node();
-    if (!budget.consume_scanned_tokens(node.child_count_)) {
+    if (!budget.consume_scanned_tokens(node.child_count())) {
         return std::nullopt;
     }
 
@@ -931,7 +931,7 @@ template <typename variant_type>
     }
 
     const auto& disc_node = doc.nodes_[match.value_];
-    if (disc_node.kind_ != json_node_kind::string) {
+    if (disc_node.kind() != json_node_kind::string) {
         if (!skip_all_member_values()) {
             return std::nullopt;
         }

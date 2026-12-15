@@ -38,11 +38,20 @@ json_number_token scan_number(std::string_view text) noexcept {
     const auto is_digit = [](char c) noexcept {
         return c >= '0' && c <= '9';
     };
-    const auto consume_significand = [&] {
+    const auto consume_digits = [&] {
         const auto begin = index;
         while (index < text.size() && is_digit(text[index])) {
-            token.nonzero_significand_ = token.nonzero_significand_ || text[index] != '0';
             ++index;
+        }
+        return index != begin;
+    };
+    const auto consume_significand = [&] {
+        const auto begin = index;
+        while (index < text.size() && text[index] == '0') {
+            ++index;
+        }
+        if (consume_digits()) {
+            token.nonzero_significand_ = true;
         }
         return index != begin;
     };
@@ -53,8 +62,12 @@ json_number_token scan_number(std::string_view text) noexcept {
             if (index < text.size() && is_digit(text[index])) {
                 return {};
             }
-        } else if (!consume_significand()) {
-            return {};
+        } else {
+            // RFC 8259 §6: any other integer part starts with a nonzero digit.
+            if (!consume_digits()) {
+                return {};
+            }
+            token.nonzero_significand_ = true;
         }
     } else if (!consume_significand() && (index == text.size() || text[index] != '.')) {
         return {};
@@ -71,11 +84,7 @@ json_number_token scan_number(std::string_view text) noexcept {
         if (index < text.size() && (text[index] == '+' || text[index] == '-')) {
             ++index;
         }
-        const auto exponent_begin = index;
-        while (index < text.size() && is_digit(text[index])) {
-            ++index;
-        }
-        if (index == exponent_begin) {
+        if (!consume_digits()) {
             return {};
         }
     }

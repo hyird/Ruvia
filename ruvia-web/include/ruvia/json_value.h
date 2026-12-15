@@ -505,35 +505,98 @@ private:
 struct json_index_node final {
     std::uint32_t offset_{0};
     std::uint32_t length_{0};
-    // Strings have no children. Their escape overhead survives subtree copies
-    // without rebasing, unlike a container's index into members_ or child_offsets_.
-    union {
-        std::uint32_t child_begin_{0};
-        std::uint32_t escape_overhead_;
-    };
-    std::uint32_t child_count_{0};
-    json_node_kind kind_{json_node_kind::null};
-    bool nonzero_significand_{false};
-    std::uint8_t child_stride_{1};
 
     json_index_node() noexcept = default;
     explicit json_index_node(json_node_kind kind, std::uint32_t length = 0) noexcept :
         length_(length),
-        kind_(kind) {
-        if (kind == json_node_kind::string) {
-            escape_overhead_ = 0;
+        shape_(kind == json_node_kind::array ? array_tag : (kind == json_node_kind::object ? object_tag : static_cast<std::uint32_t>(kind))),
+        payload_(kind == json_node_kind::array ? 1U : 0U) {}
+
+    [[nodiscard]] json_node_kind kind() const noexcept {
+        if (shape_ < object_tag) {
+            return static_cast<json_node_kind>(shape_);
         }
+        return shape_ >= array_tag ? json_node_kind::array : json_node_kind::object;
+    }
+
+    [[nodiscard]] std::uint32_t child_count() const noexcept {
+        if (shape_ < object_tag) {
+            return 0;
+        }
+        return shape_ - (shape_ >= array_tag ? array_tag : object_tag);
+    }
+
+    void add_member() noexcept {
+        ++shape_;
+    }
+
+    [[nodiscard]] std::uint32_t add_element() noexcept {
+        return shape_++ - array_tag;
+    }
+
+    // Direct links are a preorder stride for arrays or a member block for
+    // objects. Only indirect links address the auxiliary offset table.
+    [[nodiscard]] bool uses_offsets() const noexcept {
+        return shape_ >= object_tag && (payload_ & indirect) != 0;
+    }
+
+    [[nodiscard]] std::uint32_t child_link() const noexcept {
+        return payload_ & ~indirect;
+    }
+
+    void set_direct(std::uint32_t link) noexcept {
+        payload_ = link;
+    }
+
+    void set_offsets(std::uint32_t begin) noexcept {
+        payload_ = indirect | begin;
+    }
+
+    void set_boolean() noexcept {
+        shape_ = static_cast<std::uint32_t>(json_node_kind::boolean);
+    }
+
+    void set_number(bool nonzero) noexcept {
+        shape_ = static_cast<std::uint32_t>(json_node_kind::number);
+        set_nonzero_significand(nonzero);
     }
 
     [[nodiscard]] bool index_string(const json_string_token& token) noexcept {
         if (token.raw().size() > (std::numeric_limits<std::uint32_t>::max)() - 2U) {
             return false;
         }
-        kind_ = json_node_kind::string;
+        shape_ = static_cast<std::uint32_t>(json_node_kind::string);
         length_ = static_cast<std::uint32_t>(token.raw().size() + 2);
-        escape_overhead_ = static_cast<std::uint32_t>(token.escape_overhead_);
+        payload_ = static_cast<std::uint32_t>(token.escape_overhead_);
         return true;
     }
+
+    [[nodiscard]] std::uint32_t escape_overhead() const noexcept {
+        return payload_;
+    }
+
+    void set_escape_overhead(std::uint32_t bytes) noexcept {
+        payload_ = bytes;
+    }
+
+    [[nodiscard]] bool nonzero_significand() const noexcept {
+        return payload_ != 0;
+    }
+
+    void set_nonzero_significand(bool nonzero) noexcept {
+        payload_ = static_cast<std::uint32_t>(nonzero);
+    }
+
+private:
+    // A 32-bit wire length bounds n array elements by 2n+1 and n object
+    // members by 5n+1. Scalars need no count and keep all 32 payload bits.
+    static constexpr std::uint32_t array_tag = 1U << 31;
+    static constexpr std::uint32_t object_tag = 1U << 30;
+    // Each offset costs at least one child, except for one extra word per
+    // unsorted object, covered by the additional wire bytes of its keys.
+    static constexpr std::uint32_t indirect = 1U << 31;
+    std::uint32_t shape_{static_cast<std::uint32_t>(json_node_kind::null)};
+    std::uint32_t payload_{0};
 };
 
 struct json_index_member final {
@@ -567,16 +630,17 @@ struct json_document final {
 
     [[nodiscard]] std::uint32_t array_element(std::uint32_t array, std::uint32_t position) const noexcept {
         const auto& node = nodes_[array];
-        const auto offset = node.child_stride_ == 0 ? child_offsets_[node.child_begin_ + position] : position * node.child_stride_;
+        const auto link = node.child_link();
+        const auto offset = node.uses_offsets() ? child_offsets_[link + position] : position * link;
         return array + 1 + offset;
     }
 
     [[nodiscard]] std::uint32_t member_begin(const json_index_node& node) const noexcept {
-        return node.child_stride_ == 0 ? child_offsets_[node.child_begin_] : node.child_begin_;
+        return node.uses_offsets() ? child_offsets_[node.child_link()] : node.child_link();
     }
 
     [[nodiscard]] std::span<const json_index_member> object_members(const json_index_node& node) const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::span(members_).subspan(member_begin(node), node.child_count_);
+        return std::span(members_).subspan(member_begin(node), node.child_count());
     }
     std::span<const json_index_member> object_members(const json_index_node&) const&& = delete;
 
@@ -607,7 +671,7 @@ struct indexed_json_cursor final {
     }
 
     [[nodiscard]] json_node_kind kind() const noexcept {
-        return doc_ != nullptr ? doc_->nodes_[node_index_].kind_ : empty_kind_;
+        return doc_ != nullptr ? doc_->nodes_[node_index_].kind() : empty_kind_;
     }
 
     [[nodiscard]] const json_index_node& node() const noexcept {
@@ -625,18 +689,54 @@ struct indexed_json_cursor final {
         if (!budget.consume_owned_text(raw.size(), charge)) {
             return std::nullopt;
         }
-        return decode_json_escapes(raw, raw.size() - node().escape_overhead_);
+        return decode_json_escapes(raw, raw.size() - node().escape_overhead());
     }
+};
+
+// Keep a small preorder prefix on the builder's stack. After spilling, the
+// document's vector is the sole table, including for bulk subtree insertion.
+class json_node_buffer final {
+public:
+    explicit json_node_buffer(json_document& doc) noexcept :
+        table_(doc.nodes_) {}
+    json_node_buffer(const json_node_buffer&) = delete;
+    json_node_buffer& operator=(const json_node_buffer&) = delete;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return table_.empty() ? prefix_size_ : table_.size();
+    }
+
+    [[nodiscard]] json_index_node& operator[](std::size_t index) & noexcept {
+        return table_.empty() ? prefix_[index] : table_[index];
+    }
+
+    // The returned slot is valid until the next append or publication.
+    [[nodiscard]] json_index_node* append(json_parse_budget* budget);
+    [[nodiscard]] bool publish(json_parse_budget* budget, std::size_t additional = 0);
+
+private:
+    std::vector<json_index_node>& table_;
+    std::array<json_index_node, json_document::small_object_limit> prefix_;
+    std::size_t prefix_size_{0};
 };
 
 // Unfinished siblings stay on the stack until their container closes.
 template <typename entry_type>
 class json_index_stack final {
 public:
-    [[nodiscard]] bool push(entry_type entry, json_parse_budget* budget);
-    [[nodiscard]] bool publish(std::uint32_t count, std::vector<entry_type>& entries, std::uint32_t& begin, json_parse_budget* budget);
+    [[nodiscard]] bool push(entry_type entry, json_parse_budget* budget) {
+        if (overflow_.capacity() == 0 && inline_size_ < inline_.size()) {
+            inline_[inline_size_++] = entry;
+            return true;
+        }
+        return push_overflow(entry, budget);
+    }
+
+    [[nodiscard]] bool publish(std::uint32_t count, std::vector<entry_type>& entries, json_parse_budget* budget);
 
 private:
+    [[nodiscard]] bool push_overflow(entry_type entry, json_parse_budget* budget);
+
     std::array<entry_type, json_document::small_object_limit> inline_;
     std::size_t inline_size_{0};
     std::vector<entry_type> overflow_;
@@ -675,7 +775,7 @@ public:
             record_leaf_node(offset, wire_.size() - offset, json_node_kind::string);
         } else {
             wire_.append_integer(value);
-            record_leaf_node(offset, wire_.size() - offset, json_node_kind::number).nonzero_significand_ = value != 0;
+            record_leaf_node(offset, wire_.size() - offset, json_node_kind::number).set_nonzero_significand(value != 0);
         }
     }
 
@@ -687,7 +787,7 @@ public:
         }
         const std::size_t offset = prepare_value_slot();
         wire_.append_floating(value, error_message);
-        record_leaf_node(offset, wire_.size() - offset, json_node_kind::number).nonzero_significand_ = value != float_type{0};
+        record_leaf_node(offset, wire_.size() - offset, json_node_kind::number).set_nonzero_significand(value != float_type{0});
     }
 
     [[nodiscard]] std::shared_ptr<json_document> finish(std::string_view& out_slice) &&;
@@ -707,6 +807,7 @@ private:
 
     json_wire_sink wire_;
     std::shared_ptr<json_document> doc_;
+    json_node_buffer nodes_;
     std::size_t depth_{0};
     pending_member pending_member_{};
     std::array<std::uint32_t, max_json_depth + 1> open_nodes_;
@@ -1091,7 +1192,7 @@ public:
     json_value& operator=(json_value&&) = default;
 
     [[nodiscard]] kind_type kind() const noexcept {
-        return doc_ != nullptr ? doc_->nodes_[node_index_].kind_ : kind_type::null;
+        return doc_ != nullptr ? doc_->nodes_[node_index_].kind() : kind_type::null;
     }
 
     [[nodiscard]] bool is_object() const noexcept {
@@ -1208,11 +1309,12 @@ template <typename visitor_type>
     const auto doc = doc_;
     const auto array = node_index_;
     const auto& node = doc->nodes_[array];
-    if (node.kind_ != kind_type::array) {
+    if (node.kind() != kind_type::array) {
         return false;
     }
     auto& visitor_ref = visitor;
-    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
+    const auto count = node.child_count();
+    for (std::uint32_t i = 0; i < count; ++i) {
         const auto child_idx = doc->array_element(array, i);
         const json_value element(doc, child_idx, doc->node_slice(doc->nodes_[child_idx]));
         if (!static_cast<bool>(visitor_ref(element))) {
@@ -1350,7 +1452,7 @@ template <typename visitor_type>
     }
     const auto doc = doc_;
     const auto& node = doc->nodes_[node_index_];
-    if (node.kind_ != json_node_kind::object) {
+    if (node.kind() != json_node_kind::object) {
         return false;
     }
     auto& visitor_ref = visitor;
@@ -1703,11 +1805,12 @@ template <typename sequence_type, bytes_encoding bin_encoding = bytes_encoding::
     }
     const auto& doc = *cursor.doc_;
     const auto& node = cursor.node();
-    if (!budget.reserve_indexed_collection(value, node.child_count_)) {
+    const auto count = node.child_count();
+    if (!budget.reserve_indexed_collection(value, count)) {
         return std::nullopt;
     }
     bool any_elem_issue = false;
-    for (std::uint32_t i = 0; i < node.child_count_; ++i) {
+    for (std::uint32_t i = 0; i < count; ++i) {
         if (contains_borrowable_json<sequence_type> && !budget.consume_collection_items<sequence_type>()) {
             return std::nullopt;
         }
@@ -1805,7 +1908,7 @@ template <typename parse_type>
     if (cursor.kind() != json_node_kind::string || cursor.doc_ == nullptr) {
         return std::nullopt;
     }
-    if (cursor.node().escape_overhead_ == 0) {
+    if (cursor.node().escape_overhead() == 0) {
         return parse(cursor.raw_string());
     }
     const auto decoded = cursor.decode_escaped_string(budget, charge);
@@ -1832,7 +1935,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             if (kind != json_node_kind::string || cursor.doc_ == nullptr) {
                 return std::nullopt;
             }
-            if (cursor.node().escape_overhead_ == 0) {
+            if (cursor.node().escape_overhead() == 0) {
                 const auto raw = cursor.raw_string();
                 if (!budget.consume_owned_text(raw.size())) {
                     return std::nullopt;
@@ -1866,7 +1969,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
                 return std::nullopt;
             }
             const auto& node = cursor.node();
-            return parse_json_fixed_decimal(cursor.doc_->node_slice(node), node.nonzero_significand_);
+            return parse_json_fixed_decimal(cursor.doc_->node_slice(node), node.nonzero_significand());
         } else if constexpr (is_chrono_timestamp<field_type>) {
             return decode_indexed_json_string_as(cursor, budget, json_text_charge::twice, [](std::string_view text) noexcept {
                 return try_parse_rfc3339<typename field_type::duration>(text);
@@ -1898,7 +2001,7 @@ template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_i
             const auto& node = cursor.node();
             const auto slice = cursor.doc_->node_slice(node);
             if constexpr (std::is_floating_point_v<field_type>) {
-                return convert_decimal_number<field_type>(slice, node.nonzero_significand_);
+                return convert_decimal_number<field_type>(slice, node.nonzero_significand());
             } else {
                 field_type parsed{};
                 const auto* const first = slice.data();
@@ -1962,7 +2065,7 @@ template <typename t_type>
     if constexpr (is_ruvia_json_value<t_type>) {
         return json_field_lookup<t_type>(std::optional<json_value>(json_value(doc, match.value_, doc->node_slice(child_node))));
     } else if constexpr (is_ruvia_json_object<t_type>) {
-        if (child_node.kind_ != json_node_kind::object) {
+        if (child_node.kind() != json_node_kind::object) {
             return json_field_lookup<t_type>(unique_lookup_status::found);
         }
         return json_field_lookup<t_type>(std::optional<json_object>(json_object(doc, match.value_, doc->node_slice(child_node))));
