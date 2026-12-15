@@ -173,6 +173,11 @@ enum class zlib_encode_status : std::uint8_t { complete,
     stream_error,
     no_progress };
 
+struct zlib_encode_result final {
+    zlib_encode_status status_;
+    std::string_view tail_{};
+};
+
 class zlib_deflate_stream final {
 public:
     zlib_deflate_stream(int level, int window_bits, int mem_level, int strategy, std::size_t max_memory_bytes = (std::numeric_limits<std::size_t>::max)(), http_codec_memory* memory = nullptr);
@@ -187,10 +192,10 @@ public:
         return stream_;
     }
     [[nodiscard]] bool reset() noexcept;
-    // Consume input and drain the requested flush (Z_NO_FLUSH, Z_SYNC_FLUSH
-    // or Z_FINISH) using nonempty scratch. Never append past max_encoded_bytes.
-    // After a non-complete result or exception, reset or discard this stream.
-    [[nodiscard]] zlib_encode_status encode(std::string_view input, std::string& output, std::span<char> scratch, int flush, std::size_t max_encoded_bytes = (std::numeric_limits<std::size_t>::max)());
+    // Spill earlier blocks to output. On completion tail_ borrows the last
+    // block in nonempty scratch until its next use. Both count against the
+    // cap. Reset or discard the stream after failure or an exception.
+    [[nodiscard]] zlib_encode_result encode(std::string_view input, std::string& output, std::span<char> scratch, int flush, std::size_t max_encoded_bytes = (std::numeric_limits<std::size_t>::max)());
 
 private:
     http_c_library_memory allocation_;

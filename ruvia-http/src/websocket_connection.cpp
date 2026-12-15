@@ -417,7 +417,7 @@ public:
 
     [[nodiscard]] bool rollback_compressed_frame(bool first, byte_view history) noexcept {
         http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
-        if (first && deflate_->restore_compression(history)) {
+        if (first && deflate_->reset_deflater(history)) {
             return true;
         }
         // The peer has already consumed earlier fragments, or we cannot
@@ -431,9 +431,9 @@ public:
         const bool whole = position == websocket_fragment_position::whole;
         const bool first = whole || position == websocket_fragment_position::first;
         try {
-            if (deflate_->compress(payload_value, position, outbound_deflated_) && (!whole || outbound_deflated_.size() < payload_value.size())) {
-                // The next call reuses the deflate scratch, so the frame owns a copy.
-                append_frame(opcode, outbound_deflated_, first, websocket_payload_storage::copy, position);
+            websocket_deflate::output_block scratch;
+            if (const auto compressed = deflate_->compress(payload_value, position, scratch, outbound_deflated_)) {
+                append_frame(opcode, *compressed, first, websocket_payload_storage::copy, position);
                 http_clear_string_retaining_small(outbound_deflated_, websocket_retained_buffer_bytes);
                 return true;
             }
@@ -488,9 +488,9 @@ public:
             return websocket_frame_submit_status::invalid_text_payload;
         }
         const auto position = first ? (final ? websocket_fragment_position::whole : websocket_fragment_position::first) : (final ? websocket_fragment_position::last : websocket_fragment_position::middle);
-        // A whole message is only sent compressed if it shrinks. Inputs of
-        // at most four bytes cannot shrink and need no speculative deflate.
-        const bool try_deflate = first ? options.compress_ && deflate_.has_value() && (!final || uncompressed_size > 4) : outbound_fragments_->compressed_;
+        // A stored block cannot shrink a whole message. Fragmented messages
+        // still use the negotiated stream, even at compression level zero.
+        const bool try_deflate = first ? options.compress_ && deflate_ && (!final || deflate_->can_shrink(uncompressed_size)) : outbound_fragments_->compressed_;
         const bool compressed = try_deflate && (first && deflate_->has_compression_history() ? try_append_takeover_frame(opcode, payload_value, position) : try_append_compressed_frame(opcode, payload_value, position));
         if (!compressed) {
             append_frame(opcode, payload_value, false, storage, position);

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -88,13 +90,8 @@ enum class websocket_fragment_position : std::uint8_t {
     last,
 };
 
-// RFC 7692 codec state of one connection. A direction negotiated without
-// context takeover starts every message from an empty dictionary, so it uses
-// the borrowed shared codec set when the owner supplies one and then holds no
-// codec memory. Every other direction owns a private zlib stream,
-// created on its first compressed message and kept,
-// with its dictionary, until the connection ends. The owner validates the
-// deflater (validate_websocket_zlib_options) and windows (8-15).
+// A shared deflater is checked out for one message, not one frame. Only a
+// direction with context takeover can carry history across messages.
 class websocket_deflate final {
 public:
     static constexpr int min_window_bits = 8;
@@ -119,10 +116,18 @@ public:
     websocket_deflate(const websocket_deflate&) = delete;
     websocket_deflate& operator=(const websocket_deflate&) = delete;
 
-    // Appends compressed data to `out`. A fragmented message needs a
-    // private stream even when whole messages borrow the shared codec.
-    // Allocation failures propagate; false reports a codec failure.
-    [[nodiscard]] bool compress(std::string_view input, websocket_fragment_position position, std::string& out);
+    using output_block = std::array<char, 4096>;
+
+    // The constructor and the standalone codec entry validate their options.
+    [[nodiscard]] static std::unique_ptr<zlib_deflate_stream>& shared_deflater_slot(websocket_deflate_codecs& shared, websocket_deflate_message_options config) noexcept;
+
+    [[nodiscard]] bool can_shrink(std::size_t bytes) const noexcept {
+        return bytes > 4 && options_.deflater_.compression_level_ != 0;
+    }
+
+    // Borrows scratch or the initially empty spill until its next mutation.
+    // No result means the trial failed or the whole message did not shrink.
+    [[nodiscard]] std::optional<std::string_view> compress(std::string_view input, websocket_fragment_position position, output_block& scratch RUVIA_LIFETIMEBOUND, std::string& spill RUVIA_LIFETIMEBOUND);
 
     [[nodiscard]] websocket_inflate_status decompress(std::string_view input, std::string& out, protocol_byte_limit message_limit, websocket_receive_storage& storage);
 
@@ -130,9 +135,9 @@ public:
         return options_.send_.context_takeover_ && deflater_ != nullptr;
     }
     [[nodiscard]] byte_view save_compression_history(std::span<std::byte, max_history_bytes> storage);
-    // At a message boundary, restore the usable LZ77 history without
-    // retaining bytes from a trial that the peer never received.
-    [[nodiscard]] bool restore_compression(byte_view history) noexcept;
+    // Return a clean shared stream or roll back a takeover trial. Private
+    // streams without takeover start fresh on their next use.
+    [[nodiscard]] bool reset_deflater(byte_view history) noexcept;
 
 private:
     options options_;

@@ -59,6 +59,7 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/proxy_protocol.h"
 #include "ruvia/url_encoding.h"
+#include "ruvia/websocket_connection.h"
 
 // Replacement operators belong only to this isolated test executable.
 // The thread-local arm confines each fault to one public operation.
@@ -1214,6 +1215,33 @@ TEST(Ruvia, multipart_range_slicer_reads_aliased_ranges_without_copying_the_chun
     }
     EXPECT_EQ(output, expected);
     EXPECT_TRUE(slicer.complete());
+}
+
+TEST(Ruvia, ws_fragmented_message_reuses_shared_codec_and_reserved_wire_storage) {
+    ruvia::websocket_deflate_codecs shared;
+    const ruvia::websocket_connection_options options{.compression_ = {.enabled_ = true}, .shared_deflate_ = &shared};
+    const std::string part(2048, 'a');
+    ruvia::websocket_connection warm(options);
+    ASSERT_EQ(warm.submit_frame(ruvia::websocket_opcode::binary, part), ruvia::websocket_frame_submit_status::accepted);
+
+    ruvia::websocket_connection sender(options);
+    ASSERT_EQ(sender.submit_frame(ruvia::websocket_opcode::binary, part, {.compress_ = false}), ruvia::websocket_frame_submit_status::accepted);
+    ASSERT_EQ(sender.consume_output(sender.output_plan().size()), ruvia::websocket_output_consume_status::drained);
+    for (const bool final : {false, true}) {
+        const auto status = [&] {
+            const allocation_scope scope(0);
+            return sender.submit_frame(ruvia::websocket_opcode::binary, part, {.final_ = final});
+        }();
+        ASSERT_EQ(status, ruvia::websocket_frame_submit_status::accepted);
+    }
+    ruvia::websocket_connection peer({.compression_ = options.compression_, .role_ = ruvia::websocket_connection_role::client, .mask_key_generator_ = [](void*, ruvia::websocket_mask_key& key) noexcept {
+        key = {};
+        return true;
+    }});
+    ASSERT_EQ(peer.feed(sender.output_plan().frame_text()), ruvia::websocket_feed_status::accepted);
+    const auto event = peer.next_event();
+    ASSERT_TRUE(event && event->message());
+    EXPECT_EQ(event->message()->text(), part + part);
 }
 
 TEST(Ruvia, sse_append_reuses_storage_that_fits_the_normalized_data_lines) {

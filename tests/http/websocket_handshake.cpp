@@ -1294,6 +1294,40 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages)
     }
 }
 
+TEST(Ruvia, ws_rfc7692_interleaved_senders_keep_separate_fragment_histories) {
+    websocket_deflate_codecs shared;
+    const websocket_compression compression{.enabled_ = true};
+    websocket_connection first({.compression_ = compression, .shared_deflate_ = &shared});
+    websocket_connection second({.compression_ = compression, .shared_deflate_ = &shared});
+    const auto prefix = window_probe_prefix(1024);
+    const auto other = std::string(prefix.rbegin(), prefix.rend());
+    ASSERT_EQ(first.submit_frame(websocket_opcode::binary, prefix, {.final_ = false}), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(second.submit_frame(websocket_opcode::binary, other, {.final_ = false}), websocket_frame_submit_status::accepted);
+
+    const auto finish = [&](websocket_connection& sender, const std::string& part) {
+        ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, part), websocket_frame_submit_status::accepted);
+        const auto wire = drain(sender);
+        ASSERT_FALSE(wire.empty());
+        EXPECT_EQ(static_cast<unsigned char>(wire.front()), 0x42U);
+        client_endpoint peer(compression);
+        peer.input_.append(wire);
+        const auto event = peer.protocol_.next_event();
+        ASSERT_TRUE(event && event->message());
+        EXPECT_EQ(event->message()->text(), part + part);
+    };
+    finish(second, other);
+    finish(first, prefix);
+
+    // An independent message must decode without either sender's history.
+    const auto payload = other + other;
+    ASSERT_EQ(first.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+    client_endpoint fresh(compression);
+    fresh.input_.append(drain(first));
+    const auto event = fresh.protocol_.next_event();
+    ASSERT_TRUE(event && event->message());
+    EXPECT_EQ(event->message()->text(), payload);
+}
+
 TEST(Ruvia, ws_rfc7692_server_negotiates_minimum_send_window_with_optional_client_bound) {
     websocket_deflate_codecs shared;
     for (const bool no_takeover : {false, true}) {

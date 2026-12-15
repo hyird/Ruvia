@@ -105,12 +105,15 @@ enum class content_encode_step : std::uint8_t { append,
 [[nodiscard]] bool encode_stream(detail::zlib_deflate_stream& deflater, std::string_view input, std::string& output, content_encode_step step, std::size_t max_encoded_bytes) {
     const int operation = step == content_encode_step::finish ? Z_FINISH : (step == content_encode_step::flush ? Z_SYNC_FLUSH : Z_NO_FLUSH);
     std::array<char, 16384> scratch;
-    const auto status = deflater.encode(input, output, scratch, operation, max_encoded_bytes);
+    const auto [status, tail] = deflater.encode(input, output, scratch, operation, max_encoded_bytes);
     if (status == detail::zlib_encode_status::stream_error) {
         throw http_content_codec_error("zlib content encoding failed");
     }
     if (status == detail::zlib_encode_status::no_progress) {
         throw http_content_codec_error("zlib content encoder made no progress");
+    }
+    if (!tail.empty()) {
+        output.append(tail);
     }
     return status == detail::zlib_encode_status::complete;
 }

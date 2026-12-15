@@ -77,9 +77,9 @@ bool zlib_deflate_stream::reset() noexcept {
     return initialized() && deflateReset(&stream_) == Z_OK;
 }
 
-zlib_encode_status zlib_deflate_stream::encode(std::string_view input, std::string& output, std::span<char> scratch, int flush, std::size_t max_encoded_bytes) {
+zlib_encode_result zlib_deflate_stream::encode(std::string_view input, std::string& output, std::span<char> scratch, int flush, std::size_t max_encoded_bytes) {
     if (output.size() > max_encoded_bytes) {
-        return zlib_encode_status::output_limit;
+        return {zlib_encode_status::output_limit};
     }
     const zlib_borrow_scope borrow(stream_);
     std::size_t supplied = 0;
@@ -103,24 +103,24 @@ zlib_encode_status zlib_deflate_stream::encode(std::string_view input, std::stri
         // Repeating a completed flush has no work left; zlib reports
         // Z_BUF_ERROR without invalidating the stream.
         if (status == Z_BUF_ERROR && operation != Z_FINISH && input_consumed) {
-            return zlib_encode_status::complete;
+            return {zlib_encode_status::complete};
         }
         if (status != Z_OK && status != Z_STREAM_END) {
-            return zlib_encode_status::stream_error;
+            return {zlib_encode_status::stream_error};
         }
         const auto produced = writable - stream_.avail_out;
         if (probing && produced != 0) {
-            return zlib_encode_status::output_limit;
+            return {zlib_encode_status::output_limit};
+        }
+        if (status == Z_STREAM_END || (operation != Z_FINISH && input_consumed && stream_.avail_out != 0)) {
+            return {zlib_encode_status::complete, {scratch.data(), produced}};
         }
         output.append(scratch.data(), produced);
-        if (status == Z_STREAM_END || (operation != Z_FINISH && input_consumed && stream_.avail_out != 0)) {
-            return zlib_encode_status::complete;
-        }
         if (probing) {
-            return zlib_encode_status::output_limit;
+            return {zlib_encode_status::output_limit};
         }
         if (produced == 0 && stream_.avail_in == before_input) {
-            return zlib_encode_status::no_progress;
+            return {zlib_encode_status::no_progress};
         }
     }
 }

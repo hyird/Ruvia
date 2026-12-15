@@ -15,6 +15,7 @@
 #include "http_compression_codec.h"
 #include "http_field_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/websocket_connection.h"
 
@@ -35,30 +36,29 @@ namespace {
     return window_bits == 8 ? Z_HUFFMAN_ONLY : Z_DEFAULT_STRATEGY;
 }
 
-// Compresses a message, or one fragment of it, up to a sync flush and appends
-// the raw-DEFLATE blocks to `out`. At the message end the trailing
-// 0x00 0x00 0xFF 0xFF flush marker is removed (RFC 7692 §7.2.1); earlier
-// fragments keep it, which the receiver inflates as an empty stored block.
-[[nodiscard]] inline bool websocket_deflate_message(zlib_deflate_stream& deflater, std::string_view input, std::string& out, bool message_end = true) {
-    std::optional<std::string> owned_input;
-    if (http_text_aliases_string(input, out)) {
-        input = owned_input.emplace(input);
-    }
+// RFC 7692 §7.2.1: remove the sync marker only at the end of the message.
+// Earlier blocks are already in out; the returned tail still borrows scratch.
+[[nodiscard]] std::optional<std::string_view> websocket_deflate_message(zlib_deflate_stream& deflater, std::string_view input, std::string& out, websocket_deflate::output_block& scratch, bool message_end) {
     const auto start = out.size();
-    std::array<char, 4096> scratch;
-    if (deflater.encode(input, out, scratch, Z_SYNC_FLUSH) != zlib_encode_status::complete) {
-        return false;
+    auto [status, tail] = deflater.encode(input, out, scratch, Z_SYNC_FLUSH);
+    if (status != zlib_encode_status::complete) {
+        return std::nullopt;
     }
-    if (!message_end) {
-        return true;
+    if (message_end) {
+        constexpr std::size_t marker_bytes = 4;
+        if (tail.size() >= marker_bytes) {
+            tail.remove_suffix(marker_bytes);
+        } else if (out.size() != start) {
+            // The marker straddles two output blocks.
+            out.resize(out.size() - (marker_bytes - tail.size()));
+            tail = {};
+        }
+        if (tail.empty() && out.size() == start) {
+            // A repeated empty flush can produce no bytes at all.
+            return std::string_view("\0", 1);
+        }
     }
-    if (out.size() - start >= 4) {
-        out.resize(out.size() - 4);
-    }
-    if (out.size() == start) {
-        out.push_back('\0');
-    }
-    return true;
+    return tail;
 }
 
 // One inflate pass over input; the message limit covers everything appended
@@ -145,16 +145,45 @@ websocket_deflate::websocket_deflate(options config) noexcept :
 
 websocket_deflate::~websocket_deflate() = default;
 
-bool websocket_deflate::compress(std::string_view input, websocket_fragment_position position, std::string& out) {
+std::unique_ptr<zlib_deflate_stream>& websocket_deflate::shared_deflater_slot(websocket_deflate_codecs& shared, websocket_deflate_message_options config) noexcept {
+    const auto index = (config.window_bits_ - min_window_bits) * websocket_deflate_codecs::compression_levels + config.compression_level_;
+    return shared.deflaters_[static_cast<std::size_t>(index)];
+}
+
+std::optional<std::string_view> websocket_deflate::compress(std::string_view input, websocket_fragment_position position, output_block& scratch, std::string& spill) {
     const bool whole = position == websocket_fragment_position::whole;
-    if (whole && !options_.send_.context_takeover_ && options_.shared_ != nullptr) {
-        return options_.shared_->deflate_message(input, out, {.compression_level_ = options_.deflater_.compression_level_, .window_bits_ = options_.send_.window_bits_});
+    const bool first = whole || position == websocket_fragment_position::first;
+    const bool final = whole || position == websocket_fragment_position::last;
+    const auto window = options_.send_.window_bits_;
+    const auto level = options_.deflater_.compression_level_;
+    const bool shared = !options_.send_.context_takeover_ && options_.shared_;
+    if (first && !options_.send_.context_takeover_) {
+        if (shared) {
+            deflater_ = std::move(shared_deflater_slot(*options_.shared_, {.compression_level_ = level, .window_bits_ = window}));
+        } else if (deflater_ && !deflater_->reset()) {
+            // A private stream is reset only on reuse. Discard a failed
+            // reset before acquiring a fresh stream with an empty dictionary.
+            deflater_.reset();
+        }
     }
-    if (deflater_ && !options_.send_.context_takeover_ && (whole || position == websocket_fragment_position::first) && !deflater_->reset()) {
-        return false;
+    auto* const codec = acquire_codec(deflater_, level, websocket_deflate_zlib_window_bits(window), shared ? zlib_default_mem_level : options_.deflater_.mem_level_, websocket_deflate_zlib_strategy(window));
+    if (!codec) {
+        return std::nullopt;
     }
-    auto* const codec = acquire_codec(deflater_, options_.deflater_.compression_level_, websocket_deflate_zlib_window_bits(options_.send_.window_bits_), options_.deflater_.mem_level_, websocket_deflate_zlib_strategy(options_.send_.window_bits_));
-    return codec != nullptr && websocket_deflate_message(*codec, input, out, whole || position == websocket_fragment_position::last);
+    const auto tail = websocket_deflate_message(*codec, input, spill, scratch, final);
+    if (!tail || (whole && saturating_add(spill.size(), tail->size()) >= input.size())) {
+        return std::nullopt;
+    }
+    if (final && shared) {
+        (void)reset_deflater({});
+    }
+    if (spill.empty()) {
+        return tail;
+    }
+    if (!tail->empty()) {
+        spill.append(*tail);
+    }
+    return std::string_view(spill);
 }
 
 websocket_inflate_status websocket_deflate::decompress(std::string_view input, std::string& out, protocol_byte_limit message_limit, websocket_receive_storage& storage) {
@@ -178,10 +207,25 @@ byte_view websocket_deflate::save_compression_history(std::span<std::byte, max_h
     return storage.first(size);
 }
 
-bool websocket_deflate::restore_compression(byte_view history) noexcept {
+bool websocket_deflate::reset_deflater(byte_view history) noexcept {
+    if (!deflater_) {
+        return true;
+    }
+    if (!options_.send_.context_takeover_) {
+        if (options_.shared_) {
+            // Another connection may have filled the slot between fragments.
+            auto& idle = shared_deflater_slot(*options_.shared_, {.compression_level_ = options_.deflater_.compression_level_, .window_bits_ = options_.send_.window_bits_});
+            if (!idle && deflater_->reset()) {
+                idle = std::move(deflater_);
+            } else {
+                deflater_.reset();
+            }
+        }
+        return true;
+    }
     // A sync flush ends at a byte boundary, so the next block may start
     // from the restored dictionary in a fresh raw DEFLATE stream.
-    return deflater_ == nullptr || (deflater_->reset() && (history.empty() || deflateSetDictionary(&deflater_->native(), reinterpret_cast<const Bytef*>(history.data()), static_cast<uInt>(history.size())) == Z_OK));
+    return deflater_->reset() && (history.empty() || deflateSetDictionary(&deflater_->native(), reinterpret_cast<const Bytef*>(history.data()), static_cast<uInt>(history.size())) == Z_OK);
 }
 
 }  // namespace ruvia::detail
@@ -200,13 +244,25 @@ bool websocket_deflate_codecs::deflate_message(std::string_view payload, std::st
     if (compression_level < 0 || compression_level >= compression_levels) {
         throw std::invalid_argument("WebSocket compression level must be between 0 and 9");
     }
-    auto& slot = deflaters_[static_cast<std::size_t>((window_bits - min_window_bits) * compression_levels + compression_level)];
+    auto& slot = detail::websocket_deflate::shared_deflater_slot(*this, options);
     auto* codec = detail::acquire_codec(slot, compression_level, detail::websocket_deflate_zlib_window_bits(window_bits), detail::zlib_default_mem_level, detail::websocket_deflate_zlib_strategy(window_bits));
     if (codec == nullptr) {
         return false;
     }
     const detail::codec_reset_guard reset_guard(slot);
-    return detail::websocket_deflate_message(*codec, payload, out);
+    std::optional<std::string> owned_input;
+    if (detail::http_text_aliases_string(payload, out)) {
+        payload = owned_input.emplace(payload);
+    }
+    detail::websocket_deflate::output_block scratch;
+    const auto tail = detail::websocket_deflate_message(*codec, payload, out, scratch, true);
+    if (!tail) {
+        return false;
+    }
+    if (!tail->empty()) {
+        out.append(*tail);
+    }
+    return true;
 }
 
 websocket_inflate_status websocket_deflate_codecs::inflate_message(std::string_view payload, std::string& out, protocol_byte_limit message_limit) {
