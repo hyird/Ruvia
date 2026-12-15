@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1092,6 +1093,15 @@ bool visit_query_matches(std::string_view raw_query, std::string_view name, cons
     });
 }
 
+// The private permutation groups by length before comparing key bytes.
+[[nodiscard]] std::strong_ordering compare_query_names(std::string_view left, std::string_view right) noexcept {
+    return left.size() == right.size() ? left <=> right : left.size() <=> right.size();
+}
+
+[[nodiscard]] bool query_name_less(std::string_view left, std::string_view right) noexcept {
+    return compare_query_names(left, right) < 0;
+}
+
 // Literal slices borrow the wire. Only percent triplets shrink.
 [[nodiscard]] std::size_t query_decode_bytes(std::string_view input) noexcept {
     std::size_t escapes = 0;
@@ -1103,7 +1113,29 @@ bool visit_query_matches(std::string_view raw_query, std::string_view name, cons
     return plus || escapes != 0 ? input.size() - 2 * escapes : 0;
 }
 
-[[nodiscard]] http_unique_field_lookup lookup_raw_query(std::string_view raw_query, std::string_view name, context_request_storage& storage, query_lookup mode) {
+[[nodiscard]] http_unique_field_lookup lookup_query(std::string_view raw_query, std::string_view name, context_request_storage& storage, query_lookup mode) {
+    auto& cache = storage.query_;
+    if (cache) {
+        if (const auto group = cache->cached_values(name)) {
+            if (group->empty()) {
+                return {};
+            }
+            if (mode == query_lookup::unique && group->size() != 1) {
+                return {.status_ = unique_lookup_status::repeated, .value_ = {}};
+            }
+            return {.status_ = unique_lookup_status::found, .value_ = group->front()};
+        }
+        if (const auto* fields = cache->materialized()) {
+            if (mode == query_lookup::unique) {
+                return fields->unique(name);
+            }
+            if (const auto value = fields->get(name)) {
+                return {.status_ = unique_lookup_status::found, .value_ = *value};
+            }
+            return {};
+        }
+    }
+
     http_unique_field_lookup field;
     std::size_t index = 0;
     // Resolve multiplicity first: a repeated unique lookup never decodes a value.
@@ -1114,7 +1146,6 @@ bool visit_query_matches(std::string_view raw_query, std::string_view name, cons
     });
     if (field.status_ == unique_lookup_status::found) {
         if (const auto bytes = query_decode_bytes(field.value_)) {
-            auto& cache = storage.query_;
             field.value_ = (cache ? *cache : cache.emplace()).decode_value(raw_query, index, field.value_, bytes);
         }
     }
@@ -1164,9 +1195,6 @@ char* request_query_cache::reserve_decoded(std::size_t size, std::unique_ptr<cha
 }
 
 std::string_view request_query_cache::decode_value(std::string_view raw_query, std::size_t index, std::string_view value, std::size_t bytes) & {
-    if (index == first_field_ && !std::holds_alternative<std::monostate>(first_)) {
-        return first_values().front();
-    }
     auto& sparse = std::get<sparse_fields>(fields_);
     if (sparse.decoded_index_ != std::string_view::npos) {
         return sparse.decoded_index_ == index ? sparse.decoded_value_ : fields(raw_query)[index].value();
@@ -1215,23 +1243,34 @@ const request_name_value_list& request_query_cache::fields(std::string_view raw_
         fields.emplace_back(key, value);
     });
     if (capacity != 0) {
-        // Measurement skipped the decoded scalar. A previously collected
-        // group owns the rest of its decoded values in occurrence order.
         auto* cursor = reserve_decoded(capacity - sparse.group_bytes_, bytes);
         const auto decode_form = [&](std::string_view input) noexcept {
             return has_url_encoding(input, url_decode_mode::form) ? decode_query_component(input, cursor) : input;
         };
-        auto group = sparse.group_bytes_ != 0 ? first_values() : std::span<const std::string_view>{};
-        if (!group.empty()) {
-            first_encoded = (std::min)(first_encoded, first_field_);
+        // Start at each selected group's first occurrence, even if literal.
+        // Its views are already decoded and must never be interpreted as wire.
+        std::span<const std::string_view> first;
+        std::span<const std::string_view> second;
+        if (sparse.group_bytes_ != 0) {
+            first = first_.view();
+            first_encoded = (std::min)(first_encoded, first_.first_field_);
+            if (more_) {
+                second = more_->second_.view();
+                first_encoded = (std::min)(first_encoded, more_->second_.first_field_);
+            }
         }
         for (std::size_t i = first_encoded; i < end_encoded; ++i) {
             auto& field = fields[i];
             const auto key = decode_form(field.name());
-            if (!group.empty() && (i == first_field_ || (i > first_field_ && key == fields[first_field_].name()))) {
-                field = http_header_view{key, group.front()};
-                group = group.subspan(1);
-            } else {
+            const auto reuse = [&](const value_group& group, std::span<const std::string_view>& pending) {
+                if (pending.empty() || i < group.first_field_ || (i != group.first_field_ && key != fields[group.first_field_].name())) {
+                    return false;
+                }
+                field = http_header_view{key, pending.front()};
+                pending = pending.subspan(1);
+                return true;
+            };
+            if (!reuse(first_, first) && !(more_ && reuse(more_->second_, second))) {
                 field = http_header_view{key, i == decoded_index ? field.value() : decode_form(field.value())};
             }
         }
@@ -1239,79 +1278,82 @@ const request_name_value_list& request_query_cache::fields(std::string_view raw_
     return fields_.emplace<expanded_fields>(std::move(bytes), request_name_value_list_access::make(std::move(fields))).list_;
 }
 
-std::span<const std::string_view> request_query_cache::first_values() const& noexcept {
-    if (const auto* single = std::get_if<std::string_view>(&first_)) {
+std::span<const std::string_view> request_query_cache::value_group::view() const& noexcept {
+    if (const auto* single = std::get_if<std::string_view>(&items_)) {
         return {single, 1};
     }
-    if (const auto* pair = std::get_if<value_pair>(&first_)) {
+    if (const auto* pair = std::get_if<value_pair>(&items_)) {
         return *pair;
     }
-    return std::get<repeated_values>(first_).items_;
+    return std::get<std::vector<std::string_view>>(items_);
 }
 
-void request_query_cache::index_remaining_values(expanded_fields& expanded, std::size_t skip) {
-    const auto fields = expanded.list_.entries();
-    const auto remaining = fields.size() - skip;
-    auto values = std::make_unique_for_overwrite<std::string_view[]>(remaining);
-    if (std::ranges::is_sorted(fields, {}, &http_header_view::name)) {
-        // All occurrences of the first key form one run.
-        for (std::size_t i = 0; i < remaining; ++i) {
-            values[i] = fields[i < first_field_ ? i : i + skip].value();
-        }
-    } else {
-        auto order = std::make_unique_for_overwrite<std::size_t[]>(remaining);
-        const auto key = [fields](std::size_t index) noexcept {
-            return fields[index].name();
-        };
-        std::size_t count = 0;
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            if (i < first_field_ || key(i) != key(first_field_)) {
-                order[count++] = i;
-            }
-        }
-        const std::span indices(order.get(), remaining);
-        if (!std::ranges::is_sorted(indices, {}, key)) {
-            std::ranges::sort(indices, [key](std::size_t left, std::size_t right) noexcept {
-                const auto comparison = key(left).compare(key(right));
-                return comparison == 0 ? left < right : comparison < 0;
-            });
-        }
-        for (std::size_t i = 0; i < remaining; ++i) {
-            values[i] = fields[order[i]].value();
-        }
-        expanded.order_ = std::move(order);
+std::optional<std::span<const std::string_view>> request_query_cache::cached_values(std::string_view name) const& noexcept {
+    if (first_.first_field_ == std::string_view::npos) {
+        return std::nullopt;
     }
-    expanded.values_ = std::move(values);
+    if (const auto* sparse = std::get_if<sparse_fields>(&fields_)) {
+        if (form_query_name_matches(sparse->first_name_, name)) {
+            return first_.view();
+        }
+        if (more_ && form_query_name_matches(std::get<std::string_view>(more_->remaining_), name)) {
+            return more_->second_.view();
+        }
+        return std::nullopt;
+    }
+
+    const auto fields = std::get<expanded_fields>(fields_).list_.entries();
+    if (fields[first_.first_field_].name() == name) {
+        return first_.view();
+    }
+    if (!more_) {
+        return std::nullopt;
+    }
+    if (fields[more_->second_.first_field_].name() == name) {
+        return more_->second_.view();
+    }
+    if (const auto* single = std::get_if<single_field>(&more_->remaining_)) {
+        return std::span(&single->value_, fields[single->index_].name() == name ? 1U : 0U);
+    }
+    if (const auto* index = std::get_if<value_index>(&more_->remaining_)) {
+        return indexed_values(*index, fields, name);
+    }
+    return std::nullopt;
 }
 
-std::span<const std::string_view> request_query_cache::collect_first(std::string_view raw_query, std::string_view name) & {
-    // Keep short groups on the stack while gathering wire views, so the
-    // result can be sized before publishing any pointers into it.
+std::span<const std::string_view> request_query_cache::collect_group(std::string_view raw_query, std::string_view name) & {
+    // Gather wire views before publishing any pointers. The key always
+    // borrows the request, never the caller's lookup argument.
     std::array<std::string_view, 16> prefix;
     std::size_t count = 0;
-    repeated_values result;
+    std::size_t first_field = 0;
+    std::string_view first_name;
+    std::vector<std::string_view> overflow;
+    std::size_t bytes = 0;
+    bool all_encoded = true;
     auto* const sparse = std::get_if<sparse_fields>(&fields_);
     const auto collect = [&](std::size_t index, std::string_view key, std::string_view value) {
         if (count == 0) {
-            first_field_ = index;
-            if (sparse) {
-                sparse->first_name_ = key;
-            }
+            first_field = index;
+            first_name = key;
+        }
+        if (sparse && index != sparse->decoded_index_) {
+            const auto size = query_decode_bytes(value);
+            bytes += size;
+            all_encoded &= size != 0;
         }
         if (count < prefix.size()) {
             prefix[count] = value;
         } else {
             if (count == prefix.size()) {
-                // Limit speculative capacity when later pairs have other
-                // names. A materialized list already knows its exact tail.
                 constexpr std::size_t max_reserve = 4096 / sizeof(std::string_view);
                 const auto remaining = sparse
                     ? query_field_count(raw_query.substr(static_cast<std::size_t>(key.data() - raw_query.data())))
                     : std::get<expanded_fields>(fields_).list_.size() - index;
-                result.items_.reserve((std::min)(max_reserve, count + remaining));
-                result.items_.assign(prefix.begin(), prefix.end());
+                overflow.reserve((std::min)(max_reserve, count + remaining));
+                overflow.assign(prefix.begin(), prefix.end());
             }
-            result.items_.push_back(value);
+            overflow.push_back(value);
         }
         ++count;
         return true;
@@ -1322,97 +1364,147 @@ std::span<const std::string_view> request_query_cache::collect_first(std::string
         const auto fields = std::get<expanded_fields>(fields_).list_.entries();
         for (std::size_t i = 0; i < fields.size(); ++i) {
             if (fields[i].name() == name) {
-                collect(i, name, fields[i].value());
+                collect(i, fields[i].name(), fields[i].value());
             }
         }
     }
     if (count == 0) {
         return {};
     }
-    if (count == 1) {
-        auto value = prefix.front();
-        if (const auto bytes = sparse ? query_decode_bytes(value) : 0) {
-            value = decode_value(raw_query, first_field_, value, bytes);
-        }
-        return {&first_.emplace<std::string_view>(value), 1};
-    }
     if (count > 2 && count <= prefix.size()) {
-        result.items_.assign(prefix.data(), prefix.data() + count);
+        overflow.assign(prefix.data(), prefix.data() + count);
     }
+
+    std::unique_ptr<additional_groups> more;
+    if (first_.first_field_ != std::string_view::npos) {
+        more = std::make_unique<additional_groups>();
+        more->remaining_ = first_name;
+    }
+    auto& group = more ? more->second_ : first_;
     if (sparse) {
-        auto values = count == 2 ? std::span(prefix).first(count) : std::span(result.items_);
-        if (sparse->decoded_index_ == first_field_) {
+        auto values = count <= 2 ? std::span(prefix).first(count) : std::span(overflow);
+        if (sparse->decoded_index_ == first_field) {
             values.front() = sparse->decoded_value_;
             values = values.subspan(1);
         }
-        std::size_t bytes = 0;
-        bool all_encoded = true;
-        for (const auto value : values) {
-            const auto size = query_decode_bytes(value);
-            bytes += size;
-            all_encoded &= size != 0;
-        }
         if (bytes != 0) {
-            auto* cursor = reserve_decoded(bytes, result.bytes_);
+            auto* cursor = reserve_decoded(bytes, group.bytes_);
             for (auto& value : values) {
                 if (all_encoded || has_url_encoding(value, url_decode_mode::form)) {
                     value = decode_query_component(value, cursor);
                 }
             }
-            // A spilled pair must keep its byte owner alongside the views.
-            if (count == 2 && result.bytes_) {
-                result.items_.assign(prefix.data(), prefix.data() + count);
-            }
-            sparse->group_bytes_ = bytes;
+            sparse->group_bytes_ += bytes;
+        }
+        if (!more) {
+            sparse->first_name_ = first_name;
         }
     }
-    if (count == 2 && !result.bytes_) {
-        return first_.emplace<value_pair>(value_pair{prefix[0], prefix[1]});
+    // All allocations have succeeded. Publish into address-stable storage.
+    if (more) {
+        more_ = std::move(more);
     }
-    return first_.emplace<repeated_values>(std::move(result)).items_;
+    group.first_field_ = first_field;
+    if (count == 1) {
+        return {&group.items_.emplace<std::string_view>(prefix.front()), 1};
+    }
+    if (count == 2) {
+        return group.items_.emplace<value_pair>(value_pair{prefix[0], prefix[1]});
+    }
+    return group.items_.emplace<std::vector<std::string_view>>(std::move(overflow));
 }
 
-std::span<const std::string_view> request_query_cache::values(std::string_view raw_query, std::string_view name) & {
-    if (std::holds_alternative<std::monostate>(first_)) {
-        return collect_first(raw_query, name);
-    }
-    if (const auto* sparse = std::get_if<sparse_fields>(&fields_)) {
-        if (form_query_name_matches(sparse->first_name_, name)) {
-            return first_values();
+const request_query_cache::value_index& request_query_cache::index_remaining_values(std::span<const http_header_view> fields, std::size_t remaining) & {
+    const auto& second = more_->second_;
+    value_index index;
+    index.values_ = std::make_unique_for_overwrite<std::string_view[]>(remaining);
+    if (std::ranges::is_sorted(fields, {}, &http_header_view::name)) {
+        // Both selected groups are contiguous. Skip their runs in wire order.
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < fields.size();) {
+            if (i == first_.first_field_) {
+                i += first_.view().size();
+            } else if (i == second.first_field_) {
+                i += second.view().size();
+            } else {
+                index.values_[out++] = fields[i++].value();
+            }
         }
-        // A miss must not decode unrelated fields or build a sorted index.
-        if (visit_query_matches(raw_query, name, [](std::size_t, std::string_view, std::string_view) noexcept {
-            return false;
-        })) {
-            return {};
-        }
-        (void)fields(raw_query);
     } else {
-        const auto& expanded = std::get<expanded_fields>(fields_);
-        if (expanded.list_[first_field_].name() == name) {
-            return first_values();
+        index.order_ = std::make_unique_for_overwrite<std::size_t[]>(remaining);
+        const auto key = [fields](std::size_t position) noexcept {
+            return fields[position].name();
+        };
+        const auto first_name = key(first_.first_field_);
+        const auto second_name = key(second.first_field_);
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            if (key(i) != first_name && key(i) != second_name) {
+                index.order_[count++] = i;
+            }
         }
-        if (!expanded.values_ && !expanded.list_.get(name)) {
-            return {};
+        const std::span indices(index.order_.get(), remaining);
+        if (!std::ranges::is_sorted(indices, query_name_less, key)) {
+            std::ranges::sort(indices, [key](std::size_t left, std::size_t right) noexcept {
+                const auto comparison = compare_query_names(key(left), key(right));
+                return comparison == 0 ? left < right : comparison < 0;
+            });
+        }
+        for (std::size_t i = 0; i < remaining; ++i) {
+            index.values_[i] = fields[indices[i]].value();
         }
     }
-    auto& expanded = std::get<expanded_fields>(fields_);
-    const auto fields = expanded.list_.entries();
-    const auto skip = first_values().size();
-    const auto remaining = fields.size() - skip;
-    if (!expanded.values_) {
-        index_remaining_values(expanded, skip);
-    }
-    if (expanded.order_) {
-        const std::span order(expanded.order_.get(), remaining);
-        const auto range = std::ranges::equal_range(order, name, {}, [fields](std::size_t i) noexcept {
+    return more_->remaining_.emplace<value_index>(std::move(index));
+}
+
+std::span<const std::string_view> request_query_cache::indexed_values(const value_index& index, std::span<const http_header_view> fields, std::string_view name) const& noexcept {
+    const auto& second = more_->second_;
+    const auto first_size = first_.view().size();
+    const auto second_size = second.view().size();
+    if (index.order_) {
+        const std::span order(index.order_.get(), fields.size() - first_size - second_size);
+        const auto range = std::ranges::equal_range(order, name, query_name_less, [fields](std::size_t i) noexcept {
             return fields[i].name();
         });
-        return {expanded.values_.get() + (range.begin() - order.begin()), range.size()};
+        return {index.values_.get() + (range.begin() - order.begin()), range.size()};
     }
     const auto range = std::ranges::equal_range(fields, name, {}, &http_header_view::name);
     const auto begin = static_cast<std::size_t>(range.begin() - fields.begin());
-    return {expanded.values_.get() + (begin > first_field_ ? begin - skip : begin), range.size()};
+    const auto skip = (begin > first_.first_field_ ? first_size : 0) + (begin > second.first_field_ ? second_size : 0);
+    return {index.values_.get() + (begin - skip), range.size()};
+}
+
+std::span<const std::string_view> request_query_cache::values(std::string_view raw_query, std::string_view name) & {
+    if (first_.first_field_ == std::string_view::npos) {
+        return collect_group(raw_query, name);
+    }
+    if (const auto group = cached_values(name)) {
+        return *group;
+    }
+    if (!more_) {
+        return collect_group(raw_query, name);
+    }
+    // A miss must not decode unrelated fields or build a sorted index.
+    std::size_t match = 0;
+    if (const auto* list = materialized()) {
+        const auto it = std::ranges::find(*list, name, &http_header_view::name);
+        if (it == list->end()) {
+            return {};
+        }
+        match = static_cast<std::size_t>(it - list->begin());
+    } else if (visit_query_matches(raw_query, name, [&match](std::size_t index, std::string_view, std::string_view) noexcept {
+        match = index;
+        return false;
+    })) {
+        return {};
+    }
+    const auto entries = fields(raw_query).entries();
+    const auto remaining = entries.size() - first_.view().size() - more_->second_.view().size();
+    if (remaining == 1) {
+        auto& single = more_->remaining_.emplace<single_field>(match, entries[match].value());
+        return {&single.value_, 1};
+    }
+    return indexed_values(index_remaining_values(entries, remaining), entries, name);
 }
 
 }  // namespace detail
@@ -2158,11 +2250,7 @@ std::optional<std::string_view> context_request::query(std::string_view name) co
     if (raw_query.empty()) {
         return std::nullopt;
     }
-    auto& storage = context_->request_storage();
-    if (const auto* fields = storage.query_ ? storage.query_->materialized() : nullptr) {
-        return fields->get(name);
-    }
-    const auto result = detail::lookup_raw_query(raw_query, name, storage, detail::query_lookup::first);
+    const auto result = detail::lookup_query(raw_query, name, context_->request_storage(), detail::query_lookup::first);
     return result.status_ == unique_lookup_status::found ? std::optional(result.value_) : std::nullopt;
 }
 
@@ -2180,11 +2268,7 @@ http_unique_field_lookup context_request::unique_query(std::string_view name) co
     if (raw_query.empty()) {
         return {};
     }
-    auto& storage = context_->request_storage();
-    if (const auto* fields = storage.query_ ? storage.query_->materialized() : nullptr) {
-        return fields->unique(name);
-    }
-    return detail::lookup_raw_query(raw_query, name, storage, detail::query_lookup::unique);
+    return detail::lookup_query(raw_query, name, context_->request_storage(), detail::query_lookup::unique);
 }
 
 std::optional<std::string_view> context_request::cookie(std::string_view name) const {

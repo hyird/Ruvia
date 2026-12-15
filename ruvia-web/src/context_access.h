@@ -363,13 +363,15 @@ public:
         return expanded ? &expanded->list_ : nullptr;
     }
     const request_name_value_list* materialized() const&& = delete;
+    // nullopt needs a lookup; an empty indexed range is a known miss.
+    [[nodiscard]] std::optional<std::span<const std::string_view>> cached_values(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    std::optional<std::span<const std::string_view>> cached_values(std::string_view) const&& = delete;
     [[nodiscard]] std::string_view decode_value(std::string_view raw_query, std::size_t index, std::string_view value, std::size_t bytes) & RUVIA_LIFETIMEBOUND;
     [[nodiscard]] const request_name_value_list& fields(std::string_view raw_query) & RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::span<const std::string_view> values(std::string_view raw_query, std::string_view name) & RUVIA_LIFETIMEBOUND;
 
 private:
-    // A scalar and a group can belong to different keys. The group name
-    // borrows the query, never the caller's lookup argument.
+    // A scalar and either group can overlap. Count only newly decoded bytes.
     struct sparse_fields final {
         std::size_t decoded_index_{std::string_view::npos};
         std::string_view decoded_value_;
@@ -380,28 +382,44 @@ private:
     struct expanded_fields final {
         std::unique_ptr<char[]> bytes_;
         request_name_value_list list_;
-        // The remaining values are sorted by name. Sorted input needs no permutation.
+    };
+
+    using value_pair = std::array<std::string_view, 2>;
+    struct value_group final {
+        std::size_t first_field_{std::string_view::npos};
+        std::unique_ptr<char[]> bytes_;
+        std::variant<std::monostate, std::string_view, value_pair, std::vector<std::string_view>> items_;
+
+        [[nodiscard]] std::span<const std::string_view> view() const& noexcept RUVIA_LIFETIMEBOUND;
+        std::span<const std::string_view> view() const&& = delete;
+    };
+
+    struct single_field final {
+        std::size_t index_;
+        std::string_view value_;
+    };
+    struct value_index final {
         std::unique_ptr<std::size_t[]> order_;
         std::unique_ptr<std::string_view[]> values_;
     };
-    // Published views never move. Scalar, group and list use disjoint
-    // regions of the inline space or spill independently.
+    // The second wire name is needed only before enumeration. Reuse its
+    // slot for the remaining selection without growing every request.
+    struct additional_groups final {
+        value_group second_;
+        std::variant<std::string_view, single_field, value_index> remaining_;
+    };
+
     std::array<char, 16> inline_bytes_;
     std::unique_ptr<char[]> scalar_bytes_;
     std::variant<sparse_fields, expanded_fields> fields_{sparse_fields{}};
-    std::size_t first_field_{0};
-    struct repeated_values final {
-        std::vector<std::string_view> items_;
-        std::unique_ptr<char[]> bytes_;
-    };
-    using value_pair = std::array<std::string_view, 2>;
-    std::variant<std::monostate, std::string_view, value_pair, repeated_values> first_;
+    value_group first_;
+    std::unique_ptr<additional_groups> more_;
 
     [[nodiscard]] char* reserve_decoded(std::size_t size, std::unique_ptr<char[]>& spill);
-    [[nodiscard]] std::span<const std::string_view> collect_first(std::string_view raw_query, std::string_view name) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] std::span<const std::string_view> first_values() const& noexcept RUVIA_LIFETIMEBOUND;
-    std::span<const std::string_view> first_values() const&& = delete;
-    void index_remaining_values(expanded_fields& expanded, std::size_t skip);
+    [[nodiscard]] std::span<const std::string_view> collect_group(std::string_view raw_query, std::string_view name) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const value_index& index_remaining_values(std::span<const http_header_view> fields, std::size_t remaining) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] std::span<const std::string_view> indexed_values(const value_index& index, std::span<const http_header_view> fields, std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
+    std::span<const std::string_view> indexed_values(const value_index&, std::span<const http_header_view>, std::string_view) const&& = delete;
 };
 
 enum class route_param_status : std::uint8_t { unread,

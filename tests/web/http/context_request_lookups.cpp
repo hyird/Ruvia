@@ -399,6 +399,33 @@ TEST(Ruvia, context_request_reuses_decoded_groups_without_decoding_their_values_
     });
 }
 
+TEST(Ruvia, context_request_query_groups_survive_interleaved_expansion_and_indexed_scalar_reads) {
+    const std::string prefix(80, 'x');
+    const auto request = make_request("/?a=plain&%62=" + prefix + "%252B&&z=one+two&%61=%2B&b=%00&y=only&%7A=last");
+    (void)ruvia::test::with_context(request, [&prefix](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        const auto scalar = query.query("b");
+        const auto a = query.queries("a");
+        std::string key = "b";
+        const auto b = query.queries(key);
+        key.assign("z");
+        EXPECT_EQ(query.unique_query("b").status_, ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(query.query("a"), "plain");
+        const auto z = query.queries(key);
+        EXPECT_TRUE(z.size() == 2 && z.front() == "one two" && z.back() == "last");
+        EXPECT_EQ(query.query("z"), "one two");
+        EXPECT_EQ(query.unique_query("z").status_, ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(query.unique_query("y").value_, "only");
+        EXPECT_EQ(query.unique_query("absent").status_, ruvia::unique_lookup_status::absent);
+        const auto& fields = query.query_fields();
+        EXPECT_EQ(scalar, prefix + "%2B");
+        EXPECT_TRUE(a.size() == 2 && a.front() == "plain" && a.back() == "+");
+        EXPECT_TRUE(b.size() == 2 && b.front() == scalar && b.back() == std::string_view("\0", 1));
+        EXPECT_TRUE(fields.size() == 7 && fields[1].value() == scalar && fields[3].value() == "+" && fields[4].value() == std::string_view("\0", 1));
+        co_return;
+    });
+}
+
 TEST(Ruvia, context_request_singleton_borrows_the_wire_name_not_the_lookup_argument) {
     const auto request = make_request("/?%61+b=plain&other=one+two&third=%2B");
     (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
@@ -425,10 +452,32 @@ TEST(Ruvia, context_request_queries_keep_a_middle_group_when_reading_both_neighb
         const auto last = query.queries("c");
         const auto first = query.queries("a");
         const auto again = query.queries("b");
+        EXPECT_EQ(query.unique_query("a").value_, "first");
+        EXPECT_FALSE(query.query("absent"));
+        EXPECT_TRUE(query.queries("absent").empty());
         EXPECT_TRUE(first.size() == 1 && first.front() == "first");
         EXPECT_TRUE(last.size() == 1 && last.front() == "last");
         EXPECT_TRUE(middle.size() == 2 && middle[0] == "one" && middle[1] == "two");
         EXPECT_TRUE(again.size() == 2 && again[0] == "one" && again[1] == "two");
+        co_return;
+    });
+}
+
+TEST(Ruvia, context_request_queries_preserve_sorted_runs_on_both_sides_of_cached_groups) {
+    const auto request = make_request("/?a=first&b=left&%62=right&c=one&c=two&d=four&e=last");
+    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
+        const auto query = context_value.request();
+        const auto d = query.queries("d");
+        const auto b = query.queries("b");
+        EXPECT_TRUE(query.queries("absent").empty());
+        const auto c = query.queries("c");
+        EXPECT_EQ(query.query("a"), "first");
+        EXPECT_EQ(query.unique_query("c").status_, ruvia::unique_lookup_status::repeated);
+        EXPECT_EQ(query.unique_query("e").value_, "last");
+        EXPECT_TRUE(query.queries("cc").empty());
+        EXPECT_TRUE(c.size() == 2 && c.front() == "one" && c.back() == "two");
+        EXPECT_TRUE(b.size() == 2 && b.front() == "left" && b.back() == "right");
+        EXPECT_TRUE(d.size() == 1 && d.front() == "four");
         co_return;
     });
 }
