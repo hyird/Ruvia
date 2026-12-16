@@ -129,15 +129,15 @@ std::optional<http_response_head_error> http2_engine::response_head_admission_er
     return std::nullopt;
 }
 
-bool http2_engine::commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_framed_response_head_plan& head_plan, http_stream_end end_stream, std::optional<std::uint64_t> content_length, std::optional<std::time_t> generated_date) {
+bool http2_engine::commit_final_response_head(http2_stream_state& stream, const http_response& response, const http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date) {
     http2_field_list fields;
-    if (!fields.prepare_response(response, head_plan, max_http_header_bytes, generated_date)) {
+    if (!fields.prepare_response(response, plan.fields_, max_http_header_bytes, generated_date)) {
         return false;
     }
     apply_response_priority(stream, response.headers());
-    submit_header_frames(stream, fields.nv(), end_stream);
-    stream.send_response_head(end_stream, content_length);
-    if (http_stream_ends(end_stream)) {
+    submit_header_frames(stream, fields.nv(), plan.end_stream_);
+    stream.send_response_head(plan.end_stream_, plan.data_length());
+    if (http_stream_ends(plan.end_stream_)) {
         retire_stream_if_complete(stream);
     }
     flush_session();
@@ -153,8 +153,7 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_
     if (!head_plan_result) {
         return tl::unexpected(head_plan_result.error());
     }
-    const auto end_stream = write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream;
-    if (!commit_final_response_head(*stream, response, *head_plan_result, end_stream, write_plan.content_length(), generated_date)) {
+    if (!commit_final_response_head(*stream, response, *head_plan_result, generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return write_plan;
@@ -169,12 +168,10 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_e
     if (!prepared) {
         return tl::unexpected(prepared.error());
     }
-    const auto& commit_plan = prepared->head_.commit_plan();
-    const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http_stream_end::end_stream : http_stream_end::keep_open;
-    if (!commit_final_response_head(*stream, prepared->head_.response(), prepared->fields_, end_stream, prepared->fields_.streaming_content_length(), generated_date)) {
+    if (!commit_final_response_head(*stream, prepared->head_.response(), prepared->plan_, generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    return commit_plan;
+    return prepared->head_.commit_plan();
 }
 
 http_submit_status http2_engine::submit_interim_response_head(std::uint32_t stream_id, const http_interim_response_head& response) {

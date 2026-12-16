@@ -169,12 +169,12 @@ std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
     return (std::min)(max_field_section_size_, peer_limit);
 }
 
-std::optional<http_response_head_error> http3_connection::impl::submit_final_response(stream_state& stream, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date) {
+std::optional<http_response_head_error> http3_connection::impl::submit_final_response(stream_state& stream, const http_response& response, const detail::http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date) {
     http3_field_list fields;
-    if (!fields.prepare_response(response, plan, outbound_field_limit(), generated_date)) {
+    if (!fields.prepare_response(response, plan.fields_, outbound_field_limit(), generated_date)) {
         return http_response_head_error::invalid_message;
     }
-    const auto status = submit_head(stream, fields.nv(), content);
+    const auto status = submit_head(stream, fields.nv(), {.ends_with_head_ = http_stream_ends(plan.end_stream_), .content_length_ = plan.data_length()});
     if (status != http_submit_status::accepted) {
         return head_error_from(status);
     }
@@ -504,9 +504,7 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http3_
     if (!head_plan_result) {
         return tl::unexpected(head_plan_result.error());
     }
-    const bool send_body = write_plan.send_body();
-    const impl::head_content content{.ends_with_head_ = !send_body, .content_length_ = send_body ? std::optional<std::uint64_t>(write_plan.content_length()) : std::nullopt};
-    if (const auto error = impl_->submit_final_response(**stream, response, *head_plan_result, content, generated_date)) {
+    if (const auto error = impl_->submit_final_response(**stream, response, *head_plan_result, generated_date)) {
         return tl::unexpected(*error);
     }
     return write_plan;
@@ -521,13 +519,10 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http3_c
     if (!prepared) {
         return tl::unexpected(prepared.error());
     }
-    const auto& commit_plan = prepared->head_.commit_plan();
-    const bool ends_with_head = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended;
-    const impl::head_content content{.ends_with_head_ = ends_with_head, .content_length_ = ends_with_head ? std::nullopt : prepared->fields_.streaming_content_length()};
-    if (const auto error = impl_->submit_final_response(**stream, prepared->head_.response(), prepared->fields_, content, generated_date)) {
+    if (const auto error = impl_->submit_final_response(**stream, prepared->head_.response(), prepared->plan_, generated_date)) {
         return tl::unexpected(*error);
     }
-    return commit_plan;
+    return prepared->head_.commit_plan();
 }
 
 http_submit_status http3_connection::submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response) {
@@ -580,7 +575,7 @@ http_submit_status http3_connection::submit_connect_response_head(http_stream_id
     if (!plan) {
         return http_submit_status::invalid_message;
     }
-    if (const auto error = impl_->submit_final_response(**stream, response, *plan, {.ends_with_head_ = false}, generated_date)) {
+    if (const auto error = impl_->submit_final_response(**stream, response, {*plan, http_stream_end::keep_open}, generated_date)) {
         return *error == http_response_head_error::closed ? http_submit_status::closed : http_submit_status::invalid_message;
     }
     return http_submit_status::accepted;

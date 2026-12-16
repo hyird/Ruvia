@@ -404,7 +404,7 @@ public:
     [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
     [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
-    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(stream_state& stream, const http_response& response, const detail::http_framed_response_head_plan& plan, head_content content, std::optional<std::time_t> generated_date);
+    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(stream_state& stream, const http_response& response, const detail::http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date);
     enum class content_submission_block : std::uint8_t {
         closed,
         expectation_pending,

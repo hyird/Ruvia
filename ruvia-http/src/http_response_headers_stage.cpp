@@ -165,6 +165,12 @@ void validate_response_header_value(detail::http_field_kind kind, std::string_vi
 
 }  // namespace
 
+bool detail::http_response_header_batch_access::field_update::discards(std::string_view name) const noexcept {
+    return std::ranges::any_of(discard_names_, [name](std::string_view discarded) noexcept {
+        return http_ascii_equals_ignore_case(name, discarded);
+    });
+}
+
 // A transfer borrows the independent source until commit. A replacement
 // edits one slot; consecutive additions share a single source range.
 class http_response_headers::descriptor_stage final {
@@ -353,7 +359,8 @@ public:
         forward,
         freshen };
 
-    static void build_fields(http_response_headers& result, source_range original, std::span<const http_header_view> fields, batch_mode mode, std::size_t additional_fields = 0) {
+    static void build_fields(http_response_headers& result, source_range original, const detail::http_response_header_batch_access::field_update& update, batch_mode mode, std::size_t additional_fields = 0) {
+        const auto fields = update.fields_;
         const auto available = result.heap_.max_size() - original.size();
         if (fields.size() > available || additional_fields > available - fields.size()) {
             throw std::length_error("HTTP response header table is too large");
@@ -409,7 +416,7 @@ public:
         for (std::size_t i = 0; i < original.size(); ++i) {
             const auto& field = original[i];
             auto& slot = plan[i];
-            const bool discard = (field.known_bit_ & discard_bits) != 0 || (mode == batch_mode::freshen && http_ascii_equals_ignore_case(field.name(), "Age"));
+            const bool discard = (field.known_bit_ & discard_bits) != 0 || update.discards(field.name());
             slot = {nullptr, field.owned_ ? nullptr : field.bytes_, field.known_bit_, field.append_, discard, false};
             if (discard) {
                 --count;
@@ -970,11 +977,11 @@ void detail::http_response_header_batch_access::apply_fields(http_response& resp
         return;
     }
     if (headers.empty()) {
-        stage::build_fields(headers, {}, fields, stage::batch_mode::apply, additional_fields);
+        stage::build_fields(headers, {}, {fields}, stage::batch_mode::apply, additional_fields);
         return;
     }
     http_response_headers staged;
-    stage::build_fields(staged, {headers.begin(), headers.size()}, fields, stage::batch_mode::apply, additional_fields);
+    stage::build_fields(staged, {headers.begin(), headers.size()}, {fields}, stage::batch_mode::apply, additional_fields);
     headers.commit(std::move(staged));
 }
 
@@ -991,15 +998,21 @@ void detail::http_response_header_batch_access::apply_owned(http_response& respo
 http_response_headers detail::http_response_header_batch_access::forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields) {
     using stage = http_response_headers::descriptor_stage;
     http_response_headers staged;
-    stage::build_fields(staged, {downstream.begin(), downstream.size()}, fields, stage::batch_mode::forward);
+    stage::build_fields(staged, {downstream.begin(), downstream.size()}, {fields}, stage::batch_mode::forward);
     return staged;
 }
 
-void detail::http_response_header_batch_access::freshen(editable_http_headers target, std::span<const http_header_view> fields) {
+void detail::http_response_header_batch_access::freshen(editable_http_headers target, const field_update& update) {
+    if (update.fields_.empty()) {
+        target.remove_if([&update](std::string_view name) noexcept {
+            return update.discards(name);
+        });
+        return;
+    }
     using stage = http_response_headers::descriptor_stage;
     if (auto* const block = std::get_if<http_response_headers*>(&target.target_)) {
         http_response_headers staged;
-        stage::build_fields(staged, {(*block)->begin(), (*block)->size()}, fields, stage::batch_mode::freshen);
+        stage::build_fields(staged, {(*block)->begin(), (*block)->size()}, update, stage::batch_mode::freshen);
         (*block)->commit(std::move(staged));
         return;
     }
@@ -1008,8 +1021,8 @@ void detail::http_response_header_batch_access::freshen(editable_http_headers ta
     // Own the replacements and their lookup keys before retiring any aliases.
     auto& stored = *std::get<std::vector<http_header>*>(target.target_);
     std::vector<http_header> incoming;
-    incoming.reserve(fields.size());
-    for (const auto& field : fields) {
+    incoming.reserve(update.fields_.size());
+    for (const auto& field : update.fields_) {
         incoming.emplace_back(field.name(), field.value());
     }
     std::optional<stage::extension_index> names;
@@ -1024,7 +1037,7 @@ void detail::http_response_header_batch_access::freshen(editable_http_headers ta
     }
     const auto displaced = [&](const http_header& field) noexcept {
         const auto name = field.name();
-        if (http_ascii_equals_ignore_case(name, "Age")) {
+        if (update.discards(name)) {
             return true;
         }
         if (names) {

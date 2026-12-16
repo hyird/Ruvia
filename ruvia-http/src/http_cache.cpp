@@ -1142,11 +1142,8 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
         lines.append(field);
     }
     // Age belongs to the previous validation even when the 304 omits it.
-    if (lines.size() == 0) {
-        cached_headers.remove("Age");
-    } else {
-        detail::http_response_header_batch_access::freshen(cached_headers, lines.view());
-    }
+    constexpr std::array<std::string_view, 1> discard_names{"Age"};
+    detail::http_response_header_batch_access::freshen(cached_headers, {.fields_ = lines.view(), .discard_names_ = discard_names});
     return true;
 }
 

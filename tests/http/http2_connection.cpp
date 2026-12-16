@@ -797,6 +797,7 @@ TEST(Ruvia, http2_typed_trailer_lists_complete_both_message_halves) {
 
         const std::string_view digest = body.empty() ? "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:" : "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:";
         const std::array response_trailers{ruvia::http_header_view{"Content-Digest", digest}, ruvia::http_header_view{"ETag", "\"v1\""}};
+        EXPECT_EQ(server.submit_data(stream_id, "x").status_, ruvia::http_data_submit_status::invalid_message);
         ASSERT_EQ(server.finish_response(stream_id, ruvia::validate_http_response_trailers(response_trailers)), ruvia::http_finish_status::accepted);
         relay.transfer(server, client);
         const auto response_end = client.next_event();

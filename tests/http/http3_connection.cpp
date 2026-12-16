@@ -2921,6 +2921,7 @@ TEST(Ruvia, http3_zero_length_request_and_response_deliver_trailers_without_data
     ASSERT_EQ(client.sequence_, "H");
     EXPECT_EQ(client.headers_.front().field("content-length"), "0");
     EXPECT_EQ(client.headers_.front().field("trailer"), "Content-Digest");
+    EXPECT_EQ(peers.server_.submit_data(0, "x").status_, ruvia::http_data_submit_status::invalid_message);
     ASSERT_EQ(peers.server_.finish_response(0, ruvia::validate_http_response_trailers(trailers)), ruvia::http_finish_status::accepted);
     ASSERT_TRUE(peers.to_client(client));
     ASSERT_EQ(client.sequence_, "HE");
@@ -3481,8 +3482,10 @@ TEST(Ruvia, http3_content_digest_trailer_stays_with_interleaved_streaming_respon
     // SHA-256 of "abcdef"; queue the trailer before the final DATA is relayed.
     constexpr std::string_view digest = "sha-256=:vvV+x/U6bUC+tkCngKY5yDvCmsipgW8fxsXG3Nk8RyE=:";
     constexpr std::array fields{ruvia::http_header_view{"Content-Digest", digest}};
+    const auto trailers = ruvia::validate_http_response_trailers(fields);
+    EXPECT_EQ(peers.server_.finish_response(digest_stream, trailers), ruvia::http_finish_status::invalid_message);
     ASSERT_EQ(peers.server_.submit_data(digest_stream, "def").consumed_bytes_, std::size_t{3});
-    ASSERT_EQ(peers.server_.finish_response(digest_stream, ruvia::validate_http_response_trailers(fields)), ruvia::http_finish_status::accepted);
+    ASSERT_EQ(peers.server_.finish_response(digest_stream, trailers), ruvia::http_finish_status::accepted);
     ASSERT_TRUE(peers.to_client(client));
     ASSERT_EQ(client.sequence_, "HDHDEDE");
     EXPECT_EQ(client.data(digest_stream), "abcdef");

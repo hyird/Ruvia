@@ -709,10 +709,32 @@ TEST(RuviaHttpPublicApi, cache_freshening_keeps_singleton_positions_and_target_c
     EXPECT_EQ(ruvia::find_unique_http_header(response, "X-List").value_, "collapsed");
 }
 
+TEST(RuviaHttpPublicApi, cache_freshening_discards_all_stale_age_lines_without_eligible_replacements) {
+    constexpr std::array validation{
+        ruvia::http_header_view{"Age", "invalid"},
+        ruvia::http_header_view{"age", "10"},
+        ruvia::http_header_view{"Content-Type", "text/html"},
+    };
+    std::vector<ruvia::http_header> raw;
+    ruvia::http_response_headers response;
+    for (auto target : {ruvia::editable_http_headers(raw), ruvia::editable_http_headers(response)}) {
+        target.set("AGE", "80");
+        target.set("Content-Type", "text/plain");
+        target.append("aGe", "90");
+        target.set("X-Keep", "preserved");
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(target, validation));
+        const auto result = target.headers();
+        ASSERT_EQ(result.size(), 2U);
+        EXPECT_EQ(result[0].value(), "text/plain");
+        EXPECT_EQ(result[1].value(), "preserved");
+    }
+}
+
 TEST(RuviaHttpPublicApi, multi_write_header_edit_leaves_an_http_response_unchanged_when_a_write_fails) {
     ruvia::http_response response;
     response.header("ETag", "\"v1\"");
     response.header("X-Trace", "kept");
+    response.header("Age", "60");
     const auto field_count = response.headers().size();
 
     // A second Server line must reject the entire update, including the ETag.
@@ -723,6 +745,7 @@ TEST(RuviaHttpPublicApi, multi_write_header_edit_leaves_an_http_response_unchang
     }};
     EXPECT_THROW((void)ruvia::merge_http_304_response_headers(response, repeated_singleton), std::invalid_argument);
     EXPECT_EQ(response.header("ETag"), std::optional<std::string_view>("\"v1\""));
+    EXPECT_EQ(response.header("Age"), "60");
     EXPECT_FALSE(response.header("Server").has_value());
     EXPECT_EQ(response.headers().size(), field_count);
 }

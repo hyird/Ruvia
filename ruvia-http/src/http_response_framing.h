@@ -12,6 +12,7 @@
 #include "http_message_access.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 
@@ -186,7 +187,19 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
     return http_framed_response_head_plan::omit(body_plan);
 }
 
-[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_buffered_response_head(http_known_method request_method, const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
+struct http_binary_response_head_plan final {
+    http_framed_response_head_plan fields_;
+    http_stream_end end_stream_;
+
+    // HEAD and 304 may advertise a length without opening DATA. On an open
+    // stream the normalized length is the buffered representation size or the
+    // explicit streaming limit, including zero when only trailers may follow.
+    [[nodiscard]] std::optional<std::uint64_t> data_length() const noexcept {
+        return http_stream_ends(end_stream_) ? std::nullopt : fields_.content_length();
+    }
+};
+
+[[nodiscard]] inline tl::expected<http_binary_response_head_plan, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
     const auto body_plan = write_plan.body_plan();
     if (body_plan.request_method() != request_method || !write_plan.matches_response(response)) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
@@ -194,7 +207,11 @@ using http_framed_response_head_plan_result = tl::expected<http_framed_response_
     if (!valid_http_binary_response_control(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    return plan_framed_buffered_response_fields(body_plan, write_plan.content_length(), response);
+    const auto fields = plan_framed_buffered_response_fields(body_plan, write_plan.content_length(), response);
+    if (!fields) {
+        return tl::unexpected(fields.error());
+    }
+    return http_binary_response_head_plan{*fields, write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream};
 }
 
 [[nodiscard]] inline http_framed_response_head_plan_result plan_framed_streaming_response_fields(http_response_body_plan body_plan, const http_response& response) noexcept {
@@ -213,7 +230,7 @@ void normalize_stream_response_headers(http_response& response, const http_respo
 
 struct http_binary_streaming_response_head final {
     http_response_stream_head head_;
-    http_framed_response_head_plan fields_;
+    http_binary_response_head_plan plan_;
 };
 
 [[nodiscard]] inline tl::expected<http_binary_streaming_response_head, http_response_head_error> prepare_http_binary_streaming_response_head(http_known_method request_method, http_response&& response, http_response_trailer_intent trailer_intent) {
@@ -230,7 +247,8 @@ struct http_binary_streaming_response_head final {
     if (!fields) {
         return tl::unexpected(fields.error());
     }
-    return tl::expected<http_binary_streaming_response_head, http_response_head_error>(tl::in_place, std::move(*head), *fields);
+    const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http_stream_end::end_stream : http_stream_end::keep_open;
+    return tl::expected<http_binary_streaming_response_head, http_response_head_error>(tl::in_place, std::move(*head), http_binary_response_head_plan{*fields, end_stream});
 }
 
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
