@@ -1514,6 +1514,12 @@ TEST(Ruvia, cross_host_listener_append_replace_and_clear_share_validation_semant
         host.append_listener(make_cfg(18081));
         EXPECT_THROW(host.append_listener(make_cfg(18081)), std::invalid_argument);
 
+        auto ipv6 = make_cfg(18083);
+        ipv6.address_ = "::1";
+        host.append_listener(ipv6);
+        ipv6.address_ = "0:0:0:0:0:0:0:1";
+        EXPECT_THROW(host.append_listener(ipv6), std::invalid_argument);
+
         // listen(nullptr) clears all unstarted listeners.
         host.clear_listeners();
         host.append_listener(make_cfg(18081));

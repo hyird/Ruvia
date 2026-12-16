@@ -826,11 +826,13 @@ co_await std::move(prepared).activate();
 
 #### 5.1.8 `class listener_controls`
 
+`application` 运行中首次添加路由监听时，无论省略 `dispatch_` 还是显式指定 `listener_dispatch::routes`，都在 caller 的阻塞池中构造控制器并准备路由。仅添加明文监听且无需准备路由时，不要求 caller 配置阻塞池。
+
 `application` 与 `http_server_group` 的运行期监听控制面（构造函数与析构函数受保护，只能经宿主使用）。每个控制都在显式 `caller` worker（可为宿主自己的 worker）上等待并在其上恢复，控制逐个生效。输入（配置、继承 socket、TLS 秘密、端点文本）在调用返回、任务开始前即被拥有或解析；秘密在任务完成或被丢弃时清除。端点不是非零端口的数字地址，或无运行中监听服务该端点，抛 `std::invalid_argument`；宿主未运行、或在每个 worker 接受控制前开始停止，抛 `std::logic_error`，宿主照旧服务。删除的右值重载禁止在右值宿主表达式上发起控制：返回的冷任务引用宿主，宿主须是活过任务的左值。
 
 | 声明 | 说明 |
 | --- | --- |
-| `task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &` | 像宿主 `listen()` 一样校验并加载（已服务的端点抛 `std::invalid_argument`），在 caller 的阻塞池上准备，属主线程绑定或接管 socket；所有 worker 准备完整批后返回，`activate()` 前不接入；失败回滚整批。单个配置可用单元素列表 |
+| `task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &` | 像宿主 `listen()` 一样校验并加载（已服务的端点抛 `std::invalid_argument`），TLS 与首次路由准备使用 caller 的阻塞池，属主线程绑定或接管 socket；所有 worker 和宿主准备完整批后返回，`activate()` 前不接入；失败回滚整批。单个配置可用单元素列表 |
 | `task<prepared_listener> prepare_listeners(worker_ref, argument_list<listen_config>) && = delete` | 禁止对右值宿主发起 |
 | `task<void> add_listener(worker_ref caller, listen_config config) &` | 单配置 `prepare_listeners` 后 `activate()`；宿主为之后的运行保留该监听 |
 | `task<void> add_listener(worker_ref, listen_config) && = delete` | 禁止对右值宿主发起 |

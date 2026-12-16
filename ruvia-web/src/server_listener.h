@@ -406,14 +406,23 @@ enum class listener_stage : std::uint8_t {
 using listen_config_source = std::variant<std::reference_wrapper<listen_config>, std::span<const listen_config>>;
 using listener_socket_lookup = function_ref<bool(native_socket) const noexcept>;
 
-// 在构造冷任务前接管整批 socket，并拥有全部借用地址及配置副本。
+// 端口已经通过非零校验；0 表示没有该服务。混合监听只占一个 TCP 端口。
+struct listener_endpoints final {
+    asio::ip::address address_;
+    std::array<std::uint16_t, 2> tcp_;
+    std::uint16_t udp_;
+
+    void require_distinct(const listener_endpoints& other) const;
+};
+
+// 在构造冷任务前接管整批 socket，并将借用地址解析为值。
 // load() 将全部 socket 一次性交给唯一 loader；任何失败只关闭每个句柄一次。
 class owned_listen_configs final {
 public:
     owned_listen_configs() noexcept = default;
     owned_listen_configs(owned_listen_configs&& other) noexcept :
         configs_(std::move(other.configs_)),
-        addresses_(std::move(other.addresses_)),
+        endpoints_(std::move(other.endpoints_)),
         inherited_owned_(std::exchange(other.inherited_owned_, false)) {}
     owned_listen_configs(const owned_listen_configs&) = delete;
     owned_listen_configs& operator=(const owned_listen_configs&) = delete;
@@ -436,6 +445,10 @@ public:
     // performing all copying, address normalization, and socket validation
     // outside any host lock.
     void acquire_unowned(listen_config_source source);
+    void resolve_application_dispatch();
+    [[nodiscard]] std::span<const listener_endpoints> endpoints() const& noexcept {
+        return endpoints_;
+    }
     // Returns true if any socket owned here matches `owns_socket`.
     [[nodiscard]] bool has_matching_socket(listener_socket_lookup owns_socket) const noexcept;
     // Clears any inherited socket matched by `owns_socket` so destruction of a
@@ -447,8 +460,7 @@ public:
     std::vector<listen_config> configs_{};
 
 private:
-    void own_addresses();
-    std::vector<std::string> addresses_{};
+    std::vector<listener_endpoints> endpoints_;
     bool inherited_owned_{};
 };
 
@@ -610,10 +622,6 @@ void ensure_same_http_server_tls_policy(const http_server_listener_definition::t
 // Installs client-certificate verification into a worker's TLS context.
 // Never touches the file system.
 void configure_http_server_client_certificates(SSL_CTX& context_value, const std::optional<http_server_listener_definition::tls_client_certificate_policy>& client_certificates);
-
-// Owns every inherited socket and cleanses every TLS secret, including when
-// configuration validation or allocation fails.
-[[nodiscard]] std::vector<http_server_listener_definition> load_server_listeners(std::span<listen_config> configs);
 
 // Rejects collisions in their separate TCP and HTTP/3 UDP endpoint namespaces.
 void ensure_new_listener_endpoints(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added);

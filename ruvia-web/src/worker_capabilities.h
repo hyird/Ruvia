@@ -16,14 +16,9 @@
 #include "http_client_registry.h"
 #include "rate_limit.h"
 #include "ruvia/event_loop_ref.h"
-#include "ruvia/http_client_ip.h"
-#include "ruvia/http_client_types.h"
-#include "ruvia/http_protocol.h"
 #include "ruvia/lifetimebound.h"
-#include "ruvia/rate_limiting.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "worker_io_timer.h"
@@ -38,7 +33,8 @@ class env;
 
 namespace ruvia::detail {
 
-struct connection_failure_sink;
+struct http_server_options;
+class route_table;
 class worker_retained_io_service;
 
 [[nodiscard]] retained_io_token active_retained_io_token(asio::execution_context& context, const worker_ref& worker) noexcept;
@@ -120,22 +116,6 @@ struct worker_capability_definitions final {
     std::span<const http_client_definition_type> http_clients_{};
 };
 
-struct worker_capability_options final {
-    std::optional<rate_limit_rule> default_rate_limit_{};
-    route_rate_limit_presence route_rate_limits_{route_rate_limit_presence::absent};
-    std::size_t rate_limit_capacity_{default_rate_limit_capacity_per_worker};
-    std::size_t max_decoded_body_bytes_{default_max_buffered_body_bytes};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_client_worker_config http_client_worker_{};
-    const env* env_{nullptr};
-    const http_client_ip_extractor* trusted_proxies_{nullptr};
-    bool precompressed_static_files_{false};
-    // The server write_timeout_ bounding a file response's open on the pool.
-    std::optional<timeout_duration> file_io_timeout_{};
-    // The worker's connection failure outlet; required.
-    const connection_failure_sink* connection_failure_{nullptr};
-};
-
 // Owns every application capability attached to one worker. Construction,
 // startup, request exposure, and shutdown all follow this single ownership
 // boundary; none of these registries is process-global or shared by workers.
@@ -143,7 +123,7 @@ struct worker_capability_options final {
 // the server worker and test_app. Both run on the owning worker.
 class worker_capabilities final {
 public:
-    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, worker_capability_options options);
+    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND, const route_table& routes);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;
@@ -179,7 +159,7 @@ public:
     }
     [[nodiscard]] const worker_state_registry* worker_states() const noexcept;
     [[nodiscard]] const env* app_env() const noexcept {
-        return options_.env_;
+        return worker_services_.env_;
     }
 
     // Owner thread, together with adoption of the first routed table.
@@ -190,7 +170,6 @@ public:
 private:
     worker_ref worker_;
     asio::execution_context& io_;
-    worker_capability_options options_;
     http_client_worker_services http_client_services_;
     worker_capability_slot_list extensions_;
     std::span<const worker_state_definition> worker_state_definitions_;

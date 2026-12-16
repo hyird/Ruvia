@@ -247,10 +247,7 @@ private:
         runtime->routes_enabled_ = routes_enabled;
         auto prepared_options = state_.options_;
         prepared_options.env_ = &state_.env_;
-        if (const auto& limit = state_.configuration_.rate_limit()) {
-            prepared_options.default_rate_limit_per_worker_ = limit->rule_;
-            prepared_options.rate_limit_capacity_per_worker_ = limit->capacity_per_worker_;
-        }
+        prepared_options.rate_limit_ = state_.configuration_.rate_limit();
         prepared_options.failure_ = detail::worker_failure_sink{
             .target_ = &owner_,
             .invoke_ = [](void* target, const std::exception_ptr&) noexcept {

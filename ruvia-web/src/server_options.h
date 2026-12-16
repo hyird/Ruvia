@@ -233,10 +233,7 @@ struct http_server_options final {
     // Serves every listener_dispatch::request_stream listener; run() requires
     // it when one exists.
     request_stream_callback_ref request_stream_{};
-    // The host-wide rate limit as each worker's limiter takes it: the
-    // application copies its dispatch configuration's rule here for a run.
-    std::optional<rate_limit_rule> default_rate_limit_per_worker_{};
-    std::size_t rate_limit_capacity_per_worker_{default_rate_limit_capacity_per_worker};
+    std::optional<rate_limit_config> rate_limit_{};
 
     // Validates the whole aggregate, including its compression and CORS
     // policies, before publishing any of it.

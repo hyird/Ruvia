@@ -251,8 +251,8 @@ struct test_app::impl_type final {
         }
     }
 
-    [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions, detail::worker_capability_options capability_options) {
-        self.capabilities_.emplace(self.event_loop_, definitions, std::move(capability_options));
+    [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions) {
+        self.capabilities_.emplace(self.event_loop_, definitions, self.options_, self.routes_->table_);
         try {
             co_await self.capabilities_->start();
         } catch (...) {
@@ -296,26 +296,14 @@ struct test_app::impl_type final {
                 owned_runtime_->event_loop_pool_.start();
             }
 
-            const auto& host_rate_limit = configuration_.rate_limit();
+            options_.env_ = &env_;
+            options_.rate_limit_ = configuration_.rate_limit();
             const detail::worker_capability_definitions definitions{
                 .extensions_ = std::span<const worker_capability_extension>(capability_extensions_),
                 .worker_states_ = configuration_.worker_states(),
                 .http_clients_ = std::span<const detail::http_client_definition_type>(http_clients_),
             };
-            detail::worker_capability_options capability_options{
-                .default_rate_limit_ = host_rate_limit ? std::optional<rate_limit_rule>(host_rate_limit->rule_) : std::nullopt,
-                .route_rate_limits_ = routes_->table_.has_route_rate_limit() ? detail::route_rate_limit_presence::present : detail::route_rate_limit_presence::absent,
-                .rate_limit_capacity_ = host_rate_limit ? host_rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker,
-                .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
-                .request_target_policy_ = options_.server_.request_target_policy_,
-                .http_client_worker_ = options_.server_.http_client_worker_,
-                .env_ = &env_,
-                .trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_,
-                .precompressed_static_files_ = options_.compression_.has_value(),
-                .file_io_timeout_ = options_.server_.write_timeout_,
-                .connection_failure_ = &options_.connection_failure_,
-            };
-            auto started = event_loop_.submit(start_capabilities_on_worker(*this, definitions, std::move(capability_options)));
+            auto started = event_loop_.submit(start_capabilities_on_worker(*this, definitions));
             if (!started.accepted()) {
                 throw std::logic_error("test_app event loop is not accepting work");
             }

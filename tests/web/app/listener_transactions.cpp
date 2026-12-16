@@ -64,6 +64,13 @@ std::binary_semaphore started{0};
 
 class transaction_controller final {
 public:
+    transaction_controller() {
+        // 首次热加路由也必须离开调用方事件循环，不能在其上构造业务对象。
+        if (control_loop().worker().is_current()) {
+            throw std::logic_error("route preparation blocked the caller worker");
+        }
+    }
+
     RUVIA_ROUTES_BEGIN(transaction_controller)
     RUVIA_GET("/ready", ready);
     RUVIA_GET("/limited", ready, ruvia::rate_limit<1, 600000>);

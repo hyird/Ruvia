@@ -317,20 +317,7 @@ web_worker_runtime::web_worker_runtime(std::span<const http_server_listener_defi
         stop_service_on_context();
         co_return;
     })),
-    capabilities_(runtime_.loop(), capabilities,
-        worker_capability_options{
-            .default_rate_limit_ = options_.default_rate_limit_per_worker_,
-            .route_rate_limits_ = routes_.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
-            .rate_limit_capacity_ = options_.rate_limit_capacity_per_worker_,
-            .max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_,
-            .request_target_policy_ = options_.server_.request_target_policy_,
-            .http_client_worker_ = options_.server_.http_client_worker_,
-            .env_ = options_.env_,
-            .trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_,
-            .precompressed_static_files_ = options_.compression_.has_value(),
-            .file_io_timeout_ = options_.server_.write_timeout_,
-            .connection_failure_ = &options_.connection_failure_,
-        }),
+    capabilities_(runtime_.loop(), capabilities, options_, routes_),
     connections_(io_context_, runtime_.worker(), routes_, capabilities_, options_, stop_token_, worker_state_, background_tasks_, listeners,
         worker_failure_sink{
             .target_ = &runtime_,

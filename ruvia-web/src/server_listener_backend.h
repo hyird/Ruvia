@@ -399,12 +399,13 @@ protected:
             }
 #endif
         }
-        // Committed listeners drop their inherited-socket claim outside any host
-        // lock: the last owner closes whatever no worker claimed.
-        std::vector<std::shared_ptr<inherited_listener_sockets>> released_sockets;
+        // The control gate preserves the storage reserved before the checkpoint.
+        // Publication only transfers prepared entries; shutdown can still win.
         if (!failure) {
             try {
-                self.commit_addition(pin, candidate, slots, released_sockets);
+                if (!self.commit_addition(pin, candidate, slots)) {
+                    throw std::logic_error("the host began stopping before every worker accepted the listeners");
+                }
             } catch (...) {
                 failure = std::current_exception();
             }

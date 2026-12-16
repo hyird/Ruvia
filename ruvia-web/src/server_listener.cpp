@@ -405,34 +405,17 @@ namespace {
     return address;
 }
 
-void append_listen_config(std::vector<detail::http_server_listener_definition>& replacement, const listen_config& config) {
-    const auto address = validate_listen_config(config);
-    const bool mixed = config.http_.has_value() && config.http_ == config.https_;
+void append_listen_config(std::vector<detail::http_server_listener_definition>& replacement, const listen_config& config, const detail::listener_endpoints& endpoints) {
+    const auto& address = endpoints.address_;
+    const bool mixed = config.http_.has_value() && endpoints.tcp_[0] == 0;
     const auto connection_alpn = connection_dispatch_alpn(config);
     std::optional<detail::http_server_listener_definition::http3_service> http3;
     if (config.http3_) {
         http3.emplace(detail::http_server_listener_definition::http3_service{.port_ = config.http3_->value(), .alt_svc_max_age_ = config.http3_alt_svc_max_age_, .early_data_ = config.http3_early_data_, .retry_ = config.http3_retry_, .secret_ = {}});
     }
 
-    const auto ensure_unique_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) {
-        for (const auto& existing : replacement) {
-            if (existing.endpoint_ == endpoint) {
-                throw std::invalid_argument("duplicate listen endpoint");
-            }
-        }
-    };
-    // UDP endpoints are a separate namespace from the TCP ones above.
-    const auto ensure_unique_http3_endpoint = [&](std::uint16_t port) {
-        for (const auto& existing : replacement) {
-            if (existing.http3_.has_value() && existing.http3_->port_ == port && existing.endpoint_.address() == address) {
-                throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
-            }
-        }
-    };
-
-    if (config.http_.has_value() && !mixed) {
-        const auto endpoint = asio::ip::tcp::endpoint(address, config.http_->value());
-        ensure_unique_endpoint(endpoint);
+    if (endpoints.tcp_[0] != 0) {
+        const auto endpoint = asio::ip::tcp::endpoint(address, endpoints.tcp_[0]);
         if (config.auto_https_redirect_) {
             replacement.emplace_back(endpoint, detail::http_server_listener_definition::redirect_http_to_https{config.https_->value()});
         } else {
@@ -445,12 +428,8 @@ void append_listen_config(std::vector<detail::http_server_listener_definition>& 
         replacement.back().ipv6_only_ = config.ipv6_only_;
         replacement.back().proxy_protocol_ = config.proxy_protocol_;
     }
-    if (config.https_.has_value()) {
-        const auto endpoint = asio::ip::tcp::endpoint(address, config.https_->value());
-        ensure_unique_endpoint(endpoint);
-        if (http3.has_value()) {
-            ensure_unique_http3_endpoint(http3->port_);
-        }
+    if (endpoints.tcp_[1] != 0) {
+        const auto endpoint = asio::ip::tcp::endpoint(address, endpoints.tcp_[1]);
         // Credentials load once, here; the definition keeps no identity file
         // name, in-memory PEM or password.
         auto tls = detail::load_http_server_tls(config.tls_);
@@ -517,13 +496,14 @@ void ensure_distinct_inherited_sockets(std::span<const listen_config> configs) {
     });
 }
 
-void validate_owned_inherited_sockets(std::span<const listen_config> configs) {
+void validate_owned_inherited_sockets(std::span<const listen_config> configs, std::span<const detail::listener_endpoints> endpoints) {
     ensure_distinct_inherited_sockets(configs);
-    for (const auto& config : configs) {
+    for (std::size_t i = 0; i < configs.size(); ++i) {
+        const auto& config = configs[i];
         if (!config.inherited_sockets_) {
             continue;
         }
-        const auto address = detail::normalize_listen_address(config.address_.view());
+        const auto& address = endpoints[i].address_;
         const auto& sockets = *config.inherited_sockets_;
         if (config.http_ && config.http_ == config.https_ && !sockets.http_.empty()) {
             throw std::invalid_argument("a mixed HTTP/HTTPS listener inherits its single TCP socket group in https_, not http_");
@@ -613,104 +593,75 @@ void adopt_inherited_sockets(std::span<detail::http_server_listener_definition> 
     }
 }
 
-// The listener definitions `configs` describe, with their inherited sockets.
-void append_listen_configs(std::vector<detail::http_server_listener_definition>& replacement, std::span<const listen_config> configs) {
-    ensure_distinct_inherited_sockets(configs);
-    std::size_t endpoint_count = 0;
-    for (const auto& config : configs) {
-        endpoint_count += config.http_.has_value() && config.http_ == config.https_ ? 1 : static_cast<std::size_t>(config.http_.has_value()) + static_cast<std::size_t>(config.https_.has_value());
-    }
-    replacement.reserve(replacement.size() + endpoint_count);
-    for (const auto& config : configs) {
-        const auto first = replacement.size();
-        append_listen_config(replacement, config);
-        adopt_inherited_sockets(std::span(replacement).subspan(first), config);
-    }
+detail::listener_endpoints endpoints_of(const detail::http_server_listener_definition& listener) {
+    return {listener.endpoint_.address(), {listener.endpoint_.port(), 0}, listener.http3_ ? listener.http3_->port_ : std::uint16_t{0}};
 }
 
 }  // namespace
 
-// add_listener() rejects an endpoint a running listener serves, as listen()
-// rejects one its call names twice.
+void detail::listener_endpoints::require_distinct(const listener_endpoints& other) const {
+    if (address_ != other.address_) {
+        return;
+    }
+    for (const auto port : tcp_) {
+        if (port != 0 && std::ranges::find(other.tcp_, port) != other.tcp_.end()) {
+            throw std::invalid_argument("duplicate listen endpoint");
+        }
+    }
+    if (udp_ != 0 && udp_ == other.udp_) {
+        throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
+    }
+}
+
 void detail::ensure_new_listener_endpoints(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added) {
     for (const auto& candidate : added) {
+        const auto endpoints = endpoints_of(candidate);
         for (const auto& listener : existing) {
-            if (listener.endpoint_ == candidate.endpoint_) {
-                throw std::invalid_argument("duplicate listen endpoint");
-            }
-            if (candidate.http3_.has_value() && listener.http3_.has_value() && listener.http3_->port_ == candidate.http3_->port_ && listener.endpoint_.address() == candidate.endpoint_.address()) {
-                throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
-            }
+            endpoints.require_distinct(endpoints_of(listener));
         }
     }
 }
 
 void detail::ensure_distinct_listen_endpoints(const owned_listen_configs& existing, const owned_listen_configs& added) {
-    for (const auto& candidate : added.configs_) {
-        const auto candidate_addr = detail::normalize_listen_address(candidate.address_.view());
-        for (const auto& current : existing.configs_) {
-            const auto current_addr = detail::normalize_listen_address(current.address_.view());
-            if (candidate_addr != current_addr) {
-                continue;
-            }
-            const std::array candidate_ports{candidate.http_, candidate.https_};
-            const std::array current_ports{current.http_, current.https_};
-            for (std::size_t ci = 0; ci != candidate_ports.size(); ++ci) {
-                if (!candidate_ports[ci] || (ci == 1 && candidate_ports[ci] == candidate.http_)) {
-                    continue;
-                }
-                for (std::size_t ei = 0; ei != current_ports.size(); ++ei) {
-                    if (!current_ports[ei] || (ei == 1 && current_ports[ei] == current.http_)) {
-                        continue;
-                    }
-                    if (*candidate_ports[ci] == *current_ports[ei]) {
-                        throw std::invalid_argument("duplicate listen endpoint");
-                    }
-                }
-            }
-            if (candidate.http3_ && current.http3_ && *candidate.http3_ == *current.http3_) {
-                throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
-            }
+    for (const auto& candidate : added.endpoints()) {
+        for (const auto& current : existing.endpoints()) {
+            candidate.require_distinct(current);
         }
     }
 }
 
 void detail::ensure_distinct_listen_endpoints(const http_server_listener_definition& existing, const owned_listen_configs& added) {
-    for (const auto& candidate : added.configs_) {
-        const auto candidate_addr = detail::normalize_listen_address(candidate.address_.view());
-        if (candidate_addr != existing.endpoint_.address()) {
-            continue;
-        }
-        const std::array candidate_ports{candidate.http_, candidate.https_};
-        for (std::size_t ci = 0; ci != candidate_ports.size(); ++ci) {
-            if (!candidate_ports[ci] || (ci == 1 && candidate_ports[ci] == candidate.http_)) {
-                continue;
-            }
-            if (candidate_ports[ci]->value() == existing.endpoint_.port()) {
-                throw std::invalid_argument("duplicate listen endpoint");
-            }
-        }
-        if (candidate.http3_ && existing.http3_ && candidate.http3_->value() == existing.http3_->port_) {
-            throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
-        }
+    const auto endpoints = endpoints_of(existing);
+    for (const auto& candidate : added.endpoints()) {
+        candidate.require_distinct(endpoints);
     }
 }
 
-std::vector<detail::http_server_listener_definition> detail::load_server_listeners(std::span<listen_config> configs) {
-    const tls_secret_span_cleanser secret_cleanser(configs);
+std::vector<detail::http_server_listener_definition> detail::owned_listen_configs::load() {
+    inherited_owned_ = false;
+    const tls_secret_span_cleanser secret_cleanser(configs_);
     std::vector<http_server_listener_definition> listeners;
     try {
-        if (configs.empty()) {
+        if (configs_.empty()) {
             throw std::invalid_argument("listen config list must not be empty");
         }
-        append_listen_configs(listeners, configs);
+        std::size_t count = 0;
+        for (const auto& endpoints : endpoints_) {
+            count += endpoints.tcp_[0] && endpoints.tcp_[1] ? 2U : 1U;
+        }
+        listeners.reserve(count);
+        for (std::size_t i = 0; i < configs_.size(); ++i) {
+            const auto first = listeners.size();
+            append_listen_config(listeners, configs_[i], endpoints_[i]);
+            adopt_inherited_sockets(std::span(listeners).subspan(first), configs_[i]);
+        }
     } catch (...) {
         const auto owns_socket = [&listeners](native_socket socket) noexcept {
             return std::ranges::any_of(listeners, [socket](const auto& definition) {
                 return holds_inherited_socket(definition, socket);
             });
         };
-        close_unowned_inherited_sockets(configs, owns_socket);
+        close_unowned_inherited_sockets(configs_, owns_socket);
         throw;
     }
     return listeners;
@@ -776,8 +727,23 @@ void detail::owned_listen_configs::acquire_unowned(listen_config_source source) 
         throw;
     }
     inherited_owned_ = true;
-    own_addresses();
-    validate_owned_inherited_sockets(configs_);
+    endpoints_.reserve(configs_.size());
+    const auto port = [](const std::optional<port_number>& value) {
+        return value ? value->value() : std::uint16_t{0};
+    };
+    for (auto& config : configs_) {
+        const listener_endpoints endpoints{
+            validate_listen_config(config),
+            {config.http_ == config.https_ ? std::uint16_t{0} : port(config.http_), port(config.https_)},
+            port(config.http3_),
+        };
+        config.address_ = borrowed_text{};
+        for (const auto& existing : endpoints_) {
+            endpoints.require_distinct(existing);
+        }
+        endpoints_.push_back(endpoints);
+    }
+    validate_owned_inherited_sockets(configs_, endpoints_);
 }
 
 bool detail::owned_listen_configs::has_matching_socket(listener_socket_lookup owns_socket) const noexcept {
@@ -832,50 +798,11 @@ bool detail::owns_stopped_app_listener_socket(const app_state& state, native_soc
     });
 }
 
-void detail::owned_listen_configs::own_addresses() {
-    addresses_.reserve(configs_.size());
-    for (auto& config : configs_) {
-        addresses_.emplace_back(config.address_.view());
-        config.address_ = addresses_.back();
-    }
-    std::vector<asio::ip::tcp::endpoint> tcp;
-    std::vector<asio::ip::udp::endpoint> udp;
-    tcp.reserve(configs_.size() * 2);
-    udp.reserve(configs_.size());
-    for (const auto& config : configs_) {
-        const auto address = validate_listen_config(config);
-        const std::array ports{config.http_, config.https_};
-        for (std::size_t index = 0; index != ports.size(); ++index) {
-            const auto port = ports[index];
-            if (!port || (index == 1 && port == config.http_)) {
-                continue;
-            }
-            const asio::ip::tcp::endpoint endpoint(address, port->value());
-            if (std::ranges::find(tcp, endpoint) != tcp.end()) {
-                throw std::invalid_argument("duplicate listen endpoint");
-            }
-            tcp.push_back(endpoint);
-        }
-        if (config.http3_) {
-            const asio::ip::udp::endpoint endpoint(address, config.http3_->value());
-            if (std::ranges::find(udp, endpoint) != udp.end()) {
-                throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
-            }
-            udp.push_back(endpoint);
-        }
-    }
-}
-
 detail::owned_listen_configs::~owned_listen_configs() {
     const tls_secret_span_cleanser secrets(configs_);
     if (inherited_owned_) {
         close_unowned_inherited_sockets(configs_);
     }
-}
-
-std::vector<detail::http_server_listener_definition> detail::owned_listen_configs::load() {
-    inherited_owned_ = false;
-    return load_server_listeners(configs_);
 }
 
 bool detail::owned_listen_configs::needs_tls_preparation() const noexcept {
@@ -884,19 +811,16 @@ bool detail::owned_listen_configs::needs_tls_preparation() const noexcept {
     });
 }
 
-namespace {
-
-void normalize_application_listen_configs(detail::owned_listen_configs& owned) {
-    for (auto& config : owned.configs_) {
+void detail::owned_listen_configs::resolve_application_dispatch() {
+    for (auto& config : configs_) {
         if (!config.dispatch_) {
             config.dispatch_ = listener_dispatch::routes;
             (void)connection_dispatch_alpn(config);
         }
     }
-    if (owned.configs_.empty()) {
-        throw std::invalid_argument("listen config list must not be empty");
-    }
 }
+
+namespace {
 
 application& stage_application_listeners(application& app_value, detail::app_state& state, detail::listen_config_source source, detail::listener_stage operation) {
     std::vector<native_socket> unowned_sockets;
@@ -922,7 +846,10 @@ application& stage_application_listeners(application& app_value, detail::app_sta
 
     auto prepared = std::make_unique<detail::owned_listen_configs>();
     prepared->acquire_unowned(source);
-    normalize_application_listen_configs(*prepared);
+    prepared->resolve_application_dispatch();
+    if (prepared->configs_.empty()) {
+        throw std::invalid_argument("listen config list must not be empty");
+    }
 
     std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_staged;
     std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_loaded;

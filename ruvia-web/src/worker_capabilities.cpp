@@ -21,12 +21,14 @@
 #include "ruvia/env.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client.h"
+#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/web_worker.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
+#include "server_options.h"
 #include "worker_state.h"
 
 namespace ruvia::detail {
@@ -169,34 +171,28 @@ inline constexpr erased_capability_ops http_client_capability_ops{
     return worker_value;
 }
 
-[[nodiscard]] worker_capability_options require_worker_capability_options(worker_capability_options options) {
-    if (options.connection_failure_ == nullptr) {
-        throw std::invalid_argument("worker capabilities require a connection failure outlet");
-    }
-    return options;
-}
-
 }  // namespace
 
-worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, worker_capability_options options) :
+worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) :
     worker_(require_worker_capabilities_worker(loop.worker())),
     io_(asio_context(loop)),
-    options_(require_worker_capability_options(std::move(options))),
-    http_client_services_(make_http_client_worker_services(options_.http_client_worker_)),
+    http_client_services_(make_http_client_worker_services(options.server_.http_client_worker_)),
     extensions_(build_capability_extensions(loop, definitions, http_client_services_)),
     worker_state_definitions_(definitions.worker_states_),
-    rate_limiter_(options_.default_rate_limit_, options_.route_rate_limits_, options_.rate_limit_capacity_),
+    rate_limiter_(options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
+        routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
+        options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker),
     worker_services_{
         .worker_ = worker_,
         .clients_ = client_registries(),
         .rate_limiter_ = &rate_limiter_,
-        .env_ = options_.env_,
-        .max_decoded_body_bytes_ = options_.max_decoded_body_bytes_,
-        .request_target_policy_ = options_.request_target_policy_,
-        .precompressed_static_files_ = options_.precompressed_static_files_,
-        .file_io_timeout_ = options_.file_io_timeout_,
-        .connection_failure_ = options_.connection_failure_,
-        .trusted_proxies_ = options_.trusted_proxies_,
+        .env_ = options.env_,
+        .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
+        .request_target_policy_ = options.server_.request_target_policy_,
+        .precompressed_static_files_ = options.compression_.has_value(),
+        .file_io_timeout_ = options.server_.write_timeout_,
+        .connection_failure_ = &options.connection_failure_,
+        .trusted_proxies_ = &options.trusted_proxies_,
     } {
 }
 
@@ -208,6 +204,10 @@ worker_capabilities::~worker_capabilities() {
 }
 
 task<void> worker_capabilities::start() {
+    // 独立宿主在构造后、启动前才安装代理配置。
+    if (worker_services_.trusted_proxies_->empty()) {
+        worker_services_.trusted_proxies_ = nullptr;
+    }
     worker_services_.states_ = &worker_states_.emplace(worker_state_definitions_);
     std::exception_ptr failure;
     try {

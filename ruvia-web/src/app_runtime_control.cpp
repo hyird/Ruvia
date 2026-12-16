@@ -49,61 +49,35 @@ namespace {
     return *state_value.runtime_;
 }
 
-class active_app_control final {
+class app_runtime_pin final {
 public:
-    active_app_control(std::shared_ptr<detail::app_state> state, const char* not_running) :
-        state_(std::move(state)) {
-        std::lock_guard lock(state_->mutex_);
-        runtime_ = &running_runtime(*state_, not_running);
-        ++state_->runtime_controls_;
+    [[nodiscard]] static app_runtime_pin require_running(const std::shared_ptr<detail::app_state>& state, const char* message) {
+        std::lock_guard lock(state->mutex_);
+        return app_runtime_pin(state, running_runtime(*state, message));
     }
-    active_app_control(active_app_control&& other) noexcept :
+
+    // Stats may sample a published runtime during startup and shutdown.
+    [[nodiscard]] static app_runtime_pin try_acquire_for_stats(const std::shared_ptr<detail::app_state>& state) {
+        std::lock_guard lock(state->mutex_);
+        if (!state->runtime_) {
+            return {};
+        }
+        return app_runtime_pin(state, *state->runtime_);
+    }
+
+    app_runtime_pin(app_runtime_pin&& other) noexcept :
         state_(std::move(other.state_)),
         runtime_(std::exchange(other.runtime_, nullptr)) {}
-    ~active_app_control() {
+    ~app_runtime_pin() {
         if (state_ != nullptr) {
             std::lock_guard lock(state_->mutex_);
             --state_->runtime_controls_;
             state_->lifecycle_changed_.notify_all();
         }
     }
-    active_app_control(const active_app_control&) = delete;
-    active_app_control& operator=(const active_app_control&) = delete;
-    active_app_control& operator=(active_app_control&&) = delete;
-    [[nodiscard]] detail::app_runtime_graph& runtime() const noexcept {
-        return *runtime_;
-    }
-
-private:
-    std::shared_ptr<detail::app_state> state_;
-    detail::app_runtime_graph* runtime_{nullptr};
-};
-
-class app_stats_pin final {
-public:
-    explicit app_stats_pin(std::shared_ptr<detail::app_state> state) :
-        state_(std::move(state)) {
-        std::lock_guard lock(state_->mutex_);
-        if (!state_->runtime_) {
-            state_.reset();
-            return;
-        }
-        runtime_ = state_->runtime_.get();
-        ++state_->runtime_controls_;
-    }
-    app_stats_pin(app_stats_pin&& other) noexcept :
-        state_(std::move(other.state_)),
-        runtime_(std::exchange(other.runtime_, nullptr)) {}
-    ~app_stats_pin() {
-        if (state_ != nullptr) {
-            std::lock_guard lock(state_->mutex_);
-            --state_->runtime_controls_;
-            state_->lifecycle_changed_.notify_all();
-        }
-    }
-    app_stats_pin(const app_stats_pin&) = delete;
-    app_stats_pin& operator=(const app_stats_pin&) = delete;
-    app_stats_pin& operator=(app_stats_pin&&) = delete;
+    app_runtime_pin(const app_runtime_pin&) = delete;
+    app_runtime_pin& operator=(const app_runtime_pin&) = delete;
+    app_runtime_pin& operator=(app_runtime_pin&&) = delete;
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return runtime_ != nullptr;
@@ -113,6 +87,14 @@ public:
     }
 
 private:
+    app_runtime_pin() noexcept = default;
+    // Both factories hold the application lock through acquisition.
+    app_runtime_pin(const std::shared_ptr<detail::app_state>& state, detail::app_runtime_graph& runtime) noexcept :
+        state_(state),
+        runtime_(&runtime) {
+        ++state_->runtime_controls_;
+    }
+
     std::shared_ptr<detail::app_state> state_;
     detail::app_runtime_graph* runtime_{nullptr};
 };
@@ -126,19 +108,6 @@ private:
         }
     }
     throw std::invalid_argument("no listener serves this endpoint");
-}
-
-void ensure_new_stored_listener_endpoints(std::span<const std::unique_ptr<detail::http_server_listener_definition>> existing, std::span<const detail::http_server_listener_definition> added) {
-    for (const auto& candidate : added) {
-        for (const auto& listener : existing) {
-            if (listener->endpoint_ == candidate.endpoint_) {
-                throw std::invalid_argument("duplicate listener endpoint: " + candidate.endpoint_.address().to_string() + ":" + std::to_string(candidate.endpoint_.port()));
-            }
-            if (candidate.http3_.has_value() && listener->http3_.has_value() && listener->http3_->port_ == candidate.http3_->port_ && listener->endpoint_.address() == candidate.endpoint_.address()) {
-                throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
-            }
-        }
-    }
 }
 
 // The slot every worker of the run serves `target` in. The caller holds the
@@ -218,7 +187,7 @@ task<void> enable_runtime_routes(worker_ref caller, detail::app_runtime_graph& r
 }
 
 struct app_addition_candidate final {
-    std::vector<detail::http_server_listener_definition> added_;
+    std::vector<std::unique_ptr<detail::http_server_listener_definition>> stored_;
     std::vector<detail::http_server_listener_definition> prepared_;
     std::vector<std::vector<detail::prepared_http_server_session>> sessions_;
     std::optional<runtime_route_candidate> routes_;
@@ -249,6 +218,7 @@ private:
         }
         detail::owned_listen_configs input;
         input.acquire_unowned(source);
+        input.resolve_application_dispatch();
         return input;
     }
 
@@ -260,23 +230,23 @@ private:
         return state_->runtime_control_gate_;
     }
 
-    [[nodiscard]] active_app_control pin_running_runtime(const char* not_running_message) const {
-        return active_app_control(state_, not_running_message);
+    [[nodiscard]] app_runtime_pin pin_running_runtime(const char* not_running_message) const {
+        return app_runtime_pin::require_running(state_, not_running_message);
     }
 
-    [[nodiscard]] app_stats_pin try_pin_stats_runtime() const {
-        return app_stats_pin(state_);
+    [[nodiscard]] app_runtime_pin try_pin_stats_runtime() const {
+        return app_runtime_pin::try_acquire_for_stats(state_);
     }
 
-    [[nodiscard]] std::size_t stats_worker_count(const app_stats_pin& pin) const noexcept {
+    [[nodiscard]] std::size_t stats_worker_count(const app_runtime_pin& pin) const noexcept {
         return pin.runtime().workers_.size();
     }
 
-    [[nodiscard]] http_server_stats worker_stats(const app_stats_pin& pin, std::size_t worker_index) const {
+    [[nodiscard]] http_server_stats worker_stats(const app_runtime_pin& pin, std::size_t worker_index) const {
         return pin.runtime().workers_[worker_index].runtime_->stats();
     }
 
-    void append_host_stats(const app_stats_pin& pin, http_server_stats& total) const {
+    void append_host_stats(const app_runtime_pin& pin, http_server_stats& total) const {
 #if defined(_WIN32)
         // The acceptor refuses and fails accepts before any worker sees them.
         total.connections_refused_ += pin.runtime().acceptor_->refused();
@@ -288,36 +258,36 @@ private:
         }
     }
 
-    [[nodiscard]] std::size_t backend_worker_count(const active_app_control& pin) const noexcept {
+    [[nodiscard]] std::size_t backend_worker_count(const app_runtime_pin& pin) const noexcept {
         return pin.runtime().workers_.size();
     }
 
-    [[nodiscard]] bool backend_running(const active_app_control&) const {
+    [[nodiscard]] bool backend_running(const app_runtime_pin&) const {
         std::lock_guard lock(state_->mutex_);
         return state_->lifecycle_.running();
     }
 
-    [[nodiscard]] bool post_worker_control(const active_app_control& pin, std::size_t worker_index, move_only_function<void()> command) const noexcept {
+    [[nodiscard]] bool post_worker_control(const app_runtime_pin& pin, std::size_t worker_index, move_only_function<void()> command) const noexcept {
         return pin.runtime().workers_[worker_index].runtime_->runtime().post_control(std::move(command));
     }
 
-    [[nodiscard]] stop_token backend_stop_token(const active_app_control& pin) const noexcept {
+    [[nodiscard]] stop_token backend_stop_token(const app_runtime_pin& pin) const noexcept {
         return pin.runtime().workers_.front().runtime_->cancellation();
     }
 
 #if defined(_WIN32)
-    [[nodiscard]] detail::windows_acceptor* backend_acceptor(const active_app_control& pin) const noexcept {
+    [[nodiscard]] detail::windows_acceptor* backend_acceptor(const app_runtime_pin& pin) const noexcept {
         return pin.runtime().acceptor_.get();
     }
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
-    [[nodiscard]] detail::http3_worker_directory* backend_http3_directory(const active_app_control& pin) const noexcept {
+    [[nodiscard]] detail::http3_worker_directory* backend_http3_directory(const app_runtime_pin& pin) const noexcept {
         return pin.runtime().http3_directory_.get();
     }
 #endif
 
-    void collect_connection_waiters(const active_app_control& pin, const asio::ip::tcp::endpoint& target, std::vector<std::shared_ptr<detail::connection_count>>& counts, std::vector<stop_token>& stops) const {
+    void collect_connection_waiters(const app_runtime_pin& pin, const asio::ip::tcp::endpoint& target, std::vector<std::shared_ptr<detail::connection_count>>& counts, std::vector<stop_token>& stops) const {
         auto& runtime = pin.runtime();
         counts.reserve(runtime.workers_.size());
         stops.reserve(runtime.workers_.size() + 1);
@@ -331,11 +301,11 @@ private:
         }
     }
 
-    [[nodiscard]] bool close_worker_connection(const active_app_control& pin, std::size_t worker_index, std::uint64_t connection_id) const noexcept {
+    [[nodiscard]] bool close_worker_connection(const app_runtime_pin& pin, std::size_t worker_index, std::uint64_t connection_id) const noexcept {
         return pin.runtime().workers_[worker_index].runtime_->close_connection(connection_id);
     }
 
-    [[nodiscard]] detail::listener_slot_info resolve_listener_slot(const active_app_control& pin, const asio::ip::tcp::endpoint& target) const {
+    [[nodiscard]] detail::listener_slot_info resolve_listener_slot(const app_runtime_pin& pin, const asio::ip::tcp::endpoint& target) const {
         std::lock_guard lock(state_->mutex_);
         (void)running_runtime(*state_, "listener control requires a running app");
         const auto& stored = *state_->listeners_[stored_listener_index(*state_, target)];
@@ -347,7 +317,7 @@ private:
         };
     }
 
-    [[nodiscard]] std::size_t validate_replace_tls(const active_app_control&, const asio::ip::tcp::endpoint& target, const tls_config& config) const {
+    [[nodiscard]] std::size_t validate_replace_tls(const app_runtime_pin&, const asio::ip::tcp::endpoint& target, const tls_config& config) const {
         std::lock_guard lock(state_->mutex_);
         (void)running_runtime(*state_, "TLS identities can be replaced only while the app is running");
         const auto index = stored_listener_index(*state_, target);
@@ -359,11 +329,11 @@ private:
         return index;
     }
 
-    void adopt_worker_tls(const active_app_control& pin, std::size_t worker_index, std::size_t slot, const std::shared_ptr<const detail::http_server_tls_identities>& identities) const noexcept {
+    void adopt_worker_tls(const app_runtime_pin& pin, std::size_t worker_index, std::size_t slot, const std::shared_ptr<const detail::http_server_tls_identities>& identities) const noexcept {
         pin.runtime().workers_[worker_index].runtime_->adopt_tls_identities(slot, identities);
     }
 
-    void commit_replace_tls(const active_app_control&, const asio::ip::tcp::endpoint& target, std::shared_ptr<const detail::http_server_tls_identities> identities, std::shared_ptr<const detail::http_server_tls_identities>& retired) const {
+    void commit_replace_tls(const app_runtime_pin&, const asio::ip::tcp::endpoint& target, std::shared_ptr<const detail::http_server_tls_identities> identities, std::shared_ptr<const detail::http_server_tls_identities>& retired) const {
         std::lock_guard lock(state_->mutex_);
         if (!state_->lifecycle_.running()) {
             throw std::logic_error("the app began stopping before every worker adopted the TLS identities");
@@ -373,11 +343,11 @@ private:
         retired = std::exchange(stored, std::move(identities));
     }
 
-    void remove_worker_listener(const active_app_control& pin, std::size_t worker_index, std::size_t slot, std::shared_ptr<void> receipt, listener_remove_options options) const noexcept {
+    void remove_worker_listener(const app_runtime_pin& pin, std::size_t worker_index, std::size_t slot, std::shared_ptr<void> receipt, listener_remove_options options) const noexcept {
         pin.runtime().workers_[worker_index].runtime_->remove_listener(slot, std::move(receipt), options);
     }
 
-    void commit_remove_listener(const active_app_control& pin, const asio::ip::tcp::endpoint& target, std::size_t slot, std::optional<detail::http_server_listener_definition>& retired) const {
+    void commit_remove_listener(const app_runtime_pin& pin, const asio::ip::tcp::endpoint& target, std::size_t slot, std::optional<detail::http_server_listener_definition>& retired) const {
         std::unique_ptr<detail::http_server_listener_definition> retired_slot;
         {
             std::lock_guard lock(state_->mutex_);
@@ -395,12 +365,12 @@ private:
     }
 
 #if !defined(_WIN32)
-    [[nodiscard]] detail::listener_socket_duplicates duplicate_worker_listener(const active_app_control& pin, std::size_t worker_index, std::size_t slot) const {
+    [[nodiscard]] detail::listener_socket_duplicates duplicate_worker_listener(const app_runtime_pin& pin, std::size_t worker_index, std::size_t slot) const {
         return pin.runtime().workers_[worker_index].runtime_->duplicate_listener(slot);
     }
 #endif
 
-    [[nodiscard]] task<app_addition_candidate> prepare_addition_candidate(const active_app_control& pin, worker_ref caller, detail::owned_listen_configs input, bool) const {
+    [[nodiscard]] task<app_addition_candidate> prepare_addition_candidate(const app_runtime_pin& pin, worker_ref caller, detail::owned_listen_configs input, bool) const {
         auto& runtime = pin.runtime();
         const auto worker_count = runtime.workers_.size();
         const auto key_origin = runtime.tls_key_origin_;
@@ -412,13 +382,17 @@ private:
         const bool observe_client_hello = static_cast<bool>(state_->options_.tls_client_hello_);
         auto prepare = [state = state_, validation, key_origin, observe_client_hello, needs_routes, input = std::move(input)]() mutable {
             app_addition_candidate result;
-            result.added_ = input.load();
-            result.prepared_.reserve(result.added_.size());
-            for (const auto& definition : result.added_) {
+            auto loaded = input.load();
+            result.prepared_.reserve(loaded.size());
+            result.stored_.reserve(loaded.size());
+            for (auto& definition : loaded) {
                 result.prepared_.push_back(detail::validate_run_listener(definition, validation, key_origin));
+                // 仅本次运行的副本持有继承句柄。持久定义在开放接入前就位。
+                definition.inherited_sockets_.reset();
+                result.stored_.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(definition)));
             }
             result.sessions_ = detail::prepare_listener_sessions(result.prepared_, validation.worker_count_, observe_client_hello);
-            if (needs_routes && std::ranges::any_of(result.added_, [](const auto& listener) {
+            if (needs_routes && std::ranges::any_of(result.prepared_, [](const auto& listener) {
                 return !listener.connection_.has_value() && !listener.request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener.transport_);
             })) {
                 result.routes_.emplace(prepare_runtime_routes(*state, validation.worker_count_));
@@ -433,10 +407,9 @@ private:
         co_return co_await detail::run_listener_control_blocking(std::move(caller), std::move(prepare));
     }
 
-    [[nodiscard]] task<detail::listener_addition_slots> allocate_addition_slots(const active_app_control& pin, worker_ref caller, app_addition_candidate& candidate, bool) const {
+    [[nodiscard]] task<detail::listener_addition_slots> allocate_addition_slots(const app_runtime_pin& pin, worker_ref caller, app_addition_candidate& candidate, bool) const {
         auto& runtime = pin.runtime();
-        auto& added = candidate.added_;
-        auto& prepared = candidate.prepared_;
+        const auto& prepared = candidate.prepared_;
 #if defined(RUVIA_ENABLE_HTTP3)
         // The control gate serializes every writer of http3_directory_, so the
         // directory is built and bound before the lock and only published under it.
@@ -453,7 +426,9 @@ private:
         {
             std::lock_guard lock(state_->mutex_);
             (void)running_runtime(*state_, "listeners can be added only while the app is running");
-            ensure_new_stored_listener_endpoints(state_->listeners_, added);
+            for (const auto& existing : state_->listeners_) {
+                detail::ensure_new_listener_endpoints(std::span(existing.get(), 1), prepared);
+            }
         }
         if (candidate.routes_) {
             co_await enable_runtime_routes(std::move(caller), runtime, *candidate.routes_);
@@ -465,7 +440,7 @@ private:
         for (const auto& definition : prepared) {
             relative_http3_slots.push_back(definition.http3_.has_value() ? std::optional<std::size_t>(added_http3_count++) : std::nullopt);
         }
-        slots.http3_slots_.reserve(added.size());
+        slots.http3_slots_.reserve(prepared.size());
         for (;;) {
             std::vector<std::unique_ptr<detail::http_server_listener_definition>> grown_listeners;
             std::vector<std::optional<asio::ip::tcp::endpoint>> grown_slots;
@@ -474,9 +449,8 @@ private:
             {
                 std::lock_guard lock(state_->mutex_);
                 (void)running_runtime(*state_, "listeners can be added only while the app is running");
-                ensure_new_stored_listener_endpoints(state_->listeners_, added);
-                needed_listeners = state_->listeners_.size() + added.size();
-                needed_slots = runtime.listener_slots_.size() + added.size();
+                needed_listeners = state_->listeners_.size() + prepared.size();
+                needed_slots = runtime.listener_slots_.size() + prepared.size();
                 if (state_->listeners_.capacity() >= needed_listeners && runtime.listener_slots_.capacity() >= needed_slots) {
 #if defined(RUVIA_ENABLE_HTTP3)
                     if (created_directory != nullptr) {
@@ -518,7 +492,7 @@ private:
         }
     }
 
-    void prepare_worker_listener(const active_app_control& pin, std::size_t worker_index, std::size_t slot, std::optional<std::size_t> http3_slot, app_addition_candidate& candidate, std::size_t definition_index, bool) const {
+    void prepare_worker_listener(const app_runtime_pin& pin, std::size_t worker_index, std::size_t slot, std::optional<std::size_t> http3_slot, app_addition_candidate& candidate, std::size_t definition_index, bool) const {
         auto& worker = *pin.runtime().workers_[worker_index].runtime_;
 #if defined(RUVIA_ENABLE_HTTP3)
         worker.prepare_listener(slot, http3_slot, candidate.prepared_[definition_index], std::move(candidate.sessions_[worker_index][definition_index]), pin.runtime().http3_directory_.get());
@@ -527,31 +501,25 @@ private:
 #endif
     }
 
-    void open_worker_listener(const active_app_control& pin, std::size_t worker_index, std::size_t slot) const noexcept {
+    void open_worker_listener(const app_runtime_pin& pin, std::size_t worker_index, std::size_t slot) const noexcept {
         pin.runtime().workers_[worker_index].runtime_->open_listener(slot);
     }
 
-    void discard_worker_listener(const active_app_control& pin, std::size_t worker_index, std::size_t slot, std::shared_ptr<void> receipt) const noexcept {
+    void discard_worker_listener(const app_runtime_pin& pin, std::size_t worker_index, std::size_t slot, std::shared_ptr<void> receipt) const noexcept {
         pin.runtime().workers_[worker_index].runtime_->discard_listener(slot, std::move(receipt));
     }
 
-    void commit_addition(const active_app_control& pin, app_addition_candidate& candidate, const detail::listener_addition_slots& slots, std::vector<std::shared_ptr<detail::inherited_listener_sockets>>& released_sockets) const {
-        auto& added = candidate.added_;
-        released_sockets.reserve(added.size());
-        std::vector<std::unique_ptr<detail::http_server_listener_definition>> stored_added;
-        stored_added.reserve(added.size());
-        for (auto& item : added) {
-            released_sockets.push_back(std::move(item.inherited_sockets_));
-            stored_added.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(item)));
-        }
+    [[nodiscard]] bool commit_addition(const app_runtime_pin& pin, app_addition_candidate& candidate, const detail::listener_addition_slots& slots) const {
         std::lock_guard lock(state_->mutex_);
         if (!state_->lifecycle_.running()) {
-            throw std::logic_error("the app began stopping before every worker accepted the listeners");
+            return false;
         }
-        for (std::size_t index = 0; index < stored_added.size(); ++index) {
-            pin.runtime().listener_slots_[slots.first_slot_ + index] = stored_added[index]->endpoint_;
-            state_->listeners_.push_back(std::move(stored_added[index]));
+        auto slot = slots.first_slot_;
+        for (auto& stored : candidate.stored_) {
+            pin.runtime().listener_slots_[slot++] = stored->endpoint_;
+            state_->listeners_.push_back(std::move(stored));
         }
+        return true;
     }
 
     [[nodiscard]] const detail::http_server_listener_definition& addition_definition(const app_addition_candidate& candidate, std::size_t index) const noexcept {

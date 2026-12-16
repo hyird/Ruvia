@@ -209,7 +209,7 @@ public:
         options_(standalone_options(config, count)),
         inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
         tasks_(worker_),
-        capabilities_(loop_, {}, {.max_decoded_body_bytes_ = options_.server_.max_buffered_body_bytes_, .request_target_policy_ = options_.server_.request_target_policy_, .http_client_worker_ = options_.server_.http_client_worker_, .trusted_proxies_ = &options_.trusted_proxies_, .precompressed_static_files_ = options_.compression_.has_value(), .file_io_timeout_ = options_.server_.write_timeout_, .connection_failure_ = &options_.connection_failure_}),
+        capabilities_(loop_, {}, options_, route_table::empty()),
         connections_(asio_context(loop_), worker_, route_table::empty(), capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
             ,
@@ -1047,6 +1047,7 @@ private:
     [[nodiscard]] task<listener_addition_slots> allocate_addition_slots(empty_pin, worker_ref caller, listener_candidate& candidate, bool external) {
         require_running();
         validate_new_group_listeners(candidate.definitions_);
+        group_listeners_.reserve(group_listeners_.size() + candidate.definitions_.size());
         listener_addition_slots slots;
         slots.first_slot_ = listener_slots_;
         slots.external_ = external;
@@ -1099,14 +1100,17 @@ private:
         }
     }
 
-    void commit_addition(empty_pin, listener_candidate& candidate, const listener_addition_slots& slots, std::vector<std::shared_ptr<inherited_listener_sockets>>& released_sockets) {
-        require_running();
-        released_sockets.reserve(candidate.definitions_.size());
-        group_listeners_.reserve(group_listeners_.size() + candidate.definitions_.size());
-        for (std::size_t index = 0; index != candidate.definitions_.size(); ++index) {
-            released_sockets.push_back(std::move(candidate.definitions_[index].inherited_sockets_));
-            group_listeners_.push_back({std::move(candidate.definitions_[index]), slots.first_slot_ + index, slots.external_, true});
+    [[nodiscard]] bool commit_addition(empty_pin pin, listener_candidate& candidate, const listener_addition_slots& slots) noexcept {
+        if (!backend_running(pin)) {
+            return false;
         }
+        static_assert(std::is_nothrow_move_constructible_v<group_listener_entry>);
+        auto slot = slots.first_slot_;
+        for (auto& definition : candidate.definitions_) {
+            definition.inherited_sockets_.reset();
+            group_listeners_.push_back({std::move(definition), slot++, slots.external_, true});
+        }
+        return true;
     }
 
     [[nodiscard]] const http_server_listener_definition& addition_definition(const listener_candidate& candidate, std::size_t index) const noexcept {
@@ -1364,6 +1368,7 @@ private:
         auto candidate = co_await self->prepare_addition_candidate({}, caller, std::move(input), true);
         self->require_open();
         self->validate_new_group_listeners(candidate.definitions_);
+        self->group_listeners_.reserve(self->group_listeners_.size() + candidate.definitions_.size());
         auto staged = std::make_shared<std::vector<std::vector<http_server_state::service>>>();
         staged->reserve(self->workers_.size());
         for (std::size_t worker = 0; worker != self->workers_.size(); ++worker) {
@@ -1395,7 +1400,6 @@ private:
             co_await self->join_closed(caller);
             std::rethrow_exception(failure);
         }
-        self->group_listeners_.reserve(self->group_listeners_.size() + candidate.definitions_.size());
         for (std::size_t index = 0; index != candidate.definitions_.size(); ++index) {
             self->group_listeners_.push_back({std::move(candidate.definitions_[index]), first + index, true, true});
         }
