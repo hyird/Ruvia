@@ -20,14 +20,6 @@ class db_query;
 
 namespace detail {
 
-// A statement holding owning SQL and parameters so it outlives the caller's
-// arguments: a suspended query keeps borrowing its SQL and parameters long after
-// the expression that produced them has ended.
-struct prepared_db_statement final {
-    std::string sql_;
-    std::vector<db_value> params_;
-};
-
 // Raw SQL is checked once, where the caller hands it over: it must hold a
 // statement, and no NUL byte, since both client libraries read SQL as a C
 // string. Compiled SQL is built that way; parameters are checked where they
@@ -56,15 +48,12 @@ struct db_query_backend final {
 };
 
 struct db_query_step final {
-    std::string sql_;
-    std::vector<db_value> params_;
+    prepared_db_statement statement_;
     // Present only when a configured cache applies to this statement.
     std::optional<std::string> cache_key_;
     std::optional<std::chrono::milliseconds> cache_duration_;
     std::vector<std::string> cache_tags_;
-    std::vector<std::string> precomputed_read_tags_{};
-    db_write_set precomputed_writes_{};
-    bool has_precomputed_plan_tags_{false};
+    std::optional<std::vector<std::string>> precomputed_read_tags_{};
 };
 
 // Preparation owns every statement and cache key before returning a cold task.
@@ -81,7 +70,7 @@ template <bool with_count>
 // Runs one statement without a cache. The awaiting frame owns the options
 // and any transaction statement state; a pooled statement takes the options
 // over, whereas a transaction statement borrows both.
-[[nodiscard]] task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction = nullptr, std::optional<db_statement_policy> policy = std::nullopt);
+[[nodiscard]] task<db_rows> query_db_backend(const db_query_backend& backend, prepared_db_statement statement, operation_options& options, db_transaction_statement* transaction = nullptr, std::optional<db_statement_policy> policy = std::nullopt);
 
 [[nodiscard]] inline operation_options db_remaining_options(const operation_options& base, const operation_deadline& timeout) {
     auto result_value = base;

@@ -2265,11 +2265,11 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
     // whose pool DDL epoch drifted before entering batch pipeline mode.
     std::vector<std::uint8_t> force_prepare;
     for (std::size_t i = 0; i < commands.size(); ++i) {
-        encoder.encode_types(commands[i].params_);
+        encoder.encode_types(commands[i].statement_.params_);
         if (commands[i].policy_ != db_statement_policy::cached) {
             continue;
         }
-        const auto probe = statements.peek(commands[i].sql_, encoder.type_span());
+        const auto probe = statements.peek(commands[i].statement_.sql_, encoder.type_span());
         if (probe.has_value()) {
             auto* payload = statements.payload(*probe);
             if (payload != nullptr && payload->verified_ddl_epoch_ != pool.ddl_epoch()) {
@@ -2467,7 +2467,7 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
     for (std::size_t i = 0; i < commands.size(); ++i) {
         batch_entry ent;
         ent.returns_rows_ = commands[i].returns_rows_;
-        ent.control_ = postgresql_control(commands[i].sql_);
+        ent.control_ = postgresql_control(commands[i].statement_.sql_);
         if (ent.control_.boundary_ == postgresql_boundary::commit || ent.control_.boundary_ == postgresql_boundary::commit_prepared) {
             queued_commit_end = i + 1U;
             update_commit_progress();
@@ -2475,9 +2475,9 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
         if (ent.control_.boundary_ != postgresql_boundary::none && !ent.control_.chains_) {
             queued_transaction_exit = i + 1U;
         }
-        encoder.encode(commands[i].params_);
+        encoder.encode(commands[i].statement_.params_);
         const bool forced = !force_prepare.empty() && force_prepare[i] != 0U;
-        ent.flight_ = queue_statement(pool, index, commands[i].sql_, encoder, commands[i].policy_, forced);
+        ent.flight_ = queue_statement(pool, index, commands[i].statement_.sql_, encoder, commands[i].policy_, forced);
         entries.push_back(std::move(ent));
         while (flush_postgresql(*connection)) {
             co_await wait_for_postgresql(pool, index, db_socket_readiness::read | db_socket_readiness::write, deadline_value);

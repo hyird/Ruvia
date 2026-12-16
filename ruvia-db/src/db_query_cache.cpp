@@ -40,7 +40,7 @@
 namespace ruvia::detail {
 
 task<db_rows> db_cache_query::operator()(operation_options options) && {
-    return query_db_backend(backend_, std::move(sql_), std::move(params_), options, nullptr, policy_);
+    return query_db_backend(backend_, {std::move(sql_), std::move(params_)}, options, nullptr, policy_);
 }
 
 namespace {

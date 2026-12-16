@@ -3489,6 +3489,61 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
 }
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(Ruvia, db_query_result_cache_postgresql_tx_delete_using_invalidates_only_target_on_commit) {
+    using namespace ruvia;
+    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
+    if (!config) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    decltype(auto) io = test::new_test_io_context();
+    event_loop_attachment attachment(io);
+    auto store = std::make_shared<memory_query_cache_store>();
+    db_client client(attachment.loop(), *config, store, db_cache_config{});
+    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        (void)co_await db.execute("CREATE TEMP TABLE delete_target (id INT PRIMARY KEY)");
+        (void)co_await db.execute("CREATE TEMP TABLE delete_source (id INT PRIMARY KEY)");
+        (void)co_await db.execute("INSERT INTO delete_source VALUES (1)");
+        db_query target;
+        target.select(db_selection::star()).from("delete_target").cache({.duration_ = cache_lifetime});
+        db_query source;
+        source.select(db_selection::star()).from("delete_source").cache({.duration_ = cache_lifetime});
+        for (const bool returning : {false, true}) {
+            SCOPED_TRACE(returning);
+            (void)co_await db.execute("INSERT INTO delete_target VALUES (1)");
+            EXPECT_EQ((co_await db.query(target)).size(), 1U);
+            EXPECT_EQ((co_await db.query(source)).size(), 1U);
+            const auto fills = store->set_count_;
+            pg_query remove;
+            remove.delete_from("delete_target", "t").delete_using("delete_source", "s");
+            remove.where(db_expr::binary(db_expr::table_column("t", "id"), db_binary_operator::equal, db_expr::table_column("s", "id")));
+            if (returning) {
+                remove.returning({db_expr::table_column("t", "id")});
+            }
+            co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+                store->before_next_advance_ = [&tx](const operation_options&) {
+                    EXPECT_FALSE(tx.active());
+                };
+                if (returning) {
+                    const auto rows = co_await tx.query(remove.query());
+                    EXPECT_EQ(rows.size(), 1U);
+                    if (!rows.empty()) {
+                        EXPECT_EQ(rows.front()[0].as<int>(), 1);
+                    }
+                } else {
+                    const auto result = co_await tx.with_statement_policy(db_statement_policy::unnamed_one_shot).execute(remove.query());
+                    EXPECT_EQ(result.affected_rows(), 1U);
+                }
+            });
+            store->before_next_advance_ = {};
+            EXPECT_EQ((co_await db.query(source)).size(), 1U);
+            EXPECT_EQ(store->set_count_, fills);
+            EXPECT_TRUE((co_await db.query(target)).empty());
+            EXPECT_EQ(store->set_count_, fills + 1);
+        }
+    });
+}
+
 TEST(Ruvia, db_query_result_cache_postgresql_tx_pipeline_savepoint_failure_invalidates_prior_writes) {
     using namespace ruvia;
     const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);

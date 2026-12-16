@@ -1244,8 +1244,8 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
         co_return std::vector<db_pipeline_result>{};
     }
     for (const auto& cmd : commands) {
-        validate_mariadb_sql_length(cmd.sql_.size());
-        validate_mariadb_parameters(cmd.params_);
+        validate_mariadb_sql_length(cmd.statement_.sql_.size());
+        validate_mariadb_parameters(cmd.statement_.params_);
     }
 
     auto& slot = pool.slot(index);
@@ -1258,19 +1258,19 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
     std::vector<mariadb_statement_classification> classifications;
     classifications.reserve(commands.size());
     for (const auto& cmd : commands) {
-        classifications.push_back(classify_mariadb_statement(cmd.sql_));
+        classifications.push_back(classify_mariadb_statement(cmd.statement_.sql_));
     }
 
     auto can_batch_com_query = [&](std::size_t cmd_index) {
         const auto& cmd = commands[cmd_index];
-        if (!cmd.params_.empty()) {
+        if (!cmd.statement_.params_.empty()) {
             return false;
         }
         const auto& cls = classifications[cmd_index];
         if (cls.exclusive_ || cls.calls_routine_) {
             return false;
         }
-        if (cmd.policy_ == db_statement_policy::cached && statements.find(cmd.sql_, {}, false).has_value()) {
+        if (cmd.policy_ == db_statement_policy::cached && statements.find(cmd.statement_.sql_, {}, false).has_value()) {
             return false;
         }
         return true;
@@ -1287,9 +1287,9 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
             const auto& cmd = commands[i];
             batch.possibly_applied_ = i + 1;
             if (cmd.returns_rows_) {
-                out.emplace_back(co_await run_mysql_statement<db_rows>(pool, index, cmd.sql_, cmd.params_, deadline_value, cmd.policy_));
+                out.emplace_back(co_await run_mysql_statement<db_rows>(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_));
             } else {
-                out.emplace_back(co_await run_mysql_statement<db_exec_result>(pool, index, cmd.sql_, cmd.params_, deadline_value, cmd.policy_));
+                out.emplace_back(co_await run_mysql_statement<db_exec_result>(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_));
             }
             if (!transaction_open(connection)) {
                 batch.committed_prefix_ = i + 1;
@@ -1299,9 +1299,9 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
         }
 
         std::size_t batch_end = i + 1;
-        std::size_t bytes = commands[i].sql_.size();
+        std::size_t bytes = commands[i].statement_.sql_.size();
         while (batch_end < commands.size() && (batch_end - i) < mariadb_pipeline_batch_limit) {
-            const std::size_t next_bytes = commands[batch_end].sql_.size();
+            const std::size_t next_bytes = commands[batch_end].statement_.sql_.size();
             if (bytes + next_bytes > mariadb_pipeline_send_budget) {
                 break;
             }
@@ -1325,7 +1325,7 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
             // COM_QUERYs commit independently. A later ERR does not undo an
             // earlier write or prevent a following command already on the wire.
             batch.possibly_applied_ = k + 1;
-            int status = mysql_send_query_start(&sent, &connection, cmd.sql_.data(), static_cast<unsigned long>(cmd.sql_.size()));
+            int status = mysql_send_query_start(&sent, &connection, cmd.statement_.sql_.data(), static_cast<unsigned long>(cmd.statement_.sql_.size()));
             while (status != 0) {
                 status = mysql_send_query_cont(&sent, &connection, co_await wait_for_mysql(pool, index, status, deadline_value));
             }

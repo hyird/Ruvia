@@ -85,21 +85,30 @@ task<std::conditional_t<exec_statement, db_exec_result, db_rows>> complete_write
     co_return std::move(*result);
 }
 
-template <bool exec_statement>
-auto start_precomputed_statement(const operation_options& options, const stop_token& request_stop, detail::db_query_backend backend, std::string sql, std::vector<db_value> params, std::optional<db_statement_policy> policy, detail::db_write_set writes) {
-    if (backend.cache_ == nullptr || writes.empty()) {
-        return start_db_statement<exec_statement>(options, request_stop, backend.pool_, std::move(sql), std::move(params), policy, backend.io_metrics_);
+detail::prepared_db_statement prepare_compiled_statement(detail::db_compiled_plan&& compiled) {
+    detail::prepared_db_statement statement{std::move(compiled.statement_).take_sql(), std::move(compiled.statement_).take_params()};
+    if (!compiled.has_opaque_sql_) {
+        const bool wildcard = compiled.effect_ == detail::db_statement_effect::ddl || compiled.effect_ == detail::db_statement_effect::transaction_control;
+        statement.precomputed_writes_ = detail::db_write_set{std::move(compiled.write_tables_), wildcard};
     }
-    return complete_write<exec_statement>(options, request_stop, backend, std::move(sql), std::move(params), policy, std::move(writes));
+    return statement;
 }
 
 template <bool exec_statement>
-auto start_observed_statement(const operation_options& options, const stop_token& request_stop, detail::db_query_backend backend, std::string sql, std::vector<db_value> params, std::optional<db_statement_policy> policy) {
+auto start_observed_statement(const operation_options& options, const stop_token& request_stop, detail::db_query_backend backend, detail::prepared_db_statement&& statement, std::optional<db_statement_policy> policy) {
     detail::db_write_set writes;
-    if (backend.cache_) {
-        writes.collect(sql);
+    if (backend.cache_ != nullptr) {
+        statement.collect_writes(writes);
     }
-    return start_precomputed_statement<exec_statement>(options, request_stop, backend, std::move(sql), std::move(params), policy, std::move(writes));
+    if (writes.empty()) {
+        return start_db_statement<exec_statement>(options, request_stop, backend.pool_, std::move(statement.sql_), std::move(statement.params_), policy, backend.io_metrics_);
+    }
+    return complete_write<exec_statement>(options, request_stop, backend, std::move(statement.sql_), std::move(statement.params_), policy, std::move(writes));
+}
+
+task<db_rows> start_cached_query(detail::db_query_step& step, detail::db_query_backend backend, std::optional<db_statement_policy> policy, operation_options options, const operation_deadline& deadline) {
+    auto database = detail::db_cache_query(backend, std::move(step.statement_.sql_), std::move(step.statement_.params_), policy);
+    return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), std::move(database), std::move(options), deadline, std::move(step.precomputed_read_tags_));
 }
 
 // Calls `fn` with the runner's target; a borrowed transaction is dereferenced.
@@ -206,17 +215,10 @@ task<db_rows> db_executor::query_task(const db_query& query, std::optional<db_st
     if (backend.cache_ != nullptr && plan.first_.cache_key_.has_value()) {
         return start_linked_operation(options_, request_stop_, [step = std::move(plan.first_), backend, effective_policy](const operation_options& options) mutable {
             const operation_deadline deadline_value(options.timeout_);
-            auto step_options = detail::db_remaining_options(options, deadline_value);
-            auto precomputed_reads = step.has_precomputed_plan_tags_
-                ? std::optional<std::vector<std::string>>(std::move(step.precomputed_read_tags_))
-                : std::nullopt;
-            return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), detail::db_cache_query(backend, std::move(step.sql_), std::move(step.params_), effective_policy), std::move(step_options), deadline_value, std::move(precomputed_reads));
+            return start_cached_query(step, backend, effective_policy, detail::db_remaining_options(options, deadline_value), deadline_value);
         });
     }
-    if (plan.first_.has_precomputed_plan_tags_) {
-        return start_precomputed_statement<false>(options_, request_stop_, backend, std::move(plan.first_.sql_), std::move(plan.first_.params_), effective_policy, std::move(plan.first_.precomputed_writes_));
-    }
-    return start_observed_statement<false>(options_, request_stop_, backend, std::move(plan.first_.sql_), std::move(plan.first_.params_), effective_policy);
+    return start_observed_statement<false>(options_, request_stop_, backend, std::move(plan.first_.statement_), effective_policy);
 }
 
 task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const db_query& query, const db_query& count) const {
@@ -228,12 +230,12 @@ task<std::pair<db_rows, std::uint64_t>> db_executor::query_and_count_task(const 
     });
 }
 
-task<db_rows> db_executor::start_query(std::string sql, std::vector<db_value> params, db_statement_policy policy) const {
-    return registration_.attach(start_observed_statement<false>(options_, request_stop_, query_backend(), std::move(sql), std::move(params), policy));
+task<db_rows> db_executor::start_query(detail::prepared_db_statement statement, db_statement_policy policy) const {
+    return registration_.attach(start_observed_statement<false>(options_, request_stop_, query_backend(), std::move(statement), policy));
 }
 
-task<db_exec_result> db_executor::start_execute(std::string sql, std::vector<db_value> params, db_statement_policy policy) const {
-    return registration_.attach(start_observed_statement<true>(options_, request_stop_, query_backend(), std::move(sql), std::move(params), policy));
+task<db_exec_result> db_executor::start_execute(detail::prepared_db_statement statement, db_statement_policy policy) const {
+    return registration_.attach(start_observed_statement<true>(options_, request_stop_, query_backend(), std::move(statement), policy));
 }
 
 task<db_stream_result> db_executor::query_stream(std::string_view sql, std::span<const db_value> params) const {
@@ -368,15 +370,13 @@ void db_pipeline::expire_capability() noexcept {
 
 db_pipeline& db_pipeline::add_command(std::string_view sql, std::span<const db_value> params, bool returns_rows, db_statement_policy policy) {
     registration_.require_active();
-    auto prepared = detail::prepare_db_statement(sql, params);
-    commands_.push_back(detail::db_pipeline_command{std::move(prepared.sql_), std::move(prepared.params_), returns_rows, policy});
+    commands_.push_back(detail::db_pipeline_command{detail::prepare_db_statement(sql, params), returns_rows, policy});
     return *this;
 }
 
 db_pipeline& db_pipeline::add_command_owned(std::string_view sql, std::span<db_value> params, bool returns_rows, db_statement_policy policy) {
     registration_.require_active();
-    auto prepared = detail::prepare_db_statement(sql, params);
-    commands_.push_back(detail::db_pipeline_command{std::move(prepared.sql_), std::move(prepared.params_), returns_rows, policy});
+    commands_.push_back(detail::db_pipeline_command{detail::prepare_db_statement(sql, params), returns_rows, policy});
     return *this;
 }
 
@@ -389,17 +389,7 @@ db_pipeline& db_pipeline::query(const db_query& q, std::optional<db_statement_po
     if (!compiled.statement_.returns_rows()) {
         throw std::invalid_argument("pipeline query requires a statement that returns rows");
     }
-    const bool precomputed = !compiled.has_opaque_sql_;
-    const bool wildcard = precomputed && (compiled.effect_ == detail::db_statement_effect::ddl || compiled.effect_ == detail::db_statement_effect::transaction_control);
-    commands_.push_back(detail::db_pipeline_command{
-        .sql_ = std::move(compiled.statement_).take_sql(),
-        .params_ = std::move(compiled.statement_).take_params(),
-        .returns_rows_ = true,
-        .policy_ = policy.value_or(statement_policy_),
-        .precomputed_write_tags_ = precomputed ? std::move(compiled.write_tables_) : std::vector<std::string>{},
-        .has_precomputed_write_effects_ = precomputed,
-        .precomputed_wildcard_write_ = wildcard,
-    });
+    commands_.push_back(detail::db_pipeline_command{prepare_compiled_statement(std::move(compiled)), true, policy.value_or(statement_policy_)});
     return *this;
 }
 
@@ -409,17 +399,7 @@ db_pipeline& db_pipeline::execute(const db_query& q, std::optional<db_statement_
     if (compiled.statement_.returns_rows()) {
         throw std::invalid_argument("pipeline execute requires a statement without returned rows");
     }
-    const bool precomputed = !compiled.has_opaque_sql_;
-    const bool wildcard = precomputed && (compiled.effect_ == detail::db_statement_effect::ddl || compiled.effect_ == detail::db_statement_effect::transaction_control);
-    commands_.push_back(detail::db_pipeline_command{
-        .sql_ = std::move(compiled.statement_).take_sql(),
-        .params_ = std::move(compiled.statement_).take_params(),
-        .returns_rows_ = false,
-        .policy_ = policy.value_or(statement_policy_),
-        .precomputed_write_tags_ = precomputed ? std::move(compiled.write_tables_) : std::vector<std::string>{},
-        .has_precomputed_write_effects_ = precomputed,
-        .precomputed_wildcard_write_ = wildcard,
-    });
+    commands_.push_back(detail::db_pipeline_command{prepare_compiled_statement(std::move(compiled)), false, policy.value_or(statement_policy_)});
     return *this;
 }
 
@@ -438,6 +418,14 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush(operation_options optio
     return flush(std::move(options));
 }
 
+void detail::prepared_db_statement::collect_writes(db_write_set& writes) {
+    if (precomputed_writes_) {
+        writes.merge_from(std::move(*precomputed_writes_));
+    } else {
+        writes.collect(sql_);
+    }
+}
+
 void detail::db_write_set::collect(std::string_view sql) {
     if (ascii_iequals_token(leading_sql_keyword(sql), "SELECT") && sql.find(';') == sql.npos && sql.find("/*!") == sql.npos && sql.find("/*M!") == sql.npos) {
         return;
@@ -448,6 +436,10 @@ void detail::db_write_set::collect(std::string_view sql) {
 }
 
 void detail::db_write_set::merge_from(db_write_set&& other) {
+    if (empty()) {
+        *this = std::exchange(other, {});
+        return;
+    }
     wildcard_ |= other.wildcard_;
     for (auto& tag : other.tables_) {
         if (std::ranges::find(tables_, tag) == tables_.end()) {
@@ -501,29 +493,25 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
 template <typename surface_type>
 task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
-    auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_query(std::move(statement.sql_), std::move(statement.params_), policy);
+    return receiver.start_query(detail::prepare_db_statement(sql, params), policy);
 }
 
 template <typename surface_type>
 task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
-    auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_query(std::move(statement.sql_), std::move(statement.params_), policy);
+    return receiver.start_query(detail::prepare_db_statement(sql, params), policy);
 }
 
 template <typename surface_type>
 task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
-    auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_), policy);
+    return receiver.start_execute(detail::prepare_db_statement(sql, params), policy);
 }
 
 template <typename surface_type>
 task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy) {
     receiver.registration_.require_active();
-    auto statement = detail::prepare_db_statement(sql, params);
-    return receiver.start_execute(std::move(statement.sql_), std::move(statement.params_), policy);
+    return receiver.start_execute(detail::prepare_db_statement(sql, params), policy);
 }
 
 template <typename surface_type>
@@ -532,26 +520,7 @@ task<db_exec_result> db_command_set<surface_type>::execute_query(surface_referen
     if (compiled.statement_.returns_rows()) {
         throw std::invalid_argument("execute requires a statement without returned rows");
     }
-    const auto effective_policy = policy.value_or(receiver.statement_policy_);
-    if constexpr (std::is_same_v<surface_type, db_executor>) {
-        if (!compiled.has_opaque_sql_) {
-            detail::db_write_set writes;
-            if (receiver.cache_ != nullptr) {
-                writes.tables_ = std::move(compiled.write_tables_);
-                writes.wildcard_ = compiled.effect_ == detail::db_statement_effect::ddl ||
-                    compiled.effect_ == detail::db_statement_effect::transaction_control;
-            }
-            return receiver.registration_.attach(start_precomputed_statement<true>(
-                receiver.options_,
-                receiver.request_stop_,
-                receiver.query_backend(),
-                std::move(compiled.statement_).take_sql(),
-                std::move(compiled.statement_).take_params(),
-                effective_policy,
-                std::move(writes)));
-        }
-    }
-    return receiver.start_execute(std::move(compiled.statement_).take_sql(), std::move(compiled.statement_).take_params(), effective_policy);
+    return receiver.start_execute(prepare_compiled_statement(std::move(compiled)), policy.value_or(receiver.statement_policy_));
 }
 
 template class db_command_set<db_executor>;
@@ -592,7 +561,7 @@ task<db_exec_result> db_statement_runner::execute(const db_query& query) const {
 task<db_exec_result> db_statement_runner::execute_prepared(std::string sql) const {
     return visit_runner_target(target_, [&](auto& target) {
         target.registration_.require_active();
-        return target.start_execute(std::move(sql), {}, target.statement_policy_);
+        return target.start_execute({std::move(sql), {}}, target.statement_policy_);
     });
 }
 
@@ -688,28 +657,17 @@ db_query_plan db_query_plan::prepare(const db_query& query, const db_query* coun
         if (backend.cache_ != nullptr) {
             key = backend.cache_->key(input, compiled.statement_, driver);
         }
-        const bool precomputed = !compiled.has_opaque_sql_;
         auto tags = key ? input.cache_tags() : std::vector<std::string>{};
-        std::vector<std::string> precomputed_reads;
-        db_write_set precomputed_writes;
-        if (precomputed && backend.cache_ != nullptr) {
-            if (key.has_value()) {
-                precomputed_reads = std::move(compiled.read_tables_);
-            } else {
-                precomputed_writes.tables_ = std::move(compiled.write_tables_);
-                precomputed_writes.wildcard_ = compiled.effect_ == db_statement_effect::ddl ||
-                    compiled.effect_ == db_statement_effect::transaction_control;
-            }
+        std::optional<std::vector<std::string>> precomputed_reads;
+        if (key && !compiled.has_opaque_sql_) {
+            precomputed_reads.emplace(std::move(compiled.read_tables_));
         }
         return db_query_step{
-            .sql_ = std::move(compiled.statement_).take_sql(),
-            .params_ = std::move(compiled.statement_).take_params(),
+            .statement_ = prepare_compiled_statement(std::move(compiled)),
             .cache_key_ = std::move(key),
             .cache_duration_ = input.cache_duration(),
             .cache_tags_ = std::move(tags),
             .precomputed_read_tags_ = std::move(precomputed_reads),
-            .precomputed_writes_ = std::move(precomputed_writes),
-            .has_precomputed_plan_tags_ = precomputed,
         };
     };
     db_query_plan plan{prepare_step(query), std::nullopt};
@@ -719,12 +677,12 @@ db_query_plan db_query_plan::prepare(const db_query& query, const db_query* coun
     return plan;
 }
 
-task<db_rows> query_db_backend(const db_query_backend& backend, std::string sql, std::vector<db_value> params, operation_options& options, db_transaction_statement* transaction, std::optional<db_statement_policy> policy) {
+task<db_rows> query_db_backend(const db_query_backend& backend, prepared_db_statement statement, operation_options& options, db_transaction_statement* transaction, std::optional<db_statement_policy> policy) {
     return visit_db_pool(backend.pool_, [&](auto& pool) {
         if (transaction != nullptr) {
-            return pool.query_on_transaction_slot(*transaction, std::move(sql), std::move(params), options, policy);
+            return pool.query_on_transaction_slot(*transaction, std::move(statement), options, policy);
         }
-        return pool.query(std::move(sql), std::move(params), std::move(options), policy, backend.io_metrics_);
+        return pool.query(std::move(statement.sql_), std::move(statement.params_), std::move(options), policy, backend.io_metrics_);
     });
 }
 
@@ -740,19 +698,12 @@ task<db_query_result<with_count>> execute_db_query_plan(db_query_plan plan, db_q
         }
         auto step_options = db_remaining_options(options, deadline_value);
         if (backend.cache_ != nullptr && step.cache_key_.has_value()) {
-            auto precomputed_reads = step.has_precomputed_plan_tags_
-                ? std::optional<std::vector<std::string>>(std::move(step.precomputed_read_tags_))
-                : std::nullopt;
-            results[index].emplace(co_await backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), db_cache_query(backend, std::move(step.sql_), std::move(step.params_), policy), std::move(step_options), deadline_value, std::move(precomputed_reads)));
+            results[index].emplace(co_await start_cached_query(step, backend, policy, std::move(step_options), deadline_value));
         } else if (backend.cache_ != nullptr && transaction == nullptr) {
-            if (step.has_precomputed_plan_tags_) {
-                results[index].emplace(co_await start_precomputed_statement<false>(step_options, {}, backend, std::move(step.sql_), std::move(step.params_), policy, std::move(step.precomputed_writes_)));
-            } else {
-                results[index].emplace(co_await start_observed_statement<false>(step_options, {}, backend, std::move(step.sql_), std::move(step.params_), policy));
-            }
+            results[index].emplace(co_await start_observed_statement<false>(step_options, {}, backend, std::move(step.statement_), policy));
         } else {
             scoped_request_io_timer timer(transaction != nullptr ? backend.io_metrics_ : nullptr, "db");
-            results[index].emplace(co_await query_db_backend(backend, std::move(step.sql_), std::move(step.params_), step_options, transaction, policy));
+            results[index].emplace(co_await query_db_backend(backend, std::move(step.statement_), step_options, transaction, policy));
         }
         if (deadline_value.expired()) {
             throw_db_plan_timeout(driver);

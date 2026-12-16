@@ -724,14 +724,20 @@ private:
 
 namespace detail {
 struct db_executor_access;
+// A cold operation owns the SQL, parameters and compiler's write set together.
+// An empty set is a known read; only raw or opaque SQL lacks a set.
+struct prepared_db_statement final {
+    std::string sql_;
+    std::vector<db_value> params_;
+    std::optional<db_write_set> precomputed_writes_{};
+
+    void collect_writes(db_write_set& writes);
+};
+
 struct db_pipeline_command final {
-    std::string sql_{};
-    std::vector<db_value> params_{};
+    prepared_db_statement statement_;
     bool returns_rows_{false};
     db_statement_policy policy_{db_statement_policy::cached};
-    std::vector<std::string> precomputed_write_tags_{};
-    bool has_precomputed_write_effects_{false};
-    bool precomputed_wildcard_write_{false};
 };
 }  // namespace detail
 
@@ -814,8 +820,8 @@ private:
     friend class pg_transaction;
 
     [[nodiscard]] db_driver query_driver() const;
-    [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options = {});
-    [[nodiscard]] task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options = {});
+    [[nodiscard]] task<db_rows> start_query(detail::prepared_db_statement statement, db_statement_policy policy, operation_options options = {});
+    [[nodiscard]] task<db_exec_result> start_execute(detail::prepared_db_statement statement, db_statement_policy policy, operation_options options = {});
     [[nodiscard]] task<db_rows> query_task(const db_query& query, operation_options options = {}, std::optional<db_statement_policy> policy = std::nullopt);
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count, operation_options options = {}, std::optional<db_statement_policy> policy = std::nullopt);
     template <typename driver_type>
@@ -896,10 +902,10 @@ private:
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options, bool attach_to_scope);
     template <typename result_type, bool exec_statement>
-    task<result_type> run_statement(std::string sql, std::vector<db_value> params, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::attached);
+    task<result_type> run_statement(detail::prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::attached);
     // `io_metrics` is the request's counter block, or null outside a request.
     template <typename result_type, bool exec_statement>
-    static task<result_type> statement_task(state_type& state, std::string sql, std::vector<db_value> params, db_statement_policy policy, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name, statement_context context);
+    static task<result_type> statement_task(state_type& state, detail::prepared_db_statement statement, db_statement_policy policy, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name, statement_context context);
     template <bool commit_lease>
     static task<void> finish_task(state_type& state, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop);
     static task<std::vector<db_pipeline_result>> pipeline_task(std::weak_ptr<state_type> transaction, std::vector<detail::db_pipeline_command> commands, operation_options options);
@@ -1013,11 +1019,11 @@ private:
     [[nodiscard]] db_driver query_driver() const {
         return transaction_->query_driver();
     }
-    [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params, db_statement_policy policy) const {
-        return transaction_->start_query(std::move(sql), std::move(params), policy, options_);
+    [[nodiscard]] task<db_rows> start_query(detail::prepared_db_statement statement, db_statement_policy policy) const {
+        return transaction_->start_query(std::move(statement), policy, options_);
     }
-    [[nodiscard]] task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params, db_statement_policy policy) const {
-        return transaction_->start_execute(std::move(sql), std::move(params), policy, options_);
+    [[nodiscard]] task<db_exec_result> start_execute(detail::prepared_db_statement statement, db_statement_policy policy) const {
+        return transaction_->start_execute(std::move(statement), policy, options_);
     }
     [[nodiscard]] task<db_rows> query_task(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) const {
         return transaction_->query_task(query, options_, policy.value_or(statement_policy_));
@@ -1267,8 +1273,8 @@ private:
     friend class pg_executor;
 
     [[nodiscard]] db_driver query_driver() const;
-    [[nodiscard]] task<db_rows> start_query(std::string sql, std::vector<db_value> params, db_statement_policy policy) const;
-    [[nodiscard]] task<db_exec_result> start_execute(std::string sql, std::vector<db_value> params, db_statement_policy policy) const;
+    [[nodiscard]] task<db_rows> start_query(detail::prepared_db_statement statement, db_statement_policy policy) const;
+    [[nodiscard]] task<db_exec_result> start_execute(detail::prepared_db_statement statement, db_statement_policy policy) const;
     [[nodiscard]] task<db_rows> query_task(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count_task(const db_query& query, const db_query& count) const;
 

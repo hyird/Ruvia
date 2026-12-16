@@ -35,7 +35,7 @@ namespace {
 
 void observe_batch_ddl(auto& pool, const db_pipeline_batch& batch) noexcept {
     if (std::ranges::any_of(batch.affected(), [](const auto& cmd) {
-        return is_ddl_sql(cmd.sql_);
+        return is_ddl_sql(cmd.statement_.sql_);
     })) {
         pool.increment_ddl_epoch();
     }
@@ -139,49 +139,27 @@ bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept 
     }
 }
 
-void collect_pipeline_command_writes(db_write_set& writes, const db_pipeline_command& command) {
-    if (!command.has_precomputed_write_effects_) {
-        writes.collect(command.sql_);
-        return;
-    }
-    writes.wildcard_ |= command.precomputed_wildcard_write_;
-    for (const auto& tag : command.precomputed_write_tags_) {
-        if (std::ranges::find(writes.tables_, tag) == writes.tables_.end()) {
-            writes.tables_.push_back(tag);
-        }
+namespace {
+
+void collect_batch_writes(db_write_set& writes, std::span<db_pipeline_command> commands) {
+    for (auto& cmd : commands) {
+        cmd.statement_.collect_writes(writes);
     }
 }
+
+}  // namespace
 
 void db_pipeline_batch::collect_write_tags(db_write_set& writes) const {
     if (postgresql_) {
-        const auto collect_range = [&](std::size_t begin, std::size_t end) {
-            for (const auto& cmd : commands_.subspan(begin, end - begin)) {
-                collect_pipeline_command_writes(writes, cmd);
-            }
-        };
         for (const auto& range : postgresql_->committed_) {
-            collect_range(range.begin_, range.end_);
+            collect_batch_writes(writes, commands_.subspan(range.begin_, range.end_ - range.begin_));
         }
         if (postgresql_->pending_commit_ != db_statement_commit::none) {
-            collect_range(postgresql_->pending_begin_, postgresql_->pending_commit_end_);
+            collect_batch_writes(writes, commands_.subspan(postgresql_->pending_begin_, postgresql_->pending_commit_end_ - postgresql_->pending_begin_));
         }
         return;
     }
-    for (const auto& cmd : affected()) {
-        collect_pipeline_command_writes(writes, cmd);
-    }
-}
-
-void db_transaction_statement::collect_sql(std::string_view sql) {
-    if (pending_ != nullptr) {
-        pending_->collect(sql);
-    }
-}
-
-void db_transaction_statement::collect_command(const db_pipeline_command& command) {
-    if (pending_ != nullptr) {
-        collect_pipeline_command_writes(*pending_, command);
-    }
+    collect_batch_writes(writes, affected());
 }
 
 void db_transaction_statement::discard_pending() noexcept {
@@ -195,22 +173,16 @@ void db_transaction_statement::record_boundary(bool certain) {
     if (pending_ == nullptr || pending_->empty()) {
         return;
     }
-    if (certain && committed_.empty()) {
-        committed_ = std::exchange(*pending_, {});
+    if (certain) {
+        committed_.merge_from(std::move(*pending_));
         return;
     }
+    // An ambiguous boundary must leave the pending set intact.
     committed_.wildcard_ |= pending_->wildcard_;
-    for (auto& tag : pending_->tables_) {
+    for (const auto& tag : pending_->tables_) {
         if (std::ranges::find(committed_.tables_, tag) == committed_.tables_.end()) {
-            if (certain) {
-                committed_.tables_.push_back(std::move(tag));
-            } else {
-                committed_.tables_.push_back(tag);
-            }
+            committed_.tables_.push_back(tag);
         }
-    }
-    if (certain) {
-        discard_pending();
     }
 }
 
@@ -225,14 +197,10 @@ void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_d
             discard_pending();
         }
         for (const auto& range : pg->committed_) {
-            for (const auto& cmd : batch.commands_.subspan(range.begin_, range.end_ - range.begin_)) {
-                collect_pipeline_command_writes(committed_, cmd);
-            }
+            collect_batch_writes(committed_, batch.commands_.subspan(range.begin_, range.end_ - range.begin_));
         }
         const auto collect_pending_range = [&](std::size_t begin, std::size_t end) {
-            for (const auto& cmd : batch.commands_.subspan(begin, end - begin)) {
-                collect_pipeline_command_writes(*pending_, cmd);
-            }
+            collect_batch_writes(*pending_, batch.commands_.subspan(begin, end - begin));
         };
         collect_pending_range(pg->pending_begin_, pg->pending_commit_end_);
         if (pg->pending_commit_ != db_statement_commit::none) {
@@ -242,19 +210,17 @@ void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_d
         return;
     }
     const auto affected = batch.affected();
-    for (const auto& cmd : affected.first(batch.committed_prefix_)) {
-        collect_pipeline_command_writes(*pending_, cmd);
-    }
+    collect_batch_writes(*pending_, affected.first(batch.committed_prefix_));
     if (batch.committed_prefix_ != 0) {
         record_boundary(true);
     }
     bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
     const auto remaining = affected.subspan(batch.committed_prefix_);
-    for (const auto& cmd : remaining) {
-        collect_pipeline_command_writes(*pending_, cmd);
+    for (auto& cmd : remaining) {
+        cmd.statement_.collect_writes(*pending_);
 #ifdef RUVIA_ENABLE_MARIADB
         if (driver == db_driver::mariadb) {
-            ambiguous |= failed && possible_maria_commit_on_error(cmd.sql_);
+            ambiguous |= failed && possible_maria_commit_on_error(cmd.statement_.sql_);
         }
 #else
         (void)driver;
@@ -1136,8 +1102,10 @@ private:
 
 template <typename driver_type>
 template <typename result_type, bool exec_statement>
-task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy) {
+task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, db_statement_policy policy) {
     transaction_operation operation(*this, transaction);
+    auto& sql = statement.sql_;
+    auto& params = statement.params_;
     const auto index = transaction.slot_;
     const auto& command_timeout = operation.start(options);
     std::exception_ptr failure;
@@ -1149,7 +1117,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
             }
-            transaction.collect_sql(sql);
+            statement.collect_writes(*transaction.pending_);
             if constexpr (driver_type::driver == db_driver::mariadb) {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
             }
@@ -1207,13 +1175,13 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
 }
 
 template <typename driver_type>
-task<db_rows> db_pool<driver_type>::query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy) {
-    return run_on_transaction_slot<db_rows, false>(transaction, std::move(sql), std::move(params), options, resolve_statement_policy(policy));
+task<db_rows> db_pool<driver_type>::query_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy) {
+    return run_on_transaction_slot<db_rows, false>(transaction, std::move(statement), options, resolve_statement_policy(policy));
 }
 
 template <typename driver_type>
-task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy) {
-    return run_on_transaction_slot<db_exec_result, true>(transaction, std::move(sql), std::move(params), options, resolve_statement_policy(policy));
+task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy) {
+    return run_on_transaction_slot<db_exec_result, true>(transaction, std::move(statement), options, resolve_statement_policy(policy));
 }
 
 template <typename driver_type>

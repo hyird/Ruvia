@@ -119,8 +119,6 @@ struct db_transaction_statement final {
         return pending_ != nullptr;
     }
 
-    void collect_sql(std::string_view sql);
-    void collect_command(const db_pipeline_command& command);
     void discard_pending() noexcept;
     // The driver confirmed a transaction boundary (or cannot exclude one).
     void record_boundary(bool certain = true);
@@ -139,7 +137,6 @@ private:
 };
 
 [[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept;
-void collect_pipeline_command_writes(db_write_set& writes, const db_pipeline_command& command);
 
 struct db_postgresql_batch final {
     enum class boundary : std::uint8_t {
@@ -163,14 +160,15 @@ struct db_postgresql_batch final {
 // The flush coroutine owns the commands. The driver records the prefix whose
 // effects cannot be ruled out, even if it later rejects the batch.
 struct db_pipeline_batch final {
-    std::span<const db_pipeline_command> commands_;
+    // Settlement consumes each affected statement's writes once, after I/O.
+    std::span<db_pipeline_command> commands_;
     std::size_t possibly_applied_{0};
 
     // Latest acknowledged commit, independent of how the remaining commands end.
     std::size_t committed_prefix_{0};
     bool track_cache_writes_{false};
     std::optional<db_postgresql_batch> postgresql_{};
-    [[nodiscard]] std::span<const db_pipeline_command> affected() const noexcept {
+    [[nodiscard]] std::span<db_pipeline_command> affected() const noexcept {
         return commands_.first(possibly_applied_);
     }
     void collect_write_tags(db_write_set& writes) const;
@@ -345,8 +343,8 @@ public:
     task<std::optional<db_row>> read_stream_row(std::size_t slot, db_rows_storage& row_storage, const operation_options& options);
     task<void> close_stream(std::size_t slot, const operation_options& options);
     void abort_stream(std::size_t slot) noexcept;
-    task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
-    task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
+    task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
+    task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<std::vector<db_pipeline_result>> execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options);
     task<db_transaction> begin_transaction(operation_options operation_options_value, db_transaction_options transaction_options, db_query_cache_state* cache = nullptr, db_statement_policy statement_policy = db_statement_policy::cached);
     task<void> commit_transaction(std::size_t slot, const operation_options& options);
@@ -569,7 +567,7 @@ private:
 
     class transaction_operation;
     template <typename result_type, bool exec_statement>
-    task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, std::string sql, std::vector<db_value> params, const operation_options& options, db_statement_policy policy);
+    task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, db_statement_policy policy);
     template <bool commit>
     task<void> finish_transaction(std::size_t index, const operation_options& options);
     task<void> retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure);
