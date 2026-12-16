@@ -32,6 +32,7 @@
 #include <asio/ssl/verify_mode.hpp>
 
 #include "connection_lifecycle.h"
+#include "locked_vector_ops.h"
 #include "response_coding_policy.h"
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
@@ -122,18 +123,18 @@ void append_listener_definitions(definitions& result, owned_listen_configs& inpu
     }
     auto loaded = input.load();
     for (const auto& definition : loaded) {
-        if (!definition.connection_ && !definition.request_stream_ && !std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_)) {
+        if (listener_uses_routes(definition)) {
             throw std::invalid_argument("HTTP server requires request_stream or connection dispatch");
         }
         if (external && (definition.http3_ || definition.inherited_sockets_ || std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_))) {
             throw std::invalid_argument("an externally accepted service cannot own a listener or redirect");
         }
-        ensure_new_listener_endpoints(result, std::span<const http_server_listener_definition>(&definition, 1));
+        check_listener_endpoint_conflict(result, definition);
         result.push_back(validate_run_listener(definition, validation, origin));
     }
 }
 
-bool needs_tls_preparation(const std::vector<std::shared_ptr<owned_listen_configs>>& inputs, const definitions& existing = {}) {
+bool needs_tls_preparation(std::span<const std::unique_ptr<owned_listen_configs>> inputs, const definitions& existing = {}) {
     for (const auto& input : inputs) {
         if (input->needs_tls_preparation()) {
             return true;
@@ -333,7 +334,7 @@ private:
         require_open();
         for (const auto& existing : services_) {
             if (existing.active_) {
-                ensure_new_listener_endpoints(std::span<const http_server_listener_definition>(&existing.definition_, 1), definitions_value);
+                check_listener_endpoint_conflict(existing.definition_, definitions_value);
             }
         }
     }
@@ -344,9 +345,9 @@ private:
         std::vector<service> added;
         added.reserve(definitions_value.size());
         auto next = http3_slots_;
-        for (const auto& definition : definitions_value) {
-            const auto slot = definition.http3_ ? std::optional<std::size_t>(next++) : std::nullopt;
-            added.push_back({definition.clone(), external, true, slot});
+        const auto assigned_http3 = assign_http3_slots(definitions_value, next);
+        for (std::size_t index = 0; index != definitions_value.size(); ++index) {
+            added.push_back({definitions_value[index].clone(), external, true, assigned_http3[index]});
         }
         for (auto& entry : added) {
             services_.push_back(std::move(entry));
@@ -369,52 +370,14 @@ private:
         }, "HTTP server acceptor is stopping");
     }
 #endif
-#if defined(_WIN32)
-    static task<void> prepare_range(std::shared_ptr<http_server_state> self, std::size_t first, sessions prepared) {
-        for (std::size_t offset = 0; offset != prepared.size(); ++offset) {
-            self->require_open();
-            const auto index = first + offset;
-            auto& configured = self->services_[index];
-            if (!configured.active_) {
-                continue;
-            }
+    void prepare_local_service(std::size_t index, prepared_http_server_session session) {
+        auto& configured = services_[index];
 #if defined(RUVIA_ENABLE_HTTP3)
-            self->connections_.prepare_listener(index, configured.http3_slot_, configured.definition_, configured.external_, std::move(prepared[offset]), self->directory_.get());
+        connections_.prepare_listener(index, configured.http3_slot_, configured.definition_, configured.external_, std::move(session), directory_.get());
 #else
-            self->connections_.prepare_listener(index, configured.http3_slot_, configured.definition_, configured.external_, std::move(prepared[offset]));
+        connections_.prepare_listener(index, configured.http3_slot_, configured.definition_, configured.external_, std::move(session));
 #endif
-            if (!configured.external_ && self->worker_index_ == 0) {
-                co_await on_acceptor(self, [self, index] {
-                    auto& entry = self->services_[index];
-#if defined(RUVIA_ENABLE_HTTP3)
-                    self->acceptor_->prepare_listener(index, entry.http3_slot_, entry.definition_, self->directory_.get());
-#else
-                    self->acceptor_->prepare_listener(index, entry.http3_slot_, entry.definition_);
-#endif
-                });
-            }
-            configured.definition_.inherited_sockets_.reset();
-        }
-        co_return;
     }
-#else
-    static void prepare_range(http_server_state& self, std::size_t first, sessions prepared) {
-        for (std::size_t offset = 0; offset != prepared.size(); ++offset) {
-            self.require_open();
-            const auto index = first + offset;
-            auto& configured = self.services_[index];
-            if (!configured.active_) {
-                continue;
-            }
-#if defined(RUVIA_ENABLE_HTTP3)
-            self.connections_.prepare_listener(index, configured.http3_slot_, configured.definition_, configured.external_, std::move(prepared[offset]), self.directory_.get());
-#else
-            self.connections_.prepare_listener(index, configured.http3_slot_, configured.definition_, configured.external_, std::move(prepared[offset]));
-#endif
-            configured.definition_.inherited_sockets_.reset();
-        }
-    }
-#endif
     static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, sessions prepared) {
         self->require_current();
         (void)self->mark_worker_touched();
@@ -428,11 +391,26 @@ private:
         std::exception_ptr failure;
         try {
             self->connections_.prepare();
+            for (std::size_t index = 0; index != prepared.size(); ++index) {
+                self->require_open();
+                if (!self->services_[index].active_) {
+                    continue;
+                }
+                self->prepare_local_service(index, std::move(prepared[index]));
 #if defined(_WIN32)
-            co_await prepare_range(self, 0, std::move(prepared));
+                if (!self->services_[index].external_ && self->worker_index_ == 0) {
+                    co_await on_acceptor(self, [self, index] {
+                        auto& entry = self->services_[index];
+#if defined(RUVIA_ENABLE_HTTP3)
+                        self->acceptor_->prepare_listener(index, entry.http3_slot_, entry.definition_, self->directory_.get());
 #else
-            prepare_range(*self, 0, std::move(prepared));
+                        self->acceptor_->prepare_listener(index, entry.http3_slot_, entry.definition_);
 #endif
+                    });
+                }
+#endif
+                self->services_[index].definition_.inherited_sockets_.reset();
+            }
             co_await self->capabilities_.start();
             self->require_open();
         } catch (...) {
@@ -469,34 +447,26 @@ private:
         }
     }
     void subscribe_closed(runtime_control_completion::receipt receipt) {
-        for (;;) {
-            std::vector<runtime_control_completion::receipt> grown;
-            std::size_t needed_capacity = 0;
-            {
-                std::lock_guard lock(closed_mutex_);
-                if (closed_) {
-                    break;
-                }
-                if (closed_waiters_.size() < closed_waiters_.capacity()) {
-                    closed_waiters_.push_back(std::move(receipt));
-                    return;
-                }
-                needed_capacity = (std::max)(closed_waiters_.capacity() * 2U, std::size_t{4});
+        bool already_closed = false;
+        with_locked_vector_capacity(
+            closed_mutex_, closed_waiters_,
+            [&]() -> std::size_t {
+            if (closed_) {
+                already_closed = true;
+                return 0;
             }
-            grown.reserve(needed_capacity);
-            std::vector<runtime_control_completion::receipt> retired;
-            {
-                std::lock_guard lock(closed_mutex_);
-                if (!closed_ && closed_waiters_.capacity() < grown.capacity()) {
-                    for (auto& existing : closed_waiters_) {
-                        grown.push_back(std::move(existing));
-                    }
-                    retired.swap(closed_waiters_);
-                    closed_waiters_.swap(grown);
-                }
+            if (closed_waiters_.size() < closed_waiters_.capacity()) {
+                closed_waiters_.push_back(std::move(receipt));
+                return 0;
             }
+            return locked_vector_growth_capacity(closed_waiters_.capacity());
+        },
+            [this]() noexcept {
+            return !closed_;
+        });
+        if (already_closed) {
+            receipt.complete();
         }
-        receipt.complete();
     }
     void begin_close(std::shared_ptr<http_server_group_state> group) noexcept;
     task<void> cleanup(http_server_group_state& group);
@@ -624,123 +594,38 @@ public:
         }
     }
     void stage(listen_config_source source, listener_stage operation) {
-        std::vector<native_socket> unowned_sockets;
-        unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
-        bool open = true;
-        bool started = false;
-        bool repeated = false;
-        {
-            std::lock_guard lock(config_mutex_);
-            const auto owns_socket = [this](native_socket socket) noexcept {
-                return owns_staged_listener_socket(socket);
-            };
-            open = is_open();
-            started = startup_requested_;
-            repeated = owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
-        }
-        if (!open) {
-            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
-            require_open();
-        }
-        if (started) {
-            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
-            throw std::logic_error(operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup");
-        }
-        if (repeated) {
-            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
-            throw std::invalid_argument("a listener socket was handed over twice");
-        }
-
-        auto prepared = std::make_shared<owned_listen_configs>();
-        prepared->acquire_unowned(source);
-        if (prepared->configs_.empty()) {
-            throw std::invalid_argument("listen config list must not be empty");
-        }
-
-        std::vector<std::shared_ptr<owned_listen_configs>> retired;
-        if (operation == listener_stage::replace) {
-            retired.reserve(1U);
-        }
-        for (;;) {
-            std::size_t needed_staged = 0;
-            bool committed = false;
-            {
-                std::lock_guard lock(config_mutex_);
-                const auto owns_socket = [this](native_socket socket) noexcept {
-                    return owns_staged_listener_socket(socket);
-                };
-                if (!is_open()) {
-                    prepared->disown_matching_sockets(owns_socket);
-                    require_open();
-                }
-                if (startup_requested_) {
-                    prepared->disown_matching_sockets(owns_socket);
-                    throw std::logic_error(operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup");
-                }
-                if (prepared->has_matching_socket(owns_socket)) {
-                    prepared->disown_matching_sockets(owns_socket);
-                    throw std::invalid_argument("a listener socket was handed over twice");
-                }
-                if (operation == listener_stage::append) {
-                    for (const auto& existing : staged_) {
-                        ensure_distinct_listen_endpoints(*existing, *prepared);
-                    }
-                    if (staged_.size() == staged_.capacity()) {
-                        needed_staged = (std::max)(staged_.capacity() * 2U, std::size_t{4});
-                    } else {
-                        staged_.push_back(std::move(prepared));
-                        committed = true;
-                    }
-                } else {
-                    retired.push_back(std::move(prepared));
-                    retired.swap(staged_);
-                    committed = true;
-                }
+        const auto owns_socket = [this](native_socket socket) noexcept {
+            return owns_staged_listener_socket(socket);
+        };
+        const auto check_stageable = [this, operation]() noexcept -> const char* {
+            if (const char* reason = closed_reason()) {
+                return reason;
             }
-            if (committed) {
-                return;
+            if (startup_requested_) {
+                return operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup";
             }
-            std::vector<std::shared_ptr<owned_listen_configs>> grown_staged;
-            grown_staged.reserve(needed_staged);
-            std::vector<std::shared_ptr<owned_listen_configs>> retired_growth;
-            {
-                std::lock_guard lock(config_mutex_);
-                require_open();
-                if (startup_requested_) {
-                    throw std::logic_error("listen() is only available before HTTP server group startup");
-                }
-                if (staged_.capacity() < grown_staged.capacity()) {
-                    for (auto& existing : staged_) {
-                        grown_staged.push_back(std::move(existing));
-                    }
-                    retired_growth.swap(staged_);
-                    staged_.swap(grown_staged);
-                }
-            }
-        }
+            return nullptr;
+        };
+        stage_listeners(
+            listener_staging_target{
+                .mutex_ = config_mutex_,
+                .staged_ = staged_,
+                .loaded_ = nullptr,
+                .owns_socket_ = owns_socket,
+                .check_stageable_ = check_stageable,
+                .resolve_application_dispatch_ = false,
+            },
+            source, operation);
     }
     [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source) {
-        std::vector<native_socket> unowned_sockets;
-        unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
-        bool repeated = false;
-        {
-            std::lock_guard lock(config_mutex_);
-            const auto owns_socket = [this](native_socket socket) noexcept {
-                return owns_staged_listener_socket(socket);
-            };
-            repeated = owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
-        }
-        if (repeated) {
-            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
-            throw std::invalid_argument("a listener socket was handed over twice");
-        }
-        owned_listen_configs input;
-        input.acquire_unowned(source);
-        return input;
+        const auto owns_socket = [this](native_socket socket) noexcept {
+            return owns_staged_listener_socket(socket);
+        };
+        return detail::own_listener_configs(config_mutex_, source, owns_socket);
     }
     void clear_staged() {
         require_open();
-        std::vector<std::shared_ptr<owned_listen_configs>> retired;
+        std::vector<std::unique_ptr<owned_listen_configs>> retired;
         bool rejected_started = false;
         {
             std::lock_guard lock(config_mutex_);
@@ -885,10 +770,6 @@ private:
         return {};
     }
 
-    [[nodiscard]] std::size_t stats_worker_count(empty_pin) const noexcept {
-        return workers_.size();
-    }
-
     [[nodiscard]] http_server_stats worker_stats(empty_pin, std::size_t worker_index) const {
         return workers_[worker_index]->stats();
     }
@@ -939,7 +820,7 @@ private:
         require_open();
         for (const auto& existing : group_listeners_) {
             if (existing.active_) {
-                ensure_new_listener_endpoints(std::span<const http_server_listener_definition>(&existing.definition_, 1), definitions_value);
+                check_listener_endpoint_conflict(existing.definition_, definitions_value);
             }
         }
     }
@@ -1051,11 +932,8 @@ private:
         listener_addition_slots slots;
         slots.first_slot_ = listener_slots_;
         slots.external_ = external;
-        slots.http3_slots_.reserve(candidate.definitions_.size());
         auto next_http3 = http3_slot_count_;
-        for (const auto& definition : candidate.definitions_) {
-            slots.http3_slots_.push_back(definition.http3_ ? std::optional<std::size_t>(next_http3++) : std::nullopt);
-        }
+        slots.http3_slots_ = assign_http3_slots(candidate.definitions_, next_http3);
         // Reserve IDs only. Install each worker's entries in its prepare round
         // so the shared discard round also covers partial worker installation.
         if (!caller.accepting()) {
@@ -1201,26 +1079,35 @@ private:
         }, "HTTP server group worker has retired");
     }
     static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller, std::size_t first) {
-        runtime_control_completion completion(caller);
-        std::vector<move_only_function<void()>> commands;
-        commands.reserve(self->workers_.size());
-        for (const auto& worker : self->workers_) {
-            commands.emplace_back(completion.make_command([worker, first](const auto& receipt) noexcept {
-                if (!worker->closing_.load(std::memory_order_acquire)) {
-                    for (auto index = first; index != worker->services_.size(); ++index) {
-                        if (worker->services_[index].active_) {
-                            worker->connections_.open_listener(index);
-                            worker->services_[index].published_ = true;
-                        }
+        co_await run_worker_control_round(
+            caller, self->workers_.size(),
+            [self, first](std::size_t worker_index) noexcept {
+            auto& worker = *self->workers_[worker_index];
+            if (!worker.closing_.load(std::memory_order_acquire)) {
+                for (auto index = first; index != worker.services_.size(); ++index) {
+                    if (worker.services_[index].active_) {
+                        worker.connections_.open_listener(index);
+                        worker.services_[index].published_ = true;
                     }
-                    worker->started_ = true;
                 }
-                receipt.complete();
-            }));
-        }
+                worker.started_ = true;
+            }
+        },
+            [self](std::size_t worker_index, move_only_function<void()> command) {
+            return self->post_worker_control({}, worker_index, std::move(command));
+        },
+            "HTTP server group worker has retired",
+            [self] {
+            self->require_open();
+        });
+        self->require_open();
 #if defined(_WIN32)
-        runtime_control_completion accepting_completion(caller);
-        move_only_function<void()> accepting(accepting_completion.make_command([self, first](const auto& receipt) noexcept {
+        co_await run_posted_control(
+            caller,
+            [self](move_only_function<void()> command) {
+            return self->acceptor_->post_control(std::move(command));
+        },
+            [self, first](const auto& receipt) noexcept {
             const auto& services = self->workers_.front()->services_;
             for (auto index = first; index != services.size(); ++index) {
                 if (services[index].active_ && !services[index].external_) {
@@ -1228,43 +1115,15 @@ private:
                 }
             }
             receipt.complete();
-        }));
+        },
+            "HTTP server acceptor is stopping");
+        self->require_open();
 #endif
-        self->require_open();
-        bool posted = true;
-        std::exception_ptr failure;
-        try {
-            for (std::size_t index = 0; index != commands.size() && posted; ++index) {
-                posted = self->workers_[index]->mark_worker_touched() && self->workers_[index]->loop_.defer_cleanup(std::move(commands[index]));
-            }
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        commands.clear();
-        co_await completion.wait();
-        (void)completion.failure();
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        if (!posted) {
-            throw std::logic_error("HTTP server group worker has retired");
-        }
-        self->require_open();
-#if defined(_WIN32)
-        posted = self->acceptor_->post_control(std::move(accepting));
-        accepting = nullptr;
-        co_await accepting_completion.wait();
-        (void)accepting_completion.failure();
-        if (!posted) {
-            throw std::logic_error("HTTP server acceptor is stopping");
-        }
-#endif
-        self->require_open();
     }
     static task<void> start_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller) {
         auto lease = co_await self->gate_.acquire(caller);
         self->require_open();
-        std::vector<std::shared_ptr<owned_listen_configs>> inputs;
+        std::vector<std::unique_ptr<owned_listen_configs>> inputs;
         std::optional<std::vector<http_client_ip_extractor>> trusted_proxies;
         {
             std::lock_guard lock(self->config_mutex_);
@@ -1292,7 +1151,7 @@ private:
                 for (const auto& input : inputs) {
                     append_listener_definitions(loaded, *input, false, validation, origin);
                 }
-                ensure_new_listener_endpoints(existing->definitions_, loaded);
+                check_listener_endpoint_conflict(existing->definitions_, loaded);
                 for (auto& definition : loaded) {
                     existing->definitions_.push_back(std::move(definition));
                 }
@@ -1318,10 +1177,8 @@ private:
                 });
             }
             self->group_listeners_.reserve(existing->definitions_.size());
+            self->http3_slot_count_ += count_http3_slots(std::span<const http_server_listener_definition>(existing->definitions_).subspan(first));
             for (auto index = first; index != existing->definitions_.size(); ++index) {
-                if (existing->definitions_[index].http3_.has_value()) {
-                    ++self->http3_slot_count_;
-                }
                 auto stored = existing->definitions_[index].clone();
                 stored.inherited_sockets_.reset();
                 self->group_listeners_.push_back({std::move(stored), index, false, true});
@@ -1451,7 +1308,7 @@ private:
             directory_->close_unclaimed_listener_sockets(index);
         }
 #endif
-        std::vector<std::shared_ptr<owned_listen_configs>> staged;
+        std::vector<std::unique_ptr<owned_listen_configs>> staged;
         std::optional<std::vector<http_client_ip_extractor>> staged_proxies;
         {
             std::lock_guard lock(config_mutex_);
@@ -1488,25 +1345,20 @@ private:
         }
         return failure;
     }
-    [[nodiscard]] bool is_open() const noexcept {
+    [[nodiscard]] const char* closed_reason() const noexcept {
         if (closing_.load(std::memory_order_acquire)) {
-            return false;
+            return "HTTP server group is closing";
         }
         for (const auto& worker : workers_) {
             if (!worker->loop_.valid() || !worker->loop_.worker().accepting()) {
-                return false;
+                return "HTTP server group worker is stopping";
             }
         }
-        return true;
+        return nullptr;
     }
     void require_open() const {
-        if (closing_.load(std::memory_order_acquire)) {
-            throw std::logic_error("HTTP server group is closing");
-        }
-        for (const auto& worker : workers_) {
-            if (!worker->loop_.valid() || !worker->loop_.worker().accepting()) {
-                throw std::logic_error("HTTP server group worker is stopping");
-            }
+        if (const char* reason = closed_reason()) {
+            throw std::logic_error(reason);
         }
     }
     void require_running() const {
@@ -1526,7 +1378,7 @@ private:
 #endif
     runtime_control_gate gate_;
     std::mutex config_mutex_;
-    std::vector<std::shared_ptr<owned_listen_configs>> staged_;
+    std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
     bool startup_requested_{};
     std::atomic<bool> closing_{};

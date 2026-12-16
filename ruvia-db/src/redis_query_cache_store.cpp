@@ -14,7 +14,7 @@
 #include "db_query_cache.h"
 #include "db_query_cache_internal.h"
 #include "redis_codec.h"
-#include "redis_pool.h"
+#include "redis_registry.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/operation_options.h"

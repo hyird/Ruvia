@@ -7,16 +7,20 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
     list(APPEND ruvia_db_sources
         src/db_client.cpp
         src/db_executor.cpp
+        src/db_expr.cpp
         src/db_migration.cpp
         src/db_pool.cpp
         src/db_query.cpp
         src/db_query_cache.cpp
         src/db_query_cache_codec.cpp
         src/db_query_compiler.cpp
+        src/db_query_graph.cpp
+        src/db_query_writer.cpp
         src/db_repository.cpp
         src/db_result.cpp
         src/db_schema.cpp
         src/db_slot_socket.cpp
+        src/db_sql_dialect.cpp
         src/db_sql_tag_scanner.cpp
         src/db_transaction.cpp
         src/worker_capabilities_db.cpp
@@ -30,6 +34,7 @@ endif()
 if(RUVIA_ENABLE_MARIADB)
     list(APPEND ruvia_db_sources
         src/mariadb_driver.cpp
+        src/mariadb_pipeline.cpp
         src/mariadb_prepared.cpp
     )
 endif()
@@ -37,18 +42,22 @@ if(RUVIA_ENABLE_POSTGRESQL)
     list(APPEND ruvia_db_sources
         src/db_pg.cpp
         src/db_schema_pg.cpp
+        src/postgresql_codec.cpp
         src/postgresql_driver.cpp
+        src/postgresql_pipeline.cpp
     )
 endif()
 if(RUVIA_ENABLE_REDIS)
     list(APPEND ruvia_db_sources
         src/redis_client.cpp
         src/redis_codec.cpp
+        src/redis_connection.cpp
         src/redis_executor.cpp
         src/redis_orm.cpp
         src/redis_pool.cpp
         src/redis_session.cpp
         src/redis_subscription.cpp
+        src/redis_transaction.cpp
         src/worker_capabilities_redis.cpp
     )
 endif()
@@ -66,12 +75,16 @@ set(_ruvia_db_no_pch_sources
 )
 if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
     list(APPEND _ruvia_db_no_pch_sources
+        src/db_expr.cpp
         src/db_query.cpp
         src/db_query_cache_codec.cpp
         src/db_query_compiler.cpp
+        src/db_query_graph.cpp
+        src/db_query_writer.cpp
         src/db_repository.cpp
         src/db_result.cpp
         src/db_schema.cpp
+        src/db_sql_dialect.cpp
         src/db_sql_tag_scanner.cpp
     )
 endif()
@@ -79,6 +92,7 @@ if(RUVIA_ENABLE_POSTGRESQL)
     list(APPEND _ruvia_db_no_pch_sources
         src/db_pg.cpp
         src/db_schema_pg.cpp
+        src/postgresql_codec.cpp
     )
 endif()
 if(RUVIA_ENABLE_REDIS)

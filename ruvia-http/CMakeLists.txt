@@ -38,6 +38,7 @@ set(ruvia_http_sources
     src/http_request.cpp
     src/http_request_target.cpp
     src/http_response.cpp
+    src/http_response_head_buffer.cpp
     src/http_response_headers.cpp
     src/http_response_headers_stage.cpp
     src/http_response_stream.cpp
@@ -74,6 +75,7 @@ if(RUVIA_ENABLE_HTTP3)
         src/http3_fingerprint.cpp
         src/http3_inbound.cpp
         src/http3_quic_connection.cpp
+        src/http3_raw_header_inspector.cpp
         src/http3_submit.cpp
     )
 endif()

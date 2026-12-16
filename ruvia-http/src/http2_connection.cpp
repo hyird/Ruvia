@@ -235,18 +235,31 @@ http2_engine::http2_engine(http_connection_role role, const http2_engine_options
     },
     role_(role),
     request_target_policy_(options.request_target_policy_),
-    inbound_preface_remaining_(role == http_connection_role::server ? http2_client_preface.size() : 0) {
-    enable_push_ = options.enable_push_;
-    receive_origin_advertisements_ = options.receive_origin_advertisements_;
-    receive_frame_metadata_ = options.receive_frame_metadata_;
-    frame_observer_ = options.frame_observer_;
-    header_observer_ = options.header_observer_;
-    observer_context_ = options.observer_context_;
-    max_non_progress_frames_ = options.max_non_progress_frames_;
+    enable_push_(options.enable_push_),
+    receive_origin_advertisements_(options.receive_origin_advertisements_),
+    receive_frame_metadata_(options.receive_frame_metadata_),
+    inbound_preface_remaining_(role == http_connection_role::server ? http2_client_preface.size() : 0),
+    wire_observer_(options.frame_observer_, options.header_observer_, options.observer_context_),
+    abuse_budgets_(options.max_non_progress_frames_),
+    credit_target_(http_received_data_target::create(return_credit, this)) {
     create_session();
 }
 
-http2_engine::~http2_engine() = default;
+http2_engine::~http2_engine() {
+    // Escaped DATA credits must detach before engine state is destroyed.
+    credit_target_.reset();
+}
+
+void http2_engine::return_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept {
+    auto& engine = *static_cast<http2_engine*>(context);
+    // Only native stream IDs can issue credit, but a merge can exceed
+    // the width of a single window update.
+    while (bytes != 0) {
+        const auto chunk = static_cast<std::uint32_t>(bytes < UINT32_MAX ? bytes : UINT32_MAX);
+        engine.return_received_data(static_cast<std::uint32_t>(stream_id), chunk);
+        bytes -= chunk;
+    }
+}
 
 void http2_engine::create_session() {
     struct callbacks_deleter final {
@@ -294,8 +307,8 @@ void http2_engine::create_session() {
     // Keep connection-local compression bounded even if the peer permits more.
     nghttp2_option_set_max_deflate_dynamic_table_size(option.get(), 4096);
     nghttp2_option_set_max_settings(option.get(), http2_received_settings::max_frame_entries);
-    nghttp2_option_set_max_continuations(option.get(), max_continuation_frames);
-    nghttp2_option_set_max_outbound_ack(option.get(), max_undrained_control_frames);
+    nghttp2_option_set_max_continuations(option.get(), http2_abuse_budgets::max_continuation_frames);
+    nghttp2_option_set_max_outbound_ack(option.get(), http2_abuse_budgets::max_undrained_control_frames);
     // The core has no clock: nghttp2's time-based limiters stay out of reach and
     // the deterministic budgets in this class bound abuse instead.
     constexpr auto unlimited = (std::numeric_limits<std::uint64_t>::max)();
@@ -435,14 +448,15 @@ void http2_engine::begin_connection() {
 http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
     const auto result_value = output_.drain_batch(max_bytes, into, observer, observer_context);
     if (result_value.status_ == http2_output_batch_status::drained && !output_.wants_write()) {
-        undrained_control_frames_ = 0;
+        abuse_budgets_.reset_undrained_control_frames();
     }
     return result_value;
 }
 
 // --- event queue --------------------------------------------------------------
 
-std::optional<http2_event> http2_engine::next_event(http_received_data_target& credit_target) & {
+std::optional<http2_event> http2_engine::next_event() & {
+    auto& credit_target = *credit_target_;
     auto event = events_.next([&credit_target]<typename record_type>(record_type&& record) {
         if constexpr (std::is_same_v<record_type, http2_data_record>) {
             return http2_event(http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, byte_view{record.bytes_, record.size_}, false, credit_target));
@@ -527,15 +541,9 @@ int http2_engine::receive_input(std::string_view input) {
             // Without frame observation, offer the header and payload together.
             // Otherwise let nghttp2 first decide whether to expose the frame,
             // then observe its payload before passing the final fragment on.
-            if (frame_observer_ == nullptr || header_bytes == 0) {
+            if (!wire_observer_.observes_frames() || header_bytes == 0) {
                 payload_bytes = (std::min)(input.size() - header_bytes, inbound_payload_remaining_);
-                if (observe_inbound_payload_) {
-                    observe_frame_payload(input.substr(0, payload_bytes));
-                    if (payload_bytes == inbound_payload_remaining_) {
-                        frame_observer_(observer_context_, observed_frame_);
-                        observe_inbound_payload_ = false;
-                    }
-                }
+                wire_observer_.on_frame_payload_chunk(input.substr(0, payload_bytes), payload_bytes == inbound_payload_remaining_);
             }
         }
 
@@ -589,76 +597,110 @@ bool http2_engine::account_inbound_header_fragment(const http2_frame_header& hea
     return true;
 }
 
-void http2_engine::observe_frame_payload(std::string_view input) noexcept {
-    const auto type = observed_frame_.type_;
+void http2_wire_observer::on_begin_frame(const nghttp2_frame_hd& header) noexcept {
+    if (frame_observer_ == nullptr && header_observer_ == nullptr) {
+        return;
+    }
+    frame_ = {};
+    frame_.observation_sequence_ = next_sequence_++;
+    frame_.payload_length_ = static_cast<std::uint32_t>(header.length);
+    frame_.stream_id_ = static_cast<std::uint32_t>(header.stream_id);
+    frame_.type_ = static_cast<http2_frame_type>(header.type);
+    frame_.flags_ = header.flags;
+    if (frame_observer_ != nullptr) {
+        payload_offset_ = 0;
+        scalar_size_ = 0;
+        headers_padding_ = header.type == NGHTTP2_HEADERS && (header.flags & NGHTTP2_FLAG_PADDED) != 0;
+        if (header.type == NGHTTP2_SETTINGS) {
+            frame_.settings_complete_ = header.length % 6 == 0 && header.length / 6 <= frame_.settings_.size();
+        }
+        observe_inbound_payload_ = header.length != 0;
+        if (!observe_inbound_payload_) {
+            frame_observer_(context_, frame_);
+        }
+    }
+}
+
+void http2_wire_observer::on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept {
+    if (!observe_inbound_payload_) {
+        return;
+    }
+    observe_frame_payload(chunk);
+    if (complete) {
+        frame_observer_(context_, frame_);
+        observe_inbound_payload_ = false;
+    }
+}
+
+void http2_wire_observer::observe_frame_payload(std::string_view input) noexcept {
+    const auto type = frame_.type_;
     const bool settings = type == http2_frame_type::settings;
     const bool window = type == http2_frame_type::window_update;
-    const bool priority = type == http2_frame_type::priority || (type == http2_frame_type::headers && (observed_frame_.flags_ & NGHTTP2_FLAG_PRIORITY) != 0);
+    const bool priority = type == http2_frame_type::priority || (type == http2_frame_type::headers && (frame_.flags_ & NGHTTP2_FLAG_PRIORITY) != 0);
     if (!settings && !window && !priority) {
         return;
     }
     const auto scalar_bytes = settings ? std::size_t{6} : (window ? std::size_t{4} : std::size_t{5});
     for (const unsigned char byte : input) {
-        const auto offset = observed_payload_offset_++;
-        if (observed_headers_padding_ && offset == 0) {
+        const auto offset = payload_offset_++;
+        if (headers_padding_ && offset == 0) {
             continue;
         }
-        if (!settings && observed_scalar_size_ == scalar_bytes) {
+        if (!settings && scalar_size_ == scalar_bytes) {
             break;
         }
-        observed_scalar_[observed_scalar_size_++] = byte;
-        if (observed_scalar_size_ != scalar_bytes) {
+        scalar_[scalar_size_++] = byte;
+        if (scalar_size_ != scalar_bytes) {
             continue;
         }
         const auto read_u32 = [this](std::size_t start) noexcept {
-            return (std::uint32_t{observed_scalar_[start]} << 24) | (std::uint32_t{observed_scalar_[start + 1]} << 16) | (std::uint32_t{observed_scalar_[start + 2]} << 8) | std::uint32_t{observed_scalar_[start + 3]};
+            return (std::uint32_t{scalar_[start]} << 24) | (std::uint32_t{scalar_[start + 1]} << 16) | (std::uint32_t{scalar_[start + 2]} << 8) | std::uint32_t{scalar_[start + 3]};
         };
         if (settings) {
-            if (observed_frame_.settings_count_ < observed_frame_.settings_.size()) {
-                observed_frame_.settings_[observed_frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{observed_scalar_[0]} << 8) | observed_scalar_[1]), read_u32(2)};
+            if (frame_.settings_count_ < frame_.settings_.size()) {
+                frame_.settings_[frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{scalar_[0]} << 8) | scalar_[1]), read_u32(2)};
             }
-            observed_scalar_size_ = 0;
+            scalar_size_ = 0;
         } else if (window) {
-            observed_frame_.window_increment_ = read_u32(0) & 0x7fffffffU;
+            frame_.window_increment_ = read_u32(0) & 0x7fffffffU;
         } else {
             const auto dependency = read_u32(0);
-            observed_frame_.priority_ = http2_received_priority{.stream_id_ = observed_frame_.stream_id_, .stream_dependency_ = dependency & 0x7fffffffU, .weight_ = static_cast<std::uint16_t>(observed_scalar_[4] + 1), .exclusive_ = (dependency & 0x80000000U) != 0};
+            frame_.priority_ = http2_received_priority{.stream_id_ = frame_.stream_id_, .stream_dependency_ = dependency & 0x7fffffffU, .weight_ = static_cast<std::uint16_t>(scalar_[4] + 1), .exclusive_ = (dependency & 0x80000000U) != 0};
         }
     }
 }
 
-void http2_engine::observe_header(http2_header_observation_phase phase, std::string_view name, std::string_view value) noexcept {
+void http2_wire_observer::on_begin_headers(std::uint32_t stream_id) noexcept {
     if (header_observer_ == nullptr) {
         return;
     }
-    const http2_header_metadata metadata{.first_frame_observation_sequence_ = observed_header_sequence_, .frame_observation_sequence_ = observed_frame_.observation_sequence_, .stream_id_ = observed_header_stream_, .field_index_ = observed_field_index_, .phase_ = phase, .name_ = name, .value_ = value};
-    header_observer_(observer_context_, metadata);
+    header_sequence_ = frame_.observation_sequence_;
+    header_stream_ = stream_id;
+    field_index_ = 0;
+    emit_header(http2_header_observation_phase::begin);
+}
+
+void http2_wire_observer::on_header(std::string_view name, std::string_view value) noexcept {
+    emit_header(http2_header_observation_phase::field, name, value);
+}
+
+void http2_wire_observer::on_end_headers() noexcept {
+    emit_header(http2_header_observation_phase::end);
+}
+
+void http2_wire_observer::emit_header(http2_header_observation_phase phase, std::string_view name, std::string_view value) noexcept {
+    if (header_observer_ == nullptr) {
+        return;
+    }
+    const http2_header_metadata metadata{.first_frame_observation_sequence_ = header_sequence_, .frame_observation_sequence_ = frame_.observation_sequence_, .stream_id_ = header_stream_, .field_index_ = field_index_, .phase_ = phase, .name_ = name, .value_ = value};
+    header_observer_(context_, metadata);
     if (phase == http2_header_observation_phase::field) {
-        ++observed_field_index_;
+        ++field_index_;
     }
 }
 
 int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
-    if (frame_observer_ != nullptr || header_observer_ != nullptr) {
-        observed_frame_ = {};
-        observed_frame_.observation_sequence_ = observed_next_sequence_++;
-        observed_frame_.payload_length_ = static_cast<std::uint32_t>(header.length);
-        observed_frame_.stream_id_ = static_cast<std::uint32_t>(header.stream_id);
-        observed_frame_.type_ = static_cast<http2_frame_type>(header.type);
-        observed_frame_.flags_ = header.flags;
-        if (frame_observer_ != nullptr) {
-            observed_payload_offset_ = 0;
-            observed_scalar_size_ = 0;
-            observed_headers_padding_ = header.type == NGHTTP2_HEADERS && (header.flags & NGHTTP2_FLAG_PADDED) != 0;
-            if (header.type == NGHTTP2_SETTINGS) {
-                observed_frame_.settings_complete_ = header.length % 6 == 0 && header.length / 6 <= observed_frame_.settings_.size();
-            }
-            observe_inbound_payload_ = header.length != 0;
-            if (!observe_inbound_payload_) {
-                frame_observer_(observer_context_, observed_frame_);
-            }
-        }
-    }
+    wire_observer_.on_begin_frame(header);
     if (non_progress_frame_header(header, peer_settings_.has_value())) {
         charge_non_progress_frame();
     }
@@ -699,7 +741,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
                 }
                 break;
             }
-            refund_non_progress_frames(content_bytes);
+            abuse_budgets_.refund_non_progress_frames(content_bytes);
             if (end_stream) {
                 ++received_stream_progress_;
                 if (auto* stream = streams_.find(frame.hd.stream_id); stream != nullptr && !stream->is_aborted()) {
@@ -792,16 +834,9 @@ void http2_engine::on_ping_frame(const nghttp2_frame& frame) {
 }
 
 void http2_engine::charge_non_progress_frame() {
-    if (non_progress_frames_ >= max_non_progress_frames_) {
+    if (!abuse_budgets_.charge_non_progress_frame()) {
         fail_connection(http2_error_code::enhance_your_calm);
-        return;
     }
-    ++non_progress_frames_;
-}
-
-void http2_engine::refund_non_progress_frames(std::size_t data_bytes) noexcept {
-    const auto refund = std::size_t{non_progress_frame_refund} + data_bytes / non_progress_refund_data_bytes;
-    non_progress_frames_ = refund >= non_progress_frames_ ? 0 : non_progress_frames_ - static_cast<std::uint32_t>(refund);
 }
 
 void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
@@ -843,7 +878,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // sender opens no further streams (RFC 9113 §6.8), so our directional GOAWAY
     // follows at once without a round trip.
     if (local_connection_state_.open() != nullptr) {
-        begin_final_drain();
+        begin_final_drain(false);
     } else {
         finish_drain_round_trip();
     }
@@ -956,7 +991,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     }
     // Rapid reset (CVE-2023-44487): track bounded reset debt clamped at zero
     // so normal completed responses cannot bank unbounded burst reset credits.
-    if (++unprocessed_reset_debt_ > max_unprocessed_stream_resets) {
+    if (!abuse_budgets_.charge_peer_reset()) {
         fail_connection(http2_error_code::enhance_your_calm);
     }
 }
@@ -985,11 +1020,10 @@ int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_c
 int http2_engine::before_frame_send(const nghttp2_frame& frame) {
     const bool ack = (frame.hd.flags & NGHTTP2_FLAG_ACK) != 0;
     if ((frame.hd.type == NGHTTP2_PING || frame.hd.type == NGHTTP2_SETTINGS) && ack) {
-        if (undrained_control_frames_ >= max_undrained_control_frames) {
+        if (!abuse_budgets_.charge_outbound_control_ack()) {
             fail_connection(http2_error_code::enhance_your_calm);
             return NGHTTP2_ERR_CANCEL;
         }
-        ++undrained_control_frames_;
         return 0;
     }
     if (frame.hd.type != NGHTTP2_RST_STREAM) {
@@ -1001,18 +1035,16 @@ int http2_engine::before_frame_send(const nghttp2_frame& frame) {
         return 0;
     }
     // Every other RST_STREAM answers a peer frame.
-    if (peer_error_resets_ >= max_peer_error_resets || undrained_control_frames_ >= max_undrained_control_frames) {
+    if (!abuse_budgets_.charge_peer_error_reset()) {
         fail_connection(http2_error_code::enhance_your_calm);
         return NGHTTP2_ERR_CANCEL;
     }
-    ++peer_error_resets_;
-    ++undrained_control_frames_;
     return 0;
 }
 
 int http2_engine::on_frame_send(const nghttp2_frame& frame) {
     if (frame.hd.type == NGHTTP2_DATA || frame.hd.type == NGHTTP2_HEADERS) {
-        refund_non_progress_frames(frame.hd.type == NGHTTP2_DATA ? frame.hd.length : 0);
+        abuse_budgets_.refund_non_progress_frames(frame.hd.type == NGHTTP2_DATA ? frame.hd.length : 0);
     }
     // A GOAWAY carrying an error is nghttp2's own connection error (or ours,
     // already recorded); graceful drain GOAWAYs carry NO_ERROR.
@@ -1045,12 +1077,12 @@ http_submit_status http2_engine::begin_drain() {
     if (local_connection_state_.fatal_failure() != nullptr) {
         return http_submit_status::closed;
     }
-    local_draining_ = true;
     if (local_connection_state_.open() == nullptr) {
+        local_connection_state_.mark_local_drain_requested();
         return http_submit_status::accepted;
     }
     if (role_ != http_connection_role::server) {
-        begin_final_drain();
+        begin_final_drain(true);
         flush_session();
         return http_submit_status::accepted;
     }
@@ -1063,12 +1095,12 @@ http_submit_status http2_engine::begin_drain() {
     // GOAWAY, leaves new peer streams admitted and input read while no stream
     // is active.
     check_nghttp2(nghttp2_submit_shutdown_notice(session_.get()));
+    (void)local_connection_state_.begin_round_trip_drain(http2_max_stream_id, round_trip_limit);
     // The PING's ACK proves the peer read the GOAWAY only if the PING follows
     // it on the wire. nghttp2 sends a queued PING ahead of a queued GOAWAY, so
     // the GOAWAY is drained first.
     flush_session();
     check_nghttp2(nghttp2_submit_ping(session_.get(), NGHTTP2_FLAG_NONE, reinterpret_cast<const std::uint8_t*>(http2_drain_ping_payload.data())));
-    (void)local_connection_state_.begin_round_trip_drain(http2_max_stream_id, round_trip_limit);
     flush_session();
     return http_submit_status::accepted;
 }
@@ -1077,23 +1109,22 @@ http_submit_status http2_engine::finish_drain() {
     if (local_connection_state_.fatal_failure() != nullptr) {
         return http_submit_status::closed;
     }
-    local_draining_ = true;
     if (local_connection_state_.open() != nullptr) {
-        begin_final_drain();
+        begin_final_drain(true);
     } else {
+        local_connection_state_.mark_local_drain_requested();
         finish_drain_round_trip();
     }
     flush_session();
     return http_submit_status::accepted;
 }
 
-void http2_engine::begin_final_drain() {
+void http2_engine::begin_final_drain(bool locally_initiated) {
     if (local_connection_state_.open() == nullptr) {
         return;
     }
     submit_goaway(last_peer_stream_id_);
-    (void)local_connection_state_.begin_graceful_drain(last_peer_stream_id_);
-    local_drain_final_ = true;
+    (void)local_connection_state_.begin_graceful_drain(last_peer_stream_id_, locally_initiated);
 }
 
 void http2_engine::finish_drain_round_trip() {
@@ -1103,7 +1134,6 @@ void http2_engine::finish_drain_round_trip() {
     }
     submit_goaway(last_peer_stream_id_);
     (void)local_connection_state_.finish_round_trip_drain(last_peer_stream_id_);
-    local_drain_final_ = true;
 }
 
 void http2_engine::terminate(http2_error_code error) {
@@ -1250,8 +1280,8 @@ void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcep
     if (stream.remote_head_pending()) {
         return;
     }
-    if (!stream.is_aborted() && unprocessed_reset_debt_ > 0) {
-        --unprocessed_reset_debt_;
+    if (!stream.is_aborted()) {
+        abuse_budgets_.refund_completed_stream();
     }
     if (stream.window_debt() == 0) {
         streams_.remove(stream.id());

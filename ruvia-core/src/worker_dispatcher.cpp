@@ -89,6 +89,350 @@ const worker_dispatcher* current_worker_dispatcher() noexcept {
     return g_current_worker;
 }
 
+bounded_task_queue::bounded_task_queue(worker_queue_capacity capacity) :
+    capacity_(capacity.value()),
+    nodes_(capacity.storage_size()) {
+    for (std::size_t index = 0; index + 1 < nodes_.size(); ++index) {
+        nodes_[index].next_ = index + 1;
+    }
+    free_head_ = 0;
+}
+
+void bounded_task_queue::push_ready_locked(std::size_t index) noexcept {
+    nodes_[index].next_ = no_dispatcher_node;
+    if (ready_tail_ == no_dispatcher_node) {
+        ready_head_ = index;
+    } else {
+        nodes_[ready_tail_].next_ = index;
+    }
+    ready_tail_ = index;
+    ++ready_count_;
+}
+
+bool bounded_task_queue::remove_ready_node_locked(std::size_t target) noexcept {
+    std::size_t previous = no_dispatcher_node;
+    std::size_t current = ready_head_;
+    while (current != no_dispatcher_node) {
+        if (current == target) {
+            const auto next = nodes_[current].next_;
+            if (previous == no_dispatcher_node) {
+                ready_head_ = next;
+            } else {
+                nodes_[previous].next_ = next;
+            }
+            if (ready_tail_ == current) {
+                ready_tail_ = previous;
+            }
+            nodes_[current].next_ = no_dispatcher_node;
+            --ready_count_;
+            return true;
+        }
+        previous = current;
+        current = nodes_[current].next_;
+    }
+    return false;
+}
+
+bounded_task_queue::node_chain bounded_task_queue::take_ready_prefix_locked(std::size_t count) noexcept {
+    node_chain taken{.head_ = ready_head_, .tail_ = ready_tail_};
+    if (count == ready_count_) {
+        ready_head_ = no_dispatcher_node;
+        ready_tail_ = no_dispatcher_node;
+    } else {
+        taken.tail_ = taken.head_;
+        for (std::size_t remaining = count - 1; remaining != 0; --remaining) {
+            taken.tail_ = nodes_[taken.tail_].next_;
+        }
+        ready_head_ = nodes_[taken.tail_].next_;
+        nodes_[taken.tail_].next_ = no_dispatcher_node;
+    }
+    ready_count_ -= count;
+    return taken;
+}
+
+void bounded_task_queue::prepend_free_nodes_locked(node_chain chain) noexcept {
+    nodes_[chain.tail_].next_ = free_head_;
+    free_head_ = chain.head_;
+}
+
+post_status bounded_task_queue::reserve_locked(std::size_t& index) noexcept {
+    if (pending_count_ == capacity_) {
+        return post_status::queue_full;
+    }
+    index = free_head_;
+    free_head_ = nodes_[index].next_;
+    ++pending_count_;
+    return post_status::accepted;
+}
+
+bool bounded_task_queue::publish_locked(std::size_t index, bool& need_post_drain) noexcept {
+    if (abandon_drain_) {
+        return false;
+    }
+    push_ready_locked(index);
+    if (!drain_scheduled_) {
+        drain_scheduled_ = true;
+        need_post_drain = true;
+    }
+    return true;
+}
+
+void bounded_task_queue::rollback_drain_post_locked(std::size_t rollback_index, bool& removed, bool& has_orphaned_ready) noexcept {
+    drain_scheduled_ = false;
+    if (rollback_index != no_dispatcher_node) {
+        removed = remove_ready_node_locked(rollback_index);
+    }
+    has_orphaned_ready = ready_count_ != 0 && !abandon_drain_;
+}
+
+void bounded_task_queue::begin_abandon_locked() noexcept {
+    drain_scheduled_ = false;
+    abandon_drain_ = true;
+}
+
+bool bounded_task_queue::release_abandoned_node_locked(std::size_t index, bool detached_and_closed, std::vector<dispatcher_node>& retired_nodes) noexcept {
+    prepend_free_nodes_locked({.head_ = index, .tail_ = index});
+    const bool all_pending_released = --pending_count_ == 0;
+    if (all_pending_released) {
+        retired_nodes = try_reclaim_detached_locked(detached_and_closed);
+    }
+    return all_pending_released;
+}
+
+std::size_t bounded_task_queue::take_all_ready_locked() noexcept {
+    return take_ready_prefix_locked(ready_count_).head_;
+}
+
+void bounded_task_queue::take_drain_batch_locked(std::size_t max_batch, node_chain& batch, std::size_t& batch_count, bool& abandon) noexcept {
+    if (abandon_drain_) {
+        drain_scheduled_ = false;
+        abandon = true;
+        return;
+    }
+    if (ready_count_ == 0) {
+        drain_scheduled_ = false;
+        return;
+    }
+    batch_count = (std::min)(ready_count_, max_batch);
+    batch = take_ready_prefix_locked(batch_count);
+    pending_count_ -= batch_count;
+    active_count_ += batch_count;
+}
+
+void bounded_task_queue::fail_drain_batch_locked(node_chain batch, std::size_t failed_index, std::size_t batch_count, std::size_t completed) noexcept {
+    // The completed prefix through the failed node returns to the free list;
+    // the unstarted remainder is pending again and is released like queued
+    // work. The remainder can push pending past capacity, so admission closes
+    // in the same critical section before any reservation observes it.
+    prepend_free_nodes_locked({.head_ = batch.head_, .tail_ = failed_index});
+    active_count_ -= batch_count;
+    pending_count_ += batch_count - completed - 1;
+}
+
+void bounded_task_queue::finish_drain_batch_locked(node_chain batch, std::size_t batch_count, bool attached, bool accepting, bool& post_next_drain, bool& abandon, std::vector<dispatcher_node>& retired_nodes) noexcept {
+    prepend_free_nodes_locked(batch);
+    active_count_ -= batch_count;
+    abandon = abandon_drain_;
+    if (!abandon && attached && ready_count_ != 0) {
+        post_next_drain = true;
+    } else {
+        drain_scheduled_ = false;
+        if (!abandon) {
+            retired_nodes = try_reclaim_detached_locked(!attached && !accepting);
+        }
+    }
+}
+
+std::vector<dispatcher_node> bounded_task_queue::try_reclaim_detached_locked(bool detached_and_closed) noexcept {
+    if (detached_and_closed && pending_count_ == 0 && active_count_ == 0 && !nodes_.empty()) {
+        free_head_ = no_dispatcher_node;
+        ready_head_ = no_dispatcher_node;
+        ready_tail_ = no_dispatcher_node;
+        ready_count_ = 0;
+        return std::move(nodes_);
+    }
+    return {};
+}
+
+bool completion_lane::claim_wakeup_locked() noexcept {
+    if (wakeup_scheduled_) {
+        return false;
+    }
+    wakeup_scheduled_ = true;
+    return true;
+}
+
+bool completion_lane::enqueue_node_locked(worker_completion_node& node) noexcept {
+    completions_.push_back(node);
+    ++completion_count_;
+    return claim_wakeup_locked();
+}
+
+bool completion_lane::try_enqueue_resume_locked(std::coroutine_handle<> continuation, bool& need_wakeup) noexcept {
+    if (!resumes_.has_space()) {
+        return false;
+    }
+    resumes_.push_back_unchecked(continuation);
+    need_wakeup = claim_wakeup_locked();
+    return true;
+}
+
+bool completion_lane::finish_callable_completion_locked(bool on_context, bool attached, bool retirement_requested) noexcept {
+    --callable_completions_;
+    // A failed off-thread post can release the last reservation. Hand terminal
+    // cleanup back to the runner, just like a successful post.
+    if (!on_context && attached && retirement_requested && callable_completions_ == 0 && !wakeup_scheduled_) {
+        wakeup_scheduled_ = true;
+        return true;
+    }
+    return false;
+}
+
+completion_lane::drained_batch completion_lane::take_batch_locked() noexcept {
+    drained_batch batch;
+    batch.prefer_resume_ = prefer_resume_;
+    // Reserve at most half for resumes, then give either FIFO the other's slack.
+    const auto reserved = (std::min)(resumes_.size(), max_batch / 2);
+    batch.completion_count_ = (std::min)(completion_count_, max_batch - reserved);
+    batch.resume_count_ = (std::min)(resumes_.size(), max_batch - batch.completion_count_);
+    if (batch.completion_count_ != 0) {
+        batch.completions_ = completions_.take_prefix(batch.completion_count_, completion_count_);
+        completion_count_ -= batch.completion_count_;
+    }
+    for (std::size_t i = 0; i < batch.resume_count_; ++i) {
+        batch.resumes_[i] = resumes_.pop_front();
+    }
+    resumes_.add_in_flight(batch.resume_count_);
+    return batch;
+}
+
+bool completion_lane::return_unconsumed_locked(drained_batch& batch, std::size_t resumed_count, bool next_prefer_resume, bool attached, std::vector<std::coroutine_handle<>>& retired_resumes) noexcept {
+    prefer_resume_ = next_prefer_resume;
+    resumes_.finish_in_flight(batch.resume_count_);
+    for (std::size_t i = batch.resume_count_; i > resumed_count; --i) {
+        resumes_.push_front_unchecked(batch.resumes_[i - 1]);
+    }
+    if (!batch.completions_.empty()) {
+        completions_.splice_front(batch.completions_);
+        completion_count_ += batch.completion_count_;
+    }
+    if (!completions_.empty() || !resumes_.empty()) {
+        return true;
+    }
+    wakeup_scheduled_ = false;
+    if (!attached && resumes_.idle_for_reclaim()) {
+        retired_resumes = resumes_.release_storage();
+    }
+    return false;
+}
+
+std::vector<std::coroutine_handle<>> completion_lane::try_reclaim_detached_locked() noexcept {
+    if (resumes_.idle_for_reclaim()) {
+        return resumes_.release_storage();
+    }
+    return {};
+}
+
+bool worker_shutdown_registry::register_hook(worker_dispatcher& dispatcher, const std::atomic_bool& accepting_flag, worker_shutdown_registration& hook, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations) {
+    // begin_stopping() clears accepting under the admission mutex before
+    // notify_stopping() first takes this mutex on the same thread, so a
+    // registration that still observes accepting here is linked before the
+    // stopping batch walks the list.
+    const std::lock_guard lock(hooks_mutex_);
+    // Prepare the owning registry before claiming so that the commit cannot
+    // throw. A stopped registry checks for a duplicate without taking the claim.
+    const bool accepting = accepting_flag.load(std::memory_order_acquire);
+    auto registry = accepting ? dispatcher.shared_from_this() : std::shared_ptr<worker_dispatcher>{};
+    const bool claimed = accepting ? hook.claimed_.test_and_set(std::memory_order_acq_rel) : hook.claimed_.test(std::memory_order_acquire);
+    if (claimed) {
+        throw std::logic_error("worker shutdown registration is already linked");
+    }
+    if (!accepting) {
+        return false;
+    }
+    hook.operations_ = &operations;
+    hook.registry_ = std::move(registry);
+    hook.owner_ = std::move(owner);
+    hook.previous_ = hooks_tail_;
+    if (hooks_tail_ != nullptr) {
+        hooks_tail_->next_ = &hook;
+    } else {
+        hooks_head_ = &hook;
+    }
+    hooks_tail_ = &hook;
+    return true;
+}
+
+void worker_shutdown_registry::unlink(worker_shutdown_registration& hook) noexcept {
+    const std::lock_guard lock(hooks_mutex_);
+    if (hook.previous_ != nullptr) {
+        hook.previous_->next_ = hook.next_;
+    } else if (hooks_head_ == &hook) {
+        hooks_head_ = hook.next_;
+    } else {
+        return;  // Detachment already unlinked it.
+    }
+    if (hook.next_ != nullptr) {
+        hook.next_->previous_ = hook.previous_;
+    } else {
+        hooks_tail_ = hook.previous_;
+    }
+}
+
+void worker_shutdown_registry::notify_all() noexcept {
+    // No hook can join once accepting is false, so the batch is the registry
+    // itself. Each step pins the owner of the hook it notifies, which keeps
+    // that node linked while the mutex is released for the callback; an owner
+    // already being destroyed is skipped. References are dropped outside the
+    // mutex because the last one runs the hook's unlink.
+    struct pinned_hook final {
+        worker_shutdown_registration* hook_{nullptr};
+        std::shared_ptr<void> owner_;
+    };
+    const auto first_live = [](worker_shutdown_registration* hook) noexcept {
+        pinned_hook pinned;
+        while (hook != nullptr && !(pinned.owner_ = hook->owner_.lock())) {
+            hook = hook->next_;
+        }
+        pinned.hook_ = hook;
+        return pinned;
+    };
+    using operations_type = worker_shutdown_operations_type;
+    const auto notify_each = [this, &first_live](operations_type::phase_type operations_type::* phase) noexcept {
+        pinned_hook current;
+        {
+            const std::lock_guard lock(hooks_mutex_);
+            current = first_live(hooks_head_);
+        }
+        while (current.owner_) {
+            if (const auto callback = current.hook_->operations_->*phase) {
+                callback(current.owner_.get());
+            }
+            pinned_hook next;
+            {
+                const std::lock_guard lock(hooks_mutex_);
+                next = first_live(current.hook_->next_);
+            }
+            current = std::move(next);
+        }
+    };
+    notify_each(&operations_type::stopping_);
+    notify_each(&operations_type::stopping_complete_);
+}
+
+void worker_shutdown_registry::detach_all() noexcept {
+    // Detached hooks are never notified; their destructors find them unlinked.
+    const std::lock_guard lock(hooks_mutex_);
+    auto* hook = std::exchange(hooks_head_, nullptr);
+    hooks_tail_ = nullptr;
+    while (hook != nullptr) {
+        auto* const next = hook->next_;
+        hook->previous_ = nullptr;
+        hook->next_ = nullptr;
+        hook = next;
+    }
+}
+
 const worker_dispatcher* worker_dispatcher::enter_worker() const {
     const auto* const previous = std::exchange(g_current_worker, this);
     if (previous != nullptr && previous != this) {
@@ -108,19 +452,11 @@ void worker_dispatcher::leave_worker(const worker_dispatcher* previous) const no
 
 worker_dispatcher::worker_dispatcher(asio::io_context& io_context, worker_queue_capacity capacity, ruvia::blocking_pool* pool) :
     io_context_(io_context),
-    timer_(std::in_place, io_context),
-    capacity_(capacity.value()),
     blocking_pool_(pool),
-    nodes_(capacity.storage_size()),
     worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)),
-    resumes_((std::clamp)(capacity_, std::size_t{16}, initial_resume_capacity_cap)) {
-    for (std::size_t index = 0; index + 1 < nodes_.size(); ++index) {
-        nodes_[index].next_ = index + 1;
-    }
-    free_head_ = 0;
-    timers_.reserve((std::min)(capacity_, initial_timer_capacity_cap));
-    // Timer slots are address-stable (deque); they grow on demand.
-}
+    task_queue_(capacity),
+    completions_((std::clamp)(capacity.value(), std::size_t{16}, initial_resume_capacity_cap)),
+    timers_(io_context, (std::min)(capacity.value(), initial_timer_capacity_cap)) {}
 
 worker_dispatcher::~worker_dispatcher() {
     disable_external_runner();
@@ -128,12 +464,20 @@ worker_dispatcher::~worker_dispatcher() {
     notify_waiters(shutdown_notification_waiters_.take_all(), false);
 }
 
+bool worker_dispatcher::track_defer_for_wakeup_locked() noexcept {
+    const bool track_defer = !running_on_worker();
+    if (track_defer) {
+        ++defer_count_;
+    }
+    return track_defer;
+}
+
 void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollback_index) {
     try {
         asio::post(
             io_context_,
             asio::bind_allocator(
-                single_slot_allocator<std::byte>(drain_wakeup_slot_),
+                single_slot_allocator<std::byte>(task_queue_.drain_wakeup_slot()),
                 [self = shared_from_this()] {
             self->drain();
         }));
@@ -143,18 +487,16 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
         bool stop_orphaned = false;
         bool batch_active = false;
         {
-            std::lock_guard lock(mutex_);
-            drain_scheduled_ = false;
+            const std::lock_guard lock(mutex_);
             if (track_defer && --defer_count_ == 0 && !context_attached_) {
                 notify_pending = true;
             }
-            if (rollback_index != no_node) {
-                removed = remove_ready_node_locked(rollback_index);
-            }
+            bool has_orphaned_ready = false;
+            task_queue_.rollback_drain_post_locked(rollback_index, removed, has_orphaned_ready);
             // Another producer may have been accepted while this drain was
             // pending; with no drain queued its node would never run. Fail
             // closed, as a failed repost inside drain() does.
-            if (ready_count_ != 0 && !abandon_drain_ && context_attached_) {
+            if (has_orphaned_ready && context_attached_) {
                 stop_orphaned = true;
                 batch_active = begin_stopping_locked(true);
             }
@@ -163,14 +505,7 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
             release_abandoned_node(rollback_index);
         }
         if (stop_orphaned) {
-            notify_stopping(batch_active);
-            abandon_queued();
-            waiter_node_type* callbacks = nullptr;
-            {
-                std::lock_guard lock(mutex_);
-                callbacks = take_idle_callbacks_locked();
-            }
-            notify_waiters(callbacks);
+            abandon_after_failure(batch_active);
         }
         if (notify_pending) {
             pending_changed_.notify_all();
@@ -182,75 +517,12 @@ void worker_dispatcher::post_drain_unlocked(bool track_defer, std::size_t rollba
     }
 }
 
-void worker_dispatcher::push_ready_locked(std::size_t index) noexcept {
-    nodes_[index].next_ = no_node;
-    if (ready_tail_ == no_node) {
-        ready_head_ = index;
-    } else {
-        nodes_[ready_tail_].next_ = index;
-    }
-    ready_tail_ = index;
-    ++ready_count_;
-}
-
-bool worker_dispatcher::remove_ready_node_locked(std::size_t target) noexcept {
-    std::size_t previous = no_node;
-    std::size_t current = ready_head_;
-    while (current != no_node) {
-        if (current == target) {
-            const auto next = nodes_[current].next_;
-            if (previous == no_node) {
-                ready_head_ = next;
-            } else {
-                nodes_[previous].next_ = next;
-            }
-            if (ready_tail_ == current) {
-                ready_tail_ = previous;
-            }
-            nodes_[current].next_ = no_node;
-            --ready_count_;
-            return true;
-        }
-        previous = current;
-        current = nodes_[current].next_;
-    }
-    return false;
-}
-
-worker_dispatcher::node_chain worker_dispatcher::take_ready_prefix_locked(std::size_t count) noexcept {
-    node_chain taken{.head_ = ready_head_, .tail_ = ready_tail_};
-    if (count == ready_count_) {
-        ready_head_ = no_node;
-        ready_tail_ = no_node;
-    } else {
-        taken.tail_ = taken.head_;
-        for (std::size_t remaining = count - 1; remaining != 0; --remaining) {
-            taken.tail_ = nodes_[taken.tail_].next_;
-        }
-        ready_head_ = nodes_[taken.tail_].next_;
-        nodes_[taken.tail_].next_ = no_node;
-    }
-    ready_count_ -= count;
-    return taken;
-}
-
-void worker_dispatcher::prepend_free_nodes_locked(node_chain chain) noexcept {
-    nodes_[chain.tail_].next_ = free_head_;
-    free_head_ = chain.head_;
-}
-
 post_status worker_dispatcher::reserve(std::size_t& index) noexcept {
-    std::lock_guard lock(mutex_);
+    const std::lock_guard lock(mutex_);
     if (!context_attached_ || !accepting_) {
         return post_status::stopping;
     }
-    if (pending_count_ == capacity_) {
-        return post_status::queue_full;
-    }
-    index = free_head_;
-    free_head_ = nodes_[index].next_;
-    ++pending_count_;
-    return post_status::accepted;
+    return task_queue_.reserve_locked(index);
 }
 
 // Building the task and moving it into its node run the caller's factory and
@@ -265,7 +537,7 @@ post_status worker_dispatcher::post(function_ref<void(move_only_function<void()>
     }
     const join_dependency reservation(*this);
     try {
-        prepare(nodes_[index].task_);
+        prepare(task_queue_.node_at(index).task_);
     } catch (...) {
         release_abandoned_node(index);
         throw;
@@ -279,17 +551,11 @@ void worker_dispatcher::publish(std::size_t index) {
     bool post_drain = false;
     bool track_defer = false;
     {
-        std::lock_guard lock(mutex_);
-        if (!abandon_drain_ && context_attached_) {
-            push_ready_locked(index);
+        const std::lock_guard lock(mutex_);
+        if (context_attached_ && task_queue_.publish_locked(index, post_drain)) {
             published = true;
-            if (!drain_scheduled_) {
-                drain_scheduled_ = true;
-                track_defer = !running_on_worker();
-                if (track_defer) {
-                    ++defer_count_;
-                }
-                post_drain = true;
+            if (post_drain) {
+                track_defer = track_defer_for_wakeup_locked();
             }
         }
     }
@@ -302,36 +568,21 @@ void worker_dispatcher::publish(std::size_t index) {
     }
 }
 
-std::vector<worker_dispatcher::node_type> worker_dispatcher::try_reclaim_detached_nodes_locked() noexcept {
-    if (!context_attached_ && !accepting_ && pending_count_ == 0 && active_count_ == 0 && !nodes_.empty()) {
-        free_head_ = no_node;
-        ready_head_ = no_node;
-        ready_tail_ = no_node;
-        ready_count_ = 0;
-        return std::move(nodes_);
-    }
-    return {};
-}
-
 void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     // The caller exclusively claimed this pending node. Move its payload out
     // before returning the slot; user destruction can reenter admission or
     // reconcile higher-level work, and must run unlocked before idle callbacks.
     const join_dependency reservation(*this);
-    auto abandoned = std::move(nodes_[index].task_);
+    auto abandoned = std::move(task_queue_.node_at(index).task_);
     // Retire user payload unlocked while pending_count_ still blocks
     // wait_for_reservations() and idle callbacks.
     function_access::retire_task(abandoned);
     waiter_node_type* callbacks = nullptr;
-    std::vector<node_type> retired_nodes;
+    std::vector<dispatcher_node> retired_nodes;
     bool all_pending_released = false;
     {
-        std::lock_guard lock(mutex_);
-        prepend_free_nodes_locked({.head_ = index, .tail_ = index});
-        all_pending_released = (--pending_count_ == 0);
-        if (all_pending_released) {
-            retired_nodes = try_reclaim_detached_nodes_locked();
-        }
+        const std::lock_guard lock(mutex_);
+        all_pending_released = task_queue_.release_abandoned_node_locked(index, !context_attached_ && !accepting_, retired_nodes);
         callbacks = take_idle_callbacks_locked();
     }
     notify_waiters(callbacks);
@@ -344,7 +595,7 @@ void worker_dispatcher::release_abandoned_chain(std::size_t index) noexcept {
     // The spliced chain is exclusively owned here; each node stays pending
     // until release_abandoned_node returns it.
     while (index != no_node) {
-        const auto next = nodes_[index].next_;
+        const auto next = task_queue_.node_at(index).next_;
         release_abandoned_node(index);
         index = next;
     }
@@ -365,10 +616,7 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
                 failure = std::current_exception();
                 const bool batch_active = self->begin_stopping(true);
                 function_access::retire_task(task);
-                self->notify_stopping(batch_active);
-                self->abandon_queued();
-                if (self->attached_failure_handler_) {
-                    self->attached_failure_handler_(failure);
+                if (self->fail_work_item(failure, batch_active)) {
                     failure = nullptr;
                 }
             }
@@ -385,12 +633,12 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
     // may be destroyed. The task's move into the context runs unlocked, since
     // its move constructor may reenter this worker (see post()).
     {
-        std::lock_guard lock(mutex_);
+        const std::lock_guard lock(mutex_);
         if (!context_attached_) {
             return false;
         }
         if (kind == defer_kind::completion) {
-            ++callable_completions_;
+            completions_.begin_callable_completion_locked();
         }
         if (!local) {
             ++defer_count_;
@@ -417,22 +665,18 @@ bool worker_dispatcher::defer_if_attached(move_only_function<void()>&& task_valu
 }
 
 void worker_dispatcher::finish_defer() noexcept {
-    std::lock_guard lock(mutex_);
+    const std::lock_guard lock(mutex_);
     if (--defer_count_ == 0 && !context_attached_) {
         pending_changed_.notify_all();
     }
 }
 
 void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
-    waiter_node_type* callbacks;
+    waiter_node_type* callbacks = nullptr;
     bool wake_runner = false;
     {
         const std::lock_guard lock(mutex_);
-        --callable_completions_;
-        // A failed off-thread post can release the last reservation. Hand
-        // terminal cleanup back to the runner, just like a successful post.
-        if (!on_context && context_attached_.load(std::memory_order_relaxed) && retirement_requested_ && callable_completions_ == 0 && !completion_wakeup_scheduled_) {
-            completion_wakeup_scheduled_ = true;
+        if (completions_.finish_callable_completion_locked(on_context, context_attached_.load(std::memory_order_relaxed), retirement_requested_)) {
             ++defer_count_;
             wake_runner = true;
         }
@@ -448,49 +692,11 @@ void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
 }
 
 bool worker_dispatcher::register_shutdown(worker_shutdown_registration& hook, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations) {
-    // begin_stopping() clears accepting under the admission mutex before
-    // notify_stopping() first takes this mutex on the same thread, so a
-    // registration that still observes accepting here is linked before the
-    // stopping batch walks the list.
-    std::lock_guard lock(hooks_mutex_);
-    // Prepare the owning registry before claiming so that the commit cannot
-    // throw. A stopped registry checks for a duplicate without taking the claim.
-    const bool accepting = accepting_;
-    auto registry = accepting ? shared_from_this() : std::shared_ptr<worker_dispatcher>{};
-    const bool claimed = accepting ? hook.claimed_.test_and_set(std::memory_order_acq_rel) : hook.claimed_.test(std::memory_order_acquire);
-    if (claimed) {
-        throw std::logic_error("worker shutdown registration is already linked");
-    }
-    if (!accepting) {
-        return false;
-    }
-    hook.operations_ = &operations;
-    hook.registry_ = std::move(registry);
-    hook.owner_ = std::move(owner);
-    hook.previous_ = hooks_tail_;
-    if (hooks_tail_ != nullptr) {
-        hooks_tail_->next_ = &hook;
-    } else {
-        hooks_head_ = &hook;
-    }
-    hooks_tail_ = &hook;
-    return true;
+    return shutdown_hooks_.register_hook(*this, accepting_, hook, std::move(owner), operations);
 }
 
 void worker_dispatcher::unlink_shutdown(worker_shutdown_registration& hook) noexcept {
-    std::lock_guard lock(hooks_mutex_);
-    if (hook.previous_ != nullptr) {
-        hook.previous_->next_ = hook.next_;
-    } else if (hooks_head_ == &hook) {
-        hooks_head_ = hook.next_;
-    } else {
-        return;  // Detachment already unlinked it.
-    }
-    if (hook.next_ != nullptr) {
-        hook.next_->previous_ = hook.previous_;
-    } else {
-        hooks_tail_ = hook.previous_;
-    }
+    shutdown_hooks_.unlink(hook);
 }
 
 template <typename probe_type>
@@ -542,7 +748,7 @@ bool worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
 bool worker_dispatcher::idle_locked() const noexcept {
     // The wakeup stays claimed through execution and across spliced batches,
     // including local nodes that are deliberately not accessed off-worker.
-    return pending_count_ == 0 && active_count_ == 0 && !completion_wakeup_scheduled_ && callable_completions_ == 0;
+    return task_queue_.idle_locked() && completions_.idle_locked();
 }
 
 worker_dispatcher::waiter_node_type* worker_dispatcher::take_idle_callbacks_locked() noexcept {
@@ -670,7 +876,7 @@ bool worker_dispatcher::try_finish_retirement(retirement_check check) noexcept {
     const bool detach = check == retirement_check::terminal || static_cast<bool>(retired_);
     {
         const std::lock_guard lock(mutex_);
-        if (completion_wakeup_scheduled_ || callable_completions_ != 0 || started_tasks_ != 0) {
+        if (completions_.has_pending_work_locked() || started_tasks_ != 0) {
             retirement_requested_ = true;
             return false;
         }
@@ -678,7 +884,7 @@ bool worker_dispatcher::try_finish_retirement(retirement_check check) noexcept {
         if (detach) {
             accepting_ = false;
             context_attached_ = false;
-            abandon_drain_ = true;
+            task_queue_.begin_abandon_locked();
         }
     }
     auto work = std::move(*retirement_work_);
@@ -695,7 +901,7 @@ bool worker_dispatcher::try_finish_retirement(retirement_check check) noexcept {
 }
 
 void worker_dispatcher::detach_context() noexcept {
-    bool unfinished;
+    bool unfinished = false;
     {
         const std::lock_guard lock(mutex_);
         if (!context_attached_) {
@@ -703,11 +909,11 @@ void worker_dispatcher::detach_context() noexcept {
         }
         // If the host destroys an external context with an outstanding
         // intrusive wake, no handler can return ownership to its caller.
-        unfinished = completion_wakeup_scheduled_ || started_tasks_ != 0;
+        unfinished = completions_.wakeup_scheduled_locked() || started_tasks_ != 0;
         accepting_ = false;
         context_attached_ = false;
         retirement_requested_ = false;
-        abandon_drain_ = true;
+        task_queue_.begin_abandon_locked();
     }
     if (unfinished) {
         report_unhandled_failure("worker context destroyed with pending completions",
@@ -726,33 +932,19 @@ void worker_dispatcher::finish_detaching_context() noexcept {
             return defer_count_ == 0;
         });
     }
-    {
-        // Detached hooks are never notified; their destructors find them
-        // unlinked.
-        std::lock_guard lock(hooks_mutex_);
-        auto* hook = std::exchange(hooks_head_, nullptr);
-        hooks_tail_ = nullptr;
-        while (hook != nullptr) {
-            auto* next = hook->next_;
-            hook->previous_ = nullptr;
-            hook->next_ = nullptr;
-            hook = next;
-        }
-    }
+    shutdown_hooks_.detach_all();
 
     // Worker timer activity is serialized with detachment. Destroy any
     // remaining closures outside the mutex without invoking them.
     stop_timers(timer_cancel_delivery::discard);
     disable_external_runner();
     abandon_queued();
-    std::vector<node_type> retired_nodes;
+    std::vector<dispatcher_node> retired_nodes;
     std::vector<std::coroutine_handle<>> retired_resumes;
     {
-        std::lock_guard lock(mutex_);
-        retired_nodes = try_reclaim_detached_nodes_locked();
-        if (resumes_.idle_for_reclaim()) {
-            retired_resumes = resumes_.release_storage();
-        }
+        const std::lock_guard lock(mutex_);
+        retired_nodes = task_queue_.try_reclaim_detached_locked(!context_attached_ && !accepting_);
+        retired_resumes = completions_.try_reclaim_detached_locked();
     }
     // An attached worker can retire while its caller-owned io_context keeps
     // running. Release its identity before that context can host a new worker.
@@ -764,7 +956,7 @@ void worker_dispatcher::finish_detaching_context() noexcept {
 void worker_dispatcher::wait_for_reservations() noexcept {
     std::unique_lock lock(mutex_);
     pending_changed_.wait(lock, [this] {
-        return pending_count_ == 0;
+        return !task_queue_.has_reservations_locked();
     });
 }
 
@@ -781,14 +973,13 @@ asio::io_context::executor_type worker_dispatcher::executor() const {
 }
 
 bool worker_dispatcher::begin_stopping(bool abandon_drain) noexcept {
-    std::lock_guard lock(mutex_);
+    const std::lock_guard lock(mutex_);
     return begin_stopping_locked(abandon_drain);
 }
 
 bool worker_dispatcher::begin_stopping_locked(bool abandon_drain) noexcept {
     if (abandon_drain) {
-        drain_scheduled_ = false;
-        abandon_drain_ = true;
+        task_queue_.begin_abandon_locked();
     }
     if (!accepting_) {
         return false;
@@ -807,48 +998,11 @@ void worker_dispatcher::notify_stopping(bool batch_active) noexcept {
     if (!batch_active) {
         return;
     }
-    // No hook can join once accepting is false, so the batch is the registry
-    // itself. Each step pins the owner of the hook it notifies, which keeps
-    // that node linked while the mutex is released for the callback; an owner
-    // already being destroyed is skipped. References are dropped outside the
-    // mutex because the last one runs the hook's unlink.
-    struct pinned_hook final {
-        worker_shutdown_registration* hook_{nullptr};
-        std::shared_ptr<void> owner_;
-    };
-    const auto first_live = [](worker_shutdown_registration* hook) noexcept {
-        pinned_hook pinned;
-        while (hook != nullptr && !(pinned.owner_ = hook->owner_.lock())) {
-            hook = hook->next_;
-        }
-        pinned.hook_ = hook;
-        return pinned;
-    };
-    using operations_type = worker_shutdown_operations_type;
-    const auto notify_each = [this, &first_live](operations_type::phase_type operations_type::* phase) noexcept {
-        pinned_hook current;
-        {
-            std::lock_guard lock(hooks_mutex_);
-            current = first_live(hooks_head_);
-        }
-        while (current.owner_) {
-            if (const auto callback = current.hook_->operations_->*phase) {
-                callback(current.owner_.get());
-            }
-            pinned_hook next;
-            {
-                std::lock_guard lock(hooks_mutex_);
-                next = first_live(current.hook_->next_);
-            }
-            current = std::move(next);
-        }
-    };
-    notify_each(&operations_type::stopping_);
-    notify_each(&operations_type::stopping_complete_);
+    shutdown_hooks_.notify_all();
 
     waiter_node_type* waiters = nullptr;
     {
-        std::lock_guard lock(mutex_);
+        const std::lock_guard lock(mutex_);
         if (shutdown_notification_thread_ != std::this_thread::get_id()) {
             std::terminate();
         }
@@ -861,17 +1015,40 @@ void worker_dispatcher::notify_stopping(bool batch_active) noexcept {
 void worker_dispatcher::abandon_queued() noexcept {
     std::size_t index = no_node;
     {
-        std::lock_guard lock(mutex_);
-        index = take_ready_prefix_locked(ready_count_).head_;
+        const std::lock_guard lock(mutex_);
+        index = task_queue_.take_all_ready_locked();
     }
     release_abandoned_chain(index);
+}
+
+void worker_dispatcher::abandon_after_failure(bool batch_active, std::size_t abandoned_batch_head) noexcept {
+    notify_stopping(batch_active);
+    if (abandoned_batch_head != no_node) {
+        release_abandoned_chain(abandoned_batch_head);
+    }
+    abandon_queued();
+    waiter_node_type* callbacks = nullptr;
+    {
+        const std::lock_guard lock(mutex_);
+        callbacks = take_idle_callbacks_locked();
+    }
+    notify_waiters(callbacks);
+}
+
+bool worker_dispatcher::fail_work_item(const std::exception_ptr& failure, bool batch_active, std::size_t abandoned_batch_head) noexcept {
+    abandon_after_failure(batch_active, abandoned_batch_head);
+    if (attached_failure_handler_) {
+        attached_failure_handler_(failure);
+        return true;
+    }
+    return false;
 }
 
 bool worker_dispatcher::is_current() const noexcept {
     if (g_current_worker != nullptr || !external_runner_.load(std::memory_order_acquire)) {
         return g_current_worker == this;
     }
-    std::lock_guard lock(mutex_);
+    const std::lock_guard lock(mutex_);
     return context_attached_ && io_context_.get_executor().running_in_this_thread();
 }
 
@@ -901,23 +1078,13 @@ void worker_dispatcher::drain() {
     // a freshly posted handler, so I/O completions, timers, and deferred
     // continuations interleave with a busy queue instead of starving behind it.
     constexpr std::size_t max_drain_batch = worker_queue_capacity::max_batch;
-    node_chain batch;
+    bounded_task_queue::node_chain batch;
     std::size_t batch_count = 0;
     bool abandon = false;
     waiter_node_type* callbacks = nullptr;
     {
-        std::lock_guard lock(mutex_);
-        if (abandon_drain_) {
-            drain_scheduled_ = false;
-            abandon = true;
-        } else if (ready_count_ == 0) {
-            drain_scheduled_ = false;
-        } else {
-            batch_count = (std::min)(ready_count_, max_drain_batch);
-            batch = take_ready_prefix_locked(batch_count);
-            pending_count_ -= batch_count;
-            active_count_ += batch_count;
-        }
+        const std::lock_guard lock(mutex_);
+        task_queue_.take_drain_batch_locked(max_drain_batch, batch, batch_count, abandon);
         if (batch_count == 0) {
             callbacks = take_idle_callbacks_locked();
         }
@@ -933,7 +1100,7 @@ void worker_dispatcher::drain() {
     std::size_t index = batch.head_;
     std::size_t completed = 0;
     while (index != no_node) {
-        auto& node = nodes_[index];
+        auto& node = task_queue_.node_at(index);
         const auto next = node.next_;
         try {
             node.task_();
@@ -941,31 +1108,14 @@ void worker_dispatcher::drain() {
             function_access::retire_task(node.task_);
             bool batch_active = false;
             {
-                // The completed prefix through the failed node returns to
-                // the free list; the unstarted remainder is pending again
-                // and is released below like queued work. The remainder can
-                // push pending past capacity, so admission closes in this
-                // same critical section before any reservation observes it.
-                std::lock_guard lock(mutex_);
-                prepend_free_nodes_locked({.head_ = batch.head_, .tail_ = index});
-                active_count_ -= batch_count;
-                pending_count_ += batch_count - completed - 1;
+                const std::lock_guard lock(mutex_);
+                task_queue_.fail_drain_batch_locked(batch, index, batch_count, completed);
                 batch_active = begin_stopping_locked(true);
             }
-            notify_stopping(batch_active);
-            release_abandoned_chain(next);
-            abandon_queued();
-            waiter_node_type* failure_callbacks = nullptr;
-            {
-                std::lock_guard lock(mutex_);
-                failure_callbacks = take_idle_callbacks_locked();
-            }
-            notify_waiters(failure_callbacks);
             // Attached loops report failures from their own queued callbacks
             // even when the host drives Asio directly. An owned runtime still
             // observes the exception through run_context().
-            if (attached_failure_handler_) {
-                attached_failure_handler_(std::current_exception());
+            if (fail_work_item(std::current_exception(), batch_active, next)) {
                 return;
             }
             throw;
@@ -977,26 +1127,15 @@ void worker_dispatcher::drain() {
 
     bool post_next_drain = false;
     bool track_defer = false;
-    std::vector<node_type> retired_nodes;
+    std::vector<dispatcher_node> retired_nodes;
     {
         // The finished batch returns to the free list. A post failure leaves
         // drain unscheduled and escapes as a worker failure, whose handling
         // abandons the ready list.
-        std::lock_guard lock(mutex_);
-        prepend_free_nodes_locked(batch);
-        active_count_ -= batch_count;
-        abandon = abandon_drain_;
-        if (!abandon && context_attached_ && ready_count_ != 0) {
-            track_defer = !running_on_worker();
-            if (track_defer) {
-                ++defer_count_;
-            }
-            post_next_drain = true;
-        } else {
-            drain_scheduled_ = false;
-            if (!abandon) {
-                retired_nodes = try_reclaim_detached_nodes_locked();
-            }
+        const std::lock_guard lock(mutex_);
+        task_queue_.finish_drain_batch_locked(batch, batch_count, context_attached_, accepting_, post_next_drain, abandon, retired_nodes);
+        if (post_next_drain) {
+            track_defer = track_defer_for_wakeup_locked();
         }
         callbacks = take_idle_callbacks_locked();
     }
@@ -1006,21 +1145,9 @@ void worker_dispatcher::drain() {
     notify_waiters(callbacks);
     if (abandon) {
         abandon_queued();
-        std::lock_guard lock(mutex_);
-        retired_nodes = try_reclaim_detached_nodes_locked();
+        const std::lock_guard lock(mutex_);
+        retired_nodes = task_queue_.try_reclaim_detached_locked(!context_attached_ && !accepting_);
     }
-}
-
-bool worker_dispatcher::schedule_completion_wakeup_locked(bool& track_defer) noexcept {
-    if (completion_wakeup_scheduled_) {
-        return false;
-    }
-    completion_wakeup_scheduled_ = true;
-    track_defer = !running_on_worker();
-    if (track_defer) {
-        ++defer_count_;
-    }
-    return true;
 }
 
 void worker_dispatcher::post_completion_wakeup_unlocked(bool track_defer) noexcept {
@@ -1028,7 +1155,7 @@ void worker_dispatcher::post_completion_wakeup_unlocked(bool track_defer) noexce
         asio::post(
             io_context_,
             asio::bind_allocator(
-                single_slot_allocator<std::byte>(completion_wakeup_slot_),
+                single_slot_allocator<std::byte>(completions_.wakeup_slot()),
                 [self = shared_from_this()] {
             self->drain_completions();
         }));
@@ -1051,19 +1178,14 @@ bool worker_dispatcher::enqueue_completion(worker_completion_node& node) noexcep
     bool post_wakeup = false;
     bool track_defer = false;
     {
-        std::lock_guard lock(mutex_);
+        const std::lock_guard lock(mutex_);
         if (!context_attached_) {
             return false;
         }
-        node.next_ = nullptr;
-        if (completion_tail_ != nullptr) {
-            completion_tail_->next_ = &node;
-        } else {
-            completion_head_ = &node;
+        post_wakeup = completions_.enqueue_node_locked(node);
+        if (post_wakeup) {
+            track_defer = track_defer_for_wakeup_locked();
         }
-        completion_tail_ = &node;
-        ++completion_count_;
-        post_wakeup = schedule_completion_wakeup_locked(track_defer);
     }
     if (post_wakeup) {
         post_completion_wakeup_unlocked(track_defer);
@@ -1090,13 +1212,14 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
             if (!context_attached_) {
                 return false;
             }
-            if (resumes_.has_space()) {
-                resumes_.push_back_unchecked(continuation);
-                post_wakeup = schedule_completion_wakeup_locked(track_defer);
+            if (completions_.try_enqueue_resume_locked(continuation, post_wakeup)) {
+                if (post_wakeup) {
+                    track_defer = track_defer_for_wakeup_locked();
+                }
                 break;
             }
-            const std::size_t next_capacity = resumes_.next_growth_capacity();
-            if (next_capacity <= resumes_.capacity()) {
+            const std::size_t next_capacity = completions_.next_resume_growth_capacity_locked();
+            if (next_capacity <= completions_.resume_capacity_locked()) {
                 return false;
             }
             lock.unlock();
@@ -1111,8 +1234,8 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
             if (!context_attached_) {
                 return false;
             }
-            if (candidate.size() > resumes_.capacity()) {
-                resumes_.adopt_grown_storage(candidate);
+            if (candidate.size() > completions_.resume_capacity_locked()) {
+                completions_.adopt_grown_resumes_locked(candidate);
             }
         }
     }
@@ -1122,62 +1245,21 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
     return true;
 }
 
-bool worker_dispatcher::route_completion_failure(const std::exception_ptr& failure) noexcept {
-    const bool batch_active = begin_stopping(true);
-    notify_stopping(batch_active);
-    abandon_queued();
-    if (attached_failure_handler_) {
-        attached_failure_handler_(failure);
-        return true;
-    }
-    return false;
-}
-
 void worker_dispatcher::drain_completions() {
-    constexpr std::size_t max_completion_batch = 128;
-    // Splice up to max_completion_batch items in one critical section while
-    // preserving alternating fairness between intrusive completions and resumes.
-    worker_completion_node* spliced_head = nullptr;
-    worker_completion_node* spliced_tail = nullptr;
-    std::size_t remaining_completions = 0;
-    std::array<std::coroutine_handle<>, max_completion_batch> spliced_resumes{};
-    std::size_t spliced_resume_count = 0;
-    bool next_prefer_resume = false;
-    {
+    auto batch = [this] {
         const std::lock_guard lock(mutex_);
-        next_prefer_resume = prefer_resume_;
-        // Reserve at most half for resumes, then give either FIFO the other's slack.
-        const auto reserved = (std::min)(resumes_.size(), max_completion_batch / 2);
-        remaining_completions = (std::min)(completion_count_, max_completion_batch - reserved);
-        spliced_resume_count = (std::min)(resumes_.size(), max_completion_batch - remaining_completions);
-        if (remaining_completions != 0) {
-            spliced_head = completion_head_;
-            if (remaining_completions == completion_count_) {
-                completion_head_ = nullptr;
-                spliced_tail = std::exchange(completion_tail_, nullptr);
-            } else {
-                spliced_tail = spliced_head;
-                for (std::size_t i = 1; i < remaining_completions; ++i) {
-                    spliced_tail = spliced_tail->next_;
-                }
-                completion_head_ = std::exchange(spliced_tail->next_, nullptr);
-            }
-            completion_count_ -= remaining_completions;
-        }
-        for (std::size_t i = 0; i < spliced_resume_count; ++i) {
-            spliced_resumes[i] = resumes_.pop_front();
-        }
-        resumes_.add_in_flight(spliced_resume_count);
-    }
+        return completions_.take_batch_locked();
+    }();
 
     std::exception_ptr failure;
     std::size_t resume_index = 0;
+    bool next_prefer_resume = batch.prefer_resume_;
     // The wakeup stays reserved through dispatch, so a reentrant post cannot
     // start a second batch before this one returns its unconsumed suffix.
     local_defer_posted_ = false;
-    while (spliced_head != nullptr || resume_index < spliced_resume_count) {
-        if (resume_index < spliced_resume_count && (next_prefer_resume || spliced_head == nullptr)) {
-            const auto resume = spliced_resumes[resume_index++];
+    while (!batch.completions_.empty() || resume_index < batch.resume_count_) {
+        if (resume_index < batch.resume_count_ && (next_prefer_resume || batch.completions_.empty())) {
+            const auto resume = batch.resumes_[resume_index++];
             next_prefer_resume = false;
             try {
                 resume.resume();
@@ -1186,12 +1268,11 @@ void worker_dispatcher::drain_completions() {
                 break;
             }
         } else {
-            auto* const node = spliced_head;
-            spliced_head = std::exchange(node->next_, nullptr);
-            --remaining_completions;
+            auto& node = batch.completions_.pop_front();
+            --batch.completion_count_;
             next_prefer_resume = true;
             try {
-                node->run_(node);
+                node.run_(&node);
             } catch (...) {
                 failure = std::current_exception();
                 break;
@@ -1207,31 +1288,11 @@ void worker_dispatcher::drain_completions() {
     waiter_node_type* callbacks = nullptr;
     std::vector<std::coroutine_handle<>> retired_resumes;
     {
-        std::lock_guard lock(mutex_);
-        prefer_resume_ = next_prefer_resume;
-        resumes_.finish_in_flight(spliced_resume_count);
-        for (std::size_t i = spliced_resume_count; i > resume_index; --i) {
-            resumes_.push_front_unchecked(spliced_resumes[i - 1]);
-        }
-        if (spliced_head != nullptr) {
-            spliced_tail->next_ = completion_head_;
-            completion_head_ = spliced_head;
-            if (completion_tail_ == nullptr) {
-                completion_tail_ = spliced_tail;
-            }
-            completion_count_ += remaining_completions;
-        }
-        if (completion_head_ != nullptr || !resumes_.empty()) {
-            track_defer = !running_on_worker();
-            if (track_defer) {
-                ++defer_count_;
-            }
-            post_next = true;
+        const std::lock_guard lock(mutex_);
+        post_next = completions_.return_unconsumed_locked(batch, resume_index, next_prefer_resume, context_attached_.load(std::memory_order_relaxed), retired_resumes);
+        if (post_next) {
+            track_defer = track_defer_for_wakeup_locked();
         } else {
-            completion_wakeup_scheduled_ = false;
-            if (!context_attached_ && resumes_.idle_for_reclaim()) {
-                retired_resumes = resumes_.release_storage();
-            }
             callbacks = take_idle_callbacks_locked();
         }
     }
@@ -1239,13 +1300,21 @@ void worker_dispatcher::drain_completions() {
         post_completion_wakeup_unlocked(track_defer);
     }
     notify_waiters(callbacks);
-    const bool rethrow = failure && !route_completion_failure(failure);
+    const bool rethrow = failure && !fail_work_item(failure, begin_stopping(true));
     if (retirement_work_) {
         try_finish_retirement(retirement_check::after_completion);
     }
     if (rethrow) {
         std::rethrow_exception(failure);
     }
+}
+
+bool worker_dispatcher::acquire_retained_io() {
+    return timers_.acquire_retained_io(*this);
+}
+
+void worker_dispatcher::release_retained_io() noexcept {
+    timers_.release_retained_io(*this);
 }
 
 }  // namespace ruvia::detail
@@ -1377,33 +1446,6 @@ bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::
         return false;
     }
     return dispatcher_->register_shutdown(registration, std::move(owner), operations);
-}
-
-bool detail::worker_dispatcher::acquire_retained_io() {
-    if (!is_current()) {
-        throw std::logic_error("retained I/O lease must be acquired on its bound worker");
-    }
-    if (timers_stopping()) {
-        return false;
-    }
-    retained_io_leases_.fetch_add(1, std::memory_order_acq_rel);
-    return true;
-}
-
-void detail::worker_dispatcher::release_retained_io() noexcept {
-    const auto previous = retained_io_leases_.fetch_sub(1, std::memory_order_acq_rel);
-    if (previous == 0) {
-        std::terminate();
-    }
-    if (!is_current()) {
-        if (attached()) {
-            std::terminate();
-        }
-        return;
-    }
-    if (previous == 1 && !keep_io_timers_ && regular_timers_stopping_ && !timers_stopping()) {
-        stop_timers();
-    }
 }
 
 detail::retained_io_lease::retained_io_lease(const worker_ref& worker) {

@@ -1,8 +1,6 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -14,27 +12,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <asio/bind_executor.hpp>
-#include <asio/io_context.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/ssl/context.hpp>
-#include <openssl/crypto.h>
-#include <openssl/ssl.h>
 
 #include "connection_lifecycle.h"
-#include "runtime_control.h"
-#include "ruvia/asio_bridge.h"
-#include "ruvia/asio_ip_endpoint.h"
-#include "ruvia/borrowed_text.h"
-#include "ruvia/crypto.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
@@ -214,6 +201,33 @@ struct http_server_listener_definition final {
     bool request_stream_{false};
 };
 
+[[nodiscard]] inline bool listener_uses_routes(const http_server_listener_definition& definition) noexcept {
+    return !definition.connection_.has_value() && !definition.request_stream_ && !std::holds_alternative<http_server_listener_definition::redirect_http_to_https>(definition.transport_);
+}
+
+// Assigns sequential HTTP/3 slot indices starting at `next_slot` for each
+// definition carrying an HTTP/3 service, updating `next_slot`. Writes into
+// `out` (which must have size == definitions.size()) without allocating.
+inline void assign_http3_slots(std::span<const http_server_listener_definition> definitions, std::size_t& next_slot, std::span<std::optional<std::size_t>> out) noexcept {
+    for (std::size_t index = 0; index < definitions.size(); ++index) {
+        out[index] = definitions[index].http3_.has_value() ? std::optional<std::size_t>(next_slot++) : std::nullopt;
+    }
+}
+
+[[nodiscard]] inline std::vector<std::optional<std::size_t>> assign_http3_slots(std::span<const http_server_listener_definition> definitions, std::size_t& next_slot) {
+    std::vector<std::optional<std::size_t>> slots(definitions.size());
+    assign_http3_slots(definitions, next_slot, slots);
+    return slots;
+}
+
+[[nodiscard]] inline std::size_t count_http3_slots(std::span<const http_server_listener_definition> definitions) noexcept {
+    std::size_t count = 0;
+    for (const auto& definition : definitions) {
+        count += definition.http3_.has_value() ? 1U : 0U;
+    }
+    return count;
+}
+
 // Only validated configurations carry a key ring; an unvalidated definition
 // must never reach a serving TLS context.
 [[nodiscard]] inline tls_session_ticket_key_ring& tls_session_ticket_keys(const http_server_listener_definition::tls& tls) {
@@ -282,121 +296,14 @@ public:
 
 // The existing listener transaction stays alive across the public prepare/commit
 // boundary, retaining its serialization lease and rollback state.
-class prepared_listener_state final {
-public:
-    explicit prepared_listener_state(worker_ref caller) :
-        caller_(std::move(caller)),
-        ready_(caller_),
-        finished_(caller_),
-        ready_receipt_(ready_.make_receipt()),
-        finished_receipt_(finished_.make_receipt()) {}
-    ~prepared_listener_state() {
-        if (decision_ == false) {
-            (void)finished_.failure();
-        }
-    }
-
-    void decide(bool activate) noexcept {
-        std::coroutine_handle<> continuation;
-        {
-            std::lock_guard lock(mutex_);
-            if (decision_) {
-                return;
-            }
-            decision_ = activate;
-            continuation = std::exchange(continuation_, {});
-        }
-        if (continuation) {
-            caller_.defer_resume(continuation);
-        }
-    }
-    struct decision_wait final {
-        prepared_listener_state& state_;
-        bool await_ready() const noexcept {
-            return false;
-        }
-        bool await_suspend(std::coroutine_handle<> continuation) noexcept {
-            std::lock_guard lock(state_.mutex_);
-            if (state_.decision_) {
-                return false;
-            }
-            state_.continuation_ = continuation;
-            return true;
-        }
-        void await_resume() const noexcept {}
-        void operator&() const = delete;
-    };
-    task<void> checkpoint(stop_token stopping) {
-        auto registration = stopping.register_callback([this]() noexcept {
-            decide(false);
-        });
-        if (stopping.stop_requested()) {
-            throw std::logic_error("prepared listener host is stopping");
-        }
-        ready_receipt_->complete();
-        ready_receipt_.reset();
-        co_await decision_wait{*this};
-        std::lock_guard lock(mutex_);
-        if (!*decision_) {
-            throw std::logic_error("prepared listener was cancelled or its host stopped");
-        }
-    }
-    void complete(std::exception_ptr failure) noexcept {
-        if (ready_receipt_) {
-            ready_receipt_->complete(failure);
-            ready_receipt_.reset();
-        }
-        finished_receipt_->complete(std::move(failure));
-        finished_receipt_.reset();
-    }
-    worker_ref caller_;
-    runtime_control_completion ready_;
-    runtime_control_completion finished_;
-
-private:
-    std::optional<runtime_control_completion::receipt> ready_receipt_;
-    std::optional<runtime_control_completion::receipt> finished_receipt_;
-    std::mutex mutex_;
-    std::optional<bool> decision_;
-    std::coroutine_handle<> continuation_;
-};
+class prepared_listener_state;
 
 struct prepared_listener_access final {
-    static task<void> add(task<prepared_listener> preparation) {
-        auto prepared = co_await std::move(preparation);
-        co_await std::move(prepared).activate();
-    }
-    static std::shared_ptr<prepared_listener_state> make(worker_ref caller) {
-        return std::make_shared<prepared_listener_state>(std::move(caller));
-    }
-    static task<prepared_listener> launch(std::shared_ptr<prepared_listener_state> state, task<void> operation) {
-        if (!state->caller_.is_current() || !state->caller_.accepting()) {
-            throw std::logic_error("listener preparation must run on its live caller worker");
-        }
-        async_start(std::move(operation), asio::bind_executor(asio_executor(state->caller_), [state](std::exception_ptr failure) {
-            state->complete(std::move(failure));
-        }));
-        co_await state->ready_.wait();
-        if (auto failure = state->ready_.failure()) {
-            co_await state->finished_.wait();
-            (void)state->finished_.failure();
-            std::rethrow_exception(failure);
-        }
-        co_return prepared_listener(std::move(state));
-    }
-    static task<void> finish(prepared_listener owner, bool activate) {
-        const auto state = owner.state_;
-        if (!state || !state->caller_.is_current()) {
-            throw std::logic_error("prepared listener control must run on its preparation worker");
-        }
-        state->decide(activate);
-        co_await state->finished_.wait();
-        const auto failure = state->finished_.failure();
-        owner.state_.reset();
-        if (activate && failure) {
-            std::rethrow_exception(failure);
-        }
-    }
+    [[nodiscard]] static task<void> add(task<prepared_listener> preparation);
+    [[nodiscard]] static std::shared_ptr<prepared_listener_state> make(worker_ref caller);
+    [[nodiscard]] static task<prepared_listener> launch(std::shared_ptr<prepared_listener_state> state, task<void> operation);
+    [[nodiscard]] static task<void> checkpoint(prepared_listener_state& state, stop_token stopping);
+    [[nodiscard]] static task<void> finish(prepared_listener owner, bool activate);
 };
 
 enum class listener_stage : std::uint8_t {
@@ -411,8 +318,6 @@ struct listener_endpoints final {
     asio::ip::address address_;
     std::array<std::uint16_t, 2> tcp_;
     std::uint16_t udp_;
-
-    void require_distinct(const listener_endpoints& other) const;
 };
 
 // 在构造冷任务前接管整批 socket，并将借用地址解析为值。
@@ -464,68 +369,12 @@ private:
     bool inherited_owned_{};
 };
 
-inline void cleanse_secret(std::string& secret) noexcept {
-    OPENSSL_cleanse(secret.data(), secret.size());
-    secret.clear();
-}
-
-inline void cleanse_identity(tls_identity_config& identity) noexcept {
-    cleanse_secret(identity.private_key_password_);
-    cleanse_secret(identity.private_key_pem_);
-    cleanse_secret(identity.certificate_chain_pem_);
-}
-
-[[nodiscard]] inline asio::ip::address normalize_listen_address(std::string_view address) {
-    if (address.empty()) {
-        throw std::invalid_argument("listen address must not be empty");
-    }
-    const auto normalized = ruvia::try_parse_asio_ip_address(address);
-    if (!normalized) {
-        throw std::invalid_argument("listen address must be a numeric IP address");
-    }
-    return *normalized;
-}
+[[nodiscard]] asio::ip::address normalize_listen_address(std::string_view address);
 
 // The one resolver of a listener_endpoint every listener control uses. Port 0
 // never names a served endpoint (listen_config rejects it), so it is rejected
 // here like a non-numeric address.
-[[nodiscard]] inline asio::ip::tcp::endpoint listener_target(const listener_endpoint& endpoint) {
-    const auto address = normalize_listen_address(endpoint.address_.view());
-    if (endpoint.port_.value() == 0) {
-        throw std::invalid_argument("listener endpoint requires a nonzero port");
-    }
-    return {address, endpoint.port_.value()};
-}
-
-// Owned TLS configuration retains passwords and PEM only until preparation
-// completes, fails, or the staged configuration is replaced or destroyed.
-class tls_secret_cleanser final {
-public:
-    explicit tls_secret_cleanser(tls_config& config) noexcept :
-        config_(config) {}
-    // Only fixed identities carry secrets; a library cleanses its own copies.
-    ~tls_secret_cleanser() {
-        auto* const fixed = std::get_if<tls_fixed_identities>(&config_.identities_);
-        if (fixed == nullptr) {
-            return;
-        }
-        cleanse_identity(fixed->primary_);
-        for (auto& sni : fixed->sni_) {
-            cleanse_identity(sni.identity_);
-        }
-        for (auto& local : fixed->local_addresses_) {
-            cleanse_identity(local.identity_);
-        }
-    }
-
-    tls_secret_cleanser(const tls_secret_cleanser&) = delete;
-    tls_secret_cleanser& operator=(const tls_secret_cleanser&) = delete;
-    tls_secret_cleanser(tls_secret_cleanser&&) = delete;
-    tls_secret_cleanser& operator=(tls_secret_cleanser&&) = delete;
-
-private:
-    tls_config& config_;
-};
+[[nodiscard]] asio::ip::tcp::endpoint listener_target(const listener_endpoint& endpoint);
 
 // replace_tls_identities() owns its tls_config from the call on; the
 // passwords and PEM copies are cleansed when the control completes or is dropped.
@@ -536,9 +385,7 @@ struct owned_tls_config final {
     owned_tls_config(const owned_tls_config&) = delete;
     owned_tls_config& operator=(const owned_tls_config&) = delete;
     owned_tls_config& operator=(owned_tls_config&&) = delete;
-    ~owned_tls_config() {
-        tls_secret_cleanser cleanser(config_);
-    }
+    ~owned_tls_config();
     tls_config config_;
 };
 
@@ -624,9 +471,33 @@ void ensure_same_http_server_tls_policy(const http_server_listener_definition::t
 void configure_http_server_client_certificates(SSL_CTX& context_value, const std::optional<http_server_listener_definition::tls_client_certificate_policy>& client_certificates);
 
 // Rejects collisions in their separate TCP and HTTP/3 UDP endpoint namespaces.
-void ensure_new_listener_endpoints(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added);
-void ensure_distinct_listen_endpoints(const owned_listen_configs& existing, const owned_listen_configs& added);
-void ensure_distinct_listen_endpoints(const http_server_listener_definition& existing, const owned_listen_configs& added);
+void check_listener_endpoint_conflict(const listener_endpoints& existing, const listener_endpoints& candidate);
+void check_listener_endpoint_conflict(const http_server_listener_definition& existing, std::span<const http_server_listener_definition> added);
+void check_listener_endpoint_conflict(std::span<const http_server_listener_definition> existing, const http_server_listener_definition& candidate);
+void check_listener_endpoint_conflict(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added);
+void check_listener_endpoint_conflict(std::span<const std::unique_ptr<http_server_listener_definition>> existing, std::span<const http_server_listener_definition> added);
+void check_listener_endpoint_conflict(std::span<const std::unique_ptr<http_server_listener_definition>> existing, const owned_listen_configs& added);
+void check_listener_endpoint_conflict(std::span<const std::unique_ptr<owned_listen_configs>> existing, const owned_listen_configs& added);
+
+// Verifies socket custody under `mutex` without allocating or closing sockets
+// under the lock, then takes ownership of `source` outside `mutex`.
+[[nodiscard]] owned_listen_configs own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, bool resolve_application_dispatch = false);
+
+struct listener_staging_target final {
+    std::mutex& mutex_;
+    std::vector<std::unique_ptr<owned_listen_configs>>& staged_;
+    std::vector<std::unique_ptr<http_server_listener_definition>>* loaded_{nullptr};
+    listener_socket_lookup owns_socket_;
+    // Runs under mutex_; returns nullptr when staging is allowed, or the
+    // std::logic_error message rejecting staging.
+    function_ref<const char*() const noexcept> check_stageable_;
+    bool resolve_application_dispatch_{false};
+};
+
+// Shared pre-start listener staging used by application and http_server_group.
+// All socket ownership checks, address normalization, and vector growth happen
+// without allocating or freeing memory while holding `target.mutex_`.
+void stage_listeners(listener_staging_target target, listen_config_source source, listener_stage operation);
 
 struct app_state;
 // Requires app_state::mutex_; only the stopped app's owners are available here.

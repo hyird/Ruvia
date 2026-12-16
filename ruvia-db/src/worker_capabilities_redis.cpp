@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "backend_capability.h"
-#include "redis_pool.h"
+#include "redis_registry.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop_ref.h"

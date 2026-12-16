@@ -543,4 +543,16 @@ using binary_header_decoder = std::variant<std::monostate, binary_request_head_d
     return std::get<binary_trailer_decoder>(decoder).accept_header(receiver, name, value);
 }
 
+[[nodiscard]] inline http_request_head_view make_websocket_connect_head_view(std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) noexcept {
+    return {
+        .method_ = "CONNECT",
+        .protocol_ = "websocket",
+        .scheme_ = scheme,
+        .authority_ = authority,
+        .target_ = target,
+        .headers_ = headers,
+        .field_source_ = source,
+    };
+}
+
 }  // namespace ruvia::detail

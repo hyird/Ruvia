@@ -14,6 +14,7 @@
 
 #include "redis_codec.h"
 #include "redis_pool.h"
+#include "redis_subscription_internal.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/lane_lease.h"

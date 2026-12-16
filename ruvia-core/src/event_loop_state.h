@@ -14,6 +14,7 @@
 #include "ruvia/worker_runtime.h"
 #include "worker_capacity.h"
 #include "worker_dispatcher.h"
+#include "worker_stop_chain.h"
 
 namespace ruvia::detail {
 

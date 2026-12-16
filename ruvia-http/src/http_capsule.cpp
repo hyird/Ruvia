@@ -108,6 +108,90 @@ http_capsule_feed_result http_capsule_decoder::feed_one(byte_view input, http_st
     return feed_impl(input, end_stream, callback_value, context_value, true, retention);
 }
 
+http_capsule_decoder::step_outcome http_capsule_decoder::finish_capsule_delivery(byte_view part, bool end_capsule, http_capsule_callback callback_value, void* context_value, bool one, bool& completed) {
+    if (callback_value) {
+        callback_value(context_value, {type_, part, end_capsule});
+    }
+    if (!end_capsule) {
+        return step_outcome::continue_;
+    }
+    completed = true;
+    return one ? step_outcome::stop_boundary : step_outcome::continue_;
+}
+
+http_capsule_decoder::step_outcome http_capsule_decoder::consume_header(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention, bool& completed) {
+    header_[header_size_++] = input.front();
+    input = input.subspan(1);
+    if (type_size_ == 0) {
+        const auto type = decode_quic_varint(byte_view(header_).first(header_size_));
+        if (!type) {
+            return step_outcome::continue_;
+        }
+        type_ = type->value_;
+        type_size_ = type->encoded_bytes_;
+    }
+    const auto length = decode_quic_varint(byte_view(header_).subspan(type_size_, header_size_ - type_size_));
+    if (!length) {
+        return step_outcome::continue_;
+    }
+    remaining_ = length->value_;
+    header_size_ = 0;
+    type_size_ = 0;
+    const bool kept_type = retention == http_capsule_retention::all || type_ == http_datagram_capsule_type;
+    if (!kept_type) {
+        // RFC 9297 section 3.2: drop and skip over it, at any length.
+        mode_ = payload_mode::skip;
+    } else if (retention == http_capsule_retention::udp_payloads && remaining_ != 0) {
+        // RFC 9298 section 4: an unknown Context ID drops the
+        // datagram, so the limit waits for the Context ID.
+        mode_ = payload_mode::context_id;
+        context_id_size_ = 0;
+    } else if (remaining_ > config_.max_capsule_bytes_) {
+        return step_outcome::limit_exceeded;
+    } else {
+        mode_ = payload_mode::deliver;
+    }
+    payload_ = remaining_ != 0;
+    if (!payload_ && kept_type) {
+        return finish_capsule_delivery({}, true, callback_value, context_value, one, completed);
+    }
+    return step_outcome::continue_;
+}
+
+http_capsule_decoder::step_outcome http_capsule_decoder::consume_context_id(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention, bool& completed) {
+    context_id_[context_id_size_++] = input.front();
+    input = input.subspan(1);
+    --remaining_;
+    const auto context_id = decode_quic_varint(byte_view(context_id_).first(context_id_size_));
+    if (!context_id && remaining_ != 0) {
+        return step_outcome::continue_;
+    }
+    payload_ = remaining_ != 0;
+    if (retention == http_capsule_retention::udp_payloads && context_id && context_id->value_ != 0) {
+        mode_ = payload_mode::skip;
+        return step_outcome::continue_;
+    }
+    // The completion call keeps this DATAGRAM; include the prefix
+    // buffered while the retention decision was pending.
+    if (context_id_size_ + remaining_ > config_.max_capsule_bytes_) {
+        return step_outcome::limit_exceeded;
+    }
+    mode_ = payload_mode::deliver;
+    return finish_capsule_delivery(byte_view(context_id_).first(context_id_size_), !payload_, callback_value, context_value, one, completed);
+}
+
+http_capsule_decoder::step_outcome http_capsule_decoder::deliver_payload(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, bool& completed) {
+    const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(input.size(), remaining_));
+    const auto part = input.first(count);
+    input = input.subspan(count);
+    remaining_ -= count;
+    payload_ = remaining_ != 0;
+    if (mode_ == payload_mode::skip) {
+        return step_outcome::continue_;
+    }
+    return finish_capsule_delivery(part, !payload_, callback_value, context_value, one, completed);
+}
+
 http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention) {
     if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
         throw std::invalid_argument("invalid HTTP stream end flag");
@@ -142,101 +226,16 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_s
         state_ = codec_state::failed;
         return http_capsule_feed_result(initial_size - input.size(), http_capsule_decode_failure(error));
     };
-    const auto limit_reached = [&]() noexcept {
-        return fail(http_capsule_decode_error::limit_exceeded);
-    };
     try {
         while (!input.empty()) {
-            if (!payload_) {
-                header_[header_size_++] = input.front();
-                input = input.subspan(1);
-                if (type_size_ == 0) {
-                    const auto type = decode_quic_varint(byte_view(header_).first(header_size_));
-                    if (!type) {
-                        continue;
-                    }
-                    type_ = type->value_;
-                    type_size_ = type->encoded_bytes_;
-                }
-                const auto length = decode_quic_varint(byte_view(header_).subspan(type_size_, header_size_ - type_size_));
-                if (!length) {
-                    continue;
-                }
-                remaining_ = length->value_;
-                header_size_ = 0;
-                type_size_ = 0;
-                const bool kept_type = retention == http_capsule_retention::all || type_ == http_datagram_capsule_type;
-                if (!kept_type) {
-                    // RFC 9297 section 3.2: drop and skip over it, at any length.
-                    mode_ = payload_mode::skip;
-                } else if (retention == http_capsule_retention::udp_payloads && remaining_ != 0) {
-                    // RFC 9298 section 4: an unknown Context ID drops the
-                    // datagram, so the limit waits for the Context ID.
-                    mode_ = payload_mode::context_id;
-                    context_id_size_ = 0;
-                } else if (remaining_ > config_.max_capsule_bytes_) {
-                    return limit_reached();
-                } else {
-                    mode_ = payload_mode::deliver;
-                }
-                payload_ = remaining_ != 0;
-                if (!payload_ && kept_type) {
-                    if (callback_value) {
-                        callback_value(context_value, {type_, {}, true});
-                    }
-                    completed = true;
-                    if (one) {
-                        break;
-                    }
-                }
-            } else if (mode_ == payload_mode::skip) {
-                const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(input.size(), remaining_));
-                input = input.subspan(count);
-                remaining_ -= count;
-                payload_ = remaining_ != 0;
-            } else if (mode_ == payload_mode::context_id) {
-                context_id_[context_id_size_++] = input.front();
-                input = input.subspan(1);
-                --remaining_;
-                const auto context_id = decode_quic_varint(byte_view(context_id_).first(context_id_size_));
-                if (!context_id && remaining_ != 0) {
-                    continue;
-                }
-                payload_ = remaining_ != 0;
-                if (retention == http_capsule_retention::udp_payloads && context_id && context_id->value_ != 0) {
-                    mode_ = payload_mode::skip;
-                    continue;
-                }
-                // The completion call keeps this DATAGRAM; include the prefix
-                // buffered while the retention decision was pending.
-                if (context_id_size_ + remaining_ > config_.max_capsule_bytes_) {
-                    return limit_reached();
-                }
-                mode_ = payload_mode::deliver;
-                if (callback_value) {
-                    callback_value(context_value, {type_, byte_view(context_id_).first(context_id_size_), !payload_});
-                }
-                if (!payload_) {
-                    completed = true;
-                    if (one) {
-                        break;
-                    }
-                }
-            } else {
-                auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(input.size(), remaining_));
-                auto part = input.first(count);
-                input = input.subspan(count);
-                remaining_ -= count;
-                payload_ = remaining_ != 0;
-                if (callback_value) {
-                    callback_value(context_value, {type_, part, !payload_});
-                }
-                if (!payload_) {
-                    completed = true;
-                    if (one) {
-                        break;
-                    }
-                }
+            const auto outcome = !payload_
+                ? consume_header(input, callback_value, context_value, one, retention, completed)
+                : (mode_ == payload_mode::context_id ? consume_context_id(input, callback_value, context_value, one, retention, completed) : deliver_payload(input, callback_value, context_value, one, completed));
+            if (outcome == step_outcome::limit_exceeded) {
+                return fail(http_capsule_decode_error::limit_exceeded);
+            }
+            if (outcome == step_outcome::stop_boundary) {
+                break;
             }
         }
         const auto consumed = initial_size - input.size();

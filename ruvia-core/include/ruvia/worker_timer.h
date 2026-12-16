@@ -17,6 +17,7 @@
 
 namespace ruvia::detail {
 class worker_dispatcher;
+class worker_timer_queue;
 struct wait_bounds_access;
 }  // namespace ruvia::detail
 
@@ -108,6 +109,7 @@ private:
     scheduling_guard* scheduling_{nullptr};
 
     friend class detail::worker_dispatcher;
+    friend class detail::worker_timer_queue;
 };
 
 // The deadline half of one worker-bound wait: the operation_options it was

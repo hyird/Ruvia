@@ -36,12 +36,7 @@ int http2_engine::on_begin_headers(const nghttp2_frame& frame) {
     if (local_connection_state_.fatal_failure() != nullptr) {
         return 0;
     }
-    if (header_observer_ != nullptr) {
-        observed_header_sequence_ = observed_frame_.observation_sequence_;
-        observed_header_stream_ = static_cast<std::uint32_t>(frame.hd.stream_id);
-        observed_field_index_ = 0;
-        observe_header(http2_header_observation_phase::begin);
-    }
+    wire_observer_.on_begin_headers(static_cast<std::uint32_t>(frame.hd.stream_id));
     if (frame.hd.type == NGHTTP2_HEADERS && receive_frame_metadata_ && (frame.hd.flags & NGHTTP2_FLAG_PRIORITY) != 0) {
         // RFC 9113 §5.3.2 priority fields are advisory metadata, queued ahead
         // of every event the frame produces.
@@ -144,7 +139,7 @@ int http2_engine::on_header(const nghttp2_frame& frame, std::string_view name, s
     if (!header_block_.has_value() || local_connection_state_.fatal_failure() != nullptr) {
         return 0;
     }
-    observe_header(http2_header_observation_phase::field, name, value);
+    wire_observer_.on_header(name, value);
     auto& block = *header_block_;
     if (block.decoded_size_.add(name, value) && accept_binary_header(block.decoder_, role_, name, value, request_target_policy_)) {
         return 0;
@@ -170,13 +165,13 @@ void http2_engine::reject_header_block(std::uint32_t stream_id, bool malformed_r
     // A peer can otherwise keep one connection alive while forcing the server to
     // decode and reset malformed request heads across almost the whole stream-id
     // space. Valid exchanges do not refill this budget.
-    if (++malformed_request_streams_ >= max_malformed_request_streams) {
+    if (!abuse_budgets_.charge_malformed_request_stream()) {
         fail_connection(http2_error_code::enhance_your_calm);
     }
 }
 
 void http2_engine::finish_header_block() {
-    observe_header(http2_header_observation_phase::end);
+    wire_observer_.on_end_headers();
     if (!header_block_.has_value()) {
         return;
     }
@@ -194,7 +189,7 @@ void http2_engine::finish_header_block() {
             return;
         }
         ++received_stream_progress_;
-        refund_non_progress_frames(0);
+        abuse_budgets_.refund_non_progress_frames();
         emit_request_headers(stream, std::move(*request).take_event());
         return;
     }
@@ -205,7 +200,7 @@ void http2_engine::finish_header_block() {
         }
         ++received_stream_progress_;
         if (!response->is_informational()) {
-            refund_non_progress_frames(0);
+            abuse_budgets_.refund_non_progress_frames();
         }
         return;
     }
@@ -214,7 +209,7 @@ void http2_engine::finish_header_block() {
         return;
     }
     ++received_stream_progress_;
-    refund_non_progress_frames(0);
+    abuse_budgets_.refund_non_progress_frames();
 }
 
 bool http2_engine::finish_response_head(http2_stream_state& stream, binary_response_head_decoder& decoder) {
@@ -302,7 +297,7 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     request.headers_ = decoder.extract_push_headers();
     stream->reserve_push(http2_push_reservation::remote, decoder.known_method());
     ++received_stream_progress_;
-    refund_non_progress_frames(0);
+    abuse_budgets_.refund_non_progress_frames();
     events_.push(http2_event(http2_push_promise_event{associated_id, promised_id, std::move(request)}));
 }
 

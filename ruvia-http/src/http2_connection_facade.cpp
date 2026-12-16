@@ -13,7 +13,6 @@
 #include "http2_engine.h"
 #include "http_binary_message.h"
 #include "http_field_kind.h"
-#include "http_received_data_target.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
@@ -79,35 +78,13 @@ namespace detail {
     return static_cast<std::uint32_t>(stream_id);
 }
 
-class http2_connection_owner_endpoint final {
-public:
-    http2_connection_owner_endpoint(http_connection_role role, const http2_engine_options& options) :
-        connection_(role, options),
-        credit_target_(http_received_data_target::create(return_credit, &connection_)) {}
-
-    http2_engine connection_;
-    http_received_data_target::owner credit_target_;
-
-private:
-    static void return_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept {
-        auto& engine = *static_cast<http2_engine*>(context);
-        // Only native stream IDs can issue credit, but a merge can exceed
-        // the width of a single window update.
-        while (bytes != 0) {
-            const auto chunk = static_cast<std::uint32_t>(bytes < UINT32_MAX ? bytes : UINT32_MAX);
-            engine.return_received_data(static_cast<std::uint32_t>(stream_id), chunk);
-            bytes -= chunk;
-        }
-    }
-};
-
 http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_connection& connection) noexcept {
-    const auto& tracker = connection.impl_->connection_.progress();
+    const auto& tracker = connection.impl_->progress();
     return {.dirty_streams_ = tracker.dirty_streams(), .wake_all_ = tracker.wake_all()};
 }
 
 void http_multiplex_progress_access::clear(http2_connection& connection) noexcept {
-    connection.impl_->connection_.clear_progress();
+    connection.impl_->clear_progress();
 }
 
 }  // namespace detail
@@ -124,8 +101,8 @@ http2_connection::http2_connection(http_connection_role role, const engine_optio
     if (options.max_concurrent_streams_ == 0 || options.max_concurrent_streams_ > 65536 || options.initial_window_size_ > 0x7fffffffU || options.max_frame_size_ < http2_default_max_frame_size || options.max_frame_size_ > http2_max_frame_size || options.max_header_list_size_ == 0 || !detail::is_valid_http_request_target_policy(options.request_target_policy_)) {
         throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
     }
-    impl_ = std::make_unique<detail::http2_connection_owner_endpoint>(role, options);
-    impl_->connection_.begin_connection();
+    impl_ = std::make_unique<detail::http2_engine>(role, options);
+    impl_->begin_connection();
 }
 
 http2_connection http2_connection::server(http2_server_options options) {
@@ -142,7 +119,7 @@ http2_connection& http2_connection::operator=(http2_connection&&) noexcept = def
 
 websocket_handshake_validation_result http2_connection::validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    if (!native_id || !impl_->connection_.websocket_connect_ready(*native_id)) {
+    if (!native_id || !impl_->websocket_connect_ready(*native_id)) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     // RFC 8441 section 5: :protocol supersedes the RFC 6455 key exchange, so
@@ -155,57 +132,47 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    return impl_->connection_.submit_websocket_handshake(*native_id, request, validation, options, generated_date);
+    return impl_->submit_websocket_handshake(*native_id, request, validation, options, generated_date);
 }
 
 http_connection_role http2_connection::role() const noexcept {
-    return impl_->connection_.role();
+    return impl_->role();
 }
 
 bool http2_connection::header_block_in_progress() const noexcept {
-    return impl_->connection_.header_block_in_progress();
+    return impl_->header_block_in_progress();
 }
 
 const std::optional<http2_peer_settings>& http2_connection::peer_settings() const& noexcept {
-    return impl_->connection_.peer_settings();
+    return impl_->peer_settings();
 }
 
 std::uint64_t http2_connection::received_stream_progress() const noexcept {
-    return impl_->connection_.received_stream_progress();
+    return impl_->received_stream_progress();
 }
 
 http2_feed_status http2_connection::feed(borrowed_text input) & {
-    return impl_->connection_.feed(input.view());
+    return impl_->feed(input.view());
 }
 
 std::optional<http2_event> http2_connection::next_event() & {
-    return impl_->connection_.next_event(*impl_->credit_target_);
+    return impl_->next_event();
 }
 
 http2_output_batch_result http2_connection::drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer, void* observer_context) {
-    return impl_->connection_.drain_output_batch(max_bytes, output, observer, observer_context);
+    return impl_->drain_output_batch(max_bytes, output, observer, observer_context);
 }
 
 bool http2_connection::wants_write() const noexcept {
-    return impl_->connection_.wants_write();
+    return impl_->wants_write();
 }
 
 tl::expected<http_stream_id, http_submit_status> http2_connection::submit_request_head(const http_request_head_view& request) {
-    return impl_->connection_.submit_request_head(request);
+    return impl_->submit_request_head(request);
 }
 
 tl::expected<http_stream_id, http_submit_status> http2_connection::submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
-    return impl_->connection_.submit_request_head(
-        {
-            .method_ = "CONNECT",
-            .protocol_ = "websocket",
-            .scheme_ = scheme,
-            .authority_ = authority,
-            .target_ = target,
-            .headers_ = headers,
-            .field_source_ = source,
-        },
-        negotiation.request_fields());
+    return impl_->submit_request_head(detail::make_websocket_connect_head_view(scheme, authority, target, headers, source), negotiation.request_fields());
 }
 
 http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, std::string_view bytes_value, http_stream_end end_stream, std::size_t max_payload_bytes) {
@@ -213,7 +180,7 @@ http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, 
     if (!native_id) {
         return {0, http_data_submit_status::closed};
     }
-    return impl_->connection_.submit_data(*native_id, bytes_value, end_stream, max_payload_bytes);
+    return impl_->submit_data(*native_id, bytes_value, end_stream, max_payload_bytes);
 }
 
 http_request_content_release_status http2_connection::release_request_content(http_stream_id stream_id) noexcept {
@@ -221,7 +188,7 @@ http_request_content_release_status http2_connection::release_request_content(ht
     if (!native_id) {
         return http_request_content_release_status::closed;
     }
-    return impl_->connection_.release_request_content(*native_id);
+    return impl_->release_request_content(*native_id);
 }
 
 http_submit_status http2_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
@@ -229,7 +196,7 @@ http_submit_status http2_connection::submit_connect_response_head(http_stream_id
     if (!native_id) {
         return http_submit_status::closed;
     }
-    return impl_->connection_.submit_connect_response_head(*native_id, response, generated_date);
+    return impl_->submit_connect_response_head(*native_id, response, generated_date);
 }
 
 http_submit_status http2_connection::submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response) {
@@ -237,7 +204,7 @@ http_submit_status http2_connection::submit_interim_response_head(http_stream_id
     if (!native_id) {
         return http_submit_status::closed;
     }
-    return impl_->connection_.submit_interim_response_head(*native_id, response);
+    return impl_->submit_interim_response_head(*native_id, response);
 }
 
 tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
@@ -245,7 +212,7 @@ tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    return impl_->connection_.submit_response_head(*native_id, response, std::move(write_plan), generated_date);
+    return impl_->submit_response_head(*native_id, response, std::move(write_plan), generated_date);
 }
 
 tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date) {
@@ -253,7 +220,7 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_c
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    return impl_->connection_.submit_streaming_response_head(*native_id, std::move(response), trailer_intent, generated_date);
+    return impl_->submit_streaming_response_head(*native_id, std::move(response), trailer_intent, generated_date);
 }
 
 http_finish_status http2_connection::finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers) {
@@ -261,7 +228,7 @@ http_finish_status http2_connection::finish_request(http_stream_id stream_id, ar
     if (!native_id) {
         return http_finish_status::closed;
     }
-    return impl_->connection_.finish_request(*native_id, trailers.span());
+    return impl_->finish_request(*native_id, trailers.span());
 }
 
 http_finish_status http2_connection::finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers) {
@@ -269,7 +236,7 @@ http_finish_status http2_connection::finish_response(http_stream_id stream_id, c
     if (!native_id) {
         return http_finish_status::closed;
     }
-    return impl_->connection_.finish_response(*native_id, trailers);
+    return impl_->finish_response(*native_id, trailers);
 }
 
 http_finish_status http2_connection::finish_stream(http_stream_id stream_id) {
@@ -277,7 +244,7 @@ http_finish_status http2_connection::finish_stream(http_stream_id stream_id) {
     if (!native_id) {
         return http_finish_status::closed;
     }
-    return impl_->connection_.finish_stream(*native_id);
+    return impl_->finish_stream(*native_id);
 }
 
 tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
@@ -285,11 +252,11 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_conn
     if (!native_id) {
         return tl::unexpected(http2_push_submit_error::invalid_state);
     }
-    return impl_->connection_.submit_push_promise(*native_id, request);
+    return impl_->submit_push_promise(*native_id, request);
 }
 
 http_submit_status http2_connection::submit_origin_advertisement(argument_list<std::string_view> origins) {
-    return impl_->connection_.submit_origin_advertisement(origins.span());
+    return impl_->submit_origin_advertisement(origins.span());
 }
 
 http_submit_status http2_connection::submit_alternative_service_advertisement(http_stream_id stream_id, std::string_view origin, std::string_view field_value) {
@@ -297,7 +264,7 @@ http_submit_status http2_connection::submit_alternative_service_advertisement(ht
     if (!native_id) {
         return http_submit_status::invalid_state;
     }
-    return impl_->connection_.submit_alternative_service_advertisement(*native_id, origin, field_value);
+    return impl_->submit_alternative_service_advertisement(*native_id, origin, field_value);
 }
 
 http_submit_status http2_connection::submit_priority_update(http_stream_id stream_id, http_priority_fields fields_value) {
@@ -305,7 +272,7 @@ http_submit_status http2_connection::submit_priority_update(http_stream_id strea
     if (!native_id) {
         return http_submit_status::invalid_state;
     }
-    return impl_->connection_.submit_priority_update(*native_id, fields_value);
+    return impl_->submit_priority_update(*native_id, fields_value);
 }
 
 http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http2_error_code error) {
@@ -313,79 +280,79 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
     if (!native_id) {
         return http_submit_status::closed;
     }
-    return impl_->connection_.submit_reset(*native_id, error);
+    return impl_->submit_reset(*native_id, error);
 }
 
 http_submit_status http2_connection::submit_ping() {
-    return impl_->connection_.submit_ping();
+    return impl_->submit_ping();
 }
 
 http_submit_status http2_connection::submit_max_concurrent_streams(std::uint32_t limit) {
-    return impl_->connection_.submit_max_concurrent_streams(limit);
+    return impl_->submit_max_concurrent_streams(limit);
 }
 
 std::size_t http2_connection::available_request_streams(std::size_t local_limit) const noexcept {
-    return impl_->connection_.available_local_request_streams(local_limit);
+    return impl_->available_local_request_streams(local_limit);
 }
 
 std::size_t http2_connection::pending_data_output_bytes(http_stream_id stream_id) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    return native_id ? impl_->connection_.pending_data_output_bytes(*native_id) : 0;
+    return native_id ? impl_->pending_data_output_bytes(*native_id) : 0;
 }
 
 std::optional<http2_send_window_state> http2_connection::send_window_state(http_stream_id stream_id) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    return native_id ? impl_->connection_.send_window_state(*native_id) : std::nullopt;
+    return native_id ? impl_->send_window_state(*native_id) : std::nullopt;
 }
 
 bool http2_connection::stream_aborted(http_stream_id stream_id) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    return !native_id || impl_->connection_.stream_aborted(*native_id);
+    return !native_id || impl_->stream_aborted(*native_id);
 }
 
 http2_stream_receive_status http2_connection::stream_receive_status(http_stream_id stream_id) const noexcept {
     const auto native_id = detail::try_http2_stream_id(stream_id);
-    return native_id ? impl_->connection_.stream_receive_status(*native_id) : http2_stream_receive_status::closed;
+    return native_id ? impl_->stream_receive_status(*native_id) : http2_stream_receive_status::closed;
 }
 
 http_submit_status http2_connection::begin_drain() {
-    return impl_->connection_.begin_drain();
+    return impl_->begin_drain();
 }
 
 http_submit_status http2_connection::finish_drain() {
-    return impl_->connection_.finish_drain();
+    return impl_->finish_drain();
 }
 
 void http2_connection::terminate(http2_error_code error) {
-    impl_->connection_.terminate(error);
+    impl_->terminate(error);
 }
 
 bool http2_connection::local_draining() const noexcept {
-    return impl_->connection_.local_draining();
+    return impl_->local_draining();
 }
 
 bool http2_connection::peer_draining() const noexcept {
-    return impl_->connection_.peer_draining();
+    return impl_->peer_draining();
 }
 
 bool http2_connection::draining() const noexcept {
-    return impl_->connection_.draining();
+    return impl_->draining();
 }
 
 bool http2_connection::drain_final() const noexcept {
-    return impl_->connection_.drain_final();
+    return impl_->drain_final();
 }
 
 bool http2_connection::drained() const noexcept {
-    return impl_->connection_.drained();
+    return impl_->drained();
 }
 
 std::optional<http2_error_code> http2_connection::connection_error() const noexcept {
-    return impl_->connection_.connection_error();
+    return impl_->connection_error();
 }
 
 std::size_t http2_connection::live_native_memory_bytes() const noexcept {
-    return impl_->connection_.live_native_memory_bytes();
+    return impl_->live_native_memory_bytes();
 }
 
 }  // namespace ruvia

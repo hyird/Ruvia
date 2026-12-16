@@ -4,10 +4,13 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -27,12 +30,18 @@
 #include <unistd.h>
 #endif
 
+#include <asio/bind_executor.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
+#include <openssl/crypto.h>
 
 #include "app_state.h"
+#include "locked_vector_ops.h"
+#include "runtime_control.h"
 #include "ruvia/app.h"
+#include "ruvia/asio_bridge.h"
+#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_server.h"
 #include "ruvia/tls_config.h"
@@ -112,6 +121,147 @@ void http_server_session_config::adopt_tls_identities(std::shared_ptr<const http
     if (auto* tls = std::get_if<http_server_listener_definition::tls>(&transport_)) {
         tls->identities_.swap(identities);
     }
+}
+
+class prepared_listener_state final {
+public:
+    explicit prepared_listener_state(worker_ref caller) :
+        caller_(std::move(caller)),
+        ready_(caller_),
+        finished_(caller_),
+        ready_receipt_(ready_.make_receipt()),
+        finished_receipt_(finished_.make_receipt()) {}
+    ~prepared_listener_state() {
+        if (decision_ == false) {
+            (void)finished_.failure();
+        }
+    }
+
+    void decide(bool activate) noexcept {
+        std::coroutine_handle<> continuation;
+        {
+            std::lock_guard lock(mutex_);
+            if (decision_) {
+                return;
+            }
+            decision_ = activate;
+            continuation = std::exchange(continuation_, {});
+        }
+        if (continuation) {
+            caller_.defer_resume(continuation);
+        }
+    }
+    struct decision_wait final {
+        prepared_listener_state& state_;
+        bool await_ready() const noexcept {
+            return false;
+        }
+        bool await_suspend(std::coroutine_handle<> continuation) noexcept {
+            std::lock_guard lock(state_.mutex_);
+            if (state_.decision_) {
+                return false;
+            }
+            state_.continuation_ = continuation;
+            return true;
+        }
+        void await_resume() const noexcept {}
+        void operator&() const = delete;
+    };
+    task<void> checkpoint(stop_token stopping) {
+        auto registration = stopping.register_callback([this]() noexcept {
+            decide(false);
+        });
+        if (stopping.stop_requested()) {
+            throw std::logic_error("prepared listener host is stopping");
+        }
+        ready_receipt_->complete();
+        ready_receipt_.reset();
+        co_await decision_wait{*this};
+        std::lock_guard lock(mutex_);
+        if (!*decision_) {
+            throw std::logic_error("prepared listener was cancelled or its host stopped");
+        }
+    }
+    void complete(std::exception_ptr failure) noexcept {
+        if (ready_receipt_) {
+            ready_receipt_->complete(failure);
+            ready_receipt_.reset();
+        }
+        finished_receipt_->complete(std::move(failure));
+        finished_receipt_.reset();
+    }
+    worker_ref caller_;
+    runtime_control_completion ready_;
+    runtime_control_completion finished_;
+
+private:
+    std::optional<runtime_control_completion::receipt> ready_receipt_;
+    std::optional<runtime_control_completion::receipt> finished_receipt_;
+    std::mutex mutex_;
+    std::optional<bool> decision_;
+    std::coroutine_handle<> continuation_;
+};
+
+task<void> prepared_listener_access::add(task<prepared_listener> preparation) {
+    auto prepared = co_await std::move(preparation);
+    co_await std::move(prepared).activate();
+}
+
+std::shared_ptr<prepared_listener_state> prepared_listener_access::make(worker_ref caller) {
+    return std::make_shared<prepared_listener_state>(std::move(caller));
+}
+
+task<prepared_listener> prepared_listener_access::launch(std::shared_ptr<prepared_listener_state> state, task<void> operation) {
+    if (!state->caller_.is_current() || !state->caller_.accepting()) {
+        throw std::logic_error("listener preparation must run on its live caller worker");
+    }
+    async_start(std::move(operation), asio::bind_executor(asio_executor(state->caller_), [state](std::exception_ptr failure) {
+        state->complete(std::move(failure));
+    }));
+    co_await state->ready_.wait();
+    if (auto failure = state->ready_.failure()) {
+        co_await state->finished_.wait();
+        (void)state->finished_.failure();
+        std::rethrow_exception(failure);
+    }
+    co_return prepared_listener(std::move(state));
+}
+
+task<void> prepared_listener_access::checkpoint(prepared_listener_state& state, stop_token stopping) {
+    return state.checkpoint(std::move(stopping));
+}
+
+task<void> prepared_listener_access::finish(prepared_listener owner, bool activate) {
+    const auto state = owner.state_;
+    if (!state || !state->caller_.is_current()) {
+        throw std::logic_error("prepared listener control must run on its preparation worker");
+    }
+    state->decide(activate);
+    co_await state->finished_.wait();
+    const auto failure = state->finished_.failure();
+    owner.state_.reset();
+    if (activate && failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+asio::ip::address normalize_listen_address(std::string_view address) {
+    if (address.empty()) {
+        throw std::invalid_argument("listen address must not be empty");
+    }
+    const auto normalized = ruvia::try_parse_asio_ip_address(address);
+    if (!normalized) {
+        throw std::invalid_argument("listen address must be a numeric IP address");
+    }
+    return *normalized;
+}
+
+asio::ip::tcp::endpoint listener_target(const listener_endpoint& endpoint) {
+    const auto address = normalize_listen_address(endpoint.address_.view());
+    if (endpoint.port_.value() == 0) {
+        throw std::invalid_argument("listener endpoint requires a nonzero port");
+    }
+    return {address, endpoint.port_.value()};
 }
 
 namespace {
@@ -449,6 +599,47 @@ void append_listen_config(std::vector<detail::http_server_listener_definition>& 
     }
 }
 
+void cleanse_secret(std::string& secret) noexcept {
+    OPENSSL_cleanse(secret.data(), secret.size());
+    secret.clear();
+}
+
+void cleanse_identity(tls_identity_config& identity) noexcept {
+    cleanse_secret(identity.private_key_password_);
+    cleanse_secret(identity.private_key_pem_);
+    cleanse_secret(identity.certificate_chain_pem_);
+}
+
+// Owned TLS configuration retains passwords and PEM only until preparation
+// completes, fails, or the staged configuration is replaced or destroyed.
+class tls_secret_cleanser final {
+public:
+    explicit tls_secret_cleanser(tls_config& config) noexcept :
+        config_(config) {}
+    // Only fixed identities carry secrets; a library cleanses its own copies.
+    ~tls_secret_cleanser() {
+        auto* const fixed = std::get_if<tls_fixed_identities>(&config_.identities_);
+        if (fixed == nullptr) {
+            return;
+        }
+        cleanse_identity(fixed->primary_);
+        for (auto& sni : fixed->sni_) {
+            cleanse_identity(sni.identity_);
+        }
+        for (auto& local : fixed->local_addresses_) {
+            cleanse_identity(local.identity_);
+        }
+    }
+
+    tls_secret_cleanser(const tls_secret_cleanser&) = delete;
+    tls_secret_cleanser& operator=(const tls_secret_cleanser&) = delete;
+    tls_secret_cleanser(tls_secret_cleanser&&) = delete;
+    tls_secret_cleanser& operator=(tls_secret_cleanser&&) = delete;
+
+private:
+    tls_config& config_;
+};
+
 class tls_secret_span_cleanser final {
 public:
     explicit tls_secret_span_cleanser(std::span<listen_config> configs) noexcept :
@@ -456,7 +647,7 @@ public:
 
     ~tls_secret_span_cleanser() {
         for (auto& config : configs_) {
-            detail::tls_secret_cleanser cleanser(config.tls_);
+            const tls_secret_cleanser cleanser(config.tls_);
         }
     }
 
@@ -599,41 +790,66 @@ detail::listener_endpoints endpoints_of(const detail::http_server_listener_defin
 
 }  // namespace
 
-void detail::listener_endpoints::require_distinct(const listener_endpoints& other) const {
-    if (address_ != other.address_) {
+detail::owned_tls_config::~owned_tls_config() {
+    const tls_secret_cleanser cleanser(config_);
+}
+
+void detail::check_listener_endpoint_conflict(const listener_endpoints& existing, const listener_endpoints& candidate) {
+    if (existing.address_ != candidate.address_) {
         return;
     }
-    for (const auto port : tcp_) {
-        if (port != 0 && std::ranges::find(other.tcp_, port) != other.tcp_.end()) {
+    for (const auto port : candidate.tcp_) {
+        if (port != 0 && std::ranges::find(existing.tcp_, port) != existing.tcp_.end()) {
             throw std::invalid_argument("duplicate listen endpoint");
         }
     }
-    if (udp_ != 0 && udp_ == other.udp_) {
+    if (candidate.udp_ != 0 && candidate.udp_ == existing.udp_) {
         throw std::invalid_argument("duplicate HTTP/3 listen endpoint");
     }
 }
 
-void detail::ensure_new_listener_endpoints(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added) {
+void detail::check_listener_endpoint_conflict(const http_server_listener_definition& existing, std::span<const http_server_listener_definition> added) {
+    const auto current = endpoints_of(existing);
     for (const auto& candidate : added) {
-        const auto endpoints = endpoints_of(candidate);
-        for (const auto& listener : existing) {
-            endpoints.require_distinct(endpoints_of(listener));
+        check_listener_endpoint_conflict(current, endpoints_of(candidate));
+    }
+}
+
+void detail::check_listener_endpoint_conflict(std::span<const http_server_listener_definition> existing, const http_server_listener_definition& candidate) {
+    const auto candidate_endpoints = endpoints_of(candidate);
+    for (const auto& listener : existing) {
+        check_listener_endpoint_conflict(endpoints_of(listener), candidate_endpoints);
+    }
+}
+
+void detail::check_listener_endpoint_conflict(std::span<const http_server_listener_definition> existing, std::span<const http_server_listener_definition> added) {
+    for (const auto& candidate : added) {
+        check_listener_endpoint_conflict(existing, candidate);
+    }
+}
+
+void detail::check_listener_endpoint_conflict(std::span<const std::unique_ptr<http_server_listener_definition>> existing, std::span<const http_server_listener_definition> added) {
+    for (const auto& listener : existing) {
+        check_listener_endpoint_conflict(*listener, added);
+    }
+}
+
+void detail::check_listener_endpoint_conflict(std::span<const std::unique_ptr<http_server_listener_definition>> existing, const owned_listen_configs& added) {
+    for (const auto& listener : existing) {
+        const auto current = endpoints_of(*listener);
+        for (const auto& candidate : added.endpoints()) {
+            check_listener_endpoint_conflict(current, candidate);
         }
     }
 }
 
-void detail::ensure_distinct_listen_endpoints(const owned_listen_configs& existing, const owned_listen_configs& added) {
-    for (const auto& candidate : added.endpoints()) {
-        for (const auto& current : existing.endpoints()) {
-            candidate.require_distinct(current);
+void detail::check_listener_endpoint_conflict(std::span<const std::unique_ptr<owned_listen_configs>> existing, const owned_listen_configs& added) {
+    for (const auto& entry : existing) {
+        for (const auto& current : entry->endpoints()) {
+            for (const auto& candidate : added.endpoints()) {
+                check_listener_endpoint_conflict(current, candidate);
+            }
         }
-    }
-}
-
-void detail::ensure_distinct_listen_endpoints(const http_server_listener_definition& existing, const owned_listen_configs& added) {
-    const auto endpoints = endpoints_of(existing);
-    for (const auto& candidate : added.endpoints()) {
-        candidate.require_distinct(endpoints);
     }
 }
 
@@ -739,7 +955,7 @@ void detail::owned_listen_configs::acquire_unowned(listen_config_source source) 
         };
         config.address_ = borrowed_text{};
         for (const auto& existing : endpoints_) {
-            endpoints.require_distinct(existing);
+            check_listener_endpoint_conflict(existing, endpoints);
         }
         endpoints_.push_back(endpoints);
     }
@@ -820,96 +1036,113 @@ void detail::owned_listen_configs::resolve_application_dispatch() {
     }
 }
 
-namespace {
-
-application& stage_application_listeners(application& app_value, detail::app_state& state, detail::listen_config_source source, detail::listener_stage operation) {
+detail::owned_listen_configs detail::own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, bool resolve_application_dispatch) {
     std::vector<native_socket> unowned_sockets;
-    unowned_sockets.reserve(detail::owned_listen_configs::count_inherited_sockets(source));
-    bool running = false;
+    unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
     bool repeated = false;
     {
-        std::lock_guard lock(state.mutex_);
-        const auto owns_socket = [&state](native_socket socket) noexcept {
-            return detail::owns_stopped_app_listener_socket(state, socket);
-        };
-        running = state.lifecycle_.active();
-        repeated = detail::owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
-    }
-    if (running) {
-        detail::owned_listen_configs::discard_rejected_source(source, unowned_sockets);
-        throw std::logic_error("cannot change listeners while app is running");
+        std::lock_guard lock(mutex);
+        repeated = owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
     }
     if (repeated) {
-        detail::owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+        owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+        throw std::invalid_argument("a listener socket was handed over twice");
+    }
+    owned_listen_configs input;
+    input.acquire_unowned(source);
+    if (resolve_application_dispatch) {
+        input.resolve_application_dispatch();
+    }
+    return input;
+}
+
+void detail::stage_listeners(listener_staging_target target, listen_config_source source, listener_stage operation) {
+    std::vector<native_socket> unowned_sockets;
+    unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
+    const char* rejection = nullptr;
+    bool repeated = false;
+    {
+        std::lock_guard lock(target.mutex_);
+        rejection = target.check_stageable_();
+        repeated = owned_listen_configs::scan_inherited_sockets(source, target.owns_socket_, unowned_sockets);
+    }
+    if (rejection != nullptr) {
+        owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+        throw std::logic_error(rejection);
+    }
+    if (repeated) {
+        owned_listen_configs::discard_rejected_source(source, unowned_sockets);
         throw std::invalid_argument("a listener socket was handed over twice");
     }
 
-    auto prepared = std::make_unique<detail::owned_listen_configs>();
+    auto prepared = std::make_unique<owned_listen_configs>();
     prepared->acquire_unowned(source);
-    prepared->resolve_application_dispatch();
+    if (target.resolve_application_dispatch_) {
+        prepared->resolve_application_dispatch();
+    }
     if (prepared->configs_.empty()) {
         throw std::invalid_argument("listen config list must not be empty");
     }
 
-    std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_staged;
-    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_loaded;
-    if (operation == detail::listener_stage::replace) {
+    std::vector<std::unique_ptr<owned_listen_configs>> retired_staged;
+    std::vector<std::unique_ptr<http_server_listener_definition>> retired_loaded;
+    if (operation == listener_stage::replace) {
         retired_staged.reserve(1U);
     }
-    for (;;) {
-        std::size_t needed_staged = 0;
-        bool committed = false;
-        {
-            std::lock_guard lock(state.mutex_);
-            const auto owns_socket = [&state](native_socket socket) noexcept {
-                return detail::owns_stopped_app_listener_socket(state, socket);
-            };
-            if (state.lifecycle_.active()) {
-                prepared->disown_matching_sockets(owns_socket);
-                throw std::logic_error("cannot change listeners while app is running");
-            }
-            if (prepared->has_matching_socket(owns_socket)) {
-                prepared->disown_matching_sockets(owns_socket);
-                throw std::invalid_argument("a listener socket was handed over twice");
-            }
-            if (operation == detail::listener_stage::append) {
-                for (const auto& loaded : state.listeners_) {
-                    detail::ensure_distinct_listen_endpoints(*loaded, *prepared);
-                }
-                for (const auto& staged : state.staged_listeners_) {
-                    detail::ensure_distinct_listen_endpoints(*staged, *prepared);
-                }
-                if (state.staged_listeners_.size() == state.staged_listeners_.capacity()) {
-                    needed_staged = (std::max)(state.staged_listeners_.capacity() * 2U, std::size_t{4});
-                } else {
-                    state.staged_listeners_.push_back(std::move(prepared));
-                    committed = true;
-                }
-            } else {
-                retired_staged.push_back(std::move(prepared));
-                retired_staged.swap(state.staged_listeners_);
-                retired_loaded.swap(state.listeners_);
-                committed = true;
-            }
+    with_locked_vector_capacity(
+        target.mutex_, target.staged_,
+        [&]() -> std::size_t {
+        if (const char* commit_rejection = target.check_stageable_()) {
+            prepared->disown_matching_sockets(target.owns_socket_);
+            throw std::logic_error(commit_rejection);
         }
-        if (committed) {
-            return app_value;
+        if (prepared->has_matching_socket(target.owns_socket_)) {
+            prepared->disown_matching_sockets(target.owns_socket_);
+            throw std::invalid_argument("a listener socket was handed over twice");
         }
-        std::vector<std::unique_ptr<detail::owned_listen_configs>> grown_staged;
-        grown_staged.reserve(needed_staged);
-        std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_growth;
-        {
-            std::lock_guard lock(state.mutex_);
-            detail::ensure_app_not_running(state.lifecycle_.active(), "cannot change listeners while app is running");
-            if (state.staged_listeners_.capacity() < grown_staged.capacity()) {
-                for (auto& existing : state.staged_listeners_) {
-                    grown_staged.push_back(std::move(existing));
-                }
-                retired_growth.swap(state.staged_listeners_);
-                state.staged_listeners_.swap(grown_staged);
+        if (operation == listener_stage::append) {
+            if (target.loaded_ != nullptr) {
+                check_listener_endpoint_conflict(*target.loaded_, *prepared);
             }
+            check_listener_endpoint_conflict(target.staged_, *prepared);
+            if (target.staged_.size() == target.staged_.capacity()) {
+                return locked_vector_growth_capacity(target.staged_.capacity());
+            }
+            target.staged_.push_back(std::move(prepared));
+            return 0;
         }
-    }
+        retired_staged.push_back(std::move(prepared));
+        retired_staged.swap(target.staged_);
+        if (target.loaded_ != nullptr) {
+            retired_loaded.swap(*target.loaded_);
+        }
+        return 0;
+    },
+        [&target]() noexcept {
+        return target.check_stageable_() == nullptr;
+    });
+}
+
+namespace {
+
+application& stage_application_listeners(application& app_value, detail::app_state& state, detail::listen_config_source source, detail::listener_stage operation) {
+    const auto owns_socket = [&state](native_socket socket) noexcept {
+        return detail::owns_stopped_app_listener_socket(state, socket);
+    };
+    const auto check_stageable = [&state]() noexcept -> const char* {
+        return state.lifecycle_.active() ? "cannot change listeners while app is running" : nullptr;
+    };
+    detail::stage_listeners(
+        detail::listener_staging_target{
+            .mutex_ = state.mutex_,
+            .staged_ = state.staged_listeners_,
+            .loaded_ = &state.listeners_,
+            .owns_socket_ = owns_socket,
+            .check_stageable_ = check_stageable,
+            .resolve_application_dispatch_ = true,
+        },
+        source, operation);
+    return app_value;
 }
 
 }  // namespace

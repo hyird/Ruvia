@@ -21,6 +21,7 @@
 #include "config_validation.h"
 #include "connection_lifecycle.h"
 #include "http_client_pool.h"
+#include "locked_vector_ops.h"
 #include "route_table.h"
 #include "runtime_control.h"
 #include "ruvia/controller.h"
@@ -187,35 +188,22 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
     if (!owned) {
         throw std::invalid_argument(null_message);
     }
-    for (;;) {
-        std::size_t needed_capacity = 0;
-        bool appended = false;
-        detail::mutate_stopped_app(app, state_value, running_message, [&](detail::app_state& current) {
-            auto& hooks = current.*member;
-            if (hooks.size() < hooks.capacity()) {
-                hooks.push_back(std::move(owned));
-                appended = true;
-            } else {
-                needed_capacity = (std::max)(hooks.capacity() * 2U, std::size_t{4});
-            }
-        });
-        if (appended) {
-            return app;
+    const auto ensure_stopped = [&state_value, running_message] {
+        detail::ensure_app_not_running(state_value.lifecycle_.active(), running_message);
+    };
+    detail::with_locked_vector_capacity(
+        state_value.mutex_, state_value.*member,
+        [&]() -> std::size_t {
+        ensure_stopped();
+        auto& hooks = state_value.*member;
+        if (hooks.size() < hooks.capacity()) {
+            hooks.push_back(std::move(owned));
+            return 0;
         }
-        std::vector<detail::callback_registration<app_hook>> grown;
-        grown.reserve(needed_capacity);
-        std::vector<detail::callback_registration<app_hook>> retired;
-        detail::mutate_stopped_app(app, state_value, running_message, [&](detail::app_state& current) {
-            auto& hooks = current.*member;
-            if (hooks.capacity() < grown.capacity()) {
-                for (auto& existing : hooks) {
-                    grown.push_back(std::move(existing));
-                }
-                retired.swap(hooks);
-                hooks.swap(grown);
-            }
-        });
-    }
+        return detail::locked_vector_growth_capacity(hooks.capacity());
+    },
+        ensure_stopped);
+    return app;
 }
 
 }  // namespace
@@ -348,37 +336,25 @@ application& application::register_http_client(http_client_config config) & {
     validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
     std::optional<detail::http_client_definition_type> retired;
-    for (;;) {
-        bool committed = false;
-        std::size_t needed_capacity = 0;
-        detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&](detail::app_state& state_value) {
-            const std::string_view alias = replacement.alias_;
-            const bool replaces_existing = std::ranges::any_of(state_value.http_clients_, [alias](const detail::http_client_definition_type& current) noexcept {
-                return std::string_view(current.alias_) == alias;
-            });
-            if (replaces_existing || state_value.http_clients_.size() < state_value.http_clients_.capacity()) {
-                upsert_named_capability_definition(state_value.http_clients_, std::move(replacement), retired);
-                committed = true;
-                return;
-            }
-            needed_capacity = (std::max)(state_value.http_clients_.capacity() * 2U, std::size_t{4});
+    const auto ensure_stopped = [this] {
+        detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure HTTP client while app is running");
+    };
+    detail::with_locked_vector_capacity(
+        state_->mutex_, state_->http_clients_,
+        [&]() -> std::size_t {
+        ensure_stopped();
+        const std::string_view alias = replacement.alias_;
+        const bool replaces_existing = std::ranges::any_of(state_->http_clients_, [alias](const detail::http_client_definition_type& current) noexcept {
+            return std::string_view(current.alias_) == alias;
         });
-        if (committed) {
-            return *this;
+        if (replaces_existing || state_->http_clients_.size() < state_->http_clients_.capacity()) {
+            upsert_named_capability_definition(state_->http_clients_, std::move(replacement), retired);
+            return 0;
         }
-        std::vector<detail::http_client_definition_type> grown;
-        grown.reserve(needed_capacity);
-        std::vector<detail::http_client_definition_type> retired_clients;
-        detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&](detail::app_state& state_value) {
-            if (state_value.http_clients_.capacity() < grown.capacity()) {
-                for (auto& existing : state_value.http_clients_) {
-                    grown.push_back(std::move(existing));
-                }
-                retired_clients.swap(state_value.http_clients_);
-                state_value.http_clients_.swap(grown);
-            }
-        });
-    }
+        return detail::locked_vector_growth_capacity(state_->http_clients_.capacity());
+    },
+        ensure_stopped);
+    return *this;
 }
 
 application& application::clear_http_clients() & {

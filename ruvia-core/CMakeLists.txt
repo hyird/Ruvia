@@ -4,6 +4,7 @@ set(ruvia_core_sources
     src/asio_bridge.cpp
     src/blocking_pool.cpp
     src/capability_scope.cpp
+    src/channel.cpp
     src/event_loop.cpp
     src/failure_report.cpp
     src/operation_abort.cpp
@@ -16,6 +17,7 @@ set(ruvia_core_sources
     src/worker_pool.cpp
     src/worker_runtime.cpp
     src/worker_signal.cpp
+    src/worker_stop_chain.cpp
     src/worker_timer.cpp
 )
 add_library(ruvia-core STATIC ${ruvia_core_sources})

@@ -95,13 +95,13 @@ void emit_response_trailer_fields(sink_type& sink, std::span<const http_header_v
     }
 }
 
-// Consume aliased names, values and descriptors before append can reallocate.
-void append_response_trailer_snapshot(std::string& output, std::span<const http_header_view> fields, std::size_t bytes) {
-    std::array<char, max_http_header_bytes> scratch;
+// Consume aliased names, values and descriptors into caller-owned scratch
+// before mutating output can reallocate them.
+[[nodiscard]] std::string_view serialize_trailers_to_scratch(std::array<char, max_http_header_bytes>& scratch, std::span<const http_header_view> fields, std::size_t bytes) noexcept {
     http_raw_wire_sink sink(scratch.data());
     emit_response_trailer_fields(sink, fields);
     check_http_wire_end(sink.position(), scratch.data() + bytes);
-    output.append(scratch.data(), bytes);
+    return {scratch.data(), bytes};
 }
 
 }  // namespace
@@ -208,7 +208,8 @@ void append_http1_response_trailers(std::string& output, const http_response_tra
         throw std::length_error("HTTP response trailers are too large");
     }
     if (detail::http_wire_inputs_overlap(output, fields)) {
-        detail::append_response_trailer_snapshot(output, fields, bytes);
+        std::array<char, max_http_header_bytes> scratch;
+        output.append(detail::serialize_trailers_to_scratch(scratch, fields, bytes));
         return;
     }
     if (output.empty()) {
@@ -261,12 +262,10 @@ void append_http1_final_chunk(std::string& output, const http_response_trailer_s
     }
     if (detail::http_wire_inputs_overlap(output, fields)) {
         std::array<char, max_http_header_bytes> scratch;
-        detail::http_raw_wire_sink sink(scratch.data());
-        detail::emit_response_trailer_fields(sink, fields);
-        detail::check_http_wire_end(sink.position(), scratch.data() + trailer_field_bytes);
+        const auto serialized = detail::serialize_trailers_to_scratch(scratch, fields, trailer_field_bytes);
         detail::reserve_geometric(output, output.size() + total_bytes);
         output.append(http1_last_chunk_prefix);
-        output.append(scratch.data(), trailer_field_bytes);
+        output.append(serialized);
         output.append(http1_trailer_section_terminator);
         return;
     }
@@ -490,131 +489,6 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
     }
     response.status_code_ = http_status::switching_protocols;
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, http_status::switching_protocols), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
-}
-
-http_response_head_buffer::http_response_head_buffer(const http_response_head_buffer& other) :
-    heap_(other.heap_) {
-    copy_committed_state(other);
-}
-
-http_response_head_buffer::http_response_head_buffer(http_response_head_buffer&& other) noexcept :
-    heap_(std::move(other.heap_)) {
-    copy_committed_state(other);
-}
-
-http_response_head_buffer& http_response_head_buffer::operator=(const http_response_head_buffer& other) {
-    if (this != &other) {
-        if (other.heap_.size() > heap_.capacity()) {
-            // Retire the old allocation only after the complete state is published.
-            std::string prepared(other.heap_);
-            heap_.swap(prepared);
-            copy_committed_state(other);
-            return *this;
-        }
-        heap_ = other.heap_;
-        copy_committed_state(other);
-    }
-    return *this;
-}
-
-http_response_head_buffer& http_response_head_buffer::operator=(http_response_head_buffer&& other) noexcept {
-    if (this != &other) {
-        // Keep the old allocation alive until both storage and state are published.
-        std::string retired(std::move(other.heap_));
-        heap_.swap(retired);
-        copy_committed_state(other);
-        return *this;
-    }
-    return *this;
-}
-
-void http_response_head_buffer::copy_committed_state(const http_response_head_buffer& other) noexcept {
-    // Heap replacement must succeed before publishing the inline bytes and state.
-    if (const auto* const stack_state = std::get_if<stack_state_type>(&other.state_)) {
-        std::memcpy(stack_.data(), other.stack_.data(), stack_state->used_);
-    }
-    state_ = other.state_;
-}
-
-void http_response_head_buffer::reset() noexcept {
-    // Publish the empty inline state before retiring storage can reenter this buffer.
-    state_.emplace<stack_state_type>();
-    http_clear_string_retaining_small(heap_, response_head_retained_heap_bytes);
-}
-
-void http_response_head_buffer::spill_to_heap(std::size_t min_capacity) {
-    heap_.reserve((std::max)(stack_.size() * 2, min_capacity));
-    heap_.assign(stack_.data(), std::get<stack_state_type>(state_).used_);
-    state_.emplace<heap_state_type>();
-}
-
-void http_response_head_buffer::append(std::string_view value) {
-    if (value.empty()) {
-        return;
-    }
-    if (auto* const stack_state = std::get_if<stack_state_type>(&state_)) {
-        if (value.size() <= stack_.size() - stack_state->used_) {
-            std::memmove(stack_.data() + stack_state->used_, value.data(), value.size());
-            stack_state->used_ += value.size();
-            return;
-        }
-        if (value.size() > heap_.max_size() - stack_state->used_) {
-            throw std::length_error("HTTP response head is too large");
-        }
-        spill_to_heap(stack_state->used_ + value.size());
-        heap_.append(value);
-        return;
-    }
-    if (value.size() > heap_.max_size() - heap_.size()) {
-        throw std::length_error("HTTP response head is too large");
-    }
-    detail::http_append_text_source(value, heap_).append(heap_);
-}
-
-void http_response_head_buffer::append(char value) {
-    if (auto* const stack_state = std::get_if<stack_state_type>(&state_)) {
-        if (stack_state->used_ < stack_.size()) {
-            stack_[stack_state->used_++] = value;
-            return;
-        }
-        spill_to_heap(stack_state->used_ + 1);
-    }
-    heap_.push_back(value);
-}
-
-void http_response_head_buffer::append_unsigned(std::uint64_t value) {
-    std::array<char, max_decimal_size> digits;
-    append(format_decimal(digits, value));
-}
-
-void http_response_head_buffer::reserve_additional(std::size_t size) {
-    if (std::holds_alternative<heap_state_type>(state_)) {
-        if (size > heap_.max_size() - heap_.size()) {
-            throw std::length_error("HTTP response head is too large");
-        }
-        detail::reserve_geometric(heap_, heap_.size() + size);
-        return;
-    }
-    const auto used = std::get<stack_state_type>(state_).used_;
-    if (size <= stack_.size() - used) {
-        return;
-    }
-    if (size > heap_.max_size() - used) {
-        throw std::length_error("HTTP response head is too large");
-    }
-    spill_to_heap(used + size);
-}
-
-std::string_view http_response_head_buffer::view() const& noexcept {
-    if (const auto* const stack_state = std::get_if<stack_state_type>(&state_)) {
-        return std::string_view(stack_.data(), stack_state->used_);
-    }
-    return std::string_view(heap_);
-}
-
-bool http_response_head_buffer::can_append_on_stack(std::size_t size) const noexcept {
-    const auto* const stack_state = std::get_if<stack_state_type>(&state_);
-    return stack_state != nullptr && size <= stack_.size() - stack_state->used_;
 }
 
 namespace {

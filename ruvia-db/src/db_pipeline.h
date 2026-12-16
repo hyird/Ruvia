@@ -486,8 +486,7 @@ db_error db_pipeline_state<io_type>::cancelled() const {
 
 template <typename io_type>
 bool db_pipeline_state<io_type>::may_share(std::uint64_t arrival) const noexcept {
-    const auto oldest = pool_.oldest_exclusive_arrival();
-    return !oldest.has_value() || arrival < *oldest;
+    return pool_.may_share(arrival);
 }
 
 // A resume from inside the reader, a stop callback or a timer would re-enter

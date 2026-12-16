@@ -83,8 +83,7 @@ private:
     // The owning session/connection keeps its stable worker_ref alive until
     // every signal waiter and scheduled resumption has joined.
     const worker_ref& worker_;
-    wait_operation* waiters_head_{nullptr};
-    wait_operation* waiters_tail_{nullptr};
+    detail::intrusive_fifo<wait_operation, &wait_operation::wait_next_> waiters_;
     std::size_t scheduled_waiters_{0};
     std::size_t reserved_waits_{0};
     bool pending_{false};

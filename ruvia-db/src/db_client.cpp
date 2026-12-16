@@ -22,7 +22,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/worker_capability.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "redis_pool.h"
+#include "redis_registry.h"
 #include "ruvia/redis_executor.h"
 #endif
 

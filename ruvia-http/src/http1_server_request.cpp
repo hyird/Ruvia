@@ -44,11 +44,18 @@ struct parsed_request_header_block final {
     http_request_expectations expectations_;
 };
 
+struct finalized_request_framing final {
+    http1_message_framing framing_;
+    http_request_expectations expectations_;
+};
+
 // RFC 9112 section 2.2: skip leading CRLF empty lines, not bare LF.
 // They count toward the head limit. Resume after the already skipped bytes.
 [[nodiscard]] std::size_t http_request_leading_empty_line_bytes(std::string_view buffer, std::size_t skipped) noexcept;
 [[nodiscard]] tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::string_view line) noexcept;
+[[nodiscard]] std::optional<http_parse_error> scan_request_line(std::string_view prefix, std::size_t& leading_bytes, std::size_t scanned_bytes, std::size_t& request_line_end, std::uint16_t& method_bytes, http_protocol_version& line_version) noexcept;
 [[nodiscard]] std::optional<http_parse_error> parse_header_fields(std::string_view section, http_protocol_version version, parsed_request_header_block& block, http_request_access::header_writer& writer);
+[[nodiscard]] tl::expected<finalized_request_framing, http_parse_error> finalize_request_framing(http_known_method known_method, http_protocol_version protocol_version, const parsed_request_header_block& block) noexcept;
 
 }  // namespace
 }  // namespace ruvia::detail
@@ -167,23 +174,13 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     }
     const auto prefix = buffer.substr(0, max_http_header_bytes);
     if (request_line_end_ == 0) {
-        leading_bytes_ = detail::http_request_leading_empty_line_bytes(prefix, leading_bytes_);
-        const auto start = prefix.substr(leading_bytes_);
-        const auto lf = prefix.find('\n', (std::max)(leading_bytes_, scanned_bytes_));
-        if (lf != std::string_view::npos) {
-            const auto line = parse_request_line(start.substr(0, lf + 1 - leading_bytes_));
-            if (!line) {
-                return fail(line.error());
-            }
-            request_line_end_ = lf + 1;
-            method_bytes_ = line->method_bytes_;
-            line_version_ = line->protocol_version_;
+        if (const auto error = detail::scan_request_line(prefix, leading_bytes_, scanned_bytes_, request_line_end_, method_bytes_, line_version_)) {
+            return fail(*error);
+        }
+        if (request_line_end_ != 0) {
             // Preserve the accepted request version before any header-section
             // failure so an HTTP/1.0 error response is not upgraded to HTTP/1.1.
             connection_plan_ = plan_http1_request_connection(line_version_, {.close_ = true});
-        } else if (!start.empty() && start != "\r" && !is_http_token_char(static_cast<unsigned char>(start.front()))) {
-            // A lone CR may still complete another leading empty line.
-            return fail(http_parse_error::invalid_request_line);
         }
     }
 
@@ -242,55 +239,11 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
         return fail(http_parse_error::missing_host);
     }
 
-    const auto content_length = block.content_length_.value();
-    const auto& transfer_encoding = block.transfer_encoding_.value();
-    if (transfer_encoding.has_value() && content_length.has_value()) {
-        return fail(http_parse_error::invalid_transfer_encoding);
+    const auto framing = detail::finalize_request_framing(known_method, protocol_version, block);
+    if (!framing) {
+        return fail(framing.error());
     }
-
-    if (known_method == http_known_method::connect) {
-        // RFC 9110 section 9.3.6: CONNECT content has no defined meaning and
-        // bytes after the head belong to the tunnel, so any content framing
-        // leaves the message boundary ambiguous. A zero Content-Length frames
-        // no content (RFC 9112 section 6.3). TRACE content (section 9.3.8) is
-        // a sender prohibition only; its framing is unambiguous, so it is
-        // framed and consumed like any other content.
-        if (transfer_encoding.has_value()) {
-            return fail(http_parse_error::invalid_transfer_encoding);
-        }
-        if (content_length.has_value() && *content_length != 0) {
-            return fail(http_parse_error::invalid_content_length);
-        }
-    }
-
-    const auto* final_chunked = transfer_encoding.has_value() ? transfer_encoding->final_chunked() : nullptr;
-    if (transfer_encoding.has_value() && final_chunked == nullptr) {
-        return fail(http_parse_error::invalid_transfer_encoding);
-    }
-
-    // RFC 9112 section 6.1: Transfer-Encoding in an HTTP/1.0 request must be treated
-    // as faulty framing; the error path closes the connection after replying.
-    if (transfer_encoding.has_value() && protocol_version == http_protocol_version::http10) {
-        return fail(http_parse_error::invalid_transfer_encoding);
-    }
-    if (block.transfer_encoding_.unsupported()) {
-        return fail(http_parse_error::unsupported_transfer_encoding);
-    }
-
-    auto expectations = block.expectations_;
-    if (protocol_version == http_protocol_version::http10) {
-        expectations.ignore_continue();
-    }
-    if (final_chunked != nullptr) {
-        body_plan_ = http1_request_body_plan(http1_message_framing::chunked(final_chunked->transfer_codings()), expectations);
-    } else if (content_length.has_value()) {
-        if (*content_length > (std::numeric_limits<std::size_t>::max)()) {
-            return fail(http_parse_error::invalid_content_length);
-        }
-        body_plan_ = http1_request_body_plan(http1_message_framing::known_length(*content_length), expectations);
-    } else {
-        body_plan_ = http1_request_body_plan(http1_message_framing::no_content(), expectations);
-    }
+    body_plan_ = http1_request_body_plan(framing->framing_, framing->expectations_);
     state_ = codec_state::finished;
     return http1_server_request_parse_result(header_bytes, decode_complete{});
 }
@@ -416,6 +369,73 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
     }
 
     return std::nullopt;
+}
+
+std::optional<http_parse_error> scan_request_line(std::string_view prefix, std::size_t& leading_bytes, std::size_t scanned_bytes, std::size_t& request_line_end, std::uint16_t& method_bytes, http_protocol_version& line_version) noexcept {
+    leading_bytes = http_request_leading_empty_line_bytes(prefix, leading_bytes);
+    const auto start = prefix.substr(leading_bytes);
+    const auto lf = prefix.find('\n', (std::max)(leading_bytes, scanned_bytes));
+    if (lf != std::string_view::npos) {
+        const auto line = parse_request_line(start.substr(0, lf + 1 - leading_bytes));
+        if (!line) {
+            return line.error();
+        }
+        request_line_end = lf + 1;
+        method_bytes = line->method_bytes_;
+        line_version = line->protocol_version_;
+    } else if (!start.empty() && start != "\r" && !is_http_token_char(static_cast<unsigned char>(start.front()))) {
+        // A lone CR may still complete another leading empty line.
+        return http_parse_error::invalid_request_line;
+    }
+    return std::nullopt;
+}
+
+tl::expected<finalized_request_framing, http_parse_error> finalize_request_framing(http_known_method known_method, http_protocol_version protocol_version, const parsed_request_header_block& block) noexcept {
+    const auto content_length = block.content_length_.value();
+    const auto& transfer_encoding = block.transfer_encoding_.value();
+    if (transfer_encoding.has_value() && content_length.has_value()) {
+        return tl::unexpected(http_parse_error::invalid_transfer_encoding);
+    }
+    if (known_method == http_known_method::connect) {
+        // RFC 9110 section 9.3.6: CONNECT content has no defined meaning and
+        // bytes after the head belong to the tunnel, so any content framing
+        // leaves the message boundary ambiguous. A zero Content-Length frames
+        // no content (RFC 9112 section 6.3). TRACE content (section 9.3.8) is
+        // a sender prohibition only; its framing is unambiguous, so it is
+        // framed and consumed like any other content.
+        if (transfer_encoding.has_value()) {
+            return tl::unexpected(http_parse_error::invalid_transfer_encoding);
+        }
+        if (content_length.has_value() && *content_length != 0) {
+            return tl::unexpected(http_parse_error::invalid_content_length);
+        }
+    }
+    const auto* final_chunked = transfer_encoding.has_value() ? transfer_encoding->final_chunked() : nullptr;
+    if (transfer_encoding.has_value() && final_chunked == nullptr) {
+        return tl::unexpected(http_parse_error::invalid_transfer_encoding);
+    }
+    // RFC 9112 section 6.1: Transfer-Encoding in an HTTP/1.0 request must be treated
+    // as faulty framing; the error path closes the connection after replying.
+    if (transfer_encoding.has_value() && protocol_version == http_protocol_version::http10) {
+        return tl::unexpected(http_parse_error::invalid_transfer_encoding);
+    }
+    if (block.transfer_encoding_.unsupported()) {
+        return tl::unexpected(http_parse_error::unsupported_transfer_encoding);
+    }
+    auto expectations = block.expectations_;
+    if (protocol_version == http_protocol_version::http10) {
+        expectations.ignore_continue();
+    }
+    if (final_chunked != nullptr) {
+        return finalized_request_framing{http1_message_framing::chunked(final_chunked->transfer_codings()), expectations};
+    }
+    if (content_length.has_value()) {
+        if (*content_length > (std::numeric_limits<std::size_t>::max)()) {
+            return tl::unexpected(http_parse_error::invalid_content_length);
+        }
+        return finalized_request_framing{http1_message_framing::known_length(*content_length), expectations};
+    }
+    return finalized_request_framing{http1_message_framing::no_content(), expectations};
 }
 
 std::size_t http_request_leading_empty_line_bytes(std::string_view buffer, std::size_t skipped) noexcept {

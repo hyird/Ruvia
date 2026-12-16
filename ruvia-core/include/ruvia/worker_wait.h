@@ -2,6 +2,7 @@
 
 #include <concepts>
 #include <coroutine>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <utility>
 
 #include "ruvia/lifetimebound.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
@@ -18,9 +20,9 @@
 #include "ruvia/worker_timer.h"
 
 // Building blocks of a worker-bound wait with a single pending waiter, as used
-// by channel and one_shot. A composed primitive owns a shared domain state
-// with a worker_wait_slot, and each of its cold wait operations owns a
-// worker_single_wait_awaiter by value:
+// by one_shot and custom single-waiter primitives. A composed primitive owns a
+// shared domain state with a worker_wait_slot, and each of its cold wait
+// operations owns a worker_single_wait_awaiter by value:
 //
 //   await_ready    start(), then under lock_state() either complete_ready()
 //                  with an outcome the domain already has, or
@@ -47,6 +49,123 @@ struct receive_access final {
         }
     }
 };
+
+enum class bounded_wait_arm_mode : std::uint8_t {
+    none,
+    regular,
+    retained_io,
+};
+
+// Shared intrusive completion node, deadline bounds, suspend-race state, and
+// stop registration for one bounded worker wait. Declare as the last member of
+// an awaiter so stop callback teardown completes before any state it touches.
+template <suspend_race_value outcome_type>
+class bounded_wait_node final : private worker_completion_node {
+public:
+    explicit bounded_wait_node(operation_options options) noexcept :
+        worker_completion_node{nullptr, &run_completion},
+        bounds_(std::move(options)) {}
+
+    bounded_wait_node(const bounded_wait_node&) = delete;
+    bounded_wait_node& operator=(const bounded_wait_node&) = delete;
+    bounded_wait_node(bounded_wait_node&& other) noexcept :
+        worker_completion_node{nullptr, &run_completion},
+        bounds_(std::move(other.bounds_)) {}
+    bounded_wait_node& operator=(bounded_wait_node&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] wait_bounds& bounds() noexcept {
+        return bounds_;
+    }
+    [[nodiscard]] const wait_bounds& bounds() const noexcept {
+        return bounds_;
+    }
+    [[nodiscard]] suspend_race_state<outcome_type>& completion() noexcept {
+        return completion_;
+    }
+    [[nodiscard]] const suspend_race_state<outcome_type>& completion() const noexcept {
+        return completion_;
+    }
+
+    void reset_stop() noexcept {
+        stop_registration_.reset();
+    }
+
+    void cancel_deadline() noexcept {
+        bounds_.cancel_deadline();
+    }
+
+    // Completion has already detached the waiter and released the domain lock.
+    // Copying `worker` pins the endpoint across completion publication.
+    void wake(worker_ref worker) noexcept {
+        this->next_ = nullptr;
+        worker.enqueue_completion_or_terminate(*this);
+    }
+
+    template <typename owner_type, void (owner_type::*on_end)(wait_status) noexcept>
+    void register_stop_callback(owner_type& owner) noexcept {
+        auto* const target = std::addressof(owner);
+        auto callback = [target]() noexcept {
+            (target->*on_end)(wait_status::cancelled);
+        };
+        static_assert(move_only_function_fits_inline<decltype(callback)>);
+        bounds_.token().register_callback(stop_registration_, std::move(callback));
+    }
+
+private:
+    static void run_completion(worker_completion_node* node) {
+        auto* const waiter = static_cast<bounded_wait_node*>(node);
+        waiter->bounds_.cancel_deadline();
+        waiter->completion_.continuation().resume();
+    }
+
+    wait_bounds bounds_;
+    suspend_race_state<outcome_type> completion_;
+    // Last so callback unregistration completes before timer and completion teardown.
+    stop_registration stop_registration_;
+};
+
+// Shared await_suspend protocol for bounded worker waits: arm the deadline
+// outside the domain lock, commit suspension under the domain lock (via
+// `commit`), reconcile timer cancellation if already completed or unbounded,
+// and register stop-token cancellation once actually suspended.
+template <
+    typename owner_type,
+    void (owner_type::*on_end)(wait_status) noexcept,
+    suspend_race_value outcome_type,
+    typename on_arm_failure_type,
+    typename commit_type>
+[[nodiscard]] bool suspend_bounded_wait(
+    bounded_wait_node<outcome_type>& wait,
+    owner_type& owner,
+    std::coroutine_handle<> continuation,
+    bounded_wait_arm_mode arm_mode,
+    on_arm_failure_type&& on_arm_failure,
+    commit_type&& commit) {
+    bool armed = true;
+    if (arm_mode != bounded_wait_arm_mode::none) {
+        try {
+            armed = arm_mode == bounded_wait_arm_mode::retained_io
+                ? wait_bounds_access::arm_io_deadline<owner_type, on_end>(wait.bounds(), owner)
+                : wait.bounds().template arm_deadline<owner_type, on_end>(owner);
+        } catch (...) {
+            return on_arm_failure(continuation);
+        }
+    }
+    bool suspended = false;
+    const auto suspend_here = [&]() noexcept {
+        suspended = wait.completion().suspend(continuation);
+    };
+    const bool still_bounded = commit(armed, suspend_here);
+    const bool bounded = arm_mode != bounded_wait_arm_mode::none && armed;
+    if (bounded && (!suspended || !still_bounded)) {
+        wait.cancel_deadline();
+    }
+    if (bounded && suspended && still_bounded && wait.bounds().token().stoppable()) {
+        wait.template register_stop_callback<owner_type, on_end>(owner);
+    }
+    return suspended;
+}
 
 }  // namespace detail
 
@@ -155,7 +274,7 @@ public:
     // The caller must release its domain lock before invoking wake().
     [[nodiscard]] deferred_wake complete_ended_wait() noexcept {
         if (waiter_ != nullptr) {
-            if (const auto ended = waiter_->bounds_.ended()) {
+            if (const auto ended = waiter_->wait_.bounds().ended()) {
                 return complete_attached(wait_result<t_type>::from_status(*ended));
             }
         }
@@ -203,21 +322,19 @@ private:
 // The awaiter is cold until start(): nothing publishes its address before
 // then, so a cold awaiter may move; a started one must stay address-stable.
 template <worker_wait_token t_type, typename state_type>
-class worker_single_wait_awaiter final : private worker_completion_node {
+class worker_single_wait_awaiter final {
 public:
     worker_single_wait_awaiter(std::shared_ptr<state_type> state_value, operation_options options) noexcept :
-        worker_completion_node{nullptr, &run_completion},
         state_(std::move(state_value)),
-        bounds_(std::move(options)) {
+        wait_(std::move(options)) {
         static_assert(worker_wait_state<state_type, t_type>);
     }
 
     worker_single_wait_awaiter(const worker_single_wait_awaiter&) = delete;
     worker_single_wait_awaiter& operator=(const worker_single_wait_awaiter&) = delete;
     worker_single_wait_awaiter(worker_single_wait_awaiter&& other) noexcept :
-        worker_completion_node{nullptr, &run_completion},
         state_(std::move(other.state_)),
-        bounds_(std::move(other.bounds_)) {}
+        wait_(std::move(other.wait_)) {}
     worker_single_wait_awaiter& operator=(worker_single_wait_awaiter&&) = delete;
     void operator&() const = delete;
 
@@ -231,7 +348,7 @@ public:
         if (!state_) {
             throw std::logic_error("worker wait cannot be awaited");
         }
-        bounds_.start(state_->worker(), affinity_message);
+        wait_.bounds().start(state_->worker(), affinity_message);
     }
     void start(const char*) && = delete;
 
@@ -258,7 +375,7 @@ public:
     // already stopped or expired wait, otherwise publishes it as the single
     // pending receiver. Returns true when the wait completed without pending.
     [[nodiscard]] bool complete_or_publish(const char* occupied_message) & {
-        if (const auto ended = bounds_.ended()) {
+        if (const auto ended = wait_.bounds().ended()) {
             complete_ready(*ended);
             return true;
         }
@@ -272,62 +389,34 @@ public:
 
     [[nodiscard]] bool suspend(std::coroutine_handle<> continuation) & {
         auto& owner_value = state();
-        auto* waiter = this;
-        // Arm the deadline outside the domain lock: the timer only fires on
-        // this worker after suspension. A concurrent complete() between
-        // await_ready and locking below may already detach this waiter.
-        bool armed = false;
-        try {
-            armed = bounds_.arm_deadline<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(*this);
-        } catch (...) {
+        return detail::suspend_bounded_wait<worker_single_wait_awaiter, &worker_single_wait_awaiter::on_end>(
+            wait_,
+            *this,
+            continuation,
+            detail::bounded_wait_arm_mode::regular,
+            [this, &owner_value](std::coroutine_handle<>) -> bool {
             auto lock = owner_value.lock_state();
-            if (owner_value.wait_slot().detach(waiter)) {
+            if (owner_value.wait_slot().detach(this)) {
                 throw;
             }
             // A completion already detached this wait and owns the outcome.
             return false;
-        }
-        bool cancel_timer = false;
-        bool suspended = false;
-        {
+        },
+            [this, &owner_value](bool armed, auto&& suspend_here) noexcept -> bool {
             auto lock = owner_value.lock_state();
             auto& slot = owner_value.wait_slot();
-            if (!armed) {
-                if (slot.detach(waiter)) {
-                    complete_ready(wait_status::worker_stopping);
-                }
-            } else if (!slot.holds(waiter)) {
-                cancel_timer = true;
+            if (!armed && slot.detach(this)) {
+                complete_ready(wait_status::worker_stopping);
             }
-            // Completion may arrive from another thread. Publish the
-            // continuation under the same lock as the result transition.
-            suspended = completion_.suspend(continuation);
-            if (!suspended) {
-                cancel_timer = true;
-            }
-        }
-        if (cancel_timer) {
-            bounds_.cancel_deadline();
-        }
-        // Registered only once the wait really suspends. A stop requested since
-        // await_ready runs the callback inline, which completes the wait as
-        // cancelled under the state lock before request_stop() returns, so a
-        // value sent on the same stack afterwards is queued, not delivered to a
-        // cancelled receiver. The callback fits the inline storage of
-        // move_only_function, so registration cannot fail.
-        if (suspended && bounds_.token().stoppable()) {
-            // Unregistration keeps the waiter and its state alive through the
-            // callback. As with close(), do not request stop under the state lock.
-            bounds_.token().register_callback(stop_registration_, [this]() noexcept {
-                on_end(wait_status::cancelled);
-            });
-        }
-        return suspended;
+            const bool still_bounded = slot.holds(this);
+            suspend_here();
+            return still_bounded;
+        });
     }
     bool suspend(std::coroutine_handle<>) && = delete;
 
     [[nodiscard]] wait_result<t_type> take_value() & noexcept {
-        return completion_.take_value();
+        return wait_.completion().take_value();
     }
     wait_result<t_type> take_value() && = delete;
 
@@ -335,7 +424,7 @@ public:
     // pre-suspend outcome so owning awaiters can reclaim its payload or slot.
     [[nodiscard]] std::optional<wait_result<t_type>> detach_ready_before_suspend() & noexcept {
         detach_before_suspend();
-        return completion_.take_ready_before_suspend();
+        return wait_.completion().take_ready_before_suspend();
     }
     std::optional<wait_result<t_type>> detach_ready_before_suspend() && = delete;
 
@@ -346,25 +435,19 @@ private:
     // Once the callback and slot are detached, no other thread can access the
     // pre-suspend result; reclaim it without the state lock.
     void detach_before_suspend() noexcept {
-        stop_registration_.reset();
+        wait_.reset_stop();
         if (!state_) {
             return;
         }
         auto lock = state_->lock_state();
-        if (completion_.unconsumed_after_suspend()) {
+        if (wait_.completion().unconsumed_after_suspend()) {
             std::terminate();
         }
         (void)state_->wait_slot().detach(this);
     }
 
-    static void run_completion(worker_completion_node* node) {
-        auto* const waiter = static_cast<worker_single_wait_awaiter*>(node);
-        waiter->bounds_.cancel_deadline();
-        waiter->completion_.continuation().resume();
-    }
-
     [[nodiscard]] bool complete_result(wait_result<t_type>&& result_value) noexcept {
-        return completion_.complete(std::move(result_value));
+        return wait_.completion().complete(std::move(result_value));
     }
 
     // Completion has already detached the intrusive waiter and released the
@@ -372,9 +455,7 @@ private:
     // unrecoverable and shares the same explicit terminate boundary as
     // worker_signal and timer cancellation.
     void wake() noexcept {
-        const auto worker = state().worker();
-        this->next_ = nullptr;
-        worker.enqueue_completion_or_terminate(*this);
+        wait_.wake(state().worker());
     }
 
     void on_end(wait_status status) noexcept {
@@ -391,11 +472,9 @@ private:
     }
 
     std::shared_ptr<state_type> state_;
-    wait_bounds bounds_;
-    suspend_race_state<wait_result<t_type>> completion_;
-    // Last so callback unregistration completes before the state, timer, and
-    // borrowed dispatcher begin destruction.
-    stop_registration stop_registration_;
+    // Last so stop callback unregistration completes before the state, timer,
+    // and borrowed dispatcher begin destruction.
+    detail::bounded_wait_node<wait_result<t_type>> wait_;
 };
 
 // Allocates a worker-bound domain state and links its shutdown_registration_

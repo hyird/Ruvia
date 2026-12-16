@@ -399,12 +399,13 @@ public:
     // driver stamps its own waiters with it to keep their order against the
     // callers waiting for a lease.
     [[nodiscard]] std::uint64_t next_arrival() noexcept {
-        return ++arrivals_;
+        return admission_gate_.next_arrival();
     }
-    // The arrival of the oldest caller still waiting for a lease, if any. One
-    // whose stop was requested no longer counts: the lease scheduler drops it
-    // at once, while the resumption that unlists it may come a turn later.
-    [[nodiscard]] std::optional<std::uint64_t> oldest_exclusive_arrival() const noexcept;
+    // Whether a shared caller with this arrival stamp may proceed ahead of any
+    // queued uncancelled exclusive waiter.
+    [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept {
+        return admission_gate_.may_share(arrival);
+    }
     // Gives a lease back after auditing session cleanliness, unless the driver
     // state keeps it for a caller of its own.
     void release_slot(std::size_t index) noexcept;
@@ -461,36 +462,11 @@ public:
     [[nodiscard]] db_error closing_error() const;
 
 private:
-    // A caller waiting for a lease, listed in arrival order while queued in
-    // the lease scheduler and unlinked immediately upon resolution.
-    class exclusive_wait final {
-    public:
-        exclusive_wait(db_pool& pool, const stop_token& stop) noexcept;
-        exclusive_wait(const exclusive_wait&) = delete;
-        exclusive_wait& operator=(const exclusive_wait&) = delete;
-        ~exclusive_wait();
-
-        void enter() noexcept;
-        void leave() noexcept;
-
-    private:
-        friend class db_pool;
-        friend class intrusive_waiter_fifo<exclusive_wait>;
-
-        db_pool& pool_;
-        const stop_token& stop_;
-        std::uint64_t arrival_;
-        exclusive_wait* previous_{nullptr};
-        exclusive_wait* next_{nullptr};
-        bool queued_{false};
-    };
-
     class lease_acquire final {
     public:
         lease_acquire(db_pool& pool, const operation_deadline& timeout, const stop_token& stop) :
             pool_(pool),
-            waiting_(pool, stop),
-            acquire_(pool.leases_.acquire(timeout, pool.config_.acquire_timeout_, stop)) {}
+            acquire_(pool.admission_gate_, pool.leases_, timeout, pool.config_.acquire_timeout_, stop) {}
         lease_acquire(const lease_acquire&) = delete;
         lease_acquire& operator=(const lease_acquire&) = delete;
         void operator&() const = delete;
@@ -499,18 +475,7 @@ private:
             return acquire_.await_ready();
         }
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            waiting_.enter();
-            acquire_.template set_on_leave<&exclusive_wait::leave>(waiting_);
-            try {
-                if (!acquire_.await_suspend(continuation)) {
-                    waiting_.leave();
-                    return false;
-                }
-                return true;
-            } catch (...) {
-                waiting_.leave();
-                throw;
-            }
+            return acquire_.await_suspend(continuation);
         }
         [[nodiscard]] std::size_t await_resume() {
             const auto index = acquire_.await_resume();
@@ -520,8 +485,7 @@ private:
 
     private:
         db_pool& pool_;
-        exclusive_wait waiting_;
-        typename leases_type::acquire_awaiter acquire_;
+        exclusive_admission_gate::acquire_awaiter<leases_type> acquire_;
     };
 
     class contiguous_slots final {
@@ -560,7 +524,6 @@ private:
     [[nodiscard]] db_statement_policy resolve_statement_policy(std::optional<db_statement_policy> policy) const noexcept {
         return policy.value_or(config_.statement_policy_);
     }
-    task<void> connect_initial_slot(std::size_t index, operation_deadline timeout, stop_token shared_stop, stop_source& startup_cancel, std::exception_ptr& first_failure);
     task<void> ensure_tls_prepared(std::size_t index, const operation_deadline& deadline);
     void wake_tls_waiters() noexcept;
     task<void> rollback_cleanup_task(std::size_t index, db_query_cache_state* cache, db_write_set& pending_invalidation);
@@ -597,8 +560,7 @@ private:
     bool tls_preparing_{false};
     contiguous_slots slots_;
     leases_type leases_;
-    std::uint64_t arrivals_{0};
-    intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
+    exclusive_admission_gate admission_gate_;
     // Declared after the lease pool, whose leases it borrows.
     [[no_unique_address]] typename driver_type::state_type state_;
     task_group maintenance_scope_;

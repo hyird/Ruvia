@@ -120,7 +120,7 @@ nghttp3_ssize http3_connection::impl::read_body_callback(nghttp3_conn*, std::int
         }
     }
     if (count == 0 && !stream.body_finished()) {
-        stream.body_reader_blocked_ = true;
+        stream.send_phase_ = send_phase::body_stalled;
         return NGHTTP3_ERR_WOULDBLOCK;
     }
     return static_cast<nghttp3_ssize>(count);
@@ -155,7 +155,7 @@ tl::expected<http3_connection::impl::stream_state*, http_response_head_error> ht
     if (stream == nullptr || stream->write_aborted()) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    if (!stream->received_head_ || stream->head_submitted() || (final_status.has_value() && final_status->is_successful() && stream->is_connect_request())) {
+    if (!stream->received_head() || stream->head_submitted() || (final_status.has_value() && final_status->is_successful() && stream->is_connect_request())) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     return stream;
@@ -180,7 +180,7 @@ std::optional<http_response_head_error> http3_connection::impl::submit_final_res
         return head_error_from(status);
     }
     if (!response.status().is_successful()) {
-        stream.tunnel_active_ = false;
+        stream.reject_connect_tunnel();
     }
     if (const auto overrides = detail::parse_http_binary_response_priority(response.headers())) {
         nghttp3_pri priority{};
@@ -234,15 +234,17 @@ http_finish_status http3_connection::impl::finish_status_from(int result) noexce
     return transport_status_from(result) == http3_transport_status::accepted ? http_finish_status::accepted : http_finish_status::closed;
 }
 
-int http3_connection::impl::resume_body_stream(stream_state& stream) noexcept {
+int http3_connection::impl::resume_body_stream(stream_state& stream, bool resume_reader) noexcept {
     // Only NGHTTP3_ERR_WOULDBLOCK suspends the pull source. An active reader
     // will see further DATA and EOF on its next pull without a scheduler hit.
-    if (stream.body_reader_blocked_) {
+    if (resume_reader) {
         const int result = nghttp3_conn_resume_stream(connection_.get(), stream.id_);
         if (result != 0) {
             return result;
         }
-        stream.body_reader_blocked_ = false;
+        if (stream.send_phase_ == send_phase::body_stalled) {
+            stream.send_phase_ = send_phase::body_open;
+        }
     }
     if (stream.write_phase_ == write_phase::blocked) {
         // Both a resume and a trailer submission can schedule frames without
@@ -253,10 +255,12 @@ int http3_connection::impl::resume_body_stream(stream_state& stream) noexcept {
 }
 
 http_finish_status http3_connection::impl::end_body_stream(stream_state& stream) {
+    const auto previous_phase = stream.send_phase_;
+    const bool was_stalled = previous_phase == send_phase::body_stalled;
     stream.send_phase_ = send_phase::body_ended;
-    const int result = resume_body_stream(stream);
+    const int result = resume_body_stream(stream, was_stalled);
     if (result != 0) {
-        stream.send_phase_ = send_phase::body_open;
+        stream.send_phase_ = previous_phase;
     }
     throw_if_no_memory(result);
     return finish_status_from(result);
@@ -273,7 +277,7 @@ http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream
         return validated.error();
     }
     auto& stream = **validated;
-    if ((role_ == http_connection_role::client && stream.is_connect_request()) || stream.tunnel_active_) {
+    if ((role_ == http_connection_role::client && stream.is_connect_request()) || stream.tunnel_active()) {
         return http_finish_status::invalid_message;
     }
     http3_field_list fields;
@@ -286,8 +290,9 @@ http_finish_status http3_connection::impl::submit_trailers(http_stream_id stream
     if (result != 0) {
         return finish_status_from(result);
     }
+    const bool was_stalled = stream.body_reader_blocked();
     stream.send_phase_ = send_phase::trailers_ended;
-    const int resume_result = resume_body_stream(stream);
+    const int resume_result = resume_body_stream(stream, was_stalled);
     throw_if_no_memory(resume_result);
     if (resume_result != 0) {
         return finish_status_from(resume_result);
@@ -335,17 +340,7 @@ http_submit_status http3_connection::submit_request_head(http_stream_id stream_i
 }
 
 http_submit_status http3_connection::submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
-    return impl_->submit_request_head(stream_id,
-        {
-            .method_ = "CONNECT",
-            .protocol_ = "websocket",
-            .scheme_ = scheme,
-            .authority_ = authority,
-            .target_ = target,
-            .headers_ = headers,
-            .field_source_ = source,
-        },
-        negotiation.request_fields());
+    return impl_->submit_request_head(stream_id, detail::make_websocket_connect_head_view(scheme, authority, target, headers, source), negotiation.request_fields());
 }
 
 http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream) {
@@ -385,8 +380,8 @@ http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream
     const bool complete = accepted == bytes.size();
     auto* owner = complete ? owned_bytes : nullptr;
     stream->body_.append(bytes.first(accepted), owner);
-    if (stream->body_reader_blocked_) {
-        const int result = impl_->resume_body_stream(*stream);
+    if (stream->body_reader_blocked()) {
+        const int result = impl_->resume_body_stream(*stream, true);
         if (result != 0) {
             stream->body_.discard_unprovided(owner);
             impl_->throw_if_no_memory(result);
@@ -541,7 +536,7 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
     if (stream->write_aborted()) {
         return http_submit_status::closed;
     }
-    if (!impl_->control_streams_bound_ || !stream->received_head_ || stream->head_submitted()) {
+    if (!impl_->control_streams_bound_ || !stream->received_head() || stream->head_submitted()) {
         return http_submit_status::invalid_state;
     }
     http3_field_list fields;

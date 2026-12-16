@@ -222,86 +222,121 @@ struct request_head_write_plan final {
     return content;
 }
 
-[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers = {}) {
-    if (!detail::is_valid_http_request_field_source(field_source)) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
+struct measured_request_head final {
+    http_request_content_plan content_{http_request_content_plan::none()};
+    detail::http1_client_request_field_facts header_facts_;
+    std::array<char, max_decimal_size> port_buffer_{};
+    std::size_t port_size_{0};
+    std::array<char, max_decimal_size> content_length_buffer_{};
+    std::size_t content_length_size_{0};
+    std::string_view absolute_scheme_{};
+    std::string_view emitted_target_{};
+    std::size_t head_bytes_{0};
+    http_request_content_indication content_indication_{http_request_content_indication::no_content};
+    http1_close_policy effective_close_policy_{http1_close_policy::allow_reuse};
+    bool connect_{false};
+    bool explicit_content_{false};
+    bool expect_continue_{false};
+    bool generate_connection_close_{false};
+
+    explicit measured_request_head(http_request_field_source field_source) noexcept :
+        header_facts_(field_source) {}
+
+    [[nodiscard]] std::string_view port_view() const& noexcept {
+        return {port_buffer_.data(), port_size_};
     }
-    const bool connect = known_method == http_known_method::connect;
-    detail::http1_client_request_field_facts header_facts(field_source);
+    [[nodiscard]] std::string_view content_length_view() const& noexcept {
+        return {content_length_buffer_.data(), content_length_size_};
+    }
+};
+
+[[nodiscard]] tl::expected<measured_request_head, http1_client_request_prepare_error> plan_and_measure_request_head(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers) noexcept {
+    if (!detail::is_valid_http_request_field_source(field_source)) {
+        return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+    }
+    measured_request_head measured(field_source);
+    measured.connect_ = known_method == http_known_method::connect;
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
-    const auto content = http1_wire_content(requested_content);
-    const bool explicit_content = content.without_content() == nullptr;
-    const auto declared = content.declared_length();
+    measured.content_ = http1_wire_content(requested_content);
+    measured.explicit_content_ = measured.content_.without_content() == nullptr;
+    const auto declared = measured.content_.declared_length();
     const bool has_declared_length = declared.has_value();
     const std::uint64_t declared_bytes = has_declared_length ? declared->value() : 0;
-    const bool chunked = explicit_content && !has_declared_length;
+    const bool chunked = measured.explicit_content_ && !has_declared_length;
     for (const auto& header : headers) {
-        if (!detail::analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()), header_facts, error)) {
-            return detail::http1_client_request_prepare_result_access::failure(error);
+        if (!detail::analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()), measured.header_facts_, error)) {
+            return tl::unexpected(error);
         }
     }
-    if (!detail::finish_http1_client_request_fields(header_facts, error)) {
-        return detail::http1_client_request_prepare_result_access::failure(error);
+    if (!detail::finish_http1_client_request_fields(measured.header_facts_, error)) {
+        return tl::unexpected(error);
     }
     // A sender that will generate trailer fields SHOULD declare them (RFC 9110
     // section 6.6.2); only chunked content has a trailer section.
-    if (header_facts.has_trailer_ && !chunked) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::trailer_requires_chunked_content);
+    if (measured.header_facts_.has_trailer_ && !chunked) {
+        return tl::unexpected(http1_client_request_prepare_error::trailer_requires_chunked_content);
     }
-    const bool expect_continue = expectation == http_client_request_expectation::continue_;
-    const auto content_indication = explicit_content && (!has_declared_length || declared_bytes != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
-    if (!is_valid_http_client_expectation(expectation, content_indication)) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::expectation_without_content);
+    measured.expect_continue_ = expectation == http_client_request_expectation::continue_;
+    measured.content_indication_ = measured.explicit_content_ && (!has_declared_length || declared_bytes != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
+    if (!is_valid_http_client_expectation(expectation, measured.content_indication_)) {
+        return tl::unexpected(http1_client_request_prepare_error::expectation_without_content);
     }
-    if (content_indication == http_request_content_indication::will_follow) {
+    if (measured.content_indication_ == http_request_content_indication::will_follow) {
         const auto content_semantics = classify_http_request_content_semantics(method);
         if (content_semantics == http_request_content_semantics::forbidden) {
-            return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
+            return tl::unexpected(http1_client_request_prepare_error::content_forbidden_for_method);
         }
         // RFC 9110 section 9.3.7 requires the media description when generating
         // OPTIONS content, not when forwarding an already received request.
-        if (field_source == http_request_field_source::generated && content_semantics == http_request_content_semantics::content_type_required && !header_facts.fields_.seen(detail::http_field_kind::content_type)) {
-            return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::options_content_type_required);
+        if (field_source == http_request_field_source::generated && content_semantics == http_request_content_semantics::content_type_required && !measured.header_facts_.fields_.seen(detail::http_field_kind::content_type)) {
+            return tl::unexpected(http1_client_request_prepare_error::options_content_type_required);
         }
     }
 
-    const bool generate_connection_close = policy.close_policy_ == http1_close_policy::close_after_response && !header_facts.connection_options_.close();
-    const auto effective_close_policy = header_facts.connection_options_.close() || generate_connection_close ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse;
+    measured.generate_connection_close_ = policy.close_policy_ == http1_close_policy::close_after_response && !measured.header_facts_.connection_options_.close();
+    measured.effective_close_policy_ = measured.header_facts_.connection_options_.close() || measured.generate_connection_close_ ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse;
 
     // Reuse each decimal token in measurement and emission. CONNECT uses the
     // same port token for both its authority target and generated Host field.
-    std::array<char, max_decimal_size> port_buffer;
-    const auto port_value = connect || origin.port() != (origin.scheme() == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}) ? format_decimal(port_buffer, origin.port().value()) : std::string_view{};
-    const auto authority_bytes = origin.host().size() + (port_value.empty() ? 0 : 1 + port_value.size());
-    std::array<char, max_decimal_size> content_length_buffer;
-    const auto content_length_value = explicit_content && has_declared_length ? format_decimal(content_length_buffer, declared_bytes) : std::string_view{};
+    if (measured.connect_ || origin.port() != (origin.scheme() == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80})) {
+        measured.port_size_ = format_decimal(measured.port_buffer_, origin.port().value()).size();
+    }
+    const auto authority_bytes = origin.host().size() + (measured.port_size_ == 0 ? 0 : 1 + measured.port_size_);
+    if (measured.explicit_content_ && has_declared_length) {
+        measured.content_length_size_ = format_decimal(measured.content_length_buffer_, declared_bytes).size();
+    }
     // absolute-form names the origin as the generated Host does, so the two
     // authorities agree (RFC 9112 section 3.2); OPTIONS * keeps only the
     // authority, with an empty path (section 3.2.4).
-    const auto absolute_scheme = connect || policy.target_form_ != http1_request_target_form::absolute
+    measured.absolute_scheme_ = measured.connect_ || policy.target_form_ != http1_request_target_form::absolute
         ? std::string_view{}
         : origin.scheme() == http_scheme::https
         ? std::string_view{"https://"}
         : std::string_view{"http://"};
-    const auto emitted_target = !absolute_scheme.empty() && target == "*" ? std::string_view{} : target;
-    const std::size_t target_bytes = connect ? authority_bytes : (absolute_scheme.empty() ? 0 : absolute_scheme.size() + authority_bytes) + emitted_target.size();
+    measured.emitted_target_ = !measured.absolute_scheme_.empty() && target == "*" ? std::string_view{} : target;
+    const std::size_t target_bytes = measured.connect_ ? authority_bytes : (measured.absolute_scheme_.empty() ? 0 : measured.absolute_scheme_.size() + authority_bytes) + measured.emitted_target_.size();
     // The caller's fields are already charged; add the request line and the
     // generated fields to the same section budget.
-    auto head_budget = header_facts.section_;
+    auto head_budget = measured.header_facts_.section_;
     const bool request_line_fits = head_budget.add(method.size()) && head_budget.add(1) && head_budget.add(target_bytes) && head_budget.add(http11_request_line_suffix.size());
     if (!request_line_fits ||
         !detail::charge_http1_wire_field(head_budget, host_prefix.size() + authority_bytes + crlf.size()) ||
         (chunked && !detail::charge_http1_wire_field(head_budget, chunked_header.size())) ||
-        (explicit_content && !chunked && !detail::charge_http1_wire_field(head_budget, content_length_prefix.size() + content_length_value.size() + crlf.size())) ||
-        (expect_continue && !detail::charge_http1_wire_field(head_budget, expect_prefix.size() + detail::http_continue_expectation_token.size() + crlf.size())) ||
-        (generate_connection_close && !detail::charge_http1_wire_field(head_budget, connection_close.size())) ||
+        (measured.explicit_content_ && !chunked && !detail::charge_http1_wire_field(head_budget, content_length_prefix.size() + measured.content_length_size_ + crlf.size())) ||
+        (measured.expect_continue_ && !detail::charge_http1_wire_field(head_budget, expect_prefix.size() + detail::http_continue_expectation_token.size() + crlf.size())) ||
+        (measured.generate_connection_close_ && !detail::charge_http1_wire_field(head_budget, connection_close.size())) ||
         !head_budget.add(crlf.size())) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::header_too_large);
+        return tl::unexpected(http1_client_request_prepare_error::header_too_large);
     }
     if (!connect_udp_headers.empty() && !validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_header);
+        return tl::unexpected(http1_client_request_prepare_error::invalid_header);
     }
-    const auto head_bytes = head_budget.bytes();
+    measured.head_bytes_ = head_budget.bytes();
+    return measured;
+}
+
+[[nodiscard]] http1_client_request_prepare_result emit_prepared_request_head(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const measured_request_head& measured, const detail::http1_client_head_output& destination) {
+    const auto head_bytes = measured.head_bytes_;
     const auto* fixed = std::get_if<std::span<char>>(&destination);
     if (fixed != nullptr && fixed->size() < head_bytes) {
         return detail::http1_client_request_prepare_result_access::buffer_too_small(head_bytes);
@@ -310,11 +345,11 @@ struct request_head_write_plan final {
     // Upgrade is the only response-planning fact that cannot be reduced to a
     // fixed-size value. Own it before mutating the caller's output buffer so an
     // allocation failure leaves request preparation transactional.
-    auto offered_upgrade_protocols = header_facts.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, header_facts) : std::string();
+    auto offered_upgrade_protocols = measured.header_facts_.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, measured.header_facts_) : std::string();
 
-    const auto content_state = expect_continue ? detail::http1_client_initial_content_state::awaiting_continue : (content_indication == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
-    auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, effective_close_policy, content_state, std::move(offered_upgrade_protocols));
-    const request_head_write_plan write_plan{origin.host(), port_value, method, absolute_scheme, emitted_target, headers, content_length_value, connect, explicit_content, expect_continue, generate_connection_close};
+    const auto content_state = measured.expect_continue_ ? detail::http1_client_initial_content_state::awaiting_continue : (measured.content_indication_ == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
+    auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols));
+    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_};
     std::string_view head;
     if (fixed != nullptr) {
         const auto output = fixed->first(head_bytes);
@@ -328,7 +363,7 @@ struct request_head_write_plan final {
         const auto& [buffer, limit] = std::get<detail::http1_client_send_buffer>(destination);
         std::string_view tail;
         if (head_bytes < limit) {
-            const auto bytes = detail::http1_immediate_content(content, expect_continue);
+            const auto bytes = detail::http1_immediate_content(measured.content_, measured.expect_continue_);
             if (bytes.size() <= limit - head_bytes) {
                 tail = bytes;
             }
@@ -340,7 +375,15 @@ struct request_head_write_plan final {
         buffer.commit(output.size());
         head = std::string_view(output.data(), head_bytes);
     }
-    return detail::http1_client_request_prepare_result_access::prepared(head, content, expect_continue, std::move(exchange_state));
+    return detail::http1_client_request_prepare_result_access::prepared(head, measured.content_, measured.expect_continue_, std::move(exchange_state));
+}
+
+[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers = {}) {
+    const auto measured = plan_and_measure_request_head(origin, method, known_method, target, headers, requested_content, expectation, field_source, policy, connect_udp_headers);
+    if (!measured) {
+        return detail::http1_client_request_prepare_result_access::failure(measured.error());
+    }
+    return emit_prepared_request_head(origin, method, known_method, target, headers, *measured, destination);
 }
 
 // CONNECT (RFC 9110 section 9.3.6): the tunnel destination is the head's

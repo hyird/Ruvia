@@ -15,6 +15,7 @@
 
 #include "app_state.h"
 #include "connection_lifecycle.h"
+#include "locked_vector_ops.h"
 #include "rate_limit.h"
 #include "route_table.h"
 #include "runtime_control.h"
@@ -158,9 +159,9 @@ struct runtime_route_candidate final {
 }
 
 task<void> enable_runtime_routes(worker_ref caller, detail::app_runtime_graph& runtime, runtime_route_candidate& candidate) {
-    detail::runtime_control_completion publication(caller);
-    detail::listener_control_list controls;
-    detail::build_worker_listener_controls(controls, runtime.workers_.size(), publication, [&runtime, &candidate](std::size_t index) noexcept {
+    return detail::run_worker_control_round(
+        std::move(caller), runtime.workers_.size(),
+        [&runtime, &candidate](std::size_t index) noexcept {
         auto& controllers = candidate.controllers_;
         auto& tables = candidate.tables_;
         auto& rate_limiters = candidate.rate_limiters_;
@@ -169,21 +170,19 @@ task<void> enable_runtime_routes(worker_ref caller, detail::app_runtime_graph& r
         }
         std::swap(runtime.workers_[index].controllers_, controllers[index]);
         runtime.workers_[index].routes_->swap(*tables[index]);
-    });
-    // Retain both plans even if stopping makes some workers refuse adoption.
-    // Once published, later additions reuse this run's compiled route ability,
-    // including when binding the first routed listener subsequently fails.
-    runtime.empty_route_plan_ = std::move(runtime.route_plan_);
-    runtime.route_plan_ = std::move(candidate.plan_);
-    runtime.routes_enabled_ = true;
-    std::exception_ptr posting_failure;
-    const bool posted = detail::dispatch_worker_listener_controls(controls, [&runtime](std::size_t index, move_only_function<void()> command) noexcept {
+    },
+        [&runtime](std::size_t index, move_only_function<void()> command) noexcept {
         return runtime.workers_[index].runtime_->runtime().post_control(std::move(command));
-    }, posting_failure);
-    co_await publication.wait();
-    if (auto failure = detail::listener_control_round_failure(publication, posted, runtime.workers_.size(), "the app began stopping before every worker adopted the routes", posting_failure)) {
-        std::rethrow_exception(failure);
-    }
+    },
+        "the app began stopping before every worker adopted the routes",
+        [&runtime, &candidate]() noexcept {
+        // Retain both plans even if stopping makes some workers refuse adoption.
+        // Once published, later additions reuse this run's compiled route ability,
+        // including when binding the first routed listener subsequently fails.
+        runtime.empty_route_plan_ = std::move(runtime.route_plan_);
+        runtime.route_plan_ = std::move(candidate.plan_);
+        runtime.routes_enabled_ = true;
+    });
 }
 
 struct app_addition_candidate final {
@@ -202,24 +201,10 @@ private:
     friend class detail::server_listener_backend<app_listener_backend>;
 
     [[nodiscard]] detail::owned_listen_configs own_listener_configs(detail::listen_config_source source) {
-        std::vector<native_socket> unowned_sockets;
-        unowned_sockets.reserve(detail::owned_listen_configs::count_inherited_sockets(source));
-        bool repeated = false;
-        {
-            std::lock_guard lock(state_->mutex_);
-            const auto owns_socket = [this](native_socket socket) noexcept {
-                return detail::owns_stopped_app_listener_socket(*state_, socket);
-            };
-            repeated = detail::owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
-        }
-        if (repeated) {
-            detail::owned_listen_configs::discard_rejected_source(source, unowned_sockets);
-            throw std::invalid_argument("a listener socket was handed over twice");
-        }
-        detail::owned_listen_configs input;
-        input.acquire_unowned(source);
-        input.resolve_application_dispatch();
-        return input;
+        const auto owns_socket = [this](native_socket socket) noexcept {
+            return detail::owns_stopped_app_listener_socket(*state_, socket);
+        };
+        return detail::own_listener_configs(state_->mutex_, source, owns_socket, true);
     }
 
     [[nodiscard]] std::shared_ptr<app_listener_backend> pin_backend() const noexcept {
@@ -236,10 +221,6 @@ private:
 
     [[nodiscard]] app_runtime_pin try_pin_stats_runtime() const {
         return app_runtime_pin::try_acquire_for_stats(state_);
-    }
-
-    [[nodiscard]] std::size_t stats_worker_count(const app_runtime_pin& pin) const noexcept {
-        return pin.runtime().workers_.size();
     }
 
     [[nodiscard]] http_server_stats worker_stats(const app_runtime_pin& pin, std::size_t worker_index) const {
@@ -392,9 +373,7 @@ private:
                 result.stored_.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(definition)));
             }
             result.sessions_ = detail::prepare_listener_sessions(result.prepared_, validation.worker_count_, observe_client_hello);
-            if (needs_routes && std::ranges::any_of(result.prepared_, [](const auto& listener) {
-                return !listener.connection_.has_value() && !listener.request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener.transport_);
-            })) {
+            if (needs_routes && std::ranges::any_of(result.prepared_, detail::listener_uses_routes)) {
                 result.routes_.emplace(prepare_runtime_routes(*state, validation.worker_count_));
             }
             return result;
@@ -423,71 +402,50 @@ private:
             }
         }
 #endif
+        const auto ensure_running = [this] {
+            (void)running_runtime(*state_, "listeners can be added only while the app is running");
+        };
         {
             std::lock_guard lock(state_->mutex_);
-            (void)running_runtime(*state_, "listeners can be added only while the app is running");
-            for (const auto& existing : state_->listeners_) {
-                detail::ensure_new_listener_endpoints(std::span(existing.get(), 1), prepared);
-            }
+            ensure_running();
+            detail::check_listener_endpoint_conflict(state_->listeners_, prepared);
         }
         if (candidate.routes_) {
             co_await enable_runtime_routes(std::move(caller), runtime, *candidate.routes_);
         }
         detail::listener_addition_slots slots;
-        std::vector<std::optional<std::size_t>> relative_http3_slots;
-        relative_http3_slots.reserve(prepared.size());
-        std::size_t added_http3_count = 0;
-        for (const auto& definition : prepared) {
-            relative_http3_slots.push_back(definition.http3_.has_value() ? std::optional<std::size_t>(added_http3_count++) : std::nullopt);
-        }
-        slots.http3_slots_.reserve(prepared.size());
+        slots.http3_slots_.resize(prepared.size());
         for (;;) {
-            std::vector<std::unique_ptr<detail::http_server_listener_definition>> grown_listeners;
-            std::vector<std::optional<asio::ip::tcp::endpoint>> grown_slots;
             std::size_t needed_listeners = 0;
             std::size_t needed_slots = 0;
             {
                 std::lock_guard lock(state_->mutex_);
-                (void)running_runtime(*state_, "listeners can be added only while the app is running");
-                needed_listeners = state_->listeners_.size() + prepared.size();
-                needed_slots = runtime.listener_slots_.size() + prepared.size();
-                if (state_->listeners_.capacity() >= needed_listeners && runtime.listener_slots_.capacity() >= needed_slots) {
+                ensure_running();
+                const auto required_listeners = state_->listeners_.size() + prepared.size();
+                const auto required_slots = runtime.listener_slots_.size() + prepared.size();
+                if (state_->listeners_.capacity() >= required_listeners && runtime.listener_slots_.capacity() >= required_slots) {
 #if defined(RUVIA_ENABLE_HTTP3)
                     if (created_directory != nullptr) {
                         runtime.http3_directory_ = std::move(created_directory);
                     }
 #endif
                     slots.first_slot_ = runtime.listener_slots_.size();
-                    runtime.listener_slots_.resize(needed_slots);
-                    const auto base_http3 = runtime.http3_slot_count_;
-                    runtime.http3_slot_count_ += added_http3_count;
-                    for (const auto relative_slot : relative_http3_slots) {
-                        slots.http3_slots_.push_back(relative_slot ? std::optional<std::size_t>(base_http3 + *relative_slot) : std::nullopt);
-                    }
+                    runtime.listener_slots_.resize(required_slots);
+                    detail::assign_http3_slots(prepared, runtime.http3_slot_count_, slots.http3_slots_);
                     co_return slots;
                 }
+                if (state_->listeners_.capacity() < required_listeners) {
+                    needed_listeners = required_listeners;
+                }
+                if (runtime.listener_slots_.capacity() < required_slots) {
+                    needed_slots = required_slots;
+                }
             }
-            grown_listeners.reserve(needed_listeners);
-            grown_slots.reserve(needed_slots);
-            std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_listeners;
-            std::vector<std::optional<asio::ip::tcp::endpoint>> retired_slots;
-            {
-                std::lock_guard lock(state_->mutex_);
-                (void)running_runtime(*state_, "listeners can be added only while the app is running");
-                if (state_->listeners_.capacity() < grown_listeners.capacity()) {
-                    for (auto& existing : state_->listeners_) {
-                        grown_listeners.push_back(std::move(existing));
-                    }
-                    retired_listeners.swap(state_->listeners_);
-                    state_->listeners_.swap(grown_listeners);
-                }
-                if (runtime.listener_slots_.capacity() < grown_slots.capacity()) {
-                    for (const auto& existing : runtime.listener_slots_) {
-                        grown_slots.push_back(existing);
-                    }
-                    retired_slots.swap(runtime.listener_slots_);
-                    runtime.listener_slots_.swap(grown_slots);
-                }
+            if (needed_listeners != 0) {
+                detail::ensure_capacity_outside_lock(state_->mutex_, state_->listeners_, needed_listeners, ensure_running);
+            }
+            if (needed_slots != 0) {
+                detail::ensure_capacity_outside_lock(state_->mutex_, runtime.listener_slots_, needed_slots, ensure_running);
             }
         }
     }

@@ -1,11 +1,9 @@
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <limits>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -17,6 +15,7 @@
 
 #include "db_compiled_plan.h"
 #include "db_query_storage.h"
+#include "db_query_writer.h"
 #include "db_sql_dialect.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_query.h"
@@ -89,39 +88,6 @@ void dedup_sorted_tables(std::vector<std::string>& tables) {
     tables.erase(first, last);
 }
 
-bool is_mariadb_bare_function_name(std::string_view name) noexcept {
-    if (name.empty() || name.size() > 64) {
-        return false;
-    }
-    const auto is_ascii_letter = [](char value) noexcept {
-        return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
-    };
-    if (!is_ascii_letter(name.front()) && name.front() != '_') {
-        return false;
-    }
-    return std::ranges::all_of(name.substr(1), [&](char value) noexcept {
-        return is_ascii_letter(value) || (value >= '0' && value <= '9') || value == '_' || value == '$';
-    });
-}
-
-void reject_pg_syntax_function(std::string_view name) {
-    struct syntax_function final {
-        std::string_view name_;
-        const char* error_;
-    };
-    static constexpr std::array<syntax_function, 4> syntax_functions{{
-        {"coalesce", "PostgreSQL COALESCE is SQL syntax; use db_expr::coalesce()"},
-        {"nullif", "PostgreSQL NULLIF is SQL syntax; use db_expr::null_if()"},
-        {"greatest", "PostgreSQL GREATEST is SQL syntax; use db_expr::greatest()"},
-        {"least", "PostgreSQL LEAST is SQL syntax; use db_expr::least()"},
-    }};
-    for (const auto& function : syntax_functions) {
-        if (http_ascii_equals_ignore_case(name, function.name_)) {
-            throw std::invalid_argument(function.error_);
-        }
-    }
-}
-
 [[nodiscard]] bool same_db_value(const db_value& a, const db_value& b, bool exact) noexcept {
     if (a.type() != b.type()) {
         return false;
@@ -153,587 +119,6 @@ void reject_pg_syntax_function(std::string_view name) {
     }
     return false;
 }
-
-struct date_part_sql_spec final {
-    std::string_view token_;
-    std::string_view pg_feature_{};
-};
-
-constexpr std::array<date_part_sql_spec, 11> date_part_sql_specs{{
-    {"YEAR"},
-    {"MONTH"},
-    {"DAY"},
-    {"HOUR"},
-    {"MINUTE"},
-    {"SECOND"},
-    {"WEEK"},
-    {"QUARTER"},
-    {"EPOCH", "EXTRACT EPOCH"},
-    {"DOW", "EXTRACT DOW"},
-    {"DOY", "EXTRACT DOY"},
-}};
-static_assert(static_cast<std::size_t>(db_extract_part::doy) + 1 == date_part_sql_specs.size());
-
-struct binary_operator_sql_spec final {
-    std::string_view pg_token_;
-    std::string_view maria_token_{};
-    std::string_view pg_feature_{};
-};
-
-constexpr std::string_view pg_extended_operator_feature = "PostgreSQL JSON, array, regex or network operator";
-
-constexpr std::array<binary_operator_sql_spec, 47> binary_operator_sql_specs{{
-    {"="},
-    {"<>"},
-    {"<"},
-    {"<="},
-    {">"},
-    {">="},
-    {"AND"},
-    {"OR"},
-    {"+"},
-    {"-"},
-    {"*"},
-    {"/"},
-    {"%"},
-    {"||"},
-    {"LIKE"},
-    {"NOT LIKE"},
-    {"IN"},
-    {"NOT IN"},
-    {"IS DISTINCT FROM", "<=>"},
-    {"IS NOT DISTINCT FROM", "<=>"},
-    {"&"},
-    {"|"},
-    {"#", "^"},
-    {"ILIKE", {}, "ILIKE"},
-    {"NOT ILIKE", {}, "NOT ILIKE"},
-    {"->", {}, pg_extended_operator_feature},
-    {"->>", {}, pg_extended_operator_feature},
-    {"#>", {}, pg_extended_operator_feature},
-    {"#>>", {}, pg_extended_operator_feature},
-    {"@>", {}, pg_extended_operator_feature},
-    {"<@", {}, pg_extended_operator_feature},
-    {"?", {}, pg_extended_operator_feature},
-    {"?|", {}, pg_extended_operator_feature},
-    {"?&", {}, pg_extended_operator_feature},
-    {"||", {}, pg_extended_operator_feature},
-    {"-", {}, pg_extended_operator_feature},
-    {"#-", {}, pg_extended_operator_feature},
-    {"@>", {}, pg_extended_operator_feature},
-    {"<@", {}, pg_extended_operator_feature},
-    {"&&", {}, pg_extended_operator_feature},
-    {"~", {}, pg_extended_operator_feature},
-    {"~*", {}, pg_extended_operator_feature},
-    {">>", {}, pg_extended_operator_feature},
-    {">>=", {}, pg_extended_operator_feature},
-    {"<<", {}, pg_extended_operator_feature},
-    {"<<=", {}, pg_extended_operator_feature},
-    {"&&", {}, pg_extended_operator_feature},
-}};
-static_assert(static_cast<std::size_t>(db_binary_op::inet_overlap) + 1 == binary_operator_sql_specs.size());
-
-// How a bound PostgreSQL parameter is typed in compiled SQL. By default it is
-// sent untyped and PostgreSQL infers its type from the surrounding SQL: the
-// other operand, the target column, the parameter type of the selected
-// function or operator overload, a Boolean context, an explicit cast. A value
-// carries its C++ value category only where PostgreSQL provably cannot type an
-// unknown parameter: "any" and polymorphic-only function arguments, numeric
-// and boolean operands of arithmetic operators whose operands are all bound
-// values, the null predicates, and CASE, COALESCE, NULLIF, GREATEST and LEAST
-// over bound values only, which PostgreSQL would otherwise resolve as text.
-enum class pg_parameter_cast : std::uint8_t {
-    // The surrounding SQL types the value.
-    context,
-    // Nothing types the value: signed integers render ::int8, unsigned
-    // integers ::numeric, doubles ::float8, booleans ::bool and text ::text.
-    value_category,
-    // Exact integer arithmetic or a numeric-only parameter.
-    numeric,
-    // Bare integer bitwise operands use bigint's signed range.
-    bitwise_integer,
-    // The PostgreSQL signature at this position accepts only int4; other
-    // values stay untyped.
-    int4,
-};
-
-struct pg_function_parameter_casts final {
-    std::string_view name_;
-    // Bit i selects argument i; bit 31 also selects the rest of a variadic tail.
-    std::uint32_t value_category_positions_{0};
-    std::uint32_t int4_positions_{0};
-    pg_parameter_cast numeric_first_{pg_parameter_cast::context};
-    bool type_ordered_value_{false};
-    pg_parameter_cast integer_prefix_cast_{pg_parameter_cast::context};
-    std::uint8_t binary_numeric_positions_{0};
-    // Zero selects all positional operands.
-    std::uint8_t integer_prefix_size_{2};
-};
-
-constexpr std::uint32_t pg_every_argument = ~std::uint32_t{0};
-// Every argument after a leading text one (a separator or format string).
-constexpr std::uint32_t pg_after_first_argument = ~std::uint32_t{1};
-
-[[nodiscard]] constexpr bool is_integer_db_value_type(db_value_type type) noexcept {
-    return type == db_value_type::signed_value || type == db_value_type::unsigned_value;
-}
-
-[[nodiscard]] bool is_numeric_or_null_value(const db_query_storage& s, const db_query_node& node) noexcept {
-    if (node.kind_ != db_node_kind::value) {
-        return false;
-    }
-    const auto type = s.values_[node.value_index()].type();
-    return is_integer_db_value_type(type) || type == db_value_type::double_ || type == db_value_type::null;
-}
-
-// Built-ins that need help selecting a type: polymorphic arguments, positions
-// restricted to int4, and numeric inputs to overloaded functions. Other
-// arguments keep the type of their selected overload.
-// Function names are emitted quoted, so the match is exact.
-constexpr std::array pg_function_parameter_cast_table{
-    pg_function_parameter_casts{"abs", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"any_value", 0b1, 0},
-    pg_function_parameter_casts{"array_agg", 0b1, 0},
-    pg_function_parameter_casts{"array_length", 0, 0b10},
-    pg_function_parameter_casts{"array_lower", 0, 0b10},
-    pg_function_parameter_casts{"array_upper", 0, 0b10},
-    pg_function_parameter_casts{"avg", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"bit_and", 0, 0, pg_parameter_cast::bitwise_integer},
-    pg_function_parameter_casts{"bit_or", 0, 0, pg_parameter_cast::bitwise_integer},
-    pg_function_parameter_casts{"bit_xor", 0, 0, pg_parameter_cast::bitwise_integer},
-    pg_function_parameter_casts{"ceil", 0, 0, pg_parameter_cast::numeric},
-    pg_function_parameter_casts{"ceiling", 0, 0, pg_parameter_cast::numeric},
-    pg_function_parameter_casts{"chr", 0, 0b1},
-    pg_function_parameter_casts{"concat", pg_every_argument, 0},
-    pg_function_parameter_casts{"concat_ws", pg_after_first_argument, 0},
-    pg_function_parameter_casts{"count", 0b1, 0},
-    pg_function_parameter_casts{"first_value", 0b1, 0},
-    pg_function_parameter_casts{"floor", 0, 0, pg_parameter_cast::numeric},
-    pg_function_parameter_casts{"format", pg_after_first_argument, 0},
-    pg_function_parameter_casts{.name_ = "gcd", .integer_prefix_cast_ = pg_parameter_cast::value_category},
-    pg_function_parameter_casts{.name_ = "generate_series", .integer_prefix_cast_ = pg_parameter_cast::value_category, .integer_prefix_size_ = 0},
-    pg_function_parameter_casts{"json_agg", 0b1, 0},
-    pg_function_parameter_casts{"json_agg_strict", 0b1, 0},
-    pg_function_parameter_casts{"json_build_array", pg_every_argument, 0},
-    pg_function_parameter_casts{"json_build_object", pg_every_argument, 0},
-    pg_function_parameter_casts{"json_object_agg", 0b11, 0},
-    pg_function_parameter_casts{"json_object_agg_strict", 0b11, 0},
-    pg_function_parameter_casts{"json_object_agg_unique", 0b11, 0},
-    pg_function_parameter_casts{"json_object_agg_unique_strict", 0b11, 0},
-    pg_function_parameter_casts{"jsonb_agg", 0b1, 0},
-    pg_function_parameter_casts{"jsonb_agg_strict", 0b1, 0},
-    pg_function_parameter_casts{"jsonb_build_array", pg_every_argument, 0},
-    pg_function_parameter_casts{"jsonb_build_object", pg_every_argument, 0},
-    pg_function_parameter_casts{"jsonb_object_agg", 0b11, 0},
-    pg_function_parameter_casts{"jsonb_object_agg_strict", 0b11, 0},
-    pg_function_parameter_casts{"jsonb_object_agg_unique", 0b11, 0},
-    pg_function_parameter_casts{"jsonb_object_agg_unique_strict", 0b11, 0},
-    pg_function_parameter_casts{"lag", 0, 0b10},
-    pg_function_parameter_casts{"last_value", 0b1, 0},
-    pg_function_parameter_casts{.name_ = "lcm", .integer_prefix_cast_ = pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"lead", 0, 0b10},
-    pg_function_parameter_casts{"left", 0, 0b10},
-    pg_function_parameter_casts{.name_ = "log", .binary_numeric_positions_ = 0b11},
-    pg_function_parameter_casts{"lpad", 0, 0b10},
-    pg_function_parameter_casts{"make_date", 0, 0b111},
-    pg_function_parameter_casts{"make_interval", 0, 0b111111},
-    pg_function_parameter_casts{"make_time", 0, 0b11},
-    pg_function_parameter_casts{"make_timestamp", 0, 0b11111},
-    pg_function_parameter_casts{"make_timestamptz", 0, 0b11111},
-    pg_function_parameter_casts{"max", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"min", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{.name_ = "mod", .integer_prefix_cast_ = pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"mode", 0, 0, pg_parameter_cast::context, true},
-    pg_function_parameter_casts{"nth_value", 0b1, 0b10},
-    pg_function_parameter_casts{"ntile", 0, 0b1},
-    pg_function_parameter_casts{"num_nonnulls", pg_every_argument, 0},
-    pg_function_parameter_casts{"num_nulls", pg_every_argument, 0},
-    pg_function_parameter_casts{"percentile_disc", 0, 0, pg_parameter_cast::context, true},
-    pg_function_parameter_casts{"pg_typeof", 0b1, 0},
-    pg_function_parameter_casts{.name_ = "pow", .integer_prefix_cast_ = pg_parameter_cast::numeric},
-    pg_function_parameter_casts{.name_ = "power", .integer_prefix_cast_ = pg_parameter_cast::numeric},
-    pg_function_parameter_casts{"regexp_replace", 0, 0b11000},
-    pg_function_parameter_casts{"repeat", 0, 0b10},
-    pg_function_parameter_casts{"right", 0, 0b10},
-    pg_function_parameter_casts{.name_ = "round", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
-    pg_function_parameter_casts{"rpad", 0, 0b10},
-    pg_function_parameter_casts{"split_part", 0, 0b100},
-    pg_function_parameter_casts{"substr", 0, 0b110},
-    pg_function_parameter_casts{"substring", 0, 0b110},
-    pg_function_parameter_casts{"sum", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"to_char", 0, 0, pg_parameter_cast::value_category},
-    pg_function_parameter_casts{"to_json", 0b1, 0},
-    pg_function_parameter_casts{"to_jsonb", 0b1, 0},
-    pg_function_parameter_casts{"trim_array", 0, 0b10},
-    pg_function_parameter_casts{.name_ = "trunc", .int4_positions_ = 0b10, .numeric_first_ = pg_parameter_cast::numeric, .binary_numeric_positions_ = 0b1},
-    pg_function_parameter_casts{.name_ = "width_bucket", .int4_positions_ = 0b1000, .integer_prefix_cast_ = pg_parameter_cast::numeric, .integer_prefix_size_ = 3},
-};
-
-static_assert(std::ranges::is_sorted(pg_function_parameter_cast_table, {}, &pg_function_parameter_casts::name_));
-
-[[nodiscard]] const pg_function_parameter_casts* find_pg_function_parameter_casts(std::string_view function) noexcept {
-    constexpr std::string_view catalog = "pg_catalog.";
-    if (function.starts_with(catalog)) {
-        function.remove_prefix(catalog.size());
-    }
-    const auto found = std::ranges::lower_bound(pg_function_parameter_cast_table, function, {}, &pg_function_parameter_casts::name_);
-    return found != pg_function_parameter_cast_table.end() && found->name_ == function ? &*found : nullptr;
-}
-
-// Two unknown arithmetic operands select no overload. Bitwise integer
-// operands need an integral SQL type rather than the wider numeric category.
-// Concatenation resolves unknown || unknown to text || text.
-[[nodiscard]] pg_parameter_cast pg_binary_operand_cast(db_binary_op value) noexcept {
-    switch (value) {
-        case db_binary_op::add:
-        case db_binary_op::subtract:
-        case db_binary_op::multiply:
-        case db_binary_op::divide:
-        case db_binary_op::modulo:
-            return pg_parameter_cast::value_category;
-        case db_binary_op::bit_and:
-        case db_binary_op::bit_or:
-        case db_binary_op::bit_xor:
-            return pg_parameter_cast::bitwise_integer;
-        default:
-            return pg_parameter_cast::context;
-    }
-}
-
-[[nodiscard]] bool is_comparison_operator(db_binary_op op) noexcept {
-    switch (op) {
-        case db_binary_op::equal:
-        case db_binary_op::not_equal:
-        case db_binary_op::less:
-        case db_binary_op::less_equal:
-        case db_binary_op::greater:
-        case db_binary_op::greater_equal:
-        case db_binary_op::is_distinct_from:
-        case db_binary_op::is_not_distinct_from:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// A bound non-NULL value: it has no SQL type until a cast or its context gives one.
-[[nodiscard]] bool is_untyped_value(const db_query_storage& s, const db_query_node& node) noexcept {
-    return node.kind_ == db_node_kind::value && s.values_[node.value_index()].type() != db_value_type::null;
-}
-
-// Only bare integers acquire the bitwise range contract. Other numeric and
-// boolean values retain their category; strings retain SQL context because a
-// reused parameter may already have been typed by an earlier reference.
-[[nodiscard]] pg_parameter_cast pg_operator_operand_cast(const db_query_storage& s, const db_query_node& node, pg_parameter_cast cast) noexcept {
-    if (!is_untyped_value(s, node)) {
-        return pg_parameter_cast::context;
-    }
-    const auto type = s.values_[node.value_index()].type();
-    if (type == db_value_type::string || type == db_value_type::bytes) {
-        return pg_parameter_cast::context;
-    }
-    return cast == pg_parameter_cast::bitwise_integer && !is_integer_db_value_type(type) ? pg_parameter_cast::value_category : cast;
-}
-
-// PostgreSQL's Bind message counts parameters in an Int16 (protocol 3.0).
-constexpr std::size_t max_postgresql_parameters = 65535;
-
-[[nodiscard]] bool contains_pg_positional_parameter(std::string_view text) noexcept {
-    const auto parameters = count_db_sql_parameters(text, db_driver::postgresql);
-    return !parameters.valid_ || parameters.count_ != 0;
-}
-
-class query_sql_writer final {
-public:
-    query_sql_writer(db_driver driver, db_parameter_mode mode) :
-        policy_(&sql_dialect_policy(driver)),
-        mode_(mode) {}
-
-    std::string sql_;
-    std::vector<db_value> params_;
-
-    [[nodiscard]] const db_dialect_policy& policy() const noexcept {
-        return *policy_;
-    }
-
-    [[nodiscard]] db_driver driver() const noexcept {
-        return policy_->driver_;
-    }
-
-    [[nodiscard]] bool pg() const noexcept {
-        return policy_->supports_pg_extensions_;
-    }
-
-    [[noreturn]] static void unsupported(std::string_view feature) {
-        throw std::invalid_argument(std::string(feature) + " is not supported by this database dialect");
-    }
-
-    void require_pg(std::string_view feature) const {
-        if (!pg()) {
-            unsupported(feature);
-        }
-    }
-
-    void identifier(std::string_view name) {
-        append_db_identifier(sql_, name, policy());
-    }
-
-    void qualified(std::string_view name) {
-        append_db_qualified_identifier(sql_, name, policy());
-    }
-
-    void function_name(std::string_view name) {
-        if (!pg() && is_mariadb_bare_function_name(name)) {
-            sql_ += name;
-        } else {
-            qualified(name);
-        }
-    }
-
-    void excluded_column(std::string_view column) {
-        if (pg()) {
-            sql_ += "excluded.";
-            identifier(column);
-        } else {
-            sql_ += "VALUES(";
-            identifier(column);
-            sql_ += ')';
-        }
-    }
-
-    void default_values() {
-        sql_ += policy_->default_values_clause_;
-    }
-
-    void unbounded_limit_for_offset() {
-        if (!pg()) {
-            sql_ += " LIMIT 18446744073709551615";
-        }
-    }
-
-    void row_lock_clause(const db_stored_lock& lock) {
-        switch (lock.mode_) {
-            case db_row_lock_mode::update:
-                sql_ += " FOR UPDATE";
-                break;
-            case db_row_lock_mode::no_key_update:
-                require_pg("FOR NO KEY UPDATE");
-                sql_ += " FOR NO KEY UPDATE";
-                break;
-            case db_row_lock_mode::share:
-                sql_ += policy_->share_lock_clause_;
-                break;
-            case db_row_lock_mode::key_share:
-                require_pg("FOR KEY SHARE");
-                sql_ += " FOR KEY SHARE";
-                break;
-        }
-        if (!lock.tables_.empty()) {
-            require_pg("row lock OF");
-            sql_ += " OF ";
-            for (std::size_t i = 0; i < lock.tables_.size(); ++i) {
-                if (i != 0) {
-                    sql_ += ", ";
-                }
-                identifier(lock.tables_[i]);
-            }
-        }
-        if (lock.nowait_) {
-            sql_ += " NOWAIT";
-        }
-        if (lock.skip_locked_) {
-            if (!pg() && lock.mode_ != db_row_lock_mode::update) {
-                unsupported("SKIP LOCKED for a shared lock");
-            }
-            sql_ += " SKIP LOCKED";
-        }
-    }
-
-    [[nodiscard]] std::string_view binary_operator_token(db_binary_op op) const {
-        const auto op_index = static_cast<std::size_t>(op);
-        if (op_index >= binary_operator_sql_specs.size()) {
-            std::terminate();
-        }
-        const auto& op_spec = binary_operator_sql_specs[op_index];
-        if (!op_spec.pg_feature_.empty()) {
-            require_pg(op_spec.pg_feature_);
-        }
-        return (!pg() && !op_spec.maria_token_.empty()) ? op_spec.maria_token_ : op_spec.pg_token_;
-    }
-
-    // `cast` refines PostgreSQL parameter typing for the position the value
-    // fills. Bare bitwise integers share the same range and SQL type in bound
-    // and literal output; other casts leave literals to PostgreSQL's parser.
-    void bound(const db_value& value, pg_parameter_cast cast = pg_parameter_cast::context) {
-        append_parameter(value, cast);
-    }
-
-    // Binds value node `index` of `s`. PostgreSQL numbers each node once,
-    // however often grouped or repeated SQL emits it.
-    void bound_node(const db_query_storage& s, std::size_t index, pg_parameter_cast cast) {
-        const auto val_index = s.nodes_[index].value_index();
-        append_parameter(s.values_[val_index], cast, &s, val_index);
-    }
-
-    void number(std::uint64_t value) {
-        if (pg()) {
-            if (!std::in_range<std::int64_t>(value)) {
-                throw std::invalid_argument("PostgreSQL row count or offset exceeds bigint range");
-            }
-            bound(db_value(static_cast<std::int64_t>(value)));
-        } else {
-            bound(db_value(value));
-        }
-    }
-
-    void type(const db_stored_type& value) {
-        append_db_type_name(sql_, value.data_type_, value.custom_name_, value.length_, value.precision_, value.scale_, value.array_, policy(), db_sql_type_usage::cast);
-    }
-
-private:
-    void append_parameter(const db_value& value, pg_parameter_cast cast, const db_query_storage* value_owner = nullptr, std::size_t value_index = 0) {
-        const auto value_type = value.type();
-        const bool postgres = pg();
-        const bool bitwise_integer = postgres && cast == pg_parameter_cast::bitwise_integer;
-        if (bitwise_integer && value_type == db_value_type::unsigned_value && value.unsigned_value() > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
-            throw std::invalid_argument("PostgreSQL integer bitwise operand exceeds bigint range");
-        }
-        if (mode_ == db_parameter_mode::literal || value_type == db_value_type::null) {
-            const bool decimal = postgres && cast == pg_parameter_cast::numeric;
-            if (bitwise_integer || decimal) {
-                sql_ += '(';
-            }
-            append_db_literal(sql_, value, policy());
-            if (bitwise_integer || decimal) {
-                // Cast the whole literal, including a possible minus.
-                sql_ += bitwise_integer ? ")::int8" : ")::numeric";
-            }
-            return;
-        }
-        auto* const position = postgres && value_owner != nullptr ? parameter_position(*value_owner, value_index) : nullptr;
-        if (position != nullptr && *position != 0) {
-            pg_parameter(*position, value, cast);
-            return;
-        }
-        if (postgres && params_.size() == max_postgresql_parameters) {
-            throw std::length_error("PostgreSQL statement exceeds 65535 bound parameters");
-        }
-        // 即使输入来自另一条已编译语句，也只采用当前语句的类型上下文。
-        db_value_access::set_pg_contextual(params_.emplace_back(value), false);
-        if (position != nullptr) {
-            *position = static_cast<std::uint32_t>(params_.size());
-        }
-        if (postgres) {
-            pg_parameter(params_.size(), value, cast);
-        } else {
-            sql_ += '?';
-        }
-    }
-
-    // Sized to `s.values_.size()` rather than raw node capacity so historical
-    // or non-value AST nodes never bloat the parameter map.
-    [[nodiscard]] std::uint32_t* parameter_position(const db_query_storage& s, std::size_t value_index) {
-        if (positions_owner_ != &s) {
-            const auto value_count = s.values_.size();
-            if (inline_positions_owner_ == nullptr && value_count <= inline_positions_.size()) {
-                inline_positions_owner_ = &s;
-                std::fill_n(inline_positions_.data(), value_count, std::uint32_t{0});
-                positions_ = inline_positions_.data();
-            } else if (inline_positions_owner_ == &s) {
-                positions_ = inline_positions_.data();
-            } else {
-                const auto existing = std::ranges::find_if(parameter_positions_, [&s](const auto& entry_value) noexcept {
-                    return entry_value.owner_ == &s;
-                });
-                if (existing != parameter_positions_.end()) {
-                    positions_ = existing->positions_.data();
-                } else {
-                    auto& added = parameter_positions_.emplace_back(&s, std::vector<std::uint32_t>(value_count, 0));
-                    positions_ = added.positions_.data();
-                }
-            }
-            positions_owner_ = &s;
-        }
-        return &positions_[value_index];
-    }
-
-    void pg_parameter(std::size_t position, const db_value& value, pg_parameter_cast cast) {
-        sql_ += '$';
-        append_db_number(sql_, static_cast<std::uint64_t>(position));
-        const auto type = value.type();
-        const bool integer = type == db_value_type::signed_value || type == db_value_type::unsigned_value;
-        if (cast == pg_parameter_cast::bitwise_integer) {
-            sql_ += "::int8";
-            return;
-        }
-        if (cast == pg_parameter_cast::numeric) {
-            sql_ += "::numeric";
-            return;
-        }
-        if (cast == pg_parameter_cast::int4 && integer) {
-            sql_ += "::int4";
-            return;
-        }
-        if (cast == pg_parameter_cast::context || cast == pg_parameter_cast::int4) {
-            // 同一 $n 只有一个协议 OID。任一引用依赖上下文时，保留服务端推导。
-            if (integer || type == db_value_type::bool_) {
-                db_value_access::set_pg_contextual(params_[position - 1], true);
-            }
-            return;
-        }
-        switch (type) {
-            case db_value_type::signed_value:
-                sql_ += "::int8";
-                break;
-            case db_value_type::unsigned_value:
-                // The whole uint64 range exceeds bigint; numeric holds every
-                // value exactly, independent of the bound value.
-                sql_ += "::numeric";
-                break;
-            case db_value_type::double_:
-                sql_ += "::float8";
-                break;
-            case db_value_type::bool_:
-                sql_ += "::bool";
-                break;
-            case db_value_type::string:
-                sql_ += "::text";
-                break;
-            case db_value_type::bytes:
-                sql_ += "::bytea";
-                break;
-            case db_value_type::civil_date:
-                sql_ += "::date";
-                break;
-            case db_value_type::utc_microseconds:
-                sql_ += "::timestamptz";
-                break;
-            case db_value_type::uuid:
-                sql_ += "::uuid";
-                break;
-            case db_value_type::decimal:
-                sql_ += "::numeric";
-                break;
-            case db_value_type::null:
-                break;
-        }
-    }
-
-    const db_dialect_policy* policy_;
-    db_parameter_mode mode_;
-    // One dense table per compiled storage, indexed by value slot and holding
-    // its 1-based parameter number (0: not yet bound); positions_ caches the
-    // table of positions_owner_.
-    struct storage_parameter_positions final {
-        const db_query_storage* owner_{nullptr};
-        std::vector<std::uint32_t> positions_;
-    };
-    std::array<std::uint32_t, 32> inline_positions_{};
-    const db_query_storage* inline_positions_owner_{nullptr};
-    std::vector<storage_parameter_positions> parameter_positions_;
-    const db_query_storage* positions_owner_{nullptr};
-    std::uint32_t* positions_{nullptr};
-};
 
 }  // namespace
 
@@ -1329,53 +714,353 @@ private:
         }
         return false;
     }
+
+    void expr_raw_sql(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        has_opaque_sql_ = true;
+        const auto tail_text = arena_text(s, n.text_);
+        const auto named = arena_named_args(s, n.named_span());
+        if (output_.pg() && mode_ == db_parameter_mode::bound && (contains_pg_positional_parameter(tail_text) || std::ranges::any_of(named, [](const auto& part) {
+            return contains_pg_positional_parameter(part.name_);
+        }))) {
+            // It would silently address the compiler's own numbering.
+            throw std::invalid_argument("raw SQL cannot contain PostgreSQL positional parameters; pass value() arguments");
+        }
+        output_.sql_ += '(';
+        for (const auto& part : named) {
+            output_.sql_ += part.name_;
+            // A following negative literal or `*` would otherwise
+            // start a `--` line comment or a `/*` block comment.
+            if (!part.name_.empty() && (part.name_.back() == '-' || part.name_.back() == '/')) {
+                output_.sql_ += ' ';
+            }
+            expr(s, part.expression_, depth);
+        }
+        output_.sql_ += tail_text;
+        output_.sql_ += ')';
+    }
+
+    void expr_column_or_star(const db_query_storage& s, const db_query_node& n) {
+        const auto qualifier = arena_text(s, n.qualifier_index());
+        if (!qualifier.empty()) {
+            output_.qualified(qualifier);
+            output_.sql_ += '.';
+        }
+        if (n.kind_ == db_node_kind::star) {
+            output_.sql_ += '*';
+        } else {
+            output_.identifier(arena_text(s, n.text_));
+        }
+    }
+
+    void expr_call(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        const auto fn_name = arena_text(s, n.text_);
+        switch (n.kind_) {
+            case db_node_kind::coalesce:
+                output_.sql_ += "COALESCE";
+                break;
+            case db_node_kind::null_if:
+                output_.sql_ += "NULLIF";
+                break;
+            case db_node_kind::greatest:
+                output_.sql_ += "GREATEST";
+                break;
+            case db_node_kind::least:
+                output_.sql_ += "LEAST";
+                break;
+            case db_node_kind::function:
+                if (output_.pg()) {
+                    reject_pg_syntax_function(fn_name);
+                }
+                [[fallthrough]];
+            default:
+                output_.function_name(fn_name);
+                break;
+        }
+        output_.sql_ += '(';
+        if (n.kind_ == db_node_kind::aggregate && n.flag_) {
+            output_.sql_ += "DISTINCT ";
+        }
+        function_arguments(s, n, fn_name, depth);
+        const auto named = arena_named_args(s, n.named_span());
+        if (!named.empty()) {
+            output_.require_pg("named function arguments");
+            if (!n.args_.empty()) {
+                output_.sql_ += ", ";
+            }
+            separated(named, [&](const auto& arg) {
+                output_.identifier(arg.name_);
+                output_.sql_ += " => ";
+                expr(s, arg.expression_, depth);
+            });
+        }
+        const auto agg_orders = arena_orders(s, n.orders_span());
+        if (!agg_orders.empty()) {
+            output_.require_pg("ordered aggregate");
+            output_.sql_ += " ORDER BY ";
+            orders(s, agg_orders, depth);
+        }
+        output_.sql_ += ')';
+    }
+
+    void expr_unary(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        // Negation retains the value category; bitwise NOT selects an
+        // integer type for bare integer operands. Null predicates take
+        // any category. NOT and IS TRUE/FALSE coerce theirs to boolean.
+        const auto left_id = n.left_node();
+        const auto& operand = s.nodes_.at(left_id);
+        const auto op = n.unary_op();
+        auto operand_cast = pg_parameter_cast::context;
+        if (output_.pg()) {
+            if (op == db_unary_operator::negate || op == db_unary_operator::bit_not) {
+                operand_cast = pg_operator_operand_cast(s, operand, op == db_unary_operator::bit_not ? pg_parameter_cast::bitwise_integer : pg_parameter_cast::value_category);
+            } else if ((op == db_unary_operator::is_null || op == db_unary_operator::is_not_null) && is_untyped_value(s, operand)) {
+                operand_cast = pg_parameter_cast::value_category;
+            }
+        }
+        output_.sql_ += '(';
+        switch (op) {
+            case db_unary_operator::not_:
+                output_.sql_ += "NOT ";
+                expr(s, left_id, depth);
+                break;
+            case db_unary_operator::negate:
+                // Keep the operator apart from its operand: a negative
+                // literal would otherwise render "--5", which
+                // PostgreSQL lexes as a line comment, and "~-5", which
+                // it lexes as the single operator "~-".
+                output_.sql_ += "- ";
+                expr(s, left_id, depth, false, operand_cast);
+                break;
+            case db_unary_operator::bit_not:
+                output_.sql_ += "~ ";
+                expr(s, left_id, depth, false, operand_cast);
+                break;
+            default:
+                expr(s, left_id, depth, false, operand_cast);
+                switch (op) {
+                    case db_unary_operator::is_null:
+                        output_.sql_ += " IS NULL";
+                        break;
+                    case db_unary_operator::is_not_null:
+                        output_.sql_ += " IS NOT NULL";
+                        break;
+                    case db_unary_operator::is_true:
+                        output_.sql_ += " IS TRUE";
+                        break;
+                    case db_unary_operator::is_false:
+                        output_.sql_ += " IS FALSE";
+                        break;
+                    case db_unary_operator::is_not_true:
+                        output_.sql_ += " IS NOT TRUE";
+                        break;
+                    case db_unary_operator::is_not_false:
+                        output_.sql_ += " IS NOT FALSE";
+                        break;
+                    default:
+                        std::terminate();
+                }
+        }
+        output_.sql_ += ')';
+    }
+
+    void expr_between(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        const auto args = arena_node_list(s, n.args_);
+        const auto operand_cast = output_.pg() && mode_ == db_parameter_mode::bound && std::ranges::all_of(args, [&](auto arg) {
+            return is_numeric_or_null_value(s, s.nodes_[arg]);
+        })
+            ? pg_parameter_cast::value_category
+            : pg_parameter_cast::context;
+        output_.sql_ += '(';
+        expr(s, args[0], depth, false, operand_cast);
+        output_.sql_ += n.flag_ ? " NOT BETWEEN " : " BETWEEN ";
+        expr(s, args[1], depth, false, operand_cast);
+        output_.sql_ += " AND ";
+        expr(s, args[2], depth, false, operand_cast);
+        output_.sql_ += ')';
+    }
+
+    void expr_array(const db_query_storage& s, const db_query_node& n, std::size_t depth, bool explicit_array_type) {
+        output_.require_pg("SQL arrays");
+        const auto args = arena_node_list(s, n.args_);
+        // Bound scalars alone can otherwise infer text[]. Preserve
+        // numeric and boolean families without choosing between them.
+        std::optional<bool> boolean_elements;
+        const auto element_cast = !explicit_array_type && mode_ == db_parameter_mode::bound && std::ranges::all_of(args, [&](auto arg) {
+            const auto& element = s.nodes_[arg];
+            if (element.kind_ != db_node_kind::value) {
+                return false;
+            }
+            const auto type = s.values_[element.value_index()].type();
+            if (type == db_value_type::null) {
+                return true;
+            }
+            const bool is_boolean = type == db_value_type::bool_;
+            if ((boolean_elements && *boolean_elements != is_boolean) ||
+                (!is_boolean && !is_integer_db_value_type(type) && type != db_value_type::double_)) {
+                return false;
+            }
+            boolean_elements = is_boolean;
+            return true;
+        })
+            ? pg_parameter_cast::value_category
+            : pg_parameter_cast::context;
+        output_.sql_ += "ARRAY[";
+        expressions(s, args, depth, false, element_cast, explicit_array_type);
+        output_.sql_ += ']';
+    }
+
+    void expr_tuple_or_list(const db_query_storage& s, const db_query_node& n, std::size_t depth, pg_parameter_cast cast) {
+        const auto args = arena_node_list(s, n.args_);
+        if (args.empty()) {
+            throw std::invalid_argument("empty SQL tuple or list");
+        }
+        output_.sql_ += n.kind_ == db_node_kind::tuple ? "ROW(" : "(";
+        expressions(s, args, depth, false, n.kind_ == db_node_kind::list ? cast : pg_parameter_cast::context);
+        output_.sql_ += ')';
+    }
+
+    void expr_cast(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        const auto& cast_type = s.types_[n.type_index()];
+        output_.sql_ += "CAST(";
+        // A named type can resolve array elements without a written [].
+        expr(s, n.left_node(), depth, false, pg_parameter_cast::context, cast_type.array_ || !cast_type.custom_name_.empty());
+        output_.sql_ += " AS ";
+        output_.type(cast_type);
+        output_.sql_ += ')';
+    }
+
+    void expr_case(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        const auto args = arena_node_list(s, n.args_);
+        const auto else_id = n.left_node();
+        // Only result arms choose the type; a typed arm supplies
+        // the context for other arms. With no such arm, PostgreSQL
+        // would choose text for all bound results.
+        auto use_value_category = output_.pg() && mode_ == db_parameter_mode::bound &&
+            (else_id == no_db_node || s.nodes_[else_id].kind_ == db_node_kind::value);
+        for (std::size_t i = 1; use_value_category && i < args.size(); i += 2) {
+            use_value_category = s.nodes_[args[i]].kind_ == db_node_kind::value;
+        }
+        const auto result = [&](std::size_t id) {
+            // Text still resolves naturally or is coerced by a
+            // sibling's type, just like an unknown SQL string.
+            const auto result_cast = use_value_category && s.values_[s.nodes_[id].value_index()].type() != db_value_type::string
+                ? pg_parameter_cast::value_category
+                : pg_parameter_cast::context;
+            expr(s, id, depth, false, result_cast);
+        };
+        output_.sql_ += "CASE";
+        for (std::size_t i = 0; i < args.size(); i += 2) {
+            output_.sql_ += " WHEN ";
+            expr(s, args[i], depth);
+            output_.sql_ += " THEN ";
+            result(args[i + 1]);
+        }
+        if (else_id != no_db_node) {
+            output_.sql_ += " ELSE ";
+            result(else_id);
+        }
+        output_.sql_ += " END";
+    }
+
+    void expr_window(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        expr(s, n.left_node(), depth);
+        output_.sql_ += " OVER (";
+        bool space = false;
+        const auto partition_args = arena_node_list(s, n.args_);
+        if (!partition_args.empty()) {
+            output_.sql_ += "PARTITION BY ";
+            expressions(s, partition_args, depth);
+            space = true;
+        }
+        const auto win_orders = arena_orders(s, n.orders_span());
+        if (!win_orders.empty()) {
+            if (space) {
+                output_.sql_ += ' ';
+            }
+            output_.sql_ += "ORDER BY ";
+            orders(s, win_orders, depth);
+            space = true;
+        }
+        if (n.frame_index() != no_db_node) {
+            if (space) {
+                output_.sql_ += ' ';
+            }
+            const auto& frame = s.window_frames_[n.frame_index()];
+            if (frame.start_.kind_ == db_frame_boundary::unbounded_following || frame.end_.kind_ == db_frame_boundary::unbounded_preceding || frame.start_.kind_ > frame.end_.kind_) {
+                throw std::invalid_argument("invalid window frame boundaries");
+            }
+            switch (frame.kind_) {
+                case db_window_frame_kind::rows:
+                    output_.sql_ += "ROWS";
+                    break;
+                case db_window_frame_kind::range:
+                    output_.sql_ += "RANGE";
+                    break;
+                case db_window_frame_kind::groups:
+                    output_.require_pg("GROUPS window frame");
+                    output_.sql_ += "GROUPS";
+                    break;
+            }
+            output_.sql_ += " BETWEEN ";
+            boundary(frame.start_);
+            output_.sql_ += " AND ";
+            boundary(frame.end_);
+        }
+        output_.sql_ += ')';
+    }
+
+    void expr_within_group(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        output_.require_pg("ordered-set aggregate");
+        const auto fn_id = n.left_node();
+        expr(s, fn_id, depth);
+        output_.sql_ += " WITHIN GROUP (ORDER BY ";
+        const auto& function = s.nodes_[fn_id];
+        const auto* casts = function.kind_ == db_node_kind::aggregate || function.kind_ == db_node_kind::function
+            ? find_pg_function_parameter_casts(arena_text(s, function.text_))
+            : nullptr;
+        // WITHIN GROUP sort values are the aggregate's input arguments.
+        orders(s, arena_orders(s, n.orders_span()), depth, false, casts && casts->type_ordered_value_ ? pg_parameter_cast::value_category : pg_parameter_cast::context);
+        output_.sql_ += ')';
+    }
+
+    void expr_extract(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        const auto& spec = date_part_sql_spec_for(n.extract_part());
+        if (!spec.pg_feature_.empty()) {
+            output_.require_pg(spec.pg_feature_);
+        }
+        output_.sql_ += "EXTRACT(";
+        output_.sql_ += spec.token_;
+        output_.sql_ += " FROM ";
+        expr(s, n.left_node(), depth);
+        output_.sql_ += ')';
+    }
+
+    void expr_at_time_zone(const db_query_storage& s, const db_query_node& n, std::size_t depth) {
+        output_.require_pg("AT TIME ZONE");
+        const auto right_id = n.right_node();
+        const auto& zone = s.nodes_.at(right_id);
+        const auto zone_cast = is_untyped_value(s, zone) ? pg_parameter_cast::value_category : pg_parameter_cast::context;
+        output_.sql_ += '(';
+        expr(s, n.left_node(), depth);
+        output_.sql_ += " AT TIME ZONE ";
+        expr(s, right_id, depth, false, zone_cast);
+        output_.sql_ += ')';
+    }
+
     // `cast` applies when the expression is a bound value; see pg_parameter_cast.
     void expr(const db_query_storage& s, std::size_t index, std::size_t depth, bool aliases = false, pg_parameter_cast cast = pg_parameter_cast::context, bool explicit_array_type = false) {
         require_depth(depth);
         index = grouped_node(s, aliases ? distinct_key(s, index) : index);
         const auto& n = s.nodes_.at(index);
-        const auto child_value = [&](std::size_t id) {
-            expr(s, id, depth + 1);
-        };
+        const auto child_depth = depth + 1;
         switch (n.kind_) {
-            case db_node_kind::sql: {
-                has_opaque_sql_ = true;
-                const auto tail_text = arena_text(s, n.text_);
-                const auto named = arena_named_args(s, n.named_span());
-                if (output_.pg() && mode_ == db_parameter_mode::bound && (contains_pg_positional_parameter(tail_text) || std::ranges::any_of(named, [](const auto& part) {
-                    return contains_pg_positional_parameter(part.name_);
-                }))) {
-                    // It would silently address the compiler's own numbering.
-                    throw std::invalid_argument("raw SQL cannot contain PostgreSQL positional parameters; pass value() arguments");
-                }
-                output_.sql_ += '(';
-                for (const auto& part : named) {
-                    output_.sql_ += part.name_;
-                    // A following negative literal or `*` would otherwise
-                    // start a `--` line comment or a `/*` block comment.
-                    if (!part.name_.empty() && (part.name_.back() == '-' || part.name_.back() == '/')) {
-                        output_.sql_ += ' ';
-                    }
-                    child_value(part.expression_);
-                }
-                output_.sql_ += tail_text;
-                output_.sql_ += ')';
+            case db_node_kind::sql:
+                expr_raw_sql(s, n, child_depth);
                 break;
-            }
             case db_node_kind::column:
-            case db_node_kind::star: {
-                const auto qualifier = arena_text(s, n.qualifier_index());
-                if (!qualifier.empty()) {
-                    output_.qualified(qualifier);
-                    output_.sql_ += '.';
-                }
-                if (n.kind_ == db_node_kind::star) {
-                    output_.sql_ += '*';
-                } else {
-                    output_.identifier(arena_text(s, n.text_));
-                }
+            case db_node_kind::star:
+                expr_column_or_star(s, n);
                 break;
-            }
             case db_node_kind::value:
                 output_.bound_node(s, index, cast);
                 break;
@@ -1390,351 +1075,89 @@ private:
             case db_node_kind::coalesce:
             case db_node_kind::null_if:
             case db_node_kind::greatest:
-            case db_node_kind::least: {
-                const auto fn_name = arena_text(s, n.text_);
-                switch (n.kind_) {
-                    case db_node_kind::coalesce:
-                        output_.sql_ += "COALESCE";
-                        break;
-                    case db_node_kind::null_if:
-                        output_.sql_ += "NULLIF";
-                        break;
-                    case db_node_kind::greatest:
-                        output_.sql_ += "GREATEST";
-                        break;
-                    case db_node_kind::least:
-                        output_.sql_ += "LEAST";
-                        break;
-                    case db_node_kind::function:
-                        if (output_.pg()) {
-                            reject_pg_syntax_function(fn_name);
-                        }
-                        [[fallthrough]];
-                    default:
-                        output_.function_name(fn_name);
-                        break;
-                }
-                output_.sql_ += '(';
-                if (n.kind_ == db_node_kind::aggregate && n.flag_) {
-                    output_.sql_ += "DISTINCT ";
-                }
-                function_arguments(s, n, fn_name, depth + 1);
-                const auto named = arena_named_args(s, n.named_span());
-                if (!named.empty()) {
-                    output_.require_pg("named function arguments");
-                    if (!n.args_.empty()) {
-                        output_.sql_ += ", ";
-                    }
-                    separated(named, [&](const auto& arg) {
-                        output_.identifier(arg.name_);
-                        output_.sql_ += " => ";
-                        child_value(arg.expression_);
-                    });
-                }
-                const auto agg_orders = arena_orders(s, n.orders_span());
-                if (!agg_orders.empty()) {
-                    output_.require_pg("ordered aggregate");
-                    output_.sql_ += " ORDER BY ";
-                    orders(s, agg_orders, depth + 1);
-                }
-                output_.sql_ += ')';
+            case db_node_kind::least:
+                expr_call(s, n, child_depth);
                 break;
-            }
             case db_node_kind::binary:
-                binary(s, n, depth + 1);
+                binary(s, n, child_depth);
                 break;
-            case db_node_kind::unary: {
-                // Negation retains the value category; bitwise NOT selects an
-                // integer type for bare integer operands. Null predicates take
-                // any category. NOT and IS TRUE/FALSE coerce theirs to boolean.
-                const auto left_id = n.left_node();
-                const auto& operand = s.nodes_.at(left_id);
-                const auto op = n.unary_op();
-                auto operand_cast = pg_parameter_cast::context;
-                if (output_.pg()) {
-                    if (op == db_unary_operator::negate || op == db_unary_operator::bit_not) {
-                        operand_cast = pg_operator_operand_cast(s, operand, op == db_unary_operator::bit_not ? pg_parameter_cast::bitwise_integer : pg_parameter_cast::value_category);
-                    } else if ((op == db_unary_operator::is_null || op == db_unary_operator::is_not_null) && is_untyped_value(s, operand)) {
-                        operand_cast = pg_parameter_cast::value_category;
-                    }
-                }
-                output_.sql_ += '(';
-                switch (op) {
-                    case db_unary_operator::not_:
-                        output_.sql_ += "NOT ";
-                        child_value(left_id);
-                        break;
-                    case db_unary_operator::negate:
-                        // Keep the operator apart from its operand: a negative
-                        // literal would otherwise render "--5", which
-                        // PostgreSQL lexes as a line comment, and "~-5", which
-                        // it lexes as the single operator "~-".
-                        output_.sql_ += "- ";
-                        expr(s, left_id, depth + 1, false, operand_cast);
-                        break;
-                    case db_unary_operator::bit_not:
-                        output_.sql_ += "~ ";
-                        expr(s, left_id, depth + 1, false, operand_cast);
-                        break;
-                    default:
-                        expr(s, left_id, depth + 1, false, operand_cast);
-                        switch (op) {
-                            case db_unary_operator::is_null:
-                                output_.sql_ += " IS NULL";
-                                break;
-                            case db_unary_operator::is_not_null:
-                                output_.sql_ += " IS NOT NULL";
-                                break;
-                            case db_unary_operator::is_true:
-                                output_.sql_ += " IS TRUE";
-                                break;
-                            case db_unary_operator::is_false:
-                                output_.sql_ += " IS FALSE";
-                                break;
-                            case db_unary_operator::is_not_true:
-                                output_.sql_ += " IS NOT TRUE";
-                                break;
-                            case db_unary_operator::is_not_false:
-                                output_.sql_ += " IS NOT FALSE";
-                                break;
-                            default:
-                                std::terminate();
-                        }
-                }
-                output_.sql_ += ')';
+            case db_node_kind::unary:
+                expr_unary(s, n, child_depth);
                 break;
-            }
-            case db_node_kind::between: {
-                const auto args = arena_node_list(s, n.args_);
-                const auto operand_cast = output_.pg() && mode_ == db_parameter_mode::bound && std::ranges::all_of(args, [&](auto arg) {
-                    return is_numeric_or_null_value(s, s.nodes_[arg]);
-                })
-                    ? pg_parameter_cast::value_category
-                    : pg_parameter_cast::context;
-                output_.sql_ += '(';
-                expr(s, args[0], depth + 1, false, operand_cast);
-                output_.sql_ += n.flag_ ? " NOT BETWEEN " : " BETWEEN ";
-                expr(s, args[1], depth + 1, false, operand_cast);
-                output_.sql_ += " AND ";
-                expr(s, args[2], depth + 1, false, operand_cast);
-                output_.sql_ += ')';
+            case db_node_kind::between:
+                expr_between(s, n, child_depth);
                 break;
-            }
-            case db_node_kind::array: {
-                output_.require_pg("SQL arrays");
-                const auto args = arena_node_list(s, n.args_);
-                // Bound scalars alone can otherwise infer text[]. Preserve
-                // numeric and boolean families without choosing between them.
-                std::optional<bool> boolean_elements;
-                const auto element_cast = !explicit_array_type && mode_ == db_parameter_mode::bound && std::ranges::all_of(args, [&](auto arg) {
-                    const auto& element = s.nodes_[arg];
-                    if (element.kind_ != db_node_kind::value) {
-                        return false;
-                    }
-                    const auto type = s.values_[element.value_index()].type();
-                    if (type == db_value_type::null) {
-                        return true;
-                    }
-                    const bool is_boolean = type == db_value_type::bool_;
-                    if ((boolean_elements && *boolean_elements != is_boolean) ||
-                        (!is_boolean && !is_integer_db_value_type(type) && type != db_value_type::double_)) {
-                        return false;
-                    }
-                    boolean_elements = is_boolean;
-                    return true;
-                })
-                    ? pg_parameter_cast::value_category
-                    : pg_parameter_cast::context;
-                output_.sql_ += "ARRAY[";
-                expressions(s, args, depth + 1, false, element_cast, explicit_array_type);
-                output_.sql_ += ']';
+            case db_node_kind::array:
+                expr_array(s, n, child_depth, explicit_array_type);
                 break;
-            }
             case db_node_kind::tuple:
-            case db_node_kind::list: {
-                const auto args = arena_node_list(s, n.args_);
-                if (args.empty()) {
-                    throw std::invalid_argument("empty SQL tuple or list");
-                }
-                output_.sql_ += n.kind_ == db_node_kind::tuple ? "ROW(" : "(";
-                expressions(s, args, depth + 1, false, n.kind_ == db_node_kind::list ? cast : pg_parameter_cast::context);
-                output_.sql_ += ')';
+            case db_node_kind::list:
+                expr_tuple_or_list(s, n, child_depth, cast);
                 break;
-            }
             case db_node_kind::any:
             case db_node_kind::all:
                 output_.require_pg("array ANY/ALL");
                 output_.sql_ += n.kind_ == db_node_kind::any ? "ANY(" : "ALL(";
-                child_value(n.left_node());
+                expr(s, n.left_node(), child_depth);
                 output_.sql_ += ')';
                 break;
-            case db_node_kind::cast: {
-                const auto& cast_type = s.types_[n.type_index()];
-                output_.sql_ += "CAST(";
-                // A named type can resolve array elements without a written [].
-                expr(s, n.left_node(), depth + 1, false, pg_parameter_cast::context, cast_type.array_ || !cast_type.custom_name_.empty());
-                output_.sql_ += " AS ";
-                output_.type(cast_type);
-                output_.sql_ += ')';
+            case db_node_kind::cast:
+                expr_cast(s, n, child_depth);
                 break;
-            }
             case db_node_kind::alias:
                 if (!aliases) {
                     throw std::invalid_argument("an alias is only valid in a projection or RETURNING");
                 }
-                expr(s, distinct_key(s, n.left_node()), depth + 1);
+                expr(s, distinct_key(s, n.left_node()), child_depth);
                 output_.sql_ += " AS ";
                 output_.identifier(arena_text(s, n.text_));
                 break;
-            case db_node_kind::case_value: {
-                const auto args = arena_node_list(s, n.args_);
-                const auto else_id = n.left_node();
-                // Only result arms choose the type; a typed arm supplies
-                // the context for other arms. With no such arm, PostgreSQL
-                // would choose text for all bound results.
-                auto use_value_category = output_.pg() && mode_ == db_parameter_mode::bound &&
-                    (else_id == no_db_node || s.nodes_[else_id].kind_ == db_node_kind::value);
-                for (std::size_t i = 1; use_value_category && i < args.size(); i += 2) {
-                    use_value_category = s.nodes_[args[i]].kind_ == db_node_kind::value;
-                }
-                const auto result = [&](std::size_t id) {
-                    // Text still resolves naturally or is coerced by a
-                    // sibling's type, just like an unknown SQL string.
-                    const auto result_cast = use_value_category && s.values_[s.nodes_[id].value_index()].type() != db_value_type::string
-                        ? pg_parameter_cast::value_category
-                        : pg_parameter_cast::context;
-                    expr(s, id, depth + 1, false, result_cast);
-                };
-                output_.sql_ += "CASE";
-                for (std::size_t i = 0; i < args.size(); i += 2) {
-                    output_.sql_ += " WHEN ";
-                    child_value(args[i]);
-                    output_.sql_ += " THEN ";
-                    result(args[i + 1]);
-                }
-                if (else_id != no_db_node) {
-                    output_.sql_ += " ELSE ";
-                    result(else_id);
-                }
-                output_.sql_ += " END";
+            case db_node_kind::case_value:
+                expr_case(s, n, child_depth);
                 break;
-            }
             case db_node_kind::exists:
             case db_node_kind::subquery:
                 if (n.kind_ == db_node_kind::exists) {
                     output_.sql_ += "EXISTS ";
                 }
                 output_.sql_ += '(';
-                query(nested(s, n.query_index()), depth + 1);
+                query(nested(s, n.query_index()), child_depth);
                 output_.sql_ += ')';
                 break;
             case db_node_kind::filter:
                 output_.require_pg("aggregate FILTER");
-                child_value(n.left_node());
+                expr(s, n.left_node(), child_depth);
                 output_.sql_ += " FILTER (WHERE ";
-                child_value(n.right_node());
+                expr(s, n.right_node(), child_depth);
                 output_.sql_ += ')';
                 break;
-            case db_node_kind::window: {
-                child_value(n.left_node());
-                output_.sql_ += " OVER (";
-                bool space = false;
-                const auto partition_args = arena_node_list(s, n.args_);
-                if (!partition_args.empty()) {
-                    output_.sql_ += "PARTITION BY ";
-                    expressions(s, partition_args, depth + 1);
-                    space = true;
-                }
-                const auto win_orders = arena_orders(s, n.orders_span());
-                if (!win_orders.empty()) {
-                    if (space) {
-                        output_.sql_ += ' ';
-                    }
-                    output_.sql_ += "ORDER BY ";
-                    orders(s, win_orders, depth + 1);
-                    space = true;
-                }
-                if (n.frame_index() != no_db_node) {
-                    if (space) {
-                        output_.sql_ += ' ';
-                    }
-                    const auto& frame = s.window_frames_[n.frame_index()];
-                    if (frame.start_.kind_ == db_frame_boundary::unbounded_following || frame.end_.kind_ == db_frame_boundary::unbounded_preceding || frame.start_.kind_ > frame.end_.kind_) {
-                        throw std::invalid_argument("invalid window frame boundaries");
-                    }
-                    switch (frame.kind_) {
-                        case db_window_frame_kind::rows:
-                            output_.sql_ += "ROWS";
-                            break;
-                        case db_window_frame_kind::range:
-                            output_.sql_ += "RANGE";
-                            break;
-                        case db_window_frame_kind::groups:
-                            output_.require_pg("GROUPS window frame");
-                            output_.sql_ += "GROUPS";
-                            break;
-                    }
-                    output_.sql_ += " BETWEEN ";
-                    boundary(frame.start_);
-                    output_.sql_ += " AND ";
-                    boundary(frame.end_);
-                }
-                output_.sql_ += ')';
+            case db_node_kind::window:
+                expr_window(s, n, child_depth);
                 break;
-            }
-            case db_node_kind::within_group: {
-                output_.require_pg("ordered-set aggregate");
-                const auto fn_id = n.left_node();
-                child_value(fn_id);
-                output_.sql_ += " WITHIN GROUP (ORDER BY ";
-                const auto& function = s.nodes_[fn_id];
-                const auto* casts = function.kind_ == db_node_kind::aggregate || function.kind_ == db_node_kind::function
-                    ? find_pg_function_parameter_casts(arena_text(s, function.text_))
-                    : nullptr;
-                // WITHIN GROUP sort values are the aggregate's input arguments.
-                orders(s, arena_orders(s, n.orders_span()), depth + 1, false, casts && casts->type_ordered_value_ ? pg_parameter_cast::value_category : pg_parameter_cast::context);
-                output_.sql_ += ')';
+            case db_node_kind::within_group:
+                expr_within_group(s, n, child_depth);
                 break;
-            }
-            case db_node_kind::extract: {
-                const auto& spec = date_part_sql_specs.at(static_cast<std::size_t>(n.extract_part()));
-                if (!spec.pg_feature_.empty()) {
-                    output_.require_pg(spec.pg_feature_);
-                }
-                output_.sql_ += "EXTRACT(";
-                output_.sql_ += spec.token_;
-                output_.sql_ += " FROM ";
-                child_value(n.left_node());
-                output_.sql_ += ')';
+            case db_node_kind::extract:
+                expr_extract(s, n, child_depth);
                 break;
-            }
             case db_node_kind::subscript:
                 output_.require_pg("array subscript");
                 output_.sql_ += '(';
-                child_value(n.left_node());
+                expr(s, n.left_node(), child_depth);
                 output_.sql_ += ")[";
-                child_value(n.right_node());
+                expr(s, n.right_node(), child_depth);
                 output_.sql_ += ']';
                 break;
             case db_node_kind::collate:
                 output_.sql_ += '(';
-                child_value(n.left_node());
+                expr(s, n.left_node(), child_depth);
                 output_.sql_ += " COLLATE ";
                 output_.qualified(arena_text(s, n.text_));
                 output_.sql_ += ')';
                 break;
-            case db_node_kind::at_time_zone: {
-                output_.require_pg("AT TIME ZONE");
-                const auto right_id = n.right_node();
-                const auto& zone = s.nodes_.at(right_id);
-                const auto zone_cast = is_untyped_value(s, zone) ? pg_parameter_cast::value_category : pg_parameter_cast::context;
-                output_.sql_ += '(';
-                child_value(n.left_node());
-                output_.sql_ += " AT TIME ZONE ";
-                expr(s, right_id, depth + 1, false, zone_cast);
-                output_.sql_ += ')';
+            case db_node_kind::at_time_zone:
+                expr_at_time_zone(s, n, child_depth);
                 break;
-            }
         }
     }
     // Emits a left-deep AND/OR chain flat, `(a AND b AND c)`, at one nesting

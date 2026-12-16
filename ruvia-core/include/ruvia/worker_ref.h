@@ -3,6 +3,7 @@
 #include <atomic>
 #include <concepts>
 #include <coroutine>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -35,6 +36,122 @@ concept worker_shutdown_observer = requires(owner_type& owner) {
 
 namespace detail {
 class worker_dispatcher;
+class worker_shutdown_registry;
+
+// Non-owning singly-linked FIFO over address-stable nodes linked through
+// `next_member` (a `node_type*` data member). The caller serializes access
+// and keeps nodes alive until it removes them.
+template <typename node_type, auto next_member>
+    requires std::is_member_object_pointer_v<decltype(next_member)> &&
+    std::same_as<std::remove_reference_t<decltype(std::declval<node_type&>().*next_member)>, node_type*>
+class intrusive_fifo final {
+public:
+    intrusive_fifo() noexcept = default;
+    intrusive_fifo(const intrusive_fifo&) = delete;
+    intrusive_fifo& operator=(const intrusive_fifo&) = delete;
+    intrusive_fifo(intrusive_fifo&& other) noexcept :
+        head_(std::exchange(other.head_, nullptr)),
+        tail_(std::exchange(other.tail_, nullptr)) {}
+    intrusive_fifo& operator=(intrusive_fifo&& other) noexcept {
+        if (this != &other) {
+            head_ = std::exchange(other.head_, nullptr);
+            tail_ = std::exchange(other.tail_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return head_ == nullptr;
+    }
+
+    [[nodiscard]] node_type* front() const noexcept {
+        return head_;
+    }
+
+    void push_back(node_type& node) noexcept {
+        node.*next_member = nullptr;
+        auto* const appended = std::addressof(node);
+        if (tail_ == nullptr) {
+            head_ = appended;
+        } else {
+            tail_->*next_member = appended;
+        }
+        tail_ = appended;
+    }
+
+    // Requires a nonempty queue.
+    [[nodiscard]] node_type& pop_front() noexcept {
+        auto& node = *head_;
+        head_ = std::exchange(node.*next_member, nullptr);
+        if (head_ == nullptr) {
+            tail_ = nullptr;
+        }
+        return node;
+    }
+
+    [[nodiscard]] node_type* try_pop_front() noexcept {
+        return empty() ? nullptr : std::addressof(pop_front());
+    }
+
+    [[nodiscard]] node_type* take_all() noexcept {
+        tail_ = nullptr;
+        return std::exchange(head_, nullptr);
+    }
+
+    // Detaches the first `count` nodes (`count <= total_count`, where
+    // `total_count` is the queue's exact length). O(1) when taking all nodes.
+    [[nodiscard]] intrusive_fifo take_prefix(std::size_t count, std::size_t total_count) noexcept {
+        intrusive_fifo taken;
+        if (count == 0) {
+            return taken;
+        }
+        if (count == total_count) {
+            taken.head_ = std::exchange(head_, nullptr);
+            taken.tail_ = std::exchange(tail_, nullptr);
+            return taken;
+        }
+        taken.head_ = head_;
+        taken.tail_ = head_;
+        for (std::size_t i = 1; i < count; ++i) {
+            taken.tail_ = taken.tail_->*next_member;
+        }
+        head_ = std::exchange(taken.tail_->*next_member, nullptr);
+        return taken;
+    }
+
+    void splice_back(intrusive_fifo& other) noexcept {
+        if (this == &other || other.head_ == nullptr) {
+            return;
+        }
+        if (tail_ == nullptr) {
+            head_ = other.head_;
+        } else {
+            tail_->*next_member = other.head_;
+        }
+        tail_ = other.tail_;
+        other.head_ = nullptr;
+        other.tail_ = nullptr;
+    }
+
+    void splice_front(intrusive_fifo& other) noexcept {
+        if (this == &other || other.head_ == nullptr) {
+            return;
+        }
+        if (head_ == nullptr) {
+            head_ = other.head_;
+            tail_ = other.tail_;
+        } else {
+            other.tail_->*next_member = head_;
+            head_ = other.head_;
+        }
+        other.head_ = nullptr;
+        other.tail_ = nullptr;
+    }
+
+private:
+    node_type* head_{nullptr};
+    node_type* tail_{nullptr};
+};
 
 // Per-owner-type phase table; a null entry skips that phase.
 struct worker_shutdown_operations_type final {
@@ -87,6 +204,7 @@ public:
 
 private:
     friend class detail::worker_dispatcher;
+    friend class detail::worker_shutdown_registry;
 
     const detail::worker_shutdown_operations_type* operations_{nullptr};
     std::shared_ptr<detail::worker_dispatcher> registry_;

@@ -41,7 +41,6 @@ namespace ruvia {
 class http2_connection;
 class http_codec_memory;
 namespace detail {
-class http2_connection_owner_endpoint;
 class http2_engine;
 class http2_stream_state;
 }  // namespace detail
@@ -621,7 +620,7 @@ private:
     friend struct detail::http_multiplex_progress_access;
     struct engine_options;
     http2_connection(http_connection_role role, const engine_options& options);
-    std::unique_ptr<detail::http2_connection_owner_endpoint> impl_;
+    std::unique_ptr<detail::http2_engine> impl_;
 };
 
 }  // namespace ruvia

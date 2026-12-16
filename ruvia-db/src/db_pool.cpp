@@ -400,6 +400,9 @@ db_pool<driver_type>::db_pool(asio::io_context& io_context, const worker_ref& wo
     tls_prepared_(config_.tls_.mode_ == client_tls_mode::disabled),
     slots_(config_.pool_size_per_worker_, io_context_, worker_),
     leases_(*this, config_.pool_size_per_worker_, worker_),
+    admission_gate_(this, [](void* owner) noexcept {
+        static_cast<db_pool*>(owner)->state_.exclusive_waiter_left();
+    }),
     state_(*this, worker_),
     maintenance_scope_(worker_) {}
 
@@ -418,23 +421,6 @@ template <typename driver_type>
 db_error db_pool<driver_type>::closing_error() const {
     return db_error(backend_error_code::closing, driver_type::driver, "database client is closing",
         db_error_info{.kind_ = db_error_kind::connection_lost});
-}
-
-template <typename driver_type>
-task<void> db_pool<driver_type>::connect_initial_slot(std::size_t index, operation_deadline timeout, stop_token shared_stop, stop_source& startup_cancel, std::exception_ptr& first_failure) {
-    try {
-        typename leases_type::cancellation_guard cancellation(leases_, index, shared_stop);
-        if (timeout.expired()) {
-            throw timed_out();
-        }
-        co_await open_slot(index, timeout);
-    } catch (...) {
-        leases_.reset_abort(index);
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-        (void)startup_cancel.request_stop();
-    }
 }
 
 template <typename driver_type>
@@ -459,64 +445,28 @@ task<void> db_pool<driver_type>::connect(operation_options options) {
             co_await ensure_tls_prepared(0, timeout.constrained_by(config_.connect_timeout_));
         } catch (...) {
             close_slot(0);
+            leases_.reset_abort(0);
             throw;
         }
     }
-    if (slots_.size() == 1) {
-        typename leases_type::cancellation_guard cancellation(leases_, 0, options.stop_token_);
-        if (timeout.expired()) {
-            throw timed_out();
-        }
-        co_await open_slot(0, timeout);
-        co_return;
-    }
-
-    task_group startup_scope(worker_);
-    stop_source startup_cancel;
-    const stop_token shared_stop = startup_cancel.token();
-    stop_registration user_stop_link;
-    if (options.stop_token_.stoppable()) {
-        options.stop_token_.register_callback(user_stop_link, [&startup_cancel]() noexcept {
-            (void)startup_cancel.request_stop();
-        });
-    }
-    std::exception_ptr first_failure;
-    try {
-        for (std::size_t index = 0; index < slots_.size(); ++index) {
-            if (first_failure != nullptr || shared_stop.stop_requested()) {
-                break;
-            }
-            startup_scope.spawn(connect_initial_slot(index, timeout, shared_stop, startup_cancel, first_failure));
-        }
-    } catch (...) {
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-        (void)startup_cancel.request_stop();
-    }
-    try {
-        co_await startup_scope.join();
-    } catch (...) {
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-    }
-    user_stop_link.reset();
-    if (options.stop_token_.stop_requested()) {
+    co_await connect_slots_concurrently(
+        *this,
+        leases_,
+        slots_.size(),
+        timeout,
+        std::move(options.stop_token_),
+        [this](std::size_t index, const operation_deadline& connect_deadline) {
+        return open_slot(index, connect_deadline);
+    },
+        [this]() noexcept {
         for (std::size_t index = 0; index < slots_.size(); ++index) {
             close_slot(index);
+            leases_.reset_abort(index);
         }
-        slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
-    }
-    if (first_failure != nullptr) {
-        for (std::size_t index = 0; index < slots_.size(); ++index) {
-            close_slot(index);
-        }
-        std::rethrow_exception(first_failure);
-    }
-    if (leases_.closing()) {
-        throw closing_error();
-    }
+    },
+        [this]() {
+        throw timed_out();
+    });
 }
 
 template <typename driver_type>
@@ -621,43 +571,6 @@ void db_pool<driver_type>::release_slot(std::size_t index) noexcept {
     if (!state_.take_released_slot(index)) {
         leases_.release(index);
     }
-}
-
-template <typename driver_type>
-std::optional<std::uint64_t> db_pool<driver_type>::oldest_exclusive_arrival() const noexcept {
-    for (const auto* waiting = exclusive_waits_.front(); waiting != nullptr; waiting = waiting->next_) {
-        if (!waiting->stop_.stop_requested()) {
-            return waiting->arrival_;
-        }
-    }
-    return std::nullopt;
-}
-
-// Stamped before its acquire is queued: the lease scheduler serves its waiters
-// in the same order, and leave() unlinks immediately upon resolution.
-template <typename driver_type>
-db_pool<driver_type>::exclusive_wait::exclusive_wait(db_pool& pool, const stop_token& stop) noexcept :
-    pool_(pool),
-    stop_(stop),
-    arrival_(pool.next_arrival()) {}
-
-template <typename driver_type>
-void db_pool<driver_type>::exclusive_wait::enter() noexcept {
-    if (!queued_) {
-        pool_.exclusive_waits_.push_back(*this);
-    }
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::exclusive_wait::leave() noexcept {
-    if (pool_.exclusive_waits_.remove(*this)) {
-        pool_.state_.exclusive_waiter_left();
-    }
-}
-
-template <typename driver_type>
-db_pool<driver_type>::exclusive_wait::~exclusive_wait() {
-    leave();
 }
 
 template <typename driver_type>

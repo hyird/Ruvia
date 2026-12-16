@@ -39,14 +39,8 @@ bool worker_signal::wait_operation::await_ready() {
 
 bool worker_signal::wait_operation::await_suspend(std::coroutine_handle<> value) noexcept {
     continuation_ = value;
-    wait_next_ = nullptr;
     state_ = await_state_type::linked;
-    if (signal_->waiters_tail_ != nullptr) {
-        signal_->waiters_tail_->wait_next_ = this;
-    } else {
-        signal_->waiters_head_ = this;
-    }
-    signal_->waiters_tail_ = this;
+    signal_->waiters_.push_back(*this);
     return true;
 }
 
@@ -78,7 +72,7 @@ worker_signal::worker_signal(const worker_ref& worker_value) :
     worker_(require_worker(worker_value)) {}
 
 worker_signal::~worker_signal() {
-    if (waiters_head_ != nullptr || scheduled_waiters_ != 0 || reserved_waits_ != 0) {
+    if (!waiters_.empty() || scheduled_waiters_ != 0 || reserved_waits_ != 0) {
         std::terminate();
     }
 }
@@ -104,8 +98,7 @@ void worker_signal::require_current_worker() const {
 void worker_signal::notify() & {
     require_current_worker();
 
-    auto* waiter = std::exchange(waiters_head_, nullptr);
-    waiters_tail_ = nullptr;
+    auto* waiter = waiters_.take_all();
     if (waiter == nullptr) {
         pending_ = true;
         return;

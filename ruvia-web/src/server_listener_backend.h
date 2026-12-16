@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -174,6 +175,44 @@ template <typename post_type>
     return posted;
 }
 
+struct always_dispatch_control final {
+    [[nodiscard]] constexpr bool operator()() const noexcept {
+        return true;
+    }
+};
+
+// Builds per-worker controls, optionally runs `before_dispatch` once every
+// control is allocated (returning false skips posting), dispatches every
+// control, awaits full execution and destruction, and rethrows any failure.
+// `run` accepts `(std::size_t worker_index)` or, when workers retain an async
+// lifetime receipt, `(std::size_t worker_index, std::shared_ptr<void> receipt)`.
+template <typename run_type, typename post_type, typename before_dispatch_type = always_dispatch_control>
+[[nodiscard]] task<void> run_worker_control_round(worker_ref caller, std::size_t worker_count, run_type run, post_type post, const char* stopped_message, before_dispatch_type before_dispatch = {}) {
+    runtime_control_completion completion(std::move(caller));
+    listener_control_list controls;
+    if constexpr (std::invocable<const run_type&, std::size_t, std::shared_ptr<void>>) {
+        auto lifetime = std::make_shared<runtime_control_completion::receipt>(completion.make_receipt());
+        build_worker_listener_controls(controls, worker_count, completion, [run = std::move(run), receipt = std::move(lifetime)](std::size_t worker_index) {
+            run(worker_index, receipt);
+        });
+    } else {
+        build_worker_listener_controls(controls, worker_count, completion, std::move(run));
+    }
+    std::exception_ptr posting_failure;
+    bool posted = false;
+    if constexpr (std::is_void_v<std::invoke_result_t<before_dispatch_type&>>) {
+        before_dispatch();
+        posted = dispatch_worker_listener_controls(controls, post, posting_failure);
+    } else {
+        posted = before_dispatch() && dispatch_worker_listener_controls(controls, post, posting_failure);
+    }
+    controls.clear();
+    co_await completion.wait();
+    if (auto failure = listener_control_round_failure(completion, posted, worker_count, stopped_message, posting_failure)) {
+        std::rethrow_exception(failure);
+    }
+}
+
 #if defined(_WIN32)
 template <typename run_type>
 [[nodiscard]] move_only_function<void()> build_acceptor_listener_control(windows_acceptor& acceptor, runtime_control_completion& publication, run_type run) {
@@ -256,7 +295,7 @@ public:
             return {};
         }
         http_server_stats total;
-        const auto worker_count = derived().stats_worker_count(pin);
+        const auto worker_count = derived().backend_worker_count(pin);
         for (std::size_t index = 0; index < worker_count; ++index) {
             accumulate_http_server_stats(total, derived().worker_stats(pin, index));
         }
@@ -379,7 +418,7 @@ protected:
         auto failure = listener_control_round_failure(prepared_completion, posted, prepare_targets, "the host began stopping before every worker prepared the listeners", posting_failure);
         if (!failure && transaction) {
             try {
-                co_await transaction->checkpoint(self.backend_stop_token(pin));
+                co_await prepared_listener_access::checkpoint(*transaction, self.backend_stop_token(pin));
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -451,13 +490,22 @@ private:
         }, posting_failure);
     }
 
+    template <typename pin_type, typename run_type, typename before_dispatch_type = always_dispatch_control>
+    [[nodiscard]] static task<void> run_worker_round(derived_type& self, pin_type& pin, worker_ref caller, run_type run, const char* stopped_message, before_dispatch_type before_dispatch = {}) {
+        return run_worker_control_round(
+            std::move(caller), self.backend_worker_count(pin), std::move(run),
+            [&self, &pin](std::size_t worker_index, move_only_function<void()> command) {
+            return self.post_worker_control(pin, worker_index, std::move(command));
+        },
+            stopped_message, std::move(before_dispatch));
+    }
+
     static task<void> run_remove(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
         std::optional<http_server_listener_definition> retired;
         const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("listeners can be removed only while the host is running");
         const auto info = self->resolve_listener_slot(pin, target);
         const auto slot = info.slot_;
-        const auto worker_count = self->backend_worker_count(pin);
 
 #if defined(_WIN32)
         if (!info.external_) {
@@ -475,19 +523,15 @@ private:
         }
 #endif
 
-        runtime_control_completion completion(caller);
-        listener_control_list controls;
-        auto lifetime = std::make_shared<runtime_control_completion::receipt>(completion.make_receipt());
-        build_worker_listener_controls(controls, worker_count, completion, [self = self.get(), &pin, slot, receipt = std::move(lifetime), options](std::size_t worker_index) {
-            self->remove_worker_listener(pin, worker_index, slot, receipt, options);
+        co_await run_worker_round(
+            *self, pin, std::move(caller),
+            [backend = self.get(), &pin, slot, options](std::size_t worker_index, std::shared_ptr<void> receipt) {
+            backend->remove_worker_listener(pin, worker_index, slot, std::move(receipt), options);
+        },
+            "the host began stopping before every worker removed the listener",
+            [backend = self.get(), &pin] {
+            return backend->backend_running(pin);
         });
-        std::exception_ptr posting_failure;
-        const bool posted = self->backend_running(pin) && post_worker_controls(*self, pin, controls, posting_failure);
-        controls.clear();
-        co_await completion.wait();
-        if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker removed the listener", posting_failure)) {
-            std::rethrow_exception(failure);
-        }
         self->commit_remove_listener(pin, target, slot, retired);
     }
 
@@ -538,41 +582,29 @@ private:
             return load_http_server_tls_identities(input.config_);
         });
         const auto slot = self->resolve_listener_slot(pin, target).slot_;
-        const auto worker_count = self->backend_worker_count(pin);
 
-        runtime_control_completion completion(caller);
-        listener_control_list controls;
-        build_worker_listener_controls(controls, worker_count, completion, [self = self.get(), &pin, slot, identities](std::size_t worker_index) {
-            self->adopt_worker_tls(pin, worker_index, slot, identities);
-        });
-        std::exception_ptr posting_failure;
-        const bool posted = post_worker_controls(*self, pin, controls, posting_failure);
-        co_await completion.wait();
-        if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker adopted the TLS identities", posting_failure)) {
-            std::rethrow_exception(failure);
-        }
+        co_await run_worker_round(
+            *self, pin, std::move(caller),
+            [backend = self.get(), &pin, slot, identities](std::size_t worker_index) {
+            backend->adopt_worker_tls(pin, worker_index, slot, identities);
+        },
+            "the host began stopping before every worker adopted the TLS identities");
         self->commit_replace_tls(pin, target, std::move(identities), retired);
     }
 
     static task<bool> run_close_connection(std::shared_ptr<derived_type> self, worker_ref caller, std::uint64_t connection_id) {
         const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("connections can be closed only while the host is running");
-        const auto worker_count = self->backend_worker_count(pin);
         std::atomic<bool> closed{false};
 
-        runtime_control_completion completion(caller);
-        listener_control_list controls;
-        build_worker_listener_controls(controls, worker_count, completion, [self = self.get(), &pin, connection_id, &closed](std::size_t worker_index) {
-            if (self->close_worker_connection(pin, worker_index, connection_id)) {
+        co_await run_worker_round(
+            *self, pin, std::move(caller),
+            [backend = self.get(), &pin, connection_id, &closed](std::size_t worker_index) {
+            if (backend->close_worker_connection(pin, worker_index, connection_id)) {
                 closed.store(true, std::memory_order_release);
             }
-        });
-        std::exception_ptr posting_failure;
-        const bool posted = post_worker_controls(*self, pin, controls, posting_failure);
-        co_await completion.wait();
-        if (auto failure = listener_control_round_failure(completion, posted, worker_count, "the host began stopping before every worker accepted the connection control", posting_failure)) {
-            std::rethrow_exception(failure);
-        }
+        },
+            "the host began stopping before every worker accepted the connection control");
         co_return closed.load(std::memory_order_acquire);
     }
 
@@ -581,24 +613,17 @@ private:
         const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("listener sockets can be duplicated only while the host is running");
         const auto info = self->resolve_listener_slot(pin, target);
-        const auto worker_count = self->backend_worker_count(pin);
-
-        std::vector<listener_socket_duplicates> duplicates(worker_count);
-        runtime_control_completion completion(caller);
-        listener_control_list controls;
-        build_worker_listener_controls(controls, worker_count, completion, [self = self.get(), &pin, slot = info.slot_, &duplicates](std::size_t worker_index) {
-            duplicates[worker_index] = self->duplicate_worker_listener(pin, worker_index, slot);
-        });
-        std::exception_ptr posting_failure;
-        const bool posted = post_worker_controls(*self, pin, controls, posting_failure);
-        co_await completion.wait();
+        std::vector<listener_socket_duplicates> duplicates(self->backend_worker_count(pin));
 
         listener_sockets result;
         auto& tcp = info.is_https_ ? result.https_ : result.http_;
         try {
-            if (auto failure = listener_control_round_failure(completion, posted, duplicates.size(), "the host began stopping before every worker duplicated its sockets", posting_failure)) {
-                std::rethrow_exception(failure);
-            }
+            co_await run_worker_round(
+                *self, pin, std::move(caller),
+                [backend = self.get(), &pin, slot = info.slot_, &duplicates](std::size_t worker_index) {
+                duplicates[worker_index] = backend->duplicate_worker_listener(pin, worker_index, slot);
+            },
+                "the host began stopping before every worker duplicated its sockets");
             tcp.reserve(duplicates.size());
             if (info.has_http3_) {
                 result.http3_.reserve(duplicates.size());

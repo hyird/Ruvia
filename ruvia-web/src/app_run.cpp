@@ -215,36 +215,37 @@ private:
         }
     }
 
-    void build_and_publish_runtime() {
+    struct compiled_runtime_routes final {
+        std::vector<detail::controller_registrar> registrars_;
+        detail::controller_store first_controllers_;
+    };
+
+    void load_staged_listeners() {
         // run() is the blocking host boundary; credential I/O belongs here,
         // before worker threads exist, never in the configuration setter.
-        if (!state_.staged_listeners_.empty()) {
-            auto inputs = std::exchange(state_.staged_listeners_, {});
-            std::vector<detail::http_server_listener_definition> newly_loaded;
-            for (auto& input : inputs) {
-                auto listeners = input->load();
-                for (const auto& existing : state_.listeners_) {
-                    detail::ensure_new_listener_endpoints(std::span<const detail::http_server_listener_definition>(existing.get(), 1), listeners);
-                }
-                detail::ensure_new_listener_endpoints(newly_loaded, listeners);
-                for (auto& listener : listeners) {
-                    newly_loaded.push_back(std::move(listener));
-                }
-            }
-            state_.listeners_.reserve(state_.listeners_.size() + newly_loaded.size());
-            for (auto& listener : newly_loaded) {
-                state_.listeners_.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(listener)));
+        if (state_.staged_listeners_.empty()) {
+            return;
+        }
+        auto inputs = std::exchange(state_.staged_listeners_, {});
+        std::vector<detail::http_server_listener_definition> newly_loaded;
+        for (auto& input : inputs) {
+            auto listeners = input->load();
+            detail::check_listener_endpoint_conflict(state_.listeners_, listeners);
+            detail::check_listener_endpoint_conflict(newly_loaded, listeners);
+            for (auto& listener : listeners) {
+                newly_loaded.push_back(std::move(listener));
             }
         }
-        const bool routes_enabled = std::ranges::any_of(state_.listeners_, [](const auto& listener) {
-            return !listener->connection_.has_value() && !listener->request_stream_ && !std::holds_alternative<detail::http_server_listener_definition::redirect_http_to_https>(listener->transport_);
+        state_.listeners_.reserve(state_.listeners_.size() + newly_loaded.size());
+        for (auto& listener : newly_loaded) {
+            state_.listeners_.push_back(std::make_unique<detail::http_server_listener_definition>(std::move(listener)));
+        }
+    }
+
+    [[nodiscard]] detail::validated_http_server_configuration prepare_runtime_options_and_services(detail::app_runtime_graph& runtime) {
+        runtime.routes_enabled_ = std::ranges::any_of(state_.listeners_, [](const auto& listener) noexcept {
+            return detail::listener_uses_routes(*listener);
         });
-        std::vector<detail::controller_registrar> controller_registrars;
-        if (routes_enabled) {
-            controller_registrars = detail::seal_controller_registrars();
-        }
-        auto runtime = std::make_unique<detail::app_runtime_graph>();
-        runtime->routes_enabled_ = routes_enabled;
         auto prepared_options = state_.options_;
         prepared_options.env_ = &state_.env_;
         prepared_options.rate_limit_ = state_.configuration_.rate_limit();
@@ -264,11 +265,11 @@ private:
             // Precompressed variants are negotiated by the compression policy,
             // so without it the refresher never builds them.
             const auto precompression = prepared_options.compression_.has_value() ? document_root.precompression_ : detail::static_root_precompression_options{};
-            runtime->document_root_ = std::make_unique<detail::static_root_publisher>(document_root.root_, document_root.static_options_, document_root.refresh_interval_, precompression, document_root.resident_, state_.options_.worker_count_);
-            prepared_options.document_root_ = detail::http_server_options::document_root_state::refreshing(*runtime->document_root_);
+            runtime.document_root_ = std::make_unique<detail::static_root_publisher>(document_root.root_, document_root.static_options_, document_root.refresh_interval_, precompression, document_root.resident_, state_.options_.worker_count_);
+            prepared_options.document_root_ = detail::http_server_options::document_root_state::refreshing(*runtime.document_root_);
         }
         if (state_.blocking_pool_.has_value()) {
-            runtime->blocking_pool_ = std::make_unique<blocking_pool>(*state_.blocking_pool_);
+            runtime.blocking_pool_ = std::make_unique<blocking_pool>(*state_.blocking_pool_);
         }
 
         std::vector<detail::http_server_listener_definition> configured_listeners;
@@ -276,70 +277,87 @@ private:
         for (const auto& listener : state_.listeners_) {
             configured_listeners.push_back(listener->clone());
         }
-        const auto validated_configuration = detail::validate_http_server_configuration(configured_listeners, std::move(prepared_options));
+        auto validated_configuration = detail::validate_http_server_configuration(configured_listeners, std::move(prepared_options));
         // Workers number the listeners, and their HTTP/3 services, in this order.
-        runtime->listener_slots_.reserve(validated_configuration.listeners().size());
+        runtime.listener_slots_.reserve(validated_configuration.listeners().size());
         for (const auto& listener : validated_configuration.listeners()) {
-            runtime->listener_slots_.emplace_back(listener.endpoint_);
-            runtime->http3_slot_count_ += listener.http3_.has_value() ? 1 : 0;
+            runtime.listener_slots_.emplace_back(listener.endpoint_);
         }
-        runtime->tls_key_origin_ = validated_configuration.tls_key_origin();
+        runtime.http3_slot_count_ = detail::count_http3_slots(validated_configuration.listeners());
+        runtime.tls_key_origin_ = validated_configuration.tls_key_origin();
+        return validated_configuration;
+    }
 
+    [[nodiscard]] compiled_runtime_routes compile_runtime_routes(detail::app_runtime_graph& runtime) {
         // Non-routed listeners borrow an explicitly empty plan: unused global
         // controllers, routes and middleware must neither be sealed nor built.
-        detail::controller_store first_controllers(controller_registrars);
-        if (routes_enabled) {
-            runtime->route_plan_ = detail::compile_route_plan(controller_registrars, first_controllers, state_.configuration_);
-        } else {
-            runtime->route_plan_ = std::make_unique<detail::compiled_route_plan>();
+        std::vector<detail::controller_registrar> registrars;
+        if (runtime.routes_enabled_) {
+            registrars = detail::seal_controller_registrars();
         }
+        detail::controller_store first_controllers(registrars);
+        if (runtime.routes_enabled_) {
+            runtime.route_plan_ = detail::compile_route_plan(registrars, first_controllers, state_.configuration_);
+        } else {
+            runtime.route_plan_ = std::make_unique<detail::compiled_route_plan>();
+        }
+        return {std::move(registrars), std::move(first_controllers)};
+    }
+
+    void build_workers_and_acceptors(detail::app_runtime_graph& runtime, const detail::validated_http_server_configuration& validated_configuration, compiled_runtime_routes& compiled_routes) {
 #if defined(RUVIA_ENABLE_HTTP3)
-        if (std::ranges::any_of(validated_configuration.listeners(), [](const auto& listener) {
-            return listener.http3_.has_value();
-        })) {
-            runtime->http3_directory_ = std::make_unique<detail::http3_worker_directory>(state_.options_.worker_count_);
+        if (runtime.http3_slot_count_ > 0) {
+            runtime.http3_directory_ = std::make_unique<detail::http3_worker_directory>(state_.options_.worker_count_);
         }
 #endif
 #if defined(_WIN32)
-        runtime->acceptor_ = std::make_unique<detail::windows_acceptor>(validated_configuration.listeners(), state_.options_.worker_count_,
+        runtime.acceptor_ = std::make_unique<detail::windows_acceptor>(validated_configuration.listeners(), state_.options_.worker_count_,
 #if defined(RUVIA_ENABLE_HTTP3)
-            runtime->http3_directory_.get(),
+            runtime.http3_directory_.get(),
 #endif
             validated_configuration.options().failure_);
 #endif
-        runtime->workers_.reserve(state_.options_.worker_count_);
+        runtime.workers_.reserve(state_.options_.worker_count_);
         for (std::size_t i = 0; i < state_.options_.worker_count_; ++i) {
-            auto controllers = i == 0 ? std::move(first_controllers) : detail::controller_store(controller_registrars);
-            auto routes_value = std::make_unique<detail::route_table>(*runtime->route_plan_, controllers);
+            auto controllers = i == 0 ? std::move(compiled_routes.first_controllers_) : detail::controller_store(compiled_routes.registrars_);
+            auto routes_value = std::make_unique<detail::route_table>(*runtime.route_plan_, controllers);
             const detail::worker_capability_definitions capabilities{
                 .extensions_ = std::span<const worker_capability_extension>(state_.capability_extensions_),
                 .worker_states_ = state_.configuration_.worker_states(),
                 .http_clients_ = std::span<const detail::http_client_definition_type>(state_.http_clients_),
             };
 #if defined(RUVIA_ENABLE_HTTP3)
-            auto worker_value = std::make_unique<detail::web_worker_runtime>(validated_configuration, *routes_value, capabilities, runtime->blocking_pool_.get(), i,
+            auto worker_value = std::make_unique<detail::web_worker_runtime>(validated_configuration, *routes_value, capabilities, runtime.blocking_pool_.get(), i,
                 detail::http3_worker_placement{
-                    .directory_ = runtime->http3_directory_.get(),
+                    .directory_ = runtime.http3_directory_.get(),
                     .worker_index_ = i,
 #if defined(_WIN32)
-                    .acceptor_ = runtime->acceptor_.get(),
+                    .acceptor_ = runtime.acceptor_.get(),
 #endif
                 });
-            if (runtime->http3_directory_ != nullptr) {
-                runtime->http3_directory_->bind_worker(i, worker_value->runtime().worker());
+            if (runtime.http3_directory_ != nullptr) {
+                runtime.http3_directory_->bind_worker(i, worker_value->runtime().worker());
             }
 #else
-            auto worker_value = std::make_unique<detail::web_worker_runtime>(validated_configuration, *routes_value, capabilities, runtime->blocking_pool_.get(), i);
+            auto worker_value = std::make_unique<detail::web_worker_runtime>(validated_configuration, *routes_value, capabilities, runtime.blocking_pool_.get(), i);
 #endif
 #if defined(_WIN32)
-            runtime->acceptor_->bind_worker(i, worker_value->acceptor_target());
+            runtime.acceptor_->bind_worker(i, worker_value->acceptor_target());
 #endif
-            runtime->workers_.emplace_back(std::move(controllers), std::move(routes_value), std::move(worker_value));
+            runtime.workers_.emplace_back(std::move(controllers), std::move(routes_value), std::move(worker_value));
         }
 
-        for (auto& slot : runtime->workers_) {
-            runtime->group_.add(slot.runtime_->runtime());
+        for (auto& slot : runtime.workers_) {
+            runtime.group_.add(slot.runtime_->runtime());
         }
+    }
+
+    void build_and_publish_runtime() {
+        load_staged_listeners();
+        auto runtime = std::make_unique<detail::app_runtime_graph>();
+        const auto validated_configuration = prepare_runtime_options_and_services(*runtime);
+        auto compiled_routes = compile_runtime_routes(*runtime);
+        build_workers_and_acceptors(*runtime, validated_configuration, compiled_routes);
 
         std::lock_guard lock(state_.mutex_);
         state_.runtime_ = std::move(runtime);

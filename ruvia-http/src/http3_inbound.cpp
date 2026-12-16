@@ -63,189 +63,11 @@ void http3_connection::impl::observe_field(stream_state& stream, http3_field_obs
         });
 }
 
-void http3_connection::impl::check_raw_qpack_field(stream_state& stream, std::string_view name, std::string_view value) {
-    if (!stream.raw_qpack_in_trailers_ && role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
-        stream.raw_qpack_saw_1xx_ = true;
-    }
-    if (stream.raw_qpack_rejected_) {
-        return;
-    }
-    // Catch every RFC 9114 §4.2 / RFC 9110 §5.5 malformed header that nghttp3's
-    // internal nghttp3_http_on_header silently strips via NGHTTP3_ERR_REMOVE_HTTP_HEADER.
-    const bool malformed_name = name.empty() || (name.front() != ':' && detail::parse_binary_field_name(name) == nullptr);
-    const bool malformed_value = !is_valid_http_header_value(value);
-    const bool malformed_host = !stream.raw_qpack_in_trailers_ && role_ == http_connection_role::server && name == "host" && !detail::is_valid_host_header(value);
-    if (malformed_name || malformed_value || malformed_host) {
-        stream.raw_qpack_rejected_ = true;
-        if (field_observer_ != nullptr && !stream.raw_qpack_rejected_field_) {
-            stream.raw_qpack_rejected_field_.emplace(std::string(name), std::string(value));
-        }
-    }
-}
-
-void http3_connection::impl::inspect_qpack_headers(stream_state& stream, std::span<const std::byte> bytes, bool frame_ended) {
-    if (!qpack_inspector_ || stream.read_aborted_) {
-        return;
-    }
-    if (!stream.qpack_sctx_) {
-        nghttp3_qpack_stream_context* raw_sctx = nullptr;
-        const int rc = nghttp3_qpack_stream_context_new(&raw_sctx, stream.id_, &memory_table_);
-        if (rc != 0) {
-            if (rc == NGHTTP3_ERR_NOMEM) {
-                memory_->rethrow_allocation_failure();
-            }
-            return;
-        }
-        stream.qpack_sctx_.reset(raw_sctx);
-    }
-    const auto decode_span = [&](std::span<const std::byte> input, bool fin, std::size_t& consumed) -> bool {
-        consumed = 0;
-        const auto* data = reinterpret_cast<const std::uint8_t*>(input.data());
-        std::size_t offset = 0;
-        while (offset < input.size() || fin) {
-            nghttp3_qpack_nv nv{};
-            std::uint8_t flags = 0;
-            const auto nread = nghttp3_qpack_decoder_read_request(qpack_inspector_.get(), stream.qpack_sctx_.get(), &nv, &flags, data + offset, input.size() - offset, fin ? 1 : 0);
-            if (nread < 0) {
-                if (nread == NGHTTP3_ERR_NOMEM) {
-                    memory_->rethrow_allocation_failure();
-                }
-                return false;
-            }
-            offset += static_cast<std::size_t>(nread);
-            consumed = offset;
-            if ((flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) != 0) {
-                const auto name_view = rcbuf_view(nv.name);
-                const auto value_view = rcbuf_view(nv.value);
-                check_raw_qpack_field(stream, name_view, value_view);
-                nghttp3_rcbuf_decref(nv.name);
-                nghttp3_rcbuf_decref(nv.value);
-            }
-            if ((flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) != 0) {
-                return true;
-            }
-            if ((flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) != 0) {
-                nghttp3_qpack_stream_context_reset(stream.qpack_sctx_.get());
-                if (!stream.raw_qpack_in_trailers_ && !stream.raw_qpack_saw_1xx_) {
-                    stream.raw_qpack_in_trailers_ = true;
-                }
-                stream.raw_qpack_saw_1xx_ = false;
-                return false;
-            }
-            if (nread == 0) {
-                break;
-            }
-        }
-        return false;
-    };
-
-    const auto max_blocked_bytes = (std::max)(max_field_section_size_, std::uint64_t{65536}) * 2;
-    if (stream.blocked_qpack_) {
-        if (bytes.size() > max_blocked_bytes - stream.blocked_qpack_headers_.size()) {
-            stream.raw_qpack_rejected_ = true;
-            return;
-        }
-        stream.blocked_qpack_headers_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        stream.blocked_qpack_fin_ = stream.blocked_qpack_fin_ || frame_ended;
-        return;
-    }
-
-    std::size_t consumed = 0;
-    const bool blocked = decode_span(bytes, frame_ended, consumed);
-    if (blocked) {
-        const auto suffix = bytes.subspan(consumed);
-        if (suffix.size() > max_blocked_bytes) {
-            stream.raw_qpack_rejected_ = true;
-            return;
-        }
-        stream.blocked_qpack_headers_.assign(reinterpret_cast<const char*>(suffix.data()), suffix.size());
-        stream.blocked_qpack_ = true;
-        stream.blocked_qpack_fin_ = frame_ended;
-        ++blocked_qpack_stream_count_;
-    }
-}
-
-void http3_connection::impl::drain_blocked_qpack_streams() {
-    if (blocked_qpack_stream_count_ == 0 || !qpack_inspector_) {
-        return;
-    }
-    streams_.for_each([this](stream_state& stream) {
-        if (!stream.blocked_qpack_ || stream.read_aborted_) {
-            return;
-        }
-        auto pending = std::move(stream.blocked_qpack_headers_);
-        stream.blocked_qpack_headers_.clear();
-        stream.blocked_qpack_ = false;
-        const bool fin = std::exchange(stream.blocked_qpack_fin_, false);
-        if (blocked_qpack_stream_count_ > 0) {
-            --blocked_qpack_stream_count_;
-        }
-        inspect_qpack_headers(stream, std::span<const std::byte>(reinterpret_cast<const std::byte*>(pending.data()), pending.size()), fin);
-    });
-}
-
-void http3_connection::impl::inspect_inbound_stream(std::int64_t stream_id, std::span<const std::byte> bytes) {
-    if (bytes.empty()) {
-        return;
-    }
-    const auto observe_frame = [&](std::uint64_t type, std::uint64_t length) noexcept {
-        if (frame_observer_ != nullptr) {
-            frame_observer_(observer_context_,
-                http3_frame_metadata{
-                    .observation_sequence_ = frame_observation_sequence_++,
-                    .stream_id_ = static_cast<http_stream_id>(stream_id),
-                    .type_ = static_cast<http3_frame_type>(type),
-                    .payload_length_ = length,
-                });
-        }
-    };
-    const bool unidirectional = (stream_id & 0x2) != 0;
-    if (unidirectional) {
-        const bool peer_uni = role_ == http_connection_role::server ? (stream_id & 0x3) == 2 : (stream_id & 0x3) == 3;
-        if (!peer_uni) {
-            return;
-        }
-        auto* scanner = uni_scanners_.find(stream_id);
-        if (scanner == nullptr) {
-            scanner = uni_scanners_.try_emplace(stream_id, false).first;
-        }
-        scanner->scan(bytes, observe_frame, [&](std::uint64_t type, std::span<const std::byte> payload, bool) {
-            if (type == detail::http3_received_frame_scanner::qpack_encoder_payload_type && qpack_inspector_ && !payload.empty()) {
-                const auto rc = nghttp3_qpack_decoder_read_encoder(qpack_inspector_.get(), reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size());
-                if (rc == NGHTTP3_ERR_NOMEM) {
-                    memory_->rethrow_allocation_failure();
-                }
-                if (rc >= 0) {
-                    drain_blocked_qpack_streams();
-                }
-            }
-        });
-        return;
-    }
-    if ((stream_id & 0x3) != 0) {
-        return;
-    }
-    auto* stream = find_stream(stream_id);
-    if (stream == nullptr) {
-        if (role_ == http_connection_role::client) {
-            return;
-        }
-        stream = &ensure_stream(stream_id);
-    }
-    stream->frame_scanner_.scan(bytes, observe_frame, [&](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
-        if (type == static_cast<std::uint64_t>(http3_frame_type::headers)) {
-            inspect_qpack_headers(*stream, payload, frame_ended);
-        } else if (type == static_cast<std::uint64_t>(http3_frame_type::data) && !stream->raw_qpack_in_trailers_) {
-            stream->raw_qpack_in_trailers_ = true;
-        }
-    });
-}
-
 void http3_connection::impl::reject_received_message(stream_state& stream) {
-    if (stream.read_aborted_) {
+    if (stream.read_aborted()) {
         return;
     }
-    stream.rejected_message_ = true;
+    stream.disposition_ = stream_disposition::rejected_message;
     progress_.mark_stream(static_cast<http_stream_id>(stream.id_));
     abort_stream_read(stream);
     abort_stream_write(stream);
@@ -257,14 +79,13 @@ void http3_connection::impl::reject_received_message(stream_state& stream) {
 }
 
 void http3_connection::impl::report_unprocessed(stream_state& stream, open_stream_halves open_halves) {
-    stream.unprocessed_ = true;
+    stream.disposition_ = stream_disposition::unprocessed;
     const auto public_id = static_cast<http_stream_id>(stream.id_);
     progress_.mark_stream(public_id);
     if (open_halves.read_) {
         abort_stream_read(stream);
     } else {
-        stream.read_aborted_ = true;
-        abandon_header_block(stream);
+        mark_stream_read_aborted(stream);
     }
     events_.push(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(public_id));
     if (open_halves.read_) {
@@ -277,7 +98,7 @@ void http3_connection::impl::report_unprocessed(stream_state& stream, open_strea
 }
 
 bool http3_connection::impl::publish_received_response_head(stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended) {
-    if (stream.received_head_ || !decoder.status().has_value()) {
+    if (stream.received_head() || !decoder.status().has_value()) {
         return false;
     }
     const auto public_id = static_cast<http_stream_id>(stream.id_);
@@ -293,7 +114,7 @@ bool http3_connection::impl::publish_received_response_head(stream_state& stream
             progress_.mark_stream(public_id);
         }
         events_.push(http3_event(detail::http_stream_event_access::make<http_stream_informational_head_event>(public_id, std::move(*head), signal)));
-        stream.received_informational_head_ = true;
+        stream.receive_informational_head();
         stream.request_continue_gate_ = request_continue_gate;
         return true;
     }
@@ -305,10 +126,7 @@ bool http3_connection::impl::publish_received_response_head(stream_state& stream
     events_.push(http3_event(detail::http_stream_event_access::make<http_stream_response_head_event>(public_id, std::move(response->head_), signal, stream_ended)));
     stream.request_continue_gate_ = request_continue_gate;
     stream.remote_content_ = response->content_;
-    stream.received_head_ = true;
-    if (decoder.content_semantics() == http_response_content_semantics::connect_tunnel) {
-        stream.tunnel_active_ = true;
-    }
+    stream.receive_final_head(decoder.content_semantics() == http_response_content_semantics::connect_tunnel);
     progress_.mark_stream(public_id);
     return true;
 }
@@ -335,17 +153,17 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
         }
         auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
         const auto public_stream_id = static_cast<http_stream_id>(stream_id);
-        if (stream == nullptr || stream->read_aborted_) {
+        if (stream == nullptr || stream->read_aborted()) {
             self.events_.push(http3_deferred_consume_event(public_stream_id, size));
             return;
         }
-        if (self.role_ == http_connection_role::server && stream->is_connect_request() && !stream->tunnel_active_) {
+        if (stream->receive_phase_ == receive_phase::rejected_connect) {
             self.events_.push(http3_deferred_consume_event(public_stream_id, size));
             return;
         }
         if (self.role_ == http_connection_role::client) {
             using result = detail::http_remote_content_accounting_result;
-            const auto action = stream->received_head_ ? stream->remote_content_.account(size) : result::invalid_message;
+            const auto action = stream->received_head() ? stream->remote_content_.account(size) : result::invalid_message;
             if (action != result::deliver) {
                 if (action != result::discard) {
                     self.reject_received_message(*stream);
@@ -354,7 +172,7 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
                 return;
             }
         }
-        const auto data_kind = stream->tunnel_active_ ? http_stream_data_kind::tunnel : http_stream_data_kind::message;
+        const auto data_kind = stream->tunnel_active() ? http_stream_data_kind::tunnel : http_stream_data_kind::message;
         // DATA delivered while reading the QPACK encoder stream comes from
         // nghttp3's buffered request input, which it frees before returning.
         const bool own_payload = self.own_data_events_ || self.input_stream_id_ != stream_id;
@@ -385,7 +203,7 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
         stream->building_header_size_ = detail::binary_field_section_size(max_field_section_size_);
         stream->decoding_section_ = kind;
         observe_field(*stream, http3_field_observation_phase::begin);
-        if (stream->read_aborted_) {
+        if (stream->read_aborted()) {
             return;
         }
         if (kind == http3_field_section_kind::trailer) {
@@ -393,7 +211,7 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
         } else {
             auto& decoder = stream->section_.emplace<head_section>(inline_header_).get();
             if (role_ == http_connection_role::server) {
-                decoder.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, stream->early_data_);
+                decoder.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, static_cast<bool>(stream->early_data_));
             } else {
                 decoder.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream->request_method_);
             }
@@ -413,7 +231,7 @@ int http3_connection::impl::begin_trailers_callback(nghttp3_conn*, std::int64_t 
 int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-    if (stream == nullptr || (!stream->read_aborted_ && !stream->decoding_section_)) {
+    if (stream == nullptr || (!stream->read_aborted() && !stream->decoding_section_)) {
         self.callback_error_ = std::make_exception_ptr(std::logic_error("nghttp3 header callback without section"));
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
@@ -427,7 +245,7 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
     }
     // QPACK can still deliver fields for an aborted read. Count and observe
     // them above, but do not buffer or retain invalid/excessive sections.
-    if (stream->read_aborted_) {
+    if (stream->read_aborted()) {
         return 0;
     }
     return callback_guard(self, [&] {
@@ -446,10 +264,9 @@ void http3_connection::impl::finalize_request_head_section(stream_state& stream,
         reject_received_message(stream);
         return;
     }
-    stream.received_head_ = true;
     ++received_stream_progress_;
     stream.request_method_ = decoder.known_method();
-    stream.tunnel_active_ = stream.is_connect_request();
+    stream.receive_final_head(stream.is_connect_request());
     // RFC 9220 uses the extended CONNECT request in place of the HTTP/1
     // key exchange.
     stream.websocket_bootstrap_ = !stream_ended && decoder.head().connect_protocol() == "websocket";
@@ -460,26 +277,25 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
         auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-        if (stream == nullptr || (!stream->read_aborted_ && !stream->decoding_section_)) {
+        if (stream == nullptr || (!stream->read_aborted() && !stream->decoding_section_)) {
             throw std::logic_error("nghttp3 ended unknown field section");
         }
-        if (stream->raw_qpack_rejected_) {
-            if (stream->raw_qpack_rejected_field_) {
-                self.observe_field(*stream, http3_field_observation_phase::field, stream->raw_qpack_rejected_field_->first, stream->raw_qpack_rejected_field_->second);
-                stream->raw_qpack_rejected_field_.reset();
+        if (const auto rejection = self.raw_header_inspector_.consume_rejection(stream_id); rejection.rejected_) {
+            if (rejection.observed_field_) {
+                self.observe_field(*stream, http3_field_observation_phase::field, rejection.observed_field_->first, rejection.observed_field_->second);
             }
             self.reject_received_message(*stream);
         }
         self.observe_field(*stream, http3_field_observation_phase::end);
         const auto section = std::exchange(stream->decoding_section_, std::nullopt);
-        if (stream->read_aborted_) {
+        if (stream->read_aborted()) {
             return;
         }
         --self.active_header_blocks_;
         if (section == http3_field_section_kind::trailer) {
             // A failed CONNECT can have a normal response body; the successful
             // tunnel and the CONNECT request itself cannot carry trailers.
-            if (!stream->received_head_ || stream->tunnel_active_ || (self.role_ == http_connection_role::server && stream->is_connect_request()) || (self.role_ == http_connection_role::client && !stream->remote_content_.terminal_length_valid())) {
+            if (!stream->received_head() || stream->tunnel_active() || (self.role_ == http_connection_role::server && stream->is_connect_request()) || (self.role_ == http_connection_role::client && !stream->remote_content_.terminal_length_valid())) {
                 self.reject_received_message(*stream);
                 return;
             }
@@ -506,11 +322,12 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
     return callback_guard(self, [&] {
         self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
-            stream->read_aborted_ = true;
-            self.abandon_header_block(*stream);
+            self.mark_stream_read_aborted(*stream);
             if (!stream->abort_source_) {
                 stream->abort_source_ = http_stream_close_source::local;
             }
+        } else if ((stream_id & 2) == 0) {
+            self.raw_header_inspector_.abort_stream_read(stream_id);
         }
         self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
     });
@@ -537,19 +354,20 @@ int http3_connection::impl::end_stream_callback(nghttp3_conn*, std::int64_t stre
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
         auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-        if (stream == nullptr || stream->read_aborted_) {
+        if (stream == nullptr || stream->read_aborted()) {
             return;
         }
-        if (self.role_ == http_connection_role::client && (!stream->received_head_ || !stream->remote_content_.terminal_length_valid())) {
+        if (self.role_ == http_connection_role::client && (!stream->received_head() || !stream->remote_content_.terminal_length_valid())) {
             self.reject_received_message(*stream);
             return;
         }
-        stream->read_finished_ = true;
+        const auto phase = stream->receive_phase_;
+        stream->finish_read();
         ++self.received_stream_progress_;
-        if (self.role_ == http_connection_role::server && stream->is_connect_request() && !stream->tunnel_active_) {
+        if (phase == receive_phase::rejected_connect) {
             return;
         }
-        if (stream->tunnel_active_) {
+        if (phase == receive_phase::tunnel) {
             self.events_.push(detail::http_stream_event_access::make<http_stream_tunnel_end_event>(static_cast<http_stream_id>(stream_id)));
             return;
         }
@@ -568,7 +386,7 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     detail::http_header_descriptor_storage<stream_state*, 64> candidates;
     std::size_t signals = 0;
     streams_.for_each([&](stream_state& stream) {
-        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.head_submitted() && !stream.unprocessed_ && !stream.received_any_response_head()) {
+        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.head_submitted() && !stream.unprocessed() && !stream.received_any_response_head()) {
             candidates.append(&stream);
             // One unprocessed event, plus a cancellation for each open half.
             signals += 1U + static_cast<std::size_t>(stream.read_open_on_transport()) + static_cast<std::size_t>(stream.write_open_on_transport());
@@ -633,13 +451,13 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     auto& self = *static_cast<impl*>(user_data);
     return callback_guard(self, [&] {
         const auto* stream = stream_user_data != nullptr ? static_cast<const stream_state*>(stream_user_data) : self.find_stream(stream_id);
-        if (stream != nullptr && stream->unprocessed_) {
+        if (stream != nullptr && stream->unprocessed()) {
             return;
         }
         const bool has_rx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0;
         const bool has_tx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET) != 0;
         if (!has_rx && !has_tx) {
-            if (stream != nullptr && stream->rejected_message_) {
+            if (stream != nullptr && stream->rejected_message()) {
                 const auto source = stream->abort_source_.value_or(http_stream_close_source::local);
                 self.events_.push(detail::http_stream_event_access::make<http_stream_closed_event>(static_cast<http_stream_id>(stream_id), static_cast<std::uint64_t>(http3_error_code::message_error), source));
             }
@@ -668,7 +486,7 @@ http3_transport_status http3_connection::impl::publish_peer_termination(std::int
     }
     try {
         auto* stream = find_stream(stream_id);
-        if (stream != nullptr && stream->unprocessed_) {
+        if (stream != nullptr && stream->unprocessed()) {
             return http3_transport_status::accepted;
         }
         if (role_ == http_connection_role::client && stream != nullptr && *peer_error == http3_error_code::request_rejected && stream->head_submitted() && !stream->received_any_response_head()) {

@@ -11,7 +11,7 @@
 #include <asio/ssl/context.hpp>
 
 #include "config_validation.h"
-#include "redis_pool.h"
+#include "redis_registry.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tls.h"

@@ -52,6 +52,7 @@
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 
 namespace ruvia {
 
@@ -510,7 +511,7 @@ concept blocking_callable = (!std::is_reference_v<fn_type>) && (!detail::is_refe
 
 namespace detail {
 
-class blocking_offload_wait_base : private worker_completion_node {
+class blocking_offload_wait_base {
 public:
     blocking_offload_wait_base(const blocking_offload_wait_base&) = delete;
     blocking_offload_wait_base& operator=(const blocking_offload_wait_base&) = delete;
@@ -542,19 +543,16 @@ protected:
 private:
     friend class blocking_offload_state_base;
 
-    static void run_completion(worker_completion_node* node);
     [[nodiscard]] bool complete_result(blocking_status status) noexcept;
     void wake() noexcept;
     void on_end(wait_status status) noexcept;
 
     std::shared_ptr<blocking_offload_state_base> state_;
-    wait_bounds bounds_;
-    suspend_race_state<blocking_status> completion_;
     std::exception_ptr infra_failure_;
     bool arm_bounds_{true};
     bool settled_{false};
     // Declared last so callback unregistration completes before timer/state teardown.
-    stop_registration stop_registration_;
+    bounded_wait_node<blocking_status> wait_;
 };
 
 template <typename t_type>

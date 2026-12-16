@@ -28,6 +28,7 @@
 #include "http_field_validation.h"
 #include "http_message_framing_fields.h"
 #include "http_multiplexed_stream_access.h"
+#include "http_received_data_target.h"
 #include "http_response_framing.h"
 #include "http_stream_event_queue.h"
 #include "indexed_stream_table.h"
@@ -306,18 +307,23 @@ public:
     [[nodiscard]] constexpr std::uint32_t round_trip_stream_limit() const noexcept {
         return round_trip_stream_limit_;
     }
+    [[nodiscard]] constexpr bool locally_initiated() const noexcept {
+        return locally_initiated_;
+    }
 
 private:
     friend class http2_local_connection_state;
 
-    constexpr http2_local_connection_graceful_drain(std::uint32_t last_stream_id, bool awaiting_round_trip, std::uint32_t round_trip_stream_limit) noexcept :
+    constexpr http2_local_connection_graceful_drain(std::uint32_t last_stream_id, bool awaiting_round_trip, std::uint32_t round_trip_stream_limit, bool locally_initiated) noexcept :
         last_stream_id_(last_stream_id),
         round_trip_stream_limit_(round_trip_stream_limit),
-        awaiting_round_trip_(awaiting_round_trip) {}
+        awaiting_round_trip_(awaiting_round_trip),
+        locally_initiated_(locally_initiated) {}
 
     std::uint32_t last_stream_id_;
     std::uint32_t round_trip_stream_limit_;
     bool awaiting_round_trip_;
+    bool locally_initiated_;
 };
 
 class http2_local_connection_fatal_failure final {
@@ -329,15 +335,21 @@ public:
 private:
     friend class http2_local_connection_state;
 
-    explicit constexpr http2_local_connection_fatal_failure(http2_error_code error) noexcept :
-        error_(error) {}
+    constexpr http2_local_connection_fatal_failure(http2_error_code error, bool prior_local_draining, bool prior_local_drain_final) noexcept :
+        error_(error),
+        prior_local_draining_(prior_local_draining),
+        prior_local_drain_final_(prior_local_drain_final) {}
 
     http2_error_code error_;
+    bool prior_local_draining_;
+    bool prior_local_drain_final_;
 };
 
-// The locally initiated connection lifecycle owns its GOAWAY meaning. A graceful
-// drain alone carries the advertised stream boundary; a fatal protocol failure
-// alone carries an error code and atomically supersedes any earlier drain.
+// The locally initiated connection lifecycle owns its GOAWAY meaning and
+// monotonic drain history. A graceful drain alone carries the advertised stream
+// boundary; a fatal protocol failure alone carries an error code, atomically
+// supersedes any earlier drain, and remembers prior drain milestones so
+// local_draining() / drain_final() remain monotonic.
 // Peer GOAWAY and preface progress are directional/orthogonal state elsewhere.
 class http2_local_connection_state final {
 public:
@@ -356,11 +368,37 @@ public:
     }
     const http2_local_connection_fatal_failure* fatal_failure() const&& = delete;
 
-    [[nodiscard]] bool begin_graceful_drain(std::uint32_t last_stream_id) noexcept {
+    [[nodiscard]] constexpr bool local_draining() const noexcept {
+        if (const auto* drain = graceful_drain()) {
+            return drain->locally_initiated();
+        }
+        if (const auto* failure = fatal_failure()) {
+            return failure->prior_local_draining_;
+        }
+        return false;
+    }
+
+    [[nodiscard]] constexpr bool local_drain_final() const noexcept {
+        if (const auto* drain = graceful_drain()) {
+            return !drain->awaiting_round_trip();
+        }
+        if (const auto* failure = fatal_failure()) {
+            return failure->prior_local_drain_final_;
+        }
+        return false;
+    }
+
+    void mark_local_drain_requested() noexcept {
+        if (auto* drain = std::get_if<http2_local_connection_graceful_drain>(&state_)) {
+            drain->locally_initiated_ = true;
+        }
+    }
+
+    [[nodiscard]] bool begin_graceful_drain(std::uint32_t last_stream_id, bool locally_initiated) noexcept {
         if (open() == nullptr) {
             return false;
         }
-        state_ = state_type(http2_local_connection_graceful_drain(last_stream_id, false, last_stream_id));
+        state_ = state_type(http2_local_connection_graceful_drain(last_stream_id, false, last_stream_id, locally_initiated));
         return true;
     }
 
@@ -368,7 +406,7 @@ public:
         if (open() == nullptr) {
             return false;
         }
-        state_ = state_type(http2_local_connection_graceful_drain(advertised_stream_id, true, round_trip_stream_limit));
+        state_ = state_type(http2_local_connection_graceful_drain(advertised_stream_id, true, round_trip_stream_limit, true));
         return true;
     }
 
@@ -377,18 +415,140 @@ public:
         if (drain == nullptr || !drain->awaiting_round_trip()) {
             return false;
         }
-        state_ = state_type(http2_local_connection_graceful_drain(last_stream_id, false, last_stream_id));
+        state_ = state_type(http2_local_connection_graceful_drain(last_stream_id, false, last_stream_id, drain->locally_initiated()));
         return true;
     }
 
     void fail(http2_error_code error) noexcept {
-        state_ = state_type(http2_local_connection_fatal_failure(error));
+        const bool was_local_draining = local_draining();
+        const bool was_local_drain_final = local_drain_final();
+        state_ = state_type(http2_local_connection_fatal_failure(error, was_local_draining, was_local_drain_final));
     }
 
 private:
     using state_type = std::variant<http2_local_connection_open, http2_local_connection_graceful_drain, http2_local_connection_fatal_failure>;
 
     state_type state_;
+};
+
+// Sniffs wire-order HTTP/2 frame and header metadata for diagnostic and
+// fingerprinting observers without coupling the core engine to payload parsing.
+class http2_wire_observer final {
+public:
+    http2_wire_observer(http2_frame_observer frame_observer, http2_header_observer header_observer, void* context) noexcept :
+        frame_observer_(frame_observer),
+        header_observer_(header_observer),
+        context_(context) {}
+
+    [[nodiscard]] bool observes_frames() const noexcept {
+        return frame_observer_ != nullptr;
+    }
+
+    void on_begin_frame(const nghttp2_frame_hd& header) noexcept;
+    void on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept;
+    void on_begin_headers(std::uint32_t stream_id) noexcept;
+    void on_header(std::string_view name, std::string_view value) noexcept;
+    void on_end_headers() noexcept;
+
+private:
+    void observe_frame_payload(std::string_view input) noexcept;
+    void emit_header(http2_header_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
+
+    http2_frame_observer frame_observer_{nullptr};
+    http2_header_observer header_observer_{nullptr};
+    void* context_{nullptr};
+    http2_frame_metadata frame_{};
+    std::uint64_t next_sequence_{0};
+    std::uint64_t header_sequence_{0};
+    std::size_t field_index_{0};
+    std::uint32_t header_stream_{0};
+    bool observe_inbound_payload_{false};
+    std::size_t payload_offset_{0};
+    std::array<unsigned char, 6> scalar_{};
+    std::size_t scalar_size_{0};
+    bool headers_padding_{false};
+};
+
+// Clockless deterministic DoS budgets for one HTTP/2 connection. Every limit
+// exhaustion ends the connection with GOAWAY(ENHANCE_YOUR_CALM):
+// 1. Non-progress frames (refundable on stream-advancing frames and DATA).
+// 2. Rapid-reset debt (CVE-2023-44487; refunded on cleanly completed streams).
+// 3. Peer-induced outbound control frames (PING/SETTINGS ACK, error RST_STREAM)
+//    until output drains (Go x/net/http2 maxQueuedControlFrames) plus a
+//    lifetime cap on peer-error resets (h2 max_local_error_reset_streams).
+// 4. Lifetime cap on malformed server request heads (Pingora bound).
+class http2_abuse_budgets final {
+public:
+    static constexpr std::uint32_t max_undrained_control_frames = 1000;
+    static constexpr std::uint32_t max_peer_error_resets = 1024;
+    static constexpr std::uint32_t max_malformed_request_streams = 32;
+    // CONTINUATION frames following one HEADERS/PUSH_PROMISE (CVE-2024-27316).
+    static constexpr std::size_t max_continuation_frames = 1024;
+    // Units one stream-advancing frame returns to the non-progress budget, plus
+    // one per KiB of its DATA payload: WINDOW_UPDATE traffic scales with the
+    // bytes delivered (Go x/net/http2 refreshes per 4 KiB, Envoy allows 10
+    // WINDOW_UPDATEs per DATA frame sent).
+    static constexpr std::uint32_t non_progress_frame_refund = 16;
+    static constexpr std::size_t non_progress_refund_data_bytes = 1024;
+
+    explicit constexpr http2_abuse_budgets(std::uint32_t max_non_progress_frames) noexcept :
+        max_non_progress_frames_(max_non_progress_frames) {}
+
+    [[nodiscard]] constexpr bool charge_non_progress_frame() noexcept {
+        if (non_progress_frames_ >= max_non_progress_frames_) {
+            return false;
+        }
+        ++non_progress_frames_;
+        return true;
+    }
+
+    constexpr void refund_non_progress_frames(std::size_t data_bytes = 0) noexcept {
+        const auto refund = std::size_t{non_progress_frame_refund} + data_bytes / non_progress_refund_data_bytes;
+        non_progress_frames_ = refund >= non_progress_frames_ ? 0 : non_progress_frames_ - static_cast<std::uint32_t>(refund);
+    }
+
+    [[nodiscard]] constexpr bool charge_peer_reset() noexcept {
+        return ++unprocessed_reset_debt_ <= max_unprocessed_stream_resets;
+    }
+
+    constexpr void refund_completed_stream() noexcept {
+        if (unprocessed_reset_debt_ > 0) {
+            --unprocessed_reset_debt_;
+        }
+    }
+
+    [[nodiscard]] constexpr bool charge_outbound_control_ack() noexcept {
+        if (undrained_control_frames_ >= max_undrained_control_frames) {
+            return false;
+        }
+        ++undrained_control_frames_;
+        return true;
+    }
+
+    [[nodiscard]] constexpr bool charge_peer_error_reset() noexcept {
+        if (peer_error_resets_ >= max_peer_error_resets || undrained_control_frames_ >= max_undrained_control_frames) {
+            return false;
+        }
+        ++peer_error_resets_;
+        ++undrained_control_frames_;
+        return true;
+    }
+
+    constexpr void reset_undrained_control_frames() noexcept {
+        undrained_control_frames_ = 0;
+    }
+
+    [[nodiscard]] constexpr bool charge_malformed_request_stream() noexcept {
+        return ++malformed_request_streams_ < max_malformed_request_streams;
+    }
+
+private:
+    std::uint32_t max_non_progress_frames_{0};
+    std::uint32_t non_progress_frames_{0};
+    std::uint64_t unprocessed_reset_debt_{0};
+    std::uint32_t undrained_control_frames_{0};
+    std::uint32_t peer_error_resets_{0};
+    std::uint32_t malformed_request_streams_{0};
 };
 
 // An ORIGIN or ALTSVC payload handed to nghttp2_submit_extension(). It lives on
@@ -441,7 +601,7 @@ public:
     [[nodiscard]] http2_feed_status feed(std::string_view in);
     template <http_temporary_owning_char_string input_type>
     http2_feed_status feed(input_type&&) = delete;
-    [[nodiscard]] std::optional<http2_event> next_event(http_received_data_target& credit_target) &;
+    [[nodiscard]] std::optional<http2_event> next_event() &;
 
     [[nodiscard]] bool websocket_connect_ready(std::uint32_t stream_id) const noexcept;
     [[nodiscard]] http2_stream_receive_status stream_receive_status(std::uint32_t stream_id) const noexcept;
@@ -486,16 +646,16 @@ public:
     [[nodiscard]] http_submit_status finish_drain();
     void terminate(http2_error_code error);
     [[nodiscard]] bool local_draining() const noexcept {
-        return local_draining_;
+        return local_connection_state_.local_draining();
     }
     [[nodiscard]] bool peer_draining() const noexcept {
         return peer_goaway_.has_value();
     }
     [[nodiscard]] bool draining() const noexcept {
-        return local_draining_ || peer_goaway_.has_value();
+        return local_connection_state_.local_draining() || peer_goaway_.has_value();
     }
     [[nodiscard]] bool drain_final() const noexcept {
-        return local_drain_final_ || peer_goaway_.has_value();
+        return local_connection_state_.local_drain_final() || peer_goaway_.has_value();
     }
     [[nodiscard]] bool drained() const noexcept {
         return drain_final() && streams_.size() == 0;
@@ -595,13 +755,9 @@ private:
     void record_callback_failure() noexcept;
 
     int on_begin_frame(const nghttp2_frame_hd& header);
-    // The non-progress frame budget (max_non_progress_frames_).
     void charge_non_progress_frame();
-    void refund_non_progress_frames(std::size_t data_bytes) noexcept;
     int receive_input(std::string_view input);
     [[nodiscard]] bool account_inbound_header_fragment(const http2_frame_header& header) noexcept;
-    void observe_frame_payload(std::string_view input) noexcept;
-    void observe_header(http2_header_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
     int on_begin_headers(const nghttp2_frame& frame);
     int on_header(const nghttp2_frame& frame, std::string_view name, std::string_view value);
     int on_frame_recv(const nghttp2_frame& frame);
@@ -673,23 +829,7 @@ private:
     [[nodiscard]] http2_send_window_state native_send_window(std::uint32_t stream_id) const noexcept;
     [[nodiscard]] std::uint32_t peer_setting(nghttp2_settings_id id) const noexcept;
 
-    // Peer-induced output is bounded without a clock; every limit ends in
-    // GOAWAY(ENHANCE_YOUR_CALM). PING ACK, SETTINGS ACK and each RST_STREAM that
-    // answers a peer frame count until output fully drains (Go x/net/http2
-    // maxQueuedControlFrames); such resets also consume a lifetime budget, as h2
-    // max_local_error_reset_streams.
-    static constexpr std::uint32_t max_undrained_control_frames = 1000;
-    static constexpr std::uint32_t max_peer_error_resets = 1024;
-    // Pingora's lifetime bound on malformed server request heads.
-    static constexpr std::uint32_t max_malformed_request_streams = 32;
-    // CONTINUATION frames following one HEADERS/PUSH_PROMISE (CVE-2024-27316).
-    static constexpr std::size_t max_continuation_frames = 1024;
-    // Units one stream-advancing frame returns to the non-progress budget, plus
-    // one per KiB of its DATA payload: WINDOW_UPDATE traffic scales with the
-    // bytes delivered (Go x/net/http2 refreshes per 4 KiB, Envoy allows 10
-    // WINDOW_UPDATEs per DATA frame sent).
-    static constexpr std::uint32_t non_progress_frame_refund = 16;
-    static constexpr std::size_t non_progress_refund_data_bytes = 1024;
+    static void return_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept;
 
     // Owner/local resets do not count against peer-induced budgets.
     void submit_owner_reset(std::uint32_t stream_id, http2_error_code error);
@@ -700,7 +840,7 @@ private:
         owner_already_knows };
     bool close_stream(http2_stream_state* stream, http_stream_close_source source, http2_error_code error, close_notification_type notification = close_notification_type::emit_event);
     void finish_drain_round_trip();
-    void begin_final_drain();
+    void begin_final_drain(bool locally_initiated);
     void submit_goaway(std::uint32_t last_stream_id);
 
     http_c_library_memory memory_;
@@ -738,39 +878,21 @@ private:
     std::optional<std::uint64_t> inbound_header_block_bytes_;
     std::uint32_t inbound_header_block_stream_id_{0};
     bool end_header_block_on_payload_end_{false};
-    http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http2_frame_metadata observed_frame_{};
-    std::uint64_t observed_next_sequence_{0};
-    std::uint64_t observed_header_sequence_{0};
-    std::size_t observed_field_index_{0};
-    std::uint32_t observed_header_stream_{0};
-    bool observe_inbound_payload_{false};
-    std::size_t observed_payload_offset_{0};
-    std::array<unsigned char, 6> observed_scalar_{};
-    std::size_t observed_scalar_size_{0};
-    bool observed_headers_padding_{false};
+    http2_wire_observer wire_observer_;
     bool started_{false};
     // The peer's SETTINGS in force, captured when each SETTINGS frame is
     // applied; empty until the first one.
     std::optional<http2_peer_settings> peer_settings_{};
     bool liveness_ping_outstanding_{false};
-    bool local_draining_{false};
-    bool local_drain_final_{false};
     std::uint32_t last_peer_stream_id_{0};
     std::uint32_t highest_peer_stream_id_{0};
     std::uint32_t active_local_request_streams_{0};
     std::optional<http2_goaway_event> peer_goaway_;
 
-    std::uint32_t malformed_request_streams_{0};
-    std::uint64_t unprocessed_reset_debt_{0};
-    std::uint32_t undrained_control_frames_{0};
-    std::uint32_t max_non_progress_frames_{0};
-    std::uint32_t non_progress_frames_{0};
+    http2_abuse_budgets abuse_budgets_;
     std::uint64_t received_stream_progress_{0};
-    std::uint32_t peer_error_resets_{0};
     http_multiplex_progress_tracker progress_;
+    http_received_data_target::owner credit_target_;
 };
 
 }  // namespace ruvia::detail

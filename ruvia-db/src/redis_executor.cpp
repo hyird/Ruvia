@@ -20,7 +20,7 @@
 #include <openssl/evp.h>
 
 #include "redis_codec.h"
-#include "redis_pool.h"
+#include "redis_registry.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"

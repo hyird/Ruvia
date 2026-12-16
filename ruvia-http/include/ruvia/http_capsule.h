@@ -143,6 +143,15 @@ private:
     enum class payload_mode : std::uint8_t { deliver,
         skip,
         context_id };
+    enum class step_outcome : std::uint8_t {
+        continue_,
+        stop_boundary,
+        limit_exceeded,
+    };
+    [[nodiscard]] step_outcome finish_capsule_delivery(byte_view part, bool end_capsule, http_capsule_callback callback, void* context, bool one, bool& completed);
+    [[nodiscard]] step_outcome consume_header(byte_view& input, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention, bool& completed);
+    [[nodiscard]] step_outcome consume_context_id(byte_view& input, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention, bool& completed);
+    [[nodiscard]] step_outcome deliver_payload(byte_view& input, http_capsule_callback callback, void* context, bool one, bool& completed);
     [[nodiscard]] http_capsule_feed_result feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention);
     http_capsule_options config_;
     std::array<std::byte, 16> header_{};
