@@ -80,7 +80,7 @@ struct wire_frame final {
     }
     const auto payload = wire.substr(http2_frame_header_bytes, header->length_);
     wire.remove_prefix(http2_frame_header_bytes + header->length_);
-    return wire_frame{*header, payload};
+    return wire_frame<std::string_view>{*header, payload};
 }
 
 [[nodiscard]] inline std::uint32_t read_u32(std::string_view bytes) {
