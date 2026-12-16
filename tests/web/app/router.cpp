@@ -1910,3 +1910,24 @@ TEST(Ruvia, router_rejects_invalid_connect_protocol_and_charges_interrupted_body
     attachment.run();
     std::move(root).take_value();
 }
+
+TEST(Ruvia, frozen_router_rejects_connect_protocol_with_logic_error_before_protocol_validation) {
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::router routes(loop.worker());
+        auto group = routes.group("/v1");
+        routes.freeze();
+        const auto handler = [](ruvia::upgraded_context&, ruvia::http_tunnel&) -> ruvia::task<void> {
+            co_return;
+        };
+        EXPECT_THROW(routes.connect_protocol("", "/ws", handler), std::logic_error);
+        EXPECT_THROW(group.connect_protocol("", "/ws", handler), std::logic_error);
+        attachment.request_stop();
+        co_return;
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

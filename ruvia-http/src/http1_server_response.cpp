@@ -444,8 +444,15 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
         return tl::unexpected(http1_control_result.error());
     }
     const auto& http1_control = *http1_control_result;
+    // RFC 9110 §§7.8 and 15.2.2: a 101 Switching Protocols response cannot
+    // simultaneously close the connection.
+    if (http1_control.connection_options().close()) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     // RFC 9110 §7.8: the server switches only to protocols the client offered.
-    if (http1_control.upgrade_protocols().has_field()) {
+    std::string_view offered_protocol;
+    const bool needs_upgrade_header = !http1_control.upgrade_protocols().has_field();
+    if (!needs_upgrade_header) {
         bool offered = http1_control.upgrade_protocols().has_protocol();
         for (const auto& header : response.headers()) {
             if (offered && detail::http_response_header_access::known_bit(header) == detail::response_header_upgrade) {
@@ -459,16 +466,26 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
             return tl::unexpected(http_response_head_error::invalid_message);
         }
     } else {
-        std::string_view offered_protocol;
         visit_offered_upgrade_protocols(request, [&offered_protocol](const http_upgrade_protocol& protocol) noexcept {
             const auto end = protocol.version_.empty() ? protocol.name_.data() + protocol.name_.size() : protocol.version_.data() + protocol.version_.size();
             offered_protocol = std::string_view(protocol.name_.data(), static_cast<std::size_t>(end - protocol.name_.data()));
             return false;
         });
-        response.header("Upgrade", offered_protocol);
     }
-    if (!http1_control.connection_options().upgrade()) {
-        add_http1_connection_option(response, detail::http_connection_upgrade_option, http1_control.connection_options().has_field());
+    const bool needs_connection_upgrade = !http1_control.connection_options().upgrade();
+    if (needs_upgrade_header || needs_connection_upgrade) {
+        auto staged = response.headers().clone(static_cast<std::size_t>(needs_upgrade_header) + static_cast<std::size_t>(needs_connection_upgrade));
+        if (needs_upgrade_header) {
+            staged.header("Upgrade", offered_protocol);
+        }
+        if (needs_connection_upgrade) {
+            if (http1_control.connection_options().has_field()) {
+                staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option, http_response_header_mode::append);
+            } else {
+                staged.header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
+            }
+        }
+        response.commit_headers(std::move(staged));
     }
     response.status_code_ = http_status::switching_protocols;
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, http_status::switching_protocols), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());

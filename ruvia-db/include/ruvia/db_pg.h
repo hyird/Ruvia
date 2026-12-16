@@ -1,6 +1,6 @@
 #pragma once
 
-#ifdef RUVIA_ENABLE_DATABASE
+#ifdef RUVIA_ENABLE_POSTGRESQL
 
 #include <array>
 #include <concepts>
@@ -1668,4 +1668,4 @@ void pg_schema::create_table(const pg_entity_table_options& options) {
 
 }  // namespace ruvia
 
-#endif  // RUVIA_ENABLE_DATABASE
+#endif  // RUVIA_ENABLE_POSTGRESQL

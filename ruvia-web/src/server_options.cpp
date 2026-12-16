@@ -111,8 +111,8 @@ void http_server_options::use_callbacks(const http_server_callbacks& callbacks) 
     access_log_.callback_ = callbacks.access_;
     connection_failure_.callback_ = callbacks.connection_failure_;
     tls_client_hello_ = callbacks.tls_client_hello_;
-    http2_input_ = callbacks.http2_input_;
 #if defined(RUVIA_ENABLE_HTTP2)
+    http2_input_ = callbacks.http2_input_;
     http2_frame_ = callbacks.http2_frame_;
     http2_headers_ = callbacks.http2_headers_;
 #endif
@@ -137,8 +137,8 @@ std::uint32_t callbacks_presence(const http_server_callbacks& callbacks) noexcep
     add(static_cast<bool>(callbacks.access_));
     add(static_cast<bool>(callbacks.connection_failure_));
     add(static_cast<bool>(callbacks.tls_client_hello_));
-    add(static_cast<bool>(callbacks.http2_input_));
 #if defined(RUVIA_ENABLE_HTTP2)
+    add(static_cast<bool>(callbacks.http2_input_));
     add(static_cast<bool>(callbacks.http2_frame_));
     add(static_cast<bool>(callbacks.http2_headers_));
 #endif

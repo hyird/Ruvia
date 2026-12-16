@@ -559,11 +559,13 @@ public:
             return detail::router_tunnel_callback<fn_type, model_types...>;
         }(detail::route_models<modifiers...>()))
     router& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, http_tunnel_route_config config = {}) & RUVIA_LIFETIMEBOUND {
+        editable_state();
         return register_tunnel<detail::route_model_arguments<>, modifiers...>({}, std::string(detail::require_extended_connect_protocol(protocol)), std::string(path), std::forward<fn_type>(handler), std::move(config));
     }
     template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
         requires(route_modifier<std::remove_cvref_t<first_modifier>> && detail::check_tunnel_variadic_args<detail::route_model_arguments<>, detail::route_arg_pack<first_modifier, rest_types...>, modifiers...>())
     router& connect_protocol(std::string_view protocol, std::string_view path, first_modifier&& first, rest_types&&... rest) & RUVIA_LIFETIMEBOUND {
+        editable_state();
         return register_tunnel<detail::route_model_arguments<>, modifiers...>({}, std::string(detail::require_extended_connect_protocol(protocol)), std::string(path), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
     }
     template <route_modifier... modifiers, typename fn_type>
@@ -933,12 +935,14 @@ public:
             return detail::router_tunnel_callback<fn_type, model_types...>;
         }(prefix_models_type{} + detail::route_models<modifiers...>()))
     route_group& connect_protocol(std::string_view protocol, std::string_view path, fn_type&& handler, http_tunnel_route_config config = {}) & RUVIA_LIFETIMEBOUND {
+        router_.editable_state();
         router_.register_tunnel<prefix_models_type, modifiers...>(descriptors_, std::string(detail::require_extended_connect_protocol(protocol)), detail::join_route_group_path(prefix_, path), std::forward<fn_type>(handler), std::move(config));
         return *this;
     }
     template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
         requires(route_modifier<std::remove_cvref_t<first_modifier>> && detail::check_tunnel_variadic_args<prefix_models_type, detail::route_arg_pack<first_modifier, rest_types...>, modifiers...>())
     route_group& connect_protocol(std::string_view protocol, std::string_view path, first_modifier&& first, rest_types&&... rest) & RUVIA_LIFETIMEBOUND {
+        router_.editable_state();
         router_.register_tunnel<prefix_models_type, modifiers...>(descriptors_, std::string(detail::require_extended_connect_protocol(protocol)), detail::join_route_group_path(prefix_, path), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
         return *this;
     }

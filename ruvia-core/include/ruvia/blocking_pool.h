@@ -774,7 +774,7 @@ public:
 private:
     friend struct blocking_offload_state<t_type>;
 
-    static void run_completion(worker_completion_node* node) noexcept {
+    static void run_completion(worker_completion_node* node) {
         auto* const waiter = static_cast<blocking_offload_wait*>(node);
         waiter->bounds_.cancel_deadline();
         waiter->completion_.continuation().resume();
@@ -827,8 +827,10 @@ class retained_io_token;
 [[nodiscard]] bool retained_io_available(retained_io_token token) noexcept;
 [[nodiscard]] worker_ref retained_io_worker(retained_io_token token) noexcept;
 
-template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt, bool retained_token_checked = false) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+struct no_retained_io_token final {};
+
+template <blocking_callable fn_type, typename retained_io_type = no_retained_io_token>
+[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt, retained_io_type retained_io = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     using result_type = std::invoke_result_t<fn_type&>;
     using outcome_type = blocking_result<result_type>;
     const operation_deadline deadline(options.timeout_);
@@ -853,8 +855,12 @@ template <blocking_callable fn_type>
         co_return outcome_type::from_status(blocking_status::timed_out);
     }
     const bool retain_io = mode == blocking_wait_mode::retained_io;
-    if (retain_io) {
-        if (!deadline.deadline() || (!retained_token_checked && !retained_io_available(worker_value))) {
+    if constexpr (std::same_as<retained_io_type, retained_io_token>) {
+        if (!retained_io_available(retained_io) || retained_io_worker(retained_io).id() != worker_value.id() || !deadline.deadline()) {
+            co_return outcome_type::from_status(blocking_status::worker_stopping);
+        }
+    } else if (retain_io) {
+        if (!deadline.deadline() || !retained_io_available(worker_value)) {
             co_return outcome_type::from_status(blocking_status::worker_stopping);
         }
     } else if (!worker_value.accepting()) {
@@ -893,26 +899,7 @@ template <blocking_callable fn_type>
 
 template <blocking_callable fn_type, std::same_as<retained_io_token> token_type>
 [[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, token_type retained_io, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    using result_type = std::invoke_result_t<fn_type&>;
-    using outcome_type = blocking_result<result_type>;
-    if (!worker_value.is_current()) {
-        throw std::logic_error("blocking work must be awaited on its bound worker");
-    }
-    const auto token_worker = retained_io_worker(retained_io);
-    if (!retained_io_available(retained_io) || token_worker.id() != worker_value.id()) {
-        auto* const bound_pool = explicit_pool ? nullptr : worker_value.blocking_pool();
-        if (!explicit_pool && bound_pool == nullptr) {
-            co_return outcome_type::from_status(blocking_status::unavailable);
-        }
-        if (options.stop_token_.stop_requested()) {
-            co_return outcome_type::from_status(blocking_status::cancelled);
-        }
-        if (operation_deadline(options.timeout_).expired()) {
-            co_return outcome_type::from_status(blocking_status::timed_out);
-        }
-        co_return outcome_type::from_status(blocking_status::worker_stopping);
-    }
-    co_return co_await run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), blocking_wait_mode::retained_io, std::move(explicit_pool), true);
+    return run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), blocking_wait_mode::retained_io, std::move(explicit_pool), retained_io);
 }
 
 template <std::same_as<retained_io_token> token_type, blocking_callable fn_type>

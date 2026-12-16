@@ -175,6 +175,44 @@ namespace detail {
 
 class http_received_data_target;
 
+template <std::size_t capacity_value>
+class bounded_fingerprint_text final {
+public:
+    constexpr void clear() noexcept {
+        size_ = 0;
+    }
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return size_ == 0;
+    }
+    [[nodiscard]] constexpr std::size_t size() const noexcept {
+        return size_;
+    }
+    [[nodiscard]] constexpr bool push_back(char ch) noexcept {
+        if (size_ >= capacity_value) {
+            return false;
+        }
+        data_[size_++] = ch;
+        return true;
+    }
+    [[nodiscard]] constexpr bool append(std::string_view text) noexcept {
+        if (text.size() > capacity_value - size_) {
+            return false;
+        }
+        for (const char ch : text) {
+            data_[size_++] = ch;
+        }
+        return true;
+    }
+    [[nodiscard]] constexpr std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {data_.data(), size_};
+    }
+    std::string_view view() const&& = delete;
+
+private:
+    std::array<char, capacity_value> data_{};
+    std::size_t size_{0};
+};
+
 }  // namespace detail
 
 // Receive flow-control credit (RFC 9113 §6.9, RFC 9000 §4.1) for the DATA
@@ -209,84 +247,8 @@ private:
 
 namespace detail {
 
-// Stream events are produced by the stream engines only.
-struct http_stream_event_access final {
-    template <typename event_type, typename... argument_types>
-    [[nodiscard]] static event_type make(argument_types&&... arguments) {
-        return event_type(std::forward<argument_types>(arguments)...);
-    }
-    [[nodiscard]] static const http_field_section_budget& trailer_budget(const http_stream_message_end_event& event) noexcept;
-};
-
-class http_multiplex_progress_tracker final {
-public:
-    static constexpr std::size_t inline_capacity = 32;
-
-    constexpr void clear() noexcept {
-        size_ = 0;
-        wake_all_ = false;
-    }
-
-    constexpr void mark_wake_all() noexcept {
-        size_ = 0;
-        wake_all_ = true;
-    }
-
-    constexpr void mark_stream(http_stream_id stream_id) noexcept {
-        if (wake_all_) {
-            return;
-        }
-        for (std::size_t index = 0; index < size_; ++index) {
-            if (streams_[index] == stream_id) {
-                return;
-            }
-        }
-        if (size_ < inline_capacity) {
-            streams_[size_++] = stream_id;
-        } else {
-            mark_wake_all();
-        }
-    }
-
-    [[nodiscard]] constexpr bool wake_all() const noexcept {
-        return wake_all_;
-    }
-
-    [[nodiscard]] constexpr std::span<const http_stream_id> dirty_streams() const& noexcept RUVIA_LIFETIMEBOUND {
-        return wake_all_ ? std::span<const http_stream_id>{} : std::span<const http_stream_id>(streams_.data(), size_);
-    }
-    std::span<const http_stream_id> dirty_streams() const&& = delete;
-
-private:
-    std::array<http_stream_id, inline_capacity> streams_{};
-    std::size_t size_{0};
-    bool wake_all_{false};
-};
-
-struct http_multiplex_progress_view final {
-    std::span<const http_stream_id> dirty_streams_{};
-    bool wake_all_{false};
-};
-
-struct http_multiplex_progress_access final {
-    [[nodiscard]] static http_multiplex_progress_view peek(const http2_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
-    [[nodiscard]] static http_multiplex_progress_view peek(const http3_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
-    [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http2_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
-        return peek(connection).dirty_streams_;
-    }
-    [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http3_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
-        return peek(connection).dirty_streams_;
-    }
-    [[nodiscard]] static bool wake_all(const http2_connection& connection) noexcept {
-        return peek(connection).wake_all_;
-    }
-    [[nodiscard]] static bool wake_all(const http3_connection& connection) noexcept {
-        return peek(connection).wake_all_;
-    }
-    static void clear(http2_connection& connection) noexcept;
-    static void clear(http3_connection& connection) noexcept;
-};
-
+struct http_stream_event_access;
+struct http_multiplex_progress_access;
 struct http_stream_request_head_access;
 class binary_request_head_decoder;
 
@@ -687,10 +649,6 @@ private:
     http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     http_message_content_semantics content_semantics_;
 };
-
-inline const http_field_section_budget& detail::http_stream_event_access::trailer_budget(const http_stream_message_end_event& event) noexcept {
-    return event.trailer_budget_;
-}
 
 // Peer ended the receive direction of a CONNECT tunnel cleanly (FIN/END_STREAM).
 class http_stream_tunnel_end_event final {

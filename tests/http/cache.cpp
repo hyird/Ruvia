@@ -837,8 +837,17 @@ TEST(Ruvia, parse_cache_control_rejects_whitespace_around_equals) {
     EXPECT_TRUE(!cc.s_maxage().has_value());
     EXPECT_TRUE(!cc.stale_while_revalidate().has_value());
     EXPECT_TRUE(!cc.stale_if_error().has_value());
-    EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::no_cache));
-    EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::private_));
+    // Restrictive directives with malformed arguments fail closed to their
+    // unqualified form rather than silently becoming publicly cacheable.
+    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::no_cache));
+    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::no_cache_unqualified));
+    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::private_));
+    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::private_unqualified));
+
+    const auto malformed = ruvia::parse_cache_control("private=, no-cache=, no-store=1");
+    EXPECT_TRUE(malformed.has(ruvia::cache_control_directive::private_unqualified));
+    EXPECT_TRUE(malformed.has(ruvia::cache_control_directive::no_cache_unqualified));
+    EXPECT_TRUE(malformed.has(ruvia::cache_control_directive::no_store));
 
     // OWS around comma separators remains valid list framing.
     const auto separated = ruvia::parse_cache_control(" max-age=60 \t,\t no-store ");
@@ -924,7 +933,8 @@ TEST(Ruvia, parse_cache_control_ignores_arguments_on_bare_directives) {
         "public=ignored, no-store=ignored, must-revalidate=x, "
         "proxy-revalidate=\"x\", no-transform=ignored, immutable=");
     EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::public_));
-    EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::no_store));
+    // no-store is restrictive: carrying an unexpected argument still fails closed.
+    EXPECT_TRUE(cc.has(ruvia::cache_control_directive::no_store));
     EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::must_revalidate));
     EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::proxy_revalidate));
     EXPECT_TRUE(!cc.has(ruvia::cache_control_directive::no_transform));

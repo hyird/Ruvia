@@ -1,19 +1,13 @@
 #pragma once
 
-#include <algorithm>
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <initializer_list>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -45,6 +39,8 @@ namespace detail {
 
 struct app_state;
 
+[[nodiscard]] std::size_t default_application_worker_count() noexcept;
+
 }  // namespace detail
 
 enum class process_signal_handler_policy : std::uint8_t {
@@ -62,7 +58,7 @@ struct application_worker_config final {
     // exclusively (SO_EXCLUSIVEADDRUSE) and hands each accepted socket to the
     // business worker holding the fewest connections; a socket that worker's
     // queue cannot admit is closed and counted in connections_refused_.
-    std::size_t worker_count_{(std::max)(1U, std::thread::hardware_concurrency())};
+    std::size_t worker_count_{detail::default_application_worker_count()};
     // install: run() installs SIGINT/SIGTERM handlers that call request_stop().
     process_signal_handler_policy process_signal_handlers_{process_signal_handler_policy::external_owner};
     // Bound of each worker's cross-thread job queue.

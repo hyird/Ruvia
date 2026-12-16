@@ -38,8 +38,8 @@ using connection_admission_callback_ref = function_ref<bool(const connection_eve
 using connection_open_callback_ref = function_ref<std::shared_ptr<void>(const connection_event&)>;
 using connection_close_callback_ref = function_ref<void(const connection_event&, const std::shared_ptr<void>&, const connection_close_info&) noexcept>;
 using tls_client_hello_callback_ref = function_ref<void(const tls_client_hello_record&) noexcept>;
-using http2_input_callback_ref = function_ref<void(const http2_input_record&) noexcept>;
 #if defined(RUVIA_ENABLE_HTTP2)
+using http2_input_callback_ref = function_ref<void(const http2_input_record&) noexcept>;
 using http2_frame_callback_ref = function_ref<void(const http2_frame_record&) noexcept>;
 using http2_headers_callback_ref = function_ref<void(const http2_headers_record&) noexcept>;
 #endif
@@ -88,10 +88,10 @@ struct server_observation_access final {
         return tls_client_hello_record(fields);
     }
 
+#if defined(RUVIA_ENABLE_HTTP2)
     [[nodiscard]] static constexpr http2_input_record http2_input(std::uint64_t connection_id, std::span<const std::byte> bytes) noexcept {
         return http2_input_record(connection_id, bytes);
     }
-#if defined(RUVIA_ENABLE_HTTP2)
     [[nodiscard]] static constexpr http2_frame_record http2_frame(std::uint64_t connection_id, const http2_frame_metadata& metadata) noexcept {
         return http2_frame_record(connection_id, metadata);
     }
@@ -215,8 +215,8 @@ struct http_server_options final {
     connection_failure_sink connection_failure_{};
     // Empty observers keep the connection paths free of observation work.
     tls_client_hello_callback_ref tls_client_hello_{};
-    http2_input_callback_ref http2_input_{};
 #if defined(RUVIA_ENABLE_HTTP2)
+    http2_input_callback_ref http2_input_{};
     http2_frame_callback_ref http2_frame_{};
     http2_headers_callback_ref http2_headers_{};
 #endif

@@ -3673,3 +3673,53 @@ TEST(Ruvia, worker_runtime_async_join_races_safely_with_concurrent_sync_join_and
 
     pool.join();
 }
+
+TEST(Ruvia, worker_runtime_join_waits_for_foreign_failure_hook) {
+    struct host_state final {
+        std::atomic<int> sentinel_{0x123456};
+        ~host_state() {
+            sentinel_.store(0, std::memory_order_release);
+        }
+    };
+    auto host = std::make_unique<host_state>();
+    std::promise<void> entered_hook;
+    auto entered_future = entered_hook.get_future();
+    std::promise<void> release_hook;
+    auto release_future = release_hook.get_future();
+    std::atomic_bool hook_saw_live_host{false};
+
+    ruvia::worker_runtime runtime;
+    runtime.configure({
+        .startup_ =
+            [&runtime] {
+        runtime.mark_ready();
+    },
+        .failure_ = [raw_host = host.get(), &entered_hook, &release_future, &hook_saw_live_host](std::exception_ptr) noexcept {
+        entered_hook.set_value();
+        (void)release_future.wait_for(std::chrono::seconds(5));
+        hook_saw_live_host.store(raw_host->sentinel_.load(std::memory_order_acquire) == 0x123456, std::memory_order_release);
+    },
+    });
+    ASSERT_TRUE(runtime.start());
+    ASSERT_TRUE(runtime.wait_until_ready());
+
+    std::jthread reporter([&runtime] {
+        (void)runtime.fail(std::make_exception_ptr(std::runtime_error("foreign failure")));
+    });
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    std::atomic_bool join_returned{false};
+    std::jthread joiner([&runtime, &join_returned] {
+        runtime.join();
+        join_returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(join_returned.load(std::memory_order_acquire));
+
+    release_hook.set_value();
+    joiner.join();
+    host.reset();
+    reporter.join();
+    EXPECT_TRUE(join_returned.load(std::memory_order_acquire));
+    EXPECT_TRUE(hook_saw_live_host.load(std::memory_order_acquire));
+}

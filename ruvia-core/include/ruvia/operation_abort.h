@@ -1,13 +1,11 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -63,21 +61,11 @@ template <linked_operation_starter start_type>
 // The user token when it can stop, otherwise the host's. Alone it decides
 // whether a host-bound wait is bounded; as operation input it is complete only
 // when make_operation_link() returned null.
-[[nodiscard]] inline operation_options bound_operation_options(const operation_options& options, const stop_token& host_stop) noexcept {
-    if (options.stop_token_.stoppable() || !host_stop.stoppable()) {
-        return options;
-    }
-    return {.timeout_ = options.timeout_, .stop_token_ = host_stop};
-}
+[[nodiscard]] operation_options bound_operation_options(const operation_options& options, const stop_token& host_stop) noexcept;
 
 // The heap-owned link of a long-lived host-bound resource (stream, transaction)
 // that outlives the call creating it; null when one token alone cancels it.
-[[nodiscard]] inline std::unique_ptr<const linked_operation_options> make_operation_link(const operation_options& options, const stop_token& host_stop) {
-    if (!options.stop_token_.stoppable() || !host_stop.stoppable() || options.stop_token_ == host_stop) {
-        return nullptr;
-    }
-    return std::make_unique<const linked_operation_options>(options, host_stop);
-}
+[[nodiscard]] std::unique_ptr<const linked_operation_options> make_operation_link(const operation_options& options, const stop_token& host_stop);
 
 class operation_abort_guard;
 
@@ -93,22 +81,14 @@ public:
     operation_abort_source& operator=(const operation_abort_source&) = delete;
     operation_abort_source(operation_abort_source&&) = delete;
     operation_abort_source& operator=(operation_abort_source&&) = delete;
-    ~operation_abort_source() {
-        if (target_) {
-            target_->detach(*this);
-        }
-    }
+    ~operation_abort_source();
 
     void cancel_operation_by_id(std::uint64_t id) noexcept;
 
 private:
     friend class operation_abort_guard;
 
-    static void require_worker(worker_id bound, worker_id current) {
-        if (bound != 0 && bound != current) {
-            throw std::logic_error("operation interrupt source belongs to another worker");
-        }
-    }
+    static void require_worker(worker_id bound, worker_id current);
 
     // The first caller publishes the identity before accessing worker state,
     // so competing attempts from another worker never touch the target/list.
@@ -131,63 +111,7 @@ class operation_abort_guard final {
 public:
     using interrupt_type = void (*)(void*) noexcept;
 
-    operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND) :
-        source_(source),
-        target_(target),
-        interrupt_(interrupt),
-        operation_name_(operation_name) {
-        if (!worker_value.is_current()) {
-            throw std::logic_error("operation interrupt must be armed on its worker");
-        }
-        const auto current = worker_value.id();
-        auto bound = source_.worker_id_.load(std::memory_order_acquire);
-        operation_abort_source::require_worker(bound, current);
-        if (interrupt_ == nullptr || operation_name_ == nullptr) {
-            throw std::invalid_argument("operation interrupt requires a callback and operation name");
-        }
-        if (options.stop_token_.stop_requested()) {
-            throw_cause(operation_abort_cause::cancelled, operation_name_);
-        }
-        std::optional<std::chrono::steady_clock::time_point> deadline;
-        if (options.timeout_.has_value()) {
-            const auto now = std::chrono::steady_clock::now();
-            deadline = options.timeout_->deadline_from(now);
-            if (*deadline <= now) {
-                throw_cause(operation_abort_cause::timed_out, operation_name_);
-            }
-        }
-        if (bound == 0 && !source_.worker_id_.compare_exchange_strong(bound, current, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            operation_abort_source::require_worker(bound, current);
-        }
-        const bool stoppable = options.stop_token_.stoppable();
-        if (stoppable && !source_.target_) {
-            source_.target_ = make_worker_cancellation_target(source_, worker_value);
-        }
-        if (deadline.has_value()) {
-            if (!timer_.schedule(worker_value, *deadline, [this](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    fire(operation_abort_cause::timed_out);
-                } else if (outcome == worker_timer_status::cancelled) {
-                    fire(operation_abort_cause::worker_stopping);
-                }
-            })) {
-                throw_cause(operation_abort_cause::worker_stopping, operation_name_);
-            }
-        }
-        if (stoppable) {
-            // Linked before arming: a stop requested meanwhile is delivered inline.
-            next_ = source_.running_;
-            source_.running_ = this;
-            try {
-                cancellation_.emplace(source_.target_, id_);
-                cancellation_->arm(options.stop_token_);
-            } catch (...) {
-                cancellation_.reset();
-                unlink();
-                throw;
-            }
-        }
-    }
+    operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND);
 
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
         requires std::is_nothrow_invocable_v<fn_type, target_type&>
@@ -255,13 +179,7 @@ public:
     operation_abort_guard(operation_abort_guard&&) = delete;
     operation_abort_guard& operator=(operation_abort_guard&&) = delete;
 
-    ~operation_abort_guard() {
-        if (cancellation_.has_value()) {
-            // Joins a stop callback before this operation leaves the source.
-            cancellation_.reset();
-            unlink();
-        }
-    }
+    ~operation_abort_guard();
 
     [[nodiscard]] bool interrupted() const noexcept {
         return cause_.has_value();
@@ -272,35 +190,15 @@ public:
     }
 
     // Throws std::system_error (timed_out or operation_canceled) once interrupted.
-    void throw_if_interrupted() const {
-        if (cause_.has_value()) {
-            throw_cause(*cause_, operation_name_);
-        }
-    }
+    void throw_if_interrupted() const;
 
-    [[noreturn]] static void throw_cause(operation_abort_cause cause, const char* operation_name) {
-        throw std::system_error(std::make_error_code(cause == operation_abort_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name != nullptr ? operation_name : "operation interrupted");
-    }
+    [[noreturn]] static void throw_cause(operation_abort_cause cause, const char* operation_name);
 
 private:
     friend class operation_abort_source;
 
-    void unlink() noexcept {
-        for (auto** link = &source_.running_; *link != nullptr; link = &(*link)->next_) {
-            if (*link == this) {
-                *link = next_;
-                return;
-            }
-        }
-    }
-
-    void fire(operation_abort_cause cause) noexcept {
-        if (cause_.has_value()) {
-            return;
-        }
-        cause_ = cause;
-        interrupt_(target_);
-    }
+    void unlink() noexcept;
+    void fire(operation_abort_cause cause) noexcept;
 
     operation_abort_source& source_;
     void* target_;
@@ -314,18 +212,6 @@ private:
     std::optional<worker_cancellation_registration<worker_cancellation_target<operation_abort_source>>> cancellation_;
 };
 
-inline void operation_abort_source::cancel_operation_by_id(std::uint64_t id) noexcept {
-    if (id == 0) {
-        return;
-    }
-    for (auto* running = running_; running != nullptr; running = running->next_) {
-        if (running->id_ == id) {
-            running->fire(operation_abort_cause::cancelled);
-            return;
-        }
-    }
-}
-
 // One operation made of several interruptible steps: each step runs with the
 // time left and the same stop token, and a step's interruption is recognized
 // as this operation's own.
@@ -337,30 +223,13 @@ public:
 
     // The time left and the same stop token for the next step; std::nullopt
     // once the deadline has passed.
-    [[nodiscard]] std::optional<operation_options> try_next() const noexcept {
-        if (deadline_.expired()) {
-            return std::nullopt;
-        }
-        return operation_options{.timeout_ = deadline_.timeout(), .stop_token_ = stop_};
-    }
+    [[nodiscard]] std::optional<operation_options> try_next() const noexcept;
 
     // Whether this operation's own deadline or stop token accounts for `cause`.
-    [[nodiscard]] bool interrupted_by(operation_abort_cause cause) const noexcept {
-        switch (cause) {
-            case operation_abort_cause::timed_out:
-                return deadline_.expired();
-            case operation_abort_cause::cancelled:
-                return stop_.stop_requested();
-            case operation_abort_cause::worker_stopping:
-                return false;
-        }
-        return false;
-    }
+    [[nodiscard]] bool interrupted_by(operation_abort_cause cause) const noexcept;
 
     // Whether `error` is a step interrupted by this operation's deadline or stop token.
-    [[nodiscard]] bool interrupted(const std::system_error& error) const noexcept {
-        return (error.code() == std::errc::timed_out && interrupted_by(operation_abort_cause::timed_out)) || (error.code() == std::errc::operation_canceled && interrupted_by(operation_abort_cause::cancelled));
-    }
+    [[nodiscard]] bool interrupted(const std::system_error& error) const noexcept;
 
 private:
     operation_deadline deadline_;

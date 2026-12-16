@@ -239,9 +239,11 @@ TEST(Ruvia, http_client_ref_origin_and_expired_send_reject_after_shutdown) {
                 EXPECT_TRUE(throws_logic_error([&] {
                     (void)origin_ref.stats();
                 }));
+#ifdef RUVIA_ENABLE_HTTP2
                 EXPECT_TRUE(throws_logic_error([&] {
                     (void)origin_ref.next_push();
                 }));
+#endif
                 EXPECT_TRUE(throws_logic_error([&] {
                     (void)origin_ref.next_advertisement();
                 }));

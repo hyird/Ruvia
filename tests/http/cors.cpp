@@ -205,6 +205,16 @@ TEST(RuviaHttpPublicApi, vary_keeps_first_spelling_and_order_across_split_lines_
     EXPECT_EQ(vary.value_, "X-One, X-Two, x-four, X-Three, x-five, X-Six, X-Seven, X-Eight, X-Nine, X-Ten");
 }
 
+TEST(Ruvia, cors_suffix_rejects_zero_port_and_matches_ws_default_ports) {
+    EXPECT_THROW((void)ruvia::http_cors_policy({.allowed_origin_suffixes_ = {"*.example.com:0"}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_cors_policy({.allowed_origin_suffixes_ = {"*.example.com:0443"}}), std::invalid_argument);
+    const ruvia::http_cors_policy wss_policy({.allowed_origin_suffixes_ = {"*.example.com:443"}});
+    EXPECT_TRUE(wss_policy.allows_origin("https://app.example.com"));
+    EXPECT_TRUE(wss_policy.allows_origin("wss://app.example.com"));
+    EXPECT_FALSE(wss_policy.allows_origin("http://app.example.com"));
+    EXPECT_FALSE(wss_policy.allows_origin("custom://app.example.com"));
+}
+
 TEST(RuviaHttpPublicApi, cors_preflight_merges_already_listed_vary_and_respects_split_request_headers) {
     const ruvia::http_cors_policy policy(ruvia::http_cors_policy_options{
         .allowed_origins_ = {"https://app.example.com"},

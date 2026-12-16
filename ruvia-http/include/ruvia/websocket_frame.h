@@ -286,7 +286,7 @@ using websocket_frame_read_failure = decode_failure<websocket_protocol_failure>;
 // one typed protocol failure.
 using websocket_frame_read_result = decode_step<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
 
-[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
+[[nodiscard]] websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
 
 // One borrowed frame published by the wire reader, which owns masking, length,
 // opcode/compression combinations, and Close payload validation. Payload
@@ -368,72 +368,6 @@ private:
 // carries the Close reason. A returned frame stays in the buffer, counted by
 // `pending_consume` (and reported in consumed_bytes()), until the next call or
 // consume_websocket_read_frame().
-[[nodiscard]] inline websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept {
-    consume_websocket_read_frame(buffer, pending_consume);
-    const auto raw = buffer.mutable_bytes();
-    const auto available = raw.size();
-    if (available < 2) {
-        return {0, websocket_frame_need_input{}};
-    }
-    std::uint64_t length = std::to_integer<unsigned int>(raw[1]) & 0x7FU;
-    std::size_t header_size = 2;
-
-    const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], options);
-    if (!frame_start.has_value()) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-    }
-    // RFC 6455 section 5.2 obliges the sender to use the minimal length form;
-    // the frame stays unambiguous either way, so a receiver does not reject a
-    // longer form (sender MUST, not recipient rule).
-    if (length == 126) {
-        if (available < header_size + 2) {
-            return {0, websocket_frame_need_input{}};
-        }
-        length = detail::read_websocket_uint16(raw.subspan(header_size, 2));
-        header_size += 2;
-    } else if (length == 127) {
-        if (available < header_size + 8) {
-            return {0, websocket_frame_need_input{}};
-        }
-        const auto decoded_length = detail::read_websocket_uint64(std::span<const std::byte, 8>(raw.data() + header_size, 8));
-        if (!decoded_length) {
-            return {0, websocket_frame_read_failure(decoded_length.error())};
-        }
-        length = *decoded_length;
-        header_size += 8;
-    }
-
-    if (detail::is_invalid_websocket_control_frame(*frame_start, length)) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-    }
-    if (detail::websocket_frame_exceeds_message_limit(frame_start->kind(), length, message_limit)) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
-    }
-    const bool masked = options.masking_ == websocket_frame_masking::masked;
-    const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
-    // header_size is at most 10, so only the payload length can overflow.
-    if (length > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)() - header_size - mask_bytes)) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-    }
-    const auto total_frame_bytes = header_size + mask_bytes + static_cast<std::size_t>(length);
-    if (available < total_frame_bytes) {
-        return {0, websocket_frame_need_input(total_frame_bytes - available)};
-    }
-
-    const auto mask_offset = header_size;
-    const auto payload_offset = mask_offset + mask_bytes;
-    const auto payload_size = static_cast<std::size_t>(length);
-    const auto payload_slice = raw.subspan(payload_offset, payload_size);
-    if (masked) {
-        mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + mask_offset, 4));
-    }
-    if (frame_start->kind() == websocket_frame_kind::close) {
-        if (const auto failure = websocket_close_payload_failure(byte_view(payload_slice))) {
-            return {0, websocket_frame_read_failure(*failure)};
-        }
-    }
-    pending_consume = total_frame_bytes;
-    return {total_frame_bytes, websocket_frame_view(*frame_start, std::string_view(buffer.data() + payload_offset, payload_size))};
-}
+[[nodiscard]] websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
 
 }  // namespace ruvia

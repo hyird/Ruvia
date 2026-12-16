@@ -279,6 +279,33 @@ protected:
         const auto count = self.addition_definition_count(candidate);
         const auto first_slot = slots.first_slot_;
 
+#if defined(RUVIA_ENABLE_HTTP3) && !defined(_WIN32)
+        if (auto* const directory = self.backend_http3_directory(pin)) {
+            std::size_t prepared_http3 = 0;
+            try {
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (!slots.http3_slots_[index].has_value()) {
+                        continue;
+                    }
+                    const auto& definition = self.addition_definition(candidate, index);
+                    if (!definition.http3_.has_value() || definition.http3_->secret_ == nullptr) {
+                        throw std::logic_error("HTTP/3 endpoint requires a validated HTTP/3 service");
+                    }
+                    const asio::ip::udp::endpoint udp_endpoint(definition.endpoint_.address(), definition.http3_->port_);
+                    directory->prepare_listener_sockets(*slots.http3_slots_[index], udp_endpoint, *definition.http3_->secret_, definition.inherited_sockets_.get(), definition.ipv6_only_);
+                    prepared_http3 = index + 1;
+                }
+            } catch (...) {
+                for (std::size_t index = 0; index < prepared_http3; ++index) {
+                    if (slots.http3_slots_[index].has_value()) {
+                        directory->close_unclaimed_listener_sockets(*slots.http3_slots_[index]);
+                    }
+                }
+                throw;
+            }
+        }
+#endif
+
         runtime_control_completion prepared_completion(caller);
         runtime_control_completion discarded_completion(caller);
         runtime_control_completion opened_completion(caller);

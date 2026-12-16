@@ -1311,8 +1311,21 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     }
 
     member.deadline_ = timeout.constrained_by(pool.config().command_timeout_).deadline();
+    const bool statement_is_ddl = is_ddl_sql(sql);
+    bool sent_to_server = false;
+    struct ddl_epoch_guard final {
+        decltype(pool) pool_;
+        bool active_;
+        const bool& sent_;
+        ~ddl_epoch_guard() noexcept {
+            if (active_ && sent_) {
+                pool_.increment_ddl_epoch();
+            }
+        }
+    } ddl_guard{pool, statement_is_ddl, sent_to_server};
     for (;;) {
         pipeline.send(member, statement);
+        sent_to_server = true;
         auto event = db_pipeline_event::none;
         while (event == db_pipeline_event::none) {
             if (pipeline.reads(member)) {
@@ -1332,9 +1345,6 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     if constexpr (returns_rows) {
         co_return output;
     } else {
-        if (is_ddl_sql(sql)) {
-            pool.increment_ddl_epoch();
-        }
         co_return db_result_access::make_exec_result(member.affected_rows_, member.insert_id_);
     }
 }

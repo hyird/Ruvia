@@ -630,3 +630,46 @@ void worker_dispatcher::release_timer_slot(std::size_t slot_index, std::optional
 }
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+namespace {
+
+// Moving an inline callback can rebind worker or reschedule timer. Forward
+// the entry point's owned callback untouched until the slot is reserved.
+bool schedule_worker_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept>&& completion, detail::timer_kind kind) {
+    if (!completion) {
+        throw std::invalid_argument("worker timer completion must be callable");
+    }
+    auto* const dispatcher = detail::worker_dispatcher::of(worker);
+    if (dispatcher == nullptr) {
+        throw std::invalid_argument("worker timer requires a valid worker");
+    }
+    return dispatcher->schedule_timer(timer, deadline, std::move(completion), kind);
+}
+
+}  // namespace
+
+bool worker_timer_registration::schedule(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept> completion) & {
+    return schedule_worker_timer(*this, worker_value, deadline_value, std::move(completion), detail::timer_kind::regular);
+}
+
+bool detail::retained_io_token::schedule_timer(worker_timer_registration& timer, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) const {
+    if (!completion) {
+        throw std::invalid_argument("worker timer completion must be callable");
+    }
+    if (dispatcher_ == nullptr) {
+        return false;
+    }
+    return dispatcher_->schedule_timer(timer, deadline, std::move(completion), detail::timer_kind::io);
+}
+
+bool detail::schedule_io_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {
+    return schedule_worker_timer(timer, worker, deadline, std::move(completion), detail::timer_kind::io);
+}
+
+bool detail::schedule_io_timer(worker_timer_registration& timer, retained_io_token retained_io, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {
+    return retained_io.schedule_timer(timer, deadline, std::move(completion));
+}
+
+}  // namespace ruvia

@@ -65,6 +65,9 @@ struct borrowed_runtime final {
 
 using event_loop_blocking_pool = std::variant<blocking_pool*, std::shared_ptr<blocking_pool>>;
 
+[[nodiscard]] event_loop_blocking_pool resolve_blocking_pool(const std::variant<blocking_pool_options, blocking_pool*>& choice);
+[[nodiscard]] blocking_pool* observe_blocking_pool(const event_loop_blocking_pool& pool) noexcept;
+
 enum class loop_work : unsigned char {
     root,
     stop_callback,

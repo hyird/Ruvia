@@ -1273,17 +1273,18 @@ TEST(Ruvia, http_client_response_preserves_typed_protocol_version) {
 }
 
 TEST(Ruvia, http_client_http10_transfer_encoding_is_faulty_framing_only_with_content) {
-    // RFC 9112 section 6.1: the codings are ignored; the message falls back to
-    // Content-Length, else close delimiting, and closes after it.
+    // RFC 9112 §§6.1 and 6.3: HTTP/1.0 Transfer-Encoding without Content-Length
+    // is faulty framing (close-delimited); alongside Content-Length it fails closed.
     const auto unframed = parse_head("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked");
     const auto* close_delimited = unframed.plan().framing();
     EXPECT_TRUE(close_delimited != nullptr && close_delimited->kind() == ruvia::http1_framing_kind::close_delimited);
     if (close_delimited != nullptr) {
         EXPECT_TRUE(close_delimited->transfer_codings().empty());
     }
-    const auto framed = parse_head("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5");
-    EXPECT_EQ(require_known_length(framed.plan()).content_length(), std::size_t{5});
-    EXPECT_TRUE(framed.plan().close_policy() == http1_close_policy::close_after_response);
+    const auto both_failed = parse_wire("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n");
+    const auto* both_error = both_failed.get_if<ruvia::decode_failure<http1_client_response_parse_error>>();
+    ASSERT_NE(both_error, nullptr);
+    EXPECT_EQ(both_error->error(), http1_client_response_parse_error::content_length_and_transfer_encoding);
     // RFC 9112 section 6.3 rule 1: HEAD, 204 and 304 responses end at the
     // header section regardless of framing fields. RFC 9112 section 6.1 still
     // treats the HTTP/1.0 message as faulty: the connection closes after it,

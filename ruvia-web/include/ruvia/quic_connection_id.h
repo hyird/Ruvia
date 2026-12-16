@@ -1,11 +1,13 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP3
+
 #include <array>
 #include <cstddef>
 #include <optional>
 
 #include "ruvia/byte_view.h"
-#include "ruvia/http3_quic_connection.h"
+#include "ruvia/quic_types.h"
 
 // Server-chosen QUIC connection IDs (RFC 9000 §5.1) that route themselves to
 // the worker owning the connection without exposing a linkable worker prefix
@@ -50,3 +52,5 @@ using quic_endpoint_secret = std::array<std::byte, 32>;
 [[nodiscard]] std::optional<http3_quic_stateless_reset_token> make_quic_stateless_reset_token(const quic_endpoint_secret& secret, byte_view cid) noexcept;
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP3

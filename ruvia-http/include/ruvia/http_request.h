@@ -95,14 +95,6 @@ private:
     http_field_section_budget budget_{http_trailer_section_budget()};
 };
 
-namespace detail {
-
-struct http_validated_trailers_access final {
-    static http_request_trailer_status adopt_validated(http_request_trailers& target, http_header_block&& fields, const http_field_section_budget& budget);
-};
-
-}  // namespace detail
-
 enum class http_request_target_form : std::uint8_t {
     origin,
     absolute,

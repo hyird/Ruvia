@@ -94,6 +94,7 @@ struct http_serialized_origin final {
 
 // The component views borrow the original serialized origin.
 [[nodiscard]] std::optional<http_serialized_origin> parse_http_serialized_origin(std::string_view value) noexcept;
+[[nodiscard]] std::optional<std::uint16_t> http_serialized_origin_default_port(std::string_view scheme) noexcept;
 
 // Asterisk-form is only valid for OPTIONS.
 [[nodiscard]] bool is_valid_origin_or_asterisk_form_target(http_known_method method, std::string_view target, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;

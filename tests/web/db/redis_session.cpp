@@ -17,6 +17,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "backend_client_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
@@ -25,6 +26,7 @@
 #include "ruvia/redis_orm.h"
 #include "ruvia/session.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 #ifdef RUVIA_ENABLE_REDIS
@@ -374,6 +376,140 @@ TEST(Ruvia, make_redis_session_store_enforces_prefix_expiration_and_rotation_con
         EXPECT_THROW((void)co_await store->destroy(id_c), std::logic_error);
     };
     ruvia::test::run_worker_tasks(attachment, run());
+}
+
+TEST(Ruvia, redis_session_store_live_redis_enforces_lua_rotation_and_ttl_expiry) {
+    const auto port = ruvia::test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!port) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT to an isolated Redis instance";
+    }
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::event_loop_attachment attachment(io);
+    ruvia::redis_client client(attachment.loop(), {
+                                                      .host_ = "127.0.0.1",
+                                                      .port_ = *port,
+                                                      .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                                                      .pool_size_per_worker_ = 1,
+                                                      .connect_timeout_ = std::chrono::seconds(2),
+                                                      .command_timeout_ = std::chrono::seconds(2),
+                                                  });
+
+    const std::string prefix = "ruvia_live_sess_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ":";
+    const std::string id_a(48, 'a');
+    const std::string id_b(48, 'b');
+    const std::string id_c(48, 'c');
+    const std::string id_ttl(48, 'e');
+    const std::string missing_id(48, 'f');
+
+    const auto run = [&]() -> ruvia::task<void> {
+        co_await client.connect();
+        const auto redis = client.executor();
+        std::exception_ptr failure;
+        try {
+            auto store = ruvia::make_redis_session_store(redis, prefix);
+
+            // Real Redis SET NX PX: first save succeeds, duplicate save is rejected.
+            EXPECT_TRUE(co_await store->save(id_a, "live-payload-a", std::chrono::seconds(30)));
+            EXPECT_FALSE(co_await store->save(id_a, "overwrite", std::chrono::seconds(30)));
+            EXPECT_EQ(co_await store->load(id_a), std::optional<std::string>("live-payload-a"));
+
+            // Real Redis Lua EVALSHA/EVAL rotation checks: missing source rejected.
+            EXPECT_FALSE(co_await store->rotate(missing_id, id_c, "from-missing", std::chrono::seconds(30)));
+            EXPECT_FALSE((co_await store->load(id_c)).has_value());
+
+            // Real Redis Lua rotation rejects occupied target without deleting source.
+            EXPECT_TRUE(co_await store->save(id_b, "live-payload-b", std::chrono::seconds(30)));
+            EXPECT_FALSE(co_await store->rotate(id_a, id_b, "collision", std::chrono::seconds(30)));
+            EXPECT_EQ(co_await store->load(id_a), std::optional<std::string>("live-payload-a"));
+            EXPECT_EQ(co_await store->load(id_b), std::optional<std::string>("live-payload-b"));
+
+            // Real Redis Lua rotation atomically swaps old key for new key.
+            EXPECT_TRUE(co_await store->rotate(id_a, id_c, "live-rotated-a", std::chrono::seconds(30)));
+            EXPECT_FALSE((co_await store->load(id_a)).has_value());
+            EXPECT_EQ(co_await store->load(id_c), std::optional<std::string>("live-rotated-a"));
+
+            // Real Redis DEL destroys existing keys and returns false on already-deleted keys.
+            EXPECT_TRUE(co_await store->destroy(id_b));
+            EXPECT_FALSE(co_await store->destroy(id_b));
+            EXPECT_TRUE(co_await store->destroy(id_c));
+
+            // Real Redis TTL expiration: 1-second session expires automatically.
+            EXPECT_TRUE(co_await store->save(id_ttl, "short-lived", std::chrono::seconds(1)));
+            EXPECT_EQ(co_await store->load(id_ttl), std::optional<std::string>("short-lived"));
+            const auto loop = attachment.loop();
+            (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(1200));
+            EXPECT_FALSE((co_await store->load(id_ttl)).has_value());
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await redis.del(prefix + id_a);
+        (void)co_await redis.del(prefix + id_b);
+        (void)co_await redis.del(prefix + id_c);
+        (void)co_await redis.del(prefix + id_ttl);
+        co_await client.shutdown();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    ruvia::test::run_worker_tasks(attachment, run());
+}
+
+TEST(Ruvia, redis_session_middleware_live_redis_roundtrip_rotate_and_clear) {
+    const auto port = ruvia::test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!port) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT to an isolated Redis instance";
+    }
+    const std::string prefix = "ruvia_live_mw_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ":";
+    ruvia::test_app app;
+    app.install(ruvia::use_redis({
+                    .host_ = "127.0.0.1",
+                    .port_ = *port,
+                    .tls_ = {.mode_ = ruvia::client_tls_mode::disabled},
+                    .pool_size_per_worker_ = 1,
+                    .connect_timeout_ = std::chrono::seconds(2),
+                    .command_timeout_ = std::chrono::seconds(2),
+                }))
+        .controllers<session_test::stored_session_controller>()
+        .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session-ids/live"}, ruvia::redis_session_config{.key_prefix_ = prefix, .session_ = {.cookie_name_ = "sid_live", .ttl_ = std::chrono::seconds(30)}});
+
+    const auto extract_cookie_value = [](const ruvia::dispatch_response& response, std::string_view name) -> std::string {
+        const std::string needle = std::string(name) + "=";
+        for (const auto& header : response.headers()) {
+            if (header.name() == "Set-Cookie" && header.value().starts_with(needle)) {
+                const auto semi = header.value().find(';');
+                return std::string(header.value().substr(needle.size(), semi == std::string_view::npos ? std::string_view::npos : semi - needle.size()));
+            }
+        }
+        return {};
+    };
+
+    const auto created = app.dispatch(ruvia::test_request::get("/session-ids/live/set"));
+    EXPECT_EQ(created.status(), ruvia::http_status::ok);
+    const auto first_id = extract_cookie_value(created, "sid_live");
+    ASSERT_EQ(first_id.size(), std::size_t{48});
+
+    const auto loaded = app.dispatch(ruvia::test_request::get("/session-ids/live/read").cookie("sid_live", first_id));
+    EXPECT_EQ(loaded.status(), ruvia::http_status::ok);
+    EXPECT_EQ(loaded.body(), "private");
+
+    const auto rotated = app.dispatch(ruvia::test_request::get("/session-ids/live/rotate").cookie("sid_live", first_id));
+    EXPECT_EQ(rotated.status(), ruvia::http_status::ok);
+    const auto second_id = extract_cookie_value(rotated, "sid_live");
+    ASSERT_EQ(second_id.size(), std::size_t{48});
+    EXPECT_NE(second_id, first_id);
+
+    const auto old_read = app.dispatch(ruvia::test_request::get("/session-ids/live/read").cookie("sid_live", first_id));
+    EXPECT_EQ(old_read.body(), "empty");
+
+    const auto new_read = app.dispatch(ruvia::test_request::get("/session-ids/live/read").cookie("sid_live", second_id));
+    EXPECT_EQ(new_read.body(), "private");
+
+    const auto cleared = app.dispatch(ruvia::test_request::get("/session-ids/live/clear").cookie("sid_live", second_id));
+    EXPECT_EQ(cleared.status(), ruvia::http_status::ok);
+    EXPECT_EQ(extract_cookie_value(cleared, "sid_live"), "");
+
+    const auto after_clear = app.dispatch(ruvia::test_request::get("/session-ids/live/read").cookie("sid_live", second_id));
+    EXPECT_EQ(after_clear.body(), "empty");
 }
 
 #endif

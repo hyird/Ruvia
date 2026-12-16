@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -14,7 +12,6 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http2_push.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"

@@ -622,4 +622,33 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
 }
 #endif
 
+TEST(Ruvia, running_application_rejects_invalid_config_mutations_with_logic_error) {
+    auto& app = ruvia::app();
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation reservation(io);
+    app.set_workers({.worker_count_ = 1});
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = reservation.endpoint().port()}});
+
+    std::atomic<bool> started{false};
+    app.add_start_hook([&started] {
+        started.store(true, std::memory_order_release);
+    });
+    app_run run(app);
+    ruvia::test::wait_until([&started] {
+        return started.load(std::memory_order_acquire);
+    }, 3s);
+
+    EXPECT_THROW(app.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::logic_error);
+    EXPECT_THROW(app.add_start_hook(nullptr), std::logic_error);
+    EXPECT_THROW(app.add_stop_hook(nullptr), std::logic_error);
+    EXPECT_THROW(app.set_static_root({}), std::logic_error);
+    EXPECT_THROW(app.set_trusted_proxies({.cidrs_ = {"not-a-cidr"}}), std::logic_error);
+    EXPECT_THROW(app.set_server_config({.max_connections_per_worker_ = 0}), std::logic_error);
+
+    app.request_stop();
+    run.join();
+    EXPECT_TRUE(run.failure() == nullptr);
+    app.clear_start_hooks();
+}
+
 }  // namespace lifecycle_test

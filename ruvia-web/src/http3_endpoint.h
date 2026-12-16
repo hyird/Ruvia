@@ -247,6 +247,10 @@ public:
     [[nodiscard]] local_endpoint_group* find_local_group(std::size_t worker_index, const asio::ip::udp::endpoint& local) noexcept;
 
 #if !defined(_WIN32)
+    // Pre-binds every worker's SO_REUSEPORT socket (or claims `inherited`'s
+    // UDP sockets) for `listener_index` before worker control rounds run, so
+    // active workers only claim their ready fd without waiting on bind_cv_.
+    void prepare_listener_sockets(std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const quic_endpoint_secret& secret, inherited_listener_sockets* inherited, std::optional<bool> ipv6_only);
     // The first call for `listener_index` binds every worker's SO_REUSEPORT
     // socket in worker index order 0..N-1 -- or takes `inherited`'s UDP
     // sockets, in that order already, when it holds them -- and attaches
@@ -320,6 +324,7 @@ private:
     struct listener_socket_group final {
         std::vector<int> fds_{};
         std::size_t remaining_claims_{0};
+        std::exception_ptr init_error_{};
         bool initializing_{false};
     };
 

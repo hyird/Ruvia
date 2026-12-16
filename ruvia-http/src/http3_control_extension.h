@@ -57,26 +57,35 @@ private:
     bool writing_batch_{false};
 };
 
-// Reads HTTP/3 frame headers (RFC 9114 §7.1) off one received stream for the
-// frame observer, without buffering: a varint split across inputs is
-// accumulated in place. Unidirectional streams other than the control stream
-// (§6.2) carry no frames and are ignored after their type.
+// Reads HTTP/3 frame headers (RFC 9114 §7.1) and optional frame/QPACK-encoder
+// payload slices off one received stream without buffering: a varint split
+// across inputs is accumulated in place. Unidirectional streams other than
+// control (0x00) and QPACK encoder (0x02) are ignored after their stream type.
 class http3_received_frame_scanner final {
 public:
-    explicit http3_received_frame_scanner(bool bidirectional) noexcept :
+    static constexpr std::uint64_t qpack_encoder_payload_type = (~std::uint64_t{0});
+
+    explicit http3_received_frame_scanner(bool bidirectional = true) noexcept :
         phase_(bidirectional ? phase::frame_type : phase::stream_type) {}
 
-    template <typename observe_type>
-    void scan(std::span<const std::byte> bytes, observe_type&& observe) {
+    template <typename observe_frame_type, typename observe_payload_type>
+    void scan(std::span<const std::byte> bytes, observe_frame_type&& observe_frame, observe_payload_type&& observe_payload) {
         std::size_t offset = 0;
         while (offset < bytes.size() && phase_ != phase::ignored) {
+            if (phase_ == phase::qpack_encoder) {
+                observe_payload(qpack_encoder_payload_type, bytes.subspan(offset), false);
+                return;
+            }
             if (phase_ == phase::payload) {
-                const auto skipped = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size() - offset)));
-                offset += skipped;
-                remaining_ -= skipped;
-                if (remaining_ == 0) {
+                const auto take = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size() - offset)));
+                const auto slice = bytes.subspan(offset, take);
+                offset += take;
+                remaining_ -= take;
+                const bool ended = remaining_ == 0;
+                if (ended) {
                     phase_ = phase::frame_type;
                 }
+                observe_payload(type_, slice, ended);
                 continue;
             }
             const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
@@ -93,17 +102,34 @@ public:
             }
             varint_size_ = 0;
             if (phase_ == phase::stream_type) {
-                // RFC 9114 §6.2.1: only the control stream carries frames.
-                phase_ = value_ == 0 ? phase::frame_type : phase::ignored;
+                // RFC 9114 §6.2.1 / RFC 9204 §4.2: track control (0x00) frames
+                // and QPACK encoder (0x02) stream bytes.
+                if (value_ == 0) {
+                    phase_ = phase::frame_type;
+                } else if (value_ == 2) {
+                    phase_ = phase::qpack_encoder;
+                } else {
+                    phase_ = phase::ignored;
+                }
             } else if (phase_ == phase::frame_type) {
                 type_ = value_;
                 phase_ = phase::frame_length;
             } else {
                 remaining_ = value_;
-                observe(type_, value_);
-                phase_ = remaining_ == 0 ? phase::frame_type : phase::payload;
+                observe_frame(type_, value_);
+                if (remaining_ == 0) {
+                    phase_ = phase::frame_type;
+                    observe_payload(type_, {}, true);
+                } else {
+                    phase_ = phase::payload;
+                }
             }
         }
+    }
+
+    template <typename observe_type>
+    void scan(std::span<const std::byte> bytes, observe_type&& observe) {
+        scan(bytes, std::forward<observe_type>(observe), [](std::uint64_t, std::span<const std::byte>, bool) noexcept {});
     }
 
 private:
@@ -112,6 +138,7 @@ private:
         frame_type,
         frame_length,
         payload,
+        qpack_encoder,
         ignored,
     };
 

@@ -134,6 +134,15 @@ private:
     request_session session_;
 };
 
+struct session_access final {
+    class binding_guard;
+    [[nodiscard]] static bool try_commit_sync(void* target, context& context_value);
+    [[nodiscard]] static task<void> commit(void* target, context& context_value);
+    enum class commit_target { buffered_response,
+        stream_or_upgrade_head };
+    [[nodiscard]] static task<void> commit(context& context_value, context_session_state& state_value, commit_target target);
+};
+
 class session_access::binding_guard final {
 public:
     binding_guard(context& context_value, context_session_state& state_value);

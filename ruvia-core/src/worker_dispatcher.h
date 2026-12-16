@@ -283,7 +283,7 @@ public:
     [[nodiscard]] bool acquire_retained_io();
     void release_retained_io() noexcept;
     [[nodiscard]] bool has_retained_io() const noexcept {
-        return keep_io_timers_ || retained_io_leases_ != 0;
+        return keep_io_timers_ || retained_io_leases_.load(std::memory_order_acquire) != 0;
     }
     [[nodiscard]] bool retained_io_available() const noexcept {
         return has_retained_io() && !timers_stopping_.load(std::memory_order_acquire);
@@ -480,7 +480,7 @@ private:
     bool dispatching_timers_{false};
     std::chrono::steady_clock::time_point timer_round_deadline_{};
     std::uint64_t timer_round_sequence_limit_{0};
-    std::size_t retained_io_leases_{0};
+    std::atomic<std::size_t> retained_io_leases_{0};
     bool keep_io_timers_{false};
     bool regular_timers_stopping_{false};
     std::atomic_bool timers_stopping_{false};
@@ -571,9 +571,9 @@ public:
     // Once, before the chain is published or stopped; nothing else touches
     // the hooks yet, so they move in without the chain mutex.
     void configure(hooks_type hooks) noexcept;
-    void request_stop() noexcept;
+    void request_stop(std::weak_ptr<const void> owner) noexcept;
     // The first call wins; it also requests stop.
-    void finalize() noexcept;
+    void finalize(std::weak_ptr<const void> owner) noexcept;
     // Cold-path owner control. Returns false once the work guard is released;
     // an accepted control is queued while the guard still keeps the context
     // running, but moves into the queue without the chain mutex.

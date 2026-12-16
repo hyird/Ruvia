@@ -14,9 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include "civil_date.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
-#include "ruvia/decimal_text.h"
 #include "siphash.h"
 
 namespace ruvia::detail {
@@ -35,14 +35,6 @@ namespace {
     seed[0] = now ^ address_entropy ^ 0x9e3779b97f4a7c15ULL;
     seed[1] = std::rotl(now, 17) ^ stack_entropy ^ 0xbf58476d1ce4e5b9ULL;
     return seed;
-}
-
-void write_civil_date(std::span<char, civil_date_wire_size> out, civil_date date) noexcept {
-    write_padded_decimal(out.first<4>(), static_cast<unsigned>(static_cast<int>(date.year())));
-    out[4] = '-';
-    write_padded_decimal(out.subspan<5, 2>(), static_cast<unsigned>(date.month()));
-    out[7] = '-';
-    write_padded_decimal(out.last<2>(), static_cast<unsigned>(date.day()));
 }
 
 }  // namespace

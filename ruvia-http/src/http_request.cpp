@@ -14,6 +14,7 @@
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
+#include "http_validated_trailers_access.h"
 #include "request_cookie.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"

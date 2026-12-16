@@ -1,9 +1,12 @@
 option(RUVIA_CORE_USE_SYSTEM_ALLOCATOR "Default Core executables and shared libraries to the sanitizer-compatible system allocator" OFF)
 
 set(ruvia_core_sources
+    src/asio_bridge.cpp
     src/blocking_pool.cpp
     src/capability_scope.cpp
+    src/event_loop.cpp
     src/failure_report.cpp
+    src/operation_abort.cpp
     src/pool_lease.cpp
     src/stop_token.cpp
     src/task.cpp
@@ -12,6 +15,7 @@ set(ruvia_core_sources
     src/worker_group.cpp
     src/worker_pool.cpp
     src/worker_runtime.cpp
+    src/worker_signal.cpp
     src/worker_timer.cpp
 )
 add_library(ruvia-core STATIC ${ruvia_core_sources})

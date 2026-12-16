@@ -78,16 +78,6 @@ ruvia::test_request make_request(std::string_view target, const headers_type& he
     return request;
 }
 
-std::optional<std::string_view> negotiate_encoding(std::initializer_list<http_header_view> headers, std::initializer_list<std::string_view> supported) {
-    auto request = make_request("/", headers);
-    std::optional<std::string_view> chosen;
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        chosen = context_value.request().negotiate(ruvia::context_request::negotiable_field::encoding, supported);
-        co_return;
-    });
-    return chosen;
-}
-
 TEST(Ruvia, context_negotiate_borrows_the_selected_offer_after_dispatch) {
     const std::string selected_offer = "application/problem+json";
     const std::vector<std::string_view> vector_offers{"text/html", selected_offer};
@@ -512,52 +502,6 @@ TEST(Ruvia, context_request_queries_use_empty_span_only_for_missing_name) {
     });
 }
 
-TEST(Ruvia, context_request_negotiate_merges_multiple_accept_field_lines) {
-    const auto accepts = [](std::initializer_list<std::string_view> accept_lines, std::string_view media_type) {
-        std::vector<http_header_view> headers{};
-        headers.reserve(accept_lines.size());
-        for (const auto line : accept_lines) {
-            headers.emplace_back("Accept", line);
-        }
-        auto request = make_request("/", headers);
-        bool accepted = false;
-        (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-            accepted = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {media_type}).has_value();
-            co_return;
-        });
-        return accepted;
-    };
-
-    // No Accept header -> the client accepts anything.
-    EXPECT_TRUE(accepts({}, "text/html"));
-    // A present but empty Accept list is distinct from an absent field: it has
-    // no matching media range. Empty members remain harmless when another field
-    // line supplies an actual range.
-    EXPECT_TRUE(!accepts({""}, "text/html"));
-    EXPECT_TRUE(accepts({"", "text/html"}, "text/html"));
-    // A single line behaves as before.
-    EXPECT_TRUE(accepts({"text/html"}, "text/html"));
-    EXPECT_TRUE(!accepts({"text/html"}, "application/json"));
-
-    // RFC 9110 5.3: two Accept lines are equivalent to their comma-join. A type
-    // offered only on the SECOND line must be accepted -- previously the stored
-    // known-header slot held one line and the other was ignored.
-    EXPECT_TRUE(accepts({"text/html", "application/json"}, "application/json"));
-    EXPECT_TRUE(accepts({"text/html", "application/json"}, "text/html"));
-    EXPECT_TRUE(!accepts({"text/html", "application/json"}, "image/png"));
-
-    // A q=0 exclusion whose range is more specific than an accepting range on
-    // another line must win, exactly as if joined "text/*, text/html;q=0" -- which
-    // a naive per-line OR would get wrong.
-    EXPECT_TRUE(!accepts({"text/*", "text/html;q=0"}, "text/html"));
-    EXPECT_TRUE(accepts({"text/*", "text/html;q=0"}, "text/plain"));
-
-    // The exclusions match media type defaults as well as explicit parameters.
-    EXPECT_FALSE(accepts({"text/*", "text/plain;charset=us-ascii;format=fixed;q=0"}, "text/plain"));
-    EXPECT_TRUE(accepts({"text/*", "text/plain;charset=us-ascii;format=fixed;q=0"}, "text/plain;charset=utf-8"));
-    EXPECT_TRUE(accepts({"text/plain;format=flowed;delsp=no"}, "text/plain;format=flowed"));
-}
-
 TEST(Ruvia, context_request_header_fields_enumerate_every_field_in_order) {
     auto request = make_request("/", {http_header_view{"X-Trace", "a"}, http_header_view{"X-Trace", "b"}, http_header_view{"X-Other", "c"}});
 
@@ -579,127 +523,37 @@ TEST(Ruvia, context_request_header_fields_enumerate_every_field_in_order) {
     });
 }
 
-TEST(Ruvia, context_request_negotiate_encoding_preserves_identity_defaults) {
-    EXPECT_EQ(negotiate_encoding({}, {"gzip", "identity"}).value_or("missing"), std::string_view("gzip"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", ""}}, {"gzip", "identity"}).value_or("missing"), std::string_view("identity"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "gzip"}}, {"identity"}).value_or("missing"), std::string_view("identity"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "gzip;q=0.5, *;q=0.2"}}, {"gzip", "identity"}).value_or("missing"), std::string_view("identity"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "gzip;q=0.5, identity;q=0.1"}}, {"identity", "gzip"}).value_or("missing"), std::string_view("gzip"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "gzip;q=0.5"}, {"accept-encoding", "identity;q=0"}}, {"identity", "gzip"}).value_or("missing"), std::string_view("gzip"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "*;q=0"}, {"Accept-Encoding", "identity;q=0.7"}}, {"gzip", "identity"}).value_or("missing"), std::string_view("identity"));
-    EXPECT_TRUE(!negotiate_encoding({{"Accept-Encoding", "*;q=0"}}, {"identity"}).has_value());
-    EXPECT_TRUE(!negotiate_encoding({{"Accept-Encoding", ""}}, {"gzip"}).has_value());
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "extension;q=0.8, identity;q=0.2"}}, {"identity", "extension"}).value_or("missing"), std::string_view("extension"));
-    EXPECT_EQ(negotiate_encoding({{"Accept-Encoding", "gzip, identity"}}, {"identity", "gzip"}).value_or("missing"), std::string_view("identity"));
-}
-
-TEST(Ruvia, context_request_negotiate_picks_the_client_preferred_media_type) {
-    auto request = make_request("/", {http_header_view{"Accept", "text/html;q=0.3, application/json;q=0.9"}});
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        // Server order lists html first, but the client prefers json.
-        const std::string_view supported[] = {"text/html", "application/json"};
-        const auto chosen = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, supported);
-        EXPECT_TRUE(chosen.has_value());
-        EXPECT_EQ(*chosen, std::string_view("application/json"));
-
-        // A first-acceptable-offer check would have taken html; negotiation
-        // ranks the offers by the client's weights instead.
-        EXPECT_TRUE(context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {"text/html"}).has_value());
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_negotiate_applies_a_late_media_range_to_only_its_variant) {
-    std::vector<http_header_view> headers(9, http_header_view{"Accept", "text/*;q=0.9"});
-    headers.emplace_back("aCcEpT", "text/plain;q=0;format=flowed");
-    headers.emplace_back("Accept", "application/json;q=0.6");
-    auto request = make_request("/", headers);
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        constexpr auto field = ruvia::context_request::negotiable_field::media_type;
-        const auto request_view = context_value.request();
-        EXPECT_EQ(request_view.negotiate(field, {"text/plain;format=flowed", "application/json", "text/plain"}), "text/plain");
-        EXPECT_EQ(request_view.negotiate(field, {"text/plain;format=flowed", "application/json"}), "application/json");
-        EXPECT_EQ(request_view.negotiate(field, {"text/plain;format=flowed"}), std::nullopt);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_negotiate_applies_the_parameter_limit_per_offer) {
-    std::string full = "text/plain";
-    for (int i = 0; i < 64; ++i) {
-        full.append(";p").append(std::to_string(i)).append("=v");
-    }
-    const auto excessive = full + ";extra=v";
-    auto request = make_request("/", {http_header_view{"Accept", "text/plain;p63=v, */*;q=0.2"}});
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        constexpr auto field = ruvia::context_request::negotiable_field::media_type;
-        EXPECT_EQ(context_value.request().negotiate(field, {"text/plain;a=b", excessive, full}), full);
-        EXPECT_EQ(context_value.request().negotiate(field, {excessive, "text/plain;a=b", full}), full);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_negotiate_ranks_late_offers_after_explicit_exclusions) {
+// Detailed RFC 9110 negotiation rules live in tests/http/content_negotiation.cpp;
+// this test verifies context_request::negotiate wires all four Accept* headers
+// through the HTTP negotiation engine (including multi-line headers, late offers,
+// absent fields, and unacceptable 406 signals).
+TEST(Ruvia, context_request_negotiate_delegates_all_four_accept_fields) {
     auto request = make_request("/", {
+                                         http_header_view{"Accept", "text/*;q=0.9"},
+                                         http_header_view{"aCcEpT", "text/plain;q=0;format=flowed"},
+                                         http_header_view{"Accept", "application/json;q=0.6"},
                                          http_header_view{"Accept-Encoding", "*;q=0.9, br;q=0.4, zstd;q=0.8"},
                                          http_header_view{"Accept-Encoding", "x-gzip;q=0, compress;q=0, identity;q=0"},
-                                         http_header_view{"Accept-Language", "en;q=0.9, fr;q=0.7, de;q=0.7"},
+                                         http_header_view{"Accept-Language", "en;q=0.9, fr;q=0.7"},
                                          http_header_view{"Accept-Language", "en-GB;q=0"},
+                                         http_header_view{"Accept-Charset", "*;q=0.8"},
+                                         http_header_view{"Accept-Charset", "latin1;q=0, csUTF8;q=0.5"},
                                      });
     (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
         using field = ruvia::context_request::negotiable_field;
         const auto view = context_value.request();
+        EXPECT_EQ(view.negotiate(field::media_type, {"text/plain;format=flowed", "application/json", "text/plain"}), "text/plain");
+        EXPECT_EQ(view.negotiate(field::media_type, {"text/plain;format=flowed"}), std::nullopt);
         EXPECT_EQ(view.negotiate(field::encoding, {"GZIP", "br", "x-compress", "identity", "x-gzip", "compress", "gzip", "BR", "ZSTD"}), "ZSTD");
-        EXPECT_EQ(view.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "de-DE"}), "fr-CA");
         EXPECT_EQ(view.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "en-US"}), "en-US");
+        EXPECT_EQ(view.negotiate(field::charset, {"ISO-8859-1", "UTF-8", "US-ASCII"}), "US-ASCII");
+        EXPECT_FALSE(view.negotiate(field::charset, {"ISO-8859-1"}).has_value());
         co_return;
     });
-}
 
-TEST(Ruvia, context_request_negotiate_reports_no_acceptable_representation) {
-    auto request = make_request("/", {http_header_view{"Accept", "image/png"}});
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const std::string_view supported[] = {"text/html", "application/json"};
-        // nullopt is the 406 signal, which is why this cannot fall back to front().
-        EXPECT_TRUE(!context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, supported).has_value());
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_negotiate_without_the_field_takes_server_preference) {
-    auto request = make_request("/");
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const std::string_view supported[] = {"application/json", "text/html"};
-        const auto chosen = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, supported);
-        EXPECT_TRUE(chosen.has_value());
-        EXPECT_EQ(*chosen, std::string_view("application/json"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_negotiate_language_uses_subtag_boundaries_and_server_ties) {
-    auto request = make_request("/", {http_header_view{"Accept-Language", "de-DE, ES-419;q=1."}});
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        constexpr auto field = ruvia::context_request::negotiable_field::language;
-        EXPECT_EQ(context_value.request().negotiate(field, {"de-Deva", "de-Latn-DE", "es-419", "de-DE-1996"}), "es-419");
-        EXPECT_EQ(context_value.request().negotiate(field, {"de-DE-1996", "es-419"}), "de-DE-1996");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_negotiate_charset_honours_exclusions_through_aliases) {
-    auto request = make_request("/", {http_header_view{"Accept-Charset", "*;q=0.8"}, http_header_view{"Accept-Charset", "latin1;q=0, csUTF8;q=0.5"}});
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        constexpr auto field = ruvia::context_request::negotiable_field::charset;
-        EXPECT_EQ(context_value.request().negotiate(field, {"ISO-8859-1", "UTF-8", "US-ASCII"}), "US-ASCII");
-        EXPECT_EQ(context_value.request().negotiate(field, {"ISO-8859-1", "UTF-8"}), "UTF-8");
-        EXPECT_FALSE(context_value.request().negotiate(field, {"ISO-8859-1"}).has_value());
+    auto absent_request = make_request("/");
+    (void)ruvia::test::with_context(absent_request, [&](ruvia::context& context_value) -> ruvia::task<void> {
+        EXPECT_EQ(context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {"application/json", "text/html"}), "application/json");
         co_return;
     });
 }

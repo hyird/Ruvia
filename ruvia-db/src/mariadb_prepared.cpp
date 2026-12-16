@@ -277,20 +277,14 @@ void append_raw_field(db_rows_storage& storage, db_cell_kind kind, std::string_v
 
 constexpr std::string_view tracking_query = "SELECT @@session_track_system_variables";
 
-using status_type = std::underlying_type_t<enum_mariadb_status_info>;
-void hear_session_status(void* data, status_type type, ...) noexcept {
-    if (type != static_cast<status_type>(SESSION_TRACK_TYPE)) {
-        return;
-    }
-    auto& cache = *static_cast<mariadb_statement_cache*>(data);
-    std::va_list arguments;
-    va_start(arguments, type);
-    const auto track = static_cast<enum_session_state_type>(va_arg(arguments, int));
+}  // namespace
+
+void record_mariadb_session_status(mariadb_statement_cache& cache, enum_session_state_type track, const MARIADB_CONST_STRING* raw_name, const MARIADB_CONST_STRING* raw_value) noexcept {
     if (track == SESSION_TRACK_SCHEMA) {
         cache.changed_ = true;
     } else if (track == SESSION_TRACK_SYSTEM_VARIABLES) {
-        const auto name = session_text(va_arg(arguments, MARIADB_CONST_STRING*));
-        const auto value = session_text(va_arg(arguments, MARIADB_CONST_STRING*));
+        const auto name = session_text(raw_name);
+        const auto value = session_text(raw_value);
         if (name == "session_track_system_variables") {
             cache.all_variables_ = tracks_all(value);
         } else if (name == "session_track_schema") {
@@ -304,10 +298,34 @@ void hear_session_status(void* data, status_type type, ...) noexcept {
             cache.changed_ = true;
         }
     }
-    va_end(arguments);
 }
 
-}  // namespace
+}  // namespace ruvia::detail
+
+extern "C" {
+
+static void ruvia_mariadb_hear_session_status(void* data, std::underlying_type_t<enum_mariadb_status_info> type, ...) noexcept {
+    using status_type = std::underlying_type_t<enum_mariadb_status_info>;
+    if (type != static_cast<status_type>(SESSION_TRACK_TYPE)) {
+        return;
+    }
+    auto& cache = *static_cast<ruvia::detail::mariadb_statement_cache*>(data);
+    std::va_list arguments;
+    va_start(arguments, type);
+    const auto track = static_cast<enum_session_state_type>(va_arg(arguments, int));
+    const MARIADB_CONST_STRING* raw_name = nullptr;
+    const MARIADB_CONST_STRING* raw_value = nullptr;
+    if (track == SESSION_TRACK_SYSTEM_VARIABLES) {
+        raw_name = va_arg(arguments, MARIADB_CONST_STRING*);
+        raw_value = va_arg(arguments, MARIADB_CONST_STRING*);
+    }
+    va_end(arguments);
+    ruvia::detail::record_mariadb_session_status(cache, track, raw_name, raw_value);
+}
+
+}  // extern "C"
+
+namespace ruvia::detail {
 
 void validate_mariadb_parameters(std::span<const db_value> params) {
     for (const auto& param : params) {
@@ -469,7 +487,7 @@ void mariadb_statement_cache::clear() noexcept {
 }
 
 bool mariadb_statement_cache::observe(MYSQL& connection) {
-    return mysql_optionsv(&connection, MARIADB_OPT_STATUS_CALLBACK, reinterpret_cast<void*>(&hear_session_status), static_cast<void*>(this)) == 0;
+    return mysql_optionsv(&connection, MARIADB_OPT_STATUS_CALLBACK, reinterpret_cast<void*>(&ruvia_mariadb_hear_session_status), static_cast<void*>(this)) == 0;
 }
 
 void mariadb_statement_cache::connected(bool tracked) noexcept {

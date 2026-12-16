@@ -1252,8 +1252,8 @@ TEST(Ruvia, response_vary_membership_checks_wildcards_and_tokens_in_one_field_wa
     response.header("Vary", "Accept-Encoding, \"Origin, *\"");
     response.header("Vary", "Accept-Language, oRiGiN", append);
     response.add_vary_token("Origin");
-    EXPECT_EQ(response.headers().size(), std::size_t{2});
-    EXPECT_EQ(response.header("Vary").value_or(""), "Accept-Encoding, \"Origin, *\"");
+    EXPECT_EQ(response.headers().size(), std::size_t{1});
+    EXPECT_EQ(response.header("Vary").value_or(""), "Accept-Encoding, \"Origin, *\", Accept-Language, oRiGiN");
 
     response.add_vary_token("Cookie");
     EXPECT_EQ(response.headers().size(), std::size_t{1});
@@ -1261,9 +1261,21 @@ TEST(Ruvia, response_vary_membership_checks_wildcards_and_tokens_in_one_field_wa
 
     response.header("Vary", "Accept, *", append);
     response.add_vary_token("X-New");
-    response.add_vary_token("*");
-    EXPECT_EQ(response.headers().size(), std::size_t{2});
-    EXPECT_EQ(response.headers().begin()[1].value(), "Accept, *");
+    EXPECT_EQ(response.headers().size(), std::size_t{1});
+    EXPECT_EQ(response.header("Vary").value_or(""), "*");
+
+    // 101 Switching Protocols rejects Connection: close without modifying response.
+    const std::array upgrade_req_headers{
+        ruvia::http_header_view{"Host", "example.test"},
+        ruvia::http_header_view{"Connection", "Upgrade"},
+        ruvia::http_header_view{"Upgrade", "custom/1"},
+    };
+    const auto upgrade_req = ruvia::make_http_request("GET", "/ws", upgrade_req_headers, {}).value();
+    ruvia::http_response closing_upgrade;
+    closing_upgrade.header("Connection", "close");
+    EXPECT_FALSE(ruvia::prepare_http1_upgrade_response_head(closing_upgrade, upgrade_req).has_value());
+    EXPECT_EQ(closing_upgrade.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(closing_upgrade.header("Upgrade").has_value());
 
     ruvia::http_response wildcard;
     wildcard.header("Vary", "Origin, Accept");

@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP2
+
 #include <cstdint>
 #include <string>
 
@@ -39,3 +41,5 @@ enum class http2_push_submit_error : std::uint8_t {
     invalid_request,
 };
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP2

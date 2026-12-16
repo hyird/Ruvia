@@ -153,7 +153,7 @@ bool pool_lease_scheduler::closed() const noexcept {
     return closing_;
 }
 
-void pool_lease_acquire_operation::run_completion(worker_completion_node* node) noexcept {
+void pool_lease_acquire_operation::run_completion(worker_completion_node* node) {
     const auto continuation = static_cast<pool_lease_acquire_operation*>(node)->completion_.continuation();
     continuation.resume();
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP3
+
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -114,3 +116,5 @@ private:
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP3

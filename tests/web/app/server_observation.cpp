@@ -78,12 +78,14 @@ public:
         client_hellos_.push_back({hello.endpoint_snapshot(), hello.carrier(), hello.quic(), std::string(reinterpret_cast<const char*>(message.data()), message.size())});
     }
 
+#if defined(RUVIA_ENABLE_HTTP2)
     void add(const ruvia::http2_input_record& input) {
         const auto bytes = input.bytes();
         std::lock_guard lock(mutex_);
         ++http2_reads_;
         http2_input_[input.connection_id()].append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     }
+#endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
     void add(const ruvia::http3_frame_record& frame) {
@@ -318,9 +320,11 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
         .tls_client_hello_ = [](const ruvia::tls_client_hello_record& hello) noexcept {
         records().add(hello);
     },
+#if defined(RUVIA_ENABLE_HTTP2)
         .http2_input_ = [](const ruvia::http2_input_record& input) noexcept {
         records().add(input);
     },
+#endif
     };
 #if defined(RUVIA_ENABLE_HTTP3)
     observers.http3_frame_ = [](const ruvia::http3_frame_record& frame) noexcept {

@@ -52,3 +52,24 @@ TEST(RuviaHttpPublicApi, client_ip_extractor_rejects_invalid_forwarded_header_ki
     config.forwarding_headers_.emplace_back("X-Real-IP", static_cast<ruvia::http_forwarded_header_kind>(99));
     EXPECT_THROW((void)ruvia::http_client_ip_extractor(config), std::invalid_argument);
 }
+
+TEST(Ruvia, rfc7239_forwarded_rejects_malformed_nodes_without_escape_split) {
+    ruvia::http_client_ip_options config;
+    config.trusted_proxies_.emplace_back("127.0.0.1");
+    const ruvia::http_client_ip_extractor extractor(config);
+    for (const std::string_view bad : {
+             R"(for="192.0.2.1:garbage")",
+             R"(for="[2001:db8::1]:notaport")",
+             R"(for="[192.0.2.1]")",
+             R"(for="[fe80::1%1]")",
+             R"(for=2001:db8::1)",
+             R"(for=192.0.2.1:8080)",
+         }) {
+        SCOPED_TRACE(bad);
+        const std::array<ruvia::http_header_view, 1> headers{{{"Forwarded", bad}}};
+        const auto resolved = extractor.resolve("127.0.0.1", headers);
+        ASSERT_TRUE(resolved.has_value());
+        EXPECT_FALSE(resolved->from_forwarded_header());
+        EXPECT_EQ(resolved->address().to_string(), "127.0.0.1");
+    }
+}

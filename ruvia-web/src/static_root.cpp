@@ -34,6 +34,15 @@
 namespace ruvia {
 namespace {
 
+inline void http_assign_native_path(http_native_path_string& output, const std::filesystem::path& path) {
+    const http_native_path_view native(path.native());
+    output.assign(native.data(), native.size());
+}
+
+[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_string& path) {
+    return std::filesystem::path(path.c_str());
+}
+
 struct static_precompression_sidecar final {
     std::string_view suffix_;
     http_content_coding content_coding_;

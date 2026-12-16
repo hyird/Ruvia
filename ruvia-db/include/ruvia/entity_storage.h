@@ -19,7 +19,6 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
@@ -52,44 +51,7 @@ enum class backend_error_code : std::uint8_t {
 
 // Interruptions use generic codes so every asynchronous API shares the same
 // standard conditions; backend-specific failures retain their own category.
-[[nodiscard]] inline std::error_code make_error_code(backend_error_code code) noexcept {
-    if (code == backend_error_code::timeout) {
-        return std::make_error_code(std::errc::timed_out);
-    }
-    if (code == backend_error_code::cancelled) {
-        return std::make_error_code(std::errc::operation_canceled);
-    }
-    class backend_category final : public std::error_category {
-    public:
-        [[nodiscard]] const char* name() const noexcept override {
-            return "ruvia.backend";
-        }
-
-        [[nodiscard]] std::string message(int value) const override {
-            switch (static_cast<backend_error_code>(value)) {
-                case backend_error_code::not_configured:
-                    return "backend is not configured";
-                case backend_error_code::connect_failed:
-                    return "backend connection failed";
-                case backend_error_code::io_error:
-                    return "backend I/O failed";
-                case backend_error_code::protocol_error:
-                    return "backend protocol error";
-                case backend_error_code::command_failed:
-                    return "backend command failed";
-                case backend_error_code::timeout:
-                    return "backend operation timed out";
-                case backend_error_code::cancelled:
-                    return "backend operation cancelled";
-                case backend_error_code::closing:
-                    return "backend is closing";
-            }
-            return "unknown backend error";
-        }
-    };
-    static const backend_category category;
-    return {static_cast<int>(code), category};
-}
+[[nodiscard]] std::error_code make_error_code(backend_error_code code) noexcept;
 
 // Sort direction of one ordering key, shared by the SQL and Redis query layers.
 enum class order_direction : std::uint8_t {
@@ -255,17 +217,6 @@ template <typename duration_type>
     return std::chrono::floor<duration_type>(total_micros);
 }
 
-struct positive_size_policy final {
-    static constexpr std::size_t default_value = 1;
-    static constexpr bool implicit_conversion = true;
-    static constexpr const char* invalid_value_message = "configured size must be greater than zero";
-
-    template <std::integral integer_type>
-    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return std::cmp_greater(value, 0) && std::in_range<std::size_t>(value);
-    }
-};
-
 struct query_row_count_policy final {
     static constexpr std::uint64_t default_value = 0;
     static constexpr bool implicit_conversion = true;
@@ -297,15 +248,6 @@ concept text_scalar = std::is_same_v<t_type, std::remove_cv_t<t_type>> &&
         std::is_same_v<t_type, utc_milliseconds> ||
         std::is_same_v<t_type, utc_microseconds> ||
         enum_model<t_type>);
-
-// Non-zero size for pool capacities, reply byte budgets, and nesting limits.
-class positive_size final : public checked_integer<positive_size, std::size_t, detail::positive_size_policy> {
-public:
-    using checked_integer::checked_integer;
-};
-
-static_assert(std::is_trivially_copyable_v<positive_size>);
-static_assert(sizeof(positive_size) == sizeof(std::size_t));
 
 // Non-negative row count or offset in SQL and RediSearch 64-bit signed range.
 // Checked before narrowing so negative integers cannot wrap into huge counts.

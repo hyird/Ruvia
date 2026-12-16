@@ -19,7 +19,9 @@
 #include "backend_client_fixture.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_executor.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg.h"
+#endif
 #include "ruvia/db_query.h"
 #include "worker_task_fixture.h"
 
@@ -1343,6 +1345,7 @@ TEST(Ruvia, db_query_binds_values_in_wire_order_and_preserves_zero_limit) {
     EXPECT_EQ(statement.params().size(), std::size_t{3});
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_nested_ctes_are_owned_and_use_one_parameter_sequence) {
     pg_query query;
     {
@@ -1363,6 +1366,7 @@ TEST(Ruvia, db_query_nested_ctes_are_owned_and_use_one_parameter_sequence) {
     EXPECT_EQ(statement.sql(), "WITH \"incoming\" (\"note\", \"id\", \"name\") AS MATERIALIZED (VALUES (NULL, $1, $2)) SELECT $3 FROM (SELECT \"id\" FROM \"incoming\" WHERE (\"name\" = $4)) AS \"filtered\"");
     EXPECT_EQ(statement.params().size(), std::size_t{4});
 }
+#endif
 
 TEST(Ruvia, db_query_appended_join_and_cte_metadata_remain_owned) {
     db_query query;
@@ -1399,6 +1403,7 @@ TEST(Ruvia, db_query_appended_join_and_cte_metadata_remain_owned) {
     }
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_postgresql_casts_bound_values_only_where_nothing_types_them) {
     db_query query;
     const auto name = db_expr::column("name");
@@ -1484,6 +1489,7 @@ TEST(Ruvia, db_query_postgresql_casts_bound_values_only_where_nothing_types_them
     const auto maria_statement = maria.compile(db_driver::mariadb);
     EXPECT_EQ(maria_statement.sql(), "SELECT left(`name`, ?) FROM `items` WHERE (`ratio` > ?)");
 }
+#endif
 
 TEST(Ruvia, db_query_postgresql_preserves_numeric_predicates_and_count_parameters) {
     db_query query;
@@ -1698,6 +1704,7 @@ TEST(Ruvia, db_query_null_comparisons_share_unary_parameter_typing) {
     }
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_window_aggregate_filter_and_lateral_source) {
     pg_query query;
     const auto ts = db_expr::table_column("e", "ts");
@@ -1716,7 +1723,9 @@ TEST(Ruvia, db_query_window_aggregate_filter_and_lateral_source) {
     EXPECT_TRUE(statement.sql().find("\"array_agg\"(\"e\".\"id\" ORDER BY \"e\".\"ts\" ASC) FILTER (WHERE (\"e\".\"id\" IS NOT NULL))") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("CROSS JOIN LATERAL \"jsonb_each\"(\"e\".\"data\") AS \"kv\"") != std::string_view::npos);
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_postgresql_call_rejects_unqualified_sql_syntax) {
     const auto lhs = db_expr::column("left");
     const auto rhs = db_expr::column("right");
@@ -1732,7 +1741,9 @@ TEST(Ruvia, db_query_postgresql_call_rejects_unqualified_sql_syntax) {
     EXPECT_EQ(db_query::render_expression(db_expr::call("app.nullif", args), db_driver::postgresql), "\"app\".\"nullif\"(\"left\", \"right\")");
     EXPECT_EQ(db_query::render_expression(db_expr::call("nullif", args), db_driver::mariadb), "nullif(`left`, `right`)");
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_expression_builders_render_postgresql_and_reject_empty_inputs) {
     pg_query query;
     const auto left = db_expr::column("left");
@@ -1790,6 +1801,7 @@ TEST(Ruvia, db_query_expression_builders_render_postgresql_and_reject_empty_inpu
         (void)empty_tuple.compile(db_driver::postgresql);
     }));
 }
+#endif
 
 TEST(Ruvia, db_query_native_functions_and_identifier_quoting_are_dialect_safe) {
     db_query query;
@@ -1864,6 +1876,7 @@ TEST(Ruvia, db_query_native_functions_and_identifier_quoting_are_dialect_safe) {
     }));
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_dml_sources_distinct_and_query_joins_compile) {
     db_query source;
     source.select({db_expr::table_column("s", "id"), db_expr::table_column("s", "name")}).from("source", "s");
@@ -1909,7 +1922,9 @@ TEST(Ruvia, db_query_dml_sources_distinct_and_query_joins_compile) {
     const auto function_statement = function_source.compile();
     EXPECT_TRUE(function_statement.sql().find("FROM LATERAL \"jsonb_each\"(\"payload\") WITH ORDINALITY AS \"kv\" (\"key\", \"value\")") != std::string_view::npos);
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_distinct_on_matches_bound_order_expressions_and_output_aliases) {
     const auto id = db_expr::column("id");
     const auto account = db_expr::column("account_id");
@@ -1938,7 +1953,9 @@ TEST(Ruvia, db_query_distinct_on_matches_bound_order_expressions_and_output_alia
         EXPECT_EQ(params[5].signed_value(), 1);
     }
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_distinct_on_preserves_signed_zero_in_other_projections) {
     const auto angle = [](double zero) {
         return db_expr::call("atan2", {db_expr::value(zero).cast(db_data_type::double_), db_expr::value(-1).cast(db_data_type::double_)});
@@ -1951,6 +1968,7 @@ TEST(Ruvia, db_query_distinct_on_preserves_signed_zero_in_other_projections) {
     EXPECT_FALSE(std::signbit(params[0].double_value()));
     EXPECT_TRUE(std::signbit(params[2].double_value()));
 }
+#endif
 
 TEST(Ruvia, db_query_bulk_upsert_conditions_and_returning) {
     db_query query;
@@ -2014,6 +2032,7 @@ TEST(Ruvia, db_query_set_operations_preserve_grouping_and_nested_limits) {
     EXPECT_EQ(statement.params().size(), std::size_t{5});
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_mariadb_uses_its_own_placeholders_and_null_ordering) {
     db_query query;
     const auto name = db_expr::column("name");
@@ -2026,6 +2045,7 @@ TEST(Ruvia, db_query_mariadb_uses_its_own_placeholders_and_null_ordering) {
         (void)query.compile(db_driver::mariadb);
     }));
 }
+#endif
 
 TEST(Ruvia, db_query_copies_foreign_expressions_and_rejects_incompatible_clauses) {
     db_query first, second;
@@ -2132,6 +2152,7 @@ RUVIA_DB_ENTITY(tagged_type, "tagged", db_column<"id", std::int64_t>, db_column<
 RUVIA_DB_ENTITY(uuids_type, "uuid_tags", db_column<"tags", std::vector<std::string>, db_column_options{.data_type_ = db_data_type::uuid}>);
 RUVIA_DB_ENTITY(codes_type, "codes", db_column<"values", std::vector<std::string>, db_column_options{.data_type_ = db_data_type::varchar, .length_ = 32}>);
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_predicate_between_and_array_operators_bind_owned_typed_values) {
     std::array<std::string, 2> input{std::string(200, 'a'), std::string("zone-b")};
     auto condition = tagged_type::column<"id">().between(3, 8) && pg_column(tagged_type::column<"tags">()).array_contains(std::span<const std::string>(input));
@@ -2162,7 +2183,9 @@ TEST(Ruvia, db_predicate_between_and_array_operators_bind_owned_typed_values) {
     const auto sized = codes.compile(db_driver::postgresql);
     EXPECT_TRUE(sized.sql().find("AS VARCHAR(32)[]") != std::string_view::npos);
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_binary_operator_families_cover_postgresql_and_mariadb_dialects) {
     struct binary_case final {
         op_type op_;
@@ -2215,6 +2238,7 @@ TEST(Ruvia, db_query_binary_operator_families_cover_postgresql_and_mariadb_diale
         (void)invalid_in.compile(db_driver::postgresql);
     }));
 }
+#endif
 
 TEST(Ruvia, db_query_unary_operators_and_parameter_modes_cover_all_semantics) {
     struct unary_case final {
@@ -2281,6 +2305,7 @@ TEST(Ruvia, db_query_escapes_literal_like_pattern_before_binding) {
     EXPECT_TRUE(escape_like_pattern("").empty());
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_predicate_public_overloads_cover_comparisons_membership_nulls_and_aliases) {
     using tagged_type = cq_device_type;
     EXPECT_EQ(tagged_type::column<"id">().name(), std::string_view("id"));
@@ -2369,6 +2394,7 @@ TEST(Ruvia, db_predicate_public_overloads_cover_comparisons_membership_nulls_and
         (void)!std::move(empty);
     }));
 }
+#endif
 
 TEST(Ruvia, db_predicate_moves_keep_expression_with_its_owner) {
     {
@@ -2400,6 +2426,7 @@ TEST(Ruvia, db_predicate_moves_keep_expression_with_its_owner) {
     }
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_clause_source_and_join_methods_cover_state_and_dialect_rules) {
     db_query query;
     const auto id = db_expr::table_column("e", "id");
@@ -2500,7 +2527,9 @@ TEST(Ruvia, db_query_clause_source_and_join_methods_cover_state_and_dialect_rule
         (void)cross.compile(db_driver::postgresql);
     }));
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_dml_and_conflict_overloads_cover_postgresql_and_mariadb) {
     db_query insert;
     const std::array<std::string_view, 2> columns{"id", "name"};
@@ -2598,7 +2627,9 @@ TEST(Ruvia, db_query_dml_and_conflict_overloads_cover_postgresql_and_mariadb) {
     const auto maria_returning = returning.compile(db_driver::mariadb);
     EXPECT_EQ(maria_returning.sql(), "INSERT INTO `cq_devices` (`id`) VALUES (?) RETURNING `id`");
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_lock_cte_and_set_operation_enumerations_cover_supported_and_rejected_paths) {
     struct lock_case final {
         pg_row_lock mode_;
@@ -2702,7 +2733,9 @@ TEST(Ruvia, db_query_lock_cte_and_set_operation_enumerations_cover_supported_and
         }
     }
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_window_frame_and_date_part_enumerations_cover_supported_and_rejected_values) {
     const std::array frames{pg_window_frame::rows, pg_window_frame::groups};
     for (const auto frame : frames) {
@@ -2783,7 +2816,9 @@ TEST(Ruvia, db_query_window_frame_and_date_part_enumerations_cover_supported_and
         }
     }
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_expression_ownership_import_subquery_cast_and_cache_methods_are_observable) {
     db_query source;
     const auto qualified = db_expr::table_column("source", "id").expression(source);
@@ -2886,9 +2921,11 @@ TEST(Ruvia, db_query_expression_ownership_import_subquery_cast_and_cache_methods
     dml_insert.returning({db_expr::column("id")});
     EXPECT_TRUE(dml_insert.returns_rows());
 }
+#endif
 
 RUVIA_DB_ENTITY(char_codes_type, "char_codes", db_column<"values", std::vector<std::string>, db_column_options{.data_type_ = db_data_type::char_, .length_ = 8}>);
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_char_cast_and_array_predicate_render_for_supported_dialects) {
     db_query casts;
     casts.select(db_expr::value("x").cast(db_type_definition{.data_type_ = db_data_type::char_, .length_ = 64})).from("char_records");
@@ -2917,6 +2954,7 @@ TEST(Ruvia, db_query_char_cast_and_array_predicate_render_for_supported_dialects
         (void)array.compile(db_driver::mariadb);
     }));
 }
+#endif
 
 TEST(Ruvia, db_query_import_expression_rewrites_correlated_subquery_qualifiers) {
     db_query sub;
@@ -3110,6 +3148,7 @@ TEST(Ruvia, db_query_import_expression_rewrites_deep_correlated_references) {
         "SELECT \"u\".\"id\" FROM \"users\" AS \"u\" WHERE EXISTS (SELECT \"o\".\"id\" FROM \"orders\" AS \"o\" WHERE EXISTS (SELECT \"u\".\"id\" FROM \"items\" AS \"i\"))");
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_at_time_zone_and_using_join_render_and_validate) {
     pg_query query;
     const auto local_ts = pg_expr::at_time_zone(db_expr::table_column("e", "created_at"), "Asia/Shanghai");
@@ -3128,10 +3167,12 @@ TEST(Ruvia, db_query_at_time_zone_and_using_join_render_and_validate) {
         (void)query.query().compile(db_driver::mariadb);
     }));
 }
+#endif
 
 RUVIA_DB_ENTITY(user_entity, "users", db_column<"id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .primary_key_ = true}>, db_column<"department_id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .nullable_ = true}>, db_column<"nickname", std::string, db_column_options{.nullable_ = true}>, db_column<"active", bool>, db_column<"revision", std::int64_t>, db_column<"config", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>, db_column<"updated_at", std::string, db_column_options{.data_type_ = db_data_type::timestamp_tz}>);
 RUVIA_DB_ENTITY(dept_entity, "departments", db_column<"id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .primary_key_ = true}>, db_column<"name", std::string>);
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_field_reference_and_predicate_cover_aliases_columns_json_and_owned_assignments) {
     static_assert(user_entity::column_name<"department_id">() == "department_id");
     EXPECT_EQ(user_entity::column<"id">("u").alias(), std::string_view("u"));
@@ -3188,9 +3229,11 @@ TEST(Ruvia, db_field_reference_and_predicate_cover_aliases_columns_json_and_owne
         "UPDATE \"users\" SET \"nickname\" = $1, \"department_id\" = CAST(NULLIF($2::text, $3::text) AS UUID), "
         "\"revision\" = (\"users\".\"revision\" + $4), \"updated_at\" = \"now\"() WHERE \"users\".\"id\"");
 }
+#endif
 
 RUVIA_DB_ENTITY(alert_entity, "alert_state", db_column<"device_id", std::string, db_column_options{.data_type_ = db_data_type::uuid, .primary_key_ = true}>, db_column<"observed_at_ms", std::int64_t>, db_column<"message_id", std::string, db_column_options{.data_type_ = db_data_type::uuid}>, db_column<"data", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>, db_column<"previous_data", std::string, db_column_options{.data_type_ = db_data_type::jsonb}>, db_column<"tags", std::vector<std::string>>);
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_expr_and_db_tuple_compose_without_external_query) {
     const auto newer_tuple = db_tuple{alert_entity::column<"observed_at_ms">().excluded(), alert_entity::column<"message_id">().excluded()} > db_tuple{alert_entity::column<"observed_at_ms">(), alert_entity::column<"message_id">()};
     const auto prev_expr = db_expr::case_when({{newer_tuple, alert_entity::column<"data">()}}, alert_entity::column<"previous_data">());
@@ -3227,6 +3270,7 @@ TEST(Ruvia, db_expr_and_db_tuple_compose_without_external_query) {
     EXPECT_TRUE(compiled.sql().find("\"lag\"(\"alert_state\".\"observed_at_ms\") OVER (PARTITION BY \"alert_state\".\"device_id\" ORDER BY \"alert_state\".\"observed_at_ms\" ASC) AS \"prev_ms\"") != std::string_view::npos);
     EXPECT_TRUE(compiled.sql().find("ROW(\"alert_state\".\"device_id\", \"alert_state\".\"message_id\") IN (ROW(") != std::string_view::npos);
 }
+#endif
 
 TEST(Ruvia, db_expr_clone_expression_outlives_source_query_and_maps_table_qualifier) {
     db_expr owned_expr;
@@ -3389,6 +3433,7 @@ TEST(Ruvia, db_expr_stored_table_never_rebinds_a_foreign_table_to_the_caller_ali
     }
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_statement_kind_change_rejects_clauses_that_would_widen_the_target) {
     db_query query;
     query.from("users", "u").where(db_expr::binary(db_expr::table_column("u", "id"), op_type::equal, db_expr::value(1)));
@@ -3425,6 +3470,7 @@ TEST(Ruvia, db_query_statement_kind_change_rejects_clauses_that_would_widen_the_
         filtered.update("accounts");
     }));
 }
+#endif
 
 static_assert(!std::is_constructible_v<db_expr, db_expression, std::string>);
 static_assert(std::is_constructible_v<db_expr, db_expression, const std::string&>);
@@ -3466,6 +3512,7 @@ TEST(Ruvia, db_query_raw_sql_keeps_comment_tokens_and_positional_parameters_out)
         R"(SELECT (price$1) FROM "items")");
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_rejects_dotted_aliases_cte_names_and_lock_targets) {
     pg_query query;
     db_query body;
@@ -3507,6 +3554,7 @@ TEST(Ruvia, db_query_rejects_dotted_aliases_cte_names_and_lock_targets) {
     }),
         R"(SELECT * FROM "app"."users" AS "u" FOR UPDATE OF "u")");
 }
+#endif
 
 TEST(Ruvia, db_query_and_or_chains_are_one_nesting_level) {
     // 300 conjuncts would exceed the 256-level limit if every AND nested.
@@ -3695,6 +3743,7 @@ TEST(Ruvia, db_query_limit_and_offset_above_int64_max_throw_on_entry) {
     }
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 namespace db_query_compile_time_split_test {
 
 template <typename query_type>
@@ -3810,7 +3859,9 @@ static_assert(has_pg_array_predicates<decltype(pg_column(dialect_probe_entity::c
 static_assert(has_pg_json_predicates<decltype(pg_column(dialect_probe_entity::column<"meta">()))>);
 
 }  // namespace db_query_compile_time_split_test
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_field_reference_vector_in_and_symmetric_operators_render_lhs_order) {
     using db_query_compile_time_split_test::dialect_probe_entity;
     const auto id_col = dialect_probe_entity::column<"id">("d");
@@ -3848,7 +3899,9 @@ TEST(Ruvia, db_field_reference_vector_in_and_symmetric_operators_render_lhs_orde
     EXPECT_EQ(stmt.params()[0].signed_value(), 10);
     EXPECT_EQ(stmt.params()[3].signed_value(), 1);
 }
+#endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, pg_query_and_pg_expr_compose_postgresql_extensions_cleanly) {
     pg_query upsert;
     const borrowed_text target_cols[]{"id"};
@@ -3868,5 +3921,6 @@ TEST(Ruvia, pg_query_and_pg_expr_compose_postgresql_extensions_cleanly) {
     EXPECT_TRUE(statement.sql().find("DO UPDATE SET \"payload\" = (\"payload\" || excluded.\"payload\")") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("WHERE ((\"e\".\"payload\" ->> ") != std::string_view::npos);
 }
+#endif
 
 }  // namespace

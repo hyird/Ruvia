@@ -2,9 +2,11 @@
 
 #include <compare>
 #include <concepts>
+#include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace ruvia {
 
@@ -78,5 +80,29 @@ private:
 
     representation_type value_;
 };
+
+namespace detail {
+
+struct positive_size_policy final {
+    static constexpr std::size_t default_value = 1;
+    static constexpr bool implicit_conversion = true;
+    static constexpr const char* invalid_value_message = "configured size must be greater than zero";
+
+    template <std::integral integer_type>
+    [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
+        return std::cmp_greater(value, 0) && std::in_range<std::size_t>(value);
+    }
+};
+
+}  // namespace detail
+
+// Non-zero size for pool capacities, reply byte budgets, and nesting limits.
+class positive_size final : public checked_integer<positive_size, std::size_t, detail::positive_size_policy> {
+public:
+    using checked_integer::checked_integer;
+};
+
+static_assert(std::is_trivially_copyable_v<positive_size>);
+static_assert(sizeof(positive_size) == sizeof(std::size_t));
 
 }  // namespace ruvia

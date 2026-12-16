@@ -117,6 +117,16 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
         throw std::runtime_error("failed to create nghttp3 connection");
     }
     connection_.reset(raw_connection);
+    nghttp3_qpack_decoder* raw_qpack = nullptr;
+    const int qpack_result = nghttp3_qpack_decoder_new(&raw_qpack, static_cast<std::size_t>(options.qpack_max_dtable_capacity_), static_cast<std::size_t>(options.qpack_blocked_streams_), &memory_table_);
+    if (qpack_result != 0) {
+        if (qpack_result == NGHTTP3_ERR_NOMEM) {
+            memory_->rethrow_allocation_failure();
+        }
+        memory_->rethrow_if_failed();
+        throw std::runtime_error("failed to create nghttp3 QPACK inspector");
+    }
+    qpack_inspector_.reset(raw_qpack);
     nghttp3_conn_set_max_concurrent_streams(connection_.get(), options.max_concurrent_streams_);
     if (role == http_connection_role::server) {
         nghttp3_conn_set_max_client_streams_bidi(connection_.get(), initial_client_stream_limit);
@@ -319,7 +329,16 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = http3_transport_status::invalid_state};
     }
-    impl_->observe_frames(*native_id, bytes);
+    try {
+        impl_->inspect_inbound_stream(*native_id, bytes);
+    } catch (const std::bad_alloc&) {
+        (void)impl_->fail(NGHTTP3_ERR_NOMEM);
+        throw;
+    } catch (...) {
+        impl_->connection_error_ = http3_error_code::internal_error;
+        impl_->progress_.mark_wake_all();
+        throw;
+    }
     impl_->input_stream_id_ = *native_id;
     const auto result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
     impl_->input_stream_id_.reset();
@@ -631,9 +650,9 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
         flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
     }
     const int result = nghttp3_conn_close_stream2(impl_->connection_.get(), flags, *native_id, static_cast<std::uint64_t>(receive_error.value_or(http3_error_code::no_error)), static_cast<std::uint64_t>(send_error.value_or(http3_error_code::no_error)));
-    std::erase_if(impl_->frame_scanners_, [native_id = *native_id](const auto& entry_value) noexcept {
-        return entry_value.stream_id_ == native_id;
-    });
+    if ((*native_id & 2) != 0) {
+        (void)impl_->uni_scanners_.erase(*native_id);
+    }
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
     if (result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
@@ -641,6 +660,10 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
             impl_->progress_.mark_stream(stream_id);
         }
         impl_->streams_.erase_with(*native_id, [this](impl::stream_state& stream) noexcept {
+            if (std::exchange(stream.blocked_qpack_, false) && impl_->blocked_qpack_stream_count_ > 0) {
+                --impl_->blocked_qpack_stream_count_;
+            }
+            stream.blocked_qpack_headers_.clear();
             impl_->abandon_header_block(stream);
             impl_->set_write_phase(stream, impl::write_phase::aborted);
         });

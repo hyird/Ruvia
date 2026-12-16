@@ -14,14 +14,10 @@
 #include <utility>
 #include <vector>
 
-#if !defined(RUVIA_LIFETIMEBOUND)
-#if defined(__clang__)
-#define RUVIA_LIFETIMEBOUND [[clang::lifetimebound]]
-#elif defined(_MSC_VER) && _MSC_VER >= 1929
-#define RUVIA_LIFETIMEBOUND [[msvc::lifetimebound]]
+#if defined(__has_include) && __has_include("ruvia/lifetimebound.h")
+#include "ruvia/lifetimebound.h"
 #else
-#define RUVIA_LIFETIMEBOUND
-#endif
+#include "ruvia/byte_view.h"
 #endif
 
 namespace ruvia::detail {

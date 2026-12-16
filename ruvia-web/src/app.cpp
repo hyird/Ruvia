@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,11 @@
 #endif
 
 namespace ruvia::detail {
+
+std::size_t default_application_worker_count() noexcept {
+    return (std::max)(1U, std::thread::hardware_concurrency());
+}
+
 namespace {
 
 // Validates the whole aggregate before publishing any of it.
@@ -173,6 +179,10 @@ namespace {
 using app_hook_vector_member = std::vector<detail::callback_registration<app_hook>> detail::app_state::*;
 
 application& append_app_hook_stopped(application& app, detail::app_state& state_value, app_hook_vector_member member, app_hook hook, const char* running_message, const char* null_message) {
+    {
+        std::lock_guard lock(state_value.mutex_);
+        detail::ensure_app_not_running(state_value.lifecycle_.active(), running_message);
+    }
     auto owned = detail::own_callback(std::move(hook));
     if (!owned) {
         throw std::invalid_argument(null_message);
@@ -211,6 +221,7 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
 }  // namespace
 
 application& application::set_static_root(static_root_publisher_config config) & {
+    require_stopped("cannot change document root while app is running");
     detail::document_root_config_storage replacement(std::move(config));
     std::optional<detail::document_root_config_storage> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::app_state& state_value) {
@@ -270,6 +281,7 @@ application& application::set_workers(application_worker_config config) & {
 }
 
 application& application::set_server_config(server_config config) & {
+    require_stopped("cannot change server config while app is running");
     detail::http_server_options validated;
     validated.set_server(config);
     std::optional<server_config> retired_server;
@@ -306,6 +318,7 @@ application& application::clear_stop_hooks() & {
 }
 
 application& application::set_trusted_proxies(trusted_proxy_config config) & {
+    require_stopped("cannot change trusted proxies while app is running");
     detail::http_server_options validated;
     validated.set_trusted_proxies(config);
     http_client_ip_extractor retired;

@@ -244,7 +244,10 @@ private:
             // The loop publishes the callback only after registration can no
             // longer fail. The worker does not use stop_registration_.
             stop_registration_ = loop_.on_stop([this, weak = std::move(weak)]() -> task<void> {
-                return shutdown_if_alive(this, weak);
+                if (auto pinned = weak.lock()) {
+                    return shutdown_owned(std::move(pinned), shutdown_mode::retirement);
+                }
+                return noop_shutdown();
             });
         } catch (...) {
             rollback_unpublished(std::move(state));
@@ -357,10 +360,8 @@ private:
         return std::nullopt;
     }
 
-    [[nodiscard]] static task<void> shutdown_if_alive(client_lifecycle* self, std::weak_ptr<owner_type> weak) {
-        if (auto state = weak.lock()) {
-            co_await self->shutdown_owned(std::move(state), shutdown_mode::retirement);
-        }
+    [[nodiscard]] static task<void> noop_shutdown() {
+        co_return;
     }
 
     [[nodiscard]] task<void> shutdown_owned([[maybe_unused]] std::shared_ptr<owner_type> state_value, shutdown_mode mode) {

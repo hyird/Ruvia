@@ -1,4 +1,6 @@
-set(ruvia_db_sources)
+set(ruvia_db_sources
+    src/entity_storage.cpp
+)
 # Keep the shared database sources whenever either driver is enabled; only the
 # driver-specific translation units and disabled features are omitted.
 if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
@@ -25,7 +27,10 @@ if(RUVIA_ENABLE_MARIADB)
     )
 endif()
 if(RUVIA_ENABLE_POSTGRESQL)
-    list(APPEND ruvia_db_sources src/postgresql_driver.cpp)
+    list(APPEND ruvia_db_sources
+        src/db_schema_pg.cpp
+        src/postgresql_driver.cpp
+    )
 endif()
 if(RUVIA_ENABLE_REDIS)
     list(APPEND ruvia_db_sources
@@ -79,11 +84,16 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         include/ruvia/db_entity_codec.h
         include/ruvia/db_executor.h
         include/ruvia/db_migration.h
-        include/ruvia/db_pg.h
         include/ruvia/db_query.h
         include/ruvia/db_query_cache_store.h
         include/ruvia/db_repository.h
+        include/ruvia/db_result.h
         include/ruvia/db_schema.h
+    )
+endif()
+if(RUVIA_ENABLE_POSTGRESQL)
+    list(APPEND ruvia_db_headers
+        include/ruvia/db_pg.h
     )
 endif()
 if(RUVIA_ENABLE_REDIS)

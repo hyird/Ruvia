@@ -233,14 +233,22 @@ private:
     friend class detail::server_listener_backend<app_listener_backend>;
 
     [[nodiscard]] detail::owned_listen_configs own_listener_configs(detail::listen_config_source source) {
-        detail::owned_listen_configs input;
+        std::vector<native_socket> unowned_sockets;
+        unowned_sockets.reserve(detail::owned_listen_configs::count_inherited_sockets(source));
+        bool repeated = false;
         {
             std::lock_guard lock(state_->mutex_);
             const auto owns_socket = [this](native_socket socket) noexcept {
                 return detail::owns_stopped_app_listener_socket(*state_, socket);
             };
-            input.acquire(source, owns_socket);
+            repeated = detail::owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
         }
+        if (repeated) {
+            detail::owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+            throw std::invalid_argument("a listener socket was handed over twice");
+        }
+        detail::owned_listen_configs input;
+        input.acquire_unowned(source);
         return input;
     }
 

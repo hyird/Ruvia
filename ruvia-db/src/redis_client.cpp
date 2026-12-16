@@ -94,20 +94,20 @@ task<void> redis_registry::connect(operation_options options) {
     const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_}, attempt_stop.token());
     std::size_t next_index = 0;
     std::exception_ptr first_failure;
-    const auto connect_worker = [&]() -> task<void> {
+    const auto connect_worker = [](std::vector<std::unique_ptr<redis_client_runtime>>& runtime_list, std::size_t& cursor, std::exception_ptr& failure_out, stop_source& stop_out, const operation_options& linked_options) -> task<void> {
         try {
-            while (!first_failure && !attempt_stop.stop_requested()) {
-                const std::size_t index = next_index++;
-                if (index >= runtimes_.size()) {
+            while (!failure_out && !stop_out.stop_requested()) {
+                const std::size_t index = cursor++;
+                if (index >= runtime_list.size()) {
                     break;
                 }
-                co_await runtimes_[index]->connect(linked.options());
+                co_await runtime_list[index]->connect(linked_options);
             }
         } catch (...) {
-            if (!first_failure) {
-                first_failure = std::current_exception();
+            if (!failure_out) {
+                failure_out = std::current_exception();
             }
-            attempt_stop.request_stop();
+            stop_out.request_stop();
         }
     };
 
@@ -115,7 +115,7 @@ task<void> redis_registry::connect(operation_options options) {
     std::exception_ptr spawn_failure;
     try {
         for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-            connect_tasks.spawn(connect_worker());
+            connect_tasks.spawn(connect_worker(runtimes_, next_index, first_failure, attempt_stop, linked.options()));
         }
     } catch (...) {
         spawn_failure = std::current_exception();

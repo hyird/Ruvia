@@ -556,6 +556,7 @@ ruvia::task<void> exercise(ruvia::http_executor client, ruvia::http_protocol_ver
             EXPECT_EQ(content.text(), "runtime-ready") << label;
         }
     }
+#ifdef RUVIA_ENABLE_HTTP2
     if (version == ruvia::http_protocol_version::http2) {
         auto response = unwrap_client(co_await client.get("/push").send());
         EXPECT_EQ(response.header("x-push").value_or(""), "yes") << label;
@@ -573,6 +574,7 @@ ruvia::task<void> exercise(ruvia::http_executor client, ruvia::http_protocol_ver
             EXPECT_EQ(body.text(), "pushed-body") << label;
         }
     }
+#endif
     if (version != ruvia::http_protocol_version::http11 && client.scheme() == ruvia::http_scheme::https) {
         auto response = unwrap_client(co_await client.get("/advertise").send());
         const std::string origin(response.header("x-advertised-origin").value_or(""));

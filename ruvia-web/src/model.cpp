@@ -24,8 +24,11 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
+#include "ruvia/model_binding.h"
 #include "ruvia/model_form.h"
 #include "ruvia/model_json.h"
 #include "ruvia/model_schema.h"
@@ -48,6 +51,115 @@ std::vector<validation_issue> model_parse_error::take_issues() && noexcept {
     issues_.clear();
     return issues;
 }
+
+namespace {
+
+[[nodiscard]] bool content_type_parameters_allow_utf8(std::string_view content_type) noexcept {
+    const auto first_semi = content_type.find(';');
+    if (first_semi == std::string_view::npos) {
+        return true;
+    }
+    auto rest = content_type.substr(first_semi + 1);
+    while (!rest.empty()) {
+        std::size_t idx = 0;
+        bool in_quotes = false;
+        while (idx < rest.size()) {
+            const char ch = rest[idx];
+            if (in_quotes) {
+                if (ch == '\\' && idx + 1 < rest.size()) {
+                    idx += 2;
+                    continue;
+                }
+                if (ch == '"') {
+                    in_quotes = false;
+                }
+            } else if (ch == '"') {
+                in_quotes = true;
+            } else if (ch == ';') {
+                break;
+            }
+            ++idx;
+        }
+        const auto param = http_trim_ows(rest.substr(0, idx));
+        rest = idx < rest.size() ? rest.substr(idx + 1) : std::string_view{};
+        if (param.empty()) {
+            continue;
+        }
+        const auto eq = param.find('=');
+        if (eq == std::string_view::npos) {
+            return false;
+        }
+        const auto name = param.substr(0, eq);
+        auto value = param.substr(eq + 1);
+        if (!http_ascii_equals_ignore_case(name, "charset")) {
+            continue;
+        }
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+            value = value.substr(1, value.size() - 2);
+            constexpr std::string_view expected = "utf-8";
+            std::size_t matched = 0;
+            for (std::size_t pos = 0; pos < value.size(); ++pos) {
+                char ch = value[pos];
+                if (ch == '\\') {
+                    if (pos + 1 >= value.size()) {
+                        return false;
+                    }
+                    ch = value[++pos];
+                }
+                if (matched == expected.size() || http_ascii_to_lower(static_cast<unsigned char>(ch)) != static_cast<unsigned char>(expected[matched])) {
+                    return false;
+                }
+                ++matched;
+            }
+            if (matched != expected.size()) {
+                return false;
+            }
+        } else if (!http_ascii_equals_ignore_case(value, "utf-8")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool is_json_media_type(std::string_view content_type) noexcept {
+    if (!is_valid_http_content_type_field_value(content_type) || !content_type_parameters_allow_utf8(content_type)) {
+        return false;
+    }
+    const auto media = http_media_type_only(content_type);
+    if (http_ascii_equals_ignore_case(media, "application/json")) {
+        return true;
+    }
+    constexpr std::string_view prefix = "application/";
+    constexpr std::string_view suffix = "+json";
+    return media.size() > prefix.size() + suffix.size() && http_ascii_equals_ignore_case(media.substr(0, prefix.size()), prefix) && http_ascii_equals_ignore_case(media.substr(media.size() - suffix.size()), suffix);
+}
+
+bool is_form_urlencoded_media_type(std::string_view content_type) noexcept {
+    if (!is_valid_http_content_type_field_value(content_type) || !content_type_parameters_allow_utf8(content_type)) {
+        return false;
+    }
+    return http_ascii_equals_ignore_case(http_media_type_only(content_type), "application/x-www-form-urlencoded");
+}
+
+namespace detail {
+
+request_bind_error make_request_bind_error(model_parse_error&& error, http_status_code validation_status, std::string_view invalid_format_message) {
+    if (error.code() == model_parse_error::code_type::validation_failed || !error.issues().empty()) {
+        return request_bind_error(validation_status, request_bind_error_code::validation_failed, "validation_failed", "request validation failed", {}, std::move(error).take_issues());
+    }
+    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", invalid_format_message.empty() ? std::move(error).take_message() : std::string(invalid_format_message));
+}
+
+void validate_request_model_parse_options(const request_model_parse_options& options) {
+    validate_model_parse_options(options.parse_);
+    if (!options.validation_error_status_.is_error()) {
+        throw std::invalid_argument("request model validation error status must be a 4xx or 5xx HTTP status code");
+    }
+}
+
+}  // namespace detail
 
 namespace detail::model {
 

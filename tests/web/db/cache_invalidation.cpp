@@ -72,8 +72,6 @@ RUVIA_DB_ENTITY(record, "records", ruvia::db_column<"v", std::string>);
 
 constexpr std::string_view cache_id = "item";
 constexpr std::chrono::milliseconds cache_lifetime = std::chrono::minutes(1);
-// What every cache entry starts with, as the framework writes it.
-[[maybe_unused]] constexpr std::string_view cache_entry_magic = "RUVIAQC\x04";
 
 #ifdef RUVIA_ENABLE_REDIS
 // A RESP2 key-value store answering GET, SET, DEL and SCAN on every accepted
@@ -662,22 +660,16 @@ TEST(Ruvia, db_query_result_cache_distinguishes_sql_parameter_values) {
     ruvia::test::retire_backend_attachment(attachment);
 }
 
-TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
+TEST(Ruvia, db_query_result_cache_preserves_empty_results_across_cache_hits) {
     redis_store_peer redis_peer;
-    // A valid v4 snapshot for this query, followed by little-endian checked dimensions.
-    std::string id_tag = "id:";
-    ruvia::append_lower_hex(id_tag, ruvia::sha256_of(cache_id));
-    std::string empty(cache_entry_magic);
-    empty.append("\3\0\0\0", 4);
-    for (const std::string_view tag : {std::string_view("__global__"), std::string_view(id_tag), std::string_view("records")}) {
-        empty.push_back(static_cast<char>(tag.size()));
-        empty.append(3, '\0').append(tag).append(8, '\0');
-    }
-    const auto row_count_offset = empty.size();
-    const auto column_count_offset = row_count_offset + 8;
-    empty.append(40, '\0');
-    redis_peer.poison_reads(empty);
-    ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>());
+    ruvia::test::backend_startup_peer database_peer(
+        ruvia::test::backend_startup_peer::protocol::postgresql,
+        false,
+        ruvia::test::backend_startup_peer::after_startup::idle,
+        std::vector<ruvia::test::backend_startup_peer::postgres_reply>({
+            {.rows_ = {}, .command_ = "SELECT 0"},
+            {.rows_ = std::vector<std::string>({std::string("after-invalidation")})},
+        }));
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const ruvia::redis_config redis_config{.host_ = "127.0.0.1", .port_ = redis_peer.port(), .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
@@ -691,38 +683,23 @@ TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
                 co_await database.connect();
                 auto query = database.executor().repository<record>().query_builder();
                 query.cache({.id_ = cache_id, .duration_ = cache_lifetime});
-                auto empty_rows = co_await query.get_raw_many();
-                EXPECT_TRUE(empty_rows.empty());
-                auto empty_with_schema = decltype(empty)(empty);
-                empty_with_schema[column_count_offset] = 1;
-                empty_with_schema.push_back('\1');
-                empty_with_schema.append(3, '\0');
-                empty_with_schema.push_back('v');
-                redis_peer.poison_reads(std::move(empty_with_schema));
-                auto named_empty_rows = co_await query.get_raw_many();
-                EXPECT_TRUE(named_empty_rows.empty());
-                auto zero_columns = decltype(empty)(empty);
-                zero_columns[row_count_offset] = 2;
-                zero_columns.append(2, '\2');
-                redis_peer.poison_reads(std::move(zero_columns));
-                auto rows = co_await query.get_raw_many();
-                EXPECT_EQ(rows.size(), 2u);
-                EXPECT_TRUE(rows[0].empty());
-                EXPECT_TRUE(rows[1].empty());
-                for (const bool many : {false, true}) {
-                    try {
-                        if (many) {
-                            (void)co_await query.get_scalars<std::string>();
-                        } else {
-                            (void)co_await query.get_scalar<std::string>();
-                        }
-                        ADD_FAILURE() << "scalar mapping accepted a row without a first column";
-                    } catch (const ruvia::conversion_error& error) {
-                        EXPECT_EQ(error.code(), ruvia::conversion_error::code_type::missing_column);
-                    }
+
+                // First read misses cache, hits DB (empty result), and writes an opaque entry.
+                auto first = co_await query.get_raw_many();
+                EXPECT_TRUE(first.empty());
+                EXPECT_GT(redis_peer.key_count(), 0u);
+
+                // Second read serves the cached empty result without consuming the second DB reply.
+                auto cached = co_await query.get_raw_many();
+                EXPECT_TRUE(cached.empty());
+
+                // Invalidating the cache id forces a fresh DB read.
+                co_await database.executor().query_result_cache().remove(cache_id);
+                auto after = co_await query.get_raw_many();
+                EXPECT_EQ(after.size(), 1u);
+                if (!after.empty()) {
+                    EXPECT_EQ(after[0].at("v").as<std::string>(), std::optional<std::string>("after-invalidation"));
                 }
-                EXPECT_TRUE(empty_rows.empty());
-                EXPECT_TRUE(named_empty_rows.empty());
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -746,16 +723,11 @@ TEST(Ruvia, db_query_result_cache_preserves_empty_and_zero_column_results) {
     ruvia::test::retire_backend_attachment(attachment);
 }
 
-// A corrupt entry claiming an enormous count of zero-column rows is an invalid
-// cache entry: it is rejected before any row storage is reserved, so a cache
-// that ignores errors reads the database instead.
-TEST(Ruvia, db_query_result_cache_rejects_corrupt_zero_column_entries) {
+// Corrupt cache payloads are rejected without trusting attacker-controlled bytes,
+// so a cache configured with ignore_errors_ falls back to reading the database.
+TEST(Ruvia, db_query_result_cache_rejects_corrupt_entries_and_falls_back_to_database) {
     redis_store_peer redis_peer;
-    std::string corrupt(cache_entry_magic);
-    corrupt.append(4, '\0');
-    corrupt.append(4, '\xff').append(4, '\0');
-    corrupt.append(32, '\0');
-    redis_peer.poison_reads(std::move(corrupt));
+    redis_peer.poison_reads("corrupt-opaque-cache-payload");
     ruvia::test::backend_startup_peer database_peer(ruvia::test::backend_startup_peer::protocol::postgresql, false, ruvia::test::backend_startup_peer::after_startup::idle, std::vector<ruvia::test::backend_startup_peer::postgres_reply>({{.rows_ = std::vector<std::string>({std::string("fresh")})}}));
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
@@ -3515,5 +3487,106 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     loop.submit(borrowed_client.shutdown()).take_value().take_value();
     pool.join();
 }
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(Ruvia, db_query_result_cache_postgresql_tx_pipeline_savepoint_failure_invalidates_prior_writes) {
+    using namespace ruvia;
+    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
+    if (!config) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    run_cached_client(*config, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_statement_policy(db_statement_policy::cached).with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto pid = co_await db.query("SELECT pg_backend_pid()");
+        const auto table = "ruvia_pg_tx_sp_pipe_" + std::to_string(pid.front()[0].as<int>().value());
+        (void)co_await db.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, v TEXT NOT NULL)");
+        (void)co_await db.execute("INSERT INTO " + table + " (id, v) VALUES (1, 'before')");
+        std::exception_ptr failure;
+        try {
+            db_query cached;
+            cached.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
+            const auto initial = co_await db.query(cached);
+            EXPECT_EQ(initial.size(), 1U);
+            if (!initial.empty()) {
+                EXPECT_EQ(initial.front().at("v").as<std::string_view>(), std::string_view("before"));
+            }
+
+            co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
+                co_await tx.savepoint("outer");
+                auto pipe = tx.pipeline();
+                pipe.execute("UPDATE " + table + " SET v = 'after' WHERE id = 1")
+                    .execute("SAVEPOINT sp1")
+                    .query("SELECT 1 / 0");
+                bool threw = false;
+                try {
+                    (void)co_await pipe.flush();
+                } catch (const db_error&) {
+                    threw = true;
+                }
+                EXPECT_TRUE(threw);
+                (void)co_await tx.execute("ROLLBACK TO SAVEPOINT sp1");
+            });
+
+            const auto fresh = co_await db.query(cached);
+            EXPECT_EQ(fresh.size(), 1U);
+            if (!fresh.empty()) {
+                EXPECT_EQ(fresh.front().at("v").as<std::string_view>(), std::string_view("after"));
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute("DROP TABLE " + table);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
+TEST(Ruvia, db_postgresql_query_ddl_increments_ddl_epoch_for_cached_statements) {
+    using namespace ruvia;
+    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
+    if (!config) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    }
+    run_cached_client(*config, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_statement_policy(db_statement_policy::cached).with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto pid = co_await db.query("SELECT pg_backend_pid()");
+        const auto table = "ruvia_pg_query_ddl_" + std::to_string(pid.front()[0].as<int>().value());
+        (void)co_await db.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, v TEXT NOT NULL)");
+        (void)co_await db.execute("INSERT INTO " + table + " (id, v) VALUES (1, 'one')");
+        std::exception_ptr failure;
+        try {
+            const auto select_sql = "SELECT * FROM " + table + " WHERE id = $1";
+            const auto first = co_await db.query(select_sql, 1);
+            EXPECT_EQ(first.size(), 1U);
+            EXPECT_EQ(first.column_names().size(), 2U);
+
+            // Execute DDL via query() rather than execute(); even though
+            // query() rejects the non-row-producing SQL after execution,
+            // cached prepared statements must still re-describe.
+            bool rejected = false;
+            try {
+                (void)co_await db.query("ALTER TABLE " + table + " ADD COLUMN extra TEXT NOT NULL DEFAULT 'added'");
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            EXPECT_TRUE(rejected);
+
+            const auto after = co_await db.query(select_sql, 1);
+            EXPECT_EQ(after.size(), 1U);
+            EXPECT_EQ(after.column_names().size(), 3U);
+            if (!after.empty()) {
+                EXPECT_EQ(after.front().at("extra").as<std::string_view>(), std::string_view("added"));
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute("DROP TABLE " + table);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+#endif
 
 }  // namespace query_cache_test

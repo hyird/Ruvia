@@ -20,6 +20,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#include "fnv1a.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/stop_token.h"
@@ -199,14 +200,7 @@ public:
 };
 
 [[nodiscard]] std::uint64_t fnv1a_mix(std::uint64_t hash, std::string_view text) noexcept {
-    constexpr std::uint64_t prime = 1099511628211ULL;
-    for (const char ch : text) {
-        hash ^= static_cast<std::uint8_t>(ch);
-        hash *= prime;
-    }
-    hash ^= 0xFFU;
-    hash *= prime;
-    return hash;
+    return detail::fnv1a_accumulate_byte(detail::fnv1a_accumulate(hash, text), 0xFFU);
 }
 
 template <typename value_type>
@@ -219,7 +213,7 @@ template <typename value_type>
     if (config.mode_ == client_tls_mode::disabled) {
         return 0;
     }
-    std::uint64_t hash = 14695981039346656037ULL;
+    std::uint64_t hash = detail::fnv1a_offset_basis;
     hash = fnv1a_mix_scalar(hash, config.mode_);
     hash = fnv1a_mix_scalar(hash, config.minimum_version_);
     hash = fnv1a_mix_scalar(hash, config.max_outgoing_records_);
@@ -259,6 +253,52 @@ template <typename value_type>
             return negotiated_http_alpn;
     }
     std::terminate();
+}
+
+void validate_client_tls_config(const client_tls_config& config) {
+    validate_tls_record_limit(config.max_outgoing_records_);
+    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::disabled) {
+        throw std::invalid_argument("invalid client TLS mode");
+    }
+    switch (config.minimum_version_) {
+        case tls_version::tls_1_2:
+        case tls_version::tls_1_3:
+            break;
+        default:
+            throw std::invalid_argument("invalid client TLS minimum version");
+    }
+    if (config.server_name_.has_value()) {
+        if (config.server_name_->find('\0') != std::string_view::npos) {
+            throw std::invalid_argument("client TLS configuration must not contain NUL bytes");
+        }
+        validate_client_origin_host(*config.server_name_, "TLS server name must not be empty", "TLS server name is invalid");
+    }
+    if (config.ca_file_.has_value() && !config.ca_pem_.empty()) {
+        throw std::invalid_argument("client TLS must not specify both CA file and CA PEM");
+    }
+    if (config.mode_ == client_tls_mode::disabled && (config.ca_file_.has_value() || !config.ca_pem_.empty() || config.identity_.has_value() || config.server_name_.has_value())) {
+        throw std::invalid_argument("disabled TLS must not have TLS credentials or a server name");
+    }
+    if (config.identity_.has_value()) {
+        const auto& identity = *config.identity_;
+        if (!identity.ocsp_response_.empty()) {
+            throw std::invalid_argument("client TLS identities must not carry an OCSP response");
+        }
+        const bool has_files = !identity.certificate_chain_file_.empty() || !identity.private_key_file_.empty();
+        const bool has_pem = !identity.certificate_chain_pem_.empty() || !identity.private_key_pem_.empty();
+        if (has_files && has_pem) {
+            throw std::invalid_argument("client TLS identity must not mix file and PEM sources");
+        }
+        if (!has_files && !has_pem) {
+            throw std::invalid_argument("client TLS identity must specify certificate chain and private key");
+        }
+        if (has_files && (identity.certificate_chain_file_.empty() || identity.private_key_file_.empty())) {
+            throw std::invalid_argument("client TLS file identity requires both certificate chain and private key");
+        }
+        if (has_pem && (identity.certificate_chain_pem_.empty() || identity.private_key_pem_.empty())) {
+            throw std::invalid_argument("client TLS PEM identity requires both certificate chain and private key");
+        }
+    }
 }
 
 client_tls_config_storage::client_tls_config_storage(const client_tls_config& source_value) :

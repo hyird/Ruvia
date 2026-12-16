@@ -639,10 +639,6 @@ task<result_type> run_mysql_statement(
     return db_error_kind::other;
 }
 
-int mariadb_refuse_sync_io_wait(my_socket, my_bool, int) noexcept {
-    return 0;
-}
-
 [[nodiscard]] std::exception_ptr mysql_pipelined_failure(MYSQL& connection, std::string_view operation, bool statement_only = false) {
     auto error = mysql_error(connection, operation, backend_error_code::command_failed);
     if (error.code() != backend_error_code::command_failed || (!statement_only && (mariadb_connection_failure(mysql_errno(&connection)) || mysql_more_results(&connection) != 0))) {
@@ -1192,17 +1188,29 @@ task<void> mariadb_driver::connect(pool_type& pool, std::size_t index, const ope
     slot.session_.statements_.connected(tracked);
 }
 
+}  // namespace ruvia::detail
+
+extern "C" {
+
+static int ruvia_mariadb_refuse_sync_io_wait(my_socket, my_bool, int) noexcept {
+    return 0;
+}
+
+}  // extern "C"
+
+namespace ruvia::detail {
+
 void mariadb_driver::close_connection(connection_type& connection) noexcept {
     if (const auto native = mysql_native_socket(connection); native != db_slot_socket::invalid_socket) {
         (void)set_db_socket_non_blocking(native);
-        (void)mysql_optionsv(&connection, MARIADB_OPT_IO_WAIT, reinterpret_cast<void*>(&mariadb_refuse_sync_io_wait));
+        (void)mysql_optionsv(&connection, MARIADB_OPT_IO_WAIT, reinterpret_cast<void*>(&ruvia_mariadb_refuse_sync_io_wait));
     }
     mysql_close(&connection);
 }
 
 bool mariadb_driver::reusable_connection(connection_type& connection) noexcept {
     unsigned int status = 0;
-    if (mysql_native_socket(connection) == db_slot_socket::invalid_socket || mysql_more_results(&connection) != 0 || mariadb_get_infov(&connection, MARIADB_CONNECTION_SERVER_STATUS, &status) != 0) {
+    if (mysql_native_socket(connection) == db_slot_socket::invalid_socket || connection.status != MYSQL_STATUS_READY || mysql_more_results(&connection) != 0 || mariadb_get_infov(&connection, MARIADB_CONNECTION_SERVER_STATUS, &status) != 0) {
         return false;
     }
     return (status & SERVER_STATUS_IN_TRANS) == 0 && (status & SERVER_STATUS_AUTOCOMMIT) != 0 && (status & SERVER_MORE_RESULTS_EXIST) == 0;
@@ -1210,7 +1218,7 @@ bool mariadb_driver::reusable_connection(connection_type& connection) noexcept {
 
 bool mariadb_driver::can_rollback_on_drop(connection_type& connection) noexcept {
     unsigned int status = 0;
-    return mysql_native_socket(connection) != db_slot_socket::invalid_socket && mariadb_get_infov(&connection, MARIADB_CONNECTION_SERVER_STATUS, &status) == 0 && (status & SERVER_STATUS_IN_TRANS) != 0 && (status & SERVER_MORE_RESULTS_EXIST) == 0;
+    return mysql_native_socket(connection) != db_slot_socket::invalid_socket && connection.status == MYSQL_STATUS_READY && mariadb_get_infov(&connection, MARIADB_CONNECTION_SERVER_STATUS, &status) == 0 && (status & SERVER_STATUS_IN_TRANS) != 0 && (status & SERVER_MORE_RESULTS_EXIST) == 0;
 }
 
 bool mariadb_driver::transaction_open(connection_type& connection) noexcept {
@@ -1464,20 +1472,25 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     if (params.empty()) {
         co_await run_mysql_text_statement(pool, index, sql, classification, deadline_value);
         auto& connection = *slot.connection_;
-        mysql_unbuffered_res_owner result(mysql_use_result(&connection));
-        if (result == nullptr) {
-            if (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0) {
-                throw mysql_error(connection, "mysql_use_result", backend_error_code::command_failed);
+        try {
+            mysql_unbuffered_res_owner result(mysql_use_result(&connection));
+            if (result == nullptr) {
+                if (mysql_field_count(&connection) != 0 || mysql_errno(&connection) != 0) {
+                    throw mysql_error(connection, "mysql_use_result", backend_error_code::command_failed);
+                }
+                db_stream_start empty;
+                empty.returns_rows_ = false;
+                co_return empty;
             }
-            db_stream_start empty;
-            empty.returns_rows_ = false;
-            co_return empty;
+            db_stream_start start;
+            populate_mysql_column_names(start.column_names_, mysql_fetch_fields(result.get()), mysql_num_fields(result.get()));
+            slot.session_.stream_ = {result.release(), nullptr, &statements};
+            start.result_ = &slot.session_.stream_;
+            co_return start;
+        } catch (...) {
+            pool.close_slot(index);
+            throw;
         }
-        db_stream_start start;
-        populate_mysql_column_names(start.column_names_, mysql_fetch_fields(result.get()), mysql_num_fields(result.get()));
-        slot.session_.stream_ = {result.release(), nullptr, &statements};
-        start.result_ = &slot.session_.stream_;
-        co_return start;
     }
 
     if (classification.names_session_tracking_) {
@@ -1552,19 +1565,29 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
         co_return empty;
     }
     auto& connection = *slot.connection_;
-    if (raw_stmt->fields == nullptr || mysql_field_count(&connection) != field_count) {
-        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream statement field metadata does not match the result",
-            db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+    try {
+        if (raw_stmt->fields == nullptr || mysql_field_count(&connection) != field_count) {
+            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream statement field metadata does not match the result",
+                db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+        }
+        db_stream_start start;
+        populate_mysql_column_names(start.column_names_, connection.fields, field_count);
+        auto* binds = bind_mariadb_stmt_results(statements, raw_stmt->fields, field_count);
+        if (mysql_stmt_bind_result(raw_stmt, binds) != 0) {
+            throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_bind_result");
+        }
+        slot.session_.stream_ = {nullptr, std::exchange(guard.stmt_, nullptr), &statements};
+        start.result_ = &slot.session_.stream_;
+        co_return start;
+    } catch (...) {
+        if (auto* stmt = std::exchange(guard.stmt_, nullptr)) {
+            stmt->mysql = nullptr;
+            (void)mysql_stmt_close(stmt);
+            statements.release_wide_column_buffers();
+        }
+        pool.close_slot(index);
+        throw;
     }
-    db_stream_start start;
-    populate_mysql_column_names(start.column_names_, connection.fields, field_count);
-    auto* binds = bind_mariadb_stmt_results(statements, raw_stmt->fields, field_count);
-    if (mysql_stmt_bind_result(raw_stmt, binds) != 0) {
-        throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_bind_result");
-    }
-    slot.session_.stream_ = {nullptr, std::exchange(guard.stmt_, nullptr), &statements};
-    start.result_ = &slot.session_.stream_;
-    co_return start;
 }
 
 task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {

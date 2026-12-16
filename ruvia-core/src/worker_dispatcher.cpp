@@ -319,6 +319,9 @@ void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
     // reconcile higher-level work, and must run unlocked before idle callbacks.
     const join_dependency reservation(*this);
     auto abandoned = std::move(nodes_[index].task_);
+    // Retire user payload unlocked while pending_count_ still blocks
+    // wait_for_reservations() and idle callbacks.
+    function_access::retire_task(abandoned);
     waiter_node_type* callbacks = nullptr;
     std::vector<node_type> retired_nodes;
     bool all_pending_released = false;
@@ -331,7 +334,6 @@ void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
         }
         callbacks = take_idle_callbacks_locked();
     }
-    function_access::retire_task(abandoned);
     notify_waiters(callbacks);
     if (all_pending_released) {
         pending_changed_.notify_all();
@@ -429,7 +431,7 @@ void worker_dispatcher::finish_callable_completion(bool on_context) noexcept {
         --callable_completions_;
         // A failed off-thread post can release the last reservation. Hand
         // terminal cleanup back to the runner, just like a successful post.
-        if (!on_context && retirement_requested_ && callable_completions_ == 0 && !completion_wakeup_scheduled_) {
+        if (!on_context && context_attached_.load(std::memory_order_relaxed) && retirement_requested_ && callable_completions_ == 0 && !completion_wakeup_scheduled_) {
             completion_wakeup_scheduled_ = true;
             ++defer_count_;
             wake_runner = true;
@@ -704,6 +706,7 @@ void worker_dispatcher::detach_context() noexcept {
         unfinished = completion_wakeup_scheduled_ || started_tasks_ != 0;
         accepting_ = false;
         context_attached_ = false;
+        retirement_requested_ = false;
         abandon_drain_ = true;
     }
     if (unfinished) {
@@ -1187,7 +1190,12 @@ void worker_dispatcher::drain_completions() {
             spliced_head = std::exchange(node->next_, nullptr);
             --remaining_completions;
             next_prefer_resume = true;
-            node->run_(node);
+            try {
+                node->run_(node);
+            } catch (...) {
+                failure = std::current_exception();
+                break;
+            }
         }
         if (local_defer_posted_) {
             break;
@@ -1371,27 +1379,6 @@ bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::
     return dispatcher_->register_shutdown(registration, std::move(owner), operations);
 }
 
-namespace {
-
-// Moving an inline callback can rebind worker or reschedule timer. Forward
-// the entry point's owned callback untouched until the slot is reserved.
-bool schedule_worker_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept>&& completion, detail::timer_kind kind) {
-    if (!completion) {
-        throw std::invalid_argument("worker timer completion must be callable");
-    }
-    auto* const dispatcher = detail::worker_dispatcher::of(worker);
-    if (dispatcher == nullptr) {
-        throw std::invalid_argument("worker timer requires a valid worker");
-    }
-    return dispatcher->schedule_timer(timer, deadline, std::move(completion), kind);
-}
-
-}  // namespace
-
-bool worker_timer_registration::schedule(const worker_ref& worker_value, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept> completion) & {
-    return schedule_worker_timer(*this, worker_value, deadline_value, std::move(completion), detail::timer_kind::regular);
-}
-
 bool detail::worker_dispatcher::acquire_retained_io() {
     if (!is_current()) {
         throw std::logic_error("retained I/O lease must be acquired on its bound worker");
@@ -1399,23 +1386,22 @@ bool detail::worker_dispatcher::acquire_retained_io() {
     if (timers_stopping()) {
         return false;
     }
-    ++retained_io_leases_;
+    retained_io_leases_.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
 
 void detail::worker_dispatcher::release_retained_io() noexcept {
-    if (retained_io_leases_ == 0) {
+    const auto previous = retained_io_leases_.fetch_sub(1, std::memory_order_acq_rel);
+    if (previous == 0) {
         std::terminate();
     }
     if (!is_current()) {
         if (attached()) {
             std::terminate();
         }
-        --retained_io_leases_;
         return;
     }
-    --retained_io_leases_;
-    if (!has_retained_io() && regular_timers_stopping_ && !timers_stopping()) {
+    if (previous == 1 && !keep_io_timers_ && regular_timers_stopping_ && !timers_stopping()) {
         stop_timers();
     }
 }
@@ -1447,16 +1433,6 @@ worker_ref detail::retained_io_token::worker() const noexcept {
     return detail::worker_dispatcher::make_ref(dispatcher_->shared_from_this());
 }
 
-bool detail::retained_io_token::schedule_timer(worker_timer_registration& timer, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) const {
-    if (!completion) {
-        throw std::invalid_argument("worker timer completion must be callable");
-    }
-    if (dispatcher_ == nullptr) {
-        return false;
-    }
-    return dispatcher_->schedule_timer(timer, deadline, std::move(completion), detail::timer_kind::io);
-}
-
 bool detail::retained_io_available(retained_io_token token) noexcept {
     return token.available();
 }
@@ -1472,14 +1448,6 @@ void detail::keep_io_timers_until_finalize(const worker_ref& worker) noexcept {
 bool detail::retained_io_available(const worker_ref& worker) noexcept {
     auto* const dispatcher = detail::worker_dispatcher::of(worker);
     return dispatcher != nullptr && dispatcher->retained_io_available();
-}
-
-bool detail::schedule_io_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {
-    return schedule_worker_timer(timer, worker, deadline, std::move(completion), detail::timer_kind::io);
-}
-
-bool detail::schedule_io_timer(worker_timer_registration& timer, retained_io_token retained_io, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {
-    return retained_io.schedule_timer(timer, deadline, std::move(completion));
 }
 
 }  // namespace ruvia

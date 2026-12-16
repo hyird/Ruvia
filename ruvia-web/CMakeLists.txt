@@ -8,6 +8,9 @@ set(ruvia_web_sources
     src/client_tls.cpp
     src/connection_scanner.cpp
     src/context.cpp
+    src/context_dispatch.cpp
+    src/context_request_body.cpp
+    src/context_request_lookups.cpp
     src/controller.cpp
     src/crypto.cpp
     src/dns_resolver.cpp
@@ -83,6 +86,28 @@ add_library(ruvia-web STATIC ${ruvia_web_sources})
 
 ruvia_configure_library(ruvia-web web)
 target_include_directories(ruvia-web PRIVATE "${PROJECT_SOURCE_DIR}/internal")
+
+# Keep pure non-I/O data/routing/model translation units isolated from the
+# Asio/OpenSSL precompiled header so they cannot silently depend on network
+# or cryptography headers.
+set_source_files_properties(
+    src/context_request_lookups.cpp
+    src/controller.cpp
+    src/env.cpp
+    src/http_error.cpp
+    src/json_codec.cpp
+    src/middleware.cpp
+    src/model.cpp
+    src/model_value.cpp
+    src/rate_limiting.cpp
+    src/response_coding_policy.cpp
+    src/route_plan.cpp
+    src/route_table.cpp
+    src/security_middleware.cpp
+    src/streaming.cpp
+    src/tls_client_hello.cpp
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+)
 
 target_link_libraries(ruvia-web
     PUBLIC

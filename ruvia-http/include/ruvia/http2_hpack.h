@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP2
+
 #include <concepts>
 #include <cstdint>
 #include <functional>
@@ -164,3 +166,5 @@ private:
 };
 
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP2

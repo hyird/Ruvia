@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP2
+
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -622,57 +624,6 @@ private:
     std::unique_ptr<detail::http2_connection_owner_endpoint> impl_;
 };
 
-// Collects HTTP/2 frame and HPACK header observations up to the end of the
-// client's first request header block and builds the standard Akamai HTTP/2
-// fingerprint string: "SETTINGS|WINDOW_UPDATE|PRIORITY|PSEUDO_HEADER_ORDER".
-class http2_fingerprint_collector final {
-public:
-    explicit http2_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
-
-    void observe_frame(const http2_frame_metadata& frame) noexcept;
-    void observe_header(const http2_header_metadata& header) noexcept;
-    void reset() noexcept;
-
-    static void on_frame(void* context, const http2_frame_metadata& frame) noexcept {
-        static_cast<http2_fingerprint_collector*>(context)->observe_frame(frame);
-    }
-    static void on_header(void* context, const http2_header_metadata& header) noexcept {
-        static_cast<http2_fingerprint_collector*>(context)->observe_header(header);
-    }
-
-    [[nodiscard]] constexpr bool complete() const noexcept {
-        return phase_ == phase::complete;
-    }
-    [[nodiscard]] constexpr bool failed() const noexcept {
-        return phase_ == phase::failed;
-    }
-    [[nodiscard]] std::string_view fingerprint() const& noexcept RUVIA_LIFETIMEBOUND {
-        return phase_ == phase::complete ? std::string_view(fingerprint_) : std::string_view{};
-    }
-    std::string_view fingerprint() const&& = delete;
-    [[nodiscard]] std::string take_fingerprint() && noexcept {
-        return phase_ == phase::complete ? std::exchange(fingerprint_, {}) : std::string{};
-    }
-
-private:
-    enum class phase : std::uint8_t {
-        collecting,
-        complete,
-        failed,
-    };
-
-    std::string settings_;
-    std::string priorities_;
-    std::string pseudo_headers_;
-    std::string fingerprint_;
-    std::size_t max_frames_{32};
-    std::size_t max_bytes_{16384};
-    std::size_t frames_seen_{0};
-    std::size_t bytes_seen_{0};
-    std::uint32_t window_update_{0};
-    http_stream_id first_request_stream_id_{0};
-    bool has_window_update_{false};
-    bool saw_regular_header_{false};
-    phase phase_{phase::collecting};
-};
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP2

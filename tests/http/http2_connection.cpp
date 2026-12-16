@@ -3295,17 +3295,11 @@ TEST(Ruvia, http2_escaped_received_data_credit_outlives_connection_and_codec_mem
     escaped_credit.reset();
 }
 
-TEST(Ruvia, http2_multiplex_progress_and_validated_trailers_fast_paths) {
+TEST(Ruvia, http2_stream_window_update_and_received_trailers_filtering) {
     ruvia::test::output_relay relay;
     auto client = ruvia::http2_connection::client({});
     auto server = ruvia::http2_connection::server({});
     relay.transfer(client, server);
-    // Initial client preface + SETTINGS marks connection-wide wake_all on server.
-    EXPECT_TRUE(ruvia::detail::http_multiplex_progress_access::wake_all(server));
-    ruvia::detail::http_multiplex_progress_access::clear(server);
-    EXPECT_FALSE(ruvia::detail::http_multiplex_progress_access::wake_all(server));
-    EXPECT_TRUE(ruvia::detail::http_multiplex_progress_access::dirty_streams(server).empty());
-
     relay.transfer(server, client);
     relay.transfer(client, server);
 
@@ -3322,18 +3316,20 @@ TEST(Ruvia, http2_multiplex_progress_and_validated_trailers_fast_paths) {
     relay.transfer(client, server);
     while (server.next_event().has_value()) {
     }
-    ruvia::detail::http_multiplex_progress_access::clear(server);
 
-    // Stream-specific WINDOW_UPDATE marks only that stream dirty.
+    const auto window_before = server.send_window_state(*stream_id);
+    ASSERT_TRUE(window_before.has_value());
+
+    // Stream-specific WINDOW_UPDATE increases only that stream's send window.
     std::string window_wire;
     append_frame(window_wire, ruvia::http2_frame_type::window_update, 0, *stream_id, u32_bytes(1024));
     ASSERT_EQ(server.feed(window_wire), ruvia::http2_feed_status::accepted);
-    EXPECT_FALSE(ruvia::detail::http_multiplex_progress_access::wake_all(server));
-    const auto dirty = ruvia::detail::http_multiplex_progress_access::dirty_streams(server);
-    ASSERT_EQ(dirty.size(), 1U);
-    EXPECT_EQ(dirty.front(), *stream_id);
+    const auto window_after = server.send_window_state(*stream_id);
+    ASSERT_TRUE(window_after.has_value());
+    EXPECT_EQ(window_after->connection_window_, window_before->connection_window_);
+    EXPECT_EQ(window_after->stream_window_, window_before->stream_window_ + 1024);
 
-    // Validated trailers fast path preserves retained fields and charged trailer budget.
+    // Received trailers retain permitted fields and discard prohibited fields.
     std::string trailer_block;
     ruvia::hpack_encoder::encode_header(trailer_block, "x-checksum", "abc123");
     ruvia::hpack_encoder::encode_header(trailer_block, "content-length", "0");
@@ -3345,13 +3341,56 @@ TEST(Ruvia, http2_multiplex_progress_and_validated_trailers_fast_paths) {
     while (auto event = server.next_event()) {
         if (auto* end = event->message_end()) {
             ruvia::http_request_trailers trailers;
-            const auto& budget = ruvia::detail::http_stream_event_access::trailer_budget(*end);
-            EXPECT_GT(budget.bytes(), ruvia::http_trailer_section_budget().bytes());
-            EXPECT_EQ(ruvia::detail::http_validated_trailers_access::adopt_validated(trailers, std::move(*end).take_trailers(), budget), ruvia::http_request_trailer_status::accepted);
+            EXPECT_EQ(trailers.append_received(std::move(*end).take_trailers()), ruvia::http_request_trailer_status::accepted);
             EXPECT_EQ(trailers.field("x-checksum"), std::optional<std::string_view>{"abc123"});
             EXPECT_FALSE(trailers.field("content-length").has_value());
             adopted = true;
         }
     }
     EXPECT_TRUE(adopted);
+}
+
+TEST(Ruvia, http2_rapid_reset_cannot_bank_unlimited_credits_from_completed_responses) {
+    ruvia::test::output_relay relay;
+    auto client = ruvia::http2_connection::client({});
+    auto server = ruvia::http2_connection::server({});
+    relay.transfer(client, server);
+    relay.transfer(server, client);
+    relay.transfer(client, server);
+
+    // Complete 10 normal exchanges first; debt stays clamped at 0 and must not
+    // accumulate banked reset credit beyond the burst ceiling (256).
+    for (int i = 0; i < 10; ++i) {
+        const auto id = client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/ok"});
+        ASSERT_TRUE(id.has_value());
+        relay.transfer(client, server);
+        while (server.next_event().has_value()) {
+        }
+        ruvia::http_response resp;
+        ASSERT_TRUE(server.submit_streaming_response_head(*id, std::move(resp)).has_value());
+        ASSERT_EQ(server.submit_data(*id, "ok", ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+        relay.transfer(server, client);
+        while (client.next_event().has_value()) {
+        }
+    }
+
+    // Now send max_unprocessed_stream_resets + 1 consecutive HEADERS + RST_STREAM
+    // bursts without letting any response complete; must trip ENHANCE_YOUR_CALM
+    // right at the ceiling rather than banking credit from the 10 earlier responses.
+    bool tripped = false;
+    for (std::uint32_t i = 0; i <= ruvia::max_unprocessed_stream_resets; ++i) {
+        const auto id = client.submit_request_head({.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/rst"});
+        ASSERT_TRUE(id.has_value());
+        ASSERT_EQ(client.submit_reset(*id, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+        const auto status = relay.feed(client, server);
+        while (server.next_event().has_value()) {
+        }
+        if (status != ruvia::http2_feed_status::accepted) {
+            EXPECT_EQ(i, ruvia::max_unprocessed_stream_resets);
+            EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::enhance_your_calm);
+            tripped = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(tripped);
 }

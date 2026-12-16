@@ -165,6 +165,8 @@ public:
     // Interrupts independent capabilities immediately. A successfully started
     // provider stays usable until its dependants are joined in stop().
     void close_now() noexcept;
+    // Synchronous teardown fallback when stop() cannot run on the owning worker.
+    void retire_immediately() noexcept;
     // Joins in reverse startup order, closing each provider before its own
     // join. Safe after a failed or skipped start().
     [[nodiscard]] task<void> stop();

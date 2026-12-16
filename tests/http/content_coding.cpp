@@ -1244,7 +1244,7 @@ TEST(Ruvia, response_coding_variants_publish_consistent_validators_and_vary) {
         {R"("Page,42")", R"(W/"Page,42")", "Accept-Language, Origin", "User-Agent", "Accept-Language, Origin, User-Agent, Accept-Encoding", false},
         {R"(W/"Page,42")", R"(W/"Page,42")", "Accept-Language", "aCcEpT-eNcOdInG, Origin", "Accept-Language, Accept-Encoding, Origin", false},
         {R"("Page,42")", R"(W/"Page,42")", "*", {}, "*", true},
-        {R"(W/"Page,42")", R"(W/"Page,42")", "Accept-Language", "Origin, *", "Accept-Language, Origin, *", true},
+        {R"(W/"Page,42")", R"(W/"Page,42")", "Accept-Language", "Origin, *", "*", true},
     };
     constexpr std::array identity_request{ruvia::http_header_view{"Accept-Encoding", "identity"}};
     constexpr std::array gzip_request{ruvia::http_header_view{"Accept-Encoding", "gzip"}};

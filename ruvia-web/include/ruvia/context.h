@@ -1,17 +1,13 @@
 #pragma once
 
 #include <charconv>
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <functional>
-#include <initializer_list>
 #include <memory>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -424,25 +420,6 @@ private:
     std::span<const http_header_view> items_{};
     bool case_insensitive_{false};
 };
-
-namespace detail {
-struct request_name_value_list_access final {
-    [[nodiscard]] static request_name_value_list make(std::vector<http_header_view> fields = {}) noexcept {
-        return request_name_value_list(std::move(fields));
-    }
-    [[nodiscard]] static request_name_value_list borrow_headers(std::span<const http_header_view> headers) noexcept {
-        return request_name_value_list(headers);
-    }
-
-    static void reserve(request_name_value_list& list, std::size_t count) {
-        list.reserve(count);
-    }
-
-    static void push_back(request_name_value_list& list, http_header_view value) {
-        list.push_back(value);
-    }
-};
-}  // namespace detail
 
 struct signed_cookie_lookup_options final {
     borrowed_text name_{};

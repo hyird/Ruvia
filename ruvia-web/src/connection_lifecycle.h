@@ -251,21 +251,23 @@ inline void append_listener_stats(http_server_stats& total, const http_server_st
 // hosts, or restarts. Exhaustion terminates rather than recycling a stale ID.
 class connection_id_sequence final {
 public:
-    connection_id_sequence() noexcept = default;
+    explicit connection_id_sequence(worker_id owner_worker_id = 0) noexcept :
+        prefix_(static_cast<std::uint64_t>(owner_worker_id) << 40U) {}
 
     connection_id_sequence(const connection_id_sequence&) = delete;
     connection_id_sequence& operator=(const connection_id_sequence&) = delete;
 
     [[nodiscard]] std::uint64_t next() noexcept {
-        const auto id = next_.fetch_add(1, std::memory_order_relaxed);
-        if (id == 0) {
+        const auto seq = ++local_seq_;
+        if ((seq >> 40U) != 0) {
             std::terminate();
         }
-        return id;
+        return prefix_ | seq;
     }
 
 private:
-    inline static std::atomic<std::uint64_t> next_{1};
+    std::uint64_t prefix_{0};
+    std::uint64_t local_seq_{0};
 };
 
 enum class accept_error_action : std::uint8_t { retry,

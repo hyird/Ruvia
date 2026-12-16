@@ -25,7 +25,9 @@
 #include "db_query_plan.h"
 #include "db_query_storage.h"
 #include "db_registry.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg.h"
+#endif
 #include "ruvia/db_query.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_abort.h"
@@ -36,9 +38,11 @@ namespace ruvia {
 
 namespace {
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 task<void> discard_rows_task(task<db_rows> rows_task) {
     (void)co_await std::move(rows_task);
 }
+#endif
 
 // One statement on the pool with the handle's options and the request's
 // cancellation linked. Owns its inputs: the link may start it later.
@@ -280,6 +284,7 @@ task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_ba
     co_return transaction;
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 pg_executor::pg_executor(db_executor executor) :
     executor_(std::move(executor)) {
     if (executor_.query_driver() != db_driver::postgresql) {
@@ -296,6 +301,7 @@ task<void> pg_executor::notify(std::string_view channel, std::string_view payloa
     auto effective = override_operation_options(executor_.options_, std::move(options));
     return executor_.registration_.attach(discard_rows_task(start_db_statement<false>(effective, executor_.request_stop_, executor_.client_, std::move(statement.sql_), std::move(statement.params_), executor_.statement_policy_, executor_.io_metrics_)));
 }
+#endif
 
 db_executor db_executor::bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
     registration_.require_active();

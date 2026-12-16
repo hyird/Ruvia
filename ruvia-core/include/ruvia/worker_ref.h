@@ -105,7 +105,7 @@ private:
 // executes or enqueue_completion() returns false.
 struct worker_completion_node {
     worker_completion_node* next_{nullptr};
-    void (*run_)(worker_completion_node*) noexcept {nullptr};
+    void (*run_)(worker_completion_node*){nullptr};
 };
 
 class worker_ref final {

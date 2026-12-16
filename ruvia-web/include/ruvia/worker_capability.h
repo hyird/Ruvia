@@ -228,48 +228,27 @@ struct worker_capability_extension final {
     erased_capability_ops ops_{};
 };
 
-// Upserts `replacement` into the definitions of the extension under
-// `extension.key_`, adding `extension` on first registration. A replaced
-// definition is destroyed after the host releases its configuration lock.
+// Upserts `replacement` into an immutable copy-on-write snapshot of the
+// definitions under `extension.key_`, adding `extension` on first registration.
+// All `definition_type` copies, allocations, and destructions occur outside
+// the host's configuration lock.
 template <typename definition_type, typename host_type>
 host_type& register_capability_definition(host_type& host, worker_capability_extension extension, definition_type replacement, const char* running_message) {
     host.require_stopped(running_message);
-    auto staged_definitions = std::make_shared<std::vector<definition_type>>();
-    staged_definitions->push_back(std::move(replacement));
-    std::optional<definition_type> retired;
+    const std::string_view replacement_alias(replacement.alias_);
     bool committed = false;
     while (!committed) {
+        std::shared_ptr<void> current_snapshot;
         std::size_t needed_extensions = 0;
-        std::size_t needed_definitions = 0;
         host.edit_capability_extension(
             [&](std::vector<worker_capability_extension>& extensions) {
-            const auto existing = std::ranges::find(extensions, extension.key_, &worker_capability_extension::key_);
-            if (existing == extensions.end()) {
-                if (extensions.size() < extensions.capacity()) {
-                    extension.app_config_ = std::move(staged_definitions);
-                    extensions.push_back(std::move(extension));
-                    committed = true;
-                    return;
-                }
+            if (const auto existing = std::ranges::find(extensions, extension.key_, &worker_capability_extension::key_); existing != extensions.end()) {
+                current_snapshot = existing->app_config_;
+            } else if (extensions.size() == extensions.capacity()) {
                 needed_extensions = (std::max)(extensions.capacity() * 2U, std::size_t{4});
-                return;
             }
-            auto& definitions = *static_cast<std::vector<definition_type>*>(existing->app_config_.get());
-            const std::string_view alias = (*staged_definitions)[0].alias_;
-            const bool replaces_existing = std::ranges::any_of(definitions, [alias](const definition_type& current) noexcept {
-                return std::string_view(current.alias_) == alias;
-            });
-            if (replaces_existing || definitions.size() < definitions.capacity()) {
-                upsert_named_capability_definition(definitions, std::move((*staged_definitions)[0]), retired);
-                committed = true;
-                return;
-            }
-            needed_definitions = (std::max)(definitions.capacity() * 2U, std::size_t{4});
         },
             running_message);
-        if (committed) {
-            return host;
-        }
         if (needed_extensions != 0) {
             std::vector<worker_capability_extension> grown_extensions;
             grown_extensions.reserve(needed_extensions);
@@ -285,45 +264,99 @@ host_type& register_capability_definition(host_type& host, worker_capability_ext
                 }
             },
                 running_message);
+            continue;
         }
-        if (needed_definitions != 0) {
-            std::vector<definition_type> grown_definitions;
-            grown_definitions.reserve(needed_definitions);
-            std::vector<definition_type> retired_definitions;
-            host.edit_capability_extension(
-                [&](std::vector<worker_capability_extension>& extensions) {
-                const auto existing = std::ranges::find(extensions, extension.key_, &worker_capability_extension::key_);
-                if (existing != extensions.end()) {
-                    auto& definitions = *static_cast<std::vector<definition_type>*>(existing->app_config_.get());
-                    if (definitions.capacity() < grown_definitions.capacity()) {
-                        for (auto& current : definitions) {
-                            grown_definitions.push_back(std::move(current));
-                        }
-                        retired_definitions.swap(definitions);
-                        definitions.swap(grown_definitions);
-                    }
+        auto next_definitions = std::make_shared<std::vector<definition_type>>();
+        if (current_snapshot != nullptr) {
+            const auto& current = *static_cast<const std::vector<definition_type>*>(current_snapshot.get());
+            next_definitions->reserve(current.size() + 1U);
+            bool replaced = false;
+            for (const auto& item : current) {
+                if (!replaced && std::string_view(item.alias_) == replacement_alias) {
+                    next_definitions->emplace_back(replacement);
+                    replaced = true;
+                } else {
+                    next_definitions->emplace_back(item);
                 }
-            },
-                running_message);
+            }
+            if (!replaced) {
+                next_definitions->emplace_back(replacement);
+            }
+        } else {
+            next_definitions->reserve(1U);
+            next_definitions->emplace_back(replacement);
         }
+        std::shared_ptr<void> retired_snapshot;
+        host.edit_capability_extension(
+            [&](std::vector<worker_capability_extension>& extensions) {
+            const auto existing = std::ranges::find(extensions, extension.key_, &worker_capability_extension::key_);
+            if (existing == extensions.end()) {
+                if (current_snapshot != nullptr || extensions.size() == extensions.capacity()) {
+                    return;
+                }
+                extension.app_config_ = std::move(next_definitions);
+                extensions.push_back(std::move(extension));
+                committed = true;
+                return;
+            }
+            if (existing->app_config_ != current_snapshot) {
+                return;
+            }
+            retired_snapshot = std::exchange(existing->app_config_, std::move(next_definitions));
+            committed = true;
+        },
+            running_message);
     }
     return host;
 }
 
-// Removes the extension under `key`; its definitions are destroyed after the
-// host releases its configuration lock.
+// Removes the extension under `key`; its definitions and retired vector storage
+// are destroyed after the host releases its configuration lock.
 template <typename host_type>
 host_type& clear_capability_extension(host_type& host, const void* key, const char* running_message) {
-    std::shared_ptr<void> retired;
-    return host.edit_capability_extension(
-        [&](std::vector<worker_capability_extension>& extensions) {
-        const auto existing = std::ranges::find(extensions, key, &worker_capability_extension::key_);
-        if (existing != extensions.end()) {
-            retired = std::move(existing->app_config_);
-            extensions.erase(existing);
+    for (;;) {
+        std::size_t current_size = 0;
+        bool found = false;
+        host.edit_capability_extension(
+            [&](std::vector<worker_capability_extension>& extensions) {
+            const auto existing = std::ranges::find(extensions, key, &worker_capability_extension::key_);
+            if (existing != extensions.end()) {
+                found = true;
+                current_size = extensions.size();
+            }
+        },
+            running_message);
+        if (!found) {
+            return host;
         }
-    },
-        running_message);
+        std::vector<worker_capability_extension> replacement;
+        replacement.reserve(current_size);
+        std::vector<worker_capability_extension> retired;
+        bool committed = false;
+        host.edit_capability_extension(
+            [&](std::vector<worker_capability_extension>& extensions) {
+            const auto existing = std::ranges::find(extensions, key, &worker_capability_extension::key_);
+            if (existing == extensions.end()) {
+                committed = true;
+                return;
+            }
+            if (extensions.size() - 1U > replacement.capacity()) {
+                return;
+            }
+            for (auto& current : extensions) {
+                if (current.key_ != key) {
+                    replacement.push_back(std::move(current));
+                }
+            }
+            retired.swap(extensions);
+            extensions.swap(replacement);
+            committed = true;
+        },
+            running_message);
+        if (committed) {
+            return host;
+        }
+    }
 }
 
 }  // namespace ruvia

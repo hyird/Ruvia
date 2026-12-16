@@ -80,6 +80,7 @@ public:
     // registration; route model validators must be declared on their route.
     template <middleware middleware_type, typename... args_types>
     host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND {
+        require_editable();
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>({}, std::forward<args_types>(args)...));
     }
     template <middleware middleware_type, typename... args_types>
@@ -90,6 +91,7 @@ public:
     template <int = 0, typename modifier_type>
         requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
     host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
+        require_editable();
         return add_middleware(detail::make_owned_value_middleware_descriptor({}, std::forward<modifier_type>(modifier)));
     }
     template <int = 0, typename modifier_type>
@@ -107,6 +109,7 @@ public:
     // std::invalid_argument: use<T>() is the only host-wide spelling.
     template <detail::scoped_middleware middleware_type, typename... args_types>
     host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND {
+        require_editable();
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<args_types>(args)...));
     }
     template <detail::scoped_middleware middleware_type, typename... args_types>
@@ -115,6 +118,7 @@ public:
     template <int = 0, typename modifier_type>
         requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
     host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND {
+        require_editable();
         return add_middleware(detail::make_owned_value_middleware_descriptor(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<modifier_type>(modifier)));
     }
     template <int = 0, typename modifier_type>
@@ -124,6 +128,7 @@ public:
     // startup, possibly concurrently. Only the resulting state is worker-local.
     template <typename state_type, typename factory_type>
     host_type& use_worker_state(factory_type&& factory) & RUVIA_LIFETIMEBOUND {
+        require_editable();
         return add_worker_state(detail::worker_state_definition::make<state_type>(std::forward<factory_type>(factory)));
     }
     template <typename state_type, typename factory_type>
@@ -131,6 +136,7 @@ public:
 
     template <typename state_type>
     host_type& use_worker_state() & RUVIA_LIFETIMEBOUND {
+        require_editable();
         return add_worker_state(detail::worker_state_definition::make<state_type>());
     }
     template <typename state_type>
@@ -177,6 +183,7 @@ private:
 
     dispatch_configuration() = default;
 
+    void require_editable();
     host_type& add_middleware(detail::owned_middleware_descriptor descriptor);
     host_type& add_worker_state(detail::worker_state_definition definition);
     // Runs `change` under the host's lifecycle guard: the host's
@@ -679,7 +686,7 @@ private:                                                                        
 #define RUVIA_DETAIL_BIND_WS_ROUTE(handler, ...) ruvia_controller_access_type::template bind_websocket<&ruvia_controller_type::handler>(ruvia_self_, ruvia_models() + ::ruvia::detail::route_models<__VA_ARGS__>())
 #define RUVIA_DETAIL_BIND_TUNNEL_ROUTE(handler, ...) ruvia_controller_access_type::template bind_tunnel<&ruvia_controller_type::handler>(ruvia_self_, ruvia_models() + ::ruvia::detail::route_models<__VA_ARGS__>())
 
-#define RUVIA_DETAIL_ADD_METHOD_ROUTE(method, path, handler, ...) ruvia_controller_access_type::add_route(*ruvia_scope_, method, {}, path, RUVIA_DETAIL_BIND_ROUTE(handler, __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>())
+#define RUVIA_DETAIL_ADD_METHOD_ROUTE(method, path, handler, ...) ruvia_controller_access_type::add_route(*ruvia_scope_, method, {}, path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>())
 
 // Route paths and request paths compare in one canonical form
 // (ruvia::uri_paths_equivalent): segments split on literal '/', each compared
@@ -761,29 +768,29 @@ private:                                                                        
 // and must NOT be one of the classified methods -- those keep the enum as their
 // identity and their own macros. The path must be static; only the classified
 // methods have dynamic-segment routes.
-#define RUVIA_METHOD(method_token, path, handler, ...) ruvia_controller_access_type::add_route(*ruvia_scope_, ::ruvia::http_known_method::unknown, method_token, path, RUVIA_DETAIL_BIND_ROUTE(handler, __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>())
+#define RUVIA_METHOD(method_token, path, handler, ...) ruvia_controller_access_type::add_route(*ruvia_scope_, ::ruvia::http_known_method::unknown, method_token, path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>())
 
 // Hono app.all: registers the handler for GET/POST/PUT/PATCH/DELETE/OPTIONS.
-#define RUVIA_ALL(path, handler, ...)                                                                                                                                                                                                \
-    {                                                                                                                                                                                                                                \
-        auto&& ruvia_route_path = (path);                                                                                                                                                                                            \
-        for (const auto ruvia_route_method : ::ruvia::detail::ruvia_all_route_methods) {                                                                                                                                             \
-            ruvia_controller_access_type::add_route(*ruvia_scope_, ruvia_route_method, {}, ruvia_route_path, RUVIA_DETAIL_BIND_ROUTE(handler, __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>()); \
-        }                                                                                                                                                                                                                            \
+#define RUVIA_ALL(path, handler, ...)                                                                                                                                                                                                              \
+    {                                                                                                                                                                                                                                              \
+        auto&& ruvia_route_path = (path);                                                                                                                                                                                                          \
+        for (const auto ruvia_route_method : ::ruvia::detail::ruvia_all_route_methods) {                                                                                                                                                           \
+            ruvia_controller_access_type::add_route(*ruvia_scope_, ruvia_route_method, {}, ruvia_route_path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>()); \
+        }                                                                                                                                                                                                                                          \
     }
 
 // Hono app.on: registers the handler for an explicit method x path list, e.g.
 // RUVIA_ON((ruvia::http_known_method::put, ruvia::http_known_method::delete_),
 //     ("/items/:id", "/legacy/:id"), handler).
-#define RUVIA_ON(methods, paths, handler, ...)                                                                                                                                                                                           \
-    {                                                                                                                                                                                                                                    \
-        auto ruvia_route_methods = ::ruvia::detail::ruvia_method_list methods;                                                                                                                                                           \
-        auto ruvia_route_paths = ::ruvia::detail::ruvia_path_list paths;                                                                                                                                                                 \
-        for (const auto ruvia_route_method : ruvia_route_methods) {                                                                                                                                                                      \
-            for (const auto ruvia_route_path : ruvia_route_paths) {                                                                                                                                                                      \
-                ruvia_controller_access_type::add_route(*ruvia_scope_, ruvia_route_method, {}, ruvia_route_path, RUVIA_DETAIL_BIND_ROUTE(handler, __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>()); \
-            }                                                                                                                                                                                                                            \
-        }                                                                                                                                                                                                                                \
+#define RUVIA_ON(methods, paths, handler, ...)                                                                                                                                                                                                         \
+    {                                                                                                                                                                                                                                                  \
+        auto ruvia_route_methods = ::ruvia::detail::ruvia_method_list methods;                                                                                                                                                                         \
+        auto ruvia_route_paths = ::ruvia::detail::ruvia_path_list paths;                                                                                                                                                                               \
+        for (const auto ruvia_route_method : ruvia_route_methods) {                                                                                                                                                                                    \
+            for (const auto ruvia_route_path : ruvia_route_paths) {                                                                                                                                                                                    \
+                ruvia_controller_access_type::add_route(*ruvia_scope_, ruvia_route_method, {}, ruvia_route_path, RUVIA_DETAIL_BIND_ROUTE(handler __VA_OPT__(, ) __VA_ARGS__), ruvia_controller_access_type::template make_middlewares<__VA_ARGS__>()); \
+            }                                                                                                                                                                                                                                          \
+        }                                                                                                                                                                                                                                              \
     }
 #define RUVIA_GROUP_BEGIN(prefix, ...) \
     ruvia_controller_access_type::template with_route_group<__VA_ARGS__>(ruvia_self_, *ruvia_scope_, prefix, [](ruvia_controller_type* ruvia_group_self, const ::ruvia::detail::controller_route_builder& ruvia_next_scope) { \

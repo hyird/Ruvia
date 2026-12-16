@@ -2,24 +2,19 @@
 
 #include <chrono>
 #include <concepts>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/one_shot.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -60,153 +55,34 @@ void report_root_task_failure(const std::weak_ptr<event_loop_state>& loop, std::
 
 class root_task_completion final {
 public:
-    root_task_completion(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept :
-        worker_(std::move(worker_value)),
-        loop_(std::move(loop_value)) {}
+    root_task_completion(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value);
+    ~root_task_completion();
 
     root_task_completion(const root_task_completion&) = delete;
     root_task_completion& operator=(const root_task_completion&) = delete;
 
-    [[nodiscard]] const worker_ref& worker() const noexcept {
-        return worker_;
-    }
-
-    [[nodiscard]] bool valid() const noexcept {
-        const std::lock_guard lock(mutex_);
-        return owner_alive_;
-    }
-
-    [[nodiscard]] bool ready() const noexcept {
-        const std::lock_guard lock(mutex_);
-        return complete_;
-    }
-
-    [[nodiscard]] bool valid_and_ready() const noexcept {
-        const std::lock_guard lock(mutex_);
-        return owner_alive_ && complete_;
-    }
-
-    void wait() const {
-        require_foreign_thread();
-        std::unique_lock lock(mutex_);
-        completed_.wait(lock, [this] {
-            return complete_;
-        });
-    }
-
-    [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) const {
-        require_foreign_thread();
-        std::unique_lock lock(mutex_);
-        return completed_.wait_until(lock, deadline, [this] {
-            return complete_;
-        });
-    }
-
-    void abandon() noexcept {
-        std::exception_ptr unobserved;
-        one_shot_sender<void> dropped_waiter;
-        {
-            const std::lock_guard lock(mutex_);
-            if (!owner_alive_) {
-                return;
-            }
-            owner_alive_ = false;
-            dropped_waiter = std::exchange(async_waiter_, {});
-            if (complete_ && report_failure_) {
-                unobserved = failure_;
-            }
-        }
-        report(std::move(unobserved));
-    }
-
-    [[nodiscard]] bool attach_async_waiter(one_shot_sender<void> waiter) noexcept {
-        const std::lock_guard lock(mutex_);
-        if (complete_ || !owner_alive_) {
-            return false;
-        }
-        async_waiter_ = std::move(waiter);
-        return true;
-    }
-
-    void stage_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
-        const std::lock_guard lock(mutex_);
-        if (complete_) {
-            std::terminate();
-        }
-        failure_ = std::move(failure);
-        report_failure_ = report_failure;
-    }
+    [[nodiscard]] const worker_ref& worker() const noexcept;
+    [[nodiscard]] bool valid() const noexcept;
+    [[nodiscard]] bool ready() const noexcept;
+    [[nodiscard]] bool valid_and_ready() const noexcept;
+    void wait() const;
+    [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) const;
+    void abandon() noexcept;
+    void stage_failure(std::exception_ptr failure, bool report_failure = true) noexcept;
 
     // Publish only after the delivery owner has destroyed all intermediate
     // result objects and reclaimed their moved-from storage.
     // Returns whether the root owner was still present at publication.
-    [[nodiscard]] bool publish_completion() noexcept {
-        std::exception_ptr unobserved;
-        bool owner_alive;
-        one_shot_sender<void> waiter;
-        {
-            const std::lock_guard lock(mutex_);
-            if (complete_) {
-                std::terminate();
-            }
-            complete_ = true;
-            owner_alive = owner_alive_;
-            waiter = std::exchange(async_waiter_, {});
-            if (!owner_alive && report_failure_) {
-                unobserved = failure_;
-            }
-        }
-        completed_.notify_all();
-        if (waiter.valid()) {
-            (void)waiter.send();
-        }
-        report(std::move(unobserved));
-        return owner_alive;
-    }
+    [[nodiscard]] bool publish_completion() noexcept;
 
-    void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
-        stage_failure(std::move(failure), report_failure);
-        (void)publish_completion();
-    }
+    void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept;
+    [[nodiscard]] std::exception_ptr take_failure();
 
-    [[nodiscard]] std::exception_ptr take_failure() {
-        std::unique_lock lock(mutex_);
-        if (!complete_) {
-            require_foreign_thread();
-            completed_.wait(lock, [this] {
-                return complete_;
-            });
-        }
-        if (!owner_alive_) {
-            throw std::logic_error("root task result was already consumed");
-        }
-        owner_alive_ = false;
-        return failure_;
-    }
+    [[nodiscard]] static task<void> await_completion(std::shared_ptr<root_task_completion> self, worker_ref caller, operation_options options);
 
 private:
-    void require_foreign_thread() const {
-        if (worker_.is_current() || worker_ref::current().valid()) {
-            throw std::logic_error("cannot wait for a root task on a worker thread");
-        }
-    }
-
-    void report(std::exception_ptr failure) const noexcept {
-        if (!failure) {
-            return;
-        }
-        report_root_task_failure(loop_, std::move(failure));
-    }
-
-    worker_ref worker_;
-    std::weak_ptr<event_loop_state> loop_;
-    mutable std::mutex mutex_;
-    mutable std::condition_variable completed_;
-    std::exception_ptr failure_;
-    one_shot_sender<void> async_waiter_;
-    bool complete_{false};
-    bool owner_alive_{true};
-    bool report_failure_{true};
+    struct impl;
+    std::unique_ptr<impl> impl_;
 };
 
 struct root_task_void_result final {};
@@ -214,7 +90,7 @@ struct root_task_void_result final {};
 template <typename t_type>
 class root_result_state {
 public:
-    root_result_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) noexcept :
+    root_result_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) :
         completion_(std::move(worker_value), std::move(loop_value)) {}
 
     root_result_state(const root_result_state&) = delete;
@@ -286,10 +162,10 @@ private:
 template <typename t_type>
 class root_task_state final : public root_result_state<t_type>, private worker_completion_node {
 public:
-    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) noexcept :
+    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value = {}) :
         root_result_state<t_type>(std::move(worker_value), std::move(loop_value)) {}
 
-    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value, task<t_type>&& task_value, root_task_retirement&& lease_value) noexcept :
+    root_task_state(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value, task<t_type>&& task_value, root_task_retirement&& lease_value) :
         root_result_state<t_type>(std::move(worker_value), std::move(loop_value)),
         retirement_lease_(std::move(lease_value)),
         task_(std::move(task_value)) {}
@@ -480,19 +356,8 @@ private:
             throw std::logic_error("root task has no state");
         }
         if (!owner.ready()) {
-            auto [done_completion, done_receiver] = make_one_shot<void>(caller);
-            if (owner.state_->completion().attach_async_waiter(std::move(done_completion))) {
-                const auto waited = co_await done_receiver.wait(std::move(options));
-                if (!waited.has_value()) {
-                    if (waited.status() == wait_status::timed_out) {
-                        throw std::runtime_error("root task await timed out");
-                    }
-                    if (waited.status() == wait_status::cancelled) {
-                        throw std::runtime_error("root task await was cancelled");
-                    }
-                    throw std::runtime_error("caller worker is stopping while awaiting root task");
-                }
-            }
+            std::shared_ptr<detail::root_task_completion> completion_owner(owner.state_, &owner.state_->completion());
+            co_await detail::root_task_completion::await_completion(std::move(completion_owner), caller, std::move(options));
         }
         if constexpr (std::is_void_v<t_type>) {
             std::move(owner).take_value();

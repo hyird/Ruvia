@@ -178,51 +178,7 @@ struct tls_identity_files final {
 }
 
 // File paths are validated when the storage is built, before any file is read.
-inline void validate_client_tls_config(const client_tls_config& config) {
-    validate_tls_record_limit(config.max_outgoing_records_);
-    if (config.mode_ != client_tls_mode::verify_identity && config.mode_ != client_tls_mode::disabled) {
-        throw std::invalid_argument("invalid client TLS mode");
-    }
-    switch (config.minimum_version_) {
-        case tls_version::tls_1_2:
-        case tls_version::tls_1_3:
-            break;
-        default:
-            throw std::invalid_argument("invalid client TLS minimum version");
-    }
-    if (config.server_name_.has_value()) {
-        if (config.server_name_->find('\0') != std::string_view::npos) {
-            throw std::invalid_argument("client TLS configuration must not contain NUL bytes");
-        }
-        validate_client_origin_host(*config.server_name_, "TLS server name must not be empty", "TLS server name is invalid");
-    }
-    if (config.ca_file_.has_value() && !config.ca_pem_.empty()) {
-        throw std::invalid_argument("client TLS must not specify both CA file and CA PEM");
-    }
-    if (config.mode_ == client_tls_mode::disabled && (config.ca_file_.has_value() || !config.ca_pem_.empty() || config.identity_.has_value() || config.server_name_.has_value())) {
-        throw std::invalid_argument("disabled TLS must not have TLS credentials or a server name");
-    }
-    if (config.identity_.has_value()) {
-        const auto& identity = *config.identity_;
-        if (!identity.ocsp_response_.empty()) {
-            throw std::invalid_argument("client TLS identities must not carry an OCSP response");
-        }
-        const bool has_files = !identity.certificate_chain_file_.empty() || !identity.private_key_file_.empty();
-        const bool has_pem = !identity.certificate_chain_pem_.empty() || !identity.private_key_pem_.empty();
-        if (has_files && has_pem) {
-            throw std::invalid_argument("client TLS identity must not mix file and PEM sources");
-        }
-        if (!has_files && !has_pem) {
-            throw std::invalid_argument("client TLS identity must specify certificate chain and private key");
-        }
-        if (has_files && (identity.certificate_chain_file_.empty() || identity.private_key_file_.empty())) {
-            throw std::invalid_argument("client TLS file identity requires both certificate chain and private key");
-        }
-        if (has_pem && (identity.certificate_chain_pem_.empty() || identity.private_key_pem_.empty())) {
-            throw std::invalid_argument("client TLS PEM identity requires both certificate chain and private key");
-        }
-    }
-}
+void validate_client_tls_config(const client_tls_config& config);
 
 namespace detail {
 struct client_tls_material;

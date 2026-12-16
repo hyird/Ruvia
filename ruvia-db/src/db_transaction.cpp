@@ -20,7 +20,9 @@
 #include "db_query_storage.h"
 #include "db_sql_dialect.h"
 #include "ruvia/db_executor.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg.h"
+#endif
 #include "ruvia/db_query.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
@@ -136,7 +138,13 @@ template <typename savepoint_scope_type, typename guard_type>
         const auto span = heap_tokens.empty() ? std::span<const stop_token>(inline_tokens.data(), count) : std::span<const stop_token>(heap_tokens);
         return transaction_linked_options(std::move(merged.timeout_), span);
     } catch (...) {
+        auto* cache = operation.lease().cache_;
+        auto committed = std::move(operation.lease().committed_writes_);
         operation.lease().abort();
+        operation.finish_failed();
+        if (cache != nullptr && !committed.empty()) {
+            cache->schedule_invalidate_writes(std::move(committed));
+        }
         throw;
     }
 }
@@ -646,6 +654,7 @@ void db_transaction::require_postgresql_transaction(std::string_view feature) co
     }
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 pg_transaction::pg_transaction(db_transaction& transaction) :
     transaction_(&transaction),
     options_(),
@@ -768,6 +777,7 @@ task<void> pg_transaction::close_cursor(std::string_view name, operation_options
     transaction_->require_postgresql_transaction("close_cursor");
     return transaction_->run_identifier_command("CLOSE ", name, override_operation_options(options_, std::move(options)));
 }
+#endif
 
 void db_transaction::reset() noexcept {
     if (state_ != nullptr) {

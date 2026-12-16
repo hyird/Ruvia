@@ -136,7 +136,8 @@ worker_connections::worker_connections(asio::io_context& io, const worker_ref& w
     tasks_(tasks),
     failure_(failure),
     worker_index_(worker_index),
-    scanner_(worker_value, make_connection_scanner_options(options))
+    scanner_(worker_value, make_connection_scanner_options(options)),
+    connection_ids_(worker_value.id())
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_services_{.io_ = io, .worker_ = worker_value, .routes_ = routes_value, .capabilities_ = capabilities, .options_ = options, .scanner_ = scanner_, .connection_count_ = connection_count_, .connection_ids_ = connection_ids_, .registry_ = registry_, .stop_token_ = stop_token_value, .state_ = state_value, .refused_ = refused_, .placement_ = http3_placement}

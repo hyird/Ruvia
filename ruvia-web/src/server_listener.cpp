@@ -716,21 +716,52 @@ std::vector<detail::http_server_listener_definition> detail::load_server_listene
     return listeners;
 }
 
-void detail::owned_listen_configs::acquire(listen_config_source source, listener_socket_lookup owns_socket) {
+std::size_t detail::owned_listen_configs::count_inherited_sockets(listen_config_source source) noexcept {
+    const auto* const movable = std::get_if<std::reference_wrapper<listen_config>>(&source);
+    const auto configs = movable != nullptr ? std::span<const listen_config>(&movable->get(), 1) : std::get<std::span<const listen_config>>(source);
+    std::size_t count = 0;
+    visit_inherited_sockets(configs, [&count](native_socket) noexcept {
+        ++count;
+    });
+    return count;
+}
+
+bool detail::owned_listen_configs::scan_inherited_sockets(listen_config_source source, listener_socket_lookup owns_socket, std::vector<native_socket>& unowned) noexcept {
+    const auto* const movable = std::get_if<std::reference_wrapper<listen_config>>(&source);
+    const auto configs = movable != nullptr ? std::span<const listen_config>(&movable->get(), 1) : std::get<std::span<const listen_config>>(source);
+    bool repeated = false;
+    visit_inherited_sockets(configs, [&](native_socket socket) noexcept {
+        if (owns_socket && owns_socket(socket)) {
+            repeated = true;
+        } else {
+            unowned.push_back(socket);
+        }
+    });
+    return repeated;
+}
+
+void detail::owned_listen_configs::discard_rejected_source(listen_config_source source, std::span<const native_socket> unowned) noexcept {
+    const auto* const movable = std::get_if<std::reference_wrapper<listen_config>>(&source);
+    const tls_secret_span_cleanser input_secrets(movable != nullptr ? std::span<listen_config>(&movable->get(), 1) : std::span<listen_config>{});
+    for (std::size_t index = 0; index < unowned.size(); ++index) {
+        const auto socket = unowned[index];
+        bool duplicate = false;
+        for (std::size_t earlier = 0; earlier < index; ++earlier) {
+            if (unowned[earlier] == socket) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            detail::close_native_socket(socket);
+        }
+    }
+}
+
+void detail::owned_listen_configs::acquire_unowned(listen_config_source source) {
     const auto* const movable = std::get_if<std::reference_wrapper<listen_config>>(&source);
     const auto configs = movable != nullptr ? std::span<const listen_config>(&movable->get(), 1) : std::get<std::span<const listen_config>>(source);
     const tls_secret_span_cleanser input_secrets(movable != nullptr ? std::span<listen_config>(&movable->get(), 1) : std::span<listen_config>{});
-
-    // Check custody before even copying, normalizing or validating configs.
-    // On collision all old owners must survive, not just the first match.
-    bool repeated = false;
-    visit_inherited_sockets(configs, [&](native_socket socket) {
-        repeated = repeated || owns_socket(socket);
-    });
-    if (repeated) {
-        close_unowned_inherited_sockets(configs, owns_socket);
-        throw std::invalid_argument("a listener socket was handed over twice");
-    }
     try {
         configs_.reserve(configs.size());
         if (movable != nullptr) {
@@ -747,6 +778,36 @@ void detail::owned_listen_configs::acquire(listen_config_source source, listener
     inherited_owned_ = true;
     own_addresses();
     validate_owned_inherited_sockets(configs_);
+}
+
+bool detail::owned_listen_configs::has_matching_socket(listener_socket_lookup owns_socket) const noexcept {
+    if (!inherited_owned_ || !owns_socket) {
+        return false;
+    }
+    bool repeated = false;
+    visit_inherited_sockets(configs_, [&](native_socket socket) noexcept {
+        repeated = repeated || owns_socket(socket);
+    });
+    return repeated;
+}
+
+void detail::owned_listen_configs::disown_matching_sockets(listener_socket_lookup owns_socket) noexcept {
+    if (!inherited_owned_ || !owns_socket) {
+        return;
+    }
+    for (auto& config : configs_) {
+        if (!config.inherited_sockets_.has_value()) {
+            continue;
+        }
+        auto& sockets = *config.inherited_sockets_;
+        for (auto* service : {&sockets.http_, &sockets.https_, &sockets.http3_}) {
+            for (auto& socket : *service) {
+                if (owns_socket(socket)) {
+                    socket = invalid_native_socket;
+                }
+            }
+        }
+    }
 }
 
 bool detail::owned_listen_configs::owns_socket(native_socket socket) const noexcept {
@@ -838,37 +899,90 @@ void normalize_application_listen_configs(detail::owned_listen_configs& owned) {
 }
 
 application& stage_application_listeners(application& app_value, detail::app_state& state, detail::listen_config_source source, detail::listener_stage operation) {
-    detail::owned_listen_configs candidate;
-    std::unique_ptr<detail::owned_listen_configs> prepared;
-    std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_staged;
-    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_loaded;
+    std::vector<native_socket> unowned_sockets;
+    unowned_sockets.reserve(detail::owned_listen_configs::count_inherited_sockets(source));
+    bool running = false;
+    bool repeated = false;
     {
-        // Keep custody checks and publication in the same critical section.
         std::lock_guard lock(state.mutex_);
         const auto owns_socket = [&state](native_socket socket) noexcept {
             return detail::owns_stopped_app_listener_socket(state, socket);
         };
-        candidate.acquire(source, owns_socket);
-        detail::ensure_app_not_running(state.lifecycle_.active(), "cannot change listeners while app is running");
-        normalize_application_listen_configs(candidate);
-        if (operation == detail::listener_stage::append) {
-            for (const auto& loaded : state.listeners_) {
-                detail::ensure_distinct_listen_endpoints(*loaded, candidate);
+        running = state.lifecycle_.active();
+        repeated = detail::owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
+    }
+    if (running) {
+        detail::owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+        throw std::logic_error("cannot change listeners while app is running");
+    }
+    if (repeated) {
+        detail::owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+        throw std::invalid_argument("a listener socket was handed over twice");
+    }
+
+    auto prepared = std::make_unique<detail::owned_listen_configs>();
+    prepared->acquire_unowned(source);
+    normalize_application_listen_configs(*prepared);
+
+    std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_staged;
+    std::vector<std::unique_ptr<detail::http_server_listener_definition>> retired_loaded;
+    if (operation == detail::listener_stage::replace) {
+        retired_staged.reserve(1U);
+    }
+    for (;;) {
+        std::size_t needed_staged = 0;
+        bool committed = false;
+        {
+            std::lock_guard lock(state.mutex_);
+            const auto owns_socket = [&state](native_socket socket) noexcept {
+                return detail::owns_stopped_app_listener_socket(state, socket);
+            };
+            if (state.lifecycle_.active()) {
+                prepared->disown_matching_sockets(owns_socket);
+                throw std::logic_error("cannot change listeners while app is running");
             }
-            for (const auto& staged : state.staged_listeners_) {
-                detail::ensure_distinct_listen_endpoints(*staged, candidate);
+            if (prepared->has_matching_socket(owns_socket)) {
+                prepared->disown_matching_sockets(owns_socket);
+                throw std::invalid_argument("a listener socket was handed over twice");
+            }
+            if (operation == detail::listener_stage::append) {
+                for (const auto& loaded : state.listeners_) {
+                    detail::ensure_distinct_listen_endpoints(*loaded, *prepared);
+                }
+                for (const auto& staged : state.staged_listeners_) {
+                    detail::ensure_distinct_listen_endpoints(*staged, *prepared);
+                }
+                if (state.staged_listeners_.size() == state.staged_listeners_.capacity()) {
+                    needed_staged = (std::max)(state.staged_listeners_.capacity() * 2U, std::size_t{4});
+                } else {
+                    state.staged_listeners_.push_back(std::move(prepared));
+                    committed = true;
+                }
+            } else {
+                retired_staged.push_back(std::move(prepared));
+                retired_staged.swap(state.staged_listeners_);
+                retired_loaded.swap(state.listeners_);
+                committed = true;
             }
         }
-        prepared = std::make_unique<detail::owned_listen_configs>(std::move(candidate));
-        if (operation == detail::listener_stage::replace) {
-            retired_staged.push_back(std::move(prepared));
-            retired_staged.swap(state.staged_listeners_);
-            retired_loaded.swap(state.listeners_);
-        } else {
-            state.staged_listeners_.push_back(std::move(prepared));
+        if (committed) {
+            return app_value;
+        }
+        std::vector<std::unique_ptr<detail::owned_listen_configs>> grown_staged;
+        grown_staged.reserve(needed_staged);
+        std::vector<std::unique_ptr<detail::owned_listen_configs>> retired_growth;
+        {
+            std::lock_guard lock(state.mutex_);
+            detail::ensure_app_not_running(state.lifecycle_.active(), "cannot change listeners while app is running");
+            if (state.staged_listeners_.capacity() < grown_staged.capacity()) {
+                for (auto& existing : state.staged_listeners_) {
+                    grown_staged.push_back(std::move(existing));
+                }
+                retired_growth.swap(state.staged_listeners_);
+                state.staged_listeners_.swap(grown_staged);
+            }
         }
     }
-    return app_value;
 }
 
 }  // namespace

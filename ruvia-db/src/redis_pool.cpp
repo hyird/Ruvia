@@ -343,28 +343,28 @@ task<void> redis_pool::connect(operation_options options) {
     const linked_operation_options linked({.stop_token_ = options.stop_token_}, attempt_stop.token());
     std::size_t next_slot = 0;
     std::exception_ptr first_failure;
-    const auto connect_worker = [&]() -> task<void> {
+    const auto connect_worker = [](redis_pool& self, std::size_t& slot_cursor, std::exception_ptr& failure_out, stop_source& stop_out, const operation_options& linked_options, const operation_deadline& connect_deadline) -> task<void> {
         try {
-            while (!first_failure && !attempt_stop.stop_requested()) {
-                const std::size_t slot = next_slot++;
-                if (slot >= connections_.size()) {
+            while (!failure_out && !stop_out.stop_requested()) {
+                const std::size_t slot = slot_cursor++;
+                if (slot >= self.connections_.size()) {
                     break;
                 }
                 // Startup has exclusive access to these slots until the client is ready.
                 // Reuse command cancellation routing throughout DNS, TCP/TLS and setup.
-                slot_pool_type::cancellation_guard cancellation(slots_, slot, linked.options().stop_token_);
-                slots_.throw_if_aborted(slot);
-                if (deadline.expired()) {
+                slot_pool_type::cancellation_guard cancellation(self.slots_, slot, linked_options.stop_token_);
+                self.slots_.throw_if_aborted(slot);
+                if (connect_deadline.expired()) {
                     throw redis_error(backend_error_code::timeout, "redis connect timed out");
                 }
-                co_await connections_[slot]->connect(&deadline, command_timeout_);
-                slots_.throw_if_aborted(slot);
+                co_await self.connections_[slot]->connect(&connect_deadline, self.command_timeout_);
+                self.slots_.throw_if_aborted(slot);
             }
         } catch (...) {
-            if (!first_failure) {
-                first_failure = std::current_exception();
+            if (!failure_out) {
+                failure_out = std::current_exception();
             }
-            attempt_stop.request_stop();
+            stop_out.request_stop();
         }
     };
 
@@ -372,7 +372,7 @@ task<void> redis_pool::connect(operation_options options) {
     std::exception_ptr spawn_failure;
     try {
         for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-            connect_tasks.spawn(connect_worker());
+            connect_tasks.spawn(connect_worker(*this, next_slot, first_failure, attempt_stop, linked.options(), deadline));
         }
     } catch (...) {
         spawn_failure = std::current_exception();

@@ -69,13 +69,13 @@ struct forwarded_hop final {
     return parsed->normalized_ipv4();
 }
 
-[[nodiscard]] bool has_forwarded_quoted_pair(std::string_view value) noexcept {
-    return value.starts_with('"') && value.find('\\') != std::string_view::npos;
-}
-
 [[nodiscard]] std::optional<http_scheme> parse_rfc7239_scheme(std::string_view value) noexcept {
-    if (!has_forwarded_quoted_pair(value)) {
-        return parse_forwarded_http_scheme(value);
+    value = http_trim_ows(value);
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    if (!value.starts_with('"')) {
+        return parse_http_scheme_name(value);
     }
     http_quoted_string_cursor cursor(value);
     std::array<char, std::string_view("https").size()> name;
@@ -119,10 +119,21 @@ struct forwarded_hop final {
 }
 
 [[nodiscard]] std::optional<ip_address> parse_rfc7239_node_address(std::string_view value) noexcept {
-    if (!has_forwarded_quoted_pair(value)) {
-        return parse_hop_address(value);
+    value = http_trim_ows(value);
+    if (value.empty()) {
+        return std::nullopt;
     }
-    // RFC 7239 §§5.2 and 6: interpret the node grammar after unescaping.
+    // RFC 7239 §6: unquoted token node values may only be bare IPv4 literals
+    // (IPv6 brackets and ':' port separators are not HTTP token characters).
+    if (!value.starts_with('"')) {
+        const auto parsed = ip_address::try_parse(value);
+        if (!parsed || parsed->family() != ip_address_family::ipv4) {
+            return std::nullopt;
+        }
+        return parsed->normalized_ipv4();
+    }
+    // RFC 7239 §§5.2 and 6: parse all quoted node values through one strict
+    // unescaping cursor regardless of whether backslash escapes are present.
     http_quoted_string_cursor cursor(value);
     unsigned char byte = 0;
     bool has_byte = cursor.next(byte);

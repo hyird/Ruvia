@@ -101,6 +101,10 @@ public:
             failure_hook_claimed_ = delivery == failure_delivery::notify_hook;
             failure_observed_ = delivery == failure_delivery::rethrown || (failure_hook_claimed_ && hooks_.failure_);
             failure_ = failure;
+            if (failure_hook_claimed_) {
+                failure_hook_running_ = true;
+                failure_hook_thread_ = std::this_thread::get_id();
+            }
         }
         // Publish the cause before stopping another member wakes a group phase
         // waiter. The user's failure hook remains a separate notification.
@@ -165,6 +169,26 @@ public:
             report_unhandled_failure("worker runtime", std::move(failure));
             return false;
         }
+        struct failure_hook_guard final {
+            explicit failure_hook_guard(impl_type& owner, bool active) noexcept :
+                owner_(owner),
+                active_(active) {}
+            failure_hook_guard(const failure_hook_guard&) = delete;
+            failure_hook_guard& operator=(const failure_hook_guard&) = delete;
+            ~failure_hook_guard() {
+                if (!active_) {
+                    return;
+                }
+                {
+                    const std::lock_guard lock(owner_.mutex_);
+                    owner_.failure_hook_running_ = false;
+                    owner_.failure_hook_thread_ = {};
+                }
+                owner_.condition_.notify_all();
+            }
+            impl_type& owner_;
+            bool active_;
+        } hook_guard(*this, first);
         request_stop();
         if (first) {
             // The reporting thread can destroy the runtime from inside the hook.
@@ -180,8 +204,11 @@ public:
         std::exception_ptr unobserved_failure;
         bool retire_failure_hook = false;
         {
-            const std::lock_guard lock(mutex_);
+            std::unique_lock lock(mutex_);
             owner_retired_ = true;
+            condition_.wait(lock, [this] {
+                return !failure_hook_running_ || failure_hook_thread_ == std::this_thread::get_id();
+            });
             retired_loop = std::move(loop_);
             retire_failure_hook = !failure_hook_claimed_;
             unobserved_failure = failure_observed_ ? nullptr : std::exchange(failure_, nullptr);
@@ -404,7 +431,7 @@ public:
         if (!dispatch) {
             return;
         }
-        stop_.request_stop();
+        stop_.request_stop(weak_from_this());
         {
             const std::lock_guard lock(mutex_);
             stop_dispatching_ = false;
@@ -422,7 +449,7 @@ public:
 
     void finalize() noexcept {
         request_stop();
-        stop_.finalize();
+        stop_.finalize(weak_from_this());
     }
 
     void run(bool launch_startup) noexcept {
@@ -489,7 +516,7 @@ public:
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
             const std::lock_guard lock(owner_->mutex_);
-            if (owner_->joined_) {
+            if (owner_->joined_ && (!owner_->failure_hook_running_ || owner_->failure_hook_thread_ == std::this_thread::get_id())) {
                 return false;
             }
             if (!owner_->async_join_running_) {
@@ -578,10 +605,10 @@ public:
         bool drain_unstarted = false;
         {
             std::unique_lock lock(mutex_);
-            // Wait for an external stop dispatch before establishing an owner
-            // and draining its work, even when our stop lost its transition.
+            // Wait for an external stop dispatch or failure hook before establishing
+            // an owner and draining its work, even when our stop lost its transition.
             condition_.wait(lock, [this] {
-                return !joining_ && !stop_dispatching_;
+                return !joining_ && !stop_dispatching_ && (!failure_hook_running_ || failure_hook_thread_ == std::this_thread::get_id());
             });
             if (joined_) {
                 return;
@@ -630,12 +657,15 @@ public:
             joining_thread.join();
         }
         {
-            const std::lock_guard lock(mutex_);
+            std::unique_lock lock(mutex_);
             joining_ = false;
             joined_ = true;
             guard.active_ = false;
+            condition_.notify_all();
+            condition_.wait(lock, [this] {
+                return !failure_hook_running_ || failure_hook_thread_ == std::this_thread::get_id();
+            });
         }
-        condition_.notify_all();
     }
 
     asio::io_context io_context_;
@@ -651,6 +681,8 @@ public:
     std::exception_ptr failure_;
     bool failure_observed_{};
     bool failure_hook_claimed_{};
+    bool failure_hook_running_{};
+    std::thread::id failure_hook_thread_{};
     bool owner_retired_{};
     phase_type phase_{phase_type::pending};
     bool configured_{};
@@ -815,10 +847,10 @@ void worker_stop_chain::configure(hooks_type hooks) noexcept {
     hooks_ = std::move(hooks);
 }
 
-void worker_stop_chain::request_stop() noexcept {
+void worker_stop_chain::request_stop(std::weak_ptr<const void> owner) noexcept {
     {
         const std::lock_guard lock(mutex_);
-        if (stop_requested_) {
+        if (stop_requested_ || work_released_) {
             return;
         }
         stop_requested_ = true;
@@ -828,9 +860,16 @@ void worker_stop_chain::request_stop() noexcept {
         // close() can lose the race to a dispatcher failure that is still
         // notifying listeners. Keep the work guard until all of them have
         // published their cleanup.
-        dispatcher_.when_shutdown_notifications_complete([this] {
+        dispatcher_.when_shutdown_notifications_complete([this, owner = std::move(owner)] {
+            const auto pinned = owner.lock();
+            if (!pinned) {
+                return;
+            }
             {
                 const std::lock_guard lock(mutex_);
+                if (work_released_) {
+                    return;
+                }
                 ++control_posts_;
             }
             post_stop_control();
@@ -840,8 +879,8 @@ void worker_stop_chain::request_stop() noexcept {
     }
 }
 
-void worker_stop_chain::finalize() noexcept {
-    request_stop();
+void worker_stop_chain::finalize(std::weak_ptr<const void> owner) noexcept {
+    request_stop(std::move(owner));
     {
         const std::lock_guard lock(mutex_);
         if (finalization_requested_) {
@@ -919,7 +958,8 @@ void worker_stop_chain::apply_stop() noexcept {
         if (auto hook = std::move(hooks_.stop_admission_)) {
             hook();
         } else {
-            finalize();
+            const std::lock_guard lock(mutex_);
+            finalization_requested_ = true;
         }
         dispatcher_.stop_admission_timers();
     }

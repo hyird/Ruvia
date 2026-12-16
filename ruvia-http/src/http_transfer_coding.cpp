@@ -12,6 +12,79 @@
 
 namespace ruvia {
 
+bool is_valid_http_transfer_parameter(std::string_view part) noexcept {
+    const auto equals = part.find('=');
+    return equals != std::string_view::npos && is_valid_http_header_name(http_trim_ows(part.substr(0, equals))) && is_http_token_or_quoted_string(http_trim_ows(part.substr(equals + 1)));
+}
+
+bool http_parse_transfer_coding_syntax(borrowed_text item, std::string_view& coding, bool& has_parameters) noexcept {
+    const auto text = item.view();
+    const auto first_semicolon = http_find_unquoted_delimiter(text, 0, ';');
+    coding = http_trim_ows(text.substr(0, first_semicolon));
+    if (!is_valid_http_header_name(coding)) {
+        return false;
+    }
+
+    has_parameters = first_semicolon < text.size();
+    return http_all_parameters(text, is_valid_http_transfer_parameter);
+}
+
+http_transfer_encoding_parse_status http_transfer_encoding_state::parse_field(std::string_view field_value) {
+    http_content_codings next_codings;
+    bool final_chunked = false;
+    if (value_) {
+        if (const auto* chunked = value_->final_chunked()) {
+            next_codings = chunked->transfer_codings();
+            final_chunked = true;
+        } else {
+            next_codings = value_->non_chunked()->transfer_codings();
+        }
+    }
+    bool unsupported = unsupported_;
+    bool malformed = false;
+    http_visit_comma_separated_quoted_field_items(field_value, [&next_codings, &final_chunked, &unsupported, &malformed](std::string_view item) {
+        if (item.empty()) {
+            return true;
+        }
+        std::string_view coding;
+        bool has_parameters = false;
+        if (final_chunked || !http_parse_transfer_coding_syntax(item, coding, has_parameters)) {
+            malformed = true;
+            return false;
+        }
+        if (http_ascii_equals_ignore_case(coding, "chunked")) {
+            if (has_parameters) {
+                malformed = true;
+                return false;
+            }
+            final_chunked = true;
+            return true;
+        }
+        const auto transfer_coding = parse_http_content_coding_token(coding);
+        if (transfer_coding.has_value() && is_http_transfer_coding(*transfer_coding)) {
+            if (has_parameters) {
+                malformed = true;
+                return false;
+            }
+            if (next_codings.size() == max_content_codings) {
+                unsupported = true;
+                return true;
+            }
+            next_codings.push_back(*transfer_coding);
+            return true;
+        }
+        unsupported = true;
+        return true;
+    });
+    if (malformed) {
+        return http_transfer_encoding_parse_status::malformed;
+    }
+    auto next_value = final_chunked ? http_transfer_encoding_value::make_final_chunked(std::move(next_codings)) : http_transfer_encoding_value::make_non_chunked(std::move(next_codings));
+    value_.emplace(std::move(next_value));
+    unsupported_ = unsupported;
+    return unsupported_ ? http_transfer_encoding_parse_status::unsupported : http_transfer_encoding_parse_status::ok;
+}
+
 struct http_transfer_coding_stack_decoder::impl_type final {
     impl_type(std::span<const http_content_coding> codings, protocol_byte_limit decoded_limit, http_codec_memory* memory) :
         chain_(codings, {.max_decoded_bytes_ = decoded_limit.read_ceiling(), .memory_ = memory}) {}

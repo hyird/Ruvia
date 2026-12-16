@@ -1547,8 +1547,10 @@ TEST(Ruvia, db_repository_builder_orders_entity_fields_and_owns_predicates) {
 
         auto locked = repository.query_builder("i");
         if (driver == db_driver::postgresql) {
+#ifdef RUVIA_ENABLE_POSTGRESQL
             const borrowed_text lock_tables[]{"i"};
             pg_query_builder(locked).lock({.mode_ = pg_row_lock::share, .nowait_ = true, .tables_ = lock_tables});
+#endif
         } else {
             locked.lock({.mode_ = db_row_lock::share, .nowait_ = true});
         }
@@ -2532,11 +2534,15 @@ static_assert(borrows_read_query<read_builder&>);
 static_assert(!borrows_read_query<read_builder>);
 static_assert(borrows_write_query<write_builder&>);
 static_assert(!borrows_write_query<write_builder>);
+#ifdef RUVIA_ENABLE_POSTGRESQL
 static_assert(borrows_pg_query<ruvia::pg_query&>);
 static_assert(!borrows_pg_query<ruvia::pg_query>);
+#endif
 static_assert(requires {
     { ruvia::db_values_builder({"id"}).row({ruvia::db_expr::value(1)}).take_query() } -> std::same_as<ruvia::db_query>;
+#ifdef RUVIA_ENABLE_POSTGRESQL
     { ruvia::pg_query{}.select({ruvia::db_expr::column("id")}).from("items").limit(1).take_query() } -> std::same_as<ruvia::db_query>;
+#endif
     { ruvia::db_values_builder({"id"}).row({ruvia::db_expr::value(1)}).take_columns() } -> std::same_as<std::vector<std::string>>;
 });
 static_assert(requires(read_builder&& read, write_builder&& write) {
@@ -2781,6 +2787,7 @@ TEST(Ruvia, db_repository_short_circuit_update_rejects_finished_transaction_and_
 }
 #endif
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 namespace db_builder_dialect_isolation_test {
 
 template <typename builder_type>
@@ -2810,6 +2817,7 @@ static_assert(has_pg_write_clauses<pg_write_b_t>);
 static_assert(!std::is_constructible_v<pg_write_b_t, write_b_t&&>);
 
 }  // namespace db_builder_dialect_isolation_test
+#endif
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_repository_templated_relation_find_first_find_and_count_and_truncate) {

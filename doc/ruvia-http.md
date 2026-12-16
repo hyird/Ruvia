@@ -3424,7 +3424,7 @@ public:
                                       http_response_file_identity identity,
                                       const http_response_file_descriptor* opened = nullptr) noexcept;
     [[nodiscard]] constexpr const http_native_path_char* native_path_c_str() const noexcept;
-    [[nodiscard]] std::filesystem::path to_path() const;
+    [[nodiscard]] constexpr http_native_path_view native_path() const noexcept;
     [[nodiscard]] constexpr std::uint64_t size() const noexcept;
     [[nodiscard]] constexpr std::uint64_t offset() const noexcept;
     [[nodiscard]] constexpr std::uint64_t length() const noexcept;
@@ -3440,7 +3440,7 @@ struct http_response_body_segment_view final {
 };
 ```
 
-`http_response_file_view` 是响应文件的只读描述：路径与已打开文件均借用，有效期等于取得它的响应正文的生命周期。`native_path_c_str()` 为 NUL 结尾原生路径；`to_path()` 构造 `std::filesystem::path`（可能分配）；`size()` 为文件总长，`[offset(), offset() + length())` 为待发送区间；`identity()` 为运行时 identity；`opened_file()` 为分帧时的描述符，未占用时为 `nullptr`，此时传输层须自行打开 `native_path_c_str()` 并校验 `identity()`。构造时传入未占用的描述符等同于 `nullptr`。
+`http_response_file_view` 是响应文件的只读描述：路径与已打开文件均借用，有效期等于取得它的响应正文的生命周期。`native_path_c_str()` 为 NUL 结尾原生路径；`native_path()` 返回原生路径视图（`http_native_path_view`）；`size()` 为文件总长，`[offset(), offset() + length())` 为待发送区间；`identity()` 为运行时 identity；`opened_file()` 为分帧时的描述符，未占用时为 `nullptr`，此时传输层须自行打开 `native_path_c_str()` 并校验 `identity()`。构造时传入未占用的描述符等同于 `nullptr`。
 
 `http_response_body_segment_view` 是一个正文片段的借用视图（由 `http_response::body_segment()` 返回）：字节片段设置 `bytes_`，文件片段设置 `file_`（此时 `bytes_` 为空）。其中的字节与路径仅在所属 `http_response` 存活且未被修改期间有效。
 

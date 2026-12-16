@@ -121,7 +121,7 @@ private:
     friend class pool_lease_scheduler;
     friend class intrusive_waiter_fifo<pool_lease_acquire_operation>;
 
-    static void run_completion(worker_completion_node* node) noexcept;
+    static void run_completion(worker_completion_node* node);
 
     pool_lease_acquire_operation(pool_lease_scheduler& owner_value, operation_options options) noexcept;
     [[nodiscard]] bool try_complete() noexcept;

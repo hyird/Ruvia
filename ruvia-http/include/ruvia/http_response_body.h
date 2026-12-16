@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -22,27 +21,13 @@ namespace ruvia {
 
 // Platform-native path text (wchar_t on Windows, char elsewhere), as carried
 // by response file bodies.
-using http_native_path_char = std::filesystem::path::value_type;
+#if defined(_WIN32)
+using http_native_path_char = wchar_t;
+#else
+using http_native_path_char = char;
+#endif
 using http_native_path_string = std::basic_string<http_native_path_char>;
 using http_native_path_view = std::basic_string_view<http_native_path_char>;
-
-[[nodiscard]] inline http_native_path_view as_http_native_path_view(const std::filesystem::path& path RUVIA_LIFETIMEBOUND) noexcept {
-    return http_native_path_view(path.native());
-}
-http_native_path_view as_http_native_path_view(const std::filesystem::path&&) = delete;
-
-inline void http_assign_native_path(http_native_path_string& output, const std::filesystem::path& path) {
-    const auto native = as_http_native_path_view(path);
-    output.assign(native.data(), native.size());
-}
-
-[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_char* path) {
-    return path == nullptr ? std::filesystem::path{} : std::filesystem::path(path);
-}
-
-[[nodiscard]] inline std::filesystem::path http_make_path_from_native_path(const http_native_path_string& path) {
-    return http_make_path_from_native_path(path.c_str());
-}
 
 struct http_file_slice final {
     http_content_length size_{0};
@@ -160,8 +145,8 @@ public:
     [[nodiscard]] constexpr const http_native_path_char* native_path_c_str() const noexcept {
         return native_path_;
     }
-    [[nodiscard]] std::filesystem::path to_path() const {
-        return native_path_ != nullptr ? std::filesystem::path(native_path_) : std::filesystem::path{};
+    [[nodiscard]] constexpr http_native_path_view native_path() const noexcept {
+        return native_path_ != nullptr ? http_native_path_view(native_path_) : http_native_path_view{};
     }
     [[nodiscard]] constexpr std::uint64_t size() const noexcept {
         return size_;

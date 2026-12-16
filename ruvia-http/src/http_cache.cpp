@@ -125,9 +125,9 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
         const auto name = eq == std::string_view::npos ? token : token.substr(0, eq);
         const auto arg = eq == std::string_view::npos ? std::string_view{} : token.substr(eq + 1);
         const auto parse_field_qualified = [this, has_argument, arg](cache_control_directive directive, cache_control_directive unqualified, cache_control::nominated_field_set& fields) noexcept {
-            if (has_argument && !is_http_token_or_quoted_string(arg)) {
-                return;
-            }
+            // RFC 9111 §§5.2.2.3 and 5.2.2.7: restrictive directives fail
+            // closed to their unqualified form when the field list is absent,
+            // malformed, or unparseable.
             value_.set(directive);
             if (value_.has(unqualified)) {
                 return;
@@ -135,7 +135,7 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
             const auto add_field = [&fields](std::string_view field_name) noexcept {
                 return fields.add_lowercase(field_name);
             };
-            if (!has_argument || !parse_nominated_field_list_arg(arg, add_field)) {
+            if (!has_argument || !is_http_token_or_quoted_string(arg) || !parse_nominated_field_list_arg(arg, add_field)) {
                 value_.set(unqualified);
                 fields.clear();
             }
@@ -154,7 +154,7 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 }
                 break;
             case 8U:
-                if (!has_argument && http_ascii_equals_ignore_case(name, "no-store")) {
+                if (http_ascii_equals_ignore_case(name, "no-store")) {
                     value_.set(cache_control_directive::no_store);
                 } else if (http_ascii_equals_ignore_case(name, "no-cache")) {
                     parse_field_qualified(cache_control_directive::no_cache, cache_control_directive::no_cache_unqualified, value_.no_cache_fields_);

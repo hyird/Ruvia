@@ -18,6 +18,7 @@
 #include "http3_output_queue.h"
 #include "http_binary_message.h"
 #include "http_c_library_memory.h"
+#include "http_multiplexed_stream_access.h"
 #include "http_received_data_target.h"
 #include "http_response_framing.h"
 #include "http_stream_event_queue.h"
@@ -170,6 +171,18 @@ public:
         std::size_t pending_bytes_{0};
     };
 
+    struct qpack_decoder_deleter final {
+        void operator()(nghttp3_qpack_decoder* decoder) const noexcept {
+            nghttp3_qpack_decoder_del(decoder);
+        }
+    };
+
+    struct qpack_sctx_deleter final {
+        void operator()(nghttp3_qpack_stream_context* context) const noexcept {
+            nghttp3_qpack_stream_context_del(context);
+        }
+    };
+
     struct stream_state final {
         explicit stream_state(std::int64_t id) noexcept :
             id_(id) {}
@@ -179,6 +192,10 @@ public:
         stream_state* previous_fin_{nullptr};
         stream_state* next_fin_{nullptr};
         body_output body_;
+        detail::http3_received_frame_scanner frame_scanner_{true};
+        std::unique_ptr<nghttp3_qpack_stream_context, qpack_sctx_deleter> qpack_sctx_;
+        std::string blocked_qpack_headers_;
+        std::optional<std::pair<std::string, std::string>> raw_qpack_rejected_field_;
         // One section at a time. Completed trailers retain their budget until FIN.
         std::variant<std::monostate, head_section, trailer_section> section_;
         std::size_t building_field_count_{0};
@@ -194,6 +211,11 @@ public:
         detail::http_request_continue_gate request_continue_gate_;
         write_phase write_phase_{write_phase::open};
         bool rejected_message_{false};
+        bool raw_qpack_rejected_{false};
+        bool raw_qpack_in_trailers_{false};
+        bool raw_qpack_saw_1xx_{false};
+        bool blocked_qpack_{false};
+        bool blocked_qpack_fin_{false};
         bool received_head_{false};
         bool received_informational_head_{false};
         bool read_finished_{false};
@@ -341,7 +363,10 @@ public:
     };
 
     void observe_field(stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
-    void observe_frames(std::int64_t stream_id, std::span<const std::byte> bytes);
+    void inspect_inbound_stream(std::int64_t stream_id, std::span<const std::byte> bytes);
+    void inspect_qpack_headers(stream_state& stream, std::span<const std::byte> bytes, bool frame_ended);
+    void drain_blocked_qpack_streams();
+    void check_raw_qpack_field(stream_state& stream, std::string_view name, std::string_view value);
     void reject_received_message(stream_state& stream);
     void report_unprocessed(stream_state& stream, open_stream_halves open_halves);
     [[nodiscard]] bool publish_received_response_head(stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
@@ -412,17 +437,14 @@ public:
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
     std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;
+    std::unique_ptr<nghttp3_qpack_decoder, qpack_decoder_deleter> qpack_inspector_;
     detail::http_stream_event_queue<http3_event, http_stream_data_event, http3_goaway_event, http3_transport_action_event, http3_deferred_consume_event> events_;
     // The borrowed slots outlive all streams, including on connection failure.
     std::optional<detail::binary_header_decoder> inline_header_;
     std::optional<detail::binary_trailer_decoder> inline_trailers_;
     stream_table streams_;
-    // Per received stream, only with a frame observer.
-    struct stream_frame_scanner final {
-        std::int64_t stream_id_{0};
-        detail::http3_received_frame_scanner scanner_;
-    };
-    std::vector<stream_frame_scanner> frame_scanners_;
+    detail::indexed_stream_table<std::int64_t, detail::http3_received_frame_scanner> uni_scanners_;
+    std::size_t blocked_qpack_stream_count_{0};
     std::uint64_t frame_observation_sequence_{0};
     std::optional<std::int64_t> control_stream_id_;
     struct local_unidirectional_output final {

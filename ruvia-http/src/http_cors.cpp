@@ -89,105 +89,6 @@ bool is_http_cors_controlled_response_header(std::string_view name) noexcept {
     }
 }
 
-void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::string_view> tokens) {
-    detail::http_header_descriptor_storage<std::string_view, 8> requested;
-    bool wildcard = false;
-    for (const auto token : tokens) {
-        const auto trimmed = http_trim_ows(token);
-        if (trimmed.empty()) {
-            continue;
-        }
-        if (!is_valid_http_header_name(trimmed)) {
-            throw std::invalid_argument("Vary token must be a valid HTTP field name");
-        }
-        // A wildcard supersedes the other names, not their validation.
-        if (trimmed == "*") {
-            wildcard = true;
-        } else if (!wildcard && std::ranges::none_of(requested.view(), [trimmed](std::string_view name) noexcept {
-            return http_ascii_equals_ignore_case(name, trimmed);
-        })) {
-            requested.append(trimmed);
-        }
-    }
-    const auto fields = headers.headers();
-    if (wildcard) {
-        const auto vary = find_unique_http_header(fields, "Vary");
-        if (vary.status_ != unique_lookup_status::found || vary.value_ != "*") {
-            headers.set("Vary", "*");
-        }
-        return;
-    }
-    auto missing = requested.mutable_view();
-    if (missing.empty()) {
-        return;
-    }
-
-    // Mark matches in place so missing names keep their first spelling and
-    // order. A single unchanged line needs neither a copy nor a rewrite.
-    std::size_t remaining = missing.size();
-    std::optional<std::string_view> first;
-    bool repeated = false;
-    detail::http_field_list_text combined;
-    for (const auto field : fields) {
-        if (!http_ascii_equals_ignore_case(field.name(), "Vary")) {
-            continue;
-        }
-        const auto listed = http_trim_ows(field.value());
-        if (!wildcard) {
-            detail::http_visit_comma_separated_tokens(listed, [&](std::string_view member) noexcept {
-                if (member == "*") {
-                    wildcard = true;
-                    return false;
-                }
-                for (auto& name : missing) {
-                    if (http_ascii_equals_ignore_case(name, member)) {
-                        name = {};
-                        --remaining;
-                        break;
-                    }
-                }
-                return true;
-            });
-        }
-        if (!first) {
-            first = listed;
-            continue;
-        }
-        if (wildcard) {
-            headers.set("Vary", "*");
-            return;
-        }
-        if (!repeated && !first->empty()) {
-            combined.append_member(*first);
-        }
-        repeated = true;
-        if (!listed.empty()) {
-            combined.append_member(listed);
-        }
-    }
-    if (!repeated) {
-        if (wildcard || remaining == 0) {
-            return;
-        }
-        if (first && !first->empty()) {
-            combined.append_member(*first);
-        } else if (missing.size() == 1) {
-            headers.set("Vary", missing.front());
-            return;
-        }
-    }
-    for (const auto name : missing) {
-        if (!name.empty()) {
-            combined.append_member(name);
-        }
-    }
-    headers.set("Vary", combined.view());
-}
-
-void merge_http_vary_token(editable_http_headers headers, std::string_view token) {
-    merge_http_vary_tokens(headers, std::span<const std::string_view>(&token, 1));
-}
-
 template <http_cors_policy::token_kind kind>
 http_cors_policy::allow_list<kind>::allow_list(std::span<const std::string> tokens) :
     text_(join_tokens(tokens)) {
@@ -284,8 +185,8 @@ void http_cors_policy::initialize(config_type&& config) {
             rule.subdomain_only_ = true;
             rest.remove_prefix(1U);
         }
-        const auto authority = parse_http_authority(rest);
-        if (!authority || authority->host().empty() || authority->port_kind() == http_authority_port_kind::empty || authority->host().starts_with('[') || is_valid_http_ipv4_literal(authority->host()) || authority->host().front() == '.' || authority->host().back() == '.') {
+        const auto authority = parse_http_authority(rest, http_authority_policy::endpoint);
+        if (!authority || authority->host().empty() || authority->host().starts_with('[') || is_valid_http_ipv4_literal(authority->host()) || authority->host().front() == '.' || authority->host().back() == '.') {
             throw std::invalid_argument("CORS origin suffix must name a valid domain");
         }
         rule.host_suffix_ = http_ascii_lowercase(authority->host());
@@ -389,14 +290,16 @@ bool http_cors_policy::allows_origin(std::string_view origin) const noexcept {
         return false;
     }
     const auto scheme = parsed->scheme_;
-    const auto effective_port = parsed->port_.value_or(detail::http_uri_scheme_default_port(scheme));
 
     for (const auto& rule : suffix_rules_) {
         if (rule.scheme_ && scheme != (*rule.scheme_ == http_scheme::https ? "https" : "http")) {
             continue;
         }
-        if (rule.port_.has_value() && effective_port != rule.port_->value()) {
-            continue;
+        if (rule.port_.has_value()) {
+            const auto effective_port = parsed->port_.has_value() ? parsed->port_ : detail::http_serialized_origin_default_port(scheme);
+            if (!effective_port.has_value() || *effective_port != rule.port_->value()) {
+                continue;
+            }
         }
         const std::string_view suffix(rule.host_suffix_);
         if (!rule.subdomain_only_ && http_ascii_equals_ignore_case(host, suffix)) {

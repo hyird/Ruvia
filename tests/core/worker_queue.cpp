@@ -405,6 +405,40 @@ TEST(Ruvia, worker_failing_resume_preserves_other_accepted_wakes) {
     }
 }
 
+TEST(Ruvia, worker_failing_completion_node_routes_failure_without_terminate) {
+    asio::io_context io;
+    std::exception_ptr failure;
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr, .failure_ = [&](std::exception_ptr error) noexcept {
+        failure = std::move(error);
+    }});
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    struct throwing_node final : ruvia::worker_completion_node {
+        bool* ran_{nullptr};
+        static void run(ruvia::worker_completion_node* raw) {
+            *static_cast<throwing_node*>(raw)->ran_ = true;
+            throw std::range_error("completion node threw");
+        }
+    };
+    struct trailing_node final : ruvia::worker_completion_node {
+        bool* ran_{nullptr};
+        static void run(ruvia::worker_completion_node* raw) noexcept {
+            *static_cast<trailing_node*>(raw)->ran_ = true;
+        }
+    };
+    bool first_ran = false;
+    bool second_ran = false;
+    throwing_node first{{nullptr, &throwing_node::run}, &first_ran};
+    trailing_node second{{nullptr, &trailing_node::run}, &second_ran};
+    ASSERT_TRUE(worker.enqueue_completion(first));
+    ASSERT_TRUE(worker.enqueue_completion(second));
+    attachment.run();
+    EXPECT_TRUE(first_ran);
+    EXPECT_TRUE(second_ran);
+    ASSERT_NE(failure, nullptr);
+    EXPECT_THROW(std::rethrow_exception(failure), std::range_error);
+}
+
 TEST(Ruvia, worker_completion_failure_retires_accepted_work_before_next_batch) {
     for (const bool run_with_attachment : {false, true}) {
         SCOPED_TRACE(run_with_attachment);
@@ -1834,7 +1868,7 @@ struct noop_cancelable final {
 [[nodiscard]] ruvia::task<void> verify_worker_cancellation_on_worker(
     const std::shared_ptr<ruvia::worker_cancellation_target<noop_cancelable>>& target,
     ruvia::event_loop_attachment& attachment,
-    const ruvia::stop_token& token,
+    ruvia::stop_token token,
     bool& armed_twice_rejected,
     bool& zero_id_rejected_on_worker) {
     using target_type = ruvia::worker_cancellation_target<noop_cancelable>;

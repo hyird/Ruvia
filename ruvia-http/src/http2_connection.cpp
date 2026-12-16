@@ -954,11 +954,9 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
             (void)close_stream(stream, http_stream_close_source::peer, error);
         }
     }
-    // Rapid reset (CVE-2023-44487): a peer that keeps resetting streams far ahead
-    // of the responses it lets complete is cut off.
-    ++peer_reset_streams_;
-    const auto allowed_resets = completed_responses_ > (std::numeric_limits<std::uint64_t>::max)() - max_unprocessed_stream_resets ? (std::numeric_limits<std::uint64_t>::max)() : completed_responses_ + max_unprocessed_stream_resets;
-    if (peer_reset_streams_ > allowed_resets) {
+    // Rapid reset (CVE-2023-44487): track bounded reset debt clamped at zero
+    // so normal completed responses cannot bank unbounded burst reset credits.
+    if (++unprocessed_reset_debt_ > max_unprocessed_stream_resets) {
         fail_connection(http2_error_code::enhance_your_calm);
     }
 }
@@ -1252,8 +1250,8 @@ void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcep
     if (stream.remote_head_pending()) {
         return;
     }
-    if (!stream.is_aborted()) {
-        ++completed_responses_;
+    if (!stream.is_aborted() && unprocessed_reset_debt_ > 0) {
+        --unprocessed_reset_debt_;
     }
     if (stream.window_debt() == 0) {
         streams_.remove(stream.id());

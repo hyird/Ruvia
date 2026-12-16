@@ -1,7 +1,11 @@
 #pragma once
 
+#ifdef RUVIA_ENABLE_HTTP3
+
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 
 #include "ruvia/http_multiplexed_stream.h"
@@ -71,4 +75,62 @@ struct http3_field_metadata final {
 using http3_frame_observer = void (*)(void*, const http3_frame_metadata&) noexcept;
 using http3_field_observer = void (*)(void*, const http3_field_metadata&) noexcept;
 
+// Collects HTTP/3 frame and QPACK field observations up to the end of the
+// client's first request header block and builds a deterministic HTTP/3
+// fingerprint string: "CONTROL_FRAMES|FIRST_STREAM_ID|PSEUDO_HEADER_ORDER".
+class http3_fingerprint_collector final {
+public:
+    explicit http3_fingerprint_collector(http_fingerprint_options options = {}) noexcept;
+
+    void observe_frame(const http3_frame_metadata& frame) noexcept;
+    void observe_field(const http3_field_metadata& field) noexcept;
+    void reset() noexcept;
+
+    static void on_frame(void* context, const http3_frame_metadata& frame) noexcept {
+        static_cast<http3_fingerprint_collector*>(context)->observe_frame(frame);
+    }
+    static void on_field(void* context, const http3_field_metadata& field) noexcept {
+        static_cast<http3_fingerprint_collector*>(context)->observe_field(field);
+    }
+
+    [[nodiscard]] constexpr bool complete() const noexcept {
+        return phase_ == phase::complete;
+    }
+    [[nodiscard]] constexpr bool failed() const noexcept {
+        return phase_ == phase::failed;
+    }
+    [[nodiscard]] std::string_view fingerprint() const& noexcept RUVIA_LIFETIMEBOUND {
+        return phase_ == phase::complete ? fingerprint_.view() : std::string_view{};
+    }
+    std::string_view fingerprint() const&& = delete;
+    [[nodiscard]] std::string take_fingerprint() && {
+        if (phase_ != phase::complete) {
+            return {};
+        }
+        std::string result(fingerprint_.view());
+        fingerprint_.clear();
+        return result;
+    }
+
+private:
+    enum class phase : std::uint8_t {
+        collecting,
+        complete,
+        failed,
+    };
+
+    detail::bounded_fingerprint_text<1024> control_frames_{};
+    detail::bounded_fingerprint_text<128> pseudo_headers_{};
+    detail::bounded_fingerprint_text<1216> fingerprint_{};
+    std::size_t max_frames_{32};
+    std::size_t max_bytes_{16384};
+    std::size_t frames_seen_{0};
+    std::size_t bytes_seen_{0};
+    std::optional<http_stream_id> first_request_stream_id_{};
+    bool saw_regular_header_{false};
+    phase phase_{phase::collecting};
+};
+
 }  // namespace ruvia
+
+#endif  // RUVIA_ENABLE_HTTP3

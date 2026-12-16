@@ -1049,7 +1049,7 @@ TEST(Ruvia, response_take_body_rejects_file_plan_without_retiring_it) {
     EXPECT_THROW((void)std::move(response).take_body(), std::logic_error);
     const auto file = response.file_body();
     ASSERT_TRUE(file);
-    EXPECT_EQ(file->to_path(), path);
+    EXPECT_EQ(std::filesystem::path(file->native_path()), path);
     EXPECT_EQ(file->length(), 3U);
 
     std::string payload(4096, 'f');
@@ -1091,7 +1091,7 @@ TEST(Ruvia, response_file_setter_keeps_typed_identity_and_validates_before_repla
     auto file = response.file_body();
     EXPECT_TRUE(file.has_value());
     if (file) {
-        EXPECT_TRUE(file->to_path() == path);
+        EXPECT_TRUE(std::filesystem::path(file->native_path()) == path);
         EXPECT_TRUE(file->identity() == unchecked);
         EXPECT_TRUE(!file->identity().requires_validation());
     }
@@ -1113,7 +1113,7 @@ TEST(Ruvia, response_file_setter_keeps_typed_identity_and_validates_before_repla
     file = response.file_body();
     EXPECT_TRUE(file.has_value());
     if (file) {
-        EXPECT_TRUE(file->to_path() == std::filesystem::path("checked-response.bin"));
+        EXPECT_TRUE(std::filesystem::path(file->native_path()) == std::filesystem::path("checked-response.bin"));
         EXPECT_TRUE(file->identity() == checked);
     }
 }
@@ -1309,7 +1309,7 @@ TEST(Ruvia, response_file_body_moves_leave_sources_empty_and_reusable) {
         const auto file = target.file_body();
         EXPECT_TRUE(file.has_value());
         if (file) {
-            EXPECT_TRUE(file->to_path() == path);
+            EXPECT_TRUE(std::filesystem::path(file->native_path()) == path);
             EXPECT_EQ(file->size(), std::uint64_t{23});
             EXPECT_EQ(file->offset(), std::uint64_t{4});
             EXPECT_EQ(file->length(), std::uint64_t{9});
@@ -1332,7 +1332,7 @@ TEST(Ruvia, empty_file_ranges_remain_segments_after_response_moves) {
             EXPECT_TRUE(segment.bytes_.empty());
             EXPECT_TRUE(segment.file_.has_value());
             if (segment.file_) {
-                EXPECT_TRUE(segment.file_->to_path() == path);
+                EXPECT_TRUE(std::filesystem::path(segment.file_->native_path()) == path);
                 EXPECT_EQ(segment.file_->size(), size);
                 EXPECT_EQ(segment.file_->offset(), size);
                 EXPECT_EQ(segment.file_->length(), std::uint64_t{0});

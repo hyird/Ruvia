@@ -9,8 +9,8 @@
 #include <string>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/checked_integer.h"
 #include "ruvia/client_transport_config.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/timeout_duration.h"
 

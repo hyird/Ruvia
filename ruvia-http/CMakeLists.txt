@@ -38,8 +38,10 @@ set(ruvia_http_sources
     src/http_request_target.cpp
     src/http_response.cpp
     src/http_response_headers.cpp
+    src/http_response_headers_stage.cpp
     src/http_response_stream.cpp
     src/http_server_sent_events.cpp
+    src/http_structured_field.cpp
     src/http_target_origin.cpp
     src/http_transfer_coding.cpp
     src/http_uri_syntax.cpp
@@ -113,7 +115,6 @@ set(ruvia_http_headers
     include/ruvia/http1_server_request.h
     include/ruvia/http1_server_response.h
     include/ruvia/http2_frame.h
-    include/ruvia/http2_push.h
     include/ruvia/http_authority.h
     include/ruvia/http_codec_memory.h
     include/ruvia/http_cache.h
@@ -173,6 +174,7 @@ if(RUVIA_ENABLE_HTTP2)
         include/ruvia/http2_connection.h
         include/ruvia/http2_hpack.h
         include/ruvia/http2_observation.h
+        include/ruvia/http2_push.h
     )
 endif()
 if(RUVIA_ENABLE_HTTP3)
@@ -180,6 +182,7 @@ if(RUVIA_ENABLE_HTTP3)
         include/ruvia/http3_connection.h
         include/ruvia/http3_observation.h
         include/ruvia/http3_quic_connection.h
+        include/ruvia/quic_types.h
     )
 endif()
 ruvia_install_public_headers(http ${ruvia_http_headers})

@@ -44,7 +44,9 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
+#ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_push.h"
+#endif
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
@@ -241,7 +243,9 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     config_(std::move(config)),
     origin_(config_.fixed_origin_ ? std::optional(config_.origin()) : std::nullopt),
     advertisements_(worker_, config_.advertisements_),
+#ifdef RUVIA_ENABLE_HTTP2
     pushes_(),
+#endif
     result_budget_domain_(services.result_budget_),
     worker_limits_(services.limits_),
     tls_context_(asio::ssl::context::tls_client),
@@ -293,8 +297,7 @@ task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop
 }
 
 std::uint64_t http_client_pool::next_connection_id() noexcept {
-    static std::atomic<std::uint64_t> next{0};
-    const auto id = next.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto id = worker_limits_ != nullptr ? worker_limits_->next_connection_id() : ++next_connection_id_;
     if (id == 0) {
         std::terminate();
     }
@@ -642,7 +645,9 @@ task<void> http_client_pool::join() {
     }
 #endif
     response_memory_->detach_transport_bindings(*this);
+#ifdef RUVIA_ENABLE_HTTP2
     pushes_.clear();
+#endif
     advertisements_.retire();
     response_memory_.reset();
     unlink_all_idle();
@@ -718,6 +723,7 @@ void http_client_pool::reprioritize(http_client_response_state& state_value, htt
     throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3");
 }
 
+#ifdef RUVIA_ENABLE_HTTP2
 std::optional<http_client_push> http_client_pool::next_push() {
     if (!worker_.is_current()) {
         throw std::logic_error("push requires its owner worker");
@@ -729,6 +735,7 @@ std::optional<http_client_push> http_client_pool::next_push() {
     pushes_.pop_front();
     return result_value;
 }
+#endif
 
 void http_client_pool::spawn_request(http_client_request_storage request, operation_options options, http_client_response_state& state_value) {
     state_value.buffered_limit_ = config_.max_response_bytes_;
@@ -1861,6 +1868,7 @@ http_client_worker_services make_http_client_worker_services(const http_client_w
 }
 }  // namespace ruvia::detail
 
+#ifdef RUVIA_ENABLE_HTTP2
 namespace ruvia {
 http_client_push::http_client_push(http_client_response response) noexcept :
     response_(std::move(response)) {}
@@ -1908,3 +1916,4 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_push::
     return push_mode.response_.receive(http_client_response(state_value), "HTTP push failed before its response head", std::move(operation));
 }
 }  // namespace ruvia
+#endif

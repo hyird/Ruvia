@@ -104,12 +104,15 @@ struct http_client_redirect_authority final {
     bool same_origin_;
 };
 
-[[nodiscard]] std::optional<http_client_redirect_authority> parse_http_client_redirect_authority(const http_origin_view& origin, http_scheme target_scheme, std::string_view authority) noexcept {
+[[nodiscard]] std::optional<http_client_redirect_authority> parse_http_client_redirect_authority(const http_origin_view& origin, http_scheme target_scheme, std::string_view authority, bool require_connectable = false) noexcept {
     const auto parsed_value = parse_http_authority(authority);
     if (!parsed_value) {
         return std::nullopt;
     }
     const auto port = parsed_value->effective_port(detail::http_scheme_default_port(target_scheme));
+    if (require_connectable && (port.value() == 0 || parsed_value->host_kind() == http_host_kind::ipv_future)) {
+        return std::nullopt;
+    }
     return http_client_redirect_authority{
         .host_ = parsed_value->host(),
         .port_ = port,
@@ -181,7 +184,7 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
     if (reference.starts_with("//")) {
         reference.remove_prefix(2);
         const auto authority = reference.substr(0, reference.find_first_of("/?"));
-        const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, authority);
+        const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, authority, true);
         if (!parsed_value) {
             return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }

@@ -27,7 +27,9 @@
 #include "http_client_request_storage.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
+#ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_push.h"
+#endif
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_client_types.h"
@@ -796,6 +798,7 @@ public:
     std::unique_ptr<http_client_request> redirect_request_;
 };
 
+#ifdef RUVIA_ENABLE_HTTP2
 // Optional heavy mode for accepted HTTP/2 server pushes.
 struct http_client_push_state final {
     http_client_push_state(const worker_ref& worker_value, http2_push_request&& request) noexcept :
@@ -807,6 +810,7 @@ struct http_client_push_state final {
     http2_push_request promised_request_;
     http_client_response_handoff response_;
 };
+#endif
 
 enum class http_client_response_transport : std::uint8_t {
     unassigned,
@@ -987,8 +991,12 @@ class http_client_response_state final {
     using mode_variant = std::variant<
         std::vector<http_header>,
         http_client_charged_box<http_client_tunnel_state>,
-        http_client_charged_box<http_client_upload_state>,
-        http_client_charged_box<http_client_push_state>>;
+        http_client_charged_box<http_client_upload_state>
+#ifdef RUVIA_ENABLE_HTTP2
+        ,
+        http_client_charged_box<http_client_push_state>
+#endif
+        >;
     mode_variant mode_;
     http_client_charged_box<http_client_exchange_control_state> exchange_;
 
@@ -1052,10 +1060,12 @@ public:
         auto& box = mode_.emplace<http_client_charged_box<http_client_upload_state>>(memory_domain_, memory_domain_.worker(), config);
         return *box;
     }
+#ifdef RUVIA_ENABLE_HTTP2
     [[nodiscard]] http_client_push_state& emplace_push_mode(http2_push_request&& request) {
         auto& box = mode_.emplace<http_client_charged_box<http_client_push_state>>(memory_domain_, memory_domain_.worker(), std::move(request));
         return *box;
     }
+#endif
 
     [[nodiscard]] bool has_informational_callback() const noexcept {
         const auto* ex = exchange_control();
@@ -1268,6 +1278,7 @@ public:
         const auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
         return box != nullptr ? box->get() : nullptr;
     }
+#ifdef RUVIA_ENABLE_HTTP2
     [[nodiscard]] http_client_push_state* push() noexcept {
         auto* box = std::get_if<http_client_charged_box<http_client_push_state>>(&mode_);
         return box != nullptr ? box->get() : nullptr;
@@ -1276,6 +1287,7 @@ public:
         const auto* box = std::get_if<http_client_charged_box<http_client_push_state>>(&mode_);
         return box != nullptr ? box->get() : nullptr;
     }
+#endif
     [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept {
         auto* value = tunnel();
         return value && value->accepted_ ? value : nullptr;

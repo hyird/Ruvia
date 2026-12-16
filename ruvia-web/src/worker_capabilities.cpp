@@ -270,6 +270,16 @@ void worker_capabilities::close_now() noexcept {
     }
 }
 
+void worker_capabilities::retire_immediately() noexcept {
+    stopped_ = true;
+    for (auto it = extensions_.rbegin(); it != extensions_.rend(); ++it) {
+        it->close();
+    }
+    release_retained_io();
+    worker_services_.states_ = nullptr;
+    worker_states_.reset();
+}
+
 task<void> worker_capabilities::stop() {
     if (std::exchange(stopped_, true)) {
         co_return;

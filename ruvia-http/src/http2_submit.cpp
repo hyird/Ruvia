@@ -379,12 +379,21 @@ http_submit_status http2_engine::submit_reset(std::uint32_t stream_id, http2_err
     if ((role_ == http_connection_role::server && stream->remote_head_pending()) || (stream->closed() && error != http2_error_code::protocol_error)) {
         return http_submit_status::invalid_state;
     }
-    if (!stream->closed()) {
-        submit_owner_reset(stream_id, error);
+    // Pre-reserve both potential owner resets (stream + pending push promise)
+    // before mutating nghttp2 state; any failure once nghttp2 has queued a
+    // reset poisons the connection so engine and nghttp2 never diverge.
+    reserve_geometric(owner_resets_, owner_resets_.size() + 2);
+    try {
+        if (!stream->closed()) {
+            submit_owner_reset(stream_id, error);
+        }
+        cancel_push_promise_on(stream_id);
+        (void)close_stream(stream, http_stream_close_source::local, error, close_notification_type::owner_already_knows);
+        flush_session();
+    } catch (...) {
+        fail_connection(http2_error_code::internal_error);
+        throw;
     }
-    cancel_push_promise_on(stream_id);
-    (void)close_stream(stream, http_stream_close_source::local, error, close_notification_type::owner_already_knows);
-    flush_session();
     return http_submit_status::accepted;
 }
 

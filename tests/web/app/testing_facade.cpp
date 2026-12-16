@@ -2376,4 +2376,47 @@ TEST(Ruvia, outbound_io_lookup_returns_empty_category_without_dangling_on_tempor
     EXPECT_EQ(record_miss.duration_micros_, 0U);
 }
 
+TEST(Ruvia, testing_facade_destroyed_after_external_loop_stops_retires_worker_state) {
+    struct tracked_state final {
+        explicit tracked_state(std::atomic<int>& destroyed) noexcept :
+            destroyed_(&destroyed) {}
+        tracked_state(tracked_state&& other) noexcept :
+            destroyed_(std::exchange(other.destroyed_, nullptr)) {}
+        tracked_state& operator=(tracked_state&&) = delete;
+        ~tracked_state() {
+            if (destroyed_ != nullptr) {
+                destroyed_->fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        std::atomic<int>* destroyed_;
+    };
+
+    std::atomic<int> destroyed{0};
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    std::jthread worker_thread([&attachment] {
+        attachment.run();
+    });
+
+    {
+        ruvia::test_app app(loop);
+        app.controllers<testing_facade_core_tests::testing_facade_controller>();
+        app.use_worker_state<tracked_state>([&destroyed] {
+            return tracked_state(destroyed);
+        });
+        const auto response = app.dispatch(ruvia::test_request::get("/t/hello"));
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+
+        // Sealed host must reject configuration mutation with logic_error before
+        // validating malformed arguments such as prefix "/".
+        EXPECT_THROW(app.use_at<testing_facade_core_tests::testing_facade_stamp>({.prefix_ = "/"}), std::logic_error);
+        EXPECT_THROW(app.on_error_at({.prefix_ = "/", .handler_ = nullptr}), std::logic_error);
+
+        attachment.request_stop();
+        worker_thread.join();
+    }
+    EXPECT_EQ(destroyed.load(std::memory_order_relaxed), 1);
+}
+
 }  // namespace testing_facade_extension_tests

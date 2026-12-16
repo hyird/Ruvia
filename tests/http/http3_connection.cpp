@@ -4766,3 +4766,29 @@ TEST(Ruvia, http3_qpack_cancel_overflow_poisoning_is_reported) {
     EXPECT_TRUE(connection_failed);
     EXPECT_EQ(peers.client_.connection_error(), ruvia::http3_error_code::internal_error);
 }
+
+TEST(Ruvia, http3_rejects_malformed_headers_nghttp3_would_silently_strip) {
+    for (const auto& bad_field : std::array<http3_wire_field, 4>{{
+             {"", "empty-name"},
+             {"bad name", "value"},
+             {"x-ctrl", "line1\r\nline2"},
+             {"host", "evil.test@victim.test"},
+         }}) {
+        SCOPED_TRACE(bad_field.name_);
+        bool observed_bad = false;
+        ruvia::http3_server_options server_opts;
+        server_opts.field_observer_ = +[](void* ctx, const ruvia::http3_field_metadata& field) noexcept {
+            auto* flag = static_cast<bool*>(ctx);
+            if (field.phase_ == ruvia::http3_field_observation_phase::field &&
+                (field.name_.empty() || field.name_ == "bad name" || field.name_ == "x-ctrl" || field.name_ == "host")) {
+                *flag = true;
+            }
+        };
+        server_opts.observer_context_ = &observed_bad;
+        http3_peers peers(server_opts);
+        const std::vector<http3_wire_field> fields{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, bad_field};
+        const auto received = receive_request(peers, fields, true);
+        EXPECT_TRUE(rejected(received, peers.server_));
+        EXPECT_TRUE(observed_bad);
+    }
+}

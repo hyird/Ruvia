@@ -628,7 +628,7 @@ private:
         value_(value),
         bounds_(std::move(options)) {}
 
-    static void run_completion(worker_completion_node* node_value) noexcept {
+    static void run_completion(worker_completion_node* node_value) {
         auto* const waiter = static_cast<channel_send_operation*>(node_value);
         waiter->bounds_.cancel_deadline();
         waiter->completion_.continuation().resume();
@@ -847,7 +847,7 @@ private:
         state_(std::move(state_value)),
         bounds_(std::move(options)) {}
 
-    static void run_completion(worker_completion_node* node_value) noexcept {
+    static void run_completion(worker_completion_node* node_value) {
         auto* const waiter = static_cast<channel_receive_operation*>(node_value);
         waiter->bounds_.cancel_deadline();
         waiter->completion_.continuation().resume();

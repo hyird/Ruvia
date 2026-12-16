@@ -624,45 +624,118 @@ public:
         }
     }
     void stage(listen_config_source source, listener_stage operation) {
-        owned_listen_configs candidate;
-        std::shared_ptr<owned_listen_configs> prepared;
-        std::vector<std::shared_ptr<owned_listen_configs>> retired;
+        std::vector<native_socket> unowned_sockets;
+        unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
+        bool open = true;
+        bool started = false;
+        bool repeated = false;
         {
             std::lock_guard lock(config_mutex_);
             const auto owns_socket = [this](native_socket socket) noexcept {
                 return owns_staged_listener_socket(socket);
             };
-            candidate.acquire(source, owns_socket);
+            open = is_open();
+            started = startup_requested_;
+            repeated = owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
+        }
+        if (!open) {
+            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
             require_open();
-            if (startup_requested_) {
-                throw std::logic_error(operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup");
-            }
-            if (candidate.configs_.empty()) {
-                throw std::invalid_argument("listen config list must not be empty");
-            }
-            if (operation == listener_stage::append) {
-                for (const auto& existing : staged_) {
-                    ensure_distinct_listen_endpoints(*existing, candidate);
+        }
+        if (started) {
+            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+            throw std::logic_error(operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup");
+        }
+        if (repeated) {
+            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+            throw std::invalid_argument("a listener socket was handed over twice");
+        }
+
+        auto prepared = std::make_shared<owned_listen_configs>();
+        prepared->acquire_unowned(source);
+        if (prepared->configs_.empty()) {
+            throw std::invalid_argument("listen config list must not be empty");
+        }
+
+        std::vector<std::shared_ptr<owned_listen_configs>> retired;
+        if (operation == listener_stage::replace) {
+            retired.reserve(1U);
+        }
+        for (;;) {
+            std::size_t needed_staged = 0;
+            bool committed = false;
+            {
+                std::lock_guard lock(config_mutex_);
+                const auto owns_socket = [this](native_socket socket) noexcept {
+                    return owns_staged_listener_socket(socket);
+                };
+                if (!is_open()) {
+                    prepared->disown_matching_sockets(owns_socket);
+                    require_open();
+                }
+                if (startup_requested_) {
+                    prepared->disown_matching_sockets(owns_socket);
+                    throw std::logic_error(operation == listener_stage::replace ? "set_listeners() is only available before HTTP server group startup" : "listen() is only available before HTTP server group startup");
+                }
+                if (prepared->has_matching_socket(owns_socket)) {
+                    prepared->disown_matching_sockets(owns_socket);
+                    throw std::invalid_argument("a listener socket was handed over twice");
+                }
+                if (operation == listener_stage::append) {
+                    for (const auto& existing : staged_) {
+                        ensure_distinct_listen_endpoints(*existing, *prepared);
+                    }
+                    if (staged_.size() == staged_.capacity()) {
+                        needed_staged = (std::max)(staged_.capacity() * 2U, std::size_t{4});
+                    } else {
+                        staged_.push_back(std::move(prepared));
+                        committed = true;
+                    }
+                } else {
+                    retired.push_back(std::move(prepared));
+                    retired.swap(staged_);
+                    committed = true;
                 }
             }
-            prepared = std::make_shared<owned_listen_configs>(std::move(candidate));
-            if (operation == listener_stage::replace) {
-                retired.push_back(std::move(prepared));
-                retired.swap(staged_);
-            } else {
-                staged_.push_back(std::move(prepared));
+            if (committed) {
+                return;
+            }
+            std::vector<std::shared_ptr<owned_listen_configs>> grown_staged;
+            grown_staged.reserve(needed_staged);
+            std::vector<std::shared_ptr<owned_listen_configs>> retired_growth;
+            {
+                std::lock_guard lock(config_mutex_);
+                require_open();
+                if (startup_requested_) {
+                    throw std::logic_error("listen() is only available before HTTP server group startup");
+                }
+                if (staged_.capacity() < grown_staged.capacity()) {
+                    for (auto& existing : staged_) {
+                        grown_staged.push_back(std::move(existing));
+                    }
+                    retired_growth.swap(staged_);
+                    staged_.swap(grown_staged);
+                }
             }
         }
     }
     [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source) {
-        owned_listen_configs input;
+        std::vector<native_socket> unowned_sockets;
+        unowned_sockets.reserve(owned_listen_configs::count_inherited_sockets(source));
+        bool repeated = false;
         {
             std::lock_guard lock(config_mutex_);
             const auto owns_socket = [this](native_socket socket) noexcept {
                 return owns_staged_listener_socket(socket);
             };
-            input.acquire(source, owns_socket);
+            repeated = owned_listen_configs::scan_inherited_sockets(source, owns_socket, unowned_sockets);
         }
+        if (repeated) {
+            owned_listen_configs::discard_rejected_source(source, unowned_sockets);
+            throw std::invalid_argument("a listener socket was handed over twice");
+        }
+        owned_listen_configs input;
+        input.acquire_unowned(source);
         return input;
     }
     void clear_staged() {
@@ -1410,6 +1483,17 @@ private:
             }
         }
         return failure;
+    }
+    [[nodiscard]] bool is_open() const noexcept {
+        if (closing_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        for (const auto& worker : workers_) {
+            if (!worker->loop_.valid() || !worker->loop_.worker().accepting()) {
+                return false;
+            }
+        }
+        return true;
     }
     void require_open() const {
         if (closing_.load(std::memory_order_acquire)) {

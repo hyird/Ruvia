@@ -1257,6 +1257,69 @@ void http3_worker_directory::unregister_endpoint(std::size_t worker_index, http3
 }
 
 #if !defined(_WIN32)
+namespace {
+
+[[nodiscard]] std::vector<int> bind_listener_socket_fds(std::size_t worker_count, const asio::ip::udp::endpoint& configured_endpoint, const quic_endpoint_secret& secret, inherited_listener_sockets* inherited, std::optional<bool> ipv6_only) {
+    std::vector<unique_udp_fd> opened;
+    opened.reserve(worker_count);
+    if (inherited != nullptr && !inherited->udp().empty()) {
+        // Validated as bound to this endpoint, one per worker in worker order:
+        // the group's members as the kernel numbers them.
+        for (const auto fd : inherited->claim_udp()) {
+            opened.emplace_back(fd);
+        }
+    } else {
+        asio::ip::udp::endpoint bound_endpoint = configured_endpoint;
+        for (std::size_t index = 0; index < worker_count; ++index) {
+            auto fd = open_reuseport_udp_fd(configured_endpoint.protocol(), bound_endpoint.data(), static_cast<socklen_t>(bound_endpoint.size()), ipv6_only);
+            if (index == 0) {
+                auto length = static_cast<socklen_t>(bound_endpoint.capacity());
+                if (::getsockname(fd.get(), bound_endpoint.data(), &length) != 0) {
+                    throw std::system_error(errno, asio::system_category(), "failed to query HTTP/3 UDP listener endpoint");
+                }
+                bound_endpoint.resize(length);
+            }
+            opened.push_back(std::move(fd));
+        }
+    }
+    if (opened.size() != worker_count) {
+        throw std::invalid_argument("HTTP/3 listener sockets must number one per worker");
+    }
+#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
+    attach_reuseport_cbpf(opened.front().get(), secret, worker_count);
+#else
+    (void)secret;
+#endif
+    std::vector<int> fds(worker_count, -1);
+    for (std::size_t index = 0; index < opened.size(); ++index) {
+        fds[index] = opened[index].release();
+    }
+    return fds;
+}
+
+}  // namespace
+
+void http3_worker_directory::prepare_listener_sockets(std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const quic_endpoint_secret& secret, inherited_listener_sockets* inherited, std::optional<bool> ipv6_only) {
+    auto fds = bind_listener_socket_fds(slots_.size(), configured_endpoint, secret, inherited, ipv6_only);
+    try {
+        const std::lock_guard<std::mutex> lock(bind_mutex_);
+        auto [it, inserted] = listener_sockets_.try_emplace(listener_index);
+        if (!inserted) {
+            throw std::logic_error("HTTP/3 listener sockets already prepared");
+        }
+        it->second.fds_.swap(fds);
+        it->second.remaining_claims_ = slots_.size();
+        it->second.initializing_ = false;
+    } catch (...) {
+        for (int& fd : fds) {
+            if (fd >= 0) {
+                (void)::close(std::exchange(fd, -1));
+            }
+        }
+        throw;
+    }
+}
+
 void http3_worker_directory::open_listener_socket(std::size_t worker_index, std::size_t listener_index, const asio::ip::udp::endpoint& configured_endpoint, const quic_endpoint_secret& secret, inherited_listener_sockets* inherited, asio::ip::udp::socket& socket, std::optional<bool> ipv6_only) {
     if (worker_index >= slots_.size()) {
         throw std::invalid_argument("invalid HTTP/3 worker index");
@@ -1265,7 +1328,7 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
     {
         std::unique_lock<std::mutex> lock(bind_mutex_);
         auto& group = listener_sockets_[listener_index];
-        if (group.fds_.empty()) {
+        if (group.fds_.empty() && !group.init_error_) {
             if (!group.initializing_) {
                 group.initializing_ = true;
                 should_initialize = true;
@@ -1278,43 +1341,10 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
         }
     }
     if (should_initialize) {
-        std::vector<unique_udp_fd> opened;
         std::vector<int> fds;
         bool committed = false;
         try {
-            opened.reserve(slots_.size());
-            if (inherited != nullptr && !inherited->udp().empty()) {
-                // Validated as bound to this endpoint, one per worker in
-                // worker order: the group's members as the kernel numbers them.
-                for (const auto fd : inherited->claim_udp()) {
-                    opened.emplace_back(fd);
-                }
-            } else {
-                asio::ip::udp::endpoint bound_endpoint = configured_endpoint;
-                for (std::size_t index = 0; index < slots_.size(); ++index) {
-                    auto fd = open_reuseport_udp_fd(configured_endpoint.protocol(), bound_endpoint.data(), static_cast<socklen_t>(bound_endpoint.size()), ipv6_only);
-                    if (index == 0) {
-                        auto length = static_cast<socklen_t>(bound_endpoint.capacity());
-                        if (::getsockname(fd.get(), bound_endpoint.data(), &length) != 0) {
-                            throw std::system_error(errno, asio::system_category(), "failed to query HTTP/3 UDP listener endpoint");
-                        }
-                        bound_endpoint.resize(length);
-                    }
-                    opened.push_back(std::move(fd));
-                }
-            }
-            if (opened.size() != slots_.size()) {
-                throw std::invalid_argument("HTTP/3 listener sockets must number one per worker");
-            }
-#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF)
-            attach_reuseport_cbpf(opened.front().get(), secret, slots_.size());
-#else
-            (void)secret;
-#endif
-            fds.resize(slots_.size(), -1);
-            for (std::size_t index = 0; index < opened.size(); ++index) {
-                fds[index] = opened[index].release();
-            }
+            fds = bind_listener_socket_fds(slots_.size(), configured_endpoint, secret, inherited, ipv6_only);
             {
                 const std::lock_guard<std::mutex> lock(bind_mutex_);
                 auto& group = listener_sockets_[listener_index];
@@ -1326,12 +1356,18 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
             bind_cv_.notify_all();
         } catch (...) {
             if (!committed) {
+                auto failure = std::current_exception();
                 {
                     const std::lock_guard<std::mutex> lock(bind_mutex_);
                     if (const auto it = listener_sockets_.find(listener_index); it != listener_sockets_.end()) {
                         it->second.initializing_ = false;
                         if (it->second.fds_.empty()) {
-                            listener_sockets_.erase(it);
+                            if (slots_.size() > 1) {
+                                it->second.init_error_ = failure;
+                                it->second.remaining_claims_ = slots_.size() - 1;
+                            } else {
+                                listener_sockets_.erase(it);
+                            }
                         }
                     }
                 }
@@ -1346,18 +1382,29 @@ void http3_worker_directory::open_listener_socket(std::size_t worker_index, std:
         }
     }
     int claimed_fd = -1;
+    std::exception_ptr init_error;
     {
         std::unique_lock<std::mutex> lock(bind_mutex_);
         bind_cv_.wait(lock, [&] {
             const auto it = listener_sockets_.find(listener_index);
             return it == listener_sockets_.end() || !it->second.initializing_;
         });
-        if (const auto it = listener_sockets_.find(listener_index); it != listener_sockets_.end() && worker_index < it->second.fds_.size()) {
-            claimed_fd = std::exchange(it->second.fds_[worker_index], -1);
-            if (claimed_fd >= 0 && it->second.remaining_claims_ != 0 && --it->second.remaining_claims_ == 0) {
-                listener_sockets_.erase(it);
+        if (const auto it = listener_sockets_.find(listener_index); it != listener_sockets_.end()) {
+            if (it->second.init_error_) {
+                init_error = it->second.init_error_;
+                if (it->second.remaining_claims_ == 0 || --it->second.remaining_claims_ == 0) {
+                    listener_sockets_.erase(it);
+                }
+            } else if (worker_index < it->second.fds_.size()) {
+                claimed_fd = std::exchange(it->second.fds_[worker_index], -1);
+                if (claimed_fd >= 0 && it->second.remaining_claims_ != 0 && --it->second.remaining_claims_ == 0) {
+                    listener_sockets_.erase(it);
+                }
             }
         }
+    }
+    if (init_error) {
+        std::rethrow_exception(init_error);
     }
     if (claimed_fd < 0) {
         throw std::logic_error("HTTP/3 listener socket already claimed by worker");

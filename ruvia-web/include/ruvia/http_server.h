@@ -1,12 +1,9 @@
 #pragma once
 
-#include <algorithm>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -559,10 +556,10 @@ struct http_server_callbacks final {
     // Every ClientHello a TLS listener receives, over TCP and for HTTP/3,
     // before certificate selection; a HelloRetryRequest yields a second record.
     tls_client_hello_callback tls_client_hello_{};
+#if defined(RUVIA_ENABLE_HTTP2)
     // The decrypted input of every HTTP/2 connection -- TLS with ALPN h2 and
     // cleartext prior knowledge alike -- once per read, before parsing.
     http2_input_callback http2_input_{};
-#if defined(RUVIA_ENABLE_HTTP2)
     // Typed frame and HPACK facts from the protocol parser, in wire order.
     http2_frame_callback http2_frame_{};
     http2_headers_callback http2_headers_{};

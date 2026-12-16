@@ -420,9 +420,27 @@ public:
     owned_listen_configs& operator=(owned_listen_configs&&) = delete;
     ~owned_listen_configs();
 
-    // Acquires input into an empty owner. On failure any partial configuration
-    // stays here so its resources can be destroyed outside the host lock.
-    void acquire(listen_config_source source, listener_socket_lookup owns_socket);
+    // Counts inherited sockets in `source` so callers can pre-reserve storage
+    // outside a host lock.
+    [[nodiscard]] static std::size_t count_inherited_sockets(listen_config_source source) noexcept;
+    // Scans `source` under the caller's host lock without allocating or closing
+    // sockets. Appends sockets not matched by `owns_socket` into `unowned`
+    // (which the caller pre-reserved) and returns true if any socket in
+    // `source` is already owned by `owns_socket`.
+    [[nodiscard]] static bool scan_inherited_sockets(listen_config_source source, listener_socket_lookup owns_socket, std::vector<native_socket>& unowned) noexcept;
+    // Closes deduplicated `unowned` sockets and cleanses secrets of a movable
+    // `source` outside any host lock when a call rejects `source` before
+    // acquire_unowned().
+    static void discard_rejected_source(listen_config_source source, std::span<const native_socket> unowned) noexcept;
+    // Acquires input into an empty owner after custody has been verified,
+    // performing all copying, address normalization, and socket validation
+    // outside any host lock.
+    void acquire_unowned(listen_config_source source);
+    // Returns true if any socket owned here matches `owns_socket`.
+    [[nodiscard]] bool has_matching_socket(listener_socket_lookup owns_socket) const noexcept;
+    // Clears any inherited socket matched by `owns_socket` so destruction of a
+    // rolled-back owner never closes a socket now owned by the host.
+    void disown_matching_sockets(listener_socket_lookup owns_socket) noexcept;
     [[nodiscard]] std::vector<http_server_listener_definition> load();
     [[nodiscard]] bool owns_socket(native_socket socket) const noexcept;
     [[nodiscard]] bool needs_tls_preparation() const noexcept;

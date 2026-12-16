@@ -38,6 +38,23 @@
 
 namespace ruvia::detail {
 
+struct request_name_value_list_access final {
+    [[nodiscard]] static request_name_value_list make(std::vector<http_header_view> fields = {}) noexcept {
+        return request_name_value_list(std::move(fields));
+    }
+    [[nodiscard]] static request_name_value_list borrow_headers(std::span<const http_header_view> headers) noexcept {
+        return request_name_value_list(headers);
+    }
+
+    static void reserve(request_name_value_list& list, std::size_t count) {
+        list.reserve(count);
+    }
+
+    static void push_back(request_name_value_list& list, http_header_view value) {
+        list.push_back(value);
+    }
+};
+
 class decoded_request_body_pipeline;
 
 // Intrusive pre-commit hook node stored on the registering middleware frame.
@@ -820,5 +837,7 @@ public:
 private:
     read_type read_;
 };
+
+[[nodiscard]] multipart_reader make_request_multipart_reader(const http_request& request, body_reader& body_stream);
 
 }  // namespace ruvia::detail

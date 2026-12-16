@@ -1186,8 +1186,8 @@ template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
 #define RUVIA_DB_JOIN_COLUMNS(...) ::ruvia::db_join_columns<__VA_ARGS__>
 #define RUVIA_DB_INVERSE(name) ::ruvia::db_inverse<::ruvia::fixed_string{#name}>
 #define RUVIA_DB_JOIN_TABLE(table, owner_columns_type, inverse_columns_type) ::ruvia::db_join_table<::ruvia::fixed_string{table}, owner_columns_type, inverse_columns_type>
-#define RUVIA_DB_MANY_TO_ONE(name, target, ...) ::ruvia::db_many_to_one<::ruvia::fixed_string{#name}, target, __VA_ARGS__>
-#define RUVIA_DB_ONE_TO_ONE(name, target, ...) ::ruvia::db_one_to_one<::ruvia::fixed_string{#name}, target, __VA_ARGS__>
+#define RUVIA_DB_MANY_TO_ONE(name, target, ...) ::ruvia::db_many_to_one<::ruvia::fixed_string{#name}, target __VA_OPT__(, ) __VA_ARGS__>
+#define RUVIA_DB_ONE_TO_ONE(name, target, ...) ::ruvia::db_one_to_one<::ruvia::fixed_string{#name}, target __VA_OPT__(, ) __VA_ARGS__>
 #define RUVIA_DB_ONE_TO_MANY(name, target, inverse) ::ruvia::db_one_to_many<::ruvia::fixed_string{#name}, target, ::ruvia::fixed_string{#inverse}>
 #define RUVIA_DB_MANY_TO_MANY(name, target, mapping_type) ::ruvia::db_many_to_many<::ruvia::fixed_string{#name}, target, mapping_type>
 #define RUVIA_DB_RELATIONS(...) ::ruvia::db_relation_pack<__VA_ARGS__>
@@ -1282,10 +1282,10 @@ public:
 };
 
 #define RUVIA_DB_ENTITY(name, table, ...) \
-    struct name final : ::ruvia::db_entity_base<name, ::ruvia::fixed_string{table}, __VA_ARGS__> {}
+    struct name final : ::ruvia::db_entity_base<name, ::ruvia::fixed_string{table} __VA_OPT__(, ) __VA_ARGS__> {}
 
 #define RUVIA_DB_PROJECTION(name, ...) \
-    struct name final : ::ruvia::db_projection_base<name, __VA_ARGS__> {}
+    struct name final : ::ruvia::db_projection_base<name __VA_OPT__(, ) __VA_ARGS__> {}
 
 }  // namespace ruvia
 

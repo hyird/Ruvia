@@ -27,6 +27,7 @@
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_framing_fields.h"
+#include "http_multiplexed_stream_access.h"
 #include "http_response_framing.h"
 #include "http_stream_event_queue.h"
 #include "indexed_stream_table.h"
@@ -763,8 +764,7 @@ private:
     std::optional<http2_goaway_event> peer_goaway_;
 
     std::uint32_t malformed_request_streams_{0};
-    std::uint64_t peer_reset_streams_{0};
-    std::uint64_t completed_responses_{0};
+    std::uint64_t unprocessed_reset_debt_{0};
     std::uint32_t undrained_control_frames_{0};
     std::uint32_t max_non_progress_frames_{0};
     std::uint32_t non_progress_frames_{0};

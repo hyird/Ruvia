@@ -3,7 +3,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,7 +20,9 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
+#ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_push.h"
+#endif
 #include "ruvia/http_authority.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client_types.h"
@@ -377,7 +378,9 @@ private:
     friend class detail::http_client_tunnel_state;
     friend class detail::http_capsule_stream_state;
     friend class detail::http_client_response_handoff;
+#ifdef RUVIA_ENABLE_HTTP2
     friend class http_client_push;
+#endif
     friend class http_client_request_body_writer;
     friend class http_client_request;
 
@@ -537,6 +540,7 @@ private:
     detail::http_client_advertisement_state* state_{};
 };
 
+#ifdef RUVIA_ENABLE_HTTP2
 // An accepted promise owns its copied request and response storage on the
 // client worker. Destruction cancels unfinished push. Like an ordinary response,
 // it can survive client shutdown but must retire before the event_loop_ref.
@@ -562,6 +566,7 @@ private:
     void release() noexcept;
     http_client_response response_;
 };
+#endif
 
 // One upload lane embedded in its exchange. Each chunk/trailer input is owned
 // before return; completing write() means transport accepted the entire chunk.
@@ -671,7 +676,9 @@ public:
     [[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(std::string_view host, operation_options options = {}) const;
     [[nodiscard]] bool close_connection(std::uint64_t id) const;
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() const;
+#ifdef RUVIA_ENABLE_HTTP2
     [[nodiscard]] std::optional<http_client_push> next_push() const;
+#endif
     [[nodiscard]] std::string_view host() const& RUVIA_LIFETIMEBOUND;
     [[nodiscard]] std::string_view host() const&& = delete;
     [[nodiscard]] port_number port() const;

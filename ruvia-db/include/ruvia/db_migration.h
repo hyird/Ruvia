@@ -12,13 +12,18 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_config.h"
+#include "ruvia/event_loop_ref.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/worker_pool.h"
 
 namespace ruvia {
+
+namespace detail {
+class db_migration_runner;
+}  // namespace detail
 
 // Whether a migration and the row recording it commit together.
 //

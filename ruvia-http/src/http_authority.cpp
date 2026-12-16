@@ -211,6 +211,12 @@ using detail::parse_ipv4_address;
 }
 
 [[nodiscard]] std::optional<std::uint16_t> serialized_origin_default_port(std::string_view scheme) noexcept {
+    return detail::http_serialized_origin_default_port(scheme);
+}
+
+}  // namespace
+
+std::optional<std::uint16_t> detail::http_serialized_origin_default_port(std::string_view scheme) noexcept {
     if (scheme == "ftp") {
         return 21;
     }
@@ -222,8 +228,6 @@ using detail::parse_ipv4_address;
     }
     return std::nullopt;
 }
-
-}  // namespace
 
 std::optional<detail::http_serialized_origin> detail::parse_http_serialized_origin(std::string_view value) noexcept {
     const auto scheme_end = value.find("://");

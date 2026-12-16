@@ -722,7 +722,7 @@ struct tunnel_upgrade_session_operation final {
 template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>
 [[nodiscard]] task<std::optional<http_response>> execute_tunnel_upgrade_session(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, tunnel_request_kind kind, std::string_view pending, commit_upgrade_type commit_upgrade, commit_websocket_type commit_websocket) {
     using operation_type = tunnel_upgrade_session_operation<transport_type, commit_upgrade_type, commit_websocket_type>;
-    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&, kind, pending, commit_upgrade = std::move(commit_upgrade), commit_websocket = std::move(commit_websocket)](auto& session) mutable {
+    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&request, &resolved, &services, &options, &scanner_entry, &inbound, kind, pending, commit_upgrade = std::move(commit_upgrade), commit_websocket = std::move(commit_websocket)](auto& session) mutable {
         return operation_type{
             .version_ = request.protocol_version(),
             .resolved_ = resolved,
@@ -777,7 +777,7 @@ struct websocket_upgrade_session_operation final {
 template <typename stream_type, typename commit_upgrade_type>
 [[nodiscard]] task<std::optional<http_response>> execute_websocket_upgrade_session(const route_table& routes, const http_request& request, const resolved_route& resolved, const context_services& services, const http_server_options& options, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, std::string_view pending_frames, commit_upgrade_type commit_upgrade) {
     using operation_type = websocket_upgrade_session_operation<stream_type, commit_upgrade_type>;
-    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&, pending_frames, commit_upgrade = std::move(commit_upgrade)](auto& session) mutable {
+    return run_http_upgrade_route<operation_type>(routes, request, resolved, services, [&resolved, &services, &options, &scanner_entry, &inbound, pending_frames, commit_upgrade = std::move(commit_upgrade)](auto& session) mutable {
         return operation_type{
             .resolved_ = resolved,
             .websocket_endpoint_ = *resolved.route().endpoint().websocket(),

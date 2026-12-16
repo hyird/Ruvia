@@ -357,7 +357,7 @@ private:
         (void)state_->wait_slot().detach(this);
     }
 
-    static void run_completion(worker_completion_node* node) noexcept {
+    static void run_completion(worker_completion_node* node) {
         auto* const waiter = static_cast<worker_single_wait_awaiter*>(node);
         waiter->bounds_.cancel_deadline();
         waiter->completion_.continuation().resume();

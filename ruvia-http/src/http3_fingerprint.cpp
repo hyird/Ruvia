@@ -1,11 +1,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <new>
-#include <stdexcept>
 
 #include "http_fingerprint.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/http3_connection.h"
 
 namespace ruvia {
@@ -29,26 +26,18 @@ void http3_fingerprint_collector::observe_frame(const http3_frame_metadata& fram
     if (phase_ != phase::collecting) {
         return;
     }
-    try {
-        ++frames_seen_;
-        if (frames_seen_ > max_frames_ || frame.payload_length_ > max_bytes_ - bytes_seen_) {
+    ++frames_seen_;
+    if (frames_seen_ > max_frames_ || frame.payload_length_ > max_bytes_ - bytes_seen_) {
+        phase_ = phase::failed;
+        return;
+    }
+    bytes_seen_ += static_cast<std::size_t>(frame.payload_length_);
+    // Client unidirectional control stream has stream_id % 4 == 2 (usually stream 2).
+    if ((frame.stream_id_ % 4) == 2) {
+        if ((!control_frames_.empty() && !control_frames_.push_back(';')) || !detail::append_fingerprint_decimal(control_frames_, static_cast<std::uint64_t>(frame.type_)) || !control_frames_.push_back(':') || !detail::append_fingerprint_decimal(control_frames_, frame.payload_length_)) {
             phase_ = phase::failed;
             return;
         }
-        bytes_seen_ += static_cast<std::size_t>(frame.payload_length_);
-        // Client unidirectional control stream has stream_id % 4 == 2 (usually stream 2).
-        if ((frame.stream_id_ % 4) == 2) {
-            if (!control_frames_.empty()) {
-                control_frames_.push_back(';');
-            }
-            append_decimal(control_frames_, static_cast<std::uint64_t>(frame.type_));
-            control_frames_.push_back(':');
-            append_decimal(control_frames_, frame.payload_length_);
-        }
-    } catch (const std::bad_alloc&) {
-        phase_ = phase::failed;
-    } catch (const std::length_error&) {
-        phase_ = phase::failed;
     }
 }
 
@@ -56,56 +45,46 @@ void http3_fingerprint_collector::observe_field(const http3_field_metadata& fiel
     if (phase_ != phase::collecting || field.section_ != http3_field_section_kind::header) {
         return;
     }
-    try {
-        switch (field.phase_) {
-            case http3_field_observation_phase::begin:
+    switch (field.phase_) {
+        case http3_field_observation_phase::begin:
+            if ((field.stream_id_ % 4) != 0) {
+                phase_ = phase::failed;
+                return;
+            }
+            if (!first_request_stream_id_.has_value()) {
+                first_request_stream_id_ = field.stream_id_;
+            }
+            break;
+        case http3_field_observation_phase::field: {
+            if (!first_request_stream_id_.has_value()) {
                 if ((field.stream_id_ % 4) != 0) {
                     phase_ = phase::failed;
                     return;
                 }
-                if (!first_request_stream_id_.has_value()) {
-                    first_request_stream_id_ = field.stream_id_;
-                }
-                break;
-            case http3_field_observation_phase::field: {
-                if (!first_request_stream_id_.has_value()) {
-                    if ((field.stream_id_ % 4) != 0) {
-                        phase_ = phase::failed;
-                        return;
-                    }
-                    first_request_stream_id_ = field.stream_id_;
-                }
-                if (field.stream_id_ != *first_request_stream_id_) {
-                    return;
-                }
-                if (!detail::append_fingerprint_field(field, max_bytes_ - bytes_seen_, "pr", pseudo_headers_, saw_regular_header_)) {
-                    phase_ = phase::failed;
-                    return;
-                }
-                bytes_seen_ += field.name_.size() + field.value_.size();
-                break;
+                first_request_stream_id_ = field.stream_id_;
             }
-            case http3_field_observation_phase::end:
-                if (!first_request_stream_id_.has_value() || field.stream_id_ != *first_request_stream_id_) {
-                    return;
-                }
-                if (pseudo_headers_.empty()) {
-                    phase_ = phase::failed;
-                    return;
-                }
-                fingerprint_.clear();
-                fingerprint_.append(control_frames_);
-                fingerprint_.push_back('|');
-                append_decimal(fingerprint_, *first_request_stream_id_);
-                fingerprint_.push_back('|');
-                fingerprint_.append(pseudo_headers_);
-                phase_ = phase::complete;
-                break;
+            if (field.stream_id_ != *first_request_stream_id_) {
+                return;
+            }
+            if (!detail::append_fingerprint_field(field, max_bytes_ - bytes_seen_, "pr", pseudo_headers_, saw_regular_header_)) {
+                phase_ = phase::failed;
+                return;
+            }
+            bytes_seen_ += field.name_.size() + field.value_.size();
+            break;
         }
-    } catch (const std::bad_alloc&) {
-        phase_ = phase::failed;
-    } catch (const std::length_error&) {
-        phase_ = phase::failed;
+        case http3_field_observation_phase::end:
+            if (!first_request_stream_id_.has_value() || field.stream_id_ != *first_request_stream_id_) {
+                return;
+            }
+            if (pseudo_headers_.empty()) {
+                phase_ = phase::failed;
+                return;
+            }
+            fingerprint_.clear();
+            const bool ok = fingerprint_.append(control_frames_.view()) && fingerprint_.push_back('|') && detail::append_fingerprint_decimal(fingerprint_, *first_request_stream_id_) && fingerprint_.push_back('|') && fingerprint_.append(pseudo_headers_.view());
+            phase_ = ok ? phase::complete : phase::failed;
+            break;
     }
 }
 

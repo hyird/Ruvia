@@ -2348,7 +2348,10 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
     };
     const auto record_server_failure = [&] {
         server_failed = true;
-        batch.possibly_applied_ = batch.committed_prefix_;
+        // Inside an explicit transaction, commands before recv_cmd_idx already
+        // executed and survive if the caller rolls back to an earlier
+        // SAVEPOINT and commits.
+        batch.possibly_applied_ = explicit_transaction ? (std::max)(batch.committed_prefix_, recv_cmd_idx) : batch.committed_prefix_;
         update_commit_progress();
     };
 

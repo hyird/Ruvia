@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "http_field_text.h"
+#include "http_multiplexed_stream_access.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multiplexed_stream.h"

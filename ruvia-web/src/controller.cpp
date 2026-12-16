@@ -382,6 +382,11 @@ host_type& dispatch_configuration<host_type>::edit(change_type&& change) {
 }
 
 template <typename host_type>
+void dispatch_configuration<host_type>::require_editable() {
+    (void)edit([](detail::app_configuration&) noexcept {});
+}
+
+template <typename host_type>
 host_type& dispatch_configuration<host_type>::add_middleware(detail::owned_middleware_descriptor descriptor) {
     return edit([&descriptor](detail::app_configuration& configuration) {
         configuration.add_middleware(std::move(descriptor));
@@ -432,6 +437,7 @@ host_type& dispatch_configuration<host_type>::clear_not_found_handler() & {
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::on_error_at(scoped_error_handler_options options) & {
+    require_editable();
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
         configuration.on_error(std::move(owned));
@@ -440,6 +446,7 @@ host_type& dispatch_configuration<host_type>::on_error_at(scoped_error_handler_o
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::on_not_found_at(scoped_not_found_handler_options options) & {
+    require_editable();
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
         configuration.on_not_found(std::move(owned));

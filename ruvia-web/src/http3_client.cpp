@@ -28,6 +28,7 @@
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
+#include "http_multiplexed_stream_access.h"
 #include "indexed_stream_table.h"
 #include "inline_storage.h"
 #include "ruvia/asio_bridge.h"
@@ -200,12 +201,14 @@ public:
             owner_(owner),
             response_(response),
             deadlines_(deadlines),
-            signal_(owner.pool_.worker()) {}
+            signal_(owner.pool_.worker()),
+            input_mark_(owner.input_packets_) {}
 
         session& owner_;
         http_client_response_state& response_;
         client_exchange_deadline_tracker deadlines_;
         worker_signal signal_;
+        std::uint64_t input_mark_{0};
         std::optional<http_stream_id> id_;
         std::optional<error_code> error_;
         std::exception_ptr failure_;
@@ -538,6 +541,9 @@ public:
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
         }
         if (item.deadlines_.active_deadline().expired()) {
+            if (input_packets_ == item.input_mark_) {
+                close(std::make_error_code(std::errc::timed_out));
+            }
             throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 operation timed out");
         }
         if (retired_) {
@@ -571,7 +577,14 @@ public:
             pool_.worker(),
             item.deadlines_,
             [&item]() noexcept {
-            item.owner_.cancel(item, std::make_error_code(std::errc::timed_out));
+            // A stream timeout during which the QUIC connection received no
+            // packets indicates a blackholed/dead peer; retire the connection
+            // rather than returning it to the idle pool.
+            if (item.owner_.input_packets_ == item.input_mark_) {
+                item.owner_.close(std::make_error_code(std::errc::timed_out));
+            } else {
+                item.owner_.cancel(item, std::make_error_code(std::errc::timed_out));
+            }
         },
             [&item](std::exception_ptr failure) noexcept {
             item.owner_.fail_stream(item, std::move(failure), http3_error_code::request_cancelled);
@@ -1047,6 +1060,7 @@ public:
                     }
                     throw std::system_error(result.code());
                 }
+                ++input_packets_;
                 const auto received = quic_->receive_datagram(path(local, remote), 0, std::span(bytes.data(), result.value()), http3_quic_now());
                 step_quic(received.status_);
                 writer_.notify();
@@ -1316,6 +1330,10 @@ public:
         const auto receive_window = (std::max)(std::uint64_t{64 * 1024}, (std::min)(std::uint64_t{16 * 1024 * 1024}, static_cast<std::uint64_t>(config.max_response_bytes_)));
         const auto remaining = connect_bound.remaining();
         const auto handshake_timeout = remaining ? std::optional{(std::max)(http3_quic_duration(timeout_duration(*remaining)), std::chrono::nanoseconds{1})} : std::nullopt;
+        // Pool idle eviction is enforced by idle_timer_ once all streams close,
+        // and dead-peer active streams retire the connection on stream timeout
+        // when no packets arrived; do not clamp QUIC max_idle_timeout to the
+        // pool idle timeout, which can be shorter than slow in-flight requests.
         const http3_quic_client_options options{
             .configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks,
             .owner_callbacks_ = owner_callbacks,
@@ -1501,6 +1519,7 @@ public:
     std::optional<error_code> connect_error_;
     std::uint64_t generation_{};
     std::uint64_t connection_id_{};
+    std::uint64_t input_packets_{0};
     ip_address peer_ip_{};
     std::size_t requests_{};
     std::chrono::steady_clock::time_point tls_started_at_;
@@ -2367,7 +2386,11 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
     for (;;) {
         self.check(*item);
         if (bound.expired()) {
-            self.cancel(*item, std::make_error_code(std::errc::timed_out));
+            if (self.input_packets_ == item->input_mark_) {
+                self.close(std::make_error_code(std::errc::timed_out));
+            } else {
+                self.cancel(*item, std::make_error_code(std::errc::timed_out));
+            }
             throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 datagram output timeout");
         }
         const auto status = self.quic_->submit_datagram(stream_id, bytes);

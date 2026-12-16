@@ -1102,10 +1102,12 @@ bool http_executor::close_connection(std::uint64_t id) const {
     registration_.require_active();
     return pool_->close_connection(id);
 }
+#ifdef RUVIA_ENABLE_HTTP2
 std::optional<http_client_push> http_executor::next_push() const {
     registration_.require_active();
     return pool_->next_push();
 }
+#endif
 
 std::optional<http_client_advertisement> http_executor::next_advertisement() const {
     registration_.require_active();

@@ -964,7 +964,7 @@ public:
 };
 
 #define RUVIA_REDIS_ENTITY(name, entity_prefix, ...) \
-    struct name final : ::ruvia::redis_entity_base<name, ::ruvia::fixed_string{entity_prefix}, __VA_ARGS__> {}
+    struct name final : ::ruvia::redis_entity_base<name, ::ruvia::fixed_string{entity_prefix} __VA_OPT__(, ) __VA_ARGS__> {}
 
 // FT.SEARCH always returns one page (`LIMIT offset num`, default `0 10`):
 // https://redis.io/docs/latest/commands/ft.search/

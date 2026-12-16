@@ -16,6 +16,7 @@
 #include "connection_scanner.h"
 #include "http1_session_internal.h"
 #include "http1_session_state.h"
+#include "http_validated_trailers_access.h"
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"

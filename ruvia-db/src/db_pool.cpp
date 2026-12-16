@@ -622,6 +622,10 @@ task<void> db_pool<driver_type>::ensure_tls_prepared(std::size_t index, const op
             tls_preparing_ = false;
             wake_tls_waiters();
             throw;
+        } catch (const std::bad_alloc&) {
+            tls_preparing_ = false;
+            wake_tls_waiters();
+            throw;
         } catch (const std::exception& error) {
             tls_preparing_ = false;
             wake_tls_waiters();
@@ -775,11 +779,8 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
     }
     slot_ref.resolver_.cancel();
     if (slot_ref.wait_active_) {
-        const auto* kind = leases_.deadline_kind(index);
-        if (kind != nullptr && *kind == db_deadline_kind::sleep) {
-            if (auto continuation = std::exchange(slot_ref.deadline_continuation_, {})) {
-                (void)worker_.defer_resume(continuation);
-            }
+        if (auto continuation = std::exchange(slot_ref.deadline_continuation_, {})) {
+            (void)worker_.defer_resume(continuation);
         } else {
             slot_ref.wait_socket_.cancel();
         }

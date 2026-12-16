@@ -37,6 +37,119 @@
 
 namespace ruvia {
 
+test_request::test_request(std::string_view method_token, std::string_view target) :
+    method_(method_token),
+    target_(target) {}
+
+test_request test_request::method(std::string_view method_token, std::string_view target) {
+    return test_request(method_token, target);
+}
+
+test_request test_request::get(std::string_view target) {
+    return test_request("GET", target);
+}
+
+test_request test_request::post(std::string_view target) {
+    return test_request("POST", target);
+}
+
+test_request test_request::put(std::string_view target) {
+    return test_request("PUT", target);
+}
+
+test_request test_request::patch(std::string_view target) {
+    return test_request("PATCH", target);
+}
+
+test_request test_request::delete_(std::string_view target) {
+    return test_request("DELETE", target);
+}
+
+test_request test_request::head(std::string_view target) {
+    return test_request("HEAD", target);
+}
+
+test_request test_request::options(std::string_view target) {
+    return test_request("OPTIONS", target);
+}
+
+test_request& test_request::set_header(std::string_view name, std::string_view value) & {
+    bool replaced = false;
+    std::size_t write_index = 0;
+    for (std::size_t index = 0; index < headers_.size(); ++index) {
+        if (http_ascii_equals_ignore_case(headers_[index].first, name)) {
+            if (!replaced) {
+                headers_[write_index].first.assign(name);
+                headers_[write_index].second.assign(value);
+                ++write_index;
+                replaced = true;
+            }
+            continue;
+        }
+        if (write_index != index) {
+            headers_[write_index] = std::move(headers_[index]);
+        }
+        ++write_index;
+    }
+    headers_.erase(headers_.begin() + static_cast<std::ptrdiff_t>(write_index), headers_.end());
+    if (!replaced) {
+        headers_.emplace_back(name, value);
+    }
+    return *this;
+}
+
+test_request& test_request::append_header(std::string_view name, std::string_view value) & {
+    headers_.emplace_back(name, value);
+    return *this;
+}
+
+test_request& test_request::append_headers(argument_list<http_header_view> headers) & {
+    headers_.reserve(headers_.size() + headers.size());
+    for (const auto& entry : headers) {
+        headers_.emplace_back(entry.name(), entry.value());
+    }
+    return *this;
+}
+
+test_request& test_request::body(outbound_bytes bytes_value) & {
+    body_ = std::move(bytes_value).take_text();
+    return *this;
+}
+
+test_request& test_request::body(outbound_bytes bytes_value, std::string_view content_type_value) & {
+    body_ = std::move(bytes_value).take_text();
+    return set_header("Content-Type", content_type_value);
+}
+
+test_request& test_request::json(outbound_bytes json_text) & {
+    return body(std::move(json_text), "application/json");
+}
+
+test_request& test_request::form(outbound_bytes url_encoded) & {
+    return body(std::move(url_encoded), "application/x-www-form-urlencoded");
+}
+
+test_request& test_request::cookie(std::string_view name, std::string_view value) & {
+    if (!cookies_.empty()) {
+        cookies_.append("; ");
+    }
+    cookies_.append(name);
+    cookies_.push_back('=');
+    cookies_.append(value);
+    return *this;
+}
+
+test_request& test_request::remote(std::string_view address, std::optional<port_number> port) & {
+    remote_address_.assign(address);
+    remote_port_ = port;
+    return *this;
+}
+
+test_request& test_request::arrival(std::chrono::steady_clock::time_point instant) & {
+    arrival_ = instant;
+    return *this;
+}
+
 // test_app drives the production worker bring-up (worker_capabilities
 // start/stop) and the production per-request chain (admission, dispatch, the
 // response tail) on one core event loop. Only the transport is absent.
@@ -112,7 +225,7 @@ struct test_app::impl_type final {
                 stop_source_.request_stop();
             }
             if (worker_.is_current()) {
-                capabilities_->close_now();
+                capabilities_->retire_immediately();
                 capabilities_.reset();
             } else {
                 try {
@@ -120,7 +233,7 @@ struct test_app::impl_type final {
                     if (stopped.accepted()) {
                         std::move(stopped).take_value().take_value();
                     } else if (!owned_runtime_.has_value()) {
-                        capabilities_->close_now();
+                        capabilities_->retire_immediately();
                         capabilities_.reset();
                     } else {
                         std::terminate();

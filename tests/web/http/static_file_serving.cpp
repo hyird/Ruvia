@@ -44,7 +44,7 @@
 namespace static_file_test {
 
 [[nodiscard]] std::string read_file_response_body(const ruvia::http_response_file_view& file) {
-    std::ifstream input(file.to_path(), std::ios::binary);
+    std::ifstream input(std::filesystem::path(file.native_path()), std::ios::binary);
     if (!input) {
         throw std::runtime_error("file response path could not be opened");
     }

@@ -441,6 +441,7 @@ private:
     connection_carrier carrier_{connection_carrier::tcp};
 };
 
+#if defined(RUVIA_ENABLE_HTTP2)
 // One read of decrypted HTTP/2 connection input, passed to http2_input_
 // before the server parses it. The record and its view are valid only for the
 // callback.
@@ -470,7 +471,6 @@ private:
     std::span<const std::byte> bytes_;
 };
 
-#if defined(RUVIA_ENABLE_HTTP2)
 // Typed facts produced by the one protocol parser/HPACK decoder, not TCP read
 // boundaries. Records and decoded field views live only for the callback.
 // observation_sequence_ counts parser-exposed frame headers, not transport reads.
@@ -560,8 +560,8 @@ private:
 // be thread-safe. Connections only borrow an allocation-free callback_ref.
 // 空函数指针与目标析构重入的契约同 access_log_callback。
 using tls_client_hello_callback = move_only_function<void(const tls_client_hello_record&) const noexcept>;
-using http2_input_callback = move_only_function<void(const http2_input_record&) const noexcept>;
 #if defined(RUVIA_ENABLE_HTTP2)
+using http2_input_callback = move_only_function<void(const http2_input_record&) const noexcept>;
 using http2_frame_callback = move_only_function<void(const http2_frame_record&) const noexcept>;
 using http2_headers_callback = move_only_function<void(const http2_headers_record&) const noexcept>;
 #endif

@@ -2490,10 +2490,12 @@ static_assert(!can_bind_db_rvalue_client<ruvia::db_client>);
 static_assert(!has_legacy_free_use_db<ruvia::test_app>);
 static_assert(!has_legacy_free_bind_db<ruvia::router, ruvia::db_client>);
 static_assert(!has_notify_method<ruvia::db_executor>);
-static_assert(has_notify_method<ruvia::pg_executor>);
 static_assert(!has_pg_tx_methods<ruvia::db_transaction>);
+#ifdef RUVIA_ENABLE_POSTGRESQL
+static_assert(has_notify_method<ruvia::pg_executor>);
 static_assert(has_pg_tx_methods<ruvia::pg_transaction>);
 static_assert(!std::is_constructible_v<ruvia::pg_transaction, ruvia::db_transaction&&>);
+#endif
 static_assert(!has_string_subscript<ruvia::db_row>);
 static_assert(!has_try_at<ruvia::db_row>);
 
@@ -2580,6 +2582,62 @@ TEST(Ruvia, db_host_install_clear_bind_and_owned_value_contracts) {
         EXPECT_EQ(resp.status(), http_status::ok);
         EXPECT_EQ(resp.body(), "bound-ok");
     }
+    loop.submit(client.shutdown()).take_value().take_value();
+    pool.join();
+}
+
+TEST(Ruvia, db_pool_close_slot_wakes_unbounded_tls_preparation_waiter) {
+    using namespace ruvia;
+    blocking_pool blocking({.thread_count_ = 1, .queue_capacity_ = 4});
+    worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    pool.start();
+    auto loop = pool.loop(0);
+
+    std::binary_semaphore blocker_entered(0);
+    std::binary_semaphore release_blocker(0);
+    const auto run_hold = [&]() -> task<void> {
+        (void)co_await run_blocking(loop.worker(), [&] {
+            blocker_entered.release();
+            release_blocker.acquire();
+        });
+    };
+    auto hold = loop.submit(run_hold()).take_value();
+    ASSERT_TRUE(blocker_entered.try_acquire_for(std::chrono::seconds(5)));
+
+    // Two slots share TLS preparation with unbounded connect_timeout_: slot 0
+    // waits on the held blocking pool while slot 1 enters unbounded sleep().
+    // Cancelling connect() must wake slot 1 via close_slot() without hanging.
+    db_config config{
+        .driver_ = database_drivers.front(),
+        .host_ = "127.0.0.1",
+        .port_ = 1,
+        .tls_ = {.ca_file_ = "absent-unbounded-tls-ca.pem"},
+        .pool_size_per_worker_ = 2,
+        .connect_timeout_ = std::nullopt,
+    };
+    db_client client(loop, config);
+    stop_source stop;
+    const auto run_connect = [&]() -> task<void> {
+        try {
+            co_await client.connect({.stop_token_ = stop.token()});
+            ADD_FAILURE() << "expected cancelled connect";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+    };
+    auto connecting = loop.submit(run_connect()).take_value();
+
+    // Let both connect workers reach ensure_tls_prepared() (slot 0 on blocking
+    // pool, slot 1 parked in unbounded sleep()), then cancel so close_slot(1)
+    // clears tls_waiting_ before the blocking pool finishes slot 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    stop.request_stop();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    release_blocker.release();
+    const bool finished = connecting.wait_for(std::chrono::seconds(5));
+    EXPECT_TRUE(finished);
+    std::move(connecting).take_value();
+    std::move(hold).take_value();
     loop.submit(client.shutdown()).take_value().take_value();
     pool.join();
 }

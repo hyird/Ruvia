@@ -30,7 +30,9 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
+#ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_push.h"
+#endif
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -165,6 +167,9 @@ public:
     [[nodiscard]] std::uint64_t next_idle_order() noexcept {
         return ++idle_clock_;
     }
+    [[nodiscard]] std::uint64_t next_connection_id() noexcept {
+        return ++connection_id_clock_;
+    }
     void link_idle(http_client_idle_node& node) noexcept {
         idle_lists_[static_cast<std::size_t>(node.kind_)].push_back(node);
     }
@@ -187,6 +192,7 @@ private:
     std::size_t max_dns_refreshes_;
     std::size_t dns_refreshes_{0};
     std::uint64_t idle_clock_{0};
+    std::uint64_t connection_id_clock_{0};
     std::array<worker_idle_list, 2> idle_lists_{};
 };
 
@@ -259,7 +265,9 @@ public:
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
         return advertisements_.next();
     }
+#ifdef RUVIA_ENABLE_HTTP2
     [[nodiscard]] std::optional<http_client_push> next_push();
+#endif
     [[nodiscard]] std::string_view host() const noexcept {
         return config_.host_;
     }
@@ -426,8 +434,8 @@ private:
     http_client_config_storage config_;
     std::optional<http_origin_view> origin_;
     http_client_advertisement_queue advertisements_;
-    std::deque<http_client_push> pushes_;
 #ifdef RUVIA_ENABLE_HTTP2
+    std::deque<http_client_push> pushes_;
     std::size_t active_pushes_{};
 #endif
     std::size_t received_pushes_{};
@@ -454,6 +462,7 @@ private:
     std::size_t open_connections_{0};
     std::size_t dns_refreshes_{0};
     std::uint64_t next_connection_serial_{0};
+    std::uint64_t next_connection_id_{0};
     bool closing_{false};
     bool reclaimer_started_{false};
     std::size_t requests_buffered_{0};
