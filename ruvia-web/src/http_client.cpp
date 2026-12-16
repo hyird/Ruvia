@@ -24,14 +24,14 @@
 #include "http_client_registry.h"
 #include "http_uri_host.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tls.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
@@ -220,7 +220,7 @@ void http_client_registry::insert_origin(origin_slot slot) noexcept {
 }
 
 task<void> http_client_registry::retire_origin(std::size_t index, pool_owner_type replacement, std::optional<origin_slot> next, task<void> joining) {
-    // task_scope admits the child before starting it. Publish without allocating
+    // task_group admits the child before starting it. Publish without allocating
     // or suspending, then let close callbacks observe the new bindings.
     auto retired = std::exchange(aliases_[index].pool_, std::move(replacement));
     if (retired->config().fixed_origin_) {
@@ -284,15 +284,15 @@ task<void> http_client_registry::join() {
     }
 }
 
-http_client_ref http_client_registry::bind(const alias_binding& binding, operation_scope& scope, stop_token host_stop) const {
-    http_client_ref result(*binding.pool_, scope);
+http_executor http_client_registry::bind(const alias_binding& binding, capability_scope& scope, stop_token host_stop) const {
+    http_executor result(*binding.pool_, scope);
     result.pool_owner_ = binding.pool_;
     result.registry_ = this;
     result.host_stop_token_ = std::move(host_stop);
     return result;
 }
 
-http_client_ref http_client_registry::get_single_or_default(operation_scope& scope, stop_token host_stop) const {
+http_executor http_client_registry::get_single_or_default(capability_scope& scope, stop_token host_stop) const {
     if (aliases_.size() != 1) {
         return get(default_capability_alias, scope, std::move(host_stop));
     }
@@ -302,7 +302,7 @@ http_client_ref http_client_registry::get_single_or_default(operation_scope& sco
     return bind(aliases_.front(), scope, std::move(host_stop));
 }
 
-http_client_ref http_client_registry::get(std::string_view alias, operation_scope& scope, stop_token host_stop) const {
+http_executor http_client_registry::get(std::string_view alias, capability_scope& scope, stop_token host_stop) const {
     if (closing_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "http client registry is closing", std::nullopt, nullptr, false);
     }
@@ -338,7 +338,7 @@ std::shared_ptr<http_client_pool> http_client_registry::find_origin(const http_c
 
 class http_client_state final : public std::enable_shared_from_this<http_client_state> {
 public:
-    http_client_state(event_loop loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config);
+    http_client_state(event_loop_ref loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config);
 
     http_client_state(const http_client_state&) = delete;
     http_client_state& operator=(const http_client_state&) = delete;
@@ -355,8 +355,8 @@ public:
         return lifecycle_->shutdown();
     }
 
-    [[nodiscard]] http_client_ref ref();
-    [[nodiscard]] http_client_ref ref(std::string_view alias);
+    [[nodiscard]] http_executor executor();
+    [[nodiscard]] http_executor executor(std::string_view alias);
     [[nodiscard]] task<void> upsert(const http_client_config& config, operation_options options) {
         lifecycle_->require_ready();
         return registry_.upsert(config, std::move(options));
@@ -378,14 +378,14 @@ private:
         return registry_;
     }
 
-    event_loop loop_;
+    event_loop_ref loop_;
     worker_ref worker_;
     http_client_registry registry_;
     // Retires scopes before backend storage and its allocator are destroyed.
     std::optional<client_lifecycle<http_client_state>> lifecycle_;
 };
 
-http_client_state::http_client_state(event_loop loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config) :
+http_client_state::http_client_state(event_loop_ref loop, std::span<const http_client_config> configs, const http_client_worker_config& worker_config) :
     loop_(client_lifecycle<http_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     // Responses may outlive this client: the process resource backs them.
@@ -395,23 +395,23 @@ void http_client_state::throw_not_ready() {
     throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client is closing", std::nullopt, nullptr, false);
 }
 
-http_client_ref http_client_state::ref() {
+http_executor http_client_state::executor() {
     lifecycle_->require_ready();
-    return registry_.get_single_or_default(lifecycle_->operation_scope(), lifecycle_->token());
+    return registry_.get_single_or_default(lifecycle_->capability_scope(), lifecycle_->token());
 }
 
-http_client_ref http_client_state::ref(std::string_view alias) {
+http_executor http_client_state::executor(std::string_view alias) {
     lifecycle_->require_ready();
-    return registry_.get(alias, lifecycle_->operation_scope(), lifecycle_->token());
+    return registry_.get(alias, lifecycle_->capability_scope(), lifecycle_->token());
 }
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
-http_client::http_client(event_loop loop, const http_client_config& config, const http_client_worker_config& worker) :
+http_client::http_client(event_loop_ref loop, const http_client_config& config, const http_client_worker_config& worker) :
     http_client(std::move(loop), argument_list<http_client_config>(std::span<const http_client_config>(&config, 1)), worker) {}
 
-http_client::http_client(event_loop loop, argument_list<http_client_config> configs, const http_client_worker_config& worker) :
+http_client::http_client(event_loop_ref loop, argument_list<http_client_config> configs, const http_client_worker_config& worker) :
     state_(std::make_shared<detail::http_client_state>(std::move(loop), configs.span(), worker)) {
     state_->init_lifecycle();
 }
@@ -420,12 +420,12 @@ http_client::~http_client() {
     state_->request_stop();
 }
 
-http_client_ref http_client::ref() const& {
-    return state_->ref();
+http_executor http_client::executor() const& {
+    return state_->executor();
 }
 
-http_client_ref http_client::ref(std::string_view alias) const& {
-    return state_->ref(alias);
+http_executor http_client::executor(std::string_view alias) const& {
+    return state_->executor(alias);
 }
 
 task<void> http_client::upsert(const http_client_config& config, operation_options options) & {

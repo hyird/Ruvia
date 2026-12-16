@@ -46,20 +46,20 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/client_tcp_transport.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/proxy_protocol.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -120,7 +120,7 @@ void name_remote_endpoint(const std::optional<asio::ip::tcp::endpoint>& remote, 
 
 }  // namespace
 
-worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_scope& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
+worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
@@ -863,11 +863,11 @@ void worker_connections::accept_socket(std::size_t index, tcp_socket_type socket
 task<void> worker_connections::prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, adopted_prefix prefix, std::optional<ip_endpoint> remote) {
     try {
         stop_group stop{stop_token_, listeners_[index]->admission_stop_.token()};
-        operation_interrupt_source source;
+        operation_abort_source source;
         const auto header_completion = options_.server_.header_completion_timeout_;
         const auto request = options_.server_.request_header_timeout_;
         const auto limit = request && request->value() < header_completion.value() ? *request : header_completion;
-        operation_interrupt interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, &socket, [](void* raw) noexcept {
+        operation_abort_guard interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, &socket, [](void* raw) noexcept {
             ruvia::close_socket(*static_cast<tcp_socket_type*>(raw));
         }, "PROXY protocol header");
         proxy_protocol_decoder decoder;

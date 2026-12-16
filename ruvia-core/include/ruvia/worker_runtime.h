@@ -10,14 +10,12 @@
 #include <thread>
 #include <vector>
 
+#include <asio/fwd.hpp>
+
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
-
-namespace asio {
-class io_context;
-}  // namespace asio
 
 namespace ruvia {
 
@@ -28,7 +26,7 @@ enum class worker_runtime_state : std::uint8_t {
     stopped,
 };
 
-class event_loop;
+class event_loop_ref;
 class worker_group;
 
 namespace detail {
@@ -148,8 +146,8 @@ public:
     // admission waits for the loop's root tasks, stop callbacks, and cleanup
     // to drain before stop_admission_ (or the default finalize) runs. The loop
     // borrows this runtime: no copy of it may outlive the runtime.
-    [[nodiscard]] event_loop loop() & RUVIA_LIFETIMEBOUND;
-    event_loop loop() && = delete;
+    [[nodiscard]] event_loop_ref loop() & RUVIA_LIFETIMEBOUND;
+    event_loop_ref loop() && = delete;
 
 private:
     friend class worker_group;
@@ -220,7 +218,7 @@ public:
 
 private:
     friend class worker_runtime;
-    friend class event_loop_pool;
+    friend class worker_pool;
     enum class startup_phase : std::uint8_t {
         ready,
         serving,

@@ -23,7 +23,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 
@@ -343,7 +343,7 @@ task<void> run_redis_direct_pool_command(
 task<bool> execute_pool_watched_transaction(
     redis_pool& pool,
     redis_owned_command watch_command,
-    function_ref<task<void>(redis_watched_transaction&)> callback,
+    function_ref<task<void>(redis_watch_session&)> callback,
     operation_options options,
     stop_token request_stop,
     request_io_metrics* io_metrics) {
@@ -354,7 +354,7 @@ task<bool> execute_pool_watched_transaction(
 
 redis_executor redis_executor_access::make_scoped(
     redis_client_runtime& runtime,
-    operation_scope& scope,
+    capability_scope& scope,
     request_io_metrics* io_metrics,
     operation_options options,
     stop_token request_stop) noexcept {
@@ -464,15 +464,15 @@ void require_positive_redis_ttl(timeout_duration ttl, const char* message) {
 
 }  // namespace
 
-redis_executor::redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) noexcept :
+redis_executor::redis_executor(detail::redis_client_runtime& runtime, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics) noexcept :
     runtime_(&runtime),
     io_metrics_(io_metrics),
-    registration_(operation_scope, *this) {}
+    registration_(capability_scope, *this) {}
 
-redis_executor::redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, operation_options options) noexcept :
+redis_executor::redis_executor(detail::redis_client_runtime& runtime, ::ruvia::capability_scope& capability_scope, operation_options options) noexcept :
     runtime_(&runtime),
     operation_options_(std::move(options)),
-    registration_(operation_scope, *this) {}
+    registration_(capability_scope, *this) {}
 
 redis_executor::redis_executor(const redis_executor& other) noexcept :
     redis_command_set<redis_executor>(other),
@@ -615,13 +615,15 @@ redis_subscription redis_executor::subscription() const {
     return redis_subscription(runtime_->subscriptions(), registration_.scope(), operation_options_, request_stop_);
 }
 
-redis_executor redis_executor::bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
+redis_executor redis_executor::bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
     registration_.require_active();
     return detail::redis_executor_access::make_scoped(*runtime_, scope, io_metrics, std::move(operation_options_), stop_token_value);
 }
 
+namespace detail {
+
 template <redis_batch_mode mode>
-redis_batch<mode>::redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics) noexcept :
+redis_batch<mode>::redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics) noexcept :
     pool_(&pool),
     options_(std::move(options)),
     request_stop_(std::move(request_stop)),
@@ -699,14 +701,16 @@ task<std::vector<redis_value>> redis_batch<mode>::exec() && {
 template class redis_batch<redis_batch_mode::pipeline>;
 template class redis_batch<redis_batch_mode::transaction>;
 
+}  // namespace detail
+
 template <typename surface_type>
 auto redis_command_set<surface_type>::raw(command_surface& self, detail::redis_owned_command&& command) -> reply<redis_value> {
     if constexpr (std::same_as<surface_type, redis_executor>) {
         return self.registration_.attach(self.command_owned(std::move(command)));
-    } else if constexpr (std::same_as<surface_type, redis_watched_transaction>) {
+    } else if constexpr (std::same_as<surface_type, redis_watch_session>) {
         auto& session = self.require_session();
         return detail::watched_session_scope(session).attach(detail::run_redis_watched_session_raw(session, std::move(command)));
-    } else if constexpr (std::same_as<surface_type, redis_transaction_queue>) {
+    } else if constexpr (std::same_as<surface_type, redis_watch_queue>) {
         self.require_ready();
         return self.append_owned(std::move(command));
     } else {
@@ -1139,27 +1143,27 @@ auto redis_command_set<surface_type>::publish_command(command_surface& self, std
 template class redis_command_set<redis_executor>;
 template class redis_command_set<redis_pipeline>;
 template class redis_command_set<redis_transaction>;
-template class redis_command_set<redis_watched_transaction>;
-template class redis_command_set<redis_transaction_queue>;
+template class redis_command_set<redis_watch_session>;
+template class redis_command_set<redis_watch_queue>;
 
-void redis_transaction_queue::require_ready() const {
+void redis_watch_queue::require_ready() const {
     if (!active_) {
         throw std::logic_error("redis watched transaction is no longer active");
     }
 }
 
-redis_transaction_queue& redis_transaction_queue::command(std::span<const std::string_view> args) & {
+redis_watch_queue& redis_watch_queue::command(std::span<const std::string_view> args) & {
     require_ready();
     (void)detail::admit_redis_pooled_command(args, detail::redis_command_context::transaction);
     return append_owned(detail::make_owned_redis_command(args));
 }
 
-redis_transaction_queue& redis_transaction_queue::append_owned(detail::redis_owned_command&& command) {
+redis_watch_queue& redis_watch_queue::append_owned(detail::redis_owned_command&& command) {
     commands_.append(std::move(command));
     return *this;
 }
 
-detail::redis_watched_session& redis_watched_transaction::require_session() const {
+detail::redis_watched_session& redis_watch_session::require_session() const {
     if (session_ == nullptr) {
         throw std::logic_error("redis watched transaction is no longer active");
     }

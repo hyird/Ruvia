@@ -24,10 +24,10 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 
 // Shared by the HTTP client suites.
@@ -44,7 +44,7 @@ public:
     test_worker& operator=(const test_worker&) = delete;
 
     ruvia::event_loop_attachment attachment_;
-    ruvia::event_loop loop_;
+    ruvia::event_loop_ref loop_;
     ruvia::worker_ref worker_;
 };
 
@@ -244,7 +244,7 @@ private:
 // it spawned into `requests` and `origin`, so a failed check cannot leave the
 // origin, the client or a request pending.
 template <typename operation_type>
-[[nodiscard]] inline ruvia::task<void> run_against(ruvia::http_client& client, scripted_origin& origin, ruvia::task_scope& requests, operation_type&& operation) {
+[[nodiscard]] inline ruvia::task<void> run_against(ruvia::http_client& client, scripted_origin& origin, ruvia::task_group& requests, operation_type&& operation) {
     std::exception_ptr failure;
     try {
         co_await operation();

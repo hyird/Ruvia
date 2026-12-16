@@ -82,13 +82,13 @@ public:
     ruvia::task<ruvia::http_response> get_value(ruvia::context& c) {
         auto value = co_await ruvia::redis(c).get(c.request().param("key").value_or(""));
         if (!value) {
-            co_return c.error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "redis key not found"});
+            co_return c.error_response({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "redis key not found"});
         }
         co_return c.text(std::move(*value));
     }
 
     ruvia::task<ruvia::http_response> set_value(ruvia::context& c) {
-        auto body = co_await c.read_body_text();
+        auto body = co_await c.read_body_text_view();
         (void)(co_await ruvia::redis(c).set(c.request().param("key").value_or(""), body));
         co_return c.text("OK\n");
     }
@@ -130,7 +130,7 @@ public:
 
     ruvia::task<ruvia::http_response> strings(ruvia::context& c) {
         const auto key = c.request().param("key").value_or("");
-        const auto value = co_await c.read_body_text();
+        const auto value = co_await c.read_body_text_view();
         auto redis = ruvia::redis(c);
         (void)(co_await redis.set(key, value));
         ruvia::redis_set_options set_options;
@@ -429,8 +429,8 @@ int main() {
         auto config = example::redis_config(env_value);
         app.install(ruvia::use_redis(config))
             .install(ruvia::use_redis({.alias_ = "cache", .config_ = config}))
-            .listen({.address_ = "0.0.0.0", .http_ = env_value.get<std::uint16_t>("RUVIA_PORT").value_or(8090)})
-            .workers({
+            .append_listener({.address_ = "0.0.0.0", .http_ = env_value.get<std::uint16_t>("RUVIA_PORT").value_or(8090)})
+            .set_workers({
                 .worker_count_ = env_value.get<std::uint32_t>("RUVIA_WORKERS").value_or(2),
                 .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
             })

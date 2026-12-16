@@ -70,7 +70,7 @@ class streaming_bounds_routes final {
 
     ruvia::task<void> echo_websocket(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
         while (auto message = co_await websocket_value.read()) {
-            co_await websocket_value.send(std::move(*message));
+            co_await websocket_value.send_borrowed(std::move(*message));
         }
     }
 };

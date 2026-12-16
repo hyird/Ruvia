@@ -28,7 +28,7 @@
 #include "ruvia/model_json.h"
 #include "ruvia/streaming.h"
 
-RUVIA_MODEL(surface_json_message, RUVIA_OPTIONAL_FIELD(message, ruvia::string));
+RUVIA_MODEL(surface_json_message, RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
 
 ruvia::task<ruvia::http_response> surface_not_found(ruvia::context& c) {
     const std::array headers{ruvia::http_header_view{"X-Surface-Not-Found", "true"}};
@@ -74,7 +74,7 @@ public:
 class surface_pre_direct_response_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        c.response_policy().header("X-Surface-Pre-Direct", "true");
+        c.response_overrides().header("X-Surface-Pre-Direct", "true");
         co_await next_value();
     }
 };
@@ -83,7 +83,7 @@ class surface_res_slot_only_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
         const std::array headers{ruvia::http_header_view{"X-Surface-Res-Slot-Only", "true"}};
-        c.respond(c.body({.headers_ = headers}));
+        c.respond(c.response_body({.headers_ = headers}));
         co_return;
     }
 };
@@ -188,11 +188,11 @@ private:
             ruvia::http_header_view{"X-Raw", "second"},
             ruvia::http_header_view{"X-Raw-Init", "true"},
         };
-        co_return c.body("raw body\n", {.status_ = ruvia::http_status::accepted, .headers_ = headers});
+        co_return c.response_body("raw body\n", {.status_ = ruvia::http_status::accepted, .headers_ = headers});
     }
 
     ruvia::task<ruvia::http_response> response_slot(ruvia::context& c) {
-        c.response_policy().header("X-Response-Prepared", "true");
+        c.response_overrides().header("X-Response-Prepared", "true");
         ruvia::http_response response;
         response.status(ruvia::http_status::non_authoritative_information);
         response.header("X-Response-Remove", "drop");
@@ -218,13 +218,13 @@ private:
 
     ruvia::task<ruvia::http_response> null_body(ruvia::context& c) {
         const std::array headers{ruvia::http_header_view{"X-Null-Body", "true"}};
-        co_return c.body({.status_ = ruvia::http_status::accepted, .headers_ = headers});
+        co_return c.response_body({.status_ = ruvia::http_status::accepted, .headers_ = headers});
     }
 
     ruvia::task<ruvia::http_response> binary_body(ruvia::context& c) {
         static constexpr std::array<std::byte, 3> bytes_value{std::byte{0x00}, std::byte{0x41}, std::byte{0xff}};
         const std::array headers{ruvia::http_header_view{"X-Binary-Body", "true"}};
-        co_return c.body(std::span<const std::byte>(bytes_value), {.headers_ = headers});
+        co_return c.response_body(std::span<const std::byte>(bytes_value), {.headers_ = headers});
     }
 
     ruvia::task<ruvia::http_response> redirect_unicode(ruvia::context& c) {
@@ -232,8 +232,8 @@ private:
     }
 
     ruvia::task<ruvia::http_response> app_error(ruvia::context& c) {
-        c.response_policy().header("X-Error-Prepared", "true");
-        co_return c.error({.status_ = ruvia::http_status::bad_request, .code_ = "example_error", .message_ = "the example request was rejected"});
+        c.response_overrides().header("X-Error-Prepared", "true");
+        co_return c.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "example_error", .message_ = "the example request was rejected"});
     }
 
     ruvia::task<ruvia::http_response> throw_error(ruvia::context&) {
@@ -245,7 +245,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> missing(ruvia::context& c) {
-        c.response_policy().header("X-Not-Found-Prepared", "true");
+        c.response_overrides().header("X-Not-Found-Prepared", "true");
         return c.invoke_not_found();
     }
 
@@ -259,11 +259,11 @@ private:
 
     ruvia::task<ruvia::http_response> direct_buffered_response(ruvia::context& c) {
         const std::array headers{ruvia::http_header_view{"X-Direct-Buffered", "true"}};
-        co_return c.body("direct buffered response\n", {.headers_ = headers});
+        co_return c.response_body("direct buffered response\n", {.headers_ = headers});
     }
 
     ruvia::task<ruvia::http_response> assigned_prepared_response(ruvia::context& c) {
-        c.response_policy().header("X-Surface-Prepared-Assigned", "true");
+        c.response_overrides().header("X-Surface-Prepared-Assigned", "true");
         ruvia::http_response response;
         response.header("Content-Type", "text/plain; charset=UTF-8");
         response.body("assigned prepared response\n");
@@ -290,7 +290,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> bytes_body(ruvia::context& c) {
-        const auto bytes_value = co_await c.read_body_bytes();
+        const auto bytes_value = co_await c.read_body_bytes_view();
         std::string body;
         body.append("bytes bytes=");
         ruvia::append_decimal(body, bytes_value.size());
@@ -301,7 +301,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> json_message(ruvia::context& c, const surface_json_message& json) {
-        const auto raw = co_await c.read_body_text();
+        const auto raw = co_await c.read_body_text_view();
         std::string body;
         body.append("json-value bytes=");
         ruvia::append_decimal(body, raw.size());
@@ -319,7 +319,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> replace_item(ruvia::context& c) {
-        const auto body = co_await c.read_body_text();
+        const auto body = co_await c.read_body_text_view();
         std::string output;
         output.append("replace id=");
         output.append(c.request().param("id").value_or(""));
@@ -330,7 +330,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> patch_item(ruvia::context& c) {
-        const auto body = co_await c.read_body_text();
+        const auto body = co_await c.read_body_text_view();
         std::string output;
         output.append("patch id=");
         output.append(c.request().param("id").value_or(""));
@@ -446,7 +446,7 @@ private:
 int main() {
     try {
         (void)example::signing_key();
-        ruvia::app().listen({.address_ = "0.0.0.0", .http_ = 8088}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).on_not_found(&surface_not_found).run();
+        ruvia::app().append_listener({.address_ = "0.0.0.0", .http_ = 8088}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).on_not_found(&surface_not_found).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

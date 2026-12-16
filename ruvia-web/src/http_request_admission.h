@@ -19,7 +19,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/middleware.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"

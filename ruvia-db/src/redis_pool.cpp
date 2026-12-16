@@ -28,9 +28,10 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_io_buffer.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/stop_token.h"
 #include "worker_io_timer.h"
 
@@ -367,7 +368,7 @@ task<void> redis_pool::connect(operation_options options) {
         }
     };
 
-    task_scope connect_tasks(slots_.worker());
+    task_group connect_tasks(slots_.worker());
     std::exception_ptr spawn_failure;
     try {
         for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
@@ -1057,12 +1058,12 @@ public:
         slots_(slots),
         scope_(slots.worker()) {}
 
-    [[nodiscard]] operation_scope& scope() noexcept {
+    [[nodiscard]] capability_scope& scope() noexcept {
         return scope_;
     }
 
     [[nodiscard]] task<redis_value> execute_raw(redis_owned_command command) {
-        auto lane = acquire_operation_lane(command_active_, "redis watched transaction already has a command in flight");
+        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
         if (connection_tainted_) {
             throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
         }
@@ -1086,7 +1087,7 @@ public:
     }
 
     [[nodiscard]] task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink) {
-        auto lane = acquire_operation_lane(command_active_, "redis watched transaction already has a command in flight");
+        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
         if (connection_tainted_) {
             throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
         }
@@ -1117,10 +1118,10 @@ private:
     operation_deadline deadline_;
     redis_pool::slot_pool_type& slots_;
     bool command_active_{false};
-    operation_scope scope_;
+    capability_scope scope_;
 };
 
-operation_scope& watched_session_scope(redis_watched_session& session) noexcept {
+capability_scope& watched_session_scope(redis_watched_session& session) noexcept {
     return session.scope();
 }
 
@@ -1177,7 +1178,7 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
 
 task<bool> redis_pool::execute_watched_transaction(
     redis_owned_command watch_command,
-    function_ref<task<void>(redis_watched_transaction&)> callback,
+    function_ref<task<void>(redis_watch_session&)> callback,
     operation_options options,
     request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
@@ -1234,7 +1235,7 @@ task<bool> redis_pool::execute_watched_transaction(
         redis_batch_wire queued;
         {
             redis_watched_session session(slot, connection, deadline_value, slots_);
-            redis_watched_transaction tx(session);
+            redis_watch_session tx(session);
             std::exception_ptr callback_failure;
             try {
                 co_await callback(tx);

@@ -62,7 +62,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 
 移动后对象至少可安全析构，若支持赋值亦可重赋值。除非类型明确保证空状态，不要假定移后对象为空，也不要假定所有操作统一抛 `std::logic_error`。一次性 `take_*()` 与移动整个对象是不同操作，按各自契约使用。
 
-独占操作或会话句柄通常转移能力；判空接口、误用错误和报错时点见所属手册。`http_client_ref` 则是可拷贝引用，没有独立的移动构造；`std::move(ref)` 用于构造另一引用时不会让原引用变空。
+独占操作或会话句柄通常转移能力；判空接口、误用错误和报错时点见所属手册。`http_executor` 则是可拷贝执行句柄，没有独立的移动构造；`std::move(exec)` 用于构造另一句柄时不会让原句柄变空。
 
 ---
 
@@ -70,10 +70,10 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 
 1. **单指针惰性协程 `task<T>`**：
    - `sizeof(task<T>) == sizeof(void*)`；调用协程函数不执行函数体。只允许对任务右值使用 `co_await`；具名任务用 `co_await std::move(t)`。非 `void` 的 `await_resume()` 标记 `[[nodiscard]]`，供编译器诊断。
-   - 已启动且未完成的任务不得由调用方移动或销毁。仍链入活跃 `operation_scope` 的冷任务也不得在非绑定 Worker 线程销毁。这些生命期违约触发 `std::terminate()`。
+   - 已启动且未完成的任务不得由调用方移动或销毁。仍链入活跃 `capability_scope` 的冷任务也不得在非绑定 Worker 线程销毁。这些生命期违约触发 `std::terminate()`。
 2. **冷任务的输入与宿主寿命**：
    - 分别核对**实参**是否在返回前被复制、编码或接管，以及任务是否仍**借用宿主**。例如 `context::file()` / `context::static_file()` 在调用时拥有化选项，后者还固定不可变目录索引快照；两者仍绑定请求作用域。
-   - 只在入口明确使用 `operation_scope` 时依赖该域的收尾保证；域失效后启动已撤销的冷任务会抛 `std::logic_error`。左值限定不能保证宿主跨挂起存活。在途操作何时必须完成、哪些误用会终止进程，见具体宿主或等待物的契约。
+   - 只在入口明确使用 `capability_scope` 时依赖该域的收尾保证；域失效后启动已撤销的冷任务会抛 `std::logic_error`。左值限定不能保证宿主跨挂起存活。在途操作何时必须完成、哪些误用会终止进程，见具体宿主或等待物的契约。
 3. **Core 冷操作等待物**（如 `sleep_operation`、作用域 `join_operation`、通道操作和 `asio_completion_awaiter`）：
    - 只能等待一次；重复等待的操作抛 `std::logic_error`，一元 `operator&` 被删除。
    - 支持移动的等待物只能在启动前移动；`asio_completion_awaiter` 不可移动。
@@ -88,7 +88,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 区分句柄有效性、Worker 是否仍准入以及 `worker.is_current()`。亲和检查可能在同步调用点，也可能在冷任务启动时；作用域的销毁要求见 [Core 手册](ruvia-core.md)，不从句柄是否可拷贝推导。
    - **阻塞卸载隔离**：不要在 Worker 上同步执行阻塞 I/O 或耗时计算；需要卸载时用 [`blocking_pool`](ruvia-core.md#api-blocking-pool-h)，工作项拥有自己的输入，不访问 `context` 或其他 Worker 局部对象。
 2. **独占会话与流单车道（Single-Lane）并发契约**：
-   - 某些会话串行执行所有操作（如 `db_transaction`），另一些允许同一 Worker 上一读一写（如 `redis_subscription`）。车道可能在同步入口保留，也可能在启动冷任务时取得：`websocket::send(websocket_message&&)` 在返回前保留读车道，而 Redis 订阅读取在协程启动后取得读车道。按具体接口约定避免重叠，并区分调用点与等待时报告的错误。
+   - 某些会话串行执行所有操作（如 `db_transaction`），另一些允许同一 Worker 上一读一写（如 `redis_subscription`）。车道可能在同步入口保留，也可能在启动冷任务时取得：`websocket::send_borrowed(websocket_message&&)` 在返回前保留读车道，而 Redis 订阅读取在协程启动后取得读车道。按具体接口约定避免重叠，并区分调用点与等待时报告的错误。
 3. **回调三要素契约**：
    - 每个公开回调入口由所属头手册明确声明三项契约：
      1. **持有者与所有权**：同步借用回调可用 [`function_ref<Sig>`](ruvia-core.md#api-function-ref-h)；独占留存回调用 [`move_only_function<Sig>`](ruvia-core.md#api-move-only-function-h)。是否允许空回调由入口决定；跨 Worker 工厂可按宿主要求拷贝。
@@ -125,8 +125,8 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 
 1. **宿主链式配置唯一主链**：
    - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。
-   - 跨全宿主（`application`、`http_server`、`http_server_group`）`.listen(cfg)` 统一为**追加监听**，`.set_listeners(argument_list)` 为整表替换，`.listen(nullptr)`（受 `std::same_as<std::nullptr_t>` 约束拒绝整数 `0`）为清空；
-   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_db(...))`、`host.install(use_db(nullptr))`、`host.install(bind_db(alias, client))`，无平行自由函数双轨）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
+   - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`），不以 `nullptr` 重载表达清空；
+   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`，无平行自由函数双轨）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
 2. **声明式宏尾随分号与命名卫生**：
    - 类型级声明宏 `RUVIA_MODEL(...);`、`RUVIA_ENUM(...);`、`RUVIA_DB_ENTITY(...);`、`RUVIA_DB_PROJECTION(...);`、`RUVIA_REDIS_ENTITY(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。
    - 类内路由宏 `RUVIA_ROUTES_BEGIN(Controller)` ... `RUVIA_ROUTES_END` 要求外围控制器声明为 `final`，宏向类内注入的内部类型与成员函数统一使用 `ruvia_` 前缀。

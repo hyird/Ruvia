@@ -55,7 +55,7 @@ public:
 
 private:
     ruvia::task<ruvia::http_response> forward(ruvia::context& c) {
-        const auto incoming_body = co_await c.read_body_bytes();
+        const auto incoming_body = co_await c.read_body_bytes_view();
         auto client = c.http_client();
 
         std::array<ruvia::http_header_view, 2> headers{};
@@ -76,12 +76,12 @@ private:
         auto response = co_await std::move(operation);
         if (!response) {
             const auto failure = report_upstream_failure(response.error());
-            co_return c.error({.status_ = failure.status_, .code_ = "upstream_error", .message_ = failure.message_});
+            co_return c.error_response({.status_ = failure.status_, .code_ = "upstream_error", .message_ = failure.message_});
         }
         // Do not pick one of several upstream Content-Type lines (RFC 9110 section 5.3).
         const auto content_type = response->unique_header("content-type");
         if (content_type.status_ == ruvia::unique_lookup_status::repeated) {
-            co_return c.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "upstream_error", .message_ = "upstream sent repeated Content-Type"});
+            co_return c.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "upstream_error", .message_ = "upstream sent repeated Content-Type"});
         }
         // Forward one validated upstream Content-Type with the upstream status.
         std::array<ruvia::http_header_view, 1> forwarded{};
@@ -93,9 +93,9 @@ private:
         auto body = co_await response->bytes();
         if (!body) {
             const auto failure = report_upstream_failure(body.error());
-            co_return c.error({.status_ = failure.status_, .code_ = "upstream_error", .message_ = failure.message_});
+            co_return c.error_response({.status_ = failure.status_, .code_ = "upstream_error", .message_ = failure.message_});
         }
-        co_return c.body(body->bytes(), {.status_ = response->status(), .headers_ = std::span(forwarded).first(forwarded_count)});
+        co_return c.response_body(body->bytes(), {.status_ = response->status(), .headers_ = std::span(forwarded).first(forwarded_count)});
     }
 
     ruvia::task<void> forward_stream(ruvia::context& c) {
@@ -150,9 +150,9 @@ int main() {
         }
         base_url.push_back(':');
         ruvia::append_decimal(base_url, env.get<std::uint16_t>("RUVIA_UPSTREAM_PORT").value_or(tls ? 8444 : 8093));
-        app.listen({.address_ = "0.0.0.0", .http_ = 8099})
-            .workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .http_client({
+        app.append_listener({.address_ = "0.0.0.0", .http_ = 8099})
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .register_http_client({
                 .base_url_ = base_url,
                 .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2},
                 .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},

@@ -50,7 +50,7 @@ private:
     ruvia::task<ruvia::http_response> small(ruvia::context& c) {
         // body_limit is checked before buffering. More than 16 bytes produces
         // 413; a route may tighten, but cannot enlarge, the server-wide limit.
-        const auto body = co_await c.read_body_text();
+        const auto body = co_await c.read_body_text_view();
         co_return c.text(body);
     }
 
@@ -86,7 +86,7 @@ private:
 
 int main() {
     try {
-        ruvia::app().workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).server({.max_buffered_body_bytes_ = 1024}).listen({.address_ = "127.0.0.1", .http_ = 8097}).run();
+        ruvia::app().set_workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).set_server_config({.max_buffered_body_bytes_ = 1024}).append_listener({.address_ = "127.0.0.1", .http_ = 8097}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

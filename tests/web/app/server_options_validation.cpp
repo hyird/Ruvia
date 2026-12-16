@@ -30,7 +30,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_server.h"
@@ -125,12 +125,12 @@ TEST(Ruvia, application_callback_replacement_retires_targets_outside_configurati
     const auto make = [&] {
         return ruvia::http_server_callbacks{.access_ = querying_callback_target(access_destroyed), .connection_failure_ = querying_callback_target(failure_destroyed)};
     };
-    app.callbacks(make());
-    app.callbacks(make());
+    app.set_callbacks(make());
+    app.set_callbacks(make());
     // The whole previous set retires, every member after the lock.
     EXPECT_EQ(access_destroyed, 1);
     EXPECT_EQ(failure_destroyed, 1);
-    app.callbacks({});
+    app.set_callbacks({});
     EXPECT_EQ(access_destroyed, 2);
     EXPECT_EQ(failure_destroyed, 2);
 }
@@ -138,67 +138,67 @@ TEST(Ruvia, application_callback_replacement_retires_targets_outside_configurati
 TEST(Ruvia, clearing_hooks_and_fallbacks_retires_targets_outside_configuration_lock) {
     int destroyed = 0;
     auto& app = ruvia::app();
-    app.on_start(reentrant_hook_target(destroyed)).on_start(reentrant_hook_target(destroyed));
-    app.on_start(nullptr);
+    app.add_start_hook(reentrant_hook_target(destroyed)).add_start_hook(reentrant_hook_target(destroyed));
+    app.clear_start_hooks();
     EXPECT_EQ(destroyed, 2);
 
-    app.on_stop(reentrant_hook_target(destroyed));
-    app.on_stop(nullptr);
+    app.add_stop_hook(reentrant_hook_target(destroyed));
+    app.clear_stop_hooks();
     EXPECT_EQ(destroyed, 3);
 
     app.on_error(ruvia::http_error_handler(reentrant_hook_target(destroyed)));
-    app.on_error(nullptr);
+    app.clear_error_handler();
     EXPECT_EQ(destroyed, 4);
 
     app.on_not_found(ruvia::http_not_found_handler(reentrant_hook_target(destroyed)));
-    app.on_not_found(nullptr);
+    app.clear_not_found_handler();
     EXPECT_EQ(destroyed, 5);
 }
 
 TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construction) {
-    ruvia::app().listen(nullptr);
+    ruvia::app().clear_listeners();
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({});
+        ruvia::app().append_listener({});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = {}, .http_ = 8080});
+        ruvia::app().append_listener({.address_ = {}, .http_ = 8080});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = "localhost", .http_ = 8080});
+        ruvia::app().append_listener({.address_ = "localhost", .http_ = 8080});
     }));
     EXPECT_TRUE(throws_invalid([] {
         const std::string bad_address("127.0.0.1\0bad", 13);
-        ruvia::app().listen({.address_ = bad_address, .http_ = 8080});
+        ruvia::app().append_listener({.address_ = bad_address, .http_ = 8080});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 0});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 0});
     }));
     // Matching ports are supported, but still require a real TLS identity.
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8080, .https_ = 8080});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .https_ = 8080});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8080, .auto_https_redirect_ = true});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .auto_https_redirect_ = true});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = "127.0.0.1", .https_ = 8443});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .https_ = 8443});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({
+        ruvia::app().append_listener({
             .address_ = "127.0.0.1",
             .https_ = 8443,
             .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem"}}},
         });
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({
+        ruvia::app().append_listener({
             .address_ = "127.0.0.1",
             .http_ = 8080,
             .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}}},
         });
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({
+        ruvia::app().append_listener({
             .address_ = "127.0.0.1",
             .https_ = 8443,
             .tls_ = {
@@ -210,7 +210,7 @@ TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construct
         });
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({
+        ruvia::app().append_listener({
             .address_ = "127.0.0.1",
             .https_ = 8443,
             .tls_ = {
@@ -220,7 +220,7 @@ TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construct
         });
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({
+        ruvia::app().append_listener({
             .address_ = "127.0.0.1",
             .https_ = 8443,
             .tls_ = {
@@ -230,15 +230,15 @@ TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construct
         });
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().workers({.process_signal_handlers_ = static_cast<ruvia::process_signal_handler_policy>(0xFF)});
+        ruvia::app().set_workers({.process_signal_handlers_ = static_cast<ruvia::process_signal_handler_policy>(0xFF)});
     }));
 }
 
 TEST(Ruvia, tls_config_rejects_empty_or_duplicate_sni_identity) {
-    ruvia::app().listen(nullptr);
+    ruvia::app().clear_listeners();
     const auto rejects = [](std::initializer_list<ruvia::tls_sni_config> sni) {
         return throws_invalid([&] {
-            ruvia::app().listen({
+            ruvia::app().append_listener({
                 .address_ = "127.0.0.1",
                 .https_ = 8443,
                 .tls_ = {
@@ -261,9 +261,9 @@ TEST(Ruvia, tls_config_rejects_empty_or_duplicate_sni_identity) {
 }
 
 TEST(Ruvia, tls_config_rejects_invalid_or_duplicate_sni_wildcards) {
-    ruvia::app().listen(nullptr);
+    ruvia::app().clear_listeners();
     const auto listen_with = [](std::vector<ruvia::tls_sni_config> sni) {
-        ruvia::app().listen({
+        ruvia::app().append_listener({
             .address_ = "127.0.0.1",
             .https_ = 8443,
             .tls_ = {
@@ -288,9 +288,9 @@ TEST(Ruvia, tls_config_rejects_invalid_or_duplicate_sni_wildcards) {
 // Each identity comes from exactly one complete source, and each local
 // address is a distinct, specific numeric IP address.
 TEST(Ruvia, tls_config_rejects_ambiguous_identity_sources_and_local_addresses) {
-    ruvia::app().listen(nullptr);
+    ruvia::app().clear_listeners();
     const auto listen_with = [](ruvia::tls_config tls) {
-        ruvia::app().listen({.address_ = "127.0.0.1", .https_ = 8443, .tls_ = std::move(tls)});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .https_ = 8443, .tls_ = std::move(tls)});
     };
     const auto rejects = [&](ruvia::tls_config tls) {
         return throws_invalid([&] {
@@ -322,10 +322,10 @@ TEST(Ruvia, tls_config_rejects_ambiguous_identity_sources_and_local_addresses) {
     EXPECT_TRUE(rejects({.identities_ = ruvia::tls_selected_identities{.store_ = store}}));
     // TLS settings require an HTTPS port.
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}});
     }));
     EXPECT_TRUE(throws_invalid([&] {
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = files}}}}});
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = files}}}}});
     }));
 }
 
@@ -454,7 +454,7 @@ TEST(Ruvia, noexcept_app_callback_retires_owner_before_target_destruction) {
 
 TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
     auto& app = ruvia::app();
-    app.listen(nullptr);
+    app.clear_listeners();
     EXPECT_TRUE(throws_invalid([&] {
         app.set_listeners(std::initializer_list<ruvia::listen_config>{});
     }));
@@ -468,16 +468,16 @@ TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
         {.address_ = "127.0.0.1", .http_ = 8080},
         {.address_ = "127.0.0.1", .http_ = 8081},
     });
-    app.listen(nullptr);
+    app.clear_listeners();
 
     EXPECT_TRUE(throws_invalid([&] {
-        app.on_start(ruvia::app_hook{});
+        app.add_start_hook(ruvia::app_hook{});
     }));
     EXPECT_TRUE(throws_invalid([&] {
-        app.on_stop(ruvia::app_hook{});
+        app.add_stop_hook(ruvia::app_hook{});
     }));
-    app.on_start([] {}).on_start(nullptr);
-    app.on_stop([] {}).on_stop(nullptr);
+    app.add_start_hook([] {}).clear_start_hooks();
+    app.add_stop_hook([] {}).clear_stop_hooks();
 
     EXPECT_TRUE(throws_invalid([&] {
         app.on_error(ruvia::http_error_handler{nullptr});
@@ -486,13 +486,13 @@ TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
         app.on_not_found(ruvia::http_not_found_handler{nullptr});
     }));
     app.on_error([](ruvia::context& c, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {
-        co_return c.error(info);
+        co_return c.error_response(info);
     });
-    app.on_error(nullptr);
+    app.clear_error_handler();
     app.on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("missing");
     });
-    app.on_not_found(nullptr);
+    app.clear_not_found_handler();
 }
 
 }  // namespace server_options_callback_tests
@@ -609,8 +609,8 @@ private:
         co_return c.text("limited");
     }
     ruvia::task<ruvia::http_response> small(ruvia::context& c) {
-        const auto body = co_await c.read_body_text();
-        co_return c.body(body);
+        const auto body = co_await c.read_body_text_view();
+        co_return c.response_body(body);
     }
 
     ruvia::task<ruvia::http_response> mixed(ruvia::context& c) {
@@ -618,8 +618,8 @@ private:
     }
 
     ruvia::task<ruvia::http_response> default_body(ruvia::context& c) {
-        const auto body = co_await c.read_body_text();
-        co_return c.body(body);
+        const auto body = co_await c.read_body_text_view();
+        co_return c.response_body(body);
     }
 };
 
@@ -873,7 +873,7 @@ struct runtime final {
     asio::io_context first_io_, second_io_;
     ruvia::event_loop_attachment first_{ruvia::event_loop_attachment(first_io_, {.blocking_pool_ = &pool_})};
     ruvia::event_loop_attachment second_{ruvia::event_loop_attachment(second_io_, {.blocking_pool_ = &pool_})};
-    std::array<ruvia::event_loop, 2> loops_{first_.loop(), second_.loop()};
+    std::array<ruvia::event_loop_ref, 2> loops_{first_.loop(), second_.loop()};
     std::jthread first_thread_{[this] {
         first_.run();
     }};
@@ -1050,7 +1050,7 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
         }};
     });
     const auto original = configuration(false);
-    server.listen({.address_ = "0.0.0.0", .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
+    server.append_listener({.address_ = "0.0.0.0", .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
     caller.submit(server.start(caller.worker())).take_value().take_value();
     auto retained = connect(io, TLS1_3_VERSION, first, nullptr);
     const auto& original_identities = std::get<ruvia::tls_fixed_identities>(original.identities_);

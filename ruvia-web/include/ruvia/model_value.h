@@ -28,20 +28,20 @@
 
 // Model value types shared by RUVIA_MODEL, SQL entities and Redis entities.
 // Pure Sans-I/O owning values: native C++ scalars (bool, int8_t..int64_t,
-// uint8_t..uint64_t, float, double), ruvia::string, ruvia::bytes (std::byte),
+// uint8_t..uint64_t, float, double), ruvia::model_string, ruvia::model_bytes (std::byte),
 // ruvia::uuid (RFC 9562), ruvia::decimal, std::chrono time/date aliases,
-// RUVIA_ENUM, ruvia::array, ruvia::boxed_array, and ruvia::map.
+// RUVIA_ENUM, ruvia::model_array, ruvia::model_boxed_array, and ruvia::model_map.
 
 namespace ruvia {
 
-class bytes;
-class string;
+class model_bytes;
+class model_string;
 template <typename t_type>
-class array;
+class model_array;
 template <typename t_type>
-class boxed_array;
+class model_boxed_array;
 template <typename v_type>
-class map;
+class model_map;
 
 enum class bytes_encoding : std::uint8_t {
     base64,
@@ -160,24 +160,24 @@ template <typename value_type, typename... argument_types>
 
 namespace ruvia {
 
-class string final {
+class model_string final {
 public:
-    string() noexcept = default;
+    model_string() noexcept = default;
 
-    string(std::string_view value);
-    string(const char* value);
+    model_string(std::string_view value);
+    model_string(const char* value);
 
     template <std::same_as<std::string> string_type>
-    string(string_type&& value) noexcept :
+    model_string(string_type&& value) noexcept :
         value_(std::move(value)) {}
 
-    string(const string&) = delete;
-    string& operator=(const string&) = delete;
+    model_string(const model_string&) = delete;
+    model_string& operator=(const model_string&) = delete;
 
-    string(string&& other) noexcept;
-    string& operator=(string&& other) noexcept;
+    model_string(model_string&& other) noexcept;
+    model_string& operator=(model_string&& other) noexcept;
 
-    [[nodiscard]] string clone() const;
+    [[nodiscard]] model_string clone() const;
 
     [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         return value_;
@@ -202,11 +202,11 @@ public:
     }
     operator std::string_view() const&& = delete;
 
-    friend bool operator==(const string& left, const string& right) noexcept {
+    friend bool operator==(const model_string& left, const model_string& right) noexcept {
         return left.value_ == right.value_;
     }
 
-    friend bool operator==(const string& left, std::string_view right) noexcept {
+    friend bool operator==(const model_string& left, std::string_view right) noexcept {
         return left.value_ == right;
     }
 
@@ -227,23 +227,23 @@ private:
     std::string value_;
 };
 
-class bytes final {
+class model_bytes final {
 public:
-    bytes() noexcept = default;
+    model_bytes() noexcept = default;
 
-    bytes(byte_view value);
+    model_bytes(byte_view value);
 
     template <std::same_as<std::vector<std::byte>> vector_type>
-    bytes(vector_type&& value) noexcept :
+    model_bytes(vector_type&& value) noexcept :
         items_(std::move(value)) {}
 
-    bytes(const bytes&) = delete;
-    bytes& operator=(const bytes&) = delete;
+    model_bytes(const model_bytes&) = delete;
+    model_bytes& operator=(const model_bytes&) = delete;
 
-    bytes(bytes&& other) noexcept;
-    bytes& operator=(bytes&& other) noexcept;
+    model_bytes(model_bytes&& other) noexcept;
+    model_bytes& operator=(model_bytes&& other) noexcept;
 
-    [[nodiscard]] bytes clone() const;
+    [[nodiscard]] model_bytes clone() const;
 
     [[nodiscard]] byte_view view() const& noexcept RUVIA_LIFETIMEBOUND {
         return byte_view(items_);
@@ -283,11 +283,11 @@ public:
     [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept;
     std::vector<std::byte> take_bytes() & = delete;
 
-    friend bool operator==(const bytes& left, const bytes& right) noexcept {
+    friend bool operator==(const model_bytes& left, const model_bytes& right) noexcept {
         return left.equals(right.view());
     }
 
-    friend bool operator==(const bytes& left, byte_view right) noexcept {
+    friend bool operator==(const model_bytes& left, byte_view right) noexcept {
         return left.equals(right);
     }
 
@@ -673,6 +673,11 @@ private:
 
 namespace detail {
 struct decimal_parse_access final {
+    struct limbs_type final {
+        std::uint64_t hi_;
+        std::uint64_t lo_;
+    };
+
     [[nodiscard]] static constexpr std::optional<decimal> parse(std::string_view text, bool& out_of_range) noexcept {
         out_of_range = false;
         return decimal::parse(text, &out_of_range);
@@ -680,6 +685,10 @@ struct decimal_parse_access final {
 
     static constexpr void multiply_add_10(std::uint64_t& hi, std::uint64_t& lo, std::uint32_t add) noexcept {
         decimal::multiply_add_10(hi, lo, add);
+    }
+
+    [[nodiscard]] static constexpr limbs_type limbs(const decimal& value) noexcept {
+        return {value.hi_, value.lo_};
     }
 
     [[nodiscard]] static constexpr decimal from_parts(std::uint64_t hi, std::uint64_t lo, std::uint8_t scale, bool negative) noexcept {
@@ -791,7 +800,7 @@ template <typename enum_type>
 }
 
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
-[[nodiscard]] std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
+[[nodiscard]] std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
 void format_model_civil_date(civil_date date, std::span<char, civil_date_wire_size> output);
 void append_civil_date(std::string& out, civil_date ymd);
@@ -834,7 +843,7 @@ inline constexpr bool is_civil_date = std::is_same_v<std::remove_cvref_t<t_type>
 // Leaf types whose move-assignment cannot throw (excludes dynamic JSON types
 // that may retain borrowed text on replacement).
 template <typename t_type>
-inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || std::same_as<t_type, string> || std::same_as<t_type, bytes> ||
+inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || std::same_as<t_type, model_string> || std::same_as<t_type, model_bytes> ||
     std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
 // Moving a leaf cannot move a containing model. Its address can still be
@@ -848,11 +857,11 @@ template <typename value_type, typename... ancestors>
 inline constexpr bool contains_borrowable_json = false;
 
 template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json<array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
+inline constexpr bool contains_borrowable_json<model_array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
 template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json<boxed_array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
+inline constexpr bool contains_borrowable_json<model_boxed_array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
 template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json<map<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
+inline constexpr bool contains_borrowable_json<model_map<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
 
 template <typename value_type, typename arg_type>
 inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
@@ -921,8 +930,8 @@ struct pending_element_move final {
 template <typename value_type, typename container_type, typename source_type>
     requires(!std::is_lvalue_reference_v<source_type> && !std::is_const_v<source_type> && !std::is_scalar_v<source_type> &&
         (adopts_model_argument<value_type, source_type> ||
-            (std::same_as<value_type, string> && std::same_as<source_type, std::string>) ||
-            (std::same_as<value_type, bytes> && std::same_as<source_type, std::vector<std::byte>>)))
+            (std::same_as<value_type, model_string> && std::same_as<source_type, std::string>) ||
+            (std::same_as<value_type, model_bytes> && std::same_as<source_type, std::vector<std::byte>>)))
 [[nodiscard]] pending_element_move<value_type, source_type> prepare_model_element(container_type& container, source_type&& source) {
     if constexpr (!model_move_leaf<value_type> && !model_move_leaf<source_type>) {
         const auto* destination = std::addressof(container);
@@ -956,7 +965,7 @@ void retain_model_prefix(sequence_type& values, std::size_t count) {
 }  // namespace detail
 
 template <typename t_type>
-class array final {
+class model_array final {
     static constexpr bool nothrow_move_assign = detail::nothrow_model_move_leaf<t_type>;
 
 public:
@@ -968,31 +977,31 @@ public:
     using iterator = typename std::vector<t_type>::iterator;
     using const_iterator = typename std::vector<t_type>::const_iterator;
 
-    array() noexcept = default;
+    model_array() noexcept = default;
 
     template <std::same_as<std::vector<t_type>> vector_type>
-    explicit array(vector_type&& items) noexcept :
+    explicit model_array(vector_type&& items) noexcept :
         items_(std::move(items)) {}
 
-    array(const array&) = delete;
-    array& operator=(const array&) = delete;
+    model_array(const model_array&) = delete;
+    model_array& operator=(const model_array&) = delete;
 
-    array(array&& other) noexcept :
+    model_array(model_array&& other) noexcept :
         items_(std::move(other.items_)) {
         other.items_.clear();
     }
 
-    array& operator=(array&& other) noexcept(nothrow_move_assign) {
+    model_array& operator=(model_array&& other) noexcept(nothrow_move_assign) {
         if (this != &other) {
             assign(std::move(other.items_));
         }
         return *this;
     }
 
-    ~array() = default;
+    ~model_array() = default;
 
-    [[nodiscard]] array clone() const {
-        array copy;
+    [[nodiscard]] model_array clone() const {
+        model_array copy;
         copy.reserve(size());
         for (const auto& value : items_) {
             copy.items_.emplace_back(detail::clone_model_value(value));
@@ -1141,7 +1150,7 @@ public:
     }
     void push_back(t_type&&) && = delete;
 
-    friend bool operator==(const array& left, const array& right) {
+    friend bool operator==(const model_array& left, const model_array& right) {
         return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
     }
 
@@ -1177,7 +1186,7 @@ private:
 };
 
 template <>
-class array<bool> final {
+class model_array<bool> final {
 public:
     using value_type = bool;
     using size_type = std::size_t;
@@ -1187,22 +1196,22 @@ public:
     using iterator = bool*;
     using const_iterator = const bool*;
 
-    array() noexcept = default;
+    model_array() noexcept = default;
 
     template <std::same_as<std::vector<bool>> vector_type>
-    explicit array(vector_type&& items) {
+    explicit model_array(vector_type&& items) {
         assign(std::move(items));
     }
 
-    array(const array&) = delete;
-    array& operator=(const array&) = delete;
+    model_array(const model_array&) = delete;
+    model_array& operator=(const model_array&) = delete;
 
-    array(array&& other) noexcept :
+    model_array(model_array&& other) noexcept :
         data_(std::move(other.data_)),
         size_(std::exchange(other.size_, 0)),
         capacity_(std::exchange(other.capacity_, 0)) {}
 
-    array& operator=(array&& other) noexcept {
+    model_array& operator=(model_array&& other) noexcept {
         if (this != &other) {
             data_ = std::move(other.data_);
             size_ = std::exchange(other.size_, 0);
@@ -1211,10 +1220,10 @@ public:
         return *this;
     }
 
-    ~array() = default;
+    ~model_array() = default;
 
-    [[nodiscard]] array clone() const {
-        array copy;
+    [[nodiscard]] model_array clone() const {
+        model_array copy;
         if (size_ != 0) {
             copy.data_ = std::make_unique<bool[]>(size_);
             std::copy_n(data_.get(), size_, copy.data_.get());
@@ -1369,7 +1378,7 @@ public:
     template <std::same_as<bool> bool_type>
     void push_back(bool_type) && = delete;
 
-    friend bool operator==(const array& left, const array& right) noexcept {
+    friend bool operator==(const model_array& left, const model_array& right) noexcept {
         return left.size_ == right.size_ && std::equal(left.begin(), left.end(), right.begin());
     }
 
@@ -1401,12 +1410,12 @@ private:
 namespace detail {
 
 template <typename t_type>
-inline constexpr bool adopts_model_argument<array<t_type>, std::vector<t_type>> = true;
+inline constexpr bool adopts_model_argument<model_array<t_type>, std::vector<t_type>> = true;
 
 }  // namespace detail
 
 template <typename t_type>
-class boxed_array final {
+class model_boxed_array final {
     static constexpr bool nothrow_move_assign = detail::nothrow_model_move_leaf<t_type>;
 
     template <bool const_value>
@@ -1456,17 +1465,17 @@ public:
     using iterator = iterator_type<false>;
     using const_iterator = iterator_type<true>;
 
-    boxed_array() noexcept = default;
+    model_boxed_array() noexcept = default;
 
-    boxed_array(const boxed_array&) = delete;
-    boxed_array& operator=(const boxed_array&) = delete;
+    model_boxed_array(const model_boxed_array&) = delete;
+    model_boxed_array& operator=(const model_boxed_array&) = delete;
 
-    boxed_array(boxed_array&& other) noexcept :
+    model_boxed_array(model_boxed_array&& other) noexcept :
         items_(std::move(other.items_)) {
         other.items_.clear();
     }
 
-    boxed_array& operator=(boxed_array&& other) noexcept(nothrow_move_assign) {
+    model_boxed_array& operator=(model_boxed_array&& other) noexcept(nothrow_move_assign) {
         if (this != &other) {
             detail::model_move_guard::prepare_replacement(other, *this);
             std::vector<std::unique_ptr<t_type>> moved(std::move(other.items_));
@@ -1476,10 +1485,10 @@ public:
         return *this;
     }
 
-    ~boxed_array() = default;
+    ~model_boxed_array() = default;
 
-    [[nodiscard]] boxed_array clone() const {
-        boxed_array copy;
+    [[nodiscard]] model_boxed_array clone() const {
+        model_boxed_array copy;
         copy.reserve(size());
         for (const auto& value : *this) {
             copy.emplace_parsed(detail::clone_model_value(value));
@@ -1581,7 +1590,7 @@ public:
     }
     void push_back(t_type&&) && = delete;
 
-    friend bool operator==(const boxed_array& left, const boxed_array& right) {
+    friend bool operator==(const model_boxed_array& left, const model_boxed_array& right) {
         if (left.size() != right.size()) {
             return false;
         }
@@ -1629,17 +1638,17 @@ private:
 // Move-only insertion-ordered string-keyed map for dynamic JSON dictionaries
 // (`map<string>`, `map<int64_t>`, `map<MyModel>`, etc.).
 template <typename v_type>
-class map final {
+class model_map final {
 public:
     class entry_type;
 
     class entry_key final {
-        friend class map;
+        friend class model_map;
         friend class entry_type;
-        string text_;
+        model_string text_;
         explicit entry_key(std::string_view key) :
             text_(key) {}
-        explicit entry_key(string&& key) noexcept :
+        explicit entry_key(model_string&& key) noexcept :
             text_(std::move(key)) {}
         entry_key(entry_key&&) = default;
         entry_key& operator=(entry_key&&) = default;
@@ -1659,13 +1668,13 @@ public:
         [[nodiscard]] bool empty() const noexcept {
             return text_.empty();
         }
-        [[nodiscard]] string clone() const {
+        [[nodiscard]] model_string clone() const {
             return text_.clone();
         }
-        operator const string&() const& noexcept RUVIA_LIFETIMEBOUND {
+        operator const model_string&() const& noexcept RUVIA_LIFETIMEBOUND {
             return text_;
         }
-        operator const string&() const&& = delete;
+        operator const model_string&() const&& = delete;
         operator std::string_view() const& noexcept RUVIA_LIFETIMEBOUND {
             return text_.view();
         }
@@ -1675,14 +1684,14 @@ public:
         friend bool operator==(const entry_key& left, std::string_view right) noexcept {
             return left.text_ == right;
         }
-        template <std::same_as<string> text_type>
+        template <std::same_as<model_string> text_type>
         friend bool operator==(const entry_key& left, const text_type& right) noexcept {
             return left.text_ == right;
         }
     };
 
     class entry_type {
-        friend class map;
+        friend class model_map;
 
         template <typename key_type>
         entry_type(key_type&& key, v_type&& value) :
@@ -1713,7 +1722,7 @@ private:
     class entry_iterator final {
         using inner_iterator = std::conditional_t<is_const, typename std::vector<stored_entry>::const_iterator, typename std::vector<stored_entry>::iterator>;
         inner_iterator current_{};
-        friend class map;
+        friend class model_map;
         template <bool>
         friend class entry_iterator;
         explicit entry_iterator(inner_iterator current) noexcept :
@@ -1791,18 +1800,18 @@ public:
     using iterator = entry_iterator<false>;
     using const_iterator = entry_iterator<true>;
 
-    map() noexcept = default;
-    map(const map&) = delete;
-    map& operator=(const map&) = delete;
+    model_map() noexcept = default;
+    model_map(const model_map&) = delete;
+    model_map& operator=(const model_map&) = delete;
 
-    map(map&& other) noexcept :
+    model_map(model_map&& other) noexcept :
         entries_(std::move(other.entries_)),
         buckets_(std::move(other.buckets_)) {
         other.entries_.clear();
         other.buckets_.clear();
     }
 
-    map& operator=(map&& other) noexcept(nothrow_move_assign) {
+    model_map& operator=(model_map&& other) noexcept(nothrow_move_assign) {
         if (this != &other) {
             detail::model_move_guard::prepare_replacement(other, *this);
             auto moved_entries = std::move(other.entries_);
@@ -1815,10 +1824,10 @@ public:
         return *this;
     }
 
-    ~map() = default;
+    ~model_map() = default;
 
-    [[nodiscard]] map clone() const {
-        map copy;
+    [[nodiscard]] model_map clone() const {
+        model_map copy;
         copy.entries_.reserve(size());
         for (const auto& entry : entries_) {
             copy.entries_.emplace_back(entry.key_.view(), detail::clone_model_value(entry.value_));
@@ -1891,14 +1900,14 @@ public:
     [[nodiscard]] v_type& at(std::string_view key) & RUVIA_LIFETIMEBOUND {
         auto* found = find(key);
         if (found == nullptr) {
-            throw std::out_of_range("ruvia::map key not found");
+            throw std::out_of_range("ruvia::model_map key not found");
         }
         return *found;
     }
     [[nodiscard]] const v_type& at(std::string_view key) const& RUVIA_LIFETIMEBOUND {
         const auto* found = find(key);
         if (found == nullptr) {
-            throw std::out_of_range("ruvia::map key not found");
+            throw std::out_of_range("ruvia::model_map key not found");
         }
         return *found;
     }
@@ -1915,7 +1924,7 @@ public:
             return existing;
         }
         // Unlike parser input, this key may alias a value consumed by insertion.
-        string owned_key(key);
+        model_string owned_key(key);
         auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);
         if (entries_.size() == entries_.capacity()) {
             detail::retain_model_text(*this);
@@ -1971,7 +1980,7 @@ public:
     }
     bool erase(std::string_view) && = delete;
 
-    friend bool operator==(const map& left, const map& right) {
+    friend bool operator==(const model_map& left, const model_map& right) {
         if (left.size() != right.size()) {
             return false;
         }
@@ -2013,7 +2022,7 @@ private:
     // Even an earlier entry can borrow a later key, value or decoded JSON name.
     void retain_survivors(const v_type& removed) {
         if constexpr (detail::contains_borrowable_json<v_type>) {
-            detail::model_text_retention<map>::own(*this, removed);
+            detail::model_text_retention<model_map>::own(*this, removed);
         }
     }
 
@@ -2027,7 +2036,7 @@ private:
         size_type capacity = 32;
         while ((capacity / 4) * 3 < needed_entries) {
             if (capacity > (std::numeric_limits<size_type>::max)() / 2) {
-                throw std::length_error("ruvia::map is too large");
+                throw std::length_error("ruvia::model_map is too large");
             }
             capacity *= 2;
         }
@@ -2080,7 +2089,7 @@ private:
 
     void ensure_bucket_capacity_for_insert(size_type next_entry_count) {
         if (next_entry_count > empty_bucket) {
-            throw std::length_error("ruvia::map is too large");
+            throw std::length_error("ruvia::model_map is too large");
         }
         if (next_entry_count > small_map_limit && next_entry_count > (buckets_.size() / 4) * 3) {
             rehash_to(bucket_size_for(next_entry_count));
@@ -2114,12 +2123,12 @@ struct model_value_factory final {
     }
 
     template <typename v_type>
-    [[nodiscard]] static auto prepare_map_key(const map<v_type>& target, std::string_view key) noexcept {
+    [[nodiscard]] static auto prepare_map_key(const model_map<v_type>& target, std::string_view key) noexcept {
         return target.locate_key(key);
     }
 
     template <typename v_type>
-    static void emplace_parsed_map_new(map<v_type>& target, std::string_view key, v_type&& value, typename map<v_type>::key_position position) {
+    static void emplace_parsed_map_new(model_map<v_type>& target, std::string_view key, v_type&& value, typename model_map<v_type>::key_position position) {
         target.append_unique(key, std::move(value), position);
     }
 };
@@ -2128,10 +2137,10 @@ template <typename>
 inline constexpr bool always_false = false;
 
 template <typename t_type>
-inline constexpr bool is_ruvia_string = std::is_same_v<std::remove_cvref_t<t_type>, string>;
+inline constexpr bool is_ruvia_string = std::is_same_v<std::remove_cvref_t<t_type>, model_string>;
 
 template <typename t_type>
-inline constexpr bool is_ruvia_bytes = std::is_same_v<std::remove_cvref_t<t_type>, bytes>;
+inline constexpr bool is_ruvia_bytes = std::is_same_v<std::remove_cvref_t<t_type>, model_bytes>;
 
 template <typename t_type>
 inline constexpr bool is_ruvia_uuid = std::is_same_v<std::remove_cvref_t<t_type>, uuid>;
@@ -2143,7 +2152,7 @@ template <typename t_type>
 struct ruvia_array_traits final : std::false_type {};
 
 template <typename element_type>
-struct ruvia_array_traits<array<element_type>> final : std::true_type {
+struct ruvia_array_traits<model_array<element_type>> final : std::true_type {
     using value_type = element_type;
 };
 template <typename t_type>
@@ -2153,7 +2162,7 @@ template <typename t_type>
 struct ruvia_boxed_array_traits final : std::false_type {};
 
 template <typename element_type>
-struct ruvia_boxed_array_traits<boxed_array<element_type>> final : std::true_type {
+struct ruvia_boxed_array_traits<model_boxed_array<element_type>> final : std::true_type {
     using value_type = element_type;
 };
 template <typename t_type>
@@ -2163,7 +2172,7 @@ template <typename t_type>
 struct ruvia_map_traits final : std::false_type {};
 
 template <typename mapped_type>
-struct ruvia_map_traits<map<mapped_type>> final : std::true_type {
+struct ruvia_map_traits<model_map<mapped_type>> final : std::true_type {
     using value_type = mapped_type;
 };
 template <typename t_type>

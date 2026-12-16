@@ -71,7 +71,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #endif
 
 namespace ruvia::test {
@@ -459,7 +459,7 @@ private:
             reservation_(io_),
             endpoint_(reservation_.endpoint()),
             startup_(std::make_shared<startup_state>()) {
-            app().workers(workers).server(config).listen({.address_ = "127.0.0.1", .http_ = endpoint_.port()}).on_start([startup = std::weak_ptr<startup_state>(startup_)] {
+            app().set_workers(workers).set_server_config(config).append_listener({.address_ = "127.0.0.1", .http_ = endpoint_.port()}).add_start_hook([startup = std::weak_ptr<startup_state>(startup_)] {
                 if (auto state = startup.lock()) {
                     state->ready_.set_value();
                 }
@@ -863,7 +863,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 
 // A read timeout, a stop request and an already-stopped token each end only
 // their own wait: the stalled remainder still arrives intact afterwards.
-[[nodiscard]] inline ruvia::task<void> check_body_reads(ruvia::http_client_ref client, const ruvia::worker_ref& worker) {
+[[nodiscard]] inline ruvia::task<void> check_body_reads(ruvia::http_executor client, const ruvia::worker_ref& worker) {
     auto response_result = co_await client.get("/operation/stalled-body").send();
     EXPECT_TRUE(response_result.has_value());
     if (!response_result.has_value()) {
@@ -879,7 +879,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     EXPECT_EQ(body, "first-");
     EXPECT_TRUE(co_await failure_of(response.body().read({.timeout_ = interruption})) == timed_out);
     ruvia::stop_source stop;
-    ruvia::task_scope stopper(worker);
+    ruvia::task_group stopper(worker);
     stopper.spawn(stop_after(worker, stop));
     EXPECT_TRUE(co_await failure_of(response.body().read_text({.stop_token_ = stop.token()})) == cancelled);
     co_await stopper.join();
@@ -897,7 +897,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 }
 
 // An interrupted collection keeps what it received for the next one.
-[[nodiscard]] inline ruvia::task<void> check_body_collection(ruvia::http_client_ref client) {
+[[nodiscard]] inline ruvia::task<void> check_body_collection(ruvia::http_executor client) {
     auto response_result = co_await client.get("/operation/stalled-body").send();
     EXPECT_TRUE(response_result.has_value());
     if (!response_result.has_value()) {
@@ -914,7 +914,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 
 // An upload write that cannot complete in time, or is stopped, aborts the
 // exchange: no further content is accepted and no response follows.
-[[nodiscard]] inline ruvia::task<void> check_upload_abort(ruvia::http_client_ref client, const ruvia::worker_ref& worker, bool cancel) {
+[[nodiscard]] inline ruvia::task<void> check_upload_abort(ruvia::http_executor client, const ruvia::worker_ref& worker, bool cancel) {
     auto exchange_result = co_await client.post("/operation/held-upload").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = std::chrono::seconds(10)});
     EXPECT_TRUE(exchange_result.has_value());
     if (!exchange_result.has_value()) {
@@ -922,7 +922,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     }
     auto& exchange = *exchange_result;
     ruvia::stop_source stop;
-    ruvia::task_scope stopper(worker);
+    ruvia::task_group stopper(worker);
     ruvia::operation_options operation{.timeout_ = interruption};
     if (cancel) {
         operation = {.stop_token_ = stop.token()};
@@ -935,7 +935,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 }
 
 // An already-stopped token sends nothing and leaves the upload usable.
-[[nodiscard]] inline ruvia::task<void> check_stopped_upload(ruvia::http_client_ref client) {
+[[nodiscard]] inline ruvia::task<void> check_stopped_upload(ruvia::http_executor client) {
     ruvia::stop_source stop;
     stop.request_stop();
     auto exchange_result = co_await client.post("/operation/echo-upload").upload({});
@@ -962,7 +962,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 }
 
 // Waiting for the final head is a read: its timeout ends only that wait.
-[[nodiscard]] inline ruvia::task<void> check_response_wait(ruvia::http_client_ref client) {
+[[nodiscard]] inline ruvia::task<void> check_response_wait(ruvia::http_executor client) {
     auto exchange_result = co_await client.post("/operation/late-head").upload({});
     EXPECT_TRUE(exchange_result.has_value());
     if (!exchange_result.has_value()) {
@@ -984,7 +984,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 }
 
 // A tunnel read timeout keeps the tunnel; stopped output sends nothing.
-[[nodiscard]] inline ruvia::task<void> check_tunnel(ruvia::http_client_ref client) {
+[[nodiscard]] inline ruvia::task<void> check_tunnel(ruvia::http_executor client) {
     auto opened = co_await client.connect("operation.test:443").open();
     EXPECT_TRUE(opened.has_value());
     if (!opened.has_value()) {
@@ -1010,7 +1010,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     EXPECT_EQ(echoed, "ping");
 }
 
-[[nodiscard]] inline ruvia::task<void> exercise(ruvia::http_client_ref client, const ruvia::worker_ref& worker) {
+[[nodiscard]] inline ruvia::task<void> exercise(ruvia::http_executor client, const ruvia::worker_ref& worker) {
     co_await check_body_reads(client, worker);
     co_await check_body_collection(client);
     co_await check_upload_abort(client, worker, false);

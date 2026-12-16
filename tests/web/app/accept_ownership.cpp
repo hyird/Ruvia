@@ -27,7 +27,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/http_header.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 namespace accept_ownership_test {
 using namespace std::chrono_literals;
 
@@ -175,7 +175,7 @@ TEST(Ruvia, app_multi_listener_tcp_tls_preserves_connection_worker_and_joins_pen
     app.use_worker_state<worker_state>([observed] {
         return worker_state(observed);
     });
-    app.on_start([observed] {
+    app.add_start_hook([observed] {
         observed->started_.release();
     });
     ruvia::test::tls_identity identity("localhost");
@@ -186,7 +186,7 @@ TEST(Ruvia, app_multi_listener_tcp_tls_preserves_connection_worker_and_joins_pen
     const auto http = http_reservation.endpoint();
     const auto https = https_reservation.endpoint();
     const auto configure = [&] {
-        app.workers({.worker_count_ = 3}).server({.connection_scan_interval_ = 5ms});
+        app.set_workers({.worker_count_ = 3}).set_server_config({.connection_scan_interval_ = 5ms});
         app.set_listeners({{.address_ = "127.0.0.1", .http_ = http.port(), .https_ = https.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = key}}}}});
     };
     // A pending stop must retire even a graph whose worker threads never ran.

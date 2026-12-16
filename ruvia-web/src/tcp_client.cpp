@@ -18,15 +18,16 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/event_loop_ref.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
@@ -92,7 +93,7 @@ namespace {
 
 class tcp_client_backend final {
 public:
-    tcp_client_backend(event_loop& loop, const worker_ref& worker, const tcp_client_config& config) :
+    tcp_client_backend(event_loop_ref& loop, const worker_ref& worker, const tcp_client_config& config) :
         host_(owned_host(config)),
         alpn_(owned_alpn(config)),
         tls_config_(config.tls_),
@@ -174,7 +175,7 @@ private:
 
 class tcp_client_state final : public std::enable_shared_from_this<tcp_client_state> {
 public:
-    tcp_client_state(event_loop loop, const tcp_client_config& config) :
+    tcp_client_state(event_loop_ref loop, const tcp_client_config& config) :
         loop_(client_lifecycle<tcp_client_state>::require_loop(std::move(loop))),
         worker_(loop_.worker()),
         backend_(loop_, worker_, config) {}
@@ -199,15 +200,15 @@ public:
     }
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options options) {
         lifecycle_->require_ready();
-        return lifecycle_->operation_scope().attach(read_owned(shared_from_this(), std::move(options)));
+        return lifecycle_->capability_scope().attach(read_owned(shared_from_this(), std::move(options)));
     }
     [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options options) {
         lifecycle_->require_ready();
-        return lifecycle_->operation_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
+        return lifecycle_->capability_scope().attach(write_owned(shared_from_this(), std::move(bytes), std::move(options)));
     }
     [[nodiscard]] task<void> finish(operation_options options) {
         lifecycle_->require_ready();
-        return lifecycle_->operation_scope().attach(finish_owned(shared_from_this(), std::move(options)));
+        return lifecycle_->capability_scope().attach(finish_owned(shared_from_this(), std::move(options)));
     }
     void request_stop() noexcept {
         if (lifecycle_) {
@@ -234,7 +235,7 @@ private:
         state->lifecycle_->require_ready();
         // Lane admission errors are caller errors, not transport failures.
         auto& backend = state->backend_;
-        auto lease = acquire_operation_lane(backend.read_active_, "TCP client read already in progress");
+        auto lease = acquire_lane(backend.read_active_, "TCP client read already in progress");
         operation_deadline timeout(override_operation_options({.timeout_ = backend.read_timeout_}, options).timeout_);
         try {
             worker_cancellation_registration cancellation(backend.cancellation_, backend.read_id_);
@@ -263,7 +264,7 @@ private:
     [[nodiscard]] static task<void> write_owned(std::shared_ptr<tcp_client_state> state, outbound_bytes bytes, operation_options options) {
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
-        auto lease = acquire_operation_lane(backend.write_active_, "TCP client write already in progress");
+        auto lease = acquire_lane(backend.write_active_, "TCP client write already in progress");
         if (backend.send_ended_) {
             throw std::logic_error("TCP client send direction has ended");
         }
@@ -283,7 +284,7 @@ private:
     [[nodiscard]] static task<void> finish_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
-        auto lease = acquire_operation_lane(backend.write_active_, "TCP client write already in progress");
+        auto lease = acquire_lane(backend.write_active_, "TCP client write already in progress");
         if (backend.send_ended_) {
             co_return;
         }
@@ -302,7 +303,7 @@ private:
         }
     }
 
-    event_loop loop_;
+    event_loop_ref loop_;
     worker_ref worker_;
     tcp_client_backend backend_;
     std::optional<client_lifecycle<tcp_client_state>> lifecycle_;
@@ -312,7 +313,7 @@ private:
 
 namespace ruvia {
 
-tcp_client::tcp_client(event_loop loop, const tcp_client_config& config) :
+tcp_client::tcp_client(event_loop_ref loop, const tcp_client_config& config) :
     state_(std::make_shared<detail::tcp_client_state>(std::move(loop), config)) {
     state_->init_lifecycle();
 }

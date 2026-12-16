@@ -13,6 +13,7 @@
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -20,9 +21,9 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -61,7 +62,7 @@ struct in_flight_output_guard final {
 template <typename policy, bool expected_result = false>
 [[nodiscard]] task<std::conditional_t<expected_result, tl::expected<void, http_client_failure>, void>> write_client_output(http_client_response_state* state_value, http_client_output_write_input input) {
     auto& output = *state_value->output();
-    auto activity = acquire_operation_lane(output.operation_active_, "HTTP client output operation is already active");
+    auto activity = acquire_lane(output.operation_active_, "HTTP client output operation is already active");
     try {
         const http_client_operation_interruption interruption(*state_value, http_client_operation_lane::output, input.operation_);
         policy::require_write(*state_value);
@@ -99,7 +100,7 @@ template <typename policy, bool expected_result = false>
 template <typename policy, typename input_type, bool expected_result = false>
 [[nodiscard]] task<std::conditional_t<expected_result, tl::expected<void, http_client_failure>, void>> finish_client_output(http_client_response_state* state_value, input_type input, operation_options operation) {
     auto& output = *state_value->output();
-    auto activity = acquire_operation_lane(output.operation_active_, "HTTP client output operation is already active");
+    auto activity = acquire_lane(output.operation_active_, "HTTP client output operation is already active");
     try {
         const http_client_operation_interruption interruption(*state_value, http_client_operation_lane::output, operation);
         if (!policy::begin_finish(*state_value, input)) {
@@ -137,7 +138,7 @@ template <typename policy, typename input_type, bool expected_result = false>
 
 struct http_client_upload_end_input final {
     http_client_response pin_;
-    http_field_block fields_;
+    http_header_block fields_;
 };
 
 }  // namespace
@@ -148,7 +149,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_respon
 
 task<tl::expected<http_client_response, http_client_failure>> http_client_response_handoff::receive_owned(http_client_response pin, std::string_view head_message, operation_options operation) {
     // `pin` keeps the response state, and with it this handoff, alive.
-    auto activity = acquire_operation_lane(active_, "HTTP response receive is already active");
+    auto activity = acquire_lane(active_, "HTTP response receive is already active");
     if (taken_) {
         throw std::logic_error("HTTP response has already been transferred");
     }
@@ -228,8 +229,8 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
     auto& state = *pin.state_;
     auto& upload = *state.upload();
     auto& output = upload.output_;
-    auto read_lane = ruvia::acquire_operation_lane(source.read_active_, "request body read is already in progress");
-    auto write_lane = ruvia::acquire_operation_lane(output.operation_active_, "HTTP client output operation is already active");
+    auto read_lane = ruvia::acquire_lane(source.read_active_, "request body read is already in progress");
+    auto write_lane = ruvia::acquire_lane(output.operation_active_, "HTTP client output operation is already active");
     upload_output_policy::require_write(state);
     stop_source downstream_stop;
     const stop_group read_stop{operation.stop_token_, downstream_stop.token()};

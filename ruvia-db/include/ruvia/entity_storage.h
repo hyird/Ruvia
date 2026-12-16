@@ -287,9 +287,9 @@ concept text_scalar = std::is_same_v<t_type, std::remove_cv_t<t_type>> &&
         standard_integer<t_type> ||
         std::is_floating_point_v<t_type> ||
         std::is_same_v<t_type, std::string> ||
-        std::is_same_v<t_type, string> ||
+        std::is_same_v<t_type, model_string> ||
         std::is_same_v<t_type, std::string_view> ||
-        std::is_same_v<t_type, bytes> ||
+        std::is_same_v<t_type, model_bytes> ||
         std::is_same_v<t_type, uuid> ||
         std::is_same_v<t_type, decimal> ||
         std::is_same_v<t_type, civil_date> ||
@@ -337,10 +337,10 @@ template <text_scalar t_type>
         return result_type(tl::in_place, text);
     } else if constexpr (std::is_same_v<t_type, std::string>) {
         return result_type(tl::in_place, text);
-    } else if constexpr (std::is_same_v<t_type, string>) {
+    } else if constexpr (std::is_same_v<t_type, model_string>) {
         return result_type(tl::in_place, text);
-    } else if constexpr (std::is_same_v<t_type, bytes>) {
-        return result_type(tl::in_place, bytes(as_bytes(text)));
+    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
+        return result_type(tl::in_place, model_bytes(as_bytes(text)));
     } else if constexpr (std::is_same_v<t_type, uuid>) {
         if (const auto parsed = uuid::try_parse(text)) {
             return result_type(tl::in_place, *parsed);
@@ -452,7 +452,7 @@ struct is_optional<std::optional<t_type>> : std::true_type {
 
 template <typename value_type>
 [[nodiscard]] value_type clone_entity_value(const value_type& source) {
-    if constexpr (std::is_same_v<value_type, string> || std::is_same_v<value_type, bytes>) {
+    if constexpr (std::is_same_v<value_type, model_string> || std::is_same_v<value_type, model_bytes>) {
         return source.clone();
     } else if constexpr (is_optional<value_type>::value) {
         using inner_type = typename is_optional<value_type>::value_type;
@@ -594,34 +594,34 @@ void assign_entity_value(t_type& out, v_type&& value) {
         } else {
             out = static_cast<t_type>(value);
         }
-    } else if constexpr (std::is_same_v<t_type, string>) {
-        if constexpr (movable_rvalue && std::is_same_v<raw_v_type, string>) {
+    } else if constexpr (std::is_same_v<t_type, model_string>) {
+        if constexpr (movable_rvalue && std::is_same_v<raw_v_type, model_string>) {
             commit_entity_value(out, std::move(value));
         } else if constexpr (movable_rvalue && std::is_same_v<raw_v_type, std::string>) {
-            commit_entity_value(out, string(std::move(value)));
+            commit_entity_value(out, model_string(std::move(value)));
         } else {
-            auto owned = string(std::string_view(value));
+            auto owned = model_string(std::string_view(value));
             commit_entity_value(out, std::move(owned));
         }
     } else if constexpr (std::is_same_v<t_type, std::string>) {
         if constexpr (movable_rvalue && std::is_same_v<raw_v_type, std::string>) {
             std::string owned(std::move(value));
             commit_entity_value(out, std::move(owned));
-        } else if constexpr (movable_rvalue && std::is_same_v<raw_v_type, string>) {
+        } else if constexpr (movable_rvalue && std::is_same_v<raw_v_type, model_string>) {
             commit_entity_value(out, std::move(value).take_string());
         } else {
             std::string owned{std::string_view(value)};
             commit_entity_value(out, std::move(owned));
         }
-    } else if constexpr (std::is_same_v<t_type, bytes>) {
-        if constexpr (movable_rvalue && std::is_same_v<raw_v_type, bytes>) {
+    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
+        if constexpr (movable_rvalue && std::is_same_v<raw_v_type, model_bytes>) {
             commit_entity_value(out, std::move(value));
-        } else if constexpr (std::is_same_v<raw_v_type, bytes>) {
+        } else if constexpr (std::is_same_v<raw_v_type, model_bytes>) {
             commit_entity_value(out, value.clone());
         } else if constexpr (movable_rvalue && std::is_same_v<raw_v_type, std::vector<std::byte>>) {
-            commit_entity_value(out, bytes(std::move(value)));
+            commit_entity_value(out, model_bytes(std::move(value)));
         } else {
-            commit_entity_value(out, bytes(byte_view(value)));
+            commit_entity_value(out, model_bytes(byte_view(value)));
         }
     } else if constexpr (std::is_same_v<t_type, uuid> && std::is_convertible_v<v_type&&, std::string_view> && !std::is_same_v<raw_v_type, uuid>) {
         out = uuid(std::string_view(std::forward<v_type>(value)));
@@ -1172,7 +1172,7 @@ template <typename value_type>
 void append_entity_json_scalar_or_array(std::string& output, const value_type& value, bytes_encoding binary_encoding) {
     if constexpr (std::is_same_v<value_type, std::string>) {
         append_json_string(output, value);
-    } else if constexpr (std::is_same_v<value_type, bytes>) {
+    } else if constexpr (std::is_same_v<value_type, model_bytes>) {
         append_model_binary(output, value.view(), binary_encoding);
     } else if constexpr (is_ruvia_json_value<value_type> || is_ruvia_json_object<value_type>) {
         output.append(value.view());
@@ -1240,7 +1240,7 @@ void append_json(std::string& output, const entity_type& entity, bytes_encoding 
             return;
         }
         const auto& value = entity.template get<column_type::name>();
-        if constexpr (detail::is_raw_json_entity_column<column_type>() && (std::is_same_v<typename column_type::value_type, std::string> || std::is_same_v<typename column_type::value_type, string>)) {
+        if constexpr (detail::is_raw_json_entity_column<column_type>() && (std::is_same_v<typename column_type::value_type, std::string> || std::is_same_v<typename column_type::value_type, model_string>)) {
             detail::append_raw_entity_json(output, std::string_view(value));
         } else {
             detail::append_entity_json_scalar_or_array(output, value, binary_encoding);
@@ -1301,8 +1301,8 @@ void assign_patch_value(target_type& out, const source_type& value) {
     } else if constexpr (std::is_same_v<target_type, std::string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
         std::string owned(value.view());
         commit_entity_value(out, std::move(owned));
-    } else if constexpr (std::is_same_v<target_type, string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
-        commit_entity_value(out, string(value.view()));
+    } else if constexpr (std::is_same_v<target_type, model_string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
+        commit_entity_value(out, model_string(value.view()));
     } else {
         assign_entity_value(out, value);
     }
@@ -1324,21 +1324,21 @@ template <typename field_type, typename source_type>
             }
         }
         return result;
-    } else if constexpr (std::is_same_v<field_type, json_value> && (std::is_same_v<source_type, std::string> || std::is_same_v<source_type, string>)) {
+    } else if constexpr (std::is_same_v<field_type, json_value> && (std::is_same_v<source_type, std::string> || std::is_same_v<source_type, model_string>)) {
         auto parsed = json_value::parse(std::string(std::string_view(value)));
         if (!parsed.has_value()) {
             throw conversion_error(conversion_error::code_type::invalid_format, "entity JSON field is not valid JSON");
         }
         return std::move(*parsed);
-    } else if constexpr (std::is_same_v<field_type, json_object> && (std::is_same_v<source_type, std::string> || std::is_same_v<source_type, string>)) {
+    } else if constexpr (std::is_same_v<field_type, json_object> && (std::is_same_v<source_type, std::string> || std::is_same_v<source_type, model_string>)) {
         auto parsed = json_object::parse(std::string(std::string_view(value)));
         if (!parsed.has_value()) {
             throw conversion_error(conversion_error::code_type::invalid_format, "entity JSON field is not a valid JSON object");
         }
         return std::move(*parsed);
-    } else if constexpr (std::is_same_v<field_type, string>) {
-        return string(std::string_view(value));
-    } else if constexpr (std::is_same_v<field_type, bytes>) {
+    } else if constexpr (std::is_same_v<field_type, model_string>) {
+        return model_string(std::string_view(value));
+    } else if constexpr (std::is_same_v<field_type, model_bytes>) {
         return value.clone();
     } else if constexpr (is_model_integer<field_type> && is_model_integer<source_type>) {
         if (!std::in_range<field_type>(value)) {

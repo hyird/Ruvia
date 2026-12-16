@@ -18,9 +18,9 @@
 #endif
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 
 namespace ruvia::test {
 
@@ -91,7 +91,7 @@ private:
 // their own stop sources when exercising cancellation.
 template <std::size_t count>
 [[nodiscard]] inline task<void> join_worker_tasks(const worker_ref& worker, std::array<task<void>, count> tasks) {
-    task_scope scope(worker);
+    task_group scope(worker);
     std::exception_ptr failure;
     try {
         for (auto& root : tasks) {

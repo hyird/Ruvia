@@ -32,7 +32,7 @@
 // open a file response waits on, and every read after it, is bounded by
 // write_timeout_: a pool that cannot run it (here: its single thread held by
 // another request) does not pin the request. Without a blocking pool a file
-// response -- context::file or a standalone static_root -- is a reported 503:
+// response -- context::file or a standalone static_root_snapshot -- is a reported 503:
 // nothing opens the file on the worker. This executable owns its application
 // because the write timeout, the blocking pool and the failure hook are
 // application-wide.
@@ -58,7 +58,7 @@ std::atomic<bool> release_pool{false};
 std::atomic<std::size_t> reported_failures{0};
 std::atomic<std::size_t> reported_timeouts{0};
 std::atomic<std::size_t> reported_missing_pools{0};
-std::unique_ptr<ruvia::static_root> static_files;
+std::unique_ptr<ruvia::static_root_snapshot> static_files;
 
 class file_failure_routes final {
     RUVIA_ROUTES_BEGIN(file_failure_routes)
@@ -142,7 +142,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     std::filesystem::create_directories(failure_dir() / "static");
     write_file(failure_dir() / "body.bin", std::string(4096, 'b'));
     write_file(failure_dir() / "static" / "asset.txt", std::string(4096, 's'));
-    static_files = std::make_unique<ruvia::static_root>(failure_dir() / "static", ruvia::static_root_options{.resident_max_bytes_ = std::nullopt});
+    static_files = std::make_unique<ruvia::static_root_snapshot>(failure_dir() / "static", ruvia::static_root_options{.resident_max_bytes_ = std::nullopt});
 
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
@@ -150,7 +150,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).blocking_pool({.thread_count_ = 1, .queue_capacity_ = 4}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).callbacks({.connection_failure_ = &record_failure}).on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).set_blocking_pool({.thread_count_ = 1, .queue_capacity_ = 4}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).set_callbacks({.connection_failure_ = &record_failure}).add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);
@@ -226,9 +226,9 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     EXPECT_TRUE(runner.failure() == nullptr);
 
     // Without a blocking pool nothing opens a file on the worker, on any
-    // platform: context::file and a standalone static_root answer 503 before
+    // platform: context::file and a standalone static_root_snapshot answer 503 before
     // any head, and each missing pool is reported as a fault.
-    app.blocking_pool(nullptr);
+    app.disable_blocking_pool();
     ruvia::test::app_run pool_less_runner(app);
     const bool pool_less_ready = started.try_acquire_for(10s);
     EXPECT_TRUE(pool_less_ready);
@@ -252,7 +252,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     app.request_stop();
     pool_less_runner.join();
     EXPECT_TRUE(pool_less_runner.failure() == nullptr);
-    app.blocking_pool(ruvia::blocking_pool_options{});
+    app.set_blocking_pool(ruvia::blocking_pool_options{});
     static_files.reset();
 }
 

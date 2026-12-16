@@ -37,7 +37,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/crypto.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
 #include "ruvia/ip_address.h"

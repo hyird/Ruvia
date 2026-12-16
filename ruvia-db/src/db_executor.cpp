@@ -28,7 +28,7 @@
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 
@@ -118,12 +118,12 @@ bool is_retryable_db_error(const db_error& error) noexcept {
     return error.kind() == db_error_kind::serialization_failure || error.kind() == db_error_kind::deadlock_detected;
 }
 
-db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy) noexcept :
+db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy) noexcept :
     cache_(cache),
     client_(client),
     io_metrics_(io_metrics),
     statement_policy_(statement_policy),
-    registration_(operation_scope, *this) {}
+    registration_(capability_scope, *this) {}
 
 db_executor::db_executor(const db_executor& other) noexcept :
     db_command_set<db_executor>(other),
@@ -250,7 +250,7 @@ task<db_stream_result> db_executor::query_stream_owned(std::string_view sql, db_
     return registration_.attach(query_stream_prepared(client_, std::move(statement.sql_), std::move(statement.params_), policy, scope, io_metrics_, options_, request_stop_));
 }
 
-task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
+task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     // The stream outlives this call, so it owns the link its reads use.
     auto request_link = make_operation_link(options, request_stop);
@@ -258,7 +258,7 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
     auto result_value = co_await detail::visit_db_pool(client, [&](auto& pool) {
         return pool.stream(std::move(sql), std::move(params), std::move(stream_options), policy);
     });
-    result_value.bind_operation_scope(operation_scope, io_metrics, std::move(request_link), std::move(request_stop));
+    result_value.bind_capability_scope(capability_scope, io_metrics, std::move(request_link), std::move(request_stop));
     co_return result_value;
 }
 
@@ -268,7 +268,7 @@ task<db_transaction> db_executor::begin_transaction(db_transaction_options optio
     return begin_transaction_prepared(query_backend(), scope, options_, request_stop_, std::move(options), statement_policy_);
 }
 
-task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::operation_scope& operation_scope, operation_options operation_options_value, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy) {
+task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::capability_scope& capability_scope, operation_options operation_options_value, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy) {
     scoped_request_io_timer timer(backend.io_metrics_, "db");
     // The transaction outlives this call, so it owns the link its statements use.
     auto request_link = make_operation_link(operation_options_value, request_stop);
@@ -276,7 +276,7 @@ task<db_transaction> db_executor::begin_transaction_prepared(detail::db_query_ba
     auto transaction = co_await detail::visit_db_pool(backend.pool_, [&](auto& pool) {
         return pool.begin_transaction(std::move(transaction_operation_options), std::move(transaction_options), backend.cache_, statement_policy);
     });
-    transaction.bind_operation_scope(operation_scope, backend.io_metrics_, std::move(request_link), std::move(request_stop));
+    transaction.bind_capability_scope(capability_scope, backend.io_metrics_, std::move(request_link), std::move(request_stop));
     co_return transaction;
 }
 
@@ -297,7 +297,7 @@ task<void> pg_executor::notify(std::string_view channel, std::string_view payloa
     return executor_.registration_.attach(discard_rows_task(start_db_statement<false>(effective, executor_.request_stop_, executor_.client_, std::move(statement.sql_), std::move(statement.params_), executor_.statement_policy_, executor_.io_metrics_)));
 }
 
-db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
+db_executor db_executor::bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
     registration_.require_active();
     db_executor bound(client_, scope, io_metrics, cache_, statement_policy_);
     bound.request_stop_ = stop_token_value;
@@ -307,19 +307,19 @@ db_executor db_executor::bind_caller_scope(::ruvia::operation_scope& scope, requ
 
 db_executor detail::db_executor_access::make_scoped(
     db_pool_ref_type client,
-    ::ruvia::operation_scope& operation_scope,
+    ::ruvia::capability_scope& capability_scope,
     request_io_metrics* io_metrics,
     db_query_cache_state* cache,
     db_statement_policy statement_policy,
     const stop_token& request_stop) noexcept {
-    db_executor scoped(client, operation_scope, io_metrics, cache, statement_policy);
+    db_executor scoped(client, capability_scope, io_metrics, cache, statement_policy);
     scoped.request_stop_ = request_stop;
     return scoped;
 }
 
 // Explicit batch pipeline handle.
 
-db_pipeline::db_pipeline(detail::db_pool_ref_type client, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, operation_options options, stop_token request_stop, db_driver driver, db_statement_policy statement_policy) noexcept :
+db_pipeline::db_pipeline(detail::db_pool_ref_type client, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, operation_options options, stop_token request_stop, db_driver driver, db_statement_policy statement_policy) noexcept :
     target_(client),
     cache_(cache),
     io_metrics_(io_metrics),
@@ -623,8 +623,8 @@ task<std::pair<db_rows, std::uint64_t>> db_statement_runner::start_query_and_cou
     });
 }
 
-::ruvia::operation_scope& db_statement_runner::operation_scope() const {
-    return visit_runner_target(target_, [](auto& target) -> ::ruvia::operation_scope& {
+::ruvia::capability_scope& db_statement_runner::capability_scope() const {
+    return visit_runner_target(target_, [](auto& target) -> ::ruvia::capability_scope& {
         return target.registration_.scope();
     });
 }

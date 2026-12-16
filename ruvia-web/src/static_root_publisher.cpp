@@ -1,4 +1,4 @@
-#include "document_root_publisher.h"
+#include "static_root_publisher.h"
 
 #include <atomic>
 #include <chrono>
@@ -37,19 +37,19 @@ namespace {
 [[nodiscard]] document_root_snapshot build_initial_snapshot(const std::filesystem::path& root, static_root_config_storage config, const static_root_precompression_options& precompression, const static_root_resident_options& resident) {
     auto initial = static_root_access::make(root, std::move(config));
     static_root_access::seal(initial, nullptr, resident, precompression);
-    return std::make_shared<const static_root>(std::move(initial));
+    return std::make_shared<const static_root_snapshot>(std::move(initial));
 }
 
-[[nodiscard]] document_root_snapshot rebuild_snapshot(const std::filesystem::path& root, const static_root& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident, const stop_token& stop = {}) {
+[[nodiscard]] document_root_snapshot rebuild_snapshot(const std::filesystem::path& root, const static_root_snapshot& previous, const static_root_precompression_options& precompression, const static_root_resident_options& resident, const stop_token& stop = {}) {
     auto candidate = static_root_access::make(root, static_root_access::config(previous));
     if (stop.stop_requested() || static_root_access::same_snapshot(candidate, previous)) {
         return {};
     }
     static_root_access::seal(candidate, &previous, resident, precompression);
-    return std::make_shared<const static_root>(std::move(candidate));
+    return std::make_shared<const static_root_snapshot>(std::move(candidate));
 }
 
-[[nodiscard]] static_root_precompression_options make_precompression_options(const document_root_config& options) {
+[[nodiscard]] static_root_precompression_options make_precompression_options(const static_root_publisher_config& options) {
     ensure_positive_size(options.precompress_min_bytes_, "document root precompression minimum size must be greater than zero");
     if (options.precompress_max_bytes_ < options.precompress_min_bytes_) {
         throw std::invalid_argument("document root precompression maximum size must not be smaller than the minimum size");
@@ -65,7 +65,7 @@ namespace {
 
 }  // namespace
 
-document_root_config_storage::document_root_config_storage(document_root_config&& config) :
+document_root_config_storage::document_root_config_storage(static_root_publisher_config&& config) :
     static_options_(config.root_, config.static_options_),
     root_(std::move(config.root_)),
     refresh_interval_(config.refresh_interval_),
@@ -77,7 +77,7 @@ document_root_config_storage::document_root_config_storage(document_root_config&
     ensure_positive_optional_duration(refresh_interval_, "document root refresh interval must be greater than zero");
 }
 
-document_root_publisher::document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
+static_root_publisher::static_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
     root_(anchor_refresh_root(root)),
     interval_(interval),
     precompression_(precompression),
@@ -85,26 +85,26 @@ document_root_publisher::document_root_publisher(const std::filesystem::path& ro
     current_(build_initial_snapshot(root_, config, precompression_, resident_)),
     mailboxes_(worker_count) {}
 
-document_root_publisher::~document_root_publisher() = default;
+static_root_publisher::~static_root_publisher() = default;
 
-document_root_publisher::mailbox::~mailbox() {
+static_root_publisher::mailbox::~mailbox() {
     // The graph has joined every worker before destroying the mailbox host.
     const generation_owner superseded(pending_.exchange(nullptr, std::memory_order_acq_rel));
 }
 
-document_root_publisher::mailbox& document_root_publisher::register_worker() noexcept {
+static_root_publisher::mailbox& static_root_publisher::register_worker() noexcept {
     if (registered_workers_ == mailboxes_.size()) {
         std::terminate();
     }
     return mailboxes_[registered_workers_++];
 }
 
-void document_root_publisher::record_failure(std::exception_ptr failure) noexcept {
+void static_root_publisher::record_failure(std::exception_ptr failure) noexcept {
     failures_.fetch_add(1, std::memory_order_relaxed);
     ruvia::report_unhandled_failure("document root refresh", std::move(failure));
 }
 
-void document_root_publisher::publish(document_root_snapshot snapshot) {
+void static_root_publisher::publish(document_root_snapshot snapshot) {
     std::vector<generation_owner> publication;
     publication.reserve(mailboxes_.size());
     for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
@@ -114,7 +114,7 @@ void document_root_publisher::publish(document_root_snapshot snapshot) {
     commit_publication(std::move(snapshot), publication);
 }
 
-void document_root_publisher::commit_publication(document_root_snapshot snapshot, std::vector<generation_owner>& publication) noexcept {
+void static_root_publisher::commit_publication(document_root_snapshot snapshot, std::vector<generation_owner>& publication) noexcept {
     current_.swap(snapshot);
     for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
         const generation_owner superseded(mailboxes_[i].pending_.exchange(publication[i].release(), std::memory_order_acq_rel));
@@ -123,7 +123,7 @@ void document_root_publisher::commit_publication(document_root_snapshot snapshot
     // only as long as a worker's current generation or request leases need them.
 }
 
-task<void> document_root_publisher::refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop) {
+task<void> static_root_publisher::refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop) {
     try {
         // The blocking job owns its inputs so it can finish safely even if
         // cancellation retires the worker before preparation returns.
@@ -322,43 +322,43 @@ namespace {
 
 [[nodiscard]] detail::standalone_document_root_publisher_state& require_publisher_state(detail::standalone_document_root_publisher_state* state) {
     if (!state) {
-        throw std::logic_error("document_root_publisher is empty");
+        throw std::logic_error("static_root_publisher is empty");
     }
     return *state;
 }
 
 }  // namespace
 
-document_root_publisher::document_root_publisher(document_root_config config) :
+static_root_publisher::static_root_publisher(static_root_publisher_config config) :
     state_(std::make_shared<detail::standalone_document_root_publisher_state>(detail::document_root_config_storage(std::move(config)))) {}
 
-document_root_publisher::~document_root_publisher() = default;
+static_root_publisher::~static_root_publisher() = default;
 
-std::filesystem::path document_root_publisher::path() const {
+std::filesystem::path static_root_publisher::path() const {
     return require_publisher_state(state_.get()).path();
 }
 
-std::optional<timeout_duration> document_root_publisher::refresh_interval() const noexcept {
+std::optional<timeout_duration> static_root_publisher::refresh_interval() const noexcept {
     return state_ ? state_->interval() : std::nullopt;
 }
 
-std::size_t document_root_publisher::refresh_failures() const noexcept {
+std::size_t static_root_publisher::refresh_failures() const noexcept {
     return state_ ? state_->failures() : 0;
 }
 
-std::uint64_t document_root_publisher::generation() const noexcept {
+std::uint64_t static_root_publisher::generation() const noexcept {
     return state_ ? state_->generation() : 0;
 }
 
-std::shared_ptr<const static_root> document_root_publisher::snapshot() const {
+std::shared_ptr<const static_root_snapshot> static_root_publisher::snapshot() const {
     return require_publisher_state(state_.get()).snapshot();
 }
 
-bool document_root_publisher::refresh_now() {
+bool static_root_publisher::refresh_now() {
     return require_publisher_state(state_.get()).refresh_sync();
 }
 
-task<bool> document_root_publisher::refresh_now(const worker_ref& worker, const stop_token& stop) {
+task<bool> static_root_publisher::refresh_now(const worker_ref& worker, const stop_token& stop) {
     (void)require_publisher_state(state_.get());
     if (!worker.valid()) {
         throw std::invalid_argument("document root refresh requires a valid worker");
@@ -366,7 +366,7 @@ task<bool> document_root_publisher::refresh_now(const worker_ref& worker, const 
     return detail::standalone_document_root_publisher_state::refresh_async(state_, worker, stop);
 }
 
-task<void> document_root_publisher::run_periodic_refresh(const worker_ref& worker, const stop_token& stop) {
+task<void> static_root_publisher::run_periodic_refresh(const worker_ref& worker, const stop_token& stop) {
     (void)require_publisher_state(state_.get());
     if (!worker.valid()) {
         throw std::invalid_argument("document root refresh requires a valid worker");

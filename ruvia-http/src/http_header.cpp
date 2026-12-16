@@ -326,19 +326,19 @@ void editable_http_headers::run_transaction(void (*edit)(void* callable, editabl
     lines.swap(candidate);
 }
 
-std::optional<std::string_view> http_field_block::find(std::string_view name) const& noexcept {
+std::optional<std::string_view> http_header_block::find(std::string_view name) const& noexcept {
     return find_first_http_header(*this, name);
 }
 
-http_unique_field_lookup http_field_block::find_unique(std::string_view name) const& noexcept {
+http_unique_field_lookup http_header_block::find_unique(std::string_view name) const& noexcept {
     return find_unique_http_header(*this, name);
 }
 
-void http_field_block::reserve(std::size_t entry_count) {
+void http_header_block::reserve(std::size_t entry_count) {
     entries_.reserve(entry_count);
 }
 
-void http_field_block::reserve(std::size_t entry_count, std::size_t storage_bytes_capacity) {
+void http_header_block::reserve(std::size_t entry_count, std::size_t storage_bytes_capacity) {
     // When both allocations can fail, keep the old directory (including
     // its charge) and borrowed text intact until the second one succeeds.
     if (entry_count > entries_.capacity() && storage_bytes_capacity > storage_.capacity()) {
@@ -353,7 +353,7 @@ void http_field_block::reserve(std::size_t entry_count, std::size_t storage_byte
     }
 }
 
-void http_field_block::append(std::string_view name, std::string_view value) {
+void http_header_block::append(std::string_view name, std::string_view value) {
     const auto remaining = storage_.max_size() - storage_.size();
     if (name.size() > remaining || value.size() > remaining - name.size()) {
         throw std::length_error("HTTP field block exceeds storage limit");
@@ -361,28 +361,28 @@ void http_field_block::append(std::string_view name, std::string_view value) {
     const auto name_end = storage_.size() + name.size();
     const auto added = name.size() + value.size();
     if (!detail::address_within_closed_range(name.data(), storage_.data(), storage_.size()) && !detail::address_within_closed_range(value.data(), storage_.data(), storage_.size())) {
-        detail::http_field_block_access::reserve_append(*this, 1, added);
-        detail::http_field_block_access::append_reserved(*this, name, value);
+        detail::http_header_block_access::reserve_append(*this, 1, added);
+        detail::http_header_block_access::append_reserved(*this, name, value);
         return;
     }
 
     // Either slice can include the old terminator, overwritten by the first append.
     const detail::http_append_text_source name_source(name, storage_);
     const detail::http_append_text_source value_source(value, storage_);
-    detail::http_field_block_access::reserve_append(*this, 1, added);
+    detail::http_header_block_access::reserve_append(*this, 1, added);
     name_source.append(storage_);
     value_source.append(storage_);
     entries_.push_back({name_end, storage_.size()});
 }
 
-void http_field_block::append_lowercase(std::string_view name, std::string_view value) {
+void http_header_block::append_lowercase(std::string_view name, std::string_view value) {
     const auto start = storage_.size();
     const auto length = name.size();
     append(name, value);
     detail::http_ascii_lowercase_in_place(storage_.data() + start, length);
 }
 
-bool operator==(const http_field_block& left, const http_field_block& right) noexcept {
+bool operator==(const http_header_block& left, const http_header_block& right) noexcept {
     return left.entries_ == right.entries_ && left.storage_ == right.storage_;
 }
 

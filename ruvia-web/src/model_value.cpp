@@ -52,9 +52,9 @@ std::uint64_t hash_map_key(std::string_view key) noexcept {
     return siphash_1_3(seed).finish(key);
 }
 
-std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {
+std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {
     if (encoded.empty()) {
-        return bytes();
+        return model_bytes();
     }
     switch (encoding) {
         case bytes_encoding::base64:
@@ -71,7 +71,7 @@ std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encodin
                 return std::nullopt;
             }
             decoded.resize(*decoded_size);
-            return bytes(std::move(decoded));
+            return model_bytes(std::move(decoded));
         }
         case bytes_encoding::hex: {
             if (encoded.size() % 2 != 0) {
@@ -81,7 +81,7 @@ std::optional<bytes> decode_model_binary(std::string_view encoded, bytes_encodin
             if (!decode_hex(encoded, decoded)) {
                 return std::nullopt;
             }
-            return bytes(std::move(decoded));
+            return model_bytes(std::move(decoded));
         }
     }
     return std::nullopt;
@@ -105,18 +105,18 @@ void append_civil_date(std::string& out, civil_date ymd) {
 
 namespace ruvia {
 
-string::string(std::string_view value) :
+model_string::model_string(std::string_view value) :
     value_(value) {}
 
-string::string(const char* value) :
+model_string::model_string(const char* value) :
     value_(value == nullptr ? std::string_view{} : std::string_view(value)) {}
 
-string::string(string&& other) noexcept :
+model_string::model_string(model_string&& other) noexcept :
     value_(std::move(other.value_)) {
     other.value_.clear();
 }
 
-string& string::operator=(string&& other) noexcept {
+model_string& model_string::operator=(model_string&& other) noexcept {
     if (this != &other) {
         std::string moved(std::move(other.value_));
         other.value_.clear();
@@ -125,30 +125,30 @@ string& string::operator=(string&& other) noexcept {
     return *this;
 }
 
-string string::clone() const {
-    return string(view());
+model_string model_string::clone() const {
+    return model_string(view());
 }
 
-void string::assign(std::string_view value) & {
+void model_string::assign(std::string_view value) & {
     std::string owned(value);
     value_ = std::move(owned);
 }
 
-std::string string::take_string() && noexcept {
+std::string model_string::take_string() && noexcept {
     std::string taken(std::move(value_));
     value_.clear();
     return taken;
 }
 
-bytes::bytes(byte_view value) :
+model_bytes::model_bytes(byte_view value) :
     items_(value.begin(), value.end()) {}
 
-bytes::bytes(bytes&& other) noexcept :
+model_bytes::model_bytes(model_bytes&& other) noexcept :
     items_(std::move(other.items_)) {
     other.items_.clear();
 }
 
-bytes& bytes::operator=(bytes&& other) noexcept {
+model_bytes& model_bytes::operator=(model_bytes&& other) noexcept {
     if (this != &other) {
         std::vector<std::byte> moved(std::move(other.items_));
         other.items_.clear();
@@ -157,22 +157,22 @@ bytes& bytes::operator=(bytes&& other) noexcept {
     return *this;
 }
 
-bytes bytes::clone() const {
-    return bytes(view());
+model_bytes model_bytes::clone() const {
+    return model_bytes(view());
 }
 
-void bytes::assign(byte_view value) & {
+void model_bytes::assign(byte_view value) & {
     std::vector<std::byte> owned(value.begin(), value.end());
     items_ = std::move(owned);
 }
 
-std::vector<std::byte> bytes::take_bytes() && noexcept {
+std::vector<std::byte> model_bytes::take_bytes() && noexcept {
     std::vector<std::byte> taken(std::move(items_));
     items_.clear();
     return taken;
 }
 
-bool bytes::equals(byte_view other) const noexcept {
+bool model_bytes::equals(byte_view other) const noexcept {
     return std::ranges::equal(view(), other);
 }
 

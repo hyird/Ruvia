@@ -240,13 +240,13 @@ struct db_entity_type_traits<std::string> {
     static constexpr db_data_type data_type = db_data_type::text;
 };
 template <>
-struct db_entity_type_traits<string> {
-    using value_type = string;
+struct db_entity_type_traits<model_string> {
+    using value_type = model_string;
     static constexpr db_data_type data_type = db_data_type::text;
 };
 template <>
-struct db_entity_type_traits<bytes> {
-    using value_type = bytes;
+struct db_entity_type_traits<model_bytes> {
+    using value_type = model_bytes;
     static constexpr db_data_type data_type = db_data_type::bytea;
 };
 template <>
@@ -834,9 +834,9 @@ class db_field_reference final {
 public:
     using entity_type = e_type;
     using in_value_type = std::conditional_t<
-        std::same_as<raw_value_type, std::string> || std::same_as<raw_value_type, string>,
+        std::same_as<raw_value_type, std::string> || std::same_as<raw_value_type, model_string>,
         std::string_view,
-        std::conditional_t<std::same_as<raw_value_type, bytes>, byte_view, raw_value_type>>;
+        std::conditional_t<std::same_as<raw_value_type, model_bytes>, byte_view, raw_value_type>>;
 
     constexpr db_field_reference() noexcept = default;
     explicit constexpr db_field_reference(borrowed_text alias) noexcept :

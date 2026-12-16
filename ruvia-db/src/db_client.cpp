@@ -18,8 +18,8 @@
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/event_loop_ref.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_capability.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "redis_pool.h"
@@ -78,10 +78,10 @@ db_config_storage::db_config_storage(const db_config& config) :
 
 class db_client_state final : public std::enable_shared_from_this<db_client_state> {
 public:
-    db_client_state(event_loop loop, const db_config& config);
-    db_client_state(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
+    db_client_state(event_loop_ref loop, const db_config& config);
+    db_client_state(event_loop_ref loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
 #ifdef RUVIA_ENABLE_REDIS
-    db_client_state(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
+    db_client_state(event_loop_ref loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
 #endif
 
     db_client_state(const db_client_state&) = delete;
@@ -93,7 +93,7 @@ public:
     void init_lifecycle() {
         lifecycle_.emplace(*this, loop_);
         if (worker_bound_cache_) {
-            (void)lifecycle_->operation_scope();
+            (void)lifecycle_->capability_scope();
         }
     }
     void request_stop() noexcept {
@@ -102,7 +102,7 @@ public:
         }
     }
     [[nodiscard]] db_executor executor();
-    [[nodiscard]] db_executor executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
+    [[nodiscard]] db_executor executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -116,25 +116,25 @@ private:
         return databases_;
     }
 
-    event_loop loop_;
+    event_loop_ref loop_;
     worker_ref worker_;
     db_registry databases_;
     // Retires scopes before backend storage and its allocator are destroyed.
     std::optional<client_lifecycle<db_client_state>> lifecycle_;
     bool worker_bound_cache_{false};
 };
-db_client_state::db_client_state(event_loop loop, const db_config& config) :
+db_client_state::db_client_state(event_loop_ref loop, const db_config& config) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     databases_(asio_context(loop_), worker_, db_config_storage(config)) {}
 
-db_client_state::db_client_state(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
+db_client_state::db_client_state(event_loop_ref loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     databases_(asio_context(loop_), worker_, config, std::move(cache_store), cache_policy) {}
 
 #ifdef RUVIA_ENABLE_REDIS
-db_client_state::db_client_state(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
+db_client_state::db_client_state(event_loop_ref loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
     loop_(client_lifecycle<db_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     databases_(asio_context(loop_), worker_, config, cache_store, cache_policy),
@@ -147,38 +147,38 @@ void db_client_state::throw_not_ready() {
 
 db_executor db_client_state::executor() {
     lifecycle().require_ready();
-    return databases_.get(lifecycle().operation_scope(), nullptr);
+    return databases_.get(lifecycle().capability_scope(), nullptr);
 }
 
-db_executor db_client_state::executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
+db_executor db_client_state::executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
     lifecycle().require_ready();
     return databases_.get(scope, io_metrics, request_stop);
 }
 
 db_executor db_executor_access::make_scoped(
     const db_client& client,
-    ::ruvia::operation_scope& operation_scope,
+    ::ruvia::capability_scope& capability_scope,
     request_io_metrics* io_metrics,
     const stop_token& request_stop) {
-    return client.state_->executor(operation_scope, io_metrics, request_stop);
+    return client.state_->executor(capability_scope, io_metrics, request_stop);
 }
 
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
-db_client::db_client(event_loop loop, const db_config& config) :
+db_client::db_client(event_loop_ref loop, const db_config& config) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config)) {
     state_->init_lifecycle();
 }
 
-db_client::db_client(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
+db_client::db_client(event_loop_ref loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config, std::move(cache_store), cache_policy)) {
     state_->init_lifecycle();
 }
 
 #ifdef RUVIA_ENABLE_REDIS
-db_client::db_client(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
+db_client::db_client(event_loop_ref loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy) :
     state_(std::make_shared<detail::db_client_state>(std::move(loop), config, cache_store, cache_policy)) {
     state_->init_lifecycle();
 }
@@ -362,10 +362,10 @@ task<void> detail::db_registry::connect(operation_options options) {
         });
         co_return;
     }
-    task_scope connect_scope(worker_);
+    task_group connect_scope(worker_);
     const linked_operation_options linked(options, connect_scope.token());
     std::exception_ptr first_failure;
-    const auto connect_one = [](db_pool_ref_type pool_value, const operation_options& shared_options, task_scope& scope, std::exception_ptr& recorded_failure) -> task<void> {
+    const auto connect_one = [](db_pool_ref_type pool_value, const operation_options& shared_options, task_group& scope, std::exception_ptr& recorded_failure) -> task<void> {
         try {
             co_await visit_db_pool(pool_value, [&](auto& pool) {
                 return pool.connect(shared_options);
@@ -422,7 +422,7 @@ task<void> detail::db_registry::join_after_operations() & {
 #endif
 }
 
-db_executor detail::db_registry::get(::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop, std::optional<std::string_view> alias) const {
+db_executor detail::db_registry::get(::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, const stop_token& request_stop, std::optional<std::string_view> alias) const {
     const auto index = alias ? alias_index_.find(*alias) : alias_index_.default_index();
     if (!index) {
         throw db_error(backend_error_code::not_configured, std::nullopt, alias ? "database is not configured" : "default database is not configured");
@@ -430,7 +430,7 @@ db_executor detail::db_registry::get(::ruvia::operation_scope& operation_scope, 
     const auto& entry = entries_[*index];
     return detail::db_executor_access::make_scoped(
         pool_ref(entry.pool_),
-        operation_scope,
+        capability_scope,
         io_metrics,
         entry.cache_.get(),
         pool_config(entry.pool_).statement_policy_,

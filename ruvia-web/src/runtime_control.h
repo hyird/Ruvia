@@ -11,7 +11,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/worker_ref.h"
 

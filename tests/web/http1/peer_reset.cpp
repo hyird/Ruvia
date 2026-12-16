@@ -23,7 +23,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 // A peer that resets its connection while a buffered handler is still running
 // makes that handler's own transport write -- an interim head, or the 100
 // Continue its body read sends -- fail. That is the connection ending, not the
@@ -161,12 +161,12 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1})
-        .server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms})
+    app.set_workers({.worker_count_ = 1})
+        .set_server_config({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms})
         .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}})
         .on_error(&count_error)
-        .callbacks({.connection_failure_ = &count_connection_failure})
-        .on_start([] {
+        .set_callbacks({.connection_failure_ = &count_connection_failure})
+        .add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);
@@ -228,7 +228,7 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
     }
     app.request_stop();
     runner.join();
-    app.callbacks({});
+    app.set_callbacks({});
     EXPECT_TRUE(runner.failure() == nullptr);
 }
 

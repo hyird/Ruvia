@@ -43,18 +43,18 @@
 #include "redis_peer.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/entity_storage.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/model_json.h"
 #include "ruvia/redis_orm.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
 
 namespace redis_repository_core_tests {
 
 using ruvia::redis_index_kind;
 
-RUVIA_REDIS_ENTITY(test_redis_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(active, bool), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(age, std::int32_t, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(score, double, ruvia::redis_column_options{.nullable_ = true}));
+RUVIA_REDIS_ENTITY(test_redis_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(active, bool), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(age, std::int32_t, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(score, double, ruvia::redis_column_options{.nullable_ = true}));
 
 // Built once and borrowed by every repository, like an application would.
 const ruvia::redis_search_mapping& test_redis_user_mapping() {
@@ -66,7 +66,7 @@ RUVIA_REDIS_ENTITY(test_redis_unsigned_pk_user, "upk_users", RUVIA_REDIS_COLUMN(
 
 RUVIA_REDIS_ENTITY(test_redis_signed_pk_user, "spk_users", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string));
 
-RUVIA_REDIS_ENTITY(redis_search_page_row, "search-page", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(Role, std::string), RUVIA_REDIS_COLUMN(score, double));
+RUVIA_REDIS_ENTITY(redis_search_page_row, "search-page", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(role, std::string, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(Role, std::string), RUVIA_REDIS_COLUMN(score, double));
 
 template <ruvia::fixed_string prefix>
 struct namespaced_hash final : ruvia::redis_entity_base<namespaced_hash<prefix>, prefix,
@@ -85,7 +85,7 @@ public:
         ruvia::test::retire_backend_attachment(attachment_);
     }
 
-    [[nodiscard]] ruvia::event_loop loop() const noexcept {
+    [[nodiscard]] ruvia::event_loop_ref loop() const noexcept {
         return attachment_.loop();
     }
 
@@ -330,7 +330,7 @@ TEST(Ruvia, redis_connect_requires_ok_for_auth_and_database_selection) {
         } else {
             config.database_ = 1;
         }
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), config);
         pool.start();
         try {
@@ -1053,11 +1053,11 @@ TEST(Ruvia, redis_repository_rejects_invalid_input_before_io) {
 }
 
 namespace {
-RUVIA_REDIS_ENTITY(redis_query_user, "query-user", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(email, ruvia::string), RUVIA_REDIS_COLUMN(age, std::int32_t));
+RUVIA_REDIS_ENTITY(redis_query_user, "query-user", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(email, ruvia::model_string), RUVIA_REDIS_COLUMN(age, std::int32_t));
 }
 
 namespace {
-RUVIA_REDIS_ENTITY(redis_signed_pk_entity, "signed-pk", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string));
+RUVIA_REDIS_ENTITY(redis_signed_pk_entity, "signed-pk", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string));
 }  // namespace
 
 TEST(Ruvia, redis_predicate_self_combination_preserves_operands) {
@@ -1256,9 +1256,9 @@ TEST(Ruvia, redis_search_index_compilation_keeps_tag_shadows_and_documents) {
     EXPECT_EQ(drop.arguments()[1], "query-user:idx");
 }
 
-RUVIA_REDIS_ENTITY(redis_user, "user", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(active, bool), RUVIA_REDIS_COLUMN(age, std::int32_t, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(score, double, ruvia::redis_column_options{.nullable_ = true}));
+RUVIA_REDIS_ENTITY(redis_user, "user", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, std::string), RUVIA_REDIS_COLUMN(active, bool), RUVIA_REDIS_COLUMN(age, std::int32_t, ruvia::redis_column_options{.nullable_ = true}), RUVIA_REDIS_COLUMN(score, double, ruvia::redis_column_options{.nullable_ = true}));
 
-RUVIA_REDIS_ENTITY(nullable_redis_text, "text_value", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(text, ruvia::string, ruvia::redis_column_options{.nullable_ = true}));
+RUVIA_REDIS_ENTITY(nullable_redis_text, "text_value", RUVIA_REDIS_COLUMN(id, std::int64_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(text, ruvia::model_string, ruvia::redis_column_options{.nullable_ = true}));
 
 RUVIA_REDIS_ENTITY(numeric_redis_entity, "numeric_input", RUVIA_REDIS_COLUMN(id, std::int32_t, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(score, float, ruvia::redis_column_options{.nullable_ = true}));
 
@@ -1459,7 +1459,7 @@ TEST(Ruvia, redis_error_supports_standard_system_error_conditions) {
     }
 }
 
-RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string));
+RUVIA_REDIS_ENTITY(client_user, "client_users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string));
 
 // Deterministic RESP peer, not an external Redis dependency. All sockets and
 // cancellation run on its own thread, including cleanup after a failed test.
@@ -1964,7 +1964,7 @@ ruvia::task<void> check_expiration(ruvia::redis_client& client, std::chrono::sys
     co_await client.shutdown();
 }
 
-ruvia::task<void> check_runtime_executor_timeout(ruvia::event_loop loop, ruvia::redis_config config) {
+ruvia::task<void> check_runtime_executor_timeout(ruvia::event_loop_ref loop, ruvia::redis_config config) {
     config.command_timeout_.reset();
     auto worker_value = loop.worker();
     ruvia::redis_client client(loop, config);
@@ -1993,7 +1993,7 @@ ruvia::task<void> check_runtime_executor_timeout(ruvia::event_loop loop, ruvia::
 
 TEST(Ruvia, redis_client_handle_options_survive_copy_and_derivation) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     pool.start();
     pool.loop(0).submit(check_runtime_executor_timeout(pool.loop(0), peer.config())).take_value().take_value();
     pool.join();
@@ -2002,7 +2002,7 @@ TEST(Ruvia, redis_client_handle_options_survive_copy_and_derivation) {
 TEST(Ruvia, redis_client_accepts_many_user_sources_and_replaces_old_handle_cancellation) {
     for (std::size_t selected = 0; selected != 6; ++selected) {
         redis_peer peer;
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         auto config = peer.config();
         config.command_timeout_.reset();
         ruvia::redis_client client(pool.loop(0), config);
@@ -2040,7 +2040,7 @@ TEST(Ruvia, redis_client_accepts_many_user_sources_and_replaces_old_handle_cance
 
 TEST(Ruvia, redis_client_cold_operation_retains_explicit_group_after_handle_destruction) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     auto run = [&]() -> ruvia::task<void> {
         co_await client.connect();
@@ -2070,7 +2070,7 @@ TEST(Ruvia, redis_client_cold_operation_retains_explicit_group_after_handle_dest
 
 TEST(Ruvia, redis_client_runs_on_its_event_loop_and_retains_results) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 2});
+    ruvia::worker_pool pool({.loop_count_ = 2});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     auto wrong_loop = pool.loop(1).submit(client.connect()).take_value();
@@ -2090,7 +2090,7 @@ TEST(Ruvia, redis_client_needs_a_loop_with_a_blocking_pool_to_look_up_a_dns_host
     const ruvia::redis_config config{.host_ = "localhost", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
     bool rejected = false;
     {
-        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
+        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
         try {
             ruvia::redis_client client(pool.loop(0), config);
         } catch (const std::invalid_argument&) {
@@ -2101,7 +2101,7 @@ TEST(Ruvia, redis_client_needs_a_loop_with_a_blocking_pool_to_look_up_a_dns_host
     EXPECT_TRUE(rejected);
     // The same configuration is accepted once the loop borrows a pool.
     ruvia::blocking_pool lookups({.thread_count_ = 1});
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = &lookups});
+    ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &lookups});
     {
         ruvia::redis_client client(pool.loop(0), config);
     }
@@ -2128,7 +2128,7 @@ ruvia::task<void> check_self_nested_copy(ruvia::redis_client& client) {
 
 TEST(Ruvia, redis_value_copy_assignment_from_its_own_subtree) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_self_nested_copy(client)).take_value().take_value();
@@ -2148,7 +2148,7 @@ ruvia::task<void> check_reconnect_after_peer_close(ruvia::redis_client& client, 
 
 TEST(Ruvia, redis_pool_replaces_an_idle_connection_the_peer_closed) {
     redis_peer peer(redis_peer::mode_type::close_after_reply);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_reconnect_after_peer_close(client, peer)).take_value().take_value();
@@ -2158,7 +2158,7 @@ TEST(Ruvia, redis_pool_replaces_an_idle_connection_the_peer_closed) {
 
 TEST(Ruvia, redis_blocking_wait_is_not_consumed_by_a_slow_lazy_connect) {
     redis_peer peer(redis_peer::mode_type::slow_blocking_connect);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.database_ = 1;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2169,7 +2169,7 @@ TEST(Ruvia, redis_blocking_wait_is_not_consumed_by_a_slow_lazy_connect) {
 
 TEST(Ruvia, redis_pipeline_owns_binary_input_and_retains_ordered_replies) {
     redis_peer peer(redis_peer::mode_type::batch_echo);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_owned_pipeline(client)).take_value().take_value();
@@ -2203,7 +2203,7 @@ TEST(Ruvia, redis_live_pipeline_preserves_nested_replies_and_shared_mget_order) 
         auto read_backwards = [&]() -> ruvia::task<void> {
             backwards = co_await redis.mget(second_key, empty_key, missing_key, first_key);
         };
-        ruvia::task_scope readers(connected.worker());
+        ruvia::task_group readers(connected.worker());
         readers.spawn(read_forwards());
         readers.spawn(read_backwards());
         co_await readers.join();
@@ -2245,7 +2245,7 @@ TEST(Ruvia, redis_live_pipeline_preserves_nested_replies_and_shared_mget_order) 
 TEST(Ruvia, redis_pipeline_barriers_follow_writes_on_the_same_connection_and_drain_command_errors) {
     for (const auto mode : {redis_peer::mode_type::barrier_success, redis_peer::mode_type::barrier_error}) {
         redis_peer peer(mode);
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), peer.config());
         auto exercise = [&]() -> ruvia::task<void> {
             co_await client.connect();
@@ -2281,7 +2281,7 @@ TEST(Ruvia, redis_pipeline_barriers_follow_writes_on_the_same_connection_and_dra
 TEST(Ruvia, redis_transaction_owns_framing_and_handles_exec_outcomes) {
     for (const auto mode : {redis_peer::mode_type::transaction_success, redis_peer::mode_type::transaction_exec_error, redis_peer::mode_type::transaction_wrong_exec, redis_peer::mode_type::transaction_queue_error}) {
         redis_peer peer(mode);
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), peer.config());
         pool.start();
         pool.loop(0).submit(check_owned_transaction(client, mode)).take_value().take_value();
@@ -2301,7 +2301,7 @@ TEST(Ruvia, redis_transaction_owns_framing_and_handles_exec_outcomes) {
 
 TEST(Ruvia, redis_pipeline_reply_limit_counts_each_reply_not_the_tcp_batch) {
     redis_peer peer(redis_peer::mode_type::coalesced_pings);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_reply_bytes_ = 7;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2312,7 +2312,7 @@ TEST(Ruvia, redis_pipeline_reply_limit_counts_each_reply_not_the_tcp_batch) {
 
 TEST(Ruvia, redis_pipeline_preserves_large_and_following_coalesced_replies) {
     redis_peer peer(redis_peer::mode_type::coalesced_large);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     auto exercise = [&]() -> ruvia::task<void> {
         co_await client.connect();
@@ -2333,7 +2333,7 @@ TEST(Ruvia, redis_pipeline_preserves_large_and_following_coalesced_replies) {
 
 TEST(Ruvia, redis_pipeline_array_element_budget_resets_for_each_reply) {
     redis_peer peer(redis_peer::mode_type::coalesced_arrays);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_reply_bytes_ = 13;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2344,7 +2344,7 @@ TEST(Ruvia, redis_pipeline_array_element_budget_resets_for_each_reply) {
 
 TEST(Ruvia, redis_client_reply_limit_still_rejects_oversized_single_reply) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_reply_bytes_ = 7;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2355,7 +2355,7 @@ TEST(Ruvia, redis_client_reply_limit_still_rejects_oversized_single_reply) {
 
 TEST(Ruvia, redis_reply_budget_rejects_impossible_declared_array_before_its_elements_arrive) {
     redis_peer peer(redis_peer::mode_type::huge_array);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_reply_bytes_ = 1024;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2366,7 +2366,7 @@ TEST(Ruvia, redis_reply_budget_rejects_impossible_declared_array_before_its_elem
 
 TEST(Ruvia, redis_reply_budget_rejects_aggregate_nested_array_declarations) {
     redis_peer peer(redis_peer::mode_type::nested_arrays);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_reply_bytes_ = 1024;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2377,7 +2377,7 @@ TEST(Ruvia, redis_reply_budget_rejects_aggregate_nested_array_declarations) {
 
 TEST(Ruvia, redis_reply_depth_rejects_incomplete_nested_array) {
     redis_peer peer(redis_peer::mode_type::deep_arrays);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_array_depth_ = 4;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2388,7 +2388,7 @@ TEST(Ruvia, redis_reply_depth_rejects_incomplete_nested_array) {
 
 TEST(Ruvia, redis_reply_array_at_the_depth_limit_is_accepted) {
     redis_peer peer(redis_peer::mode_type::valid_nested_array);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_array_depth_ = 4;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2399,7 +2399,7 @@ TEST(Ruvia, redis_reply_array_at_the_depth_limit_is_accepted) {
 
 TEST(Ruvia, redis_reader_budget_rebinds_after_protocol_failure_and_reconnect) {
     redis_peer peer(redis_peer::mode_type::reject_then_ping);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.max_reply_bytes_ = 1024;
     ruvia::redis_client client(pool.loop(0), config);
@@ -2410,7 +2410,7 @@ TEST(Ruvia, redis_reader_budget_rebinds_after_protocol_failure_and_reconnect) {
 
 TEST(Ruvia, redis_client_expire_at_preserves_the_requested_deadline) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     const auto expires_at = std::chrono::system_clock::time_point{std::chrono::seconds(2'000'000'000)} + std::chrono::microseconds(1'001);
@@ -2464,7 +2464,7 @@ ruvia::task<void> check_pipeline_abort_and_reconnect(ruvia::redis_client& client
 TEST(Ruvia, redis_pipeline_timeout_and_cancellation_release_the_slot_for_reconnect) {
     for (const bool cancel : {false, true}) {
         redis_peer peer;
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), peer.config());
         ruvia::stop_source stop;
         pool.start();
@@ -2485,7 +2485,7 @@ TEST(Ruvia, redis_pipeline_barrier_timeout_cancellation_and_protocol_failure_ret
             const bool pool_timeout = failure == 2;
             const bool malformed = failure == 3;
             redis_peer peer(malformed ? redis_peer::mode_type::barrier_malformed : redis_peer::mode_type::barrier_stall);
-            ruvia::event_loop_pool pool({.loop_count_ = 1});
+            ruvia::worker_pool pool({.loop_count_ = 1});
             auto config = peer.config();
             config.command_timeout_ = pool_timeout ? std::chrono::milliseconds(100) : std::chrono::seconds(5);
             ruvia::redis_client client(pool.loop(0), config);
@@ -2515,7 +2515,7 @@ TEST(Ruvia, redis_pipeline_barrier_timeout_cancellation_and_protocol_failure_ret
 
 TEST(Ruvia, redis_client_loop_stop_cancels_and_joins_pending_commands) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     auto pending = pool.loop(0).submit(blocked_command(client)).take_value();
@@ -2533,7 +2533,7 @@ TEST(Ruvia, redis_client_loop_stop_cancels_and_joins_pending_commands) {
 
 TEST(Ruvia, redis_client_request_stop_and_shutdown_waiters_join_pending_commands) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     std::array<ruvia::stop_source, 6> sources;
     ruvia::stop_group group{sources[0].token(), sources[1].token(), sources[2].token(), sources[3].token(), sources[4].token(), sources[5].token()};
@@ -2586,7 +2586,7 @@ TEST(Ruvia, redis_client_event_loop_stop_awaits_retirement_of_pending_authentica
 
 TEST(Ruvia, redis_client_shutdown_joins_an_inflight_connect) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.password_ = "stall-authentication";
     ruvia::redis_client client(pool.loop(0), config);
@@ -2616,7 +2616,7 @@ TEST(Ruvia, redis_client_shutdown_joins_an_inflight_connect) {
 // connection silently runs as the default user.
 TEST(Ruvia, redis_client_authenticates_a_username_without_password) {
     redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto config = peer.config();
     config.username_ = "app";
     ruvia::redis_client client(pool.loop(0), config);
@@ -2639,7 +2639,7 @@ TEST(Ruvia, redis_client_authenticates_a_username_without_password) {
 
 TEST(Ruvia, redis_client_fresh_request_stop_and_loop_stop_share_worker_completion) {
     for (int iteration = 0; iteration < 64; ++iteration) {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), {.pool_size_per_worker_ = 1});
         pool.start();
         std::barrier rendezvous(2);
@@ -2656,7 +2656,7 @@ TEST(Ruvia, redis_client_fresh_request_stop_and_loop_stop_share_worker_completio
 }
 
 TEST(Ruvia, redis_client_cold_connect_can_be_discarded_without_starting_the_pool) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     {
         ruvia::redis_client client(pool.loop(0), {.host_ = "127.0.0.1"});
         auto discarded = client.connect();
@@ -2669,7 +2669,7 @@ TEST(Ruvia, redis_client_cold_connect_can_be_discarded_without_starting_the_pool
 // The host feeds the shared client transport and TLS SNI path, so it must be
 // an unbracketed IP literal or an ASCII DNS name.
 TEST(Ruvia, redis_client_rejects_invalid_hosts_at_configuration) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     for (const std::string_view host :
         {std::string_view("a::b::c"), std::string_view("-leading.example"),
             std::string_view("b\xc3\xbc"
@@ -2692,7 +2692,7 @@ TEST(Ruvia, redis_client_failed_connect_can_be_shutdown) {
     asio::ip::tcp::acceptor unavailable(io);
     unavailable.open(asio::ip::tcp::v4());
     unavailable.bind({asio::ip::tcp::v4(), 0});
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), {.host_ = "127.0.0.1", .port_ = unavailable.local_endpoint().port(), .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(1)});
     pool.start();
     bool failed = false;
@@ -2711,7 +2711,7 @@ TEST(Ruvia, redis_tls_authenticates_identity_and_retains_public_results) {
     redis_peer peer(redis_peer::mode_type::normal, &identity.context_);
     auto config = peer.config();
     config.tls_ = {.ca_file_ = identity.ca_file_, .server_name_ = "redis.test"};
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), config);
     pool.start();
     pool.loop(0).submit(check_commands(client)).take_value().take_value();
@@ -2725,7 +2725,7 @@ TEST(Ruvia, redis_tls_rejects_untrusted_and_wrong_name_before_authentication) {
         auto config = peer.config();
         config.password_ = "must-not-send";
         config.tls_ = {.ca_file_ = trust_ca ? std::optional<std::filesystem::path>(identity.ca_file_) : std::nullopt, .server_name_ = trust_ca ? "wrong.test" : "redis.test"};
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), config);
         pool.start();
         bool rejected = false;
@@ -2745,7 +2745,7 @@ TEST(Ruvia, redis_tls_shutdown_joins_pending_authenticated_transport_io) {
     redis_peer peer(redis_peer::mode_type::normal, &identity.context_);
     auto config = peer.config();
     config.tls_ = {.ca_file_ = identity.ca_file_, .server_name_ = "redis.test"};
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), config);
     {
         auto cold = client.connect();
@@ -2775,7 +2775,7 @@ TEST(Ruvia, redis_client_connect_options_own_inputs_and_cover_authentication_and
             config.database_ = select ? 1 : 0;
             config.connect_timeout_ = 5s;
             config.command_timeout_ = 5s;
-            ruvia::event_loop_pool pool({.loop_count_ = 1});
+            ruvia::worker_pool pool({.loop_count_ = 1});
             ruvia::redis_client client(pool.loop(0), config);
             ruvia::stop_source stop;
             ruvia::operation_options options{.timeout_ = cancel ? 5s : 100ms, .stop_token_ = stop.token()};
@@ -2819,7 +2819,7 @@ TEST(Ruvia, redis_client_connect_options_cannot_relax_configured_startup_limits)
         config.password_ = "stall-authentication";
         config.connect_timeout_ = command_limit ? 5s : 100ms;
         config.command_timeout_ = command_limit ? 100ms : 5s;
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), config);
         pool.start();
         const auto started = std::chrono::steady_clock::now();
@@ -2840,7 +2840,7 @@ TEST(Ruvia, redis_client_connect_options_cannot_relax_configured_startup_limits)
 TEST(Ruvia, redis_client_connect_preflight_observes_stopped_tokens_and_expired_deadlines_before_dns) {
     using namespace std::chrono_literals;
     for (const bool cancel : {false, true}) {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), {.host_ = "must-not-resolve.invalid", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1});
         ruvia::stop_source stop;
         stop.request_stop();
@@ -3200,15 +3200,15 @@ RUVIA_REDIS_ENTITY(
 RUVIA_MODEL(
     surface_redis_patch_dto,
     RUVIA_OPTIONAL_FIELD(credits, std::int64_t),
-    RUVIA_OPTIONAL_FIELD(note, ruvia::string, RUVIA_NULLABLE));
+    RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_NULLABLE));
 
 RUVIA_MODEL(
     surface_redis_dto,
     RUVIA_REQUIRED_FIELD(id, ruvia::uuid),
-    RUVIA_REQUIRED_FIELD(handle, ruvia::string),
+    RUVIA_REQUIRED_FIELD(handle, ruvia::model_string),
     RUVIA_REQUIRED_FIELD(tier, account_tier),
     RUVIA_REQUIRED_FIELD(credits, std::int64_t),
-    RUVIA_OPTIONAL_FIELD(note, ruvia::string, RUVIA_NULLABLE));
+    RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_NULLABLE));
 
 }  // namespace redis_entity_interop_test
 

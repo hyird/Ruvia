@@ -26,7 +26,7 @@ namespace ruvia::detail {
 struct http_server_options;
 
 struct document_root_config_storage final {
-    explicit document_root_config_storage(document_root_config&& config);
+    explicit document_root_config_storage(static_root_publisher_config&& config);
 
     static_root_config_storage static_options_;
     std::filesystem::path root_;
@@ -40,14 +40,14 @@ struct document_root_config_storage final {
 // once per interval; every worker adopts the published immutable snapshot on
 // its own thread. The runtime graph owns this object, so it outlives every
 // worker and their joined refresh tasks.
-class document_root_publisher final {
+class static_root_publisher final {
 public:
     // Builds the initial snapshot; a failure here fails application startup.
-    document_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
-    ~document_root_publisher();
+    static_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
+    ~static_root_publisher();
 
-    document_root_publisher(const document_root_publisher&) = delete;
-    document_root_publisher& operator=(const document_root_publisher&) = delete;
+    static_root_publisher(const static_root_publisher&) = delete;
+    static_root_publisher& operator=(const static_root_publisher&) = delete;
 
     [[nodiscard]] std::optional<timeout_duration> interval() const noexcept {
         return interval_;
@@ -123,13 +123,13 @@ public:
     [[nodiscard]] task<void> refresh(stop_token stop = {});
 
 private:
-    using generation_owner = document_root_publisher::generation_owner;
+    using generation_owner = static_root_publisher::generation_owner;
 
     void adopt_published();
 
     http_server_options& options_;
-    document_root_publisher* publisher_;
-    document_root_publisher::mailbox* mailbox_;
+    static_root_publisher* publisher_;
+    static_root_publisher::mailbox* mailbox_;
     const worker_ref& worker_;
     const http_server_worker_state& state_;
     // Retained if retirement cannot reserve space for the leased generation;
@@ -140,7 +140,7 @@ private:
     const bool refreshes_;
 };
 
-// Shared state backing the public ruvia::document_root_publisher handle.
+// Shared state backing the public ruvia::static_root_publisher handle.
 // Decoupled from application(), supporting on-demand refresh without polling,
 // synchronous/async refresh_now(), direct snapshot() consumption and
 // standalone router mounting.
@@ -190,7 +190,7 @@ private:
 };
 
 struct document_root_publisher_access final {
-    [[nodiscard]] static std::shared_ptr<standalone_document_root_publisher_state> state(const ::ruvia::document_root_publisher& publisher) noexcept {
+    [[nodiscard]] static std::shared_ptr<standalone_document_root_publisher_state> state(const ::ruvia::static_root_publisher& publisher) noexcept {
         return publisher.state_;
     }
 };

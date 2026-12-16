@@ -68,7 +68,7 @@ if(RUVIA_BUILD_CORE)
         core/runtime_worker.cpp
         core/scoped_operation.cpp
         core/stop_token.cpp
-        core/task_scope.cpp
+        core/task_group.cpp
         core/worker_queue.cpp
         core/worker_runtime.cpp
         core/worker_timer.cpp
@@ -227,7 +227,7 @@ if(RUVIA_BUILD_WEB)
     # Owns an application with an app-wide CORS policy and access-log hook, so
     # it cannot share the process-wide application of the other server suites.
     ruvia_add_web_test(ruvia_response_policy_tests 60
-        web/http1/response_policy.cpp)
+        web/http1/response_overrides.cpp)
     # Owns an application with an app-wide compression policy, which would
     # otherwise encode the bodies other server suites compare.
     ruvia_add_web_test(ruvia_response_compression_tests 60
@@ -310,7 +310,7 @@ if(RUVIA_BUILD_WEB)
         web/http/session.cpp
         web/http/static_file_serving.cpp
         web/http/tls_client_hello.cpp
-        web/http/websocket_session.cpp
+        web/http/websocket_runtime.cpp
         web/http1/pipelining.cpp
         web/json_value.cpp
         web/model.cpp

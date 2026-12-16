@@ -107,7 +107,7 @@ public:
     // crosses workers; cancellation unlinks the node before the frame retires.
     class subscription final {
     public:
-        explicit subscription(one_shot_completion<void> completion) noexcept :
+        explicit subscription(one_shot_sender<void> completion) noexcept :
             completion_(std::move(completion)) {}
         subscription(const subscription&) = delete;
         subscription& operator=(const subscription&) = delete;
@@ -147,7 +147,7 @@ public:
         connection_count* count_{};
         subscription** previous_{};
         subscription* next_{};
-        one_shot_completion<void> completion_;
+        one_shot_sender<void> completion_;
     };
 
     // Only the owning worker changes the count. Serialize its last release
@@ -170,7 +170,7 @@ public:
                 waiter.unlink();
                 auto completion = std::move(waiter.completion_);
                 lock.unlock();
-                (void)completion.complete();
+                (void)completion.send();
             }
             lock.lock();
         }

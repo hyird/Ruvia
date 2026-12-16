@@ -664,11 +664,11 @@ public:
     [[nodiscard]] http_stream_id stream_id() const noexcept {
         return stream_id_;
     }
-    [[nodiscard]] const http_field_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_header_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND {
         return trailers_;
     }
-    const http_field_block& trailers() const&& = delete;
-    [[nodiscard]] http_field_block take_trailers() && noexcept {
+    const http_header_block& trailers() const&& = delete;
+    [[nodiscard]] http_header_block take_trailers() && noexcept {
         return std::move(trailers_);
     }
     [[nodiscard]] http_message_content_semantics content_semantics() const noexcept {
@@ -677,13 +677,13 @@ public:
 
 private:
     friend struct detail::http_stream_event_access;
-    http_stream_message_end_event(http_stream_id stream_id, http_field_block trailers, http_message_content_semantics content_semantics, http_field_section_budget trailer_budget = http_trailer_section_budget()) noexcept :
+    http_stream_message_end_event(http_stream_id stream_id, http_header_block trailers, http_message_content_semantics content_semantics, http_field_section_budget trailer_budget = http_trailer_section_budget()) noexcept :
         stream_id_(stream_id),
         trailers_(std::move(trailers)),
         trailer_budget_(trailer_budget),
         content_semantics_(content_semantics) {}
     http_stream_id stream_id_;
-    http_field_block trailers_;
+    http_header_block trailers_;
     http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     http_message_content_semantics content_semantics_;
 };

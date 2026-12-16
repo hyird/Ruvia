@@ -20,7 +20,7 @@
 namespace ruvia {
 
 class blocking_pool;
-class static_root;
+class static_root_snapshot;
 class worker_ref;
 
 struct static_mime_type final {
@@ -97,7 +97,7 @@ struct document_root_publisher_access;
 // up in that index rather than touching the directory again, so the immutable
 // path costs no directory syscalls.
 //
-// For a standalone static_root, changing the tree does not take effect and is
+// For a standalone static_root_snapshot, changing the tree does not take effect and is
 // not silently tolerated either:
 //
 //   - A modified file fails its identity check when opened, and that request
@@ -110,12 +110,12 @@ struct document_root_publisher_access;
 //     build fails as a whole. Refresh therefore keeps the previous complete
 //     index instead of publishing a partial one.
 //
-// These states persist until a new static_root is constructed. application document
+// These states persist until a new static_root_snapshot is constructed. application document
 // roots replace it after the next successful refresh (every second by default);
-// a standalone static_root does not. Resident files are served from the
+// a standalone static_root_snapshot does not. Resident files are served from the
 // snapshot's memory until that refresh instead of failing closed on a disk
 // edit. Both owners configure residency through static_root_options;
-// a standalone static_root never owns refresh or compression.
+// a standalone static_root_snapshot never owns refresh or compression.
 struct static_file_metadata final {
     std::string_view content_type_{};
     std::string_view cache_control_{};
@@ -125,35 +125,35 @@ struct static_file_metadata final {
     bool directly_servable_{true};
 };
 
-class static_root final {
+class static_root_snapshot final {
 public:
     // Synchronous directory scan & ETag indexing. Must not be called on an
     // active worker event loop thread (throws std::logic_error); use
     // open_async() inside worker coroutines.
-    explicit static_root(const std::filesystem::path& root, static_root_options options = {});
+    explicit static_root_snapshot(const std::filesystem::path& root, static_root_options options = {});
 
     // Offloads directory traversal, identity capture, ETag computation, and
     // resident preloading onto `pool` (or the current/explicit worker's pool)
     // and resumes on the calling worker. If the explicit pool retires before
     // submission, awaiting the task throws blocking_operation_rejected.
-    [[nodiscard]] static task<static_root> open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
-    static task<static_root> open_async(blocking_pool&&, std::filesystem::path, static_root_options = {}, operation_options = {}) = delete;
-    [[nodiscard]] static task<static_root> open_async(worker_ref worker, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
-    [[nodiscard]] static task<static_root> open_async(std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+    [[nodiscard]] static task<static_root_snapshot> open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+    static task<static_root_snapshot> open_async(blocking_pool&&, std::filesystem::path, static_root_options = {}, operation_options = {}) = delete;
+    [[nodiscard]] static task<static_root_snapshot> open_async(worker_ref worker, std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
+    [[nodiscard]] static task<static_root_snapshot> open_async(std::filesystem::path root, static_root_options options = {}, operation_options operation = {});
 
-    ~static_root();
+    ~static_root_snapshot();
 
-    static_root(const static_root&) = delete;
-    static_root& operator=(const static_root&) = delete;
-    static_root(static_root&&) noexcept;
-    static_root& operator=(static_root&&) noexcept;
+    static_root_snapshot(const static_root_snapshot&) = delete;
+    static_root_snapshot& operator=(const static_root_snapshot&) = delete;
+    static_root_snapshot(static_root_snapshot&&) noexcept;
+    static_root_snapshot& operator=(static_root_snapshot&&) noexcept;
 
     [[nodiscard]] bool valid() const noexcept {
         return state_ != nullptr;
     }
     [[nodiscard]] std::filesystem::path path() const;
     [[nodiscard]] std::size_t entry_count() const noexcept;
-    // Exact normalized relative-path lookup (e.g. "assets/app.js"); borrows this static_root.
+    // Exact normalized relative-path lookup (e.g. "assets/app.js"); borrows this static_root_snapshot.
     [[nodiscard]] std::optional<static_file_metadata> find(std::string_view relative_path) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<static_file_metadata> find(std::string_view) const&& = delete;
     // Normalizes `relative_path` and resolves directory index files; returns nullopt
@@ -162,17 +162,17 @@ public:
     std::optional<static_file_metadata> resolve(std::string_view) const&& = delete;
 
 private:
-    explicit static_root(std::shared_ptr<detail::static_root_state> state) noexcept;
+    explicit static_root_snapshot(std::shared_ptr<detail::static_root_state> state) noexcept;
     friend class detail::static_root_access;
 
     std::shared_ptr<detail::static_root_state> state_;
 };
 
 // Shared document-root configuration for both application::document_root() and
-// standalone document_root_publisher. When refresh_interval_ is std::nullopt,
+// standalone static_root_publisher. When refresh_interval_ is std::nullopt,
 // periodic full-tree rebuilds are disabled (snapshots update only when
 // refresh_now() is invoked); when set, refresh_interval_ must be > 0.
-struct document_root_config final {
+struct static_root_publisher_config final {
     std::filesystem::path root_{};
     static_root_options static_options_{};
     std::optional<timeout_duration> refresh_interval_{std::chrono::seconds(1)};
@@ -183,7 +183,7 @@ struct document_root_config final {
     std::size_t precompress_max_bytes_{std::size_t{256} * 1024};
 };
 
-// Composable, thread-safe publisher of immutable static_root snapshots,
+// Composable, thread-safe publisher of immutable static_root_snapshot snapshots,
 // independent of application(). Copies share one publisher state and may be
 // mounted onto per-worker routers (router::set_document_root) or consumed
 // directly via snapshot() inside http_server callbacks.
@@ -193,14 +193,14 @@ struct document_root_config final {
 // is std::nullopt, no background full-tree scan runs and snapshots change only
 // on explicit refresh_now() calls. Failed refreshes keep the previous complete
 // snapshot active and increment refresh_failures().
-class document_root_publisher final {
+class static_root_publisher final {
 public:
-    explicit document_root_publisher(document_root_config config);
-    document_root_publisher(const document_root_publisher&) noexcept = default;
-    document_root_publisher& operator=(const document_root_publisher&) noexcept = default;
-    document_root_publisher(document_root_publisher&&) noexcept = default;
-    document_root_publisher& operator=(document_root_publisher&&) noexcept = default;
-    ~document_root_publisher();
+    explicit static_root_publisher(static_root_publisher_config config);
+    static_root_publisher(const static_root_publisher&) noexcept = default;
+    static_root_publisher& operator=(const static_root_publisher&) noexcept = default;
+    static_root_publisher(static_root_publisher&&) noexcept = default;
+    static_root_publisher& operator=(static_root_publisher&&) noexcept = default;
+    ~static_root_publisher();
 
     [[nodiscard]] bool valid() const noexcept {
         return state_ != nullptr;
@@ -214,7 +214,7 @@ public:
     [[nodiscard]] std::uint64_t generation() const noexcept;
 
     // Returns the currently published immutable snapshot. Safe from any thread.
-    [[nodiscard]] std::shared_ptr<const static_root> snapshot() const;
+    [[nodiscard]] std::shared_ptr<const static_root_snapshot> snapshot() const;
 
     // Rebuilds the root synchronously on the calling thread and atomically
     // publishes the new snapshot if the tree changed. Returns true when a new

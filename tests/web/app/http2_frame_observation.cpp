@@ -158,12 +158,12 @@ TEST(Ruvia, http2_typed_observers_fingerprint_tls_frames_independently_of_record
     std::binary_semaphore started{0};
     observation_log observations;
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2})
+    app.set_workers({.worker_count_ = 2})
         .set_listeners({{.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}})
-        .on_start([&] {
+        .add_start_hook([&] {
         started.release();
     })
-        .callbacks({
+        .set_callbacks({
             .http2_frame_ = [&](const ruvia::http2_frame_record& record) noexcept {
         observations.frame(record);
     },
@@ -174,7 +174,7 @@ TEST(Ruvia, http2_typed_observers_fingerprint_tls_frames_independently_of_record
     {
         ruvia::test::app_run running(app);
         ASSERT_TRUE(started.try_acquire_for(10s));
-        EXPECT_THROW(app.callbacks({}), std::logic_error);
+        EXPECT_THROW(app.set_callbacks({}), std::logic_error);
         for (const bool reverse : {false, true}) {
             for (const bool empty_initial : {false, true}) {
                 for (const auto fragment : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
@@ -219,5 +219,5 @@ TEST(Ruvia, http2_typed_observers_fingerprint_tls_frames_independently_of_record
         app.request_stop();
         running.join();
     }
-    app.callbacks({});
+    app.set_callbacks({});
 }

@@ -95,7 +95,7 @@
 - [13. WebSocket、Capsule 与 CONNECT-UDP](#13-websocketcapsule-与-connect-udp)
   - [13.1 `"ruvia/websocket_handshake.h"`](#api-websocket-handshake-h)
   - [13.2 `"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)
-  - [13.3 `"ruvia/websocket_connection.h"`](#api-websocket-connection-h)
+  - [13.3 `"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)
   - [13.4 `"ruvia/http_capsule.h"`](#api-http-capsule-h)
   - [13.5 `"ruvia/http_connect_udp.h"`](#api-http-connect-udp-h)
   - [13.6 `"ruvia/websocket_frame.h"`](#api-websocket-frame-h)
@@ -272,7 +272,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [12.4](#api-http3-observation-h) | `ruvia/http3_observation.h` | `RUVIA_ENABLE_HTTP3` | HTTP/3 帧类型与 QPACK 观察叶子头 |
 | [13.1](#api-websocket-handshake-h) | `ruvia/websocket_handshake.h` | 无条件 | WebSocket 服务端握手 |
 | [13.2](#api-websocket-client-handshake-h) | `ruvia/websocket_client_handshake.h` | 无条件 | WebSocket 客户端握手 |
-| [13.3](#api-websocket-connection-h) | `ruvia/websocket_connection.h` | 无条件 | WebSocket 连接帧状态机与 permessage-deflate（包含 `websocket_frame.h`） |
+| [13.3](#api-websocket-protocol-h) | `ruvia/websocket_protocol.h` | 无条件 | WebSocket 连接帧状态机与 permessage-deflate（包含 `websocket_frame.h`） |
 | [13.4](#api-http-capsule-h) | `ruvia/http_capsule.h` | 无条件 | Capsule 编解码与 HTTP Datagram 会话 |
 | [13.5](#api-http-connect-udp-h) | `ruvia/http_connect_udp.h` | 无条件 | `CONNECT-UDP` 路径与请求校验 |
 | [13.6](#api-websocket-frame-h) | `ruvia/websocket_frame.h` | 无条件 | RFC 6455 WebSocket 底层帧头编解码、关闭码、SSE2/NEON 掩码与增量读帧 |
@@ -1914,7 +1914,7 @@ public:
 ### 5.1 `"ruvia/http_header.h"`
 <a id="api-http-header-h"></a>
 
-HTTP 字段行语法（RFC 9110 §5）的唯一所有者：ASCII 大小写工具、token / field-content 字节类、规范化名称与值谓词、引号感知的列表与参数遍历、拥有型字段 `http_header`、借用型字段视图、连续单块拥有型字段容器 `http_field_block`、统一的只读首部参数 `http_header_range_view`、可编辑首部参数 `editable_http_headers`，以及“首行”与“三态唯一”两种接收字段查找。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（提供 `borrowed_text`、`borrowed_span`、`unique_lookup` 与 `RUVIA_LIFETIMEBOUND`）。源码：[`ruvia-http/include/ruvia/http_header.h`](../ruvia-http/include/ruvia/http_header.h)
+HTTP 字段行语法（RFC 9110 §5）的唯一所有者：ASCII 大小写工具、token / field-content 字节类、规范化名称与值谓词、引号感知的列表与参数遍历、拥有型字段 `http_header`、借用型字段视图、连续单块拥有型字段容器 `http_header_block`、统一的只读首部参数 `http_header_range_view`、可编辑首部参数 `editable_http_headers`，以及“首行”与“三态唯一”两种接收字段查找。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（提供 `borrowed_text`、`borrowed_span`、`unique_lookup` 与 `RUVIA_LIFETIMEBOUND`）。源码：[`ruvia-http/include/ruvia/http_header.h`](../ruvia-http/include/ruvia/http_header.h)
 
 #### 5.1.1 ASCII 工具与字段字节类
 
@@ -2319,12 +2319,12 @@ public:
 | `append(name, value)` | 再追加一行，保留既有同名行。 |
 | `transact(edit, additional_fields = 0)` | 以一个原子首部事务执行多次写入：`std::vector<http_header>`、`http_response_headers` 与 `http_response` 三类目标全部在预留了 `additional_fields` 行余量的暂存候选副本上执行 `edit`，仅在 `edit` 正常返回后通过 `noexcept` 交换或 `commit_headers` 发布；中途抛出任何异常均保持原目标不变并原样传播异常。 |
 
-#### 5.1.8 `class http_field_block`
+#### 5.1.8 `class http_header_block`
 
 ```cpp
 namespace ruvia {
 
-class http_field_block final {
+class http_header_block final {
 public:
     struct entry final {
         std::size_t name_offset_{0};
@@ -2368,7 +2368,7 @@ public:
         [[nodiscard]] constexpr auto operator<=>(const const_iterator&) const noexcept = default;
     };
 
-    http_field_block() noexcept = default;
+    http_header_block() noexcept = default;
     [[nodiscard]] std::size_t size() const noexcept;
     [[nodiscard]] bool empty() const noexcept;
     [[nodiscard]] std::size_t storage_bytes() const noexcept;
@@ -2405,7 +2405,7 @@ public:
     void append(std::string_view name, std::string_view value);
     void append(http_header_view field);
     void append_lowercase(std::string_view name, std::string_view value);
-    friend bool operator==(const http_field_block& left, const http_field_block& right) noexcept;
+    friend bool operator==(const http_header_block& left, const http_header_block& right) noexcept;
 };
 
 }  // namespace ruvia
@@ -2578,13 +2578,13 @@ public:
     [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);
     [[nodiscard]] http_request_trailer_status append(argument_list<http_header_view> fields);
     [[nodiscard]] http_request_trailer_status append(std::span<const http_header> fields);
-    [[nodiscard]] http_request_trailer_status append(const http_field_block& fields);
+    [[nodiscard]] http_request_trailer_status append(const http_header_block& fields);
 
-    [[nodiscard]] http_request_trailer_status append_received(http_field_block&& fields);
+    [[nodiscard]] http_request_trailer_status append_received(http_header_block&& fields);
 
-    [[nodiscard]] http_field_block take_fields() && noexcept;
-    [[nodiscard]] const http_field_block& fields() const& noexcept RUVIA_LIFETIMEBOUND;
-    const http_field_block& fields() const&& = delete;
+    [[nodiscard]] http_header_block take_fields() && noexcept;
+    [[nodiscard]] const http_header_block& fields() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_header_block& fields() const&& = delete;
     [[nodiscard]] std::optional<std::string_view> field(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> field(std::string_view) const&& = delete;
 };
@@ -2603,8 +2603,8 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `append(name, value)` / `append(argument_list<http_header_view>)` / `append(span<const http_header>)` / `append(const http_field_block&)` | 生成方追加，全有或全无：先对全部字段计预算并校验，任何一个失败则返回对应状态且对象不变；成功后以小写名复制保存并返回 `accepted`。不允许出现在请求 Trailer 中的名称报告 `forbidden_field`。分配失败抛 `std::bad_alloc`，对象不变。 |
-| `append_received(http_field_block&&)` | 接管解码器发布的请求 Trailer 字段块（HTTP/1 的 `decoder.extract_trailers()`，或 HTTP/2 / HTTP/3 消息结束事件的 `take_trailers()`）。每行必须是名称小写的合法普通字段，否则整段返回 `invalid_field`。所有传入行均计入字节和行数预算，超限返回 `section_too_large`；禁用字段计入预算后丢弃（RFC 9110 §6.5.1、RFC 9112 §7.1.2），其余行保持顺序。成功才消耗源块并返回 `accepted`；目标没有已保存字段时直接移入过滤后的块。 |
+| `append(name, value)` / `append(argument_list<http_header_view>)` / `append(span<const http_header>)` / `append(const http_header_block&)` | 生成方追加，全有或全无：先对全部字段计预算并校验，任何一个失败则返回对应状态且对象不变；成功后以小写名复制保存并返回 `accepted`。不允许出现在请求 Trailer 中的名称报告 `forbidden_field`。分配失败抛 `std::bad_alloc`，对象不变。 |
+| `append_received(http_header_block&&)` | 接管解码器发布的请求 Trailer 字段块（HTTP/1 的 `decoder.extract_trailers()`，或 HTTP/2 / HTTP/3 消息结束事件的 `take_trailers()`）。每行必须是名称小写的合法普通字段，否则整段返回 `invalid_field`。所有传入行均计入字节和行数预算，超限返回 `section_too_large`；禁用字段计入预算后丢弃（RFC 9110 §6.5.1、RFC 9112 §7.1.2），其余行保持顺序。成功才消耗源块并返回 `accepted`；目标没有已保存字段时直接移入过滤后的块。 |
 | `take_fields() &&` | 移出已保存字段并把预算重置为 `http_trailer_section_budget()`；仅限右值调用。 |
 | `fields() const&` | 借用已保存字段，有效至下一次追加、`take_fields()` 或对象销毁；右值重载删除。 |
 | `field(name) const&` | 不区分大小写，第一条匹配行优先（见 [接收字段单值查找统一规则](#api-http-header-h)）；右值重载删除。 |
@@ -3000,13 +3000,13 @@ public:
     [[nodiscard]] http_protocol_version protocol_version() const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> content_length() const noexcept;
 
-    [[nodiscard]] const http_field_block& headers() const& noexcept RUVIA_LIFETIMEBOUND;
-    const http_field_block& headers() const&& = delete;
+    [[nodiscard]] const http_header_block& headers() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_header_block& headers() const&& = delete;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> header(std::string_view name) const&& = delete;
     [[nodiscard]] http_unique_field_lookup unique_header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     http_unique_field_lookup unique_header(std::string_view name) const&& = delete;
-    [[nodiscard]] http_field_block take_headers() && noexcept;
+    [[nodiscard]] http_header_block take_headers() && noexcept;
 };
 
 }  // namespace ruvia
@@ -3027,7 +3027,7 @@ public:
 | `received_status()` | 收到的原始状态码，包括非法的 `600..999`。 |
 | `protocol_version()` | 响应协议版本。 |
 | `content_length()` | 响应头声明的长度：HTTP/1 与 HTTP/3 取自合法的 `Content-Length` 字段，HTTP/2 取自流已接受的声明长度；没有声明时为 `std::nullopt`。HTTP/2 临时（`1xx`）响应头不设置该值。对 HEAD、`204`、`304` 等按规则无内容的响应，该值只是表示元数据；HTTP/1 中若此类响应的 `Content-Length` 不一致，则为 `std::nullopt`，不报错。 |
-| `headers() const&` | 已解析字段块（`const http_field_block&`），保留线序与重复的元数据字段。`Content-Type` 不作为媒体类型解析、合并或替应用选择（即使语法非法）；`Content-Encoding` 同样保留而不解释 coding 列表语法，内容解码 API 独立于消息分帧校验它。右值重载删除。 |
+| `headers() const&` | 已解析字段块（`const http_header_block&`），保留线序与重复的元数据字段。`Content-Type` 不作为媒体类型解析、合并或替应用选择（即使语法非法）；`Content-Encoding` 同样保留而不解释 coding 列表语法，内容解码 API 独立于消息分帧校验它。右值重载删除。 |
 | `header(name) const&` | 不区分大小写，第一条匹配行优先；右值重载删除。 |
 | `unique_header(name) const&` | 不区分大小写的三态查找，用于不得择一的字段（`Location`、`Content-Type`）：两行及以上为 `repeated`；`found` 值借用本对象。右值重载删除。 |
 | `take_headers() &&` | 把拥有的已解析字段转移给需要独立延长字段生存期、同时保留头元数据的消费者。 |
@@ -7147,7 +7147,7 @@ enum class http1_body_decode_error : std::uint8_t {
 ```cpp
 class http1_body_trailers final {
 public:
-    [[nodiscard]] constexpr const http_field_block& fields() const noexcept;
+    [[nodiscard]] constexpr const http_header_block& fields() const noexcept;
 };
 
 using http1_body_decode_failure = decode_failure<http1_body_decode_error>;
@@ -7197,8 +7197,8 @@ public:
     void discard_content() noexcept;
 
     [[nodiscard]] codec_state state() const noexcept;
-    [[nodiscard]] http_field_block extract_trailers() & noexcept;
-    http_field_block extract_trailers() && = delete;
+    [[nodiscard]] http_header_block extract_trailers() & noexcept;
+    http_header_block extract_trailers() && = delete;
     void reset();
 };
 ```
@@ -7274,7 +7274,7 @@ enum class http1_chunk_decode_error : std::uint8_t {
 
 class http1_chunk_decode_complete final {
 public:
-    [[nodiscard]] constexpr const http_field_block& trailers() const noexcept;
+    [[nodiscard]] constexpr const http_header_block& trailers() const noexcept;
 };
 
 using http1_chunk_decode_failure = decode_failure<http1_chunk_decode_error>;
@@ -7342,8 +7342,8 @@ public:
     http1_chunk_decode_result decode(input_type&&, std::size_t = 0) & = delete;
 
     [[nodiscard]] codec_state state() const noexcept;
-    [[nodiscard]] http_field_block extract_trailers() & noexcept;
-    http_field_block extract_trailers() && = delete;
+    [[nodiscard]] http_header_block extract_trailers() & noexcept;
+    http_header_block extract_trailers() && = delete;
     void reset() noexcept;
 };
 ```
@@ -8533,9 +8533,9 @@ public:
     http_stream_message_end_event(http_stream_message_end_event&&) noexcept = default;
     http_stream_message_end_event& operator=(http_stream_message_end_event&&) = delete;
     [[nodiscard]] http_stream_id stream_id() const noexcept;
-    [[nodiscard]] const http_field_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND;
-    const http_field_block& trailers() const&& = delete;
-    [[nodiscard]] http_field_block take_trailers() && noexcept;
+    [[nodiscard]] const http_header_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_header_block& trailers() const&& = delete;
+    [[nodiscard]] http_header_block take_trailers() && noexcept;
     [[nodiscard]] http_message_content_semantics content_semantics() const noexcept;
 };
 
@@ -8589,7 +8589,7 @@ public:
 | `http_stream_informational_head_event` | 客户端：一个 1xx 响应头。`head()` 借用事件；`take_head() &&` 移出 [`http_client_response_head`](#api-http-client-response-head-h)。`request_content_signal()` 在以 `Expect: 100-continue` 提交的请求收到首个 `100 (Continue)` 时为 `continue_`，否则为空 |
 | `http_stream_response_head_event` | 客户端：最终响应头。字段为已校验的常规字段；头内保留原始三位状态码（`received_status()`），`status()` 按 RFC 9110 §15 处理（600..999 视作 500）。`request_content_signal()` 在请求内容仍等待 `100 (Continue)` 时到达最终头则为 `exchange_complete`。`stream_ended()`：HEADERS 帧本身结束了流，之后没有内容或隧道 DATA；该值在发布时固定，之后结束流的帧不会设置它 |
 | `http_stream_data_event` | 一条流的 DATA 载荷，HTTP/2 与 HTTP/3 均经运行期 `kind()` 区分正文（`message`）与 CONNECT 隧道字节（`tunnel`）。`bytes()` / `text()` 默认借用产生该事件的引擎输入，开启 `http3_server_options` / `http3_client_options::own_data_events_` 时拥有字节；`take_bytes() &&` / `take_text() &&` 提取内容。凭证仅经右值 `std::move(ev).take_credit()` 移出（左值 `take_credit() & = delete`）；移动赋值会归还目标对象中未取走的凭证 |
-| `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_field_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
+| `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_header_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
 | `http_stream_tunnel_end_event` | HTTP/2 与 HTTP/3 共用：对端以 `END_STREAM` / `FIN` 正常结束 CONNECT / Extended CONNECT 隧道的接收方向；可复制与移动构造，不可赋值，`stream_id()` 返回流号 |
 | `http_stream_closed_event` | **仅在流异常中止时发布**（reset / STOP_SENDING / 对端 GOAWAY 排除）；HTTP/2 与 HTTP/3 均**永不**对正常 FIN / END_STREAM 完成发布此事件。始终携带线上协议错误码 `error_code()`（可为 `NO_ERROR` / `H3_NO_ERROR`，可用带合法枚举集合校验的 `try_http2_error()` / `try_http3_error()` 解包，未知扩展或保留码返回 `std::nullopt`）与发起端 `source()`。此后不再有事件指名该流；已报告为 request-unprocessed 的流不发布此事件 |
 | `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。仅在尚未收到任何响应头（含 `1xx`）时发布：排除该流的 GOAWAY 事件之后，或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时。流级拒绝本身不关闭连接；此后不再有该流的消息事件或关闭事件。 |
@@ -8765,7 +8765,7 @@ struct http2_push_request final {
     std::string scheme_;
     std::string authority_;
     std::string target_;
-    http_field_block headers_;
+    http_header_block headers_;
 };
 
 struct http2_push_promise_event final {
@@ -10448,7 +10448,7 @@ using http3_field_observer = void (*)(void*, const http3_field_metadata&) noexce
 ### 13.1 `"ruvia/websocket_handshake.h"`
 <a id="api-websocket-handshake-h"></a>
 
-服务端 WebSocket 打开握手：校验 HTTP/1.1 Upgrade 请求、协商子协议与 `permessage-deflate`，并生成拥有型 101 响应计划；同时定义 HTTP/1.1 与 Extended CONNECT 共用的服务端握手选项、错误枚举与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/websocket_connection.h"`](#api-websocket-connection-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/websocket_handshake.h`](../ruvia-http/include/ruvia/websocket_handshake.h)
+服务端 WebSocket 打开握手：校验 HTTP/1.1 Upgrade 请求、协商子协议与 `permessage-deflate`，并生成拥有型 101 响应计划；同时定义 HTTP/1.1 与 Extended CONNECT 共用的服务端握手选项、错误枚举与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/websocket_handshake.h`](../ruvia-http/include/ruvia/websocket_handshake.h)
 
 #### 13.1.1 常量、Accept 派生、`permessage-deflate` 参数与 `class websocket_subprotocol_set`
 
@@ -10527,7 +10527,7 @@ using websocket_handshake_validation_result = tl::expected<void, websocket_hands
 | --- | --- | --- |
 | `supported_subprotocols_` | 空 | 服务端偏好顺序的子协议列表。每项必须是非空、唯一的 HTTP token；按此顺序选择客户端提议中第一个出现者。列表本身无效（非 token 或重复）时不选择任何子协议 |
 | `response_headers_` | 空 | 附加响应字段，在返回响应计划前复制。名称与值须是合法字段（值不得以 SP/HTAB 开头或结尾）；分帧、连接相关字段与任何 `Sec-WebSocket-*` 字段由握手自身生成，应用提供时抛 `std::invalid_argument`；整个响应头（含 101 状态行、`Sec-WebSocket-Accept`、协商字段与空行）超过字段节上限时抛 `std::length_error` |
-| `deflate_` | 见 [`websocket_server_deflate_options`](#api-websocket-connection-h) | 服务端 `permessage-deflate` 策略；其 `deflater_` 经 `validate_websocket_zlib_options()` 校验，越界抛 `std::invalid_argument`。客户端在多行 `Sec-WebSocket-Extensions` 中的扩展列表整体校验，按顺序采用第一个可接受的 `permessage-deflate` 提议；列表非法时不启用压缩 |
+| `deflate_` | 见 [`websocket_server_deflate_options`](#api-websocket-protocol-h) | 服务端 `permessage-deflate` 策略；其 `deflater_` 经 `validate_websocket_zlib_options()` 校验，越界抛 `std::invalid_argument`。客户端在多行 `Sec-WebSocket-Extensions` 中的扩展列表整体校验，按顺序采用第一个可接受的 `permessage-deflate` 提议；列表非法时不启用压缩 |
 
 `websocket_handshake_validation_options` 只影响校验：
 
@@ -10560,10 +10560,10 @@ public:
 }
 ```
 
-RFC 8441（HTTP/2）或 RFC 9220（HTTP/3）Extended CONNECT 的 2xx 响应在线上实际提交的协商结果。只能由 [`http2_connection`](#api-http2-connection-h) / [`http3_connection`](#api-http3-connection-h) 的 WebSocket 握手成员构造，无公开构造函数；对象拥有选中子协议的副本。运行时应据此值配置 [`websocket_connection_options`](#api-websocket-connection-h)，不要另行重算压缩/子协议组合。
+RFC 8441（HTTP/2）或 RFC 9220（HTTP/3）Extended CONNECT 的 2xx 响应在线上实际提交的协商结果。只能由 [`http2_connection`](#api-http2-connection-h) / [`http3_connection`](#api-http3-connection-h) 的 WebSocket 握手成员构造，无公开构造函数；对象拥有选中子协议的副本。运行时应据此值配置 [`websocket_protocol_options`](#api-websocket-protocol-h)，不要另行重算压缩/子协议组合。
 
 - `subprotocol()` / `take_subprotocol() &&`：选中的子协议，未选中时为空；`subprotocol()` 借用本对象并删除右值重载，`take_subprotocol() &&` 移出内部字符串。
-- `compression()`：协商得到的 [`websocket_compression`](#api-websocket-connection-h)。
+- `compression()`：协商得到的 [`websocket_compression`](#api-websocket-protocol-h)。
 
 #### 13.1.4 HTTP/1.1 校验与 `class http1_websocket_handshake_plan`
 
@@ -10607,7 +10607,7 @@ public:
 | --- | --- |
 | `subprotocol()` | 选中的子协议（未选中为空），借用计划；右值重载删除 |
 | `take_subprotocol() &&` | 移出内部选中的子协议 `std::string` 并将其置空（`noexcept`）。**顺序约束**：`for_each_response_part()` 直接读取内部 `subprotocol_` 生成 `Sec-WebSocket-Protocol` 响应行，调用方**必须先执行完 `for_each_response_part(visitor)` 并写出 101 响应头，再调用 `std::move(plan).take_subprotocol()`**；若先移出子协议，后续响应输出将遗漏 `Sec-WebSocket-Protocol` 首部 |
-| `compression()` | 编码进本响应的确切 `permessage-deflate` 协商，用于配置随后的 `websocket_connection`，不要另行重算 |
+| `compression()` | 编码进本响应的确切 `permessage-deflate` 协商，用于配置随后的 `websocket_protocol`，不要另行重算 |
 | `for_each_response_part(visitor)` | 依次以 `std::string_view` 调用 `visitor`，产出完整响应头：固定前缀 `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: `、accept 值、CRLF；有子协议时 `Sec-WebSocket-Protocol: ` 行；启用压缩时 `Sec-WebSocket-Extensions: ` 行（`permessage-deflate` 及 `server_no_context_takeover`、`client_no_context_takeover`、`server_max_window_bits=N`、`client_max_window_bits=N` 参数）；各附加字段 `name: value` 行；终止空行。各视图借用计划自身或静态存储，适合 scatter-gather 写入；计划须存活且不被移动，直到写入完成。右值重载删除 |
 
 HTTP/2 与 HTTP/3 的服务端握手使用同一 `websocket_server_handshake_options` 和 `websocket_handshake_error`。提交时按各版本的字段节预算计入 `:status`、协商字段和附加字段；超出预算返回 `http_response_head_error::invalid_message`，不提交握手。非法或握手专有的附加字段抛 `std::invalid_argument`。签名与状态规则见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)。
@@ -10621,14 +10621,14 @@ if (!checked) {
 } else {
     auto plan = ruvia::prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols});
     plan.for_each_response_part([&](std::string_view part) { /* 收集 iovec */ });
-    ruvia::websocket_connection ws({.compression_ = plan.compression()});
+    ruvia::websocket_protocol ws({.compression_ = plan.compression()});
 }
 ```
 
 ### 13.2 `"ruvia/websocket_client_handshake.h"`
 <a id="api-websocket-client-handshake-h"></a>
 
-客户端 WebSocket 打开握手：与 HTTP 版本无关的子协议 / `permessage-deflate` 提议拥有者、HTTP/1.1 Upgrade 请求生成与 101 响应校验、Extended CONNECT（RFC 8441 / RFC 9220）2xx 响应校验，以及统一的客户端握手错误枚举。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/websocket_connection.h"`](#api-websocket-connection-h)、[`"ruvia/http1_client_request.h"`](#api-http1-client-request-h)、[`"ruvia/http1_client_response.h"`](#api-http1-client-response-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)。源码：[`ruvia-http/include/ruvia/websocket_client_handshake.h`](../ruvia-http/include/ruvia/websocket_client_handshake.h)
+客户端 WebSocket 打开握手：与 HTTP 版本无关的子协议 / `permessage-deflate` 提议拥有者、HTTP/1.1 Upgrade 请求生成与 101 响应校验、Extended CONNECT（RFC 8441 / RFC 9220）2xx 响应校验，以及统一的客户端握手错误枚举。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)、[`"ruvia/http1_client_request.h"`](#api-http1-client-request-h)、[`"ruvia/http1_client_response.h"`](#api-http1-client-response-h)、[`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)、[`"ruvia/http_authority.h"`](#api-http-authority-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)。源码：[`ruvia-http/include/ruvia/websocket_client_handshake.h`](../ruvia-http/include/ruvia/websocket_client_handshake.h)
 
 #### 13.2.1 类型与错误
 
@@ -10657,7 +10657,7 @@ struct websocket_client_negotiation_result_view final {
 }
 ```
 
-`websocket_client_negotiation_config_view` 是借用型配置：`subprotocols_` 为按偏好排列的提议子协议（默认空），`deflate_` 为 [`websocket_client_deflate_offer`](#api-websocket-connection-h)（默认不提议压缩）。两者在 `websocket_client_negotiation` 构造时复制一次。
+`websocket_client_negotiation_config_view` 是借用型配置：`subprotocols_` 为按偏好排列的提议子协议（默认空），`deflate_` 为 [`websocket_client_deflate_offer`](#api-websocket-protocol-h)（默认不提议压缩）。两者在 `websocket_client_negotiation` 构造时复制一次。
 
 `websocket_client_handshake_error` 是 HTTP/1.1 Upgrade（RFC 6455 §4.1）与 Extended CONNECT 共用的唯一失败形状：
 
@@ -10672,7 +10672,7 @@ struct websocket_client_negotiation_result_view final {
 | `extensions` | `Sec-WebSocket-Extensions` 含多个扩展、含非本端提议可接受的 `permessage-deflate` 响应参数的项，或字段存在但只含空列表元素 |
 | `forbidden_field` | Extended CONNECT：响应带连接专用字段（RFC 9113 §8.2.2、RFC 9114 §4.2） |
 
-`websocket_client_negotiation_result_view` 是成功结果：`selected_subprotocol_` 为服务端选中的子协议（未选中为空视图），借用传入的响应字段 / 响应头；`compression_` 为服务端确认的 [`websocket_compression`](#api-websocket-connection-h)，用于配置客户端 `websocket_connection`。
+`websocket_client_negotiation_result_view` 是成功结果：`selected_subprotocol_` 为服务端选中的子协议（未选中为空视图），借用传入的响应字段 / 响应头；`compression_` 为服务端确认的 [`websocket_compression`](#api-websocket-protocol-h)，用于配置客户端 `websocket_protocol`。
 
 #### 13.2.2 `class websocket_client_negotiation`
 
@@ -10691,8 +10691,8 @@ public:
     std::span<const http_header> request_fields() const&& = delete;
 
     [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields RUVIA_LIFETIMEBOUND) const;
-    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_field_block& fields RUVIA_LIFETIMEBOUND) const;
-    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_field_block&&) const = delete;
+    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_block& fields RUVIA_LIFETIMEBOUND) const;
+    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_block&&) const = delete;
     template </* 临时拥有型 http_header 范围 */ typename fields_type>
     tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
     template </* http_header */ typename element_type>
@@ -10738,10 +10738,10 @@ HTTP/1.1 Upgrade 交换期间，调用方拥有 base64 编码的 16 字节随机
 
 Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起，见 [`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)。
 
-### 13.3 `"ruvia/websocket_connection.h"`
-<a id="api-websocket-connection-h"></a>
+### 13.3 `"ruvia/websocket_protocol.h"`
+<a id="api-websocket-protocol-h"></a>
 
-已升级连接上的 Sans-I/O RFC 6455 帧状态机 `websocket_connection` 及其会话值类型：`permessage-deflate`（RFC 7692）协商与 zlib 参数、事件、输出计划、终止原因与接收存储预算（帧层共享常量、关闭码、opcode 与掩码类型定义于下层叶子头 [`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)，本头公开包含之）。它供服务端与客户端驱动共用，自身不做 I/O。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`、`default_max_websocket_message_bytes`）、[`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)。源码：[`ruvia-http/include/ruvia/websocket_connection.h`](../ruvia-http/include/ruvia/websocket_connection.h)
+已升级连接上的 Sans-I/O RFC 6455 帧状态机 `websocket_protocol` 及其会话值类型：`permessage-deflate`（RFC 7692）协商与 zlib 参数、事件、输出计划、终止原因与接收存储预算（帧层共享常量、关闭码、opcode 与掩码类型定义于下层叶子头 [`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)，本头公开包含之）。它供服务端与客户端驱动共用，自身不做 I/O。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`、`default_max_websocket_message_bytes`）、[`"ruvia/websocket_frame.h"`](#api-websocket-frame-h)。源码：[`ruvia-http/include/ruvia/websocket_protocol.h`](../ruvia-http/include/ruvia/websocket_protocol.h)
 
 #### 13.3.1 空闲读阈值与帧层共享词汇
 
@@ -10984,7 +10984,7 @@ enum class websocket_termination : std::uint8_t {
     none, peer_close, local_close, eof, protocol_error, invalid_payload_data, message_too_large, timeout, aborted, io_error,
 };
 enum class websocket_output_consume_status : std::uint8_t { pending, drained, out_of_range };
-enum class websocket_connection_role : std::uint8_t { server, client };
+enum class websocket_protocol_role : std::uint8_t { server, client };
 enum class websocket_feed_status : std::uint8_t { accepted, inactive, backpressured };
 }
 ```
@@ -11020,7 +11020,7 @@ enum class websocket_feed_status : std::uint8_t { accepted, inactive, backpressu
 | `abort_transport` | 调用方须立即中止传输 |
 | `no_transport_action` | 传输已结束，无需动作 |
 
-`websocket_termination` 是本端观察到的会话结束原因，由 `websocket_connection` 单点记录，先到者获胜：之后的 Close、EOF 或 `abort()` 不覆盖。对端 Close 的状态码属于 close 事件本身。
+`websocket_termination` 是本端观察到的会话结束原因，由 `websocket_protocol` 单点记录，先到者获胜：之后的 Close、EOF 或 `abort()` 不覆盖。对端 Close 的状态码属于 close 事件本身。
 
 | 值 | 含义 |
 | --- | --- |
@@ -11041,7 +11041,7 @@ enum class websocket_feed_status : std::uint8_t { accepted, inactive, backpressu
 | `drained` | 输出已全部确认 |
 | `out_of_range` | 确认字节数超过待发总量，状态不变 |
 
-| `websocket_connection_role` | 含义 |
+| `websocket_protocol_role` | 含义 |
 | --- | --- |
 | `server` | 要求入站帧带掩码，出站不掩码 |
 | `client` | 要求入站帧不带掩码，出站（含自动 Pong / Close）掩码；需要掩码键生成器 |
@@ -11087,15 +11087,15 @@ struct websocket_receive_storage_budget final {
 - `websocket_receive_storage_budget`：只为输入缓冲之外的接收存储计费。一次 `next_event()` 能连续读完的分片复用输入缓冲，不另占重组预算；需要等更多输入或先交付 Ping / Pong 时，未完成的消息前缀才需要独立保存。重组存储与 `permessage-deflate` 解压输出合并计费，各自受接收消息上限约束。
   `resize_(context, bytes)` 收到该存储的总字节数：在增长之前调用，返回 `false` 拒绝增长；在增长或释放之后再次以实际容量调用，增长后返回 `false` 会丢弃新增存储。被拒绝的增长使该消息按超限失败（Close `1009`，`termination()` 为 `message_too_large`）。回调不得抛异常，只在 `next_event()` 内调用。`resize_` 为空表示不计费。
 
-#### 13.3.6 `struct websocket_connection_options` 与 `class websocket_connection`
+#### 13.3.6 `struct websocket_protocol_options` 与 `class websocket_protocol`
 
 ```cpp
 namespace ruvia {
-struct websocket_connection_options final {
+struct websocket_protocol_options final {
     protocol_byte_limit message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
     protocol_byte_limit receive_message_limit_{};
     websocket_compression compression_{(websocket_compression{})};
-    websocket_connection_role role_{websocket_connection_role::server};
+    websocket_protocol_role role_{websocket_protocol_role::server};
     websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
     websocket_zlib_options deflater_{};
@@ -11104,15 +11104,15 @@ struct websocket_connection_options final {
     websocket_receive_storage_budget receive_storage_{};
 };
 
-class websocket_connection final {
+class websocket_protocol final {
 public:
-    explicit websocket_connection(websocket_connection_options options = {});
-    explicit websocket_connection(http_io_buffer& input RUVIA_LIFETIMEBOUND, websocket_connection_options options = {});
-    ~websocket_connection();
-    websocket_connection(const websocket_connection&) = delete;
-    websocket_connection& operator=(const websocket_connection&) = delete;
-    websocket_connection(websocket_connection&&) noexcept;
-    websocket_connection& operator=(websocket_connection&&) noexcept;
+    explicit websocket_protocol(websocket_protocol_options options = {});
+    explicit websocket_protocol(http_io_buffer& input RUVIA_LIFETIMEBOUND, websocket_protocol_options options = {});
+    ~websocket_protocol();
+    websocket_protocol(const websocket_protocol&) = delete;
+    websocket_protocol& operator=(const websocket_protocol&) = delete;
+    websocket_protocol(websocket_protocol&&) noexcept;
+    websocket_protocol& operator=(websocket_protocol&&) noexcept;
 
     [[nodiscard]] websocket_feed_status feed(std::string_view input) &;
     websocket_feed_status feed(std::string_view) && = delete;
@@ -11146,7 +11146,7 @@ public:
 }
 ```
 
-`websocket_connection_options`：
+`websocket_protocol_options`：
 
 | 字段 | 默认值 | 语义 |
 | --- | --- | --- |
@@ -11161,7 +11161,7 @@ public:
 | `max_buffered_input_bytes_` | `default_max_websocket_message_bytes + 14` | `feed()` 后等待 `next_event()` 的字节独立上限（不含已返回帧占用的部分）；为 0 时构造抛 `std::invalid_argument`；超出时 `feed()` 返回 `backpressured` 且不消费 |
 | `receive_storage_` | `{}` | 接收存储预算，见上节；未设置不计费 |
 
-`websocket_connection` 是已升级连接的 Sans-I/O RFC 6455 驱动，只能移动（移动构造与移动赋值 `noexcept`）。
+`websocket_protocol` 是已升级连接的 Sans-I/O RFC 6455 驱动，只能移动（移动构造与移动赋值 `noexcept`）。
 
 - 输入：默认构造的连接拥有自己的输入缓冲，经 `feed()` 输入；以 `http_io_buffer& input` 构造时从调用方缓冲读取，调用方也可在 `next_event()` 前直接向其追加收到的字节；借用缓冲必须比连接存活更久。
 - 关闭：关闭握手后服务端在输出刷空时规划 `end_transport`；客户端保持传输打开（`awaiting_peer_eof`，期间 `feed()` 与 `next_event()` 丢弃输入），直到 `notify_transport_eof()`，因为服务端先关闭（RFC 6455 §7.1.1）。
@@ -11171,7 +11171,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | 构造函数 | 校验选项：`max_buffered_input_bytes_` 为 0、`role_` 不是合法枚举值、`compression_` 窗口位越界、`client` 角色缺少 `mask_key_generator_`，或 `deflater_` 未通过无条件执行的 `validate_websocket_zlib_options()`（`compression_level_` 不在 `0..9` 或 `mem_level_` 不在 `1..9`，即使未启用压缩也校验）时抛 `std::invalid_argument` |
-| `feed(input)` | 追加输入（`std::string_view` 或 `byte_view`，复制进连接输入缓冲，仅左值连接可调用）。`input` 可以借用上一事件的负载：回收已消费输入前先取必要快照。返回 [`websocket_feed_status`](#api-websocket-connection-h) |
+| `feed(input)` | 追加输入（`std::string_view` 或 `byte_view`，复制进连接输入缓冲，仅左值连接可调用）。`input` 可以借用上一事件的负载：回收已消费输入前先取必要快照。返回 [`websocket_feed_status`](#api-websocket-protocol-h) |
 | `next_event()` | 解析下一事件：完整消息、Ping、Pong、Close、协议错误或传输结束；输入不足返回 `std::nullopt` 并更新 `needed_input_bytes()`。自动排队 Pong 与 Close 应答；协议违规时排队对应 Close 并返回 `protocol_error()` 事件。只能对左值调用，事件借用连接（`RUVIA_LIFETIMEBOUND`） |
 | `needed_input_bytes()` | 每次 `next_event()` 开始时清零；已知完整帧头但缺少帧内容时，返回尚缺的字节数。帧头不完整时返回 0，仍需更多输入。 |
 | `output_plan()` | 当前待写输出，见 `websocket_output_plan`；只能对左值调用 |
@@ -11184,12 +11184,12 @@ public:
 | `bytes_received()` / `bytes_sent()` | RFC 6455 整帧线上字节（帧头、掩码键与负载，`permessage-deflate` 下为压缩后负载，数据帧与控制帧均计）。接收计 `next_event()` 解析的每一帧（被拒绝的帧不计），发送计 `consume_output()` 确认的输出；均饱和于 `std::uint64_t`，不含升级握手与下层分帧开销 |
 | `submit_frame(opcode, payload, options)` | 提交一个文本 / 二进制消息帧或 Ping / Pong（支持 `std::string_view` 或 `byte_view` 负载），返回前把负载复制进连接输出 |
 | `submit_frame(opcode, websocket_borrowed_payload, options)` | 同一提交，但按引用排队未压缩、未掩码的负载：`output_plan()` 在帧头之后以 `borrowed_payload_bytes()` 暴露它；其字节须保持存活不变，直到 `consume_output()` 确认、`abort()` 或析构。掩码（客户端）帧、压缩帧或与待发输出重叠的负载仍被复制 |
-| `submit_close(code, reason)` | 排队 Close 帧并进入关闭阶段，返回 [`websocket_close_submit_status`](#api-websocket-connection-h)；`code` 已由 `websocket_close_code` 保证在受支持集合内 |
+| `submit_close(code, reason)` | 排队 Close 帧并进入关闭阶段，返回 [`websocket_close_submit_status`](#api-websocket-protocol-h)；`code` 已由 `websocket_close_code` 保证在受支持集合内 |
 
 `submit_frame` 的分片规则（RFC 6455 §5.4）：数据帧是其消息的一个分片；不延续任何未结束消息的最终帧是整条消息。`final_ = false` 时首帧以 `opcode` 开启消息（`compress_` 选择压缩时带 RSV1），之后同 opcode 的帧作为续帧（opcode 0）发送，最终帧结束消息。Ping、Pong、Close 可插在分片之间；另一 opcode 的数据帧在最终分片前返回 `message_in_progress`，非最终控制帧返回 `invalid_opcode`。整条消息在 deflate 不能缩小时保持不压缩；压缩的分片消息是一条跨分片的 DEFLATE 流，每个分片以 sync flush 结束（RFC 7692 §7.2.1）。文本跨分片边界校验 UTF-8，消息上限覆盖整条消息。被拒绝的帧使已开启消息保持开启。失败的提交保留已排队输出，并丢弃尚未发送的压缩历史；可以重试，除非重置编解码器也失败，此时 `liveness_mode()` 报告 `inactive`。分配失败与掩码键生成失败以异常传播，已排队输出保留。
 
 ```cpp
-ruvia::websocket_connection ws({.compression_ = plan.compression()});
+ruvia::websocket_protocol ws({.compression_ = plan.compression()});
 if (ws.feed(received) == ruvia::websocket_feed_status::backpressured) { /* 先取事件 */ }
 while (auto event = ws.next_event()) {
     if (const auto* message = event->message()) {
@@ -11493,7 +11493,7 @@ Web 层 CONNECT-UDP 路由与隧道驱动见 [ruvia-web](ruvia-web.md)。
 ### 13.6 `"ruvia/websocket_frame.h"`
 <a id="api-websocket-frame-h"></a>
 
-RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键原语、SSE2/NEON 加速原地掩码、Close 载荷校验与 `http_io_buffer` 零拷贝增量读帧原语，供自定义轻量 WebSocket 帧转发器或网关跳过完整会话状态机直接组合使用（不依赖 `websocket_connection.h`，而由后者单向包含本头）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。源码：[`ruvia-http/include/ruvia/websocket_frame.h`](../ruvia-http/include/ruvia/websocket_frame.h)
+RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键原语、SSE2/NEON 加速原地掩码、Close 载荷校验与 `http_io_buffer` 零拷贝增量读帧原语，供自定义轻量 WebSocket 帧转发器或网关跳过完整会话状态机直接组合使用（不依赖 `websocket_protocol.h`，而由后者单向包含本头）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_io_buffer.h"`](#api-http-io-buffer-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)。源码：[`ruvia-http/include/ruvia/websocket_frame.h`](../ruvia-http/include/ruvia/websocket_frame.h)
 
 #### 13.6.1 共享常量、受检关闭码、opcode 与掩码键
 
@@ -11531,7 +11531,7 @@ using websocket_mask_key_generator = bool (*)(void*, websocket_mask_key&) noexce
 - `websocket_close_code`：RFC 6455 §7.4 与 IANA WebSocket Close Code 注册表中受支持的线上关闭状态码，继承自 [`checked_integer`](#api-checked-integer-h)（`sizeof(std::uint16_t)` 且可平凡复制，禁止隐式整数转换）。`explicit` 构造在原始整数宽度上校验合法集合 `1000..1003`、`1007..1014`、`3000..4999`（本地哨兵码 `1005` / `1006` 及其他保留码非法，宽整数如 `66536` / `-64536` 不会截断回绕），越界抛 `std::invalid_argument`（`"invalid WebSocket Close status code"`），无异常探测用 `try_from_value(input)`，`value()` 取出 `std::uint16_t`。
 - `namespace websocket_close_status`：常用预定义关闭码常量 `normal_closure`（1000，正常关闭）、`going_away`（1001，端点离开）、`internal_error`（1011，端点意外故障）。
 - `websocket_opcode`：高层消息与控制帧 opcode（`text = 0x1`、`binary = 0x2`、`close = 0x8`、`ping = 0x9`、`pong = 0xA`；含续帧 `0x0` 的原始线上分类见下节 `websocket_frame_kind`）。
-- `websocket_mask_key` / `websocket_mask_key_generator`：4 字节掩码键与客户端掩码键生成回调（回调三要素见 [13.3.4](#api-websocket-connection-h)）。
+- `websocket_mask_key` / `websocket_mask_key_generator`：4 字节掩码键与客户端掩码键生成回调（回调三要素见 [13.3.4](#api-websocket-protocol-h)）。
 
 #### 13.6.2 帧头编解码、掩码、Close 载荷与增量读帧
 

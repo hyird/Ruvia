@@ -22,7 +22,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "server_listener.h"
@@ -122,7 +122,7 @@ struct listener_socket_duplicates final {
 // session configuration destroyed -- once every task it owns has ended.
 class worker_connections final {
 public:
-    worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_scope& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
+    worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
@@ -217,7 +217,7 @@ private:
         asio::ip::tcp::endpoint endpoint_;
         // Its accept loop, sessions and HTTP/3 endpoint tasks, all joined
         // before the listener is destroyed: they borrow session_.
-        task_scope tasks_;
+        task_group tasks_;
         // Notified once removal or the worker's stop ended admission.
         worker_signal retired_;
         worker_signal activated_;
@@ -311,7 +311,7 @@ private:
     http_server_options& options_;
     const stop_token& stop_token_;
     http_server_worker_state& state_;
-    task_scope& tasks_;
+    task_group& tasks_;
     worker_failure_sink failure_;
     // This worker's position among the application's workers: the inherited
     // socket of each listener it claims.

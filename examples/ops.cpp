@@ -85,25 +85,25 @@ int main() {
         app.load_dotenv();
         const example::environment env_value(&app.env());
         if (env_value.get<bool>("RUVIA_TRUST_LOCAL_PROXY").value_or(false)) {
-            app.trusted_proxies({.cidrs_ = {"127.0.0.1", "::1"}, .trust_x_forwarded_proto_ = true});
+            app.set_trusted_proxies({.cidrs_ = {"127.0.0.1", "::1"}, .trust_x_forwarded_proto_ = true});
         }
-        app.listen({.address_ = "0.0.0.0", .http_ = 8098})
-            .workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+        app.append_listener({.address_ = "0.0.0.0", .http_ = 8098})
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             // Each worker counts independently. Route-level limits additionally
             // apply and can only tighten the deployment-wide rule.
-            .rate_limit({.rule_ = {.max_requests_ = 100, .window_ = std::chrono::seconds(1)}})
-            .on_start([] {
+            .set_rate_limit({.rule_ = {.max_requests_ = 100, .window_ = std::chrono::seconds(1)}})
+            .add_start_hook([] {
             // Runs on the thread calling run(), after worker capabilities are
             // ready and before any listener starts serving. Throwing rolls back
             // startup; wait for any posted initialization before returning.
             std::puts("all workers ready; opening admission");
         })
-            .on_stop([] {
+            .add_stop_hook([] {
             // Stop external producers here. Worker teardown is joined after
             // this hook; other threads should only request application::request_stop().
             std::puts("admission closed; joining workers");
         })
-            .callbacks({
+            .set_callbacks({
                 .access_ = [](const ruvia::access_log_record& record) noexcept {
             // Views are callback-scoped. Production sinks should enqueue an
             // owned record to a bounded logger instead of blocking the worker.

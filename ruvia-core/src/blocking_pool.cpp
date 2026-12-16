@@ -58,6 +58,8 @@ thread_local const void* g_current_blocking_pool = nullptr;
             return "blocking operation timed out";
         case blocking_status::unavailable:
             return "worker has no blocking pool";
+        case blocking_status::moved_from:
+            return "blocking result has been moved from";
     }
     return "unknown";
 }

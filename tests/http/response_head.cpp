@@ -2312,7 +2312,7 @@ TEST(Ruvia, http_client_response_head_uses_contiguous_field_block) {
     auto* received = parsed.get_if<ruvia::http1_parsed_client_response_head>();
     ASSERT_NE(received, nullptr);
     auto head = std::move(*received).take_head();
-    static_assert(std::same_as<decltype(head.headers()), const ruvia::http_field_block&>);
+    static_assert(std::same_as<decltype(head.headers()), const ruvia::http_header_block&>);
     ASSERT_EQ(head.headers().size(), std::size_t{2});
     const char* const raw_value = head.headers()[1].value().data();
     const auto taken = std::move(head).take_headers();

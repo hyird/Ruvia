@@ -87,11 +87,11 @@ int main() {
             policy.max_age_ = std::chrono::seconds(600);
             cors = std::move(policy);
         }
-        app.workers({
+        app.set_workers({
             .worker_count_ = env_value.get<std::uint32_t>("RUVIA_WORKERS").value_or(2),
             .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
         });
-        app.server({
+        app.set_server_config({
             .idle_timeout_ = std::chrono::seconds(75),
             .connection_scan_interval_ = std::chrono::seconds(1),
             .request_header_timeout_ = std::chrono::seconds(60),
@@ -144,9 +144,9 @@ int main() {
                 listener_value.tls_.client_certificates_.ca_file_ = std::move(client_ca);
                 listener_value.tls_.client_certificates_.requirement_ = require_client ? ruvia::tls_client_certificate_requirement::required : ruvia::tls_client_certificate_requirement::optional;
             }
-            app.listen(std::move(listener_value));
+            app.append_listener(std::move(listener_value));
         } else {
-            app.listen({
+            app.append_listener({
                 .address_ = "0.0.0.0",
                 .http_ = http_port,
             });

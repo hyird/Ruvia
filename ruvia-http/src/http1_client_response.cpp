@@ -66,7 +66,7 @@ struct http1_client_parsed_response_head final {
     http1_client_parsed_response_head(const http1_client_parsed_status_line& status_line, http_known_method method) noexcept;
 
     [[nodiscard]] std::optional<http1_client_response_parse_error> parse_fields(std::string_view section, const http1_client_exchange_state& exchange_state);
-    void copy_fields(std::string_view section, http_field_block& headers) const;
+    void copy_fields(std::string_view section, http_header_block& headers) const;
 
     http_received_status received_status_;
     // The status the response is processed as (received_status_.status()).
@@ -361,7 +361,7 @@ http1_client_parsed_response_head::http1_client_parsed_response_head(const http1
     protocol_version_(status_line.protocol_version_),
     content_semantics_(classify_http_response_content_semantics(method, status_code_)) {}
 
-void http1_client_parsed_response_head::copy_fields(std::string_view section, http_field_block& headers) const {
+void http1_client_parsed_response_head::copy_fields(std::string_view section, http_header_block& headers) const {
     const auto fields = headers_.view();
     if (fields.empty()) {
         return;
@@ -372,7 +372,7 @@ void http1_client_parsed_response_head::copy_fields(std::string_view section, ht
     for (const auto& field : fields) {
         const auto name = field.name_.bind(section);
         const auto value = field.value_.bind(field.unfolded_ ? std::string_view(*unfolded_) : section);
-        http_field_block_access::append_reserved(headers, name, value);
+        http_header_block_access::append_reserved(headers, name, value);
     }
 }
 

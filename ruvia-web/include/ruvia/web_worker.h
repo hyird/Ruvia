@@ -8,10 +8,10 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/delivery_result.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -64,7 +64,7 @@ private:
     const ruvia::env* env_;
     // Each posted callback gets an independent operation lifetime. Declared
     // last so cold frames are destroyed before the callback context disappears.
-    mutable ::ruvia::operation_scope operation_scope_;
+    mutable ::ruvia::capability_scope operation_scope_;
 };
 
 using web_worker_post_result = post_result<task<void>(web_worker_context&)>;

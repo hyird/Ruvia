@@ -18,7 +18,7 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/middleware.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 namespace document_root_shutdown_test {
 
@@ -70,10 +70,10 @@ TEST(Ruvia, document_root_shutdown_cancels_old_snapshot_lease_and_restarts_refre
     const auto endpoint = reservation.endpoint();
     static std::binary_semaphore started{0};
     auto& app = ruvia::app();
-    ruvia::document_root_config config;
+    ruvia::static_root_publisher_config config;
     config.root_ = directory.path();
     config.refresh_interval_ = 20ms;
-    app.workers({.worker_count_ = 3}).server({.connection_scan_interval_ = 5ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).use<hold_root_request>().document_root(std::move(config)).on_start([] {
+    app.set_workers({.worker_count_ = 3}).set_server_config({.connection_scan_interval_ = 5ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).use<hold_root_request>().set_static_root(std::move(config)).add_start_hook([] {
         started.release();
     });
     constexpr std::string_view get_version = "GET /version.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";

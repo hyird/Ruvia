@@ -638,7 +638,7 @@ private:
 };
 
 // static_file once its representation is selected. `state_owner` pins the
-// immutable snapshot so moving or destroying the caller's `static_root` after
+// immutable snapshot so moving or destroying the caller's `static_root_snapshot` after
 // creating the cold task cannot dangle `served` or `base_type`.
 [[nodiscard]] task<http_response> serve_static_file(context& context_value, std::shared_ptr<const detail::static_root_state> state_owner, detail::static_file_representation served, std::string_view base_type, std::string content_type, http_response head) {
     const auto& served_entry = served.entry_;
@@ -682,7 +682,7 @@ task<http_response> detail::context_access::file(context& context_value, file_re
 
 // Not a coroutine: the path is resolved, the immutable snapshot pinned, and the
 // content type and head owned before the task is returned.
-task<http_response> detail::context_access::static_file(context& context_value, const static_root& root, static_file_response_options options, response_options head) {
+task<http_response> detail::context_access::static_file(context& context_value, const static_root_snapshot& root, static_file_response_options options, response_options head) {
     if (!root.valid()) {
         throw std::logic_error("static_root is empty");
     }
@@ -703,7 +703,7 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     return static_file_resolved(context_value, root, *resolved.entry_, options.content_type_.view(), mode, std::move(head_response));
 }
 
-task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root& root, const detail::static_root_entry& base_entry, std::string_view content_type_value, detail::static_file_selection_mode mode, http_response head) {
+task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root_snapshot& root, const detail::static_root_entry& base_entry, std::string_view content_type_value, detail::static_file_selection_mode mode, http_response head) {
     // Serve a precompressed variant when the client accepts one; the bytes and
     // validators come from the variant, the Content-Type from the base entry.
     // Admission already folded Accept-Encoding; only a context created outside

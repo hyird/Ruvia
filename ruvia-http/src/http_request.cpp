@@ -145,7 +145,7 @@ namespace {
 
 // Freeze only descriptors, not the strings, before a batch can invalidate
 // later slices of the same arena. Trailer validation has excluded NUL.
-void append_aliased_trailers(http_field_block& retained, std::span<const http_header_view> fields, std::size_t bytes) {
+void append_aliased_trailers(http_header_block& retained, std::span<const http_header_view> fields, std::size_t bytes) {
     struct field_source final {
         detail::http_append_text_source name_;
         detail::http_append_text_source value_;
@@ -155,18 +155,18 @@ void append_aliased_trailers(http_field_block& retained, std::span<const http_he
     for (const auto& field : fields) {
         sources.append({{field.name(), retained.storage_view()}, {field.value(), retained.storage_view()}});
     }
-    detail::http_field_block_access::reserve_append(retained, fields.size(), bytes);
+    detail::http_header_block_access::reserve_append(retained, fields.size(), bytes);
     for (const auto& source : sources.view()) {
         retained.append_lowercase(source.name_.prefix(retained.storage_view()), source.value_.prefix(retained.storage_view()));
     }
 }
 
 template <typename range_type>
-[[nodiscard]] http_request_trailer_status append_trailer_fields(http_field_block& retained, http_field_section_budget& retained_budget, const range_type& fields) {
+[[nodiscard]] http_request_trailer_status append_trailer_fields(http_header_block& retained, http_field_section_budget& retained_budget, const range_type& fields) {
     auto budget = retained_budget;
     std::size_t added_bytes = 0;
     bool aliases = false;
-    if constexpr (std::same_as<range_type, http_field_block>) {
+    if constexpr (std::same_as<range_type, http_header_block>) {
         aliases = &fields == &retained;
     }
     for (const auto& field : fields) {
@@ -183,12 +183,12 @@ template <typename range_type>
     }
 
     if (!aliases) {
-        detail::http_field_block_access::reserve_append(retained, fields.size(), added_bytes);
+        detail::http_header_block_access::reserve_append(retained, fields.size(), added_bytes);
         for (const auto& field : fields) {
-            detail::http_field_block_access::append_lowercase_reserved(retained, field.name(), field.value());
+            detail::http_header_block_access::append_lowercase_reserved(retained, field.name(), field.value());
         }
-    } else if constexpr (std::same_as<range_type, http_field_block>) {
-        detail::http_field_block_access::append_block(retained, fields);
+    } else if constexpr (std::same_as<range_type, http_header_block>) {
+        detail::http_header_block_access::append_block(retained, fields);
     } else if constexpr (std::same_as<range_type, std::span<const http_header_view>>) {
         if (fields.size() == 1) {
             retained.append_lowercase(fields.front().name(), fields.front().value());
@@ -215,11 +215,11 @@ http_request_trailer_status http_request_trailers::append(std::span<const http_h
     return append_trailer_fields(fields_, budget_, fields);
 }
 
-http_request_trailer_status http_request_trailers::append(const http_field_block& fields) {
+http_request_trailer_status http_request_trailers::append(const http_header_block& fields) {
     return append_trailer_fields(fields_, budget_, fields);
 }
 
-http_request_trailer_status http_request_trailers::append_received(http_field_block&& fields) {
+http_request_trailer_status http_request_trailers::append_received(http_header_block&& fields) {
     auto budget = budget_;
     std::bitset<max_http_header_fields> discarded;
     std::size_t retained_count = 0;
@@ -253,13 +253,13 @@ http_request_trailer_status http_request_trailers::append_received(http_field_bl
         fields_ = std::move(fields);
     } else {
         if (retained_count == fields.size()) {
-            detail::http_field_block_access::append_block(fields_, fields);
+            detail::http_header_block_access::append_block(fields_, fields);
         } else {
-            detail::http_field_block_access::reserve_append(fields_, retained_count, retained_bytes);
+            detail::http_header_block_access::reserve_append(fields_, retained_count, retained_bytes);
             for (std::size_t i = 0; i < fields.size(); ++i) {
                 if (!discarded[i]) {
                     const auto field = fields[i];
-                    detail::http_field_block_access::append_reserved(fields_, field.name(), field.value());
+                    detail::http_header_block_access::append_reserved(fields_, field.name(), field.value());
                 }
             }
         }
@@ -273,7 +273,7 @@ std::optional<std::string_view> http_request_trailers::field(std::string_view na
     return find_first_http_header(fields_, name);
 }
 
-http_request_trailer_status detail::http_validated_trailers_access::adopt_validated(http_request_trailers& target, http_field_block&& fields, const http_field_section_budget& budget) {
+http_request_trailer_status detail::http_validated_trailers_access::adopt_validated(http_request_trailers& target, http_header_block&& fields, const http_field_section_budget& budget) {
     const auto initial_budget = http_trailer_section_budget();
     if (target.fields_.empty() && target.budget_.bytes() == initial_budget.bytes()) {
         if (fields.empty()) {
@@ -297,7 +297,7 @@ http_request_trailer_status detail::http_validated_trailers_access::adopt_valida
         return http_request_trailer_status::section_too_large;
     }
     if (!fields.empty()) {
-        http_field_block_access::append_block(target.fields_, fields);
+        http_header_block_access::append_block(target.fields_, fields);
         fields.clear();
     }
     target.budget_ = combined;

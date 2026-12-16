@@ -33,7 +33,7 @@ static_assert(chunk_decode_available<http1_chunked_body_decoder&>);
 static_assert(!chunk_decode_available<http1_chunked_body_decoder>);
 
 // Published trailer fields as "name=value;" in received order.
-std::string rendered(const ruvia::http_field_block& fields) {
+std::string rendered(const ruvia::http_header_block& fields) {
     std::string text;
     for (const auto& field : fields) {
         text.append(field.name()).append("=").append(field.value()).append(";");

@@ -11,6 +11,7 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http2_push.h"
@@ -19,10 +20,10 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
@@ -179,7 +180,7 @@ private:
 
     [[nodiscard]] task<http_tunnel*> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
     [[nodiscard]] task<websocket_accept_result> accept_websocket_impl(websocket_route_config config);
-    [[nodiscard]] operation_lane_lease claim_websocket_accept();
+    [[nodiscard]] lane_lease claim_websocket_accept();
     void require_unselected_response() const;
 
     context& context_;
@@ -187,7 +188,7 @@ private:
     // Null unless tunnel_requested().
     const detail::request_stream_tunnel_accept* accept_tunnel_;
     const detail::request_stream_websocket_accept* accept_websocket_;
-    mutable ::ruvia::operation_scope operation_scope_;
+    mutable ::ruvia::capability_scope operation_scope_;
     bool routed_{false};
 };
 

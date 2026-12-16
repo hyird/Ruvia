@@ -38,7 +38,7 @@
 #include "response_file.h"
 #include "route_stream_dispatch.h"
 #include "ruvia/crypto.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_content_negotiation.h"

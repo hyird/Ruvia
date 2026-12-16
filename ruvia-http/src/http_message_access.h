@@ -344,10 +344,10 @@ inline void validate_response_header_storage_size(std::size_t name_size, std::si
     return http_text_overlaps({name.data(), name.size() + header_value.value().size()}, value);
 }
 
-struct http_field_block_access final {
+struct http_header_block_access final {
     // The caller has bounded the additions, either by a section budget or
     // against the block's storage limit. Grow both stores before publishing.
-    static void reserve_append(http_field_block& block, std::size_t count, std::size_t bytes) {
+    static void reserve_append(http_header_block& block, std::size_t count, std::size_t bytes) {
         const auto entries = block.size() + count;
         const auto total = block.storage_bytes() + bytes;
         if (entries > block.entries_.capacity() || total > block.storage_.capacity()) {
@@ -356,12 +356,12 @@ struct http_field_block_access final {
     }
 
     // Both stores are reserved and the slices do not borrow the destination.
-    static void append_reserved(http_field_block& block, std::string_view name, std::string_view value) {
+    static void append_reserved(http_header_block& block, std::string_view name, std::string_view value) {
         block.storage_.append(name).append(value);
         block.entries_.push_back({block.storage_.size() - value.size(), block.storage_.size()});
     }
 
-    static void append_lowercase_reserved(http_field_block& block, std::string_view name, std::string_view value) {
+    static void append_lowercase_reserved(http_header_block& block, std::string_view name, std::string_view value) {
         const auto start = block.storage_bytes();
         append_reserved(block, name, value);
         http_ascii_lowercase_in_place(block.storage_.data() + start, name.size());
@@ -369,7 +369,7 @@ struct http_field_block_access final {
 
     // The whole block is already normalized. Capture the old count because
     // source and destination may be the same block.
-    static void append_block(http_field_block& block, const http_field_block& source) {
+    static void append_block(http_header_block& block, const http_header_block& source) {
         const auto base = block.storage_bytes();
         const auto count = source.size();
         reserve_append(block, count, source.storage_bytes());
@@ -386,7 +386,7 @@ struct http_client_response_head_access final {
         return http_client_response_head(status, protocol_version);
     }
 
-    [[nodiscard]] static http_field_block& headers(http_client_response_head& head) noexcept {
+    [[nodiscard]] static http_header_block& headers(http_client_response_head& head) noexcept {
         return head.headers_;
     }
     static void content_length(http_client_response_head& head, std::optional<std::uint64_t> value) noexcept {

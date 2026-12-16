@@ -24,7 +24,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
@@ -32,7 +32,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 namespace http2_connect_tests {
 struct connect_observation final {
@@ -74,14 +74,14 @@ public:
 // the request body it was handed.
 ruvia::task<ruvia::http_response> answer_rejected_expectation(ruvia::context& context_value, ruvia::http_error_view error) {
     co_await hold_off(context_value.worker());
-    const auto body = co_await context_value.read_body_text();
+    const auto body = co_await context_value.read_body_text_view();
     std::string text;
     text.append("body=");
     text.append(std::to_string(body.size()));
     co_return context_value.text(std::move(text), {.status_ = error.status()});
 }
 [[maybe_unused]] const bool expectation_handler_registered = [] {
-    ruvia::app().on_error({.prefix_ = "/expect-rejected", .handler_ = &answer_rejected_expectation});
+    ruvia::app().on_error_at({.prefix_ = "/expect-rejected", .handler_ = &answer_rejected_expectation});
     return true;
 }();
 

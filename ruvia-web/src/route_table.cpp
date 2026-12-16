@@ -1,6 +1,7 @@
 #include "route_table.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@
 #include "fnv1a.h"
 #include "route_path_segment.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_connect_udp.h"
@@ -130,55 +131,67 @@ void detail::route_table::swap(route_table& other) noexcept {
 
 namespace {
 
-// RFC 3986 pchar minus pct-encoded: bytes a path segment may carry verbatim.
-[[nodiscard]] constexpr bool is_url_for_segment_byte(char value) noexcept {
+// RFC 3986 pchar minus pct-encoded; only a wildcard spans segments.
+[[nodiscard]] constexpr bool is_url_for_literal(char value, bool wildcard) noexcept {
     const auto byte = static_cast<unsigned char>(value);
-    return is_uri_unreserved_byte(byte) || value == '!' || value == '$' || value == '&' || value == '\'' || value == '(' || value == ')' || value == '*' || value == '+' || value == ',' || value == ';' || value == '=' || value == ':' || value == '@';
+    return is_uri_unreserved_byte(byte) || value == '!' || value == '$' || value == '&' || value == '\'' || value == '(' || value == ')' || value == '*' || value == '+' || value == ',' || value == ';' || value == '=' || value == ':' || value == '@' || (wildcard && value == '/');
 }
 
-[[nodiscard]] constexpr std::size_t url_for_encoded_size(std::string_view value, bool keep_slashes) noexcept {
-    std::size_t size = value.size();
-    for (const char byte : value) {
-        if (!is_url_for_segment_byte(byte) && !(keep_slashes && byte == '/')) {
-            size += 2U;
+struct url_value_size final {
+    std::size_t plain_prefix_;
+    std::size_t encoded_size_;
+};
+
+[[nodiscard]] url_value_size measure_url_for_value(std::string_view value, detail::route_segment_kind kind, bool at_root) {
+    const bool wildcard = kind == detail::route_segment_kind::wildcard;
+    if (!wildcard && value.empty()) {
+        throw std::invalid_argument("url_for route parameter value must not be empty");
+    }
+
+    // RFC 3986 5.2.4 resolvers remove dot segments, and WHATWG URL parsers
+    // treat "%2E" spellings the same way. Only retained slashes delimit them.
+    const auto check_segment = [wildcard](std::string_view segment) {
+        if (segment == "." || segment == "..") {
+            throw std::invalid_argument(wildcard ? "url_for '*' value must not contain a '.' or '..' segment" : "url_for route parameter value must not be '.' or '..'");
         }
+    };
+    url_value_size size{.plain_prefix_ = value.size(), .encoded_size_ = value.size()};
+    std::size_t start = 0;
+    bool has_backslash = false;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char byte = value[i];
+        if (wildcard && byte == '/') {
+            check_segment(value.substr(start, i - start));
+            start = i + 1;
+            continue;
+        }
+        if (!is_url_for_literal(byte, wildcard)) {
+            has_backslash = has_backslash || byte == '\\';
+            size.plain_prefix_ = (std::min)(size.plain_prefix_, i);
+            size.encoded_size_ = saturating_add(size.encoded_size_, std::size_t{2});
+        }
+    }
+    check_segment(value.substr(start));
+    if (wildcard && (has_backslash || (at_root && value.starts_with('/')))) {
+        throw std::invalid_argument("url_for '*' value has a separator the route cannot capture");
     }
     return size;
 }
 
-void append_url_for_value(std::string& output, std::string_view value, bool keep_slashes) {
+void append_url_for_value(std::string& output, std::string_view value, std::size_t plain_size, bool wildcard) {
     while (!value.empty()) {
-        const auto escaped = std::ranges::find_if_not(value, [keep_slashes](char byte) noexcept {
-            return is_url_for_segment_byte(byte) || (keep_slashes && byte == '/');
-        });
-        const auto plain_size = static_cast<std::size_t>(escaped - value.begin());
         if (plain_size != 0) {
             output.append(value.data(), plain_size);
         }
-        if (escaped == value.end()) {
+        if (plain_size == value.size()) {
             return;
         }
-        append_percent_byte(output, static_cast<unsigned char>(*escaped));
+        append_percent_byte(output, static_cast<unsigned char>(value[plain_size]));
         value.remove_prefix(plain_size + 1);
-    }
-}
-
-// RFC 3986 5.2.4 resolvers remove "." and ".." segments, and WHATWG URL
-// parsers treat "%2E" spellings the same way, so encoding cannot keep them.
-[[nodiscard]] constexpr bool is_url_for_dot_segment(std::string_view segment) noexcept {
-    return segment == "." || segment == "..";
-}
-
-[[nodiscard]] bool has_url_for_dot_segment(std::string_view value) noexcept {
-    while (true) {
-        const auto slash = value.find('/');
-        if (is_url_for_dot_segment(value.substr(0, slash))) {
-            return true;
-        }
-        if (slash == std::string_view::npos) {
-            return false;
-        }
-        value.remove_prefix(slash + 1);
+        const auto escaped = std::ranges::find_if_not(value, [wildcard](char byte) noexcept {
+            return is_url_for_literal(byte, wildcard);
+        });
+        plain_size = static_cast<std::size_t>(escaped - value.begin());
     }
 }
 
@@ -189,85 +202,60 @@ std::string detail::route_table::url_for(std::string_view pattern, std::span<con
         throw std::invalid_argument("url_for pattern is not a registered route");
     }
 
-    // Validate every segment and value before allocating, and size the buffer
-    // from the actual parameter values so short URLs stay in SSO and rejected
-    // calls never touch a monotonic arena.
+    // Compilation bounds the number of substitutions and makes '*' final.
+    // Borrow literal runs up to each placeholder until validation completes.
+    struct substitution final {
+        std::string_view literal_;
+        std::size_t plain_prefix_;
+    };
+    std::array<substitution, max_route_params> substitutions{};
+    std::size_t wildcard_index = values.size();
     std::size_t next_value = 0;
     std::size_t estimated_size = 0;
+    auto literal = pattern;
     auto remaining = pattern;
     std::string_view segment;
     std::string_view rest;
-    while (detail::split_path_segment(remaining, segment, rest)) {
+    while (split_path_segment(remaining, segment, rest)) {
+        const bool at_root = remaining.size() == pattern.size();
         remaining = rest;
-        const auto kind = classify_route_segment(segment);
-        if (kind == route_segment_kind::wildcard && remaining.empty()) {
-            if (next_value >= values.size()) {
-                throw std::invalid_argument("url_for is missing a value for '*'");
-            }
-            const auto value = values[next_value++];
-            if (has_url_for_dot_segment(value)) {
-                throw std::invalid_argument("url_for '*' value must not contain a '.' or '..' segment");
-            }
-            if (value.find('\\') != std::string_view::npos || (estimated_size == 0 && value.starts_with('/'))) {
-                throw std::invalid_argument("url_for '*' value has a separator the route cannot capture");
-            }
-            if (!value.empty()) {
-                estimated_size += 1U + url_for_encoded_size(value, /*keep_slashes=*/true);
-            } else if (estimated_size == 0) {
-                estimated_size += 1U;
-            }
-            continue;
-        }
-        if (estimated_size == 0 && segment.empty()) {
+        if (at_root && segment.empty() && !remaining.empty()) {
             throw std::invalid_argument("url_for pattern must not start with an empty segment");
         }
-        estimated_size += 1U;
-        if (kind == route_segment_kind::param) {
-            if (next_value >= values.size()) {
-                throw std::invalid_argument("url_for is missing a route parameter value");
-            }
-            const auto value = values[next_value++];
-            if (value.empty()) {
-                throw std::invalid_argument("url_for route parameter value must not be empty");
-            }
-            if (is_url_for_dot_segment(value)) {
-                throw std::invalid_argument("url_for route parameter value must not be '.' or '..'");
-            }
-            estimated_size += url_for_encoded_size(value, /*keep_slashes=*/false);
-        } else {
-            estimated_size += segment.size();
+        const auto kind = classify_route_segment(segment);
+        if (kind == route_segment_kind::literal) {
+            continue;
         }
+        if (next_value == values.size()) {
+            throw std::invalid_argument(kind == route_segment_kind::wildcard ? "url_for is missing a value for '*'" : "url_for is missing a route parameter value");
+        }
+
+        const auto value = values[next_value];
+        const auto size = measure_url_for_value(value, kind, at_root);
+        auto prefix = literal.substr(0, literal.size() - remaining.size() - segment.size());
+        if (kind == route_segment_kind::wildcard) {
+            wildcard_index = next_value;
+            if (value.empty() && !at_root) {
+                prefix.remove_suffix(1);
+            }
+        }
+        substitutions[next_value++] = {.literal_ = prefix, .plain_prefix_ = size.plain_prefix_};
+        estimated_size = saturating_add(saturating_add(estimated_size, prefix.size()), size.encoded_size_);
+        literal = remaining;
     }
     if (next_value != values.size()) {
         throw std::invalid_argument("url_for received more values than the pattern has parameters");
     }
 
     std::string url;
-    if (estimated_size > 15U) {
-        url.reserve(estimated_size);
+    url.reserve(saturating_add(estimated_size, literal.size()));
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto& part = substitutions[i];
+        url.append(part.literal_);
+        append_url_for_value(url, values[i], part.plain_prefix_, i == wildcard_index);
     }
-
-    next_value = 0;
-    remaining = pattern;
-    while (detail::split_path_segment(remaining, segment, rest)) {
-        remaining = rest;
-        const auto kind = classify_route_segment(segment);
-        if (kind == route_segment_kind::wildcard && remaining.empty()) {
-            const auto value = values[next_value++];
-            if (!value.empty()) {
-                url.push_back('/');
-                append_url_for_value(url, value, /*keep_slashes=*/true);
-            } else if (url.empty()) {
-                url.push_back('/');
-            }
-            continue;
-        }
-        url.push_back('/');
-        if (kind == route_segment_kind::param) {
-            append_url_for_value(url, values[next_value++], /*keep_slashes=*/false);
-        } else {
-            url.append(segment.data(), segment.size());
-        }
+    if (!literal.empty()) {
+        url.append(literal);
     }
     return url;
 }
@@ -671,7 +659,7 @@ http_response make_allow_no_content_response(std::uint32_t method_mask, std::spa
 constexpr std::uint32_t document_root_method_mask = (1U << static_cast<unsigned>(http_known_method::get)) | (1U << static_cast<unsigned>(http_known_method::head)) | (1U << static_cast<unsigned>(http_known_method::options));
 
 // The request's document-root lease keeps the result alive through middleware.
-[[nodiscard]] const detail::static_root_entry* probe_document_root_resource(const static_root& root, const http_request& request) {
+[[nodiscard]] const detail::static_root_entry* probe_document_root_resource(const static_root_snapshot& root, const http_request& request) {
     // Only an origin-form path names a document-root resource: a CONNECT
     // authority or "OPTIONS *" reaches here unrouted as well and must not be
     // probed as a file name. resolve() has already rejected dot segments.

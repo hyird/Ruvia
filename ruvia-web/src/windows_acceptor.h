@@ -17,7 +17,7 @@
 #include "runtime_control.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
 #include "ruvia/worker_signal.h"
@@ -215,7 +215,7 @@ private:
     asio::io_context& io_;
     worker_failure_sink failure_sink_;
     worker_signal finalize_signal_;
-    task_scope tasks_;
+    task_group tasks_;
     std::vector<std::unique_ptr<worker_slot>> workers_;
     // Indexed by listener slot, the HTTP/3 ones by HTTP/3 slot; empty for a
     // listener whose addition was rolled back. A removed listener keeps its

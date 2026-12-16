@@ -1114,11 +1114,11 @@ RUVIA_MODEL(
     RUVIA_REQUIRED_FIELD(tier, account_tier),
     RUVIA_REQUIRED_FIELD(quota, std::int64_t, RUVIA_MIN(1, "quota must be positive")),
     RUVIA_OPTIONAL_FIELD(staff, bool, RUVIA_DEFAULT(false)),
-    RUVIA_OPTIONAL_FIELD(scopes, ruvia::array<ruvia::string>));
+    RUVIA_OPTIONAL_FIELD(scopes, ruvia::model_array<ruvia::model_string>));
 
 RUVIA_MODEL(
     jwt_reserved_claim_model,
-    RUVIA_REQUIRED_FIELD(sub, ruvia::string));
+    RUVIA_REQUIRED_FIELD(sub, ruvia::model_string));
 
 }  // namespace jwt_model_test
 

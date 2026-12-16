@@ -71,19 +71,10 @@ static_assert(static_cast<std::uint8_t>(db_cell_kind::timestamp) == 9U);
 static_assert(static_cast<std::uint8_t>(db_cell_kind::uuid) == 10U);
 static_assert(static_cast<std::uint8_t>(db_cell_kind::decimal) == 11U);
 
-struct raw_decimal_limbs final {
-    std::uint64_t hi_;
-    std::uint64_t lo_;
-};
-static_assert(std::is_trivially_copyable_v<decimal>);
-static_assert(std::is_standard_layout_v<decimal>);
-static_assert(sizeof(decimal) == 3U * sizeof(std::uint64_t));
-static_assert(alignof(decimal) == alignof(std::uint64_t));
+using raw_decimal_limbs = decimal_parse_access::limbs_type;
 
-[[nodiscard]] raw_decimal_limbs unpack_decimal_limbs(const decimal& value) noexcept {
-    raw_decimal_limbs limbs{};
-    std::memcpy(&limbs, &value, sizeof(limbs));
-    return limbs;
+[[nodiscard]] constexpr raw_decimal_limbs unpack_decimal_limbs(const decimal& value) noexcept {
+    return decimal_parse_access::limbs(value);
 }
 
 consteval raw_decimal_limbs compute_max_decimal_exclusive() noexcept {
@@ -2254,9 +2245,8 @@ task<void> db_query_cache_state::invalidate(
             } else
 #endif
             {
-                auto remaining = remaining_cache_options(options, deadline);
                 for (const auto& key : *keys) {
-                    co_await store_->remove(key, remaining);
+                    co_await store_->remove(key, remaining_cache_options(options, deadline));
                 }
             }
         } else {
@@ -2375,7 +2365,7 @@ std::shared_ptr<db_query_cache_store> make_redis_query_cache_store(const redis_e
 }
 #endif
 
-db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :
+db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :
     state_(&state_value),
     io_metrics_(io_metrics),
     options_(std::move(options)),

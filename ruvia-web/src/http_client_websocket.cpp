@@ -23,6 +23,7 @@
 #include "inline_storage.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/crypto.h"
 #include "ruvia/duplex_byte_transport.h"
@@ -34,19 +35,18 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_status.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_connection.h"
-#include "ruvia/websocket_session.h"
+#include "ruvia/websocket_protocol.h"
+#include "ruvia/websocket_runtime.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "transport_stream_end.h"
-#include "websocket_session.h"
+#include "websocket_runtime.h"
 
 namespace ruvia::detail {
 
@@ -59,7 +59,7 @@ http_client_websocket_handshake::http_client_websocket_handshake(websocket_clien
     (void)base64_encode(key_, nonce);
 }
 
-void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_field_block& headers, bool stream_ended, std::string_view error_message) {
+void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_header_block& headers, bool stream_ended, std::string_view error_message) {
     if (!status.is_successful() || stream_ended) {
         throw http_client_error(make_error_code(http_client_errc::handshake_rejected), error_message, status);
     }
@@ -72,7 +72,7 @@ void accept_extended_connect_websocket_response(http_client_websocket_handshake&
 }
 
 // Only adapts tunnel I/O. All WebSocket framing, lanes, control traffic,
-// interruption and close policy live in the websocket_session above it.
+// interruption and close policy live in the websocket_runtime above it.
 class http_client_websocket_transport final {
 public:
     // Every write_bytes() call leaves as its own tunnel chunk: copying the
@@ -140,7 +140,7 @@ public:
                     }
                 };
                 require_open();
-                auto lane = acquire_operation_lane(output.operation_active_, "HTTP client output operation is already active");
+                auto lane = acquire_lane(output.operation_active_, "HTTP client output operation is already active");
                 while (!bytes.empty()) {
                     require_open();
                     const auto chunk = bytes.substr(0, tunnel.config_.max_chunk_bytes_);
@@ -194,14 +194,14 @@ public:
     client_websocket_session(http_client_pool& pool, http_client_tunnel tunnel, http_client_websocket_handshake&& handshake, websocket_client_deflate_offer deflate, websocket_lifecycle_options lifecycle, std::size_t message_limit) :
         worker_(pool.worker()),
         retire_signal_(worker_),
-        connection_(http_client_websocket_transport(std::move(tunnel), last_active_ms_), worker_, websocket_session_options{
-                                                                                                      .protocol_ = {.message_limit_ = protocol_byte_limit::limited(message_limit), .compression_ = handshake.compression_, .role_ = websocket_connection_role::client, .deflater_ = deflate.deflater_},
+        connection_(http_client_websocket_transport(std::move(tunnel), last_active_ms_), worker_, websocket_runtime_options{
+                                                                                                      .protocol_ = {.message_limit_ = protocol_byte_limit::limited(message_limit), .compression_ = handshake.compression_, .role_ = websocket_protocol_role::client, .deflater_ = deflate.deflater_},
                                                                                                       .subprotocol_ = std::move(handshake.selected_subprotocol_),
                                                                                                       .lifecycle_ = lifecycle,
                                                                                                   }) {
         // Tunnel writes report progress per chunk, so a slow but moving
         // write is not mistaken for a stalled peer.
-        websocket_session_access::core(connection_.session()).bind_activity_clock(last_active_ms_);
+        websocket_runtime_access::core(connection_.session()).bind_activity_clock(last_active_ms_);
     }
     static void retire(void* target) noexcept {
         auto& self = *static_cast<client_websocket_session*>(target);
@@ -238,7 +238,7 @@ public:
 
 namespace ruvia {
 
-http_client_websocket_request::http_client_websocket_request(const http_client_ref& client, std::string_view path) :
+http_client_websocket_request::http_client_websocket_request(const http_executor& client, std::string_view path) :
     client_(client),
     path_(path),
     headers_(),
@@ -386,7 +386,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         co_return tl::unexpected(http_client_failure::from_error(error));
     }
 }
-http_client_websocket_request http_client_ref::websocket(std::string_view path) const {
+http_client_websocket_request http_executor::websocket(std::string_view path) const {
     registration_.require_active();
     return http_client_websocket_request(*this, path);
 }

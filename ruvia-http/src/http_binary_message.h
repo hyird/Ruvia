@@ -94,7 +94,7 @@ private:
 };
 
 struct binary_trailer_decoder final {
-    http_field_block fields_;
+    http_header_block fields_;
     http_field_section_budget budget_{http_trailer_section_budget()};
 
     // Charge even discarded fields (RFC 9110 §6.5.1). Only wire syntax and
@@ -112,8 +112,8 @@ struct binary_trailer_decoder final {
         }
         const bool discard = receiver == http_connection_role::server ? forbidden_request_trailer(name, *field) : forbidden_response_trailer(name, *field);
         if (!discard) {
-            http_field_block_access::reserve_append(fields_, 1, name.size() + value.size());
-            http_field_block_access::append_reserved(fields_, name, value);
+            http_header_block_access::reserve_append(fields_, 1, name.size() + value.size());
+            http_header_block_access::append_reserved(fields_, name, value);
         }
         return true;
     }
@@ -345,7 +345,7 @@ public:
         return event_;
     }
     const http_stream_request_head_event& head() const&& = delete;
-    [[nodiscard]] http_field_block extract_push_headers() const;
+    [[nodiscard]] http_header_block extract_push_headers() const;
     [[nodiscard]] http_stream_request_head_event take_event() && noexcept {
         return std::move(event_);
     }
@@ -457,9 +457,9 @@ public:
         if (fields_.empty()) {
             fields_.reserve(16, (std::max)(std::size_t{256}, name.size() + value.size()));
         } else {
-            http_field_block_access::reserve_append(fields_, 1, name.size() + value.size());
+            http_header_block_access::reserve_append(fields_, 1, name.size() + value.size());
         }
-        http_field_block_access::append_reserved(fields_, name, value);
+        http_header_block_access::append_reserved(fields_, name, value);
         return true;
     }
 
@@ -519,7 +519,7 @@ public:
     }
 
 private:
-    http_field_block fields_;
+    http_header_block fields_;
     http_content_length_state content_length_;
     std::optional<http_received_status> status_;
     http_protocol_version version_;

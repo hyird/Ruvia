@@ -260,13 +260,13 @@ TEST(Ruvia, server_closes_connections_gracefully) {
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).set_listeners({{
-                                                                                                                                  .address_ = "127.0.0.1",
-                                                                                                                                  .http_ = plain_endpoint.port(),
-                                                                                                                                  .https_ = tls_endpoint.port(),
-                                                                                                                                  .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                                              }})
-        .on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_server_config({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).set_listeners({{
+                                                                                                                                                 .address_ = "127.0.0.1",
+                                                                                                                                                 .http_ = plain_endpoint.port(),
+                                                                                                                                                 .https_ = tls_endpoint.port(),
+                                                                                                                                                 .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+                                                                                                                                             }})
+        .add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);

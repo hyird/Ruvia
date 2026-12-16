@@ -25,7 +25,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 #include "websocket_negotiation.h"
 
 namespace ruvia::detail {

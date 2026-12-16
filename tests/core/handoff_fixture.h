@@ -12,7 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
 #include "ruvia/wait_result.h"
@@ -25,7 +25,7 @@ struct handoff_worker final {
 
     asio::io_context io_;
     event_loop_attachment attachment_;
-    const event_loop loop_{attachment_.loop()};
+    const event_loop_ref loop_{attachment_.loop()};
 };
 
 struct destroyed_probe final {

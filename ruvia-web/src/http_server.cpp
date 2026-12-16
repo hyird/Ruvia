@@ -38,12 +38,12 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
 #include "ruvia/crypto.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "server_listener.h"
 #include "server_listener_backend.h"
 #include "server_options.h"
@@ -198,7 +198,7 @@ class http_server_state final : public std::enable_shared_from_this<http_server_
     };
 
 public:
-    http_server_state(event_loop loop, const server_config& config, std::size_t index, std::size_t count
+    http_server_state(event_loop_ref loop, const server_config& config, std::size_t index, std::size_t count
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         std::shared_ptr<http3_worker_directory> directory = {}
@@ -288,7 +288,7 @@ public:
 
 private:
     friend class http_server_group_state;
-    static event_loop require_loop(event_loop loop) {
+    static event_loop_ref require_loop(event_loop_ref loop) {
         if (!loop.valid()) {
             throw std::invalid_argument("HTTP server requires a valid event loop");
         }
@@ -501,7 +501,7 @@ private:
     void begin_close(std::shared_ptr<http_server_group_state> group) noexcept;
     task<void> cleanup(http_server_group_state& group);
 
-    event_loop loop_;
+    event_loop_ref loop_;
     worker_ref worker_;
     http_server_callbacks callbacks_;
     http_server_options options_;
@@ -510,7 +510,7 @@ private:
     stop_source stop_;
     stop_token token_{stop_.token()};
     http_server_worker_state phase_{http_server_worker_state::fresh};
-    task_scope tasks_;
+    task_group tasks_;
     worker_capabilities capabilities_;
 #if defined(RUVIA_ENABLE_HTTP3)
     std::shared_ptr<http3_worker_directory> directory_;
@@ -552,7 +552,7 @@ private:
 
 class http_server_group_state final : public server_listener_backend<http_server_group_state>, public std::enable_shared_from_this<http_server_group_state> {
 public:
-    http_server_group_state(std::span<const event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
+    http_server_group_state(std::span<const event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config) :
         callbacks_factory_(std::move(callbacks))
 #if defined(_WIN32)
         ,
@@ -1588,14 +1588,14 @@ http_server_callbacks_factory single_callbacks(http_server_callbacks callbacks) 
 }
 }  // namespace
 
-http_server::http_server(event_loop loop, http_server_callbacks callbacks, server_config config) :
-    state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop>(&loop, 1), single_callbacks(std::move(callbacks)), config)) {
+http_server::http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config) :
+    state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop_ref>(&loop, 1), single_callbacks(std::move(callbacks)), config)) {
     state_->bind_stop();
 }
 http_server::~http_server() {
     state_->close();
 }
-http_server& http_server::listen(listen_config config) & {
+http_server& http_server::append_listener(listen_config config) & {
     const auto state = state_;
     state->stage(std::ref(config), detail::listener_stage::append);
     return *this;
@@ -1629,11 +1629,11 @@ void http_server::adopt(const listener_endpoint& service, native_socket socket, 
 task<bool> http_server::close_connection(std::uint64_t id) & {
     return state_->close_connection(worker(), id);
 }
-http_server& http_server::trusted_proxies(trusted_proxy_config config) & {
+http_server& http_server::set_trusted_proxies(trusted_proxy_config config) & {
     state_->trusted_proxies(std::move(config));
     return *this;
 }
-http_server& http_server::trusted_proxies(std::nullptr_t) & {
+http_server& http_server::clear_trusted_proxies() & {
     state_->clear_trusted_proxies();
     return *this;
 }
@@ -1703,7 +1703,7 @@ http_server_stats listener_controls::stats() const {
     return backend_->stats();
 }
 
-http_server_group::http_server_group(argument_list<event_loop> loops, http_server_callbacks_factory callbacks, server_config config) :
+http_server_group::http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config) :
     http_server_group(std::make_shared<detail::http_server_group_state>(loops.span(), std::move(callbacks), config)) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
     listener_controls(detail::http_server_group_state::make_listener_backend(state)),
@@ -1713,7 +1713,7 @@ http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_s
 http_server_group::~http_server_group() {
     state_->close();
 }
-http_server_group& http_server_group::listen(listen_config config) & {
+http_server_group& http_server_group::append_listener(listen_config config) & {
     const auto state = state_;
     state->stage(std::ref(config), detail::listener_stage::append);
     return *this;
@@ -1733,11 +1733,11 @@ task<void> http_server_group::add_connection_service(worker_ref caller, listen_c
     auto input = state->own_listener_configs(std::ref(config));
     return state->add_connection_service(std::move(caller), std::move(input));
 }
-http_server_group& http_server_group::trusted_proxies(trusted_proxy_config config) & {
+http_server_group& http_server_group::set_trusted_proxies(trusted_proxy_config config) & {
     state_->trusted_proxies(std::move(config));
     return *this;
 }
-http_server_group& http_server_group::trusted_proxies(std::nullptr_t) & {
+http_server_group& http_server_group::clear_trusted_proxies() & {
     state_->clear_trusted_proxies();
     return *this;
 }

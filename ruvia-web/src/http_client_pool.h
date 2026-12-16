@@ -42,7 +42,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
@@ -309,7 +309,7 @@ public:
     [[nodiscard]] http_client_advertisement_queue& advertisements() noexcept {
         return advertisements_;
     }
-    [[nodiscard]] task_scope& tasks() noexcept {
+    [[nodiscard]] task_group& tasks() noexcept {
         return background_tasks_;
     }
     [[nodiscard]] stop_token pool_stop_token() const {
@@ -440,7 +440,7 @@ private:
     bool tls_ready_{};
     std::shared_ptr<http_client_cancellation_target> cancellation_target_;
     indexed_waiter_directory<http_client_cancel_entry*> cancellation_directory_{};
-    task_scope background_tasks_;
+    task_group background_tasks_;
     connection_slots<http_client_connection> connections_;
 #ifdef RUVIA_ENABLE_HTTP3
     std::vector<alternative_service> alternative_services_{};

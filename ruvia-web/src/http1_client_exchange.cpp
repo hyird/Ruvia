@@ -45,7 +45,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/worker_timer.h"
@@ -225,7 +225,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
         connection_.retain_idle_buffers();
         co_return;
     }
-    task_scope writers(pool_.worker());
+    task_group writers(pool_.worker());
     std::exception_ptr writer_failure;
     bool immediate_completed = false;
     // Until the final head, sending progress also restarts the read inactivity bound.
@@ -571,7 +571,7 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     auto& tunnel_state = *state_value.tunnel();
     auto& output = tunnel_state.output_;
     const auto max_response_bytes = pool_.config().max_response_bytes_;
-    task_scope writers(pool_.worker());
+    task_group writers(pool_.worker());
     worker_timer_registration lifetime_timer;
     client_tcp_tunnel tunnel(connection.transport_);
     std::exception_ptr writer_failure;

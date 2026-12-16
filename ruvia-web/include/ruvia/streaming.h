@@ -14,13 +14,13 @@
 #include <variant>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/middleware.h"
-#include "ruvia/operation_interrupt.h"
-#include "ruvia/operation_scope.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -84,7 +84,7 @@ private:
     read_type read_;
     bool read_active_{false};
     const worker_ref* worker_{nullptr};
-    ::ruvia::operation_scope operation_scope_;
+    ::ruvia::capability_scope operation_scope_;
 };
 
 // 提交成功后只有这两种正常结果：可生产正文，或整个响应已完成。
@@ -157,7 +157,7 @@ private:
     using aborted_type = bool (*)(void*) noexcept;
 
     // `interrupts` is the sink's; it routes stop requests to output operations.
-    response_stream_writer(const worker_ref& worker_value, void* target, operation_interrupt_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, committed_type committed, aborted_type aborted) noexcept :
+    response_stream_writer(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, commit_type commit, write_type write, end_type end, sleep_type sleep, bind_context_type bind_context, release_context_type release_context, committed_type committed, aborted_type aborted) noexcept :
         target_(target),
         interrupts_(&interrupts),
         commit_(commit),
@@ -194,7 +194,7 @@ private:
     void require_output() const;
 
     void* target_;
-    operation_interrupt_source* interrupts_;
+    operation_abort_source* interrupts_;
     commit_type commit_;
     write_type write_;
     end_type end_;
@@ -207,7 +207,7 @@ private:
     const worker_ref* worker_{nullptr};
     context* context_{nullptr};
     bool output_active_{false};
-    ::ruvia::operation_scope operation_scope_;
+    ::ruvia::capability_scope operation_scope_;
 
     friend class sse_writer;
 };
@@ -314,7 +314,7 @@ private:
     body_reader* body_reader_;
     state_type state_;
     bool read_active_{false};
-    ::ruvia::operation_scope operation_scope_;
+    ::ruvia::capability_scope operation_scope_;
     ::ruvia::capability_registration<&multipart_reader::expire_capability> registration_;
 
     [[nodiscard]] task<std::optional<multipart_stream_part>> read_task(operation_options operation);

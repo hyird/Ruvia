@@ -20,9 +20,9 @@
 #include "ruvia/db_entity_codec.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 
 namespace pipeline_test {
@@ -1286,7 +1286,7 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
     };
     const auto check_bytea_array = [](const db_rows& rows) {
         ASSERT_EQ(rows.size(), 1U);
-        using bytea_array = std::vector<std::optional<bytes>>;
+        using bytea_array = std::vector<std::optional<model_bytes>>;
         constexpr std::array<std::optional<std::string_view>, 4> expected{"\0\xab\xff"sv, std::nullopt, ""sv, "\\'"sv};
         const auto& row = rows.front();
         for (const std::string_view column : {"native_array", "text_fallback"}) {
@@ -1334,7 +1334,7 @@ TEST(Ruvia, db_postgresql_live_prepared_arrays_preserve_bounds_and_nulls) {
         check_bytea_array(co_await db.query(bytea_sql, bytea_input));
 
         const auto invalid_pair = co_await db.query("SELECT $1::text AS v", R"({"\\x0 a"})");
-        EXPECT_THROW((void)decode_db_field<std::vector<bytes>>(invalid_pair.front().at("v")), conversion_error);
+        EXPECT_THROW((void)decode_db_field<std::vector<model_bytes>>(invalid_pair.front().at("v")), conversion_error);
     });
 }
 
@@ -1585,7 +1585,7 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_and_bytea_preserve_values_and_
             }
             check_row(*row, 0);
             const auto owned_text = row->at(names[0]).as<std::string>();
-            const auto owned_bytes = row->at(names[3]).as<bytes>();
+            const auto owned_bytes = row->at(names[3]).as<model_bytes>();
             for (std::size_t index = 1; index < plain.size(); ++index) {
                 row = co_await stream.read();
                 if (!row) {
@@ -1778,7 +1778,7 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
             EXPECT_EQ(field.type(), expected ? db_value_type::string : db_value_type::null);
             EXPECT_EQ(field.is_null(), !expected);
             EXPECT_EQ(field.raw_text(), expected);
-            const auto raw = field.as<bytes>();
+            const auto raw = field.as<model_bytes>();
             ASSERT_EQ(raw.has_value(), expected.has_value());
             if (expected) {
                 EXPECT_TRUE(std::ranges::equal(raw->view(), as_bytes(*expected)));
@@ -1871,7 +1871,7 @@ TEST(Ruvia, db_postgresql_live_prepared_uuid_and_network_values_survive_reuse) {
         }
         check_row(*row, 1, known, canonical);
         const auto owned_id = row->at("Device ID").as<uuid>();
-        const auto owned_wire = row->at("wire").as<bytes>();
+        const auto owned_wire = row->at("wire").as<model_bytes>();
         const auto owned_address = row->at("Host Address").as<std::string>();
         row = co_await stream.read();
         if (!row) {
@@ -1982,7 +1982,7 @@ TEST(Ruvia, db_postgresql_live_prepared_intervals_keep_the_servers_display_style
             EXPECT_EQ(field.is_null(), !expected);
             EXPECT_EQ(field.raw_text(), expected);
             EXPECT_EQ(field.as<std::string>(), expected);
-            const auto raw = field.as<bytes>();
+            const auto raw = field.as<model_bytes>();
             ASSERT_EQ(raw.has_value(), expected.has_value());
             if (expected) {
                 EXPECT_TRUE(std::ranges::equal(raw->view(), as_bytes(*expected)));
@@ -2465,7 +2465,7 @@ TEST(Ruvia, db_postgresql_exhausted_stream_allows_concurrent_pipeline_reuse) {
         const auto row = co_await stream.read();
         EXPECT_TRUE(row && row->at("v").as<std::string_view>() == "stream");
         EXPECT_TRUE(!(co_await stream.read()));
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM first", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM second", outcomes[1]));
         statements.spawn(pipeline_test::execute(executor, "UPDATE records SET v = 'done'", outcomes[2]));
@@ -2491,7 +2491,7 @@ TEST(Ruvia, db_postgresql_concurrent_statements_are_pipelined_on_one_connection)
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         // A client that waited for each reply would time out instead.
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         statements.spawn(pipeline_test::execute(executor, "UPDATE c SET v = 1", outcomes[2]));
@@ -2518,7 +2518,7 @@ TEST(Ruvia, db_postgresql_failed_pipelined_statement_does_not_fail_the_others) {
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO jobs (key) VALUES ('a')", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -2547,7 +2547,7 @@ TEST(Ruvia, db_postgresql_deferred_constraint_failure_at_sync_stays_in_its_fligh
     std::array<pipeline_test::outcome, 5> outcomes;
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM records WHERE id = 1", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO records (v) VALUES ('duplicate')", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "INSERT INTO records (v) VALUES ('duplicate') RETURNING v", outcomes[2]));
@@ -2692,8 +2692,8 @@ TEST(Ruvia, db_postgresql_abandoned_pipelined_statement_does_not_affect_the_othe
                 const auto executor = connected.executor();
                 stop_source stop;
                 const auto abandoning = cancel ? executor.with_options({.stop_token_ = stop.token()}) : executor.with_options({.timeout_ = std::chrono::milliseconds(100)});
-                task_scope others(connected.worker());
-                task_scope abandoned(connected.worker());
+                task_group others(connected.worker());
+                task_group abandoned(connected.worker());
                 for (std::size_t index = 0; index < sql.size(); ++index) {
                     if (index == abandoned_index) {
                         abandoned.spawn(pipeline_test::query(abandoning, sql[index], outcomes[index]));
@@ -2733,7 +2733,7 @@ TEST(Ruvia, db_postgresql_connection_is_closed_when_every_pipelined_statement_is
         const auto executor = connected.executor();
         stop_source stop;
         const auto stoppable = executor.with_options({.stop_token_ = stop.token()});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(stoppable, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(stoppable, "SELECT v FROM b", outcomes[1]));
         stop.request_stop();
@@ -2757,7 +2757,7 @@ TEST(Ruvia, db_postgresql_waiting_transaction_is_not_starved_by_pipelined_statem
     std::array<pipeline_test::outcome, 5> outcomes;
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope work(connected.worker());
+        task_group work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         work.spawn(pipeline_test::begin_and_commit(executor, outcomes[4]));
         work.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -2787,7 +2787,7 @@ TEST(Ruvia, db_postgresql_statements_keep_their_order_against_later_transactions
     std::array<pipeline_test::outcome, 6> outcomes;
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope work(connected.worker());
+        task_group work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         work.spawn(pipeline_test::begin_and_commit(executor, outcomes[3]));
         work.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -2824,7 +2824,7 @@ TEST(Ruvia, db_postgresql_lost_connection_fails_every_pipelined_statement) {
         std::array<pipeline_test::outcome, 3> outcomes;
         test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            task_scope statements(connected.worker());
+            task_group statements(connected.worker());
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
             statements.spawn(pipeline_test::execute(executor, "UPDATE b SET v = 1", outcomes[1]));
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -2850,7 +2850,7 @@ TEST(Ruvia, db_postgresql_protocol_failure_fails_the_pipelined_statements_after_
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "COPY records FROM STDIN", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -2880,7 +2880,7 @@ TEST(Ruvia, db_postgresql_statements_beyond_pipeline_depth_are_sent_in_arrival_o
     std::vector<pipeline_test::outcome> outcomes(statement_count);
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         for (std::size_t index = 0; index < statement_count; ++index) {
             statements.spawn(pipeline_test::query(executor, sql[index], outcomes[index]));
         }
@@ -2912,7 +2912,7 @@ TEST(Ruvia, db_postgresql_statement_waiting_for_pipeline_room_times_out_like_an_
     std::vector<pipeline_test::outcome> outcomes(statement_count);
     test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         for (std::size_t index = 0; index < statement_count; ++index) {
             statements.spawn(pipeline_test::query(executor, sql[index], outcomes[index]));
         }
@@ -2948,7 +2948,7 @@ TEST(Ruvia, db_postgresql_stale_pipelined_statement_is_retried_behind_the_others
         // Unnamed on its first use, parsed as a named statement on its second.
         co_await pipeline_test::query_id(executor, cached_sql, 1, outcomes[0]);
         co_await pipeline_test::query_id(executor, cached_sql, 1, outcomes[1]);
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query_id(executor, cached_sql, 2, outcomes[2]));
         statements.spawn(pipeline_test::query_id(executor, cached_sql, 3, outcomes[3]));
         co_await statements.join();
@@ -2975,7 +2975,7 @@ TEST(Ruvia, db_postgresql_failed_parse_makes_later_binds_of_its_name_run_again) 
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         co_await pipeline_test::query_id(executor, cached_sql, 1, outcomes[0]);
         // The second use parses the named statement; the third binds it.
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query_id(executor, cached_sql, 2, outcomes[1]));
         statements.spawn(pipeline_test::query_id(executor, cached_sql, 3, outcomes[2]));
         co_await statements.join();
@@ -3000,7 +3000,7 @@ TEST(Ruvia, db_postgresql_close_ends_pipelined_statements_in_every_phase) {
     std::vector<pipeline_test::outcome> outcomes(statement_count);
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         for (auto& result : outcomes) {
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM t", result));
         }
@@ -3023,7 +3023,7 @@ TEST(Ruvia, db_postgresql_read_timeout_fails_every_pipelined_statement) {
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -3049,7 +3049,7 @@ TEST(Ruvia, db_postgresql_cancelled_waiting_transaction_lets_later_statements_jo
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         stop_source stop;
-        task_scope work(connected.worker());
+        task_group work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         work.spawn(pipeline_test::begin_and_commit(executor.with_options({.stop_token_ = stop.token()}), outcomes[3]));
         work.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -3075,7 +3075,7 @@ TEST(Ruvia, db_postgresql_cancelled_statement_waiting_behind_a_transaction_leave
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         stop_source stop;
-        task_scope work(connected.worker());
+        task_group work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         work.spawn(pipeline_test::begin_and_commit(executor, outcomes[3]));
         work.spawn(pipeline_test::query(executor.with_options({.stop_token_ = stop.token()}), "SELECT v FROM b", outcomes[1]));
@@ -3106,8 +3106,8 @@ TEST(Ruvia, db_postgresql_served_transaction_lets_a_later_statement_join_the_oth
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
-        task_scope transactions(connected.worker());
+        task_group statements(connected.worker());
+        task_group transactions(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         transactions.spawn(pipeline_test::begin_and_commit(executor, outcomes[3]));
@@ -3135,9 +3135,9 @@ TEST(Ruvia, db_postgresql_statement_is_not_sent_behind_an_abandoned_one) {
     test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
         const auto short_lived = executor.with_options({.timeout_ = std::chrono::milliseconds(100)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         {
-            task_scope abandoned(connected.worker());
+            task_group abandoned(connected.worker());
             abandoned.spawn(pipeline_test::query(short_lived, "SELECT v FROM a", outcomes[0]));
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
             co_await abandoned.join();
@@ -3189,7 +3189,7 @@ TEST(Ruvia, db_postgresql_connection_released_after_a_waiting_transaction_stops_
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         std::optional<db_stream_result> held(co_await executor.query_stream("SELECT v FROM held"));
         stop_source stop;
-        task_scope work(connected.worker());
+        task_group work(connected.worker());
         work.spawn(pipeline_test::begin_and_commit(executor.with_options({.stop_token_ = stop.token()}), outcomes[2]));
         work.spawn(pipeline_test::query(executor, "SELECT v FROM s", outcomes[0]));
         // All in one turn: the stop, the release and a later transaction.

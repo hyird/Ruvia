@@ -1,4 +1,4 @@
-#include "ruvia/event_loop.h"
+#include "ruvia/worker_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -59,8 +59,8 @@ std::size_t default_loop_count() noexcept {
 #pragma warning(push)
 #pragma warning(disable : 4324)
 #endif
-struct event_loop_pool::impl_type final {
-    explicit impl_type(event_loop_pool_options options);
+struct worker_pool::impl_type final {
+    explicit impl_type(worker_pool_options options);
     void bind_callbacks(const std::shared_ptr<impl_type>& self);
     void report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept;
     void request_stop() noexcept;
@@ -79,7 +79,7 @@ struct event_loop_pool::impl_type final {
 #pragma warning(pop)
 #endif
 
-event_loop_pool::impl_type::impl_type(event_loop_pool_options options) {
+worker_pool::impl_type::impl_type(worker_pool_options options) {
     const auto count = options.loop_count_ == 0 ? default_loop_count() : options.loop_count_;
     const detail::worker_queue_capacity capacity(options.queue_capacity_);
     const auto pool = resolve_blocking_pool(options.blocking_pool_);
@@ -93,7 +93,7 @@ event_loop_pool::impl_type::impl_type(event_loop_pool_options options) {
     }
 }
 
-void event_loop_pool::impl_type::bind_callbacks(const std::shared_ptr<impl_type>& self) {
+void worker_pool::impl_type::bind_callbacks(const std::shared_ptr<impl_type>& self) {
     const std::weak_ptr<impl_type> weak_owner = self;
     for (const auto& loop : loops_) {
         const std::weak_ptr<detail::event_loop_state> weak_loop = loop;
@@ -122,7 +122,7 @@ void event_loop_pool::impl_type::bind_callbacks(const std::shared_ptr<impl_type>
     }
 }
 
-void event_loop_pool::impl_type::report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept {
+void worker_pool::impl_type::report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept {
     if (!failure) {
         return;
     }
@@ -140,7 +140,7 @@ void event_loop_pool::impl_type::report_failure(detail::event_loop_state& loop, 
     request_stop();
 }
 
-void event_loop_pool::impl_type::request_stop() noexcept {
+void worker_pool::impl_type::request_stop() noexcept {
     if (all_loops_stopped_.load(std::memory_order_acquire)) {
         return;
     }
@@ -151,7 +151,7 @@ void event_loop_pool::impl_type::request_stop() noexcept {
     all_loops_stopped_.store(true, std::memory_order_release);
 }
 
-std::exception_ptr event_loop_pool::impl_type::join() noexcept {
+std::exception_ptr worker_pool::impl_type::join() noexcept {
     auto failure = group_.join_members(nullptr);
     for (const auto& loop : loops_) {
         loop->dispatcher_.wait_for_reservations();
@@ -164,19 +164,19 @@ std::exception_ptr event_loop_pool::impl_type::join() noexcept {
     return failure;
 }
 
-const char* event_loop_pool::impl_type::join_rejection() const noexcept {
+const char* worker_pool::impl_type::join_rejection() const noexcept {
     if (const auto* rejection = group_.join_rejection()) {
         return rejection;
     }
     return owned_blocking_pool_ ? detail::blocking_pool_access::join_rejection(*owned_blocking_pool_) : nullptr;
 }
 
-event_loop_pool::event_loop_pool(event_loop_pool_options options) :
+worker_pool::worker_pool(worker_pool_options options) :
     impl_(std::make_shared<impl_type>(options)) {
     impl_->bind_callbacks(impl_);
 }
 
-event_loop_pool::~event_loop_pool() {
+worker_pool::~worker_pool() {
     if (impl_->join_rejection() != nullptr) {
         std::terminate();
     }
@@ -193,15 +193,15 @@ event_loop_pool::~event_loop_pool() {
     }
 }
 
-void event_loop_pool::start() {
+void worker_pool::start() {
     impl_->group_.launch();
 }
 
-void event_loop_pool::request_stop() noexcept {
+void worker_pool::request_stop() noexcept {
     impl_->request_stop();
 }
 
-void event_loop_pool::join() {
+void worker_pool::join() {
     if (const auto* rejection = impl_->join_rejection()) {
         throw std::logic_error(rejection);
     }
@@ -215,31 +215,31 @@ void event_loop_pool::join() {
     }
 }
 
-std::size_t event_loop_pool::loop_count() const noexcept {
+std::size_t worker_pool::loop_count() const noexcept {
     return impl_->loops_.size();
 }
 
-event_loop event_loop_pool::loop(std::size_t index) const {
+event_loop_ref worker_pool::loop(std::size_t index) const {
     if (index >= impl_->loops_.size()) {
         throw std::out_of_range("event loop index is out of range");
     }
-    return event_loop(impl_->loops_[index]);
+    return event_loop_ref(impl_->loops_[index]);
 }
 
-event_loop event_loop_pool::next_loop() noexcept {
+event_loop_ref worker_pool::next_loop() noexcept {
     const auto index = impl_->next_index_.fetch_add(1, std::memory_order_relaxed);
-    return event_loop(impl_->loops_[index % impl_->loops_.size()]);
+    return event_loop_ref(impl_->loops_[index % impl_->loops_.size()]);
 }
 
-event_loop event_loop_pool::loop_for(std::uint64_t key) const noexcept {
-    return event_loop(impl_->loops_[key % impl_->loops_.size()]);
+event_loop_ref worker_pool::loop_for(std::uint64_t key) const noexcept {
+    return event_loop_ref(impl_->loops_[key % impl_->loops_.size()]);
 }
 
 std::uint64_t worker_selection_hash(std::string_view key) noexcept {
     return detail::fnv1a_accumulate(detail::fnv1a_offset_basis, key);
 }
 
-event_loop event_loop_pool::loop_for(std::string_view key) const noexcept {
+event_loop_ref worker_pool::loop_for(std::string_view key) const noexcept {
     return loop_for(worker_selection_hash(key));
 }
 
@@ -296,7 +296,7 @@ private:
         if (state) {
             // The context is entering Asio's service shutdown, so no new handler
             // may be queued here. Retire the worker before the context destroys
-            // its scheduler. The state may still be held by event_loop/Attachment;
+            // its scheduler. The state may still be held by event_loop_ref/Attachment;
             // those handles become terminal and no longer expose a dangling
             // io_context reference.
             state->shutdown_external_context();
@@ -751,17 +751,17 @@ void event_loop_stop_registration::reset() noexcept {
     }
 }
 
-event_loop::event_loop(std::shared_ptr<detail::event_loop_state> state_value) noexcept :
+event_loop_ref::event_loop_ref(std::shared_ptr<detail::event_loop_state> state_value) noexcept :
     state_(std::move(state_value)) {}
 
-bool event_loop::valid() const noexcept {
+bool event_loop_ref::valid() const noexcept {
     return worker().valid();
 }
 
 namespace detail {
 
 struct event_loop_access final {
-    static detail::event_loop_state& require_attached(const event_loop& loop) {
+    static detail::event_loop_state& require_attached(const event_loop_ref& loop) {
         if (!loop.state_) {
             throw std::logic_error("cannot access a default-constructed event loop");
         }
@@ -774,15 +774,15 @@ struct event_loop_access final {
 
 }  // namespace detail
 
-asio::io_context& asio_context(const event_loop& loop) {
+asio::io_context& asio_context(const event_loop_ref& loop) {
     return detail::event_loop_access::require_attached(loop).io_context_;
 }
 
-asio::io_context::executor_type asio_executor(const event_loop& loop) {
+asio::io_context::executor_type asio_executor(const event_loop_ref& loop) {
     return detail::event_loop_access::require_attached(loop).executor_;
 }
 
-const worker_ref& event_loop::worker() const& noexcept {
+const worker_ref& event_loop_ref::worker() const& noexcept {
     if (state_) {
         return state_->worker_;
     }
@@ -790,7 +790,7 @@ const worker_ref& event_loop::worker() const& noexcept {
     return empty_worker;
 }
 
-void event_loop::report_failure(std::exception_ptr failure) const noexcept {
+void event_loop_ref::report_failure(std::exception_ptr failure) const noexcept {
     if (!failure) {
         return;
     }
@@ -813,7 +813,7 @@ detail::root_task_retirement::~root_task_retirement() {
     }
 }
 
-bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()>()> prepare) const {
+bool event_loop_ref::defer_cleanup_task(move_only_function<move_only_function<void()>()> prepare) const {
     if (!state_ || !state_->try_begin_work(detail::loop_work::cleanup)) {
         return false;
     }
@@ -842,7 +842,7 @@ bool event_loop::defer_cleanup_task(move_only_function<move_only_function<void()
     return state_->worker_.defer_completion(std::move(control));
 }
 
-event_loop_stop_registration event_loop::register_stop_callback(move_only_function<task<void>()> callback_value) const {
+event_loop_stop_registration event_loop_ref::register_stop_callback(move_only_function<task<void>()> callback_value) const {
     if (!valid()) {
         throw std::logic_error("cannot register a stop callback on an invalid event loop");
     }
@@ -876,8 +876,8 @@ bool event_loop_attachment::valid() const noexcept {
     return state_ != nullptr && state_->worker_.valid();
 }
 
-event_loop event_loop_attachment::loop() const& noexcept {
-    return event_loop(state_);
+event_loop_ref event_loop_attachment::loop() const& noexcept {
+    return event_loop_ref(state_);
 }
 
 void event_loop_attachment::run() & {
@@ -900,7 +900,7 @@ void event_loop_attachment::request_stop() noexcept {
 event_loop_runner_guard::event_loop_runner_guard(const event_loop_attachment& attachment) :
     event_loop_runner_guard(attachment.state_) {}
 
-event_loop_runner_guard::event_loop_runner_guard(const event_loop& loop) :
+event_loop_runner_guard::event_loop_runner_guard(const event_loop_ref& loop) :
     event_loop_runner_guard(loop.state_) {}
 
 event_loop_runner_guard::event_loop_runner_guard(std::shared_ptr<detail::event_loop_state> state) :

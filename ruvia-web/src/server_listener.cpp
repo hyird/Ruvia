@@ -873,7 +873,7 @@ application& stage_application_listeners(application& app_value, detail::app_sta
 
 }  // namespace
 
-application& application::listen(listen_config config) & {
+application& application::append_listener(listen_config config) & {
     return stage_application_listeners(*this, *state_, std::ref(config), detail::listener_stage::append);
 }
 

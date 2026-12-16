@@ -45,7 +45,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> write(ruvia::context& c) {
-        const auto preference = co_await c.read_body_text();
+        const auto preference = co_await c.read_body_text_view();
         ruvia::session(c).set_raw_payload(preference);
         // The middleware commits before response publication; every non-empty
         // write also rotates the ID. Mutate before a stream's first write or
@@ -73,8 +73,8 @@ int main() {
         const example::environment env_value(&app.env());
         app.install(ruvia::use_redis(example::redis_config(env_value)))
             .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
-            .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .listen({.address_ = "127.0.0.1", .http_ = 8092})
+            .set_workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .append_listener({.address_ = "127.0.0.1", .http_ = 8092})
             .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';

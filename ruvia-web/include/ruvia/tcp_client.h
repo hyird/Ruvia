@@ -13,10 +13,10 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -24,7 +24,7 @@
 
 namespace ruvia {
 
-class event_loop;
+class event_loop_ref;
 namespace detail {
 class tcp_client_state;
 }
@@ -57,7 +57,7 @@ struct tcp_client_config final {
 // read/write operations and join running ones before retiring the transport.
 class tcp_client final {
 public:
-    tcp_client(event_loop loop, const tcp_client_config& config);
+    tcp_client(event_loop_ref loop, const tcp_client_config& config);
     ~tcp_client();
     tcp_client(const tcp_client&) = delete;
     tcp_client& operator=(const tcp_client&) = delete;

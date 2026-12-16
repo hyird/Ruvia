@@ -31,11 +31,11 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_runtime.h"
 
 namespace {
@@ -1906,7 +1906,7 @@ TEST(Ruvia, asio_task_lifecycle) {
         EXPECT_EQ(ok_val.value(), 17);
         EXPECT_EQ(std::move(ok_val).take_value(), 17);
     }
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
     bool void_completed = false;
@@ -1950,7 +1950,7 @@ TEST(Ruvia, asio_task_lifecycle) {
 }
 
 TEST(Ruvia, asio_task_abandoned_failure_reaches_join) {
-    ruvia::event_loop_pool abandoned_pool({.loop_count_ = 1});
+    ruvia::worker_pool abandoned_pool({.loop_count_ = 1});
     {
         auto unobserved = abandoned_pool.loop(0).submit(stop_token_asio_task_tests::fail()).take_value();
     }
@@ -1996,7 +1996,7 @@ TEST(Ruvia, async_start_uses_handler_executor_and_allocator) {
 }
 
 TEST(Ruvia, event_loop_submit_returns_rejected_task) {
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop = loops.loop(0);
     auto accepted = loop.submit(stop_token_asio_task_tests::answer());
     ASSERT_TRUE(accepted.accepted());

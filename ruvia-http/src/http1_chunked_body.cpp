@@ -164,7 +164,7 @@ enum class chunk_delimiter_status : std::uint8_t {
     return chunk_delimiter_status::consumed;
 }
 
-void clear_chunk_trailer_block(http_field_block& trailers) noexcept {
+void clear_chunk_trailer_block(http_header_block& trailers) noexcept {
     if (trailers.heap_bytes() > http_retained_string_bytes) {
         (void)std::exchange(trailers, {});
     } else {
@@ -172,7 +172,7 @@ void clear_chunk_trailer_block(http_field_block& trailers) noexcept {
     }
 }
 
-[[nodiscard]] std::optional<http1_chunk_decode_error> publish_chunk_trailer_block(std::string_view trailers, http1_trailer_obs_fold obs_fold, http1_trailer_message trailer_message, http_field_block& out) {
+[[nodiscard]] std::optional<http1_chunk_decode_error> publish_chunk_trailer_block(std::string_view trailers, http1_trailer_obs_fold obs_fold, http1_trailer_message trailer_message, http_header_block& out) {
     auto budget = http_trailer_section_budget();
     std::optional<std::string> unfolded;
     std::size_t cursor = 0;
@@ -208,8 +208,8 @@ void clear_chunk_trailer_block(http_field_block& trailers) noexcept {
                 return http1_chunk_decode_error::framing_limit_exceeded;
             }
             if (!discard) {
-                detail::http_field_block_access::reserve_append(out, 1, name.size() + value.size());
-                detail::http_field_block_access::append_lowercase_reserved(out, name, value);
+                detail::http_header_block_access::reserve_append(out, 1, name.size() + value.size());
+                detail::http_header_block_access::append_lowercase_reserved(out, name, value);
             }
         }
         return std::nullopt;
@@ -232,7 +232,7 @@ template <typename progress_type, typename state_variant_type>
     std::size_t& remaining,
     std::size_t& decoded_bytes,
     std::size_t& framing_overhead_bytes,
-    http_field_block& trailers) {
+    http_header_block& trailers) {
     if (const auto* error = std::get_if<http1_chunk_decode_error>(&state)) {
         return *error;
     }
@@ -357,7 +357,7 @@ template <typename progress_type, typename state_variant_type>
     std::size_t consumed_payload_bytes,
     state_variant_type& state,
     std::size_t& remaining,
-    http_field_block& trailers) noexcept {
+    http_header_block& trailers) noexcept {
     remaining -= consumed_payload_bytes;
     cursor += consumed_payload_bytes;
     if (remaining == 0) {
@@ -408,7 +408,7 @@ std::optional<http1_chunk_decode_error> http1_chunk_cursor::commit_payload(std::
     return commit_chunk_payload_bytes<progress>(available, cursor, consumed_payload_bytes, state_, remaining_, trailers_);
 }
 
-http_field_block http1_chunk_cursor::extract_trailers() & noexcept {
+http_header_block http1_chunk_cursor::extract_trailers() & noexcept {
     return std::exchange(trailers_, {});
 }
 
@@ -445,7 +445,7 @@ codec_state http1_chunked_body_decoder::state() const noexcept {
     return codec_state::failed;
 }
 
-http_field_block http1_chunked_body_decoder::extract_trailers() & noexcept {
+http_header_block http1_chunked_body_decoder::extract_trailers() & noexcept {
     return std::exchange(trailers_, {});
 }
 
@@ -471,7 +471,7 @@ http1_chunk_decode_result http1_chunked_body_decoder::decode(std::string_view av
     if (std::holds_alternative<decode_need_input>(pulled)) {
         return http1_chunk_decode_result(cursor, decode_need_input{});
     }
-    if (const auto* const* completed_trailers = std::get_if<const http_field_block*>(&pulled)) {
+    if (const auto* const* completed_trailers = std::get_if<const http_header_block*>(&pulled)) {
         return http1_chunk_decode_result(cursor, http1_chunk_decode_complete(**completed_trailers));
     }
     const auto payload = std::get<decode_output>(pulled).text();

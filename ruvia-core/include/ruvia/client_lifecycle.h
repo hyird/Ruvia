@@ -12,11 +12,11 @@
 #include <string_view>
 #include <utility>
 
-#include "ruvia/event_loop.h"
+#include "ruvia/capability_scope.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -50,7 +50,7 @@ concept client_lifecycle_owner = requires(owner_type& owner, operation_options o
 template <typename owner_type>
 class client_lifecycle final {
 public:
-    client_lifecycle(owner_type& owner_value RUVIA_LIFETIMEBOUND, const event_loop& loop RUVIA_LIFETIMEBOUND, client_phase initial = client_phase::fresh) :
+    client_lifecycle(owner_type& owner_value RUVIA_LIFETIMEBOUND, const event_loop_ref& loop RUVIA_LIFETIMEBOUND, client_phase initial = client_phase::fresh) :
         owner_(owner_value),
         loop_(loop),
         worker_(require_valid_worker(loop_)),
@@ -65,8 +65,8 @@ public:
             operations_.close();
         }
     }
-    client_lifecycle(owner_type&, event_loop&&, client_phase = client_phase::fresh) = delete;
-    client_lifecycle(owner_type&, const event_loop&&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, event_loop_ref&&, client_phase = client_phase::fresh) = delete;
+    client_lifecycle(owner_type&, const event_loop_ref&&, client_phase = client_phase::fresh) = delete;
 
     ~client_lifecycle() {
         if (phase_.load(std::memory_order_acquire) == lifecycle_state::fresh) {
@@ -85,7 +85,7 @@ public:
     client_lifecycle(client_lifecycle&&) = delete;
     client_lifecycle& operator=(client_lifecycle&&) = delete;
 
-    [[nodiscard]] static event_loop require_loop(event_loop loop) {
+    [[nodiscard]] static event_loop_ref require_loop(event_loop_ref loop) {
         if (!loop.worker().valid()) {
             throw std::invalid_argument(message(" requires a valid event loop"));
         }
@@ -107,7 +107,7 @@ public:
         }
     }
 
-    [[nodiscard]] ::ruvia::operation_scope& operation_scope() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] ::ruvia::capability_scope& capability_scope() & noexcept RUVIA_LIFETIMEBOUND {
         auto phase = phase_.load(std::memory_order_acquire);
         while (phase == lifecycle_state::fresh) {
             if (phase_.compare_exchange_weak(phase, lifecycle_state::fresh_scope_exposed, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -119,7 +119,7 @@ public:
         }
         return operations_;
     }
-    ::ruvia::operation_scope& operation_scope() && = delete;
+    ::ruvia::capability_scope& capability_scope() && = delete;
 
     [[nodiscard]] stop_token token() const& {
         return stop_.token();
@@ -216,7 +216,7 @@ private:
         bool active_;
     };
 
-    [[nodiscard]] static const worker_ref& require_valid_worker(const event_loop& loop) {
+    [[nodiscard]] static const worker_ref& require_valid_worker(const event_loop_ref& loop) {
         if (!loop.worker().valid()) {
             throw std::invalid_argument(message(" requires a valid event loop"));
         }
@@ -289,9 +289,9 @@ private:
 
     void finish_unpublished_close() noexcept {
         operations_.close();
+        stop_registration_.reset();
         phase_.store(lifecycle_state::closed, std::memory_order_release);
         phase_.notify_all();
-        stop_registration_.reset();
     }
 
     // This startup frame retains the client until completion.
@@ -462,7 +462,7 @@ private:
     }
 
     owner_type& owner_;
-    const event_loop& loop_;
+    const event_loop_ref& loop_;
     const worker_ref& worker_;
     stop_source stop_;
     worker_signal close_signal_;
@@ -474,7 +474,7 @@ private:
     bool connecting_{};
     // Destroy stop registration first to unlink callbacks before invalidating
     // cold operations in operations_.
-    ::ruvia::operation_scope operations_;
+    ::ruvia::capability_scope operations_;
     event_loop_stop_registration stop_registration_;
 };
 

@@ -95,7 +95,8 @@ zlib_encode_result zlib_deflate_stream::encode(std::string_view input, std::stri
         const bool probing = room == 0;
         const auto writable = probing ? uInt{1} : static_cast<uInt>((std::min)({scratch.size(), room, static_cast<std::size_t>((std::numeric_limits<uInt>::max)())}));
         const auto before_input = stream_.avail_in;
-        stream_.next_out = reinterpret_cast<Bytef*>(non_null_char_data(scratch));
+        char empty_output = 0;
+        stream_.next_out = reinterpret_cast<Bytef*>(non_null_char_data(scratch, empty_output));
         stream_.avail_out = writable;
         const int status = deflate(&stream_, operation);
         allocation_.rethrow_if_failed();

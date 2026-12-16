@@ -17,6 +17,7 @@
 #include "http_client_response_state.h"
 #include "inline_storage.h"
 #include "response_header_batch.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
@@ -30,9 +31,9 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_headers.h"
 #include "ruvia/http_status.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
@@ -243,7 +244,7 @@ namespace detail {
 template <>
 task<tl::expected<void, http_client_failure>> http_client_response_state::consume_body<void>(operation_options operation, http_client_response_output output) {
     auto& state_value = *this;
-    auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = acquire_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     const operation_steps steps(operation);
     auto change = forwarded_body_change::unchanged;
     bool forwarded_head = false;
@@ -322,7 +323,7 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
 
 task<tl::expected<void, http_client_failure>> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
     auto& state_value = require_response_body_state(state_);
-    auto& destination = detail::streaming_access::operation_scope(output);
+    auto& destination = detail::streaming_access::capability_scope(output);
     if (!state_value.body_operation_scope_.active() || !destination.active()) {
         throw std::logic_error("HTTP response pipe_to scope is closed");
     }
@@ -338,7 +339,7 @@ task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(requ
     return pipe_to_destination(output.context_, output.stream(), output.operation_scope_, std::move(operation));
 }
 
-task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation) {
+task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::capability_scope& destination, operation_options operation) {
     if (state_ == nullptr) {
         throw std::logic_error("response owner has moved");
     }

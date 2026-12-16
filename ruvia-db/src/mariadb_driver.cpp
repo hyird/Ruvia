@@ -35,7 +35,7 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 

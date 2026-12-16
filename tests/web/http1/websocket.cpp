@@ -24,10 +24,10 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_response.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "worker_task_fixture.h"
 
@@ -89,7 +89,7 @@ class http1_websocket_routes final {
             if (!message.has_value()) {
                 co_return;
             }
-            co_await websocket_value.send(std::move(*message));
+            co_await websocket_value.send_borrowed(std::move(*message));
         }
     }
 
@@ -111,7 +111,7 @@ class http1_websocket_routes final {
     }
 
     ruvia::task<void> write_with_pending_read(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
-        ruvia::task_scope writes(context_value.worker());
+        ruvia::task_group writes(context_value.worker());
         const auto send = [&]() -> ruvia::task<void> {
             co_await websocket_value.binary(std::string(stalled_payload_size, 'w'));
             for (std::size_t index = 1; index != fair_handoff_messages; ++index) {
@@ -160,7 +160,7 @@ class http1_websocket_routes final {
             if (!first.has_value()) {
                 throw std::runtime_error("missing first message");
             }
-            auto echo = websocket_value.send(std::move(*first));
+            auto echo = websocket_value.send_borrowed(std::move(*first));
             try {
                 auto overlap = websocket_value.read();
                 static_cast<void>(co_await std::move(overlap));
@@ -175,17 +175,17 @@ class http1_websocket_routes final {
             co_await std::move(echo);
             {
                 // A dropped, never-started send releases the read lane.
-                auto dropped = websocket_value.send(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "dropped"));
+                auto dropped = websocket_value.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "dropped"));
                 static_cast<void>(dropped);
             }
             std::optional<ruvia::websocket_message> second;
-            ruvia::task_scope reads(context_value.worker());
+            ruvia::task_group reads(context_value.worker());
             const auto receive = [&]() -> ruvia::task<void> {
                 second = co_await websocket_value.read();
             };
             reads.spawn(receive());
             try {
-                static_cast<void>(websocket_value.send(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "overlap")));
+                static_cast<void>(websocket_value.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "overlap")));
             } catch (const std::logic_error&) {
                 observed_value.send_during_read_rejected_ = true;
             }
@@ -193,7 +193,7 @@ class http1_websocket_routes final {
             if (!second.has_value()) {
                 throw std::runtime_error("missing second message");
             }
-            co_await websocket_value.send(std::move(*second));
+            co_await websocket_value.send_borrowed(std::move(*second));
             const auto end = co_await websocket_value.read();
             observed_value.send_echo_finished_ = !end.has_value();
         } catch (...) {
@@ -203,7 +203,7 @@ class http1_websocket_routes final {
 
     ruvia::task<void> close_exclusively(ruvia::upgraded_context& context_value, ruvia::websocket& websocket_value) {
         auto& observed_value = *context_value.worker_state<std::shared_ptr<websocket_eof_observation>>();
-        ruvia::task_scope closing(context_value.worker());
+        ruvia::task_group closing(context_value.worker());
         closing.spawn(websocket_value.close());
         unsigned rejected = 0;
         try {
@@ -245,7 +245,7 @@ class http1_websocket_routes final {
                 auto discarded = websocket_value.text("discarded");
                 static_cast<void>(discarded);
             }
-            ruvia::task_scope reads(context_value.worker());
+            ruvia::task_group reads(context_value.worker());
             const auto receive = [&]() -> ruvia::task<void> {
                 const auto first = co_await std::move(first_read);
                 observed_value.first_message_ = first.has_value() && first->text() == std::string_view("hi");
@@ -257,7 +257,7 @@ class http1_websocket_routes final {
             } catch (const std::logic_error&) {
                 observed_value.read_overlap_rejected_ = true;
             }
-            ruvia::task_scope writes(context_value.worker());
+            ruvia::task_group writes(context_value.worker());
             const auto send = [&]() -> ruvia::task<void> {
                 co_await std::move(first_write);
             };
@@ -805,7 +805,7 @@ TEST(Ruvia, http1_websocket_heartbeat_does_not_abort_an_unread_responsive_peer) 
     }
     EXPECT_TRUE(head.starts_with("HTTP/1.1 101 "));
     ruvia::http_io_buffer peer_input;
-    ruvia::websocket_connection peer(peer_input, {.role_ = ruvia::websocket_connection_role::client, .mask_key_generator_ = &http1_websocket_test::zero_mask});
+    ruvia::websocket_protocol peer(peer_input, {.role_ = ruvia::websocket_protocol_role::client, .mask_key_generator_ = &http1_websocket_test::zero_mask});
     const auto flush = [&] {
         const std::string bytes_value(peer.output_plan().frame_text());
         if (!bytes_value.empty()) {
@@ -1057,7 +1057,7 @@ TEST(Ruvia, http1_websocket_deflate_echoes_with_shared_and_takeover_codecs) {
         EXPECT_TRUE(head.find("permessage-deflate") != std::string::npos);
         EXPECT_TRUE((head.find("server_no_context_takeover") == std::string::npos) == takeover);
         ruvia::http_io_buffer peer_input;
-        ruvia::websocket_connection peer(peer_input, {.message_limit_ = ruvia::protocol_byte_limit::unlimited(), .compression_ = {.enabled_ = true, .server_no_context_takeover_ = !takeover, .client_no_context_takeover_ = !takeover}, .role_ = ruvia::websocket_connection_role::client, .mask_key_generator_ = &http1_websocket_test::zero_mask});
+        ruvia::websocket_protocol peer(peer_input, {.message_limit_ = ruvia::protocol_byte_limit::unlimited(), .compression_ = {.enabled_ = true, .server_no_context_takeover_ = !takeover, .client_no_context_takeover_ = !takeover}, .role_ = ruvia::websocket_protocol_role::client, .mask_key_generator_ = &http1_websocket_test::zero_mask});
         const auto flush = [&] {
             const std::string bytes_value(peer.output_plan().frame_text());
             asio::write(client, asio::buffer(bytes_value));
@@ -1282,7 +1282,7 @@ class http1_interim_routes final {
         auto second = context_value.inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
         link_value.assign("changed before starting the operation");
         if (context_value.request().protocol_version() == ruvia::http_protocol_version::http11) {
-            ruvia::task_scope output(context_value.worker());
+            ruvia::task_group output(context_value.worker());
             output.spawn(std::move(first));
             unsigned rejected = 0;
             for (unsigned attempt = 0; attempt < 2; ++attempt) {

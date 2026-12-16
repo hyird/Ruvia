@@ -43,7 +43,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
@@ -65,7 +65,7 @@ constexpr std::chrono::milliseconds http2_client_goaway_flush_time{1000};
 
 }  // namespace
 
-http2_client_session::http2_client_session(http_client_connection& handler, client_tcp_transport& transport, task_scope& tasks, const worker_ref& worker_value, std::optional<timeout_duration> ping_interval) :
+http2_client_session::http2_client_session(http_client_connection& handler, client_tcp_transport& transport, task_group& tasks, const worker_ref& worker_value, std::optional<timeout_duration> ping_interval) :
     handler_(handler),
     transport_(transport),
     tasks_(tasks),
@@ -256,7 +256,7 @@ void http2_client_session::submit_reset(http_stream_id stream_id, http2_error_co
     }
 }
 
-http_finish_status http2_client_session::submit_request_finish(http_stream_id stream_id, const http_field_block& trailers) {
+http_finish_status http2_client_session::submit_request_finish(http_stream_id stream_id, const http_header_block& trailers) {
     if (trailers.empty()) {
         return connection_->finish_request(stream_id);
     }
@@ -328,7 +328,7 @@ task<http2_client_data_status> http2_client_session::send_data(const http2_clien
     co_return http2_client_data_status::submitted;
 }
 
-task<http2_client_data_status> http2_client_session::finish_request(const http2_client_stream& stream, const http_field_block& trailers, const http_client_output_queue* output) {
+task<http2_client_data_status> http2_client_session::finish_request(const http2_client_stream& stream, const http_header_block& trailers, const http_client_output_queue* output) {
     const auto generation = generation_;
     const auto stream_id = stream.stream_id_;
     for (;;) {

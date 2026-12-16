@@ -21,7 +21,7 @@
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 namespace udp_tunnel_test {
 struct udp_tunnel_observation final {
@@ -164,7 +164,7 @@ class udp_tunnel_routes final {
                 static_cast<void>(discarded);
             }
             std::optional<ruvia::http_datagram> datagram;
-            ruvia::task_scope reads(c.worker());
+            ruvia::task_group reads(c.worker());
             const auto receive = [&]() -> ruvia::task<void> {
                 datagram = co_await std::move(first_read);
             };
@@ -175,7 +175,7 @@ class udp_tunnel_routes final {
             } catch (const std::logic_error&) {
                 observation.read_overlap_rejected_ = true;
             }
-            ruvia::task_scope writes(c.worker());
+            ruvia::task_group writes(c.worker());
             const auto send = [&]() -> ruvia::task<void> {
                 co_await std::move(first_write);
             };

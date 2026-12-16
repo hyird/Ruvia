@@ -11,7 +11,7 @@
 #include <asio/ssl/error.hpp>
 
 #include "ruvia/duplex_byte_transport.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 
@@ -61,7 +61,7 @@ public:
 [[nodiscard]] inline operation_options next_step_or_timeout(const operation_steps& steps, const char* operation_name) {
     auto step = steps.try_next();
     if (!step.has_value()) {
-        operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, operation_name);
+        operation_abort_guard::throw_cause(operation_abort_cause::timed_out, operation_name);
     }
     return *std::move(step);
 }

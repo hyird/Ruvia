@@ -43,14 +43,14 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_repository.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/worker_pool.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_orm.h"
 #endif
 #include "ruvia/router.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_MARIADB) && defined(RUVIA_ENABLE_REDIS)
@@ -960,7 +960,7 @@ TEST(Ruvia, db_query_result_cache_clear_rejects_another_clients_cold_fill) {
             auto exercise_clearer = [&](db_client&) -> task<void> {
                 read_outcome before;
                 const auto db = reader.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-                task_scope reads(reader.worker());
+                task_group reads(reader.worker());
                 reads.spawn(read_sql_into(db, "same", before));
                 co_await wait_until(reader.worker(), [&] {
                     return !peer.postgres_parses().empty();
@@ -996,7 +996,7 @@ TEST(Ruvia, db_query_result_cache_coalesces_concurrent_misses_of_one_key) {
     std::array<query_cache_test::read_outcome, 3> outcomes;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor& store) -> ruvia::task<void> {
         const auto executor = database.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        ruvia::task_scope readers(database.worker());
+        ruvia::task_group readers(database.worker());
         for (auto& outcome : outcomes) {
             readers.spawn(query_cache_test::read_sql_into(executor, "same", outcome));
         }
@@ -1030,7 +1030,7 @@ TEST(Ruvia, db_query_result_cache_waiter_takes_over_from_a_cancelled_leader) {
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor& store) -> ruvia::task<void> {
         const auto executor = database.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         ruvia::stop_source stop;
-        ruvia::task_scope readers(database.worker());
+        ruvia::task_group readers(database.worker());
         readers.spawn(query_cache_test::read_sql_into(executor.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop.token()}), "same", leader));
         readers.spawn(query_cache_test::read_sql_into(executor, "same", waiter));
         co_await query_cache_test::wait_until(database.worker(), [&] {
@@ -1063,7 +1063,7 @@ TEST(Ruvia, db_query_result_cache_waiter_is_bounded_by_its_own_timeout) {
     bool waiter_finished_first = false;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor&) -> ruvia::task<void> {
         const auto executor = database.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        ruvia::task_scope readers(database.worker());
+        ruvia::task_group readers(database.worker());
         readers.spawn(query_cache_test::read_sql_into(executor, "same", leader));
         readers.spawn(query_cache_test::read_sql_into(executor.with_options({.timeout_ = std::chrono::milliseconds(100)}), "same", waiter));
         co_await query_cache_test::wait_until(database.worker(), [&] {
@@ -1092,7 +1092,7 @@ TEST(Ruvia, db_query_result_cache_remove_detaches_inflight_fills) {
     query_cache_test::read_outcome after;
     auto scenario = [&](ruvia::db_client& database, ruvia::redis_executor& store) -> ruvia::task<void> {
         const auto executor = database.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        ruvia::task_scope readers(database.worker());
+        ruvia::task_group readers(database.worker());
         readers.spawn(query_cache_test::read_many_into(executor, before));
         co_await query_cache_test::wait_until(database.worker(), [&] {
             return database_peer.postgres_parses().size() == 1;
@@ -1145,7 +1145,12 @@ public:
 
     ruvia::task<void> remove(std::string_view key, ruvia::operation_options) override {
         ++remove_count_;
-        if (const auto it = entries_.find(key); it != entries_.end()) {
+        std::string owned_key(key);
+        if (before_next_remove_) {
+            auto before_remove = std::exchange(before_next_remove_, {});
+            co_await before_remove();
+        }
+        if (const auto it = entries_.find(owned_key); it != entries_.end()) {
             entries_.erase(it);
         }
         co_return;
@@ -1236,6 +1241,7 @@ public:
     }
 
     ruvia::move_only_function<ruvia::task<void>()> before_next_set_;
+    ruvia::move_only_function<ruvia::task<void>()> before_next_remove_;
     ruvia::move_only_function<ruvia::task<void>()> after_next_cas_;
     ruvia::move_only_function<void(const ruvia::operation_options&)> before_next_advance_;
     bool fail_next_generation_read_{false};
@@ -1280,7 +1286,7 @@ TEST(Ruvia, db_query_result_cache_waiters_respect_remote_invalidation) {
                     cas_pending = true;
                     (void)co_await sleep_for(reader.worker(), std::chrono::seconds(5), release_cas.token());
                 };
-                task_scope reads(reader.worker());
+                task_group reads(reader.worker());
                 reads.spawn(read_many_into(db, leader));
                 co_await wait_until(reader.worker(), [&] {
                     return !peer.postgres_parses().empty();
@@ -1765,7 +1771,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_cancelled_batch_invalidates_possibl
         };
         auto batch = db.pipeline();
         batch.execute("UPDATE records SET v = 'new'");
-        task_scope watcher(connected.worker());
+        task_group watcher(connected.worker());
         watcher.spawn(cancel_after_send());
         std::exception_ptr failure;
         try {
@@ -1854,7 +1860,7 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
         const auto sets_before_coalescing = store->set_count_;
         const auto gets_before = store->get_count_;
         std::array<query_cache_test::read_outcome, 3> outcomes;
-        ruvia::task_scope readers(connected.worker());
+        ruvia::task_group readers(connected.worker());
         for (auto& outcome : outcomes) {
             readers.spawn(query_cache_test::read_sql_into(executor, "coalesce-key", outcome));
         }
@@ -1878,6 +1884,21 @@ TEST(Ruvia, db_query_result_cache_supports_custom_query_cache_store) {
         EXPECT_EQ(store->set_count_, sets_before);
         EXPECT_EQ(co_await read_sql_cached(executor, "oversized"), "uncached-again");
         EXPECT_EQ(database_peer.postgres_parses().size(), std::size_t{4});
+
+        // remove() shares one deadline across every shape key instead of
+        // repeating the initial timeout on each custom-store remove() call.
+        const auto removes_before_timeout = store->remove_count_;
+        store->before_next_remove_ = [worker = connected.worker()]() -> ruvia::task<void> {
+            (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(40));
+        };
+        bool remove_timed_out = false;
+        try {
+            co_await connected.executor().with_options({.timeout_ = std::chrono::milliseconds(15)}).query_result_cache().remove(cache_id);
+        } catch (const ruvia::db_error& error) {
+            remove_timed_out = error.code() == ruvia::backend_error_code::timeout;
+        }
+        EXPECT_TRUE(remove_timed_out);
+        EXPECT_EQ(store->remove_count_, removes_before_timeout + 1U);
     });
 }
 
@@ -2133,7 +2154,7 @@ TEST(Ruvia, db_query_result_cache_invalidation_drains_pending_writes) {
             query_cache_test::read_outcome before;
             query_cache_test::read_outcome waiter;
             ruvia::stop_source stop_waiter;
-            ruvia::task_scope work(connected.worker());
+            ruvia::task_group work(connected.worker());
             work.spawn(query_cache_test::read_many_into(executor, before));
             if (clear) {
                 co_await query_cache_test::wait_until(connected.worker(), [&] {
@@ -2179,7 +2200,7 @@ TEST(Ruvia, db_query_result_cache_discarded_invalidation_leaves_existing_fill_in
     ruvia::test::drive_backend_client(attachment, database, [&](ruvia::db_client& connected) -> ruvia::task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         query_cache_test::read_outcome before;
-        ruvia::task_scope work(connected.worker());
+        ruvia::task_group work(connected.worker());
         work.spawn(query_cache_test::read_many_into(executor, before));
         co_await query_cache_test::wait_until(connected.worker(), [&] {
             return database_peer.postgres_parses().size() == 1;
@@ -2821,7 +2842,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     test::tcp_port_reservation reservation(http_io);
     const auto endpoint = reservation.endpoint();
     auto& host = app();
-    host.workers({.worker_count_ = 1})
+    host.set_workers({.worker_count_ = 1})
         .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .dispatch_ = listener_dispatch::connection}})
         .install(use_db(db_registration_config{.config_ = *sql_config, .query_cache_ = db_query_cache_registration{.redis_alias_ = std::string(redis_alias), .policy_ = {.duration_ = 10min, .key_prefix_ = table}}}))
         .install(use_redis(redis_registration_config{.alias_ = redis_alias, .config_ = {.host_ = "localhost", .port_ = redis_relay_port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
@@ -2829,9 +2850,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     auto run_job = [&](auto job, bool retiring_transaction) {
         std::binary_semaphore prepared(0);
         std::binary_semaphore serving(0);
-        host.on_start(nullptr).on_start([&] {
+        host.clear_start_hooks().add_start_hook([&] {
             prepared.release();
-        }).callbacks({.connection_ = [&](server_connection&) -> task<void> {
+        }).set_callbacks({.connection_ = [&](server_connection&) -> task<void> {
             serving.release();
             co_return;
         }});
@@ -2969,7 +2990,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     } catch (...) {
         restart_failure = std::current_exception();
     }
-    host.on_start(nullptr).callbacks({}).listen(nullptr).install(use_db(nullptr)).install(use_redis(nullptr));
+    host.clear_start_hooks().set_callbacks({}).clear_listeners().install(clear_db()).install(clear_redis());
     if (write_failure) {
         std::rethrow_exception(write_failure);
     }
@@ -3126,7 +3147,7 @@ TEST(Ruvia, db_query_result_cache_postgresql_raw_commit_inside_transaction_inval
 TEST(Ruvia, db_client_with_redis_cache_executor_retires_cleanly_on_off_worker_drop_and_guards_affinity) {
     using namespace ruvia;
     redis_store_peer mock_redis;
-    event_loop_pool loops({.loop_count_ = 1});
+    worker_pool loops({.loop_count_ = 1});
     loops.start();
     auto loop = loops.loop(0);
 
@@ -3294,7 +3315,7 @@ TEST(Ruvia, db_query_result_cache_remove_rejects_another_clients_cold_id_fill) {
             auto exercise_remover = [&](db_client&) -> task<void> {
                 read_outcome before;
                 const auto db = reader.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-                task_scope reads(reader.worker());
+                task_group reads(reader.worker());
                 reads.spawn(read_many_into(db, before));
                 co_await wait_until(reader.worker(), [&] {
                     return !peer.postgres_parses().empty();
@@ -3361,7 +3382,7 @@ TEST(Ruvia, db_query_result_cache_dependency_indexed_fills_and_binary_decimal_ro
             out.done_ = true;
         };
 
-        task_scope scope(connected.worker());
+        task_group scope(connected.worker());
         scope.spawn(read_many_into(db, records_leader));
         scope.spawn(read_many_into(db, records_follower));
         co_await wait_until(connected.worker(), [&] {
@@ -3470,7 +3491,7 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     borrowed_cfg.username_ = "test";
 #endif
 
-    event_loop_pool pool({.loop_count_ = 1});
+    worker_pool pool({.loop_count_ = 1});
     auto loop = pool.loop(0);
     db_client borrowed_client(loop, borrowed_cfg);
     pool.start();

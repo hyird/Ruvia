@@ -51,8 +51,8 @@ ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_e
 }
 
 [[maybe_unused]] const bool application_configured = [] {
-    ruvia::app().rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}});
-    ruvia::app().trusted_proxies({.cidrs_ = {"127.0.0.1/32"}});
+    ruvia::app().set_rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}});
+    ruvia::app().set_trusted_proxies({.cidrs_ = {"127.0.0.1/32"}});
     ruvia::app().on_error(&counted_error);
     return true;
 }();
@@ -74,7 +74,7 @@ class admission_routes final {
     }
 
     ruvia::task<ruvia::http_response> upload(ruvia::context& context_value) {
-        (void)co_await context_value.read_body_text();
+        (void)co_await context_value.read_body_text_view();
         co_return context_value.text("uploaded");
     }
 

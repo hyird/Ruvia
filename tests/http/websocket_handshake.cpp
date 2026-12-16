@@ -28,8 +28,8 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_connection.h"
 #include "ruvia/websocket_frame.h"
+#include "ruvia/websocket_protocol.h"
 
 namespace {
 
@@ -1045,10 +1045,10 @@ bool zero_mask(void*, websocket_mask_key& key) noexcept {
 
 struct client_endpoint final {
     explicit client_endpoint(websocket_compression compression) :
-        protocol_(input_, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask}) {}
+        protocol_(input_, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask}) {}
 
     http_io_buffer input_;
-    websocket_connection protocol_;
+    websocket_protocol protocol_;
 };
 
 // Takes every pending output byte of a sender.
@@ -1062,7 +1062,7 @@ template <typename sender_type>
 }
 
 struct server_endpoint final {
-    explicit server_endpoint(websocket_connection_options options) :
+    explicit server_endpoint(websocket_protocol_options options) :
         input_(),
         protocol_(input_, [&] {
             options.message_limit_ = protocol_byte_limit::unlimited();
@@ -1070,7 +1070,7 @@ struct server_endpoint final {
         }()) {}
 
     http_io_buffer input_;
-    websocket_connection protocol_;
+    websocket_protocol protocol_;
 };
 
 // A direction without context takeover produces the same wire bytes whether
@@ -1088,11 +1088,11 @@ struct mask_source final {
     }
 };
 
-websocket_connection client(http_io_buffer& input, mask_source& source_value, protocol_byte_limit limit = protocol_byte_limit::unlimited()) {
-    return websocket_connection(input, {.message_limit_ = limit, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source_value});
+websocket_protocol client(http_io_buffer& input, mask_source& source_value, protocol_byte_limit limit = protocol_byte_limit::unlimited()) {
+    return websocket_protocol(input, {.message_limit_ = limit, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source_value});
 }
 
-std::string drain(websocket_connection& connection) {
+std::string drain(websocket_protocol& connection) {
     const auto plan = connection.output_plan();
     std::string bytes_value(plan.frame_text());
     if (const auto borrowed = plan.borrowed_payload_text(); !borrowed.empty()) {
@@ -1116,7 +1116,7 @@ std::string window_probe_prefix(std::size_t size) {
     return prefix;
 }
 
-void expect_eight_bit_window_output(websocket_connection& sender, websocket_frame_masking masking) {
+void expect_eight_bit_window_output(websocket_protocol& sender, websocket_frame_masking masking) {
     // A wider-window deflater can encode the repeated block by referring
     // back 1024 bytes. A peer retaining just 256 bytes must still decode it.
     const auto prefix = window_probe_prefix(1024);
@@ -1182,7 +1182,7 @@ TEST(Ruvia, ws_public_checked_close_codes_preserve_wire_value_and_role_rules) {
         http_io_buffer client_input;
         auto sender = client(client_input, source);
         http_io_buffer server_input;
-        websocket_connection receiver(server_input);
+        websocket_protocol receiver(server_input);
         const auto code = websocket_close_code(input);
         EXPECT_TRUE(sender.submit_close(code, "checked") == websocket_close_submit_status::accepted);
         server_input.append(drain(sender));
@@ -1192,7 +1192,7 @@ TEST(Ruvia, ws_public_checked_close_codes_preserve_wire_value_and_role_rules) {
     }
 
     http_io_buffer server_input;
-    websocket_connection sender(server_input);
+    websocket_protocol sender(server_input);
     EXPECT_TRUE(sender.submit_close(websocket_close_code(1010), {}) == websocket_close_submit_status::invalid_code);
     EXPECT_TRUE(sender.submit_frame(websocket_opcode::text, "still-open") == websocket_frame_submit_status::accepted);
     EXPECT_TRUE(sender.submit_close(websocket_close_status::normal_closure, std::string_view("\xff", 1)) == websocket_close_submit_status::invalid_reason);
@@ -1214,7 +1214,7 @@ TEST(Ruvia, ws_server_acknowledges_client_extension_close_without_echoing_client
     mask_source masks;
     http_io_buffer client_input;
     auto client_side = client(client_input, masks);
-    websocket_connection server;
+    websocket_protocol server;
 
     // A client can report a required extension the server did not negotiate.
     ASSERT_EQ(client_side.submit_close(websocket_close_code(1010), "permessage-deflate"), websocket_close_submit_status::accepted);
@@ -1297,14 +1297,14 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_support_empty_and_fragmented_messages)
 TEST(Ruvia, ws_rfc7692_interleaved_senders_keep_separate_fragment_histories) {
     websocket_deflate_codecs shared;
     const websocket_compression compression{.enabled_ = true};
-    websocket_connection first({.compression_ = compression, .shared_deflate_ = &shared});
-    websocket_connection second({.compression_ = compression, .shared_deflate_ = &shared});
+    websocket_protocol first({.compression_ = compression, .shared_deflate_ = &shared});
+    websocket_protocol second({.compression_ = compression, .shared_deflate_ = &shared});
     const auto prefix = window_probe_prefix(1024);
     const auto other = std::string(prefix.rbegin(), prefix.rend());
     ASSERT_EQ(first.submit_frame(websocket_opcode::binary, prefix, {.final_ = false}), websocket_frame_submit_status::accepted);
     ASSERT_EQ(second.submit_frame(websocket_opcode::binary, other, {.final_ = false}), websocket_frame_submit_status::accepted);
 
-    const auto finish = [&](websocket_connection& sender, const std::string& part) {
+    const auto finish = [&](websocket_protocol& sender, const std::string& part) {
         ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, part), websocket_frame_submit_status::accepted);
         const auto wire = drain(sender);
         ASSERT_FALSE(wire.empty());
@@ -1528,7 +1528,7 @@ TEST(Ruvia, ws_public_compression_accepts_final_blocks_and_preserves_required_hi
     for (const bool no_takeover : {false, true}) {
         mask_source mask;
         http_io_buffer input;
-        websocket_connection receiver(input, {.compression_ = (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover}), .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
+        websocket_protocol receiver(input, {.compression_ = (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover}), .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
         // RFC 7692 section 7.2.3.4: BFINAL=1, padding, then an empty block.
         input.append(std::string_view("\xc1\x08\xf3\x48\xcd\xc9\xc9\x07\x00\x00", 10));
         const auto first = receiver.next_event();
@@ -1556,7 +1556,7 @@ TEST(Ruvia, ws_public_compression_rejects_incomplete_empty_block_headers) {
     for (const auto wire : {std::string_view("\xc1\x00", 2), std::string_view("\xc1\x02\x03\x00", 4)}) {
         mask_source mask;
         http_io_buffer input;
-        websocket_connection receiver(input, {.compression_ = (websocket_compression{.enabled_ = true}), .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
+        websocket_protocol receiver(input, {.compression_ = (websocket_compression{.enabled_ = true}), .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
         input.append(wire);
         const auto event = receiver.next_event();
         EXPECT_TRUE(event && event->protocol_error() && event->protocol_error()->close_code() == websocket_close_code(1002));
@@ -1566,7 +1566,7 @@ TEST(Ruvia, ws_public_compression_rejects_incomplete_empty_block_headers) {
 
 TEST(Ruvia, ws_public_server_protocol_controls_permessage_deflate_per_frame) {
     http_io_buffer input;
-    websocket_connection protocol(input, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = websocket_compression{.enabled_ = true}, .deflater_ = {.compression_level_ = 6}});
+    websocket_protocol protocol(input, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = websocket_compression{.enabled_ = true}, .deflater_ = {.compression_level_ = 6}});
     const std::string payload_value(200, 'x');
 
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::text, payload_value, {.compress_ = false}) == websocket_frame_submit_status::accepted);
@@ -1587,7 +1587,7 @@ TEST(Ruvia, ws_public_server_protocol_controls_permessage_deflate_per_frame) {
 
 TEST(Ruvia, ws_public_server_protocol_preserves_transport_end_semantics) {
     http_io_buffer input;
-    websocket_connection protocol(input);
+    websocket_protocol protocol(input);
     EXPECT_TRUE(protocol.submit_close(websocket_close_status::normal_closure, "done") == websocket_close_submit_status::accepted);
     EXPECT_TRUE(protocol.output_plan().disposition() == websocket_transport_disposition::keep_open);
     const auto output = protocol.output_plan().frame_text();
@@ -1602,7 +1602,7 @@ TEST(Ruvia, ws_public_server_protocol_preserves_transport_end_semantics) {
 
 TEST(Ruvia, ws_public_server_eof_discards_pending_output_before_transport_end) {
     http_io_buffer input;
-    websocket_connection protocol(input);
+    websocket_protocol protocol(input);
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::text, "unsent") == websocket_frame_submit_status::accepted);
     const auto output = protocol.output_plan().frame_text();
     EXPECT_TRUE(output.size() > 1);
@@ -1620,7 +1620,7 @@ TEST(Ruvia, ws_public_server_eof_discards_pending_output_before_transport_end) {
 
 TEST(Ruvia, ws_public_server_keeps_pending_pong_before_peer_close) {
     http_io_buffer input;
-    websocket_connection protocol(input);
+    websocket_protocol protocol(input);
     EXPECT_TRUE(protocol.submit_close(websocket_close_status::normal_closure, "done") == websocket_close_submit_status::accepted);
     auto output = protocol.output_plan().frame_text();
     EXPECT_TRUE(!output.empty());
@@ -1649,7 +1649,7 @@ TEST(Ruvia, ws_public_client_server_exchange_and_partial_output) {
     http_io_buffer sender_input;
     auto sender = client(sender_input, source);
     http_io_buffer receiver_input;
-    websocket_connection receiver(receiver_input);
+    websocket_protocol receiver(receiver_input);
     const std::string payload_value(65536, '\xff');
     for (unsigned round = 0; round < 3; ++round) {
         EXPECT_TRUE(sender.submit_frame(websocket_opcode::binary, payload_value) == websocket_frame_submit_status::accepted);
@@ -1687,7 +1687,7 @@ TEST(Ruvia, ws_public_client_fragmented_message_with_ping_and_close) {
     http_io_buffer input;
     auto connection = client(input, source);
     http_io_buffer server_input;
-    websocket_connection server(server_input);
+    websocket_protocol server(server_input);
     // A fragmented binary message with a control frame between fragments.
     const std::string wire(
         "\x02\x02"
@@ -1740,9 +1740,9 @@ TEST(Ruvia, ws_public_client_fragmented_message_with_ping_and_close) {
 TEST(Ruvia, ws_public_client_waits_for_server_eof_after_initiating_close) {
     mask_source source;
     http_io_buffer input;
-    websocket_connection connection(input, {.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source});
+    websocket_protocol connection(input, {.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source});
     http_io_buffer server_input;
-    websocket_connection server(server_input);
+    websocket_protocol server(server_input);
     EXPECT_TRUE(connection.submit_close(websocket_close_status::normal_closure, "done") == websocket_close_submit_status::accepted);
     const auto request_bytes = drain(connection);
     server_input.append(request_bytes);
@@ -1776,8 +1776,8 @@ TEST(Ruvia, ws_public_normal_close_echoes_code_and_utf8_reason_in_both_roles) {
     for (const bool client_initiates : {false, true}) {
         SCOPED_TRACE(client_initiates);
         mask_source masks;
-        websocket_connection client_side({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
-        websocket_connection server({.compression_ = compression});
+        websocket_protocol client_side({.compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol server({.compression_ = compression});
         auto& initiator = client_initiates ? client_side : server;
         auto& responder = client_initiates ? server : client_side;
         const auto code = client_initiates ? websocket_close_status::normal_closure : websocket_close_status::going_away;
@@ -1813,11 +1813,11 @@ TEST(Ruvia, ws_public_normal_close_answers_empty_payload_with_empty_payload) {
     // RFC 6455 §7.1.5: 1005 is an observation, not a wire status.
     constexpr std::string_view unmasked_close("\x88\x00", 2);
     constexpr std::string_view masked_close("\x88\x80\x01\x23\x45\x67", 6);
-    for (const auto role : {websocket_connection_role::server, websocket_connection_role::client}) {
+    for (const auto role : {websocket_protocol_role::server, websocket_protocol_role::client}) {
         SCOPED_TRACE(static_cast<int>(role));
-        const bool is_client = role == websocket_connection_role::client;
+        const bool is_client = role == websocket_protocol_role::client;
         mask_source masks;
-        websocket_connection connection({.compression_ = {.enabled_ = true}, .role_ = role, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol connection({.compression_ = {.enabled_ = true}, .role_ = role, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
         const auto incoming = is_client ? unmasked_close : masked_close;
         const auto split = incoming.size() - 1;
         ASSERT_EQ(connection.feed(incoming.substr(0, split)), websocket_feed_status::accepted);
@@ -1840,8 +1840,8 @@ TEST(Ruvia, ws_public_normal_close_preserves_partially_written_output_when_close
     for (const bool client_has_pending_output : {false, true}) {
         SCOPED_TRACE(client_has_pending_output);
         mask_source masks;
-        websocket_connection client_side({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
-        websocket_connection server({.compression_ = compression});
+        websocket_protocol client_side({.compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol server({.compression_ = compression});
         auto& pending = client_has_pending_output ? client_side : server;
         auto& flushed = client_has_pending_output ? server : client_side;
         const auto pending_code = client_has_pending_output ? websocket_close_status::normal_closure : websocket_close_status::going_away;
@@ -1896,8 +1896,8 @@ TEST(Ruvia, ws_local_close_suppresses_in_flight_fragmented_message_but_answers_p
     for (const bool client_initiates : {false, true}) {
         SCOPED_TRACE(client_initiates);
         mask_source masks;
-        websocket_connection client_side({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
-        websocket_connection server({.compression_ = compression});
+        websocket_protocol client_side({.compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol server({.compression_ = compression});
         auto& initiator = client_initiates ? client_side : server;
         auto& responder = client_initiates ? server : client_side;
 
@@ -1941,7 +1941,7 @@ TEST(Ruvia, ws_public_close_status_and_ping_precede_buffered_eof) {
     mask_source masks;
     http_io_buffer input;
     auto connection = client(input, masks);
-    websocket_connection server;
+    websocket_protocol server;
 
     ASSERT_EQ(connection.submit_close(websocket_close_status::normal_closure, "done"), websocket_close_submit_status::accepted);
     ASSERT_EQ(server.feed(drain(connection)), websocket_feed_status::accepted);
@@ -1978,7 +1978,7 @@ TEST(Ruvia, ws_public_fragmented_message_and_ping_precede_buffered_eof) {
     mask_source masks;
     http_io_buffer input;
     auto connection = client(input, masks);
-    websocket_connection server;
+    websocket_protocol server;
     ASSERT_EQ(server.submit_frame(websocket_opcode::text, "part ", {.final_ = false}), websocket_frame_submit_status::accepted);
     ASSERT_EQ(server.submit_frame(websocket_opcode::ping, "p"), websocket_frame_submit_status::accepted);
     ASSERT_EQ(server.submit_frame(websocket_opcode::text, "two"), websocket_frame_submit_status::accepted);
@@ -2006,7 +2006,7 @@ static_assert(!std::is_convertible_v<std::string_view, websocket_borrowed_payloa
 // is the final fragment of its message.
 TEST(Ruvia, ws_public_submit_frame_sends_fragments_and_whole_messages) {
     http_io_buffer input;
-    websocket_connection sender(input);
+    websocket_protocol sender(input);
     EXPECT_EQ(sender.submit_frame(websocket_opcode::text, "ab", {.final_ = false}), websocket_frame_submit_status::accepted);
     EXPECT_EQ(sender.submit_frame(websocket_opcode::binary, "x"), websocket_frame_submit_status::message_in_progress);
     // Control frames are never fragmented (section 5.5) and may interleave.
@@ -2056,8 +2056,8 @@ TEST(Ruvia, ws_utf8_scalar_spans_fragments_and_empty_frames_in_both_directions) 
     for (const bool masked : {false, true}) {
         SCOPED_TRACE(masked);
         mask_source masks;
-        websocket_connection client_side({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
-        websocket_connection server;
+        websocket_protocol client_side({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol server;
         auto& sender = masked ? client_side : server;
         auto& receiver = masked ? server : client_side;
         const auto transfer = [&](unsigned first_byte, std::size_t payload_size) {
@@ -2139,8 +2139,8 @@ TEST(Ruvia, ws_bidirectional_fragmented_utf8_survives_pings_and_clean_close) {
     for (const bool client_initiates : {false, true}) {
         SCOPED_TRACE(client_initiates);
         mask_source masks;
-        websocket_connection client_side({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
-        websocket_connection server;
+        websocket_protocol client_side({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol server;
         auto& initiator = client_initiates ? client_side : server;
         auto& responder = client_initiates ? server : client_side;
 
@@ -2232,11 +2232,11 @@ TEST(Ruvia, ws_public_client_rejects_masked_server_frame) {
 TEST(Ruvia, ws_public_client_requires_entropy_and_handles_transport_end) {
     EXPECT_TRUE(ruvia::test::throws_on([] {
         http_io_buffer input;
-        websocket_connection connection(input, {.role_ = websocket_connection_role::client});
+        websocket_protocol connection(input, {.role_ = websocket_protocol_role::client});
     }));
     EXPECT_TRUE(ruvia::test::throws_on([] {
         http_io_buffer input;
-        websocket_connection connection(input, {.role_ = static_cast<websocket_connection_role>(255)});
+        websocket_protocol connection(input, {.role_ = static_cast<websocket_protocol_role>(255)});
     }));
     mask_source source;
     http_io_buffer input;
@@ -2268,8 +2268,8 @@ TEST(Ruvia, ws_public_ping_and_unsolicited_pong_preserve_queued_messages_and_wir
     for (const bool client_initiates : {false, true}) {
         SCOPED_TRACE(client_initiates);
         mask_source masks;
-        websocket_connection client_side({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
-        websocket_connection server;
+        websocket_protocol client_side({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+        websocket_protocol server;
         auto& initiator = client_initiates ? client_side : server;
         auto& responder = client_initiates ? server : client_side;
         const auto initiator_header = client_initiates ? 6U : 2U;
@@ -2343,7 +2343,7 @@ TEST(Ruvia, ws_public_wire_bytes_count_whole_frames_and_close_roles_fix_terminat
     http_io_buffer client_input;
     auto client_side = client(client_input, source);
     http_io_buffer server_input;
-    websocket_connection server(server_input);
+    websocket_protocol server(server_input);
     EXPECT_TRUE(client_side.termination() == websocket_termination::none);
     EXPECT_TRUE(server.termination() == websocket_termination::none);
 
@@ -2400,7 +2400,7 @@ TEST(Ruvia, ws_public_wire_bytes_count_whole_frames_and_close_roles_fix_terminat
 TEST(Ruvia, ws_public_termination_reports_the_first_failure_cause) {
     // An unmasked client frame fails as 1002 and is not counted as received.
     http_io_buffer unmasked_input;
-    websocket_connection unmasked(unmasked_input);
+    websocket_protocol unmasked(unmasked_input);
     unmasked_input.append(std::string_view("\x81\x01x", 3));
     const auto unmasked_error = unmasked.next_event();
     EXPECT_TRUE(unmasked_error && unmasked_error->protocol_error());
@@ -2436,7 +2436,7 @@ TEST(Ruvia, ws_public_termination_reports_the_first_failure_cause) {
 
     for (const auto cause : {websocket_termination::none, websocket_termination::aborted, websocket_termination::timeout, websocket_termination::io_error}) {
         http_io_buffer input;
-        websocket_connection connection(input);
+        websocket_protocol connection(input);
         EXPECT_TRUE(connection.abort(cause) == websocket_abort_disposition::abort_transport);
         connection.notify_transport_eof();
         EXPECT_TRUE(connection.termination() == (cause == websocket_termination::none ? websocket_termination::aborted : cause));
@@ -2445,14 +2445,14 @@ TEST(Ruvia, ws_public_termination_reports_the_first_failure_cause) {
 
 TEST(Ruvia, ws_deflated_payload_must_be_utf8_only_for_text) {
     const websocket_compression compression{.enabled_ = true};
-    websocket_connection sender({.compression_ = compression});
+    websocket_protocol sender({.compression_ = compression});
     const std::string payload(128, '\xff');
     ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
     auto wire = drain(sender);
     ASSERT_FALSE(wire.empty());
     ASSERT_EQ(static_cast<unsigned char>(wire.front()), 0xC2U);
 
-    websocket_connection binary({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask});
+    websocket_protocol binary({.compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
     ASSERT_EQ(binary.feed(wire), websocket_feed_status::accepted);
     const auto event = binary.next_event();
     ASSERT_TRUE(event && event->message());
@@ -2461,7 +2461,7 @@ TEST(Ruvia, ws_deflated_payload_must_be_utf8_only_for_text) {
 
     // Use the same deflate stream with a text frame's opcode.
     wire.front() = static_cast<char>(0xC1U);
-    websocket_connection text({.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask});
+    websocket_protocol text({.compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
     ASSERT_EQ(text.feed(wire), websocket_feed_status::accepted);
     const auto failure = text.next_event();
     ASSERT_TRUE(failure && failure->protocol_error());
@@ -2473,9 +2473,9 @@ TEST(Ruvia, ws_public_wire_bytes_count_deflated_payloads) {
     mask_source source;
     const websocket_compression compression{.enabled_ = true};
     http_io_buffer server_input;
-    websocket_connection server(server_input, {.compression_ = compression});
+    websocket_protocol server(server_input, {.compression_ = compression});
     http_io_buffer client_input;
-    websocket_connection client_side(client_input, {.compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source});
+    websocket_protocol client_side(client_input, {.compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source});
     const std::string payload_value(4096, 'x');
     EXPECT_TRUE(server.submit_frame(websocket_opcode::text, payload_value) == websocket_frame_submit_status::accepted);
     const auto wire = drain(server);
@@ -2491,21 +2491,21 @@ TEST(Ruvia, ws_default_message_limit_rejects_oversized_declared_frame_before_pay
     // A masked binary frame declaring 16 MiB + 1 bytes requires no payload to
     // establish that it cannot fit the finite default message policy.
     const std::string header_value("\x82\xff\x00\x00\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00", 14);
-    websocket_connection connection;
+    websocket_protocol connection;
     EXPECT_TRUE(connection.feed(header_value) == websocket_feed_status::accepted);
     const auto event = connection.next_event();
     EXPECT_TRUE(event && event->protocol_error());
     EXPECT_EQ(event->protocol_error()->close_code(), websocket_close_code(1009));
     http_io_buffer input;
     input.append(header_value);
-    websocket_connection protocol(input);
+    websocket_protocol protocol(input);
     const auto borrowed_event = protocol.next_event();
     EXPECT_TRUE(borrowed_event && borrowed_event->protocol_error());
     EXPECT_EQ(borrowed_event->protocol_error()->close_code(), websocket_close_code(1009));
 }
 
 TEST(Ruvia, ws_owned_input_bound_excludes_parsed_prefix) {
-    websocket_connection connection({.max_buffered_input_bytes_ = 32});
+    websocket_protocol connection({.max_buffered_input_bytes_ = 32});
     const std::string ping("\x89\x81\x00\x00\x00\x00p", 7);
     std::string binary("\x82\x94\x00\x00\x00\x00", 6);
     binary.append(20, 'b');
@@ -2537,7 +2537,7 @@ TEST(Ruvia, ws_owned_input_accepts_message_payload_during_compaction) {
                 10);
         }
         mask_source mask;
-        websocket_connection connection({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask, .max_buffered_input_bytes_ = wire.size()});
+        websocket_protocol connection({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask, .max_buffered_input_bytes_ = wire.size()});
         EXPECT_TRUE(connection.feed(wire) == websocket_feed_status::accepted);
         const auto wrapper = connection.next_event();
         EXPECT_TRUE(wrapper && wrapper->message());
@@ -2581,7 +2581,7 @@ TEST(Ruvia, ws_input_accepts_borrowed_message_payload_during_compaction) {
         }
         mask_source mask;
         http_io_buffer input;
-        websocket_connection connection(input, {.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
+        websocket_protocol connection(input, {.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
         input.append(wire);
         const auto wrapper = connection.next_event();
         EXPECT_TRUE(wrapper && wrapper->message());
@@ -2617,7 +2617,7 @@ TEST(Ruvia, ws_public_masking_round_trips_over_odd_lengths_and_offsets) {
     http_io_buffer sender_input;
     auto sender = client(sender_input, mask, protocol_byte_limit::unlimited());
     http_io_buffer receiver_input;
-    websocket_connection receiver(receiver_input, {.message_limit_ = protocol_byte_limit::unlimited()});
+    websocket_protocol receiver(receiver_input, {.message_limit_ = protocol_byte_limit::unlimited()});
     for (const std::size_t length : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{5}, std::size_t{7}, std::size_t{8}, std::size_t{9}, std::size_t{15}, std::size_t{16}, std::size_t{17}, std::size_t{31}, std::size_t{33}, std::size_t{125}, std::size_t{126}, std::size_t{127}, std::size_t{1021}, std::size_t{65535}, std::size_t{65537}}) {
         std::string payload_value(length, '\0');
         for (std::size_t i = 0; i < length; ++i) {
@@ -2666,7 +2666,7 @@ TEST(Ruvia, ws_submission_copies_a_slice_of_partially_sent_output) {
     const auto payload = window_probe_prefix(512);
     // A short acknowledgement forces growth; a long one permits compaction.
     for (const auto acknowledged : {16U, 384U}) {
-        websocket_connection sender;
+        websocket_protocol sender;
         ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
         ASSERT_EQ(sender.consume_output(acknowledged), websocket_output_consume_status::pending);
         const auto queued = sender.output_plan().frame_text();
@@ -2683,7 +2683,7 @@ TEST(Ruvia, ws_submission_copies_a_slice_of_partially_sent_output) {
 
 TEST(Ruvia, ws_server_borrowed_frame_follows_pending_output_until_drained) {
     http_io_buffer input;
-    websocket_connection protocol(input, {.message_limit_ = protocol_byte_limit::unlimited()});
+    websocket_protocol protocol(input, {.message_limit_ = protocol_byte_limit::unlimited()});
     const std::string payload_value(300, 'b');
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_value)) == websocket_frame_submit_status::accepted);
     auto plan = protocol.output_plan();
@@ -2732,7 +2732,7 @@ TEST(Ruvia, ws_server_borrowed_frame_follows_pending_output_until_drained) {
 
 TEST(Ruvia, ws_server_borrowed_frame_owns_compressed_output) {
     http_io_buffer input;
-    websocket_connection protocol(input, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = websocket_compression{.enabled_ = true}});
+    websocket_protocol protocol(input, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = websocket_compression{.enabled_ = true}});
     const std::string payload_value(4096, 'x');
     EXPECT_TRUE(protocol.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_value)) == websocket_frame_submit_status::accepted);
     const auto plan = protocol.output_plan();
@@ -2793,13 +2793,13 @@ TEST(Ruvia, ws_public_receiver_accepts_non_minimal_payload_length_forms) {
     const std::string control_sixteen_bit("\x89\xfe\x00\x02\x00\x00\x00\x00hi", 10);
     for (const auto& wire : {sixteen_bit, sixty_four_bit}) {
         http_io_buffer input;
-        websocket_connection server(input);
+        websocket_protocol server(input);
         input.append(wire);
         const auto event = server.next_event();
         EXPECT_TRUE(event && event->message() && event->message()->text() == "hello");
     }
     http_io_buffer input;
-    websocket_connection server(input);
+    websocket_protocol server(input);
     input.append(control_sixteen_bit);
     const auto event = server.next_event();
     EXPECT_TRUE(event && event->ping() && event->ping()->text() == "hi");
@@ -2808,7 +2808,7 @@ TEST(Ruvia, ws_public_receiver_accepts_non_minimal_payload_length_forms) {
 TEST(Ruvia, ws_public_feed_reports_backpressure_when_initial_buffer_exceeds_limit) {
     http_io_buffer input;
     input.append("123456789");
-    websocket_connection connection(input, {.max_buffered_input_bytes_ = 8});
+    websocket_protocol connection(input, {.max_buffered_input_bytes_ = 8});
     EXPECT_TRUE(connection.feed("x") == websocket_feed_status::backpressured);
     EXPECT_EQ(input.size(), std::size_t{9});
 }
@@ -2816,7 +2816,7 @@ TEST(Ruvia, ws_public_feed_reports_backpressure_when_initial_buffer_exceeds_limi
 TEST(Ruvia, ws_receive_ceiling_is_early_directional_and_only_tightens) {
     for (const std::size_t receive_limit : {std::size_t{256}, std::size_t{2048}}) {
         const auto effective = (std::min)(receive_limit, std::size_t{1024});
-        websocket_connection receiver({.message_limit_ = protocol_byte_limit::limited(1024), .receive_message_limit_ = protocol_byte_limit::limited(receive_limit)});
+        websocket_protocol receiver({.message_limit_ = protocol_byte_limit::limited(1024), .receive_message_limit_ = protocol_byte_limit::limited(receive_limit)});
         EXPECT_EQ(receiver.submit_frame(websocket_opcode::binary, std::string(1024, 'r'), {.compress_ = false}), websocket_frame_submit_status::accepted);
         (void)drain(receiver);
         EXPECT_EQ(receiver.submit_frame(websocket_opcode::binary, std::string(1025, 'r'), {.compress_ = false}), websocket_frame_submit_status::message_too_large);
@@ -2834,7 +2834,7 @@ TEST(Ruvia, ws_receive_ceiling_is_early_directional_and_only_tightens) {
     const std::string first("\x02\x83\0\0\0\0abc", 9);
     const std::string last("\x80\x82\0\0\0\0de", 8);
     for (const bool split : {false, true}) {
-        websocket_connection receiver({.receive_message_limit_ = protocol_byte_limit::limited(4)});
+        websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(4)});
         ASSERT_EQ(receiver.feed(first), websocket_feed_status::accepted);
         if (split) {
             EXPECT_FALSE(receiver.next_event());
@@ -2850,7 +2850,7 @@ TEST(Ruvia, ws_rejects_stray_continuations_and_interleaved_data_after_an_empty_f
     constexpr std::string_view unexpected_continuation("\x80\x80\0\0\0\0", 6);
     constexpr std::string_view interrupted_message("\x01\x80\0\0\0\0\x82\x80\0\0\0\0", 12);
     for (const auto wire : {unexpected_continuation, interrupted_message}) {
-        websocket_connection receiver;
+        websocket_protocol receiver;
         ASSERT_EQ(receiver.feed(wire), websocket_feed_status::accepted);
         const auto failure = receiver.next_event();
         ASSERT_TRUE(failure && failure->protocol_error());
@@ -2860,14 +2860,14 @@ TEST(Ruvia, ws_rejects_stray_continuations_and_interleaved_data_after_an_empty_f
 
 TEST(Ruvia, ws_fragmented_deflate_enforces_uncompressed_message_limit) {
     {
-        websocket_connection sender({.message_limit_ = protocol_byte_limit::limited(1000), .compression_ = websocket_compression{.enabled_ = true}});
+        websocket_protocol sender({.message_limit_ = protocol_byte_limit::limited(1000), .compression_ = websocket_compression{.enabled_ = true}});
         const std::string first_chunk(600, 'a');
         const std::string second_chunk(500, 'a');
         EXPECT_EQ(sender.submit_frame(websocket_opcode::binary, first_chunk, {.final_ = false, .compress_ = true}), websocket_frame_submit_status::accepted);
         EXPECT_EQ(sender.submit_frame(websocket_opcode::binary, second_chunk, {.final_ = true, .compress_ = true}), websocket_frame_submit_status::message_too_large);
     }
     {
-        websocket_connection sender({.message_limit_ = protocol_byte_limit::limited(64), .compression_ = websocket_compression{.enabled_ = true}});
+        websocket_protocol sender({.message_limit_ = protocol_byte_limit::limited(64), .compression_ = websocket_compression{.enabled_ = true}});
         std::string incompressible(64, '\0');
         std::uint64_t rng = 0x517cc1b727220a95ULL;
         for (char& ch : incompressible) {
@@ -2900,7 +2900,7 @@ struct receive_budget final {
 
 TEST(Ruvia, ws_buffered_fragments_fit_the_input_budget_and_can_feed_the_next_message) {
     mask_source masks;
-    websocket_connection sender({.role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
+    websocket_protocol sender({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &masks});
     const auto content = window_probe_prefix(2048);
     ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, content), websocket_frame_submit_status::accepted);
     const auto nested = drain(sender);
@@ -2914,7 +2914,7 @@ TEST(Ruvia, ws_buffered_fragments_fit_the_input_budget_and_can_feed_the_next_mes
     // The entire message is already in the input allocation. No extra receive
     // capacity is available, even transiently, for a second copy.
     receive_budget budget{.limit_ = 0};
-    websocket_connection receiver({.max_buffered_input_bytes_ = wire.size(), .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+    websocket_protocol receiver({.max_buffered_input_bytes_ = wire.size(), .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
     ASSERT_EQ(receiver.feed(wire), websocket_feed_status::accepted);
     const auto wrapper = receiver.next_event();
     ASSERT_TRUE(wrapper && wrapper->message());
@@ -2933,7 +2933,7 @@ TEST(Ruvia, ws_fragment_prefix_survives_a_partial_continuation_or_control_event)
     const std::string prefix(18000, 'a');
     const std::string suffix(300, 'b');
     for (const bool ping : {false, true}) {
-        websocket_connection sender;
+        websocket_protocol sender;
         ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, prefix, {.final_ = false}), websocket_frame_submit_status::accepted);
         if (ping) {
             ASSERT_EQ(sender.submit_frame(websocket_opcode::ping, "tick"), websocket_frame_submit_status::accepted);
@@ -2944,7 +2944,7 @@ TEST(Ruvia, ws_fragment_prefix_survives_a_partial_continuation_or_control_event)
         const auto split = wire.size() - 100;
         http_io_buffer input;
         receive_budget budget{.limit_ = 128 * 1024};
-        websocket_connection receiver(input, {.role_ = websocket_connection_role::client, .mask_key_generator_ = &zero_mask, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+        websocket_protocol receiver(input, {.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
         input.append(bytes.substr(0, split));
         const auto event = receiver.next_event();
         if (ping) {
@@ -2969,11 +2969,11 @@ TEST(Ruvia, ws_fragment_prefix_survives_a_partial_continuation_or_control_event)
 }
 
 TEST(Ruvia, ws_peer_close_discards_unfinished_message_in_both_roles) {
-    for (const auto receive_role : {websocket_connection_role::server, websocket_connection_role::client}) {
-        const bool receive_as_client = receive_role == websocket_connection_role::client;
+    for (const auto receive_role : {websocket_protocol_role::server, websocket_protocol_role::client}) {
+        const bool receive_as_client = receive_role == websocket_protocol_role::client;
         receive_budget budget{.limit_ = 128 * 1024};
-        websocket_connection receiver({.role_ = receive_role, .mask_key_generator_ = &zero_mask, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
-        websocket_connection sender({.role_ = receive_as_client ? websocket_connection_role::server : websocket_connection_role::client, .mask_key_generator_ = &zero_mask});
+        websocket_protocol receiver({.role_ = receive_role, .mask_key_generator_ = &zero_mask, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+        websocket_protocol sender({.role_ = receive_as_client ? websocket_protocol_role::server : websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
         const std::string fragment(32 * 1024, 'f');
         ASSERT_EQ(sender.submit_frame(websocket_opcode::text, fragment, {.final_ = false}), websocket_frame_submit_status::accepted);
         ASSERT_EQ(receiver.feed(drain(sender)), websocket_feed_status::accepted);
@@ -3009,7 +3009,7 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_reassembly_and_reports_pending_inpu
     auto sender = client(sender_input, mask);
     receive_budget budget{.limit_ = 100000};
     http_io_buffer input;
-    websocket_connection receiver(input, {.receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+    websocket_protocol receiver(input, {.receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
     const std::string fragment(30000, 'f');
     EXPECT_FALSE(receiver.message_pending());
 
@@ -3057,10 +3057,10 @@ TEST(Ruvia, ws_receive_storage_budget_bounds_inflated_messages) {
         const websocket_compression compression{.enabled_ = true, .client_no_context_takeover_ = shared};
         mask_source mask;
         http_io_buffer sender_input;
-        websocket_connection sender(sender_input, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = compression, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
+        websocket_protocol sender(sender_input, {.message_limit_ = protocol_byte_limit::unlimited(), .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
         receive_budget budget{.limit_ = 64 * 1024};
         http_io_buffer input;
-        websocket_connection receiver(input, {.compression_ = compression, .shared_deflate_ = shared ? &codecs : nullptr, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
+        websocket_protocol receiver(input, {.compression_ = compression, .shared_deflate_ = shared ? &codecs : nullptr, .receive_storage_ = {.resize_ = &receive_budget::resize, .context_ = &budget}});
 
         const std::string small(20000, 'z');
         EXPECT_EQ(sender.submit_frame(websocket_opcode::text, small), websocket_frame_submit_status::accepted);
@@ -3118,8 +3118,8 @@ TEST(Ruvia, websocket_client_handshake_rejects_extra_upgrade_lines_and_tiny_fram
     http_io_buffer server_in;
     http_io_buffer client_in;
     mask_source mask;
-    websocket_connection server(server_in, {.compression_ = takeover});
-    websocket_connection client(client_in, {.compression_ = takeover, .role_ = websocket_connection_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
+    websocket_protocol server(server_in, {.compression_ = takeover});
+    websocket_protocol client(client_in, {.compression_ = takeover, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &mask});
 
     const std::string pattern =
         "context-takeover-dictionary-seed-9876543210-context-takeover-dictionary-seed-9876543210-"
@@ -3170,7 +3170,7 @@ TEST(Ruvia, websocket_deflate_accepts_bfinal_blocks_and_settles_receive_storage_
     // with the trailing 0x00 0x00 0xFF 0xFF stripped.
     {
         http_io_buffer server_in;
-        websocket_connection server(server_in, {.compression_ = {.enabled_ = true}});
+        websocket_protocol server(server_in, {.compression_ = {.enabled_ = true}});
         // Masked client RSV1+FIN text frames: "\x01" -> "" and "\xF2\x48\xCD\xC9\xC9\x07\x04" -> "Hello" (zero mask key).
         const std::string empty_bfinal_frame("\xC1\x81\x00\x00\x00\x00\x01", 7);
         const std::string hello_bfinal_frame("\xC1\x87\x00\x00\x00\x00\xF2\x48\xCD\xC9\xC9\x07\x04", 13);
@@ -3197,10 +3197,10 @@ TEST(Ruvia, websocket_deflate_accepts_bfinal_blocks_and_settles_receive_storage_
             .context_ = &live_budget_bytes,
         };
         http_io_buffer server_in;
-        websocket_connection server(server_in, {
-                                                   .message_limit_ = protocol_byte_limit::limited(128),
-                                                   .receive_storage_ = budget,
-                                               });
+        websocket_protocol server(server_in, {
+                                                 .message_limit_ = protocol_byte_limit::limited(128),
+                                                 .receive_storage_ = budget,
+                                             });
         auto append_masked_fragment = [](std::string& wire, std::uint8_t first_byte, std::string_view payload) {
             wire.push_back(static_cast<char>(first_byte));
             wire.push_back(static_cast<char>(0x80U | static_cast<std::uint8_t>(payload.size())));

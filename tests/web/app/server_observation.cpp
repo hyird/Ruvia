@@ -28,7 +28,7 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/worker_pool.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
@@ -309,9 +309,9 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
 #endif
 
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2})
+    app.set_workers({.worker_count_ = 2})
         .set_listeners({listener})
-        .on_start([] {
+        .add_start_hook([] {
         started().release();
     });
     ruvia::http_server_callbacks observers{
@@ -330,13 +330,13 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
         records().add(field);
     };
 #endif
-    app.callbacks(std::move(observers));
+    app.set_callbacks(std::move(observers));
 
     std::set<std::uint64_t> connection_ids;
     {
         ruvia::test::app_run runner(app);
         ASSERT_TRUE(started().try_acquire_for(10s));
-        EXPECT_THROW(app.callbacks({}), std::logic_error);
+        EXPECT_THROW(app.set_callbacks({}), std::logic_error);
 
         for (const char* groups : {static_cast<const char*>(nullptr), "brainpoolP256r1tls13:X25519"}) {
             const auto exchange = https_connection_id(io, https_endpoint, groups);
@@ -386,7 +386,7 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
     EXPECT_EQ(connection_ids.count(0), 0U);
 
     const auto observed = records().counts();
-    app.callbacks({});
+    app.set_callbacks({});
     {
         ruvia::test::app_run runner(app);
         ASSERT_TRUE(started().try_acquire_for(10s));
@@ -602,7 +602,7 @@ void build_metrics_router(std::unique_ptr<ruvia::router>& target, const ruvia::w
     target->freeze();
 }
 
-ruvia::task<void> start_access_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::mutex& mutex, std::vector<captured_access>& logs, std::uint16_t port) {
+ruvia::task<void> start_access_server(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::mutex& mutex, std::vector<captured_access>& logs, std::uint16_t port) {
     server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
                                                             .request_stream_ = [&](ruvia::request_stream& stream) {
         return standalone_router->dispatch(stream);
@@ -625,11 +625,11 @@ ruvia::task<void> start_access_server(ruvia::event_loop loop, std::unique_ptr<ru
         }
     },
                                                         });
-    server->listen({.address_ = "127.0.0.1", .http_ = port});
+    server->append_listener({.address_ = "127.0.0.1", .http_ = port});
     co_await server->start();
 }
 
-ruvia::task<void> start_metrics_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::mutex& mutex, std::size_t& entry_count, std::size_t& search_count, std::size_t& db_count, std::size_t& missing_count, std::uint16_t port) {
+ruvia::task<void> start_metrics_server(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::mutex& mutex, std::size_t& entry_count, std::size_t& search_count, std::size_t& db_count, std::size_t& missing_count, std::uint16_t port) {
     server = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{
                                                             .request_stream_ = [&](ruvia::request_stream& stream) {
         return standalone_router->dispatch(stream);
@@ -642,7 +642,7 @@ ruvia::task<void> start_metrics_server(ruvia::event_loop loop, std::unique_ptr<r
         missing_count = record.outbound_io("missing").count_;
     },
                                                         });
-    server->listen({.address_ = "127.0.0.1", .http_ = port});
+    server->append_listener({.address_ = "127.0.0.1", .http_ = port});
     co_await server->start();
 }
 
@@ -665,7 +665,7 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_attributes) {
     std::mutex mutex;
     std::vector<captured_access> logs;
 
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     pool.start();
     const auto loop = pool.loop(0);
 
@@ -730,7 +730,7 @@ static_assert(!can_call_rvalue_route_pattern<ruvia::access_log_record>);
 static_assert(!can_call_rvalue_attributes<ruvia::access_log_record>);
 
 TEST(Ruvia, access_log_records_generalized_outbound_io_metrics_by_category) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     pool.start();
     auto loop = pool.loop(0);
 

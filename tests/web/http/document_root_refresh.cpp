@@ -24,14 +24,14 @@
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/router.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
 // A multi-worker application serves a document root that changes while it
 // runs. This executable owns that application, so the root cannot leak into
@@ -156,12 +156,12 @@ template <typename fn_type>
         fs::create_directory_symlink(document_root_dir(), configured_root());
 #endif
 
-        ruvia::document_root_config config;
+        ruvia::static_root_publisher_config config;
         config.root_ = configured_root();
         config.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
         config.refresh_interval_ = refresh_interval;
         ruvia::app().use_worker_state<root_worker_state>().use<root_request_observation>();
-        ruvia::app().document_root(std::move(config));
+        ruvia::app().set_static_root(std::move(config));
         return steady_clock::now();
     }();
     return configured_at;
@@ -334,25 +334,25 @@ TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes
         output << "v1";
     }
 
-    EXPECT_THROW((void)ruvia::document_root_publisher(ruvia::document_root_config{.root_ = fs::path{}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::static_root_publisher(ruvia::static_root_publisher_config{.root_ = fs::path{}}), std::invalid_argument);
     {
-        ruvia::document_root_config invalid;
+        ruvia::static_root_publisher_config invalid;
         invalid.root_ = root;
         invalid.refresh_interval_ = std::chrono::milliseconds{-1};
-        EXPECT_THROW((void)ruvia::document_root_publisher(std::move(invalid)), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::static_root_publisher(std::move(invalid)), std::invalid_argument);
     }
     {
-        ruvia::document_root_config zero_interval;
+        ruvia::static_root_publisher_config zero_interval;
         zero_interval.root_ = root;
         zero_interval.refresh_interval_ = std::chrono::milliseconds{0};
-        EXPECT_THROW((void)ruvia::document_root_publisher(std::move(zero_interval)), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::static_root_publisher(std::move(zero_interval)), std::invalid_argument);
     }
 
-    ruvia::document_root_config options;
+    ruvia::static_root_publisher_config options;
     options.root_ = root;
     options.refresh_interval_ = std::nullopt;
     options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
-    ruvia::document_root_publisher publisher(std::move(options));
+    ruvia::static_root_publisher publisher(std::move(options));
 
     EXPECT_TRUE(publisher.valid());
     EXPECT_EQ(publisher.refresh_interval(), std::nullopt);
@@ -366,7 +366,7 @@ TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes
         EXPECT_EQ(meta->size_, 2U);
     }
 
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     pool.start();
     const auto loop = pool.loop(0);
 
@@ -450,7 +450,7 @@ TEST(Ruvia, document_root_publisher_refresh_keeps_the_initial_base_of_a_relative
         fs::path saved_{fs::current_path()};
     } restore;
     fs::current_path(directory.path());
-    ruvia::document_root_publisher publisher(ruvia::document_root_config{.root_ = root.filename()});
+    ruvia::static_root_publisher publisher(ruvia::static_root_publisher_config{.root_ = root.filename()});
     const auto initial = publisher.snapshot();
     const auto original = initial->find("original.txt");
     ASSERT_TRUE(original.has_value());
@@ -483,10 +483,10 @@ TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {
     fs::create_directory(root);
     std::ofstream(file, std::ios::binary) << "old";
     const auto mtime = fs::last_write_time(file);
-    ruvia::document_root_config options;
+    ruvia::static_root_publisher_config options;
     options.root_ = root;
     options.static_options_.resident_max_bytes_ = std::nullopt;
-    ruvia::document_root_publisher publisher(std::move(options));
+    ruvia::static_root_publisher publisher(std::move(options));
     const auto initial = publisher.snapshot();
     std::ofstream(staged, std::ios::binary) << "intermediate";
     fs::rename(staged, file);
@@ -499,12 +499,12 @@ TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {
     ASSERT_TRUE(blocking.post([&] {
         (void)start_scan.try_acquire_for(observation_timeout);
     }).accepted());
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &blocking});
     pool.start();
     const auto loop = pool.loop(0);
     const auto race_refreshes = [&]() -> ruvia::task<void> {
         const auto worker = loop.worker();
-        ruvia::task_scope scope(worker);
+        ruvia::task_group scope(worker);
         bool async_changed = false;
         const auto async_refresh = [&]() -> ruvia::task<void> {
             async_changed = co_await publisher.refresh_now(worker);
@@ -547,36 +547,36 @@ TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {
 
 namespace {
 
-void configure_standalone_router(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::document_root_publisher& publisher) {
+void configure_standalone_router(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::static_root_publisher& publisher) {
     standalone_router = std::make_unique<ruvia::router>(worker);
-    ruvia::document_root_publisher moved_source(publisher);
-    ruvia::document_root_publisher moved_target(std::move(moved_source));
+    ruvia::static_root_publisher moved_source(publisher);
+    ruvia::static_root_publisher moved_target(std::move(moved_source));
     EXPECT_FALSE(moved_source.valid());
-    EXPECT_THROW(standalone_router->set_document_root(moved_source), std::invalid_argument);
+    EXPECT_THROW(standalone_router->set_static_root(moved_source), std::invalid_argument);
     standalone_router->get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("pong");
     });
-    standalone_router->set_document_root(std::move(moved_target));
+    standalone_router->set_static_root(std::move(moved_target));
     standalone_router->freeze();
-    EXPECT_THROW(standalone_router->set_document_root(publisher), std::logic_error);
+    EXPECT_THROW(standalone_router->set_static_root(publisher), std::logic_error);
 }
 
 }  // namespace
 
 namespace document_root_refresh_test {
 
-ruvia::task<void> setup_router_on_worker(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::document_root_publisher& publisher) {
+ruvia::task<void> setup_router_on_worker(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::static_root_publisher& publisher) {
     configure_standalone_router(worker, standalone_router, publisher);
     co_return;
 }
 
-ruvia::task<void> start_router_server(ruvia::event_loop loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::uint16_t port) {
+ruvia::task<void> start_router_server(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::uint16_t port) {
     ruvia::http_server_callbacks callbacks;
     callbacks.request_stream_ = [&standalone_router](ruvia::request_stream& stream) {
         return standalone_router->dispatch(stream);
     };
     server = std::make_unique<ruvia::http_server>(loop, std::move(callbacks), ruvia::server_config{.compression_ = ruvia::compression_config{}});
-    server->listen({.address_ = "127.0.0.1", .http_ = port});
+    server->append_listener({.address_ = "127.0.0.1", .http_ = port});
     co_await server->start();
 }
 
@@ -607,14 +607,14 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
     fs::last_write_time(asset, initial_time);
     fs::last_write_time(sidecar, initial_time + std::chrono::hours(1));
 
-    ruvia::document_root_config options;
+    ruvia::static_root_publisher_config options;
     options.root_ = root;
     options.refresh_interval_ = std::nullopt;
     options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
     options.precompress_gzip_ = true;
-    ruvia::document_root_publisher publisher(std::move(options));
+    ruvia::static_root_publisher publisher(std::move(options));
 
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     pool.start();
     const auto loop = pool.loop(0);
 

@@ -27,10 +27,10 @@
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
-#include "ruvia/operation_scope.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
@@ -221,7 +221,7 @@ task<std::error_code> tls_tunnel_output::flush(http_stream_end end) {
     }
     co_return error_;
 }
-task_scope::join_operation tls_tunnel_output::join() {
+task_group::join_operation tls_tunnel_output::join() {
     stopping_ = true;
     available_.notify();
     return tasks_.join();
@@ -296,7 +296,7 @@ task<void> http_tunnel_session_core::drain() {
     }
 }
 
-operation_scope::join_operation http_tunnel_session_core::join() {
+capability_scope::join_operation http_tunnel_session_core::join() {
     return lane_.close_and_join(this, &abort_thunk_default);
 }
 

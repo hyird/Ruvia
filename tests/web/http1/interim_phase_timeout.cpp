@@ -28,14 +28,14 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/tls_config.h"
+#include "ruvia/worker_pool.h"
 // An interim head sent from a handler first writes the pipelined responses
 // held before it; over TLS that write always completes asynchronously. Once
 // it and the interim head are out, the handler is timed as a handler again
@@ -114,7 +114,7 @@ ruvia::task<void> serve_buffered_response(ruvia::request_stream& stream) {
     co_return;
 }
 
-ruvia::task<void> serve_slow_reader(ruvia::event_loop loop, asio::ip::tcp::socket accepted, std::uint16_t port, ruvia::tls_config tls, std::optional<ruvia::connection_close_reason>& close_reason) {
+ruvia::task<void> serve_slow_reader(ruvia::event_loop_ref loop, asio::ip::tcp::socket accepted, std::uint16_t port, ruvia::tls_config tls, std::optional<ruvia::connection_close_reason>& close_reason) {
     ruvia::http_server server(loop, {.request_stream_ = &serve_buffered_response, .connection_close_ = [&close_reason](const ruvia::connection_event&, const std::shared_ptr<void>&, const ruvia::connection_close_info& info) noexcept {
         close_reason = info.reason_;
     }},
@@ -173,12 +173,12 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
         (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
         co_return c.text("refused", {.status_ = error.status()});
     });
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).set_listeners({{
-                                                                                                                                    .address_ = "127.0.0.1",
-                                                                                                                                    .https_ = endpoint.port(),
-                                                                                                                                    .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                                                }})
-        .on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).set_listeners({{
+                                                                                                                                                   .address_ = "127.0.0.1",
+                                                                                                                                                   .https_ = endpoint.port(),
+                                                                                                                                                   .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+                                                                                                                                               }})
+        .add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);
@@ -248,7 +248,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
 // one buffered response write open: write_completion_timeout runs from the
 // start of the write and progress does not renew it.
 TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout) {
-    EXPECT_THROW(ruvia::app().server({.write_completion_timeout_ = 0ms}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().set_server_config({.write_completion_timeout_ = 0ms}), std::invalid_argument);
 
     const ruvia::test::tls_identity identity("localhost");
     const auto private_key = identity.private_key_file();
@@ -266,7 +266,7 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
 
     std::optional<ruvia::connection_close_reason> close_reason;
     ruvia::blocking_pool preparation({.thread_count_ = 1});
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &preparation});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &preparation});
     const auto loop = loops.loop(0);
     loops.start();
     auto server = loop.submit(serve_slow_reader(loop, std::move(accepted), endpoint.port(), {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}, close_reason)).take_value();

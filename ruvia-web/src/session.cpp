@@ -721,7 +721,7 @@ task<void> run_session(const session_cookie_policy& policy, session_store_resolv
     if (!resolve_store) {
         throw std::invalid_argument("session store resolver must not be null");
     }
-    return detail::context_access::operation_scope(c).attach(run_session_coro(policy, std::move(resolve_store), c, next_value));
+    return detail::context_access::capability_scope(c).attach(run_session_coro(policy, std::move(resolve_store), c, next_value));
 }
 
 task<void> run_session(const session_cookie_policy& policy, session_store& store, context& c, next& next_value) {

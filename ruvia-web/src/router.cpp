@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "context_access.h"
-#include "document_root_publisher.h"
 #include "inbound_buffer_ops.h"
 #include "rate_limit.h"
 #include "route_table.h"
@@ -34,7 +33,7 @@
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
@@ -44,6 +43,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/worker_ref.h"
 #include "static_root_index.h"
+#include "static_root_publisher.h"
 #include "transport_stream_end.h"
 #include "worker_capabilities.h"
 
@@ -627,7 +627,7 @@ router::registration_guard::~registration_guard() {
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::set_document_root(document_root_publisher publisher) & {
+::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher publisher) & {
     auto& state = editable_state();
     auto publisher_state = detail::document_root_publisher_access::state(publisher);
     if (!publisher_state) {
@@ -637,7 +637,7 @@ router::registration_guard::~registration_guard() {
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::set_document_root(std::nullptr_t) & {
+::ruvia::router& ::ruvia::router::clear_static_root() & {
     editable_state().document_root_.reset();
     return *this;
 }

@@ -11,7 +11,7 @@ set(ruvia_web_sources
     src/controller.cpp
     src/crypto.cpp
     src/dns_resolver.cpp
-    src/document_root_publisher.cpp
+    src/static_root_publisher.cpp
     src/env.cpp
     src/file_response.cpp
     src/http1_body_reader.cpp
@@ -59,7 +59,7 @@ set(ruvia_web_sources
     src/tls_server.cpp
     src/web_worker_runtime.cpp
     src/websocket.cpp
-    src/websocket_session.cpp
+    src/websocket_runtime.cpp
     src/windows_acceptor.cpp
     src/worker_capabilities.cpp
     src/worker_connections.cpp
@@ -144,7 +144,7 @@ set(ruvia_web_headers
     include/ruvia/validation_issue.h
     include/ruvia/web_worker.h
     include/ruvia/websocket.h
-    include/ruvia/websocket_session.h
+    include/ruvia/websocket_runtime.h
     include/ruvia/worker_capability.h
     include/ruvia/worker_services.h
 )

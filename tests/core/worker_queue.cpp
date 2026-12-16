@@ -30,15 +30,16 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/channel.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
 #include "ruvia/worker_wait.h"
@@ -1163,7 +1164,7 @@ ruvia::task<throwing_move_result> make_throwing_move_task(int value) {
     co_return throwing_move_result(value);
 }
 
-ruvia::task<bool> verify_core_public_primitives(ruvia::event_loop loop) {
+ruvia::task<bool> verify_core_public_primitives(ruvia::event_loop_ref loop) {
     const auto current = ruvia::worker_ref::current();
     if (!current.valid() || current.id() != loop.worker().id()) {
         co_return false;
@@ -1204,18 +1205,18 @@ ruvia::task<bool> verify_core_public_primitives(ruvia::event_loop loop) {
         co_return false;
     }
 
-    // Public operation_interrupt + operation_lane_lease.
+    // Public operation_abort_guard + lane_lease.
     bool active = false;
-    auto lane = ruvia::acquire_operation_lane(active, "busy");
+    auto lane = ruvia::acquire_lane(active, "busy");
     bool interrupted_flag = false;
-    ruvia::operation_interrupt_source source;
+    ruvia::operation_abort_source source;
     ruvia::stop_source op_stop;
     {
-        ruvia::operation_interrupt interrupt(source, current, {.stop_token_ = op_stop.token()}, &interrupted_flag, [](void* raw) noexcept {
+        ruvia::operation_abort_guard interrupt(source, current, {.stop_token_ = op_stop.token()}, &interrupted_flag, [](void* raw) noexcept {
             *static_cast<bool*>(raw) = true;
         }, "custom io");
         op_stop.request_stop();
-        if (!interrupted_flag || interrupt.cause() != ruvia::operation_interrupt_cause::cancelled) {
+        if (!interrupted_flag || interrupt.cause() != ruvia::operation_abort_cause::cancelled) {
             co_return false;
         }
     }
@@ -1392,11 +1393,11 @@ TEST(Ruvia, public_core_primitives_compose_interrupt_slot_pool_and_executor) {
 
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
 
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 16});
+    ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 16});
     loops.start();
     const auto loop = loops.loop(0);
 
-    // event_loop::submit accepts value types with potentially-throwing move constructors.
+    // event_loop_ref::submit accepts value types with potentially-throwing move constructors.
     auto submitted = loop.submit(make_throwing_move_task(77)).take_value();
     EXPECT_EQ(std::move(submitted).take_value().value_, 77);
 
@@ -1415,16 +1416,16 @@ TEST(Ruvia, raw_io_context_run_binds_current_worker_and_expired_or_stopping_inte
     bool stopping_fired = false;
     bool stopping_cancelled = false;
     bool post_stop_rejected = false;
-    ruvia::operation_interrupt_source stopping_source;
-    std::optional<ruvia::operation_interrupt> stopping;
+    ruvia::operation_abort_source stopping_source;
+    std::optional<ruvia::operation_abort_guard> stopping;
     asio::post(io, [&] {
         const auto current = ruvia::worker_ref::current();
         matched_inside_raw_run = current.valid() && current.id() == worker.id() && worker.is_current();
-        ruvia::operation_interrupt_source expired_source;
+        ruvia::operation_abort_source expired_source;
         const ruvia::operation_options past_deadline{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - std::chrono::milliseconds(1))};
         try {
             bool unused = false;
-            ruvia::operation_interrupt expired(expired_source, worker, past_deadline, &unused, [](void*) noexcept {}, "past deadline");
+            ruvia::operation_abort_guard expired(expired_source, worker, past_deadline, &unused, [](void*) noexcept {}, "past deadline");
         } catch (const std::system_error& error) {
             expired_timed_out = error.code() == std::errc::timed_out;
         }
@@ -1435,13 +1436,13 @@ TEST(Ruvia, raw_io_context_run_binds_current_worker_and_expired_or_stopping_inte
         attachment.request_stop();
         // Runs after attachment.request_stop()'s posted control callback has retired the timer queue.
         asio::post(io, [&] {
-            stopping_cancelled = stopping_fired && stopping->cause() == ruvia::operation_interrupt_cause::worker_stopping;
+            stopping_cancelled = stopping_fired && stopping->cause() == ruvia::operation_abort_cause::worker_stopping;
             stopping.reset();
             const ruvia::operation_options after_deadline{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))};
             try {
-                ruvia::operation_interrupt_source after_source;
+                ruvia::operation_abort_source after_source;
                 bool unused = false;
-                ruvia::operation_interrupt after_stop(after_source, worker, after_deadline, &unused, [](void*) noexcept {}, "stopped timer queue");
+                ruvia::operation_abort_guard after_stop(after_source, worker, after_deadline, &unused, [](void*) noexcept {}, "stopped timer queue");
             } catch (const std::system_error& error) {
                 post_stop_rejected = error.code() == std::errc::operation_canceled;
             }
@@ -1779,11 +1780,11 @@ TEST(Ruvia, slot_pool_wrong_worker_cannot_claim_cancellation) {
 }
 
 TEST(Ruvia, worker_dispatcher_bounded_drain_yields_and_asio_context_interop) {
-    ruvia::event_loop empty_loop;
+    ruvia::event_loop_ref empty_loop;
     EXPECT_THROW(static_cast<void>(ruvia::asio_context(empty_loop)), std::logic_error);
     EXPECT_THROW(static_cast<void>(ruvia::asio_executor(empty_loop)), std::logic_error);
 
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 512});
+    ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 512});
     const auto loop = loops.loop(0);
     EXPECT_EQ(&ruvia::asio_context(loop), &ruvia::asio_executor(loop).context());
 
@@ -1916,7 +1917,7 @@ TEST(RuviaDeathTest, slot_pool_terminates_when_destroyed_with_leased_slots) {
 
 TEST(Ruvia, async_asio_worker_bound_resumes_on_target_worker_and_consumes_result) {
     using namespace core_public_surface_test;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 16});
+    ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 16});
     loops.start();
     const auto loop = loops.loop(0);
     const auto worker = loop.worker();

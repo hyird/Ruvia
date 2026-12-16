@@ -7,11 +7,12 @@
 
 #include <asio/cancellation_signal.hpp>
 
+#include "ruvia/capability_scope.h"
 #include "ruvia/duplex_byte_transport.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/lifetimebound.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 
@@ -56,10 +57,10 @@ public:
         }
     }
 
-    [[nodiscard]] operation_scope& scope() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] capability_scope& scope() & noexcept RUVIA_LIFETIMEBOUND {
         return operations_;
     }
-    operation_scope& scope() && = delete;
+    capability_scope& scope() && = delete;
 
     template <typename value_type>
     [[nodiscard]] task<value_type> attach(task<value_type> operation) & RUVIA_LIFETIMEBOUND {
@@ -78,14 +79,14 @@ public:
         return read_active_ || write_active_;
     }
 
-    [[nodiscard]] operation_lane_lease claim_read(const char* in_progress_message) & RUVIA_LIFETIMEBOUND {
-        return acquire_operation_lane(read_active_, in_progress_message);
+    [[nodiscard]] lane_lease claim_read(const char* in_progress_message) & RUVIA_LIFETIMEBOUND {
+        return acquire_lane(read_active_, in_progress_message);
     }
-    [[nodiscard]] operation_lane_lease try_claim_read() & noexcept RUVIA_LIFETIMEBOUND {
-        return operation_lane_lease(read_active_);
+    [[nodiscard]] lane_lease try_claim_read() & noexcept RUVIA_LIFETIMEBOUND {
+        return lane_lease(read_active_);
     }
-    [[nodiscard]] operation_lane_lease claim_write(const char* in_progress_message) & RUVIA_LIFETIMEBOUND {
-        return acquire_operation_lane(write_active_, in_progress_message);
+    [[nodiscard]] lane_lease claim_write(const char* in_progress_message) & RUVIA_LIFETIMEBOUND {
+        return acquire_lane(write_active_, in_progress_message);
     }
 
     [[nodiscard]] bool receive_ended() const noexcept {
@@ -120,23 +121,23 @@ public:
     void cancel_pending_read() noexcept {
         read_cancellation_.emit(asio::cancellation_type::terminal);
     }
-    [[nodiscard]] operation_interrupt_source& interrupts() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] operation_abort_source& interrupts() & noexcept RUVIA_LIFETIMEBOUND {
         return interrupts_;
     }
 
     // Read timeouts and stop tokens emit only on the read cancellation slot,
     // preserving unread buffered bytes and leaving the session reusable.
-    [[nodiscard]] operation_interrupt arm_read_interrupt(const operation_options& options, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return operation_interrupt(interrupts_, worker_, options, &read_cancellation_, &wake_read_thunk, operation_name);
+    [[nodiscard]] operation_abort_guard arm_read_interrupt(const operation_options& options, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
+        return operation_abort_guard(interrupts_, worker_, options, &read_cancellation_, &wake_read_thunk, operation_name);
     }
 
     // Output timeouts and stop tokens invoke `abort_target`, since partial
     // wire output cannot be withdrawn.
-    [[nodiscard]] operation_interrupt arm_write_interrupt(const operation_options& options, void* target RUVIA_LIFETIMEBOUND, abort_callback_type abort_target, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return operation_interrupt(interrupts_, worker_, options, target, abort_target, operation_name);
+    [[nodiscard]] operation_abort_guard arm_write_interrupt(const operation_options& options, void* target RUVIA_LIFETIMEBOUND, abort_callback_type abort_target, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
+        return operation_abort_guard(interrupts_, worker_, options, target, abort_target, operation_name);
     }
 
-    [[nodiscard]] static duplex_read_check make_read_check(operation_interrupt& interrupt RUVIA_LIFETIMEBOUND) noexcept {
+    [[nodiscard]] static duplex_read_check make_read_check(operation_abort_guard& interrupt RUVIA_LIFETIMEBOUND) noexcept {
         return duplex_read_check{&interrupt, &throw_if_interrupted_thunk};
     }
 
@@ -147,7 +148,7 @@ public:
         }
     }
 
-    [[nodiscard]] operation_scope::join_operation close_and_join(void* target, abort_callback_type abort_target) & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] capability_scope::join_operation close_and_join(void* target, abort_callback_type abort_target) & noexcept RUVIA_LIFETIMEBOUND {
         if (any_active()) {
             abort_target(target);
         }
@@ -159,7 +160,7 @@ private:
         static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
     }
     static void throw_if_interrupted_thunk(void* raw) {
-        static_cast<operation_interrupt*>(raw)->throw_if_interrupted();
+        static_cast<operation_abort_guard*>(raw)->throw_if_interrupted();
     }
 
     const worker_ref& worker_;
@@ -169,23 +170,23 @@ private:
     bool send_ended_{false};
     bool aborted_{false};
     asio::cancellation_signal read_cancellation_;
-    operation_interrupt_source interrupts_;
-    operation_scope operations_;
+    operation_abort_source interrupts_;
+    capability_scope operations_;
 };
 
 template <typename start_type>
 [[nodiscard]] auto run_interrupted_write_lane(
     bool& write_active,
     const char* lane_in_progress_message,
-    operation_interrupt_source& interrupts,
+    operation_abort_source& interrupts,
     const worker_ref& worker_value,
     operation_options options,
     void* abort_target,
-    operation_interrupt::interrupt_type abort_callback,
+    operation_abort_guard::interrupt_type abort_callback,
     const char* operation_name,
     start_type start) -> decltype(start()) {
-    auto lease = acquire_operation_lane(write_active, lane_in_progress_message);
-    operation_interrupt interrupt(interrupts, worker_value, options, abort_target, abort_callback, operation_name);
+    auto lease = acquire_lane(write_active, lane_in_progress_message);
+    operation_abort_guard interrupt(interrupts, worker_value, options, abort_target, abort_callback, operation_name);
     try {
         if constexpr (std::is_void_v<typename decltype(start())::value_type>) {
             co_await start();

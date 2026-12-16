@@ -19,10 +19,10 @@
 #include "http_tunnel_session.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
-#include "ruvia/operation_scope.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -68,7 +68,7 @@ public:
     }
     // Expires the facade once the handler returned. An operation the handler
     // left running is aborted first, so the join cannot wait on the peer.
-    [[nodiscard]] operation_scope::join_operation join() {
+    [[nodiscard]] capability_scope::join_operation join() {
         return lane_.close_and_join(this, &abort_thunk_raw);
     }
     [[nodiscard]] bool send_ended() const noexcept {

@@ -34,7 +34,7 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"

@@ -26,14 +26,14 @@
 #include "ruvia/channel.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 namespace client_tunnel_stream_tests {
@@ -108,7 +108,7 @@ TEST(Ruvia, http2_client_tunnel_owns_cold_input_half_closes_and_preserves_siblin
         auto& observation_value = *observation;
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http1_ = false}});
-        const auto client_origin = client.ref();
+        const auto client_origin = client.executor();
         try {
             for (unsigned round = 0; round != 4; ++round) {
                 observation_value.finish_first_ = round >= 2;
@@ -133,7 +133,7 @@ TEST(Ruvia, http2_client_tunnel_owns_cold_input_half_closes_and_preserves_siblin
                     co_await receive();
                     EXPECT_TRUE(echoed == "greeting");
                 }
-                ruvia::task_scope readers(worker_value);
+                ruvia::task_group readers(worker_value);
                 if (round == 3) {
                     tunnel.stream().abort();
                     bool half_closed_write_rejected = false;
@@ -262,7 +262,7 @@ TEST(Ruvia, http2_client_capsule_stream_retains_results_and_cold_operations_afte
         {
             const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
             ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http1_ = false}});
-            const auto client_origin = client.ref();
+            const auto client_origin = client.executor();
             try {
                 auto result_value = (co_await client_origin.connect("proxy.test").protocol("test-capsules").target("/capsules").open({.max_chunk_bytes_ = 1024})).value();
                 if (!result_value.tunnel()) {
@@ -348,7 +348,7 @@ TEST(Ruvia, http2_client_capsule_stream_closes_when_its_tunnel_owner_is_destroye
     auto run = [&]() -> ruvia::task<void> {
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .max_response_bytes_ = 16384, .versions_ = ruvia::http_client_versions{.http1_ = false}});
-        const auto client_origin = client.ref();
+        const auto client_origin = client.executor();
         try {
             std::optional<ruvia::http_client_tunnel_result> opened;
             opened.emplace((co_await client_origin.connect("proxy.test").protocol("test-capsules").target("/capsules").open()).value());
@@ -472,7 +472,7 @@ TEST(Ruvia, http2_client_udp_tunnel_skips_dropped_capsules_and_resets_malformed_
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .versions_ = ruvia::http_client_versions{.http1_ = false}});
         try {
-            auto opened = (co_await client.ref().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
+            auto opened = (co_await client.executor().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
             if (!opened.tunnel()) {
                 throw std::runtime_error("CONNECT-UDP rejected");
             }
@@ -571,7 +571,7 @@ TEST(Ruvia, http2_client_half_closed_tunnel_rejects_truncated_capsule_on_end_str
     auto run = [&]() -> ruvia::task<void> {
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .versions_ = ruvia::http_client_versions{.http1_ = false}});
-        auto opened = (co_await client.ref().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
+        auto opened = (co_await client.executor().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
         EXPECT_TRUE(opened.tunnel() != nullptr);
         auto udp = opened.tunnel()->stream().udp({.max_capsule_bytes_ = 100});
         co_await udp.finish();
@@ -684,13 +684,13 @@ TEST(Ruvia, http2_client_stale_tunnel_malformed_abort_does_not_reset_reconnected
         const auto& worker_value = loop_for_worker_value.worker();
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = std::chrono::seconds(5), .versions_ = ruvia::http_client_versions{.http1_ = false}});
-        auto opened1 = (co_await client.ref().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
+        auto opened1 = (co_await client.executor().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
         EXPECT_TRUE(opened1.tunnel() != nullptr);
         auto udp1 = opened1.tunnel()->stream().udp({.max_capsule_bytes_ = 100});
         co_await udp1.finish();
         (void)co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds(30));
 
-        auto opened2 = (co_await client.ref().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
+        auto opened2 = (co_await client.executor().connect_udp("/.well-known/masque/udp/target.test/53/").open()).value();
         EXPECT_TRUE(opened2.tunnel() != nullptr);
         auto udp2 = opened2.tunnel()->stream().udp({.max_capsule_bytes_ = 100});
         (void)udp2;
@@ -804,7 +804,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
             {.connection_scan_interval_ = std::chrono::milliseconds(5),
                 .max_inbound_buffer_bytes_per_worker_ = worker_budget ? budget : 1024 * 1024,
                 .max_inbound_buffer_bytes_per_connection_ = worker_budget ? 1024 * 1024 : budget});
-        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         const std::string client_url = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
         ruvia::http_client client(attachment.loop(),
             {.base_url_ = client_url,
@@ -816,7 +816,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
         std::exception_ptr failure;
         try {
             co_await server.start();
-            const auto origin = client.ref();
+            const auto origin = client.executor();
             const auto queue_and_read = [&](std::size_t bytes) -> ruvia::task<held_tunnel_read> {
                 auto opened = (co_await origin.connect("held-budget.test:443").open()).value();
                 if (!opened.tunnel()) {

@@ -33,9 +33,9 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -538,7 +538,7 @@ struct dns_resolver::query_state final {
     [[nodiscard]] task<dns_resolve_result> resolve(std::string host, std::uint16_t port, dns_address_family family, dns_family_preference preference, dns_resolve_mode mode, dns_cache_config cache_options, operation_deadline timeout, stop_token stop, bool retain_io);
     worker_ref worker_;
     std::optional<stop_source> stop_;
-    operation_scope operations_;
+    capability_scope operations_;
 };
 
 dns_resolver::dns_resolver(worker_ref worker, dns_resolver_config config) :

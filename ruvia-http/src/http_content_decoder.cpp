@@ -41,7 +41,8 @@ struct native_decode_step final {
     std::size_t supplied = 0;
     detail::zlib_refill_input(stream, input, supplied);
     const auto output_bytes = (std::min)(output.size(), static_cast<std::size_t>((std::numeric_limits<uInt>::max)()));
-    stream.next_out = reinterpret_cast<Bytef*>(detail::non_null_char_data(output));
+    char empty_output = 0;
+    stream.next_out = reinterpret_cast<Bytef*>(detail::non_null_char_data(output, empty_output));
     stream.avail_out = static_cast<uInt>(output_bytes);
     const int status = inflate(&stream, Z_NO_FLUSH);
     decoder.rethrow_allocation_failure();
@@ -56,7 +57,8 @@ struct native_decode_step final {
     std::size_t available_input = input.size();
     const auto* next_input = reinterpret_cast<const std::uint8_t*>(detail::non_null_char_data(input));
     std::size_t available_output = output.size();
-    auto* next_output = reinterpret_cast<std::uint8_t*>(detail::non_null_char_data(output));
+    char empty_output = 0;
+    auto* next_output = reinterpret_cast<std::uint8_t*>(detail::non_null_char_data(output, empty_output));
     const auto status = BrotliDecoderDecompressStream(decoder.native(), &available_input, &next_input, &available_output, &next_output, nullptr);
     // Custom allocator exceptions take precedence over the protective native
     // ring-buffer cap, and never escape through the C ABI.
@@ -65,12 +67,17 @@ struct native_decode_step final {
     if (decoder.native_budget_exceeded()) {
         failure = http_content_decode_error::decoded_size_exceeded;
     }
-    return {input.size() - available_input, output.size() - available_output, status == BROTLI_DECODER_RESULT_SUCCESS, status == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT, failure};
+    // libbrotli can report NEEDS_MORE_INPUT when available_in and available_out
+    // both reach zero on the same call while buffered output still awaits drain.
+    const bool drain_pending = status == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT ||
+        (status == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && BrotliDecoderHasMoreOutput(decoder.native()) == BROTLI_TRUE);
+    return {input.size() - available_input, output.size() - available_output, status == BROTLI_DECODER_RESULT_SUCCESS, drain_pending, failure};
 }
 
 [[nodiscard]] native_decode_step decode_native(detail::zstd_decoder_stream& decoder, std::string_view input, std::span<char> output) {
     ZSTD_inBuffer in{detail::non_null_char_data(input), input.size(), 0};
-    ZSTD_outBuffer out{detail::non_null_char_data(output), output.size(), 0};
+    char empty_output = 0;
+    ZSTD_outBuffer out{detail::non_null_char_data(output, empty_output), output.size(), 0};
     const auto status = ZSTD_decompressStream(decoder.native(), &out, &in);
     decoder.rethrow_allocation_failure();
     const bool invalid = ZSTD_isError(status) != 0;
@@ -439,11 +446,21 @@ std::string_view streamed_content_decoder::window::retain(std::string_view chunk
         // No unread bytes survive a refill. Release the old window before
         // reserving its replacement, even on tight budgets.
         const auto capacity = (std::min)(std::bit_ceil(chunk.size()), limit);
-        const auto total = stream.retained_bytes_ - capacity_ + capacity;
+        const auto base_retained = stream.retained_bytes_ - capacity_;
+        const auto total = base_retained + capacity;
         bytes_.reset();
         capacity_ = 0;
+        if (stream.retained_bytes_ != base_retained) {
+            stream.retained_bytes_ = base_retained;
+            stream.resize_(stream.reservation_, base_retained);
+        }
         stream.resize_(stream.reservation_, total);
-        bytes_ = std::make_unique_for_overwrite<char[]>(capacity);
+        try {
+            bytes_ = std::make_unique_for_overwrite<char[]>(capacity);
+        } catch (...) {
+            stream.resize_(stream.reservation_, base_retained);
+            throw;
+        }
         capacity_ = capacity;
         stream.retained_bytes_ = total;
     }

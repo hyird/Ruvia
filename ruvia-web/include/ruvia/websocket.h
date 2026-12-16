@@ -15,13 +15,13 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_status.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/task.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
 namespace ruvia {
 struct websocket_heartbeat_config final {
@@ -78,7 +78,7 @@ struct websocket_close_options final {
 };
 
 class websocket;
-class websocket_session;
+class websocket_runtime;
 
 namespace detail {
 struct websocket_accept_access;
@@ -175,8 +175,8 @@ public:
     /// call throws std::logic_error while a read is pending. A message built
     /// with websocket_message::borrow over caller storage must keep that
     /// storage alive and unchanged until the operation completes.
-    [[nodiscard]] task<void> send(websocket_message&& message, websocket_send_options options = {}, operation_options operation = {}) &;
-    task<void> send(websocket_message&&, websocket_send_options = {}, operation_options = {}) && = delete;
+    [[nodiscard]] task<void> send_borrowed(websocket_message&& message, websocket_send_options options = {}, operation_options operation = {}) &;
+    task<void> send_borrowed(websocket_message&&, websocket_send_options = {}, operation_options = {}) && = delete;
 
     /// Claims the write lane only, so it may start while a read is pending:
     /// that read returns nullopt once the peer answers (termination()
@@ -219,7 +219,7 @@ public:
 
 private:
     friend class http_client_websocket_request;
-    friend class websocket_session;
+    friend class websocket_runtime;
     explicit websocket(std::shared_ptr<detail::websocket_state> state) noexcept;
     std::shared_ptr<detail::websocket_state> state_;
 };

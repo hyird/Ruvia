@@ -11,6 +11,7 @@
 #include <variant>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/http_content_length.h"
 
 namespace ruvia {
@@ -52,6 +53,12 @@ public:
     }
     // Set by bytes(); nullopt for known_length(n), whose payload the driver
     // submits after the head.
+    [[nodiscard]] std::optional<byte_view> bytes() const noexcept {
+        if (!bytes_.has_value()) {
+            return std::nullopt;
+        }
+        return as_bytes(*bytes_);
+    }
     [[nodiscard]] constexpr std::optional<std::string_view> text() const noexcept {
         return bytes_;
     }

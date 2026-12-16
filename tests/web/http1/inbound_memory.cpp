@@ -27,7 +27,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
@@ -60,7 +60,7 @@ constexpr auto no_overload_log = (std::numeric_limits<std::uint64_t>::max)();
 }
 
 [[maybe_unused]] const bool access_log_configured = [] {
-    ruvia::app().callbacks({.access_ = [](const ruvia::access_log_record& record) noexcept {
+    ruvia::app().set_callbacks({.access_ = [](const ruvia::access_log_record& record) noexcept {
         if (record.protocol_version() == ruvia::http_protocol_version::http11 && record.status() == ruvia::http_status::service_unavailable) {
             overload_duration().store(record.duration_micros());
         }
@@ -118,7 +118,7 @@ class inbound_memory_routes final {
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> buffered_body(ruvia::context& context_value) {
-        const auto body = co_await context_value.read_body_text();
+        const auto body = co_await context_value.read_body_text_view();
         co_return context_value.text(std::string(std::to_string(body.size())));
     }
 
@@ -559,7 +559,7 @@ TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget)
         const auto loop = attachment.loop();
         ruvia::router routes(loop.worker());
         routes.post("/inbound-buffered", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
-            const auto body = co_await ctx.read_body_text();
+            const auto body = co_await ctx.read_body_text_view();
             co_return ctx.text(std::to_string(body.size()));
         });
         routes.freeze();
@@ -573,7 +573,7 @@ TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget)
                 .max_inbound_buffer_bytes_per_worker_ = 512 * 1024,
                 .max_inbound_buffer_bytes_per_connection_ = 192 * 1024,
             });
-        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
         ruvia::http_client client(attachment.loop(), {.base_url_ = origin, .versions_ = ruvia::http_client_versions{.http2_ = false}});
         std::exception_ptr failure;
@@ -581,7 +581,7 @@ TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget)
             co_await server.start();
 
             for (const auto& [coding, payload] : accepted) {
-                auto ok_resp = co_await client.ref().post("/inbound-buffered").set_header("Content-Encoding", coding).body(payload).send();
+                auto ok_resp = co_await client.executor().post("/inbound-buffered").set_header("Content-Encoding", coding).body(payload).send();
                 EXPECT_TRUE(ok_resp.has_value());
                 if (ok_resp.has_value()) {
                     EXPECT_EQ(ok_resp->status(), ruvia::http_status::ok) << coding;
@@ -593,7 +593,7 @@ TEST(Ruvia, http1_offloaded_content_decoding_enforces_connection_inbound_budget)
                 }
             }
 
-            auto bomb_resp = co_await client.ref().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*bomb_compressed).send();
+            auto bomb_resp = co_await client.executor().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*bomb_compressed).send();
             EXPECT_TRUE(bomb_resp.has_value());
             if (bomb_resp.has_value()) {
                 EXPECT_EQ(bomb_resp->status(), ruvia::http_status::service_unavailable);
@@ -701,7 +701,7 @@ TEST(Ruvia, http2_request_body_inbound_budget_exhaustion_answers_with_503) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = url, .versions_ = {.http1_ = false, .http2_ = true}});
         const std::string payload(12000, 'h');
         for (const std::string_view path : {"/inbound-buffered", "/inbound-stream"}) {
-            auto response = (co_await client.ref().post(path).body(payload).send()).value();
+            auto response = (co_await client.executor().post(path).body(payload).send()).value();
             EXPECT_EQ(response.status(), ruvia::http_status::service_unavailable);
             const auto body = (co_await response.bytes()).value();
             EXPECT_NE(body.text().find("inbound_buffer_limit"), std::string_view::npos);
@@ -837,7 +837,7 @@ TEST(Ruvia, proxy_adopted_prefix_shares_connection_inbound_budget_and_releases_o
                 .max_inbound_buffer_bytes_per_worker_ = 10240,
                 .max_inbound_buffer_bytes_per_connection_ = 6144,
             });
-        server->listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
+        server->append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .proxy_protocol_ = true});
         co_await server->start();
     };
     loop.submit(setup()).take_value().take_value();

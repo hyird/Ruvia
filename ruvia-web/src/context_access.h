@@ -30,7 +30,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -530,7 +530,7 @@ struct context_access final {
         return upgraded_context(context_value);
     }
 
-    [[nodiscard]] static ::ruvia::operation_scope& operation_scope(context& context_value) noexcept {
+    [[nodiscard]] static ::ruvia::capability_scope& capability_scope(context& context_value) noexcept {
         return context_value.operation_scope_;
     }
 
@@ -575,11 +575,11 @@ struct context_access final {
     // request_exchange::file() and static_file() once the host's request
     // scope is chosen; the options are owned before the task is returned.
     [[nodiscard]] static task<http_response> file(context& context_value, file_response_options options, response_options head);
-    [[nodiscard]] static task<http_response> static_file(context& context_value, const static_root& root, static_file_response_options options, response_options head);
+    [[nodiscard]] static task<http_response> static_file(context& context_value, const static_root_snapshot& root, static_file_response_options options, response_options head);
 
     // `base_entry` belongs to `root`. Select synchronously, pinning its
     // snapshot and owning the override before returning a file-backed task.
-    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root& root, const static_root_entry& base_entry, std::string_view content_type_value, static_file_selection_mode mode, http_response head);
+    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root_snapshot& root, const static_root_entry& base_entry, std::string_view content_type_value, static_file_selection_mode mode, http_response head);
 
     [[nodiscard]] static http_response make_static_json_response(static_text json_body, const response_options& options) {
         auto response = make_response(options, http_content_type::application_json);

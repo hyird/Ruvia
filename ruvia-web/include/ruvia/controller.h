@@ -142,22 +142,22 @@ public:
     host_type& on_error(http_error_handler handler) && = delete;
     host_type& on_not_found(http_not_found_handler handler) & RUVIA_LIFETIMEBOUND;
     host_type& on_not_found(http_not_found_handler handler) && = delete;
-    host_type& on_error(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    host_type& on_error(std::nullptr_t) && = delete;
-    host_type& on_not_found(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    host_type& on_not_found(std::nullptr_t) && = delete;
+    host_type& clear_error_handler() & RUVIA_LIFETIMEBOUND;
+    host_type& clear_error_handler() && = delete;
+    host_type& clear_not_found_handler() & RUVIA_LIFETIMEBOUND;
+    host_type& clear_not_found_handler() && = delete;
     // Path-prefix-scoped fallbacks, the Hono sub-app scoping analog: the
     // deepest matching registered prefix wins, matching on whole path
     // segments ("/api" scopes "/api" and "/api/x", never "/apix") compared
-    // percent-decoded; the prefix-less on_error/not_found remain the host-wide
+    // percent-decoded; the prefix-less on_error/on_not_found remain the host-wide
     // fallback. A trailing slash is ignored; registering an equivalent prefix
     // twice ("/api", "/api/", "/%61pi") throws std::invalid_argument instead
     // of silently choosing by call order, and so does the prefix "/", which
     // would shadow the prefix-less form.
-    host_type& on_error(scoped_error_handler_options options) & RUVIA_LIFETIMEBOUND;
-    host_type& on_error(scoped_error_handler_options options) && = delete;
-    host_type& on_not_found(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND;
-    host_type& on_not_found(scoped_not_found_handler_options options) && = delete;
+    host_type& on_error_at(scoped_error_handler_options options) & RUVIA_LIFETIMEBOUND;
+    host_type& on_error_at(scoped_error_handler_options options) && = delete;
+    host_type& on_not_found_at(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND;
+    host_type& on_not_found_at(scoped_not_found_handler_options options) && = delete;
 
     // The rate limit every request of the host passes, matched or not, keyed
     // on the client address; replaces an earlier rule. A route may add its own
@@ -167,10 +167,10 @@ public:
     //
     // Worker-local: each worker counts independently, so an application with
     // N workers admits up to N times this rule. Size it accordingly.
-    host_type& rate_limit(rate_limit_config config) & RUVIA_LIFETIMEBOUND;
-    host_type& rate_limit(rate_limit_config config) && = delete;
-    host_type& rate_limit(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    host_type& rate_limit(std::nullptr_t) && = delete;
+    host_type& set_rate_limit(rate_limit_config config) & RUVIA_LIFETIMEBOUND;
+    host_type& set_rate_limit(rate_limit_config config) && = delete;
+    host_type& clear_rate_limit() & RUVIA_LIFETIMEBOUND;
+    host_type& clear_rate_limit() && = delete;
 
 private:
     friend host_type;

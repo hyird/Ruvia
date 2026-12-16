@@ -20,11 +20,11 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
@@ -355,7 +355,7 @@ task<void> exercise(worker_ref worker_value) {
         ruvia::stop_source source;
         ruvia::stop_source next_source;
         auto [late_sender, late_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-        task_scope scope(worker_value);
+        task_group scope(worker_value);
         scope.spawn(receive_after_late_cancellation(late_receiver, source.token(), next_source.token()));
         if (!late_sender.send(1).accepted()) {
             ADD_FAILURE() << "first send failed";
@@ -375,7 +375,7 @@ task<void> exercise(worker_ref worker_value) {
     {
         auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
         int delivered = 0;
-        ruvia::task_scope scope(worker_value);
+        ruvia::task_group scope(worker_value);
         scope.spawn(receive_one(receiver, delivered));
         const bool first_sent = sender.send(1).accepted();
         const bool second_sent = sender.send(2).accepted();
@@ -394,7 +394,7 @@ task<void> exercise(worker_ref worker_value) {
         ruvia::stop_source source;
         auto [same_stack_sender, same_stack_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
         std::optional<wait_status> status;
-        task_scope scope(worker_value);
+        task_group scope(worker_value);
         scope.spawn(record_receive(same_stack_receiver, {.stop_token_ = source.token()}, status));
         source.request_stop();
         if (!same_stack_sender.send(77).accepted()) {
@@ -411,7 +411,7 @@ task<void> exercise(worker_ref worker_value) {
     {
         auto [close_sender, close_receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
         std::array<std::optional<wait_status>, 2> statuses;
-        task_scope scope(worker_value);
+        task_group scope(worker_value);
         for (auto& status : statuses) {
             scope.spawn(record_receive(close_receiver, {.timeout_ = std::chrono::seconds(1)}, status));
         }
@@ -443,7 +443,7 @@ task<void> exercise(worker_ref worker_value) {
     EXPECT_EQ((co_await active_receiver.receive({.timeout_ = operation_timeout(std::chrono::steady_clock::now() + std::chrono::milliseconds(1))})).status(), wait_status::timed_out);
     EXPECT_THROW(static_cast<void>(active_receiver.receive({.timeout_ = std::chrono::milliseconds(-1)})), std::invalid_argument);
 
-    task_scope scope(worker_value);
+    task_group scope(worker_value);
     scope.spawn(receive_last(active_receiver));
     EXPECT_TRUE(sender.send(3).accepted());
     sender.close();
@@ -581,7 +581,7 @@ task<void> verify_send_wait_admission(worker_ref worker) {
 
     // Waiting senders take released slots in FIFO order.
     std::array<std::optional<channel_send_status>, 2> statuses;
-    task_scope scope(worker);
+    task_group scope(worker);
     int value = 2;
     for (auto& status : statuses) {
         scope.spawn([](channel_sender<int> tx, int item, std::optional<channel_send_status>& out) -> task<void> {
@@ -612,7 +612,7 @@ ruvia::task<void> verify_close_drains_accepted_move_only_values(ruvia::worker_re
     const ruvia::operation_options bounds{.timeout_ = std::chrono::seconds(1)};
     std::optional<ruvia::wait_result<value_type>> handed_off;
     std::optional<ruvia::channel_send_result<value_type>> rejected;
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn([](auto& rx, auto options, auto& result) -> ruvia::task<void> {
         result.emplace(co_await rx.receive(options));
     }(receiver, bounds, handed_off));
@@ -660,7 +660,7 @@ ruvia::task<void> verify_close_or_release_with_pending_receive(ruvia::worker_ref
     auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
     bool waiting = false;
     std::optional<ruvia::wait_status> status;
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn([](auto& rx, auto token, bool& is_waiting, auto& received_status) -> ruvia::task<void> {
         is_waiting = true;
         received_status = (co_await rx.receive({.timeout_ = std::chrono::seconds(1), .stop_token_ = std::move(token)})).status();
@@ -707,7 +707,7 @@ ruvia::task<void> verify_buffered_receive_and_send_wait_cancellation(ruvia::work
         std::optional<ruvia::channel_send_result<value_type>> stopped_send;
         std::optional<channel_send_status> next_send;
         int next_completions = 0;
-        ruvia::task_scope scope(worker);
+        ruvia::task_group scope(worker);
         scope.spawn([](const auto& tx, auto value, auto options, auto& outcome) -> ruvia::task<void> {
             outcome.emplace(co_await tx.send_wait(std::move(value), std::move(options)));
         }(sender, std::move(stopped_payload), ruvia::operation_options{.timeout_ = bounds.timeout_, .stop_token_ = send_stop.token()}, stopped_send));
@@ -765,7 +765,7 @@ ruvia::task<void> verify_send_wait_expires_before_capacity_is_released(ruvia::wo
     }
     std::optional<ruvia::channel_send_result<value_type>> expired;
     std::optional<channel_send_status> next_status;
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn([](ruvia::channel_sender<value_type> s, auto& result, auto delay) -> ruvia::task<void> {
         result.emplace(co_await s.send_wait(std::make_unique<int>(2), {.timeout_ = delay}));
     }(sender, expired, timeout));
@@ -891,7 +891,7 @@ ruvia::task<void> verify_receive_expires_before_new_publication(ruvia::worker_re
     auto [sender, receiver] = ruvia::make_channel<value_type>(worker_value, {.capacity_ = 1});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
     std::optional<ruvia::wait_status> expired;
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn([](ruvia::channel_receiver<value_type>& rx, auto stop_at, auto& status) -> ruvia::task<void> {
         status = (co_await rx.receive({.timeout_ = ruvia::operation_timeout(stop_at)})).status();
     }(receiver, deadline, expired));
@@ -921,7 +921,7 @@ ruvia::task<void> verify_channel_waits_expire_before_close(ruvia::worker_ref wor
     const ruvia::operation_options options{.timeout_ = ruvia::operation_timeout(deadline)};
     std::optional<ruvia::wait_status> received;
     std::optional<ruvia::channel_send_result<int>> sent;
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn([](auto& rx, auto bounds, auto& status) -> ruvia::task<void> {
         status = (co_await rx.receive(bounds)).status();
     }(empty_receiver, options, received));
@@ -1222,7 +1222,7 @@ TEST(Ruvia, channel_pending_receive_survives_receiver_move_until_retirement) {
         std::optional<channel_receiver<int>> receiver;
         {
             std::optional<wait_result<int>> received;
-            task_scope scope(worker);
+            task_group scope(worker);
             {
                 auto [original_sender, original_receiver] = make_channel<int>(worker, {.capacity_ = 2});
                 EXPECT_TRUE(original_sender.send(1).accepted());
@@ -1243,7 +1243,7 @@ TEST(Ruvia, channel_pending_receive_survives_receiver_move_until_retirement) {
         }
 
         std::optional<wait_result<int>> retired;
-        task_scope scope(worker);
+        task_group scope(worker);
         scope.spawn(receive_one(receiver->receive(bounds), retired));
         EXPECT_FALSE(retired);
         receiver.reset();
@@ -1272,7 +1272,7 @@ TEST(Ruvia, channel_alternates_move_only_handoffs_and_backpressure) {
                 // Start the receive while empty, before publishing the value on
                 // the same worker. The deadline only bounds failure.
                 std::optional<wait_result<value_type>> received;
-                task_scope scope(worker);
+                task_group scope(worker);
                 scope.spawn([](auto& rx, auto options, auto& result) -> task<void> {
                     result.emplace(co_await rx.receive(options));
                 }(receiver, bounds, received));
@@ -1299,7 +1299,7 @@ TEST(Ruvia, channel_alternates_move_only_handoffs_and_backpressure) {
             // Retry the returned payload while full, then consume the buffered
             // value to allow that send to proceed.
             std::optional<channel_send_status> sent;
-            task_scope scope(worker);
+            task_group scope(worker);
             scope.spawn([](const auto& tx, auto payload, auto options, auto& status) -> task<void> {
                 status = (co_await tx.send_wait(std::move(payload), options)).status();
             }(sender, std::move(full).take_rejected(), bounds, sent));
@@ -1371,7 +1371,7 @@ TEST(Ruvia, channel_receiver_close_returns_every_waiting_send) {
         }
 
         std::optional<channel_send_result<buffered_payload>> results[2];
-        task_scope scope(worker);
+        task_group scope(worker);
         for (int i = 0; i < 2; ++i) {
             scope.spawn([](const auto& tx, int& destructions, auto& result) -> task<void> {
                 result.emplace(co_await tx.send_wait(buffered_payload(destructions), {.timeout_ = std::chrono::seconds(1)}));
@@ -1523,7 +1523,7 @@ TEST(Ruvia, channel_send_wait_rejects_when_awaiting_worker_stops) {
 }
 
 TEST(Ruvia, channel_send_wait_resumes_on_the_awaiting_worker) {
-    ruvia::event_loop_pool loops({.loop_count_ = 2, .queue_capacity_ = 16});
+    ruvia::worker_pool loops({.loop_count_ = 2, .queue_capacity_ = 16});
     const auto receiving = loops.loop(0);
     const auto sending = loops.loop(1);
     auto [sender, receiver] = ruvia::make_channel<int>(receiving.worker(), {.capacity_ = 1});
@@ -1591,7 +1591,7 @@ TEST(Ruvia, channel_concurrent_receivers_complete_in_fifo_order) {
                 received_order.push_back(result.value());
             }
         };
-        ruvia::task_scope scope(worker);
+        ruvia::task_group scope(worker);
         for (const int value : {10, 20, 30}) {
             scope.spawn(reader(value));
         }
@@ -1638,7 +1638,7 @@ TEST(Ruvia, channel_receivers_resume_in_send_order_across_threads) {
     };
     const auto exercise = [&worker, &received, &reader]() -> ruvia::task<void> {
         auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 2});
-        ruvia::task_scope scope(worker);
+        ruvia::task_group scope(worker);
         scope.spawn(reader(receiver, received));
         scope.spawn(reader(receiver, received));
         // Both sends happen inside a single completion callback. The external
@@ -1662,7 +1662,7 @@ TEST(Ruvia, channel_concurrent_receivers_skip_cancelled_and_timed_out_head) {
     const auto exercise = [&]() -> task<void> {
         auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
         stop_source cancel_head;
-        task_scope scope(worker);
+        task_group scope(worker);
         scope.spawn(record_receive(receiver, {.stop_token_ = cancel_head.token()}, cancelled_status));
         scope.spawn(record_receive(receiver, {.timeout_ = std::chrono::milliseconds(1)}, timed_out_status));
         scope.spawn([](channel_receiver<int>& rx, std::optional<int>& value) -> task<void> {
@@ -1688,7 +1688,7 @@ TEST(Ruvia, channel_concurrent_receivers_all_observe_worker_stopping) {
     std::array<std::optional<wait_status>, 2> statuses;
     const auto exercise = [&]() -> task<void> {
         auto [sender, receiver] = make_channel<int>(worker, {.capacity_ = 1});
-        task_scope scope(worker);
+        task_group scope(worker);
         for (auto& status : statuses) {
             scope.spawn(record_receive(receiver, {}, status));
         }

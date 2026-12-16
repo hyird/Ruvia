@@ -36,7 +36,7 @@ template <db_mapped_value t_type>
     if constexpr (is_optional<t_type>::value) {
         using v_type = typename is_optional<t_type>::value_type;
         return decode_array_element<v_type>(text);
-    } else if constexpr (std::is_same_v<t_type, bytes>) {
+    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
         return unescape_postgresql_bytea(text);
     } else {
         return convert_text<t_type>(text);
@@ -188,9 +188,9 @@ void append_entity_array_value(std::string& output, const t_type& value) {
         } else {
             output += "NULL";
         }
-    } else if constexpr (std::is_same_v<t_type, std::string> || std::is_same_v<t_type, string>) {
+    } else if constexpr (std::is_same_v<t_type, std::string> || std::is_same_v<t_type, model_string>) {
         append_postgresql_array_quoted(output, std::string_view(value));
-    } else if constexpr (std::is_same_v<t_type, bytes>) {
+    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
         output += "\"\\\\x";
         append_lower_hex(output, value.view());
         output.push_back('"');
@@ -219,9 +219,9 @@ void append_entity_array_value(std::string& output, const t_type& value) {
 
 template <typename t_type>
 db_value entity_db_value(const t_type& value) {
-    if constexpr (std::is_same_v<t_type, std::string> || std::is_same_v<t_type, string>) {
+    if constexpr (std::is_same_v<t_type, std::string> || std::is_same_v<t_type, model_string>) {
         return db_value(std::string_view(value));
-    } else if constexpr (std::is_same_v<t_type, bytes>) {
+    } else if constexpr (std::is_same_v<t_type, model_bytes>) {
         return db_value(value.view());
     } else if constexpr (std::is_same_v<t_type, bool> || is_model_integer<t_type> || std::is_floating_point_v<t_type> || std::is_same_v<t_type, uuid> || std::is_same_v<t_type, decimal> || is_civil_date<t_type> || is_chrono_timestamp<t_type> || is_ruvia_enum<t_type>) {
         return db_value(value);

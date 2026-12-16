@@ -187,8 +187,8 @@ struct static_root_state final {
 
 class static_root_access final {
 public:
-    [[nodiscard]] static static_root make(const std::filesystem::path& root, static_root_config_storage config);
-    [[nodiscard]] static const static_root_config_storage& config(const static_root& root RUVIA_LIFETIMEBOUND) noexcept {
+    [[nodiscard]] static static_root_snapshot make(const std::filesystem::path& root, static_root_config_storage config);
+    [[nodiscard]] static const static_root_config_storage& config(const static_root_snapshot& root RUVIA_LIFETIMEBOUND) noexcept {
         return root.state_->config_;
     }
 
@@ -197,12 +197,12 @@ public:
         static_root_lookup_status status_{static_root_lookup_status::not_found};
         const static_root_entry* entry_{nullptr};
     };
-    [[nodiscard]] static lookup_result resolve(const static_root& root RUVIA_LIFETIMEBOUND, std::string_view relative) noexcept;
-    [[nodiscard]] static bool same_snapshot(const static_root& left, const static_root& right) noexcept;
+    [[nodiscard]] static lookup_result resolve(const static_root_snapshot& root RUVIA_LIFETIMEBOUND, std::string_view relative) noexcept;
+    [[nodiscard]] static bool same_snapshot(const static_root_snapshot& left, const static_root_snapshot& right) noexcept;
     // Bind directory and encoding links once, then populate validators and
     // resident bytes. Only matching files can reuse previously published bytes.
-    static void seal(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression);
-    [[nodiscard]] static std::shared_ptr<const static_root_state> state_owner(const static_root& root) noexcept {
+    static void seal(static_root_snapshot& root, const static_root_snapshot* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression);
+    [[nodiscard]] static std::shared_ptr<const static_root_state> state_owner(const static_root_snapshot& root) noexcept {
         return root.state_;
     }
 };
@@ -378,14 +378,14 @@ enum class static_file_selection_mode : std::uint8_t {
 
 namespace ruvia {
 
-class static_root;
+class static_root_snapshot;
 
 namespace detail {
 
 // One immutable document-root snapshot. The application's refresher builds it
 // once and every worker shares it; reference counting happens only when a
 // snapshot is published, adopted, or retired, never per request.
-using document_root_snapshot = std::shared_ptr<const static_root>;
+using document_root_snapshot = std::shared_ptr<const static_root_snapshot>;
 
 // One worker's adopted snapshot plus that worker's request leases on it. Only
 // the owning worker touches the counter, so leasing stays a plain increment.
@@ -407,7 +407,7 @@ public:
     document_root_generation(const document_root_generation&) = delete;
     document_root_generation& operator=(const document_root_generation&) = delete;
 
-    [[nodiscard]] const static_root* root() const noexcept {
+    [[nodiscard]] const static_root_snapshot* root() const noexcept {
         return root_.get();
     }
 
@@ -427,7 +427,7 @@ private:
 // choose between no root and a worker's current generation. It is move-only
 // because a configured binding is also the request's lease on that generation;
 // copying the view would make that ownership boundary ambiguous and could
-// reintroduce a dangling static_root after a refresh.
+// reintroduce a dangling static_root_snapshot after a refresh.
 class document_root_binding final {
 public:
     [[nodiscard]] static document_root_binding none() noexcept {
@@ -457,7 +457,7 @@ public:
         return *this;
     }
 
-    [[nodiscard]] const static_root* root() const noexcept {
+    [[nodiscard]] const static_root_snapshot* root() const noexcept {
         return generation_ == nullptr ? nullptr : generation_->root();
     }
 

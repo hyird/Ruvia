@@ -30,7 +30,7 @@ namespace ruvia {
 
 class request_stream;
 class http_client;
-class document_root_publisher;
+class static_root_publisher;
 class router;
 template <typename... group_models>
 class route_group;
@@ -651,14 +651,14 @@ public:
     template <typename state_type>
     router& bind_worker_state(state_type&) && = delete;
 
-    // Mounts a document-root publisher onto this standalone router before
+    // Mounts a static-root publisher onto this standalone router before
     // freeze(). Unmatched requests check the publisher's latest snapshot before
     // falling back to on_not_found(); snapshot updates take effect atomically
-    // between requests. Pass nullptr to clear.
-    router& set_document_root(document_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    router& set_document_root(document_root_publisher) && = delete;
-    router& set_document_root(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    router& set_document_root(std::nullptr_t) && = delete;
+    // between requests. Call clear_static_root() to clear.
+    router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
+    router& set_static_root(static_root_publisher) && = delete;
+    router& clear_static_root() & RUVIA_LIFETIMEBOUND;
+    router& clear_static_root() && = delete;
 
     // Compiles the shared route/method/parameter/middleware engine and creates
     // this worker's middleware once. Failure leaves configuration editable;

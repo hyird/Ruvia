@@ -15,7 +15,7 @@
 #include "http_client_pool.h"
 #include "http_client_registry.h"
 #include "rate_limit.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_protocol.h"
@@ -143,7 +143,7 @@ struct worker_capability_options final {
 // the server worker and test_app. Both run on the owning worker.
 class worker_capabilities final {
 public:
-    worker_capabilities(const event_loop& loop, worker_capability_definitions definitions, worker_capability_options options);
+    worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, worker_capability_options options);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;

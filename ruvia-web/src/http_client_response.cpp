@@ -26,6 +26,7 @@
 #include "http_client_response_state.h"
 #include "http_content_decode.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -39,9 +40,9 @@
 #include "ruvia/http_priority.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_status.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -772,20 +773,20 @@ tl::expected<void, http_client_failure> http_client_response::reprioritize(http_
         return tl::unexpected(http_client_failure::from_error(error));
     }
 }
-const http_field_block& http_client_response::headers() const& {
+const http_header_block& http_client_response::headers() const& {
     return require_response_state(state_).headers_;
 }
-http_field_block http_client_response::take_headers() && {
+http_header_block http_client_response::take_headers() && {
     auto& state_value = require_response_state(state_);
     state_value.require_owner_worker("HTTP response requires its owner worker");
     auto extracted = std::exchange(state_value.headers_, {});
     state_value.headers_reservation_.clear();
     return extracted;
 }
-const http_field_block& http_client_response::trailers() const& {
+const http_header_block& http_client_response::trailers() const& {
     return require_response_state(state_).trailers_;
 }
-http_field_block http_client_response::take_trailers() && {
+http_header_block http_client_response::take_trailers() && {
     auto& state_value = require_response_state(state_);
     state_value.require_owner_worker("HTTP response requires its owner worker");
     auto extracted = std::exchange(state_value.trailers_, {});
@@ -899,8 +900,8 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
 }
 
 namespace {
-[[noreturn]] void throw_interrupted(const detail::http_client_response_state& state_value, ruvia::operation_interrupt_cause cause, std::string_view timed_out, std::string_view cancelled) {
-    const bool timeout = cause == ruvia::operation_interrupt_cause::timed_out;
+[[noreturn]] void throw_interrupted(const detail::http_client_response_state& state_value, ruvia::operation_abort_cause cause, std::string_view timed_out, std::string_view cancelled) {
+    const bool timeout = cause == ruvia::operation_abort_cause::timed_out;
     throw state_value.make_response_error(timeout ? std::make_error_code(std::errc::timed_out) : std::make_error_code(std::errc::operation_canceled), timeout ? timed_out : cancelled);
 }
 }  // namespace
@@ -914,7 +915,7 @@ void detail::http_client_response_state::throw_if_read_interrupted() const {
 operation_options detail::http_client_response_state::downstream_step(const operation_steps& steps) const {
     auto step = steps.try_next();
     if (!step.has_value()) {
-        throw_interrupted(*this, operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
+        throw_interrupted(*this, operation_abort_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
     }
     return std::move(*step);
 }
@@ -924,7 +925,7 @@ void detail::http_client_response_state::rethrow_downstream_failure(const operat
         throw;
     } catch (const std::system_error& error) {
         if (steps.interrupted(error)) {
-            throw_interrupted(*this, error.code() == std::errc::timed_out ? operation_interrupt_cause::timed_out : operation_interrupt_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
+            throw_interrupted(*this, error.code() == std::errc::timed_out ? operation_abort_cause::timed_out : operation_abort_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
         }
         throw;
     }
@@ -1120,7 +1121,7 @@ template <typename view>
 task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<view>>, http_client_failure>> detail::http_client_response_state::consume_body(operation_options operation, std::conditional_t<std::is_void_v<view>, http_client_response_output, std::nullptr_t>) {
     static_assert(!std::is_void_v<view>, "void consume_body is specialized in http_client_context_pipe.cpp");
     auto& state_value = *this;
-    auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = acquire_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     try {
         const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
         promote_pending_body();
@@ -1163,7 +1164,7 @@ http_client_failure http_client_response::make_invalid_json_failure(std::string_
     return http_client_failure(make_error_code(http_client_errc::invalid_json), message, std::nullopt, nullptr, true, 0, std::move(issues));
 }
 
-::ruvia::operation_scope& http_client_response::body_scope() & {
+::ruvia::capability_scope& http_client_response::body_scope() & {
     return require_response_body_state(state_).body_operation_scope_;
 }
 
@@ -1173,13 +1174,13 @@ tl::expected<bool, http_client_failure> http_client_response::try_parse_ready_re
     if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !operation.stop_token_.stop_requested() && !deadline.expired()) {
         return false;
     }
-    auto activity = ruvia::acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = ruvia::acquire_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     try {
         if (operation.stop_token_.stop_requested()) {
-            throw_interrupted(state_value, ruvia::operation_interrupt_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
+            throw_interrupted(state_value, ruvia::operation_abort_cause::cancelled, "HTTP client read timed out", "HTTP client read cancelled");
         }
         if (deadline.expired()) {
-            throw_interrupted(state_value, ruvia::operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
+            throw_interrupted(state_value, ruvia::operation_abort_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
         }
         state_value.promote_pending_body(effective_limit);
         if (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit)) {
@@ -1251,13 +1252,13 @@ result_type detail::http_client_response_state::finish_collection(std::size_t ef
 template <typename result_type>
 task<tl::expected<result_type, http_client_failure>> detail::http_client_response_state::collect_body(std::size_t max_bytes, operation_options operation, http_client_json_parser parse) {
     auto& state_value = *this;
-    auto activity = acquire_operation_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = acquire_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
     const operation_deadline deadline(operation.timeout_);
     const operation_options interrupt_options{.timeout_ = deadline.timeout(), .stop_token_ = operation.stop_token_};
     try {
         const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, interrupt_options);
         if (deadline.expired() && !operation.stop_token_.stop_requested()) {
-            throw_interrupted(state_value, operation_interrupt_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
+            throw_interrupted(state_value, operation_abort_cause::timed_out, "HTTP client read timed out", "HTTP client read cancelled");
         }
         const auto effective_limit = (std::min)(max_bytes, state_value.buffered_limit_);
         state_value.promote_pending_body(effective_limit);
@@ -1286,7 +1287,7 @@ task<tl::expected<result_type, http_client_failure>> detail::http_client_respons
         }
         // A ready body can reach this point before the timer callback runs.
         if (const auto cause = state_value.read_operation_->cause(); cause || deadline.expired()) {
-            throw_interrupted(state_value, cause.value_or(operation_interrupt_cause::timed_out), "HTTP client read timed out", "HTTP client read cancelled");
+            throw_interrupted(state_value, cause.value_or(operation_abort_cause::timed_out), "HTTP client read timed out", "HTTP client read cancelled");
         }
         if constexpr (std::is_void_v<result_type>) {
             state_value.finish_collection<void>(effective_limit, parse);

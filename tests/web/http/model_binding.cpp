@@ -35,21 +35,21 @@ void expect_error(const ruvia::dispatch_response& response, ruvia::http_status_c
 
 namespace model_binding_tests {
 
-RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::string));
+RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::model_string));
 
-RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>));
+RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
 
-RUVIA_MODEL(request_binding_params, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_MIN_BYTES(2, "id is too short")));
+RUVIA_MODEL(request_binding_params, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_MIN_BYTES(2, "id is too short")));
 
-RUVIA_MODEL(request_binding_body, RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(2, "name is too short")));
+RUVIA_MODEL(request_binding_body, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(2, "name is too short")));
 
-RUVIA_MODEL(patch_binding_body, RUVIA_REQUIRED_FIELD(token, ruvia::string), RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_DEFAULT(0), RUVIA_MIN(1, "must be positive")), RUVIA_OPTIONAL_FIELD(remark, ruvia::string, RUVIA_NULLABLE, RUVIA_DEFAULT("fallback"), RUVIA_MIN_BYTES(2, "too short")), RUVIA_OPTIONAL_FIELD(enabled, bool));
+RUVIA_MODEL(patch_binding_body, RUVIA_REQUIRED_FIELD(token, ruvia::model_string), RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_DEFAULT(0), RUVIA_MIN(1, "must be positive")), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE, RUVIA_DEFAULT("fallback"), RUVIA_MIN_BYTES(2, "too short")), RUVIA_OPTIONAL_FIELD(enabled, bool));
 
-RUVIA_MODEL(request_binding_out, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string));
+RUVIA_MODEL(request_binding_out, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 
-RUVIA_MODEL(dynamic_binding_body, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(numbers, ruvia::array<std::uint32_t>));
+RUVIA_MODEL(dynamic_binding_body, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>));
 
-RUVIA_MODEL(tags_binding_input, RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>), RUVIA_OPTIONAL_FIELD(numbers, ruvia::array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(items, ruvia::array<request_binding_body>));
+RUVIA_MODEL(tags_binding_input, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<request_binding_body>));
 
 using strict_binding_json = ruvia::json_body<request_binding_body, ruvia::unknown_field_policy::reject>;
 using strict_nested_json = ruvia::json_body<nested_model_envelope, ruvia::unknown_field_policy::reject>;
@@ -199,8 +199,8 @@ namespace media_binding_test {
 
 RUVIA_MODEL(
     patch_item_input,
-    RUVIA_REQUIRED_FIELD(title, ruvia::string, RUVIA_MIN_CHARS(2, "title requires at least 2 codepoints"), RUVIA_MAX_BYTES(32, "title exceeds byte ceiling")),
-    RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>));
+    RUVIA_REQUIRED_FIELD(title, ruvia::model_string, RUVIA_MIN_CHARS(2, "title requires at least 2 codepoints"), RUVIA_MAX_BYTES(32, "title exceeds byte ceiling")),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
 
 using unprocessable_patch_json = ruvia::json_body<patch_item_input, ruvia::unknown_field_policy::ignore, ruvia::http_status::unprocessable_content>;
 using unprocessable_strict_patch_json = ruvia::strict_json_body<patch_item_input, ruvia::http_status::unprocessable_content>;
@@ -402,12 +402,12 @@ namespace strict_sources_and_conditional_readers_test {
 
 RUVIA_MODEL(
     cookie_prefs_input,
-    RUVIA_REQUIRED_FIELD(theme, ruvia::string, RUVIA_MIN_BYTES(2, "theme too short")),
-    RUVIA_OPTIONAL_FIELD(flags, ruvia::array<ruvia::string>));
+    RUVIA_REQUIRED_FIELD(theme, ruvia::model_string, RUVIA_MIN_BYTES(2, "theme too short")),
+    RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<ruvia::model_string>));
 
 RUVIA_MODEL(
     header_only_input,
-    RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, ruvia::string, RUVIA_MIN_BYTES(2, "client too short")));
+    RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, ruvia::model_string, RUVIA_MIN_BYTES(2, "client too short")));
 
 class strict_sources_controller final {
 public:
@@ -446,7 +446,7 @@ private:
         };
         auto as_json = co_await c.read_json_if<model_binding_tests::request_binding_body>({}, options);
         if (!as_json.has_value()) {
-            co_return c.error(as_json.error().view());
+            co_return c.error_response(as_json.error().view());
         }
         if (as_json->has_value()) {
             co_return c.text("json:" + std::string((*as_json)->get<"name">().view()));
@@ -454,7 +454,7 @@ private:
 
         auto as_form = co_await c.read_form_if<model_binding_tests::request_binding_body>({}, options);
         if (!as_form.has_value()) {
-            co_return c.error(as_form.error().view());
+            co_return c.error_response(as_form.error().view());
         }
         if (as_form->has_value()) {
             co_return c.text("form:" + std::string((*as_form)->get<"name">().view()));

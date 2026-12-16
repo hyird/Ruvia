@@ -13,14 +13,14 @@
 
 #include "http_client_config_storage.h"
 #include "http_client_pool.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "tls.h"
 
@@ -47,8 +47,8 @@ public:
 
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
-    [[nodiscard]] http_client_ref get(std::string_view alias, operation_scope& scope, stop_token host_stop = {}) const;
-    [[nodiscard]] http_client_ref get_single_or_default(operation_scope& scope, stop_token host_stop = {}) const;
+    [[nodiscard]] http_executor get(std::string_view alias, capability_scope& scope, stop_token host_stop = {}) const;
+    [[nodiscard]] http_executor get_single_or_default(capability_scope& scope, stop_token host_stop = {}) const;
     [[nodiscard]] std::shared_ptr<http_client_pool> find_origin(const http_client_resolved_redirect& target, std::uint64_t preferred_tls_profile_id) const;
 
 private:
@@ -62,7 +62,7 @@ private:
         std::uint64_t hash_;
         std::size_t alias_index_;
     };
-    [[nodiscard]] http_client_ref bind(const alias_binding& binding, operation_scope& scope, stop_token host_stop) const;
+    [[nodiscard]] http_executor bind(const alias_binding& binding, capability_scope& scope, stop_token host_stop) const;
     void insert_origin(origin_slot slot) noexcept;
     struct origin_preparation;
     [[nodiscard]] http_client_config_storage startup_config(const http_client_definition_type& definition);
@@ -85,11 +85,11 @@ private:
     // Sorted by origin hash. Only aliases_ owns pools; insertion and removal
     // rebase the affected indices before any user callback can run.
     std::vector<origin_slot> origins_;
-    task_scope retirements_;
+    task_group retirements_;
     stop_source preparation_stop_;
     std::size_t next_origin_order_{};
     bool closing_{false};
-    operation_scope preparations_;
+    capability_scope preparations_;
 };
 
 }  // namespace ruvia::detail

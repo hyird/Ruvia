@@ -15,19 +15,19 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/worker_pool.h"
 namespace route_dispatch_isolation_test {
 
 using namespace std::chrono_literals;
 
-const ruvia::event_loop& control_loop() {
+const ruvia::event_loop_ref& control_loop() {
     struct runtime final {
         ruvia::blocking_pool blocking_{{.thread_count_ = 1}};
-        ruvia::event_loop_pool loops_{{.loop_count_ = 1, .blocking_pool_ = &blocking_}};
+        ruvia::worker_pool loops_{{.loop_count_ = 1, .blocking_pool_ = &blocking_}};
 
         runtime() {
             loops_.start();
@@ -37,7 +37,7 @@ const ruvia::event_loop& control_loop() {
         }
     };
     static runtime value;
-    static const ruvia::event_loop loop = value.loops_.loop(0);
+    static const ruvia::event_loop_ref loop = value.loops_.loop(0);
     return loop;
 }
 
@@ -102,7 +102,7 @@ TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middl
     controller_constructions = 0;
     middleware_constructions = 0;
     reject_controller = true;
-    app.workers({.worker_count_ = 2}).use<unused_middleware>().callbacks({.request_stream_ = &serve_request, .connection_ = &serve_connection}).on_start(nullptr).on_start([] {
+    app.set_workers({.worker_count_ = 2}).use<unused_middleware>().set_callbacks({.request_stream_ = &serve_request, .connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
         started.release();
     });
     for (const auto dispatch : {ruvia::listener_dispatch::connection, ruvia::listener_dispatch::request_stream}) {
@@ -127,13 +127,13 @@ TEST(Ruvia, mixed_routed_and_nonrouted_listeners_still_reject_conflicting_routes
     ruvia::test::tcp_port_reservation routed(io);
     reject_controller = false;
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2})
+    app.set_workers({.worker_count_ = 2})
         .set_listeners({
             {.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection},
             {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()},
         })
-        .callbacks({.connection_ = &serve_connection})
-        .on_start(nullptr);
+        .set_callbacks({.connection_ = &serve_connection})
+        .clear_start_hooks();
     EXPECT_THROW(app.run(), std::invalid_argument);
 }
 
@@ -143,7 +143,7 @@ TEST(Ruvia, adding_first_routed_listener_rejects_conflicts_without_interrupting_
     ruvia::test::tcp_port_reservation routed(io);
     reject_controller = false;
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}}).callbacks({.connection_ = &serve_connection}).on_start(nullptr).on_start([] {
+    app.set_workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}}).set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run run(app);

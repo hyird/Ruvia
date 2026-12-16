@@ -1,4 +1,4 @@
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 
 #include <chrono>
 #include <concepts>
@@ -23,12 +23,12 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/one_shot.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
@@ -60,7 +60,7 @@ ruvia::task<void> fail_with_payload(std::shared_ptr<int> payload) {
 }
 
 ruvia::task<void> join_failed_child(const ruvia::worker_ref& worker, std::shared_ptr<int> payload) {
-    ruvia::task_scope children(worker);
+    ruvia::task_group children(worker);
     children.spawn(fail_with_payload(std::move(payload)));
     co_await children.join();
 }
@@ -72,7 +72,7 @@ ruvia::task<void> abandon_settled_result(ruvia::worker_ref worker, ruvia::root_t
 }
 
 ruvia::task<void> verify_join_releases_observed_failure(ruvia::worker_ref worker_value) {
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     auto payload = std::make_shared<int>(27);
     const std::weak_ptr<int> observed = payload;
     scope.spawn(fail_with_payload(std::move(payload)));
@@ -88,12 +88,12 @@ ruvia::task<void> verify_join_releases_observed_failure(ruvia::worker_ref worker
     EXPECT_TRUE(observed.expired());
 }
 
-ruvia::task<void> observe_join(ruvia::task_scope::join_operation join, bool& completed) {
+ruvia::task<void> observe_join(ruvia::task_group::join_operation join, bool& completed) {
     co_await std::move(join);
     completed = true;
 }
 
-ruvia::task<void> join_and_destroy_on_failure(std::optional<ruvia::task_scope>& primary, const bool& deferred_turn, bool& completed_after_node_release, ruvia::worker_signal& done) {
+ruvia::task<void> join_and_destroy_on_failure(std::optional<ruvia::task_group>& primary, const bool& deferred_turn, bool& completed_after_node_release, ruvia::worker_signal& done) {
     bool caught = false;
     try {
         co_await primary->join();
@@ -106,8 +106,8 @@ ruvia::task<void> join_and_destroy_on_failure(std::optional<ruvia::task_scope>& 
 }
 
 ruvia::task<void> verify_stop_callback_reentrant_join_waits_for_finish(ruvia::worker_ref worker_value, bool& success) {
-    std::optional<ruvia::task_scope> primary(std::in_place, worker_value);
-    ruvia::task_scope observer(worker_value);
+    std::optional<ruvia::task_group> primary(std::in_place, worker_value);
+    ruvia::task_group observer(worker_value);
     ruvia::worker_signal done(worker_value);
     bool active_during_stop_callback = false;
     bool deferred_turn = false;
@@ -146,7 +146,7 @@ ruvia::task<ruvia::wait_status> wait_for_deadline_after_wake(ruvia::worker_signa
     co_return outcome.status();
 }
 
-ruvia::task<void> observe_deadline_join(ruvia::task_scope& children, const std::optional<ruvia::wait_status>& result, bool& joined) {
+ruvia::task<void> observe_deadline_join(ruvia::task_group& children, const std::optional<ruvia::wait_status>& result, bool& joined) {
     co_await children.join();
     EXPECT_EQ(result, ruvia::wait_status::timed_out);
     joined = true;
@@ -157,8 +157,8 @@ ruvia::task<void> verify_join_waits_for_deadline_result(ruvia::worker_ref worker
     ruvia::worker_signal gate(worker);
     std::optional<ruvia::wait_status> result;
     bool joined = false;
-    ruvia::task_scope children(worker);
-    ruvia::task_scope observer(worker);
+    ruvia::task_group children(worker);
+    ruvia::task_group observer(worker);
     auto consume = [](ruvia::task<ruvia::wait_status> pending, std::optional<ruvia::wait_status>& outcome) -> ruvia::task<void> {
         outcome = co_await std::move(pending);
     };
@@ -198,7 +198,7 @@ ruvia::task<void> await_first_scoped_result(ruvia::worker_signal& gate, bool fai
     result = co_await first_scoped_result(gate, fail_first);
 }
 
-ruvia::task<void> await_second_scoped_result(ruvia::worker_signal& gate, const ruvia::task_scope& children, bool fail_first, std::unique_ptr<int>& result) {
+ruvia::task<void> await_second_scoped_result(ruvia::worker_signal& gate, const ruvia::task_group& children, bool fail_first, std::unique_ptr<int>& result) {
     result = co_await return_after_wake(gate, std::make_unique<int>(29));
     EXPECT_EQ(children.size(), 1U);
     EXPECT_EQ(children.stop_requested(), fail_first);
@@ -209,7 +209,7 @@ ruvia::task<void> verify_scoped_result_retirement_order(ruvia::worker_ref worker
     ruvia::worker_signal second_gate(worker);
     std::unique_ptr<int> first_result;
     std::unique_ptr<int> second_result;
-    ruvia::task_scope children(worker);
+    ruvia::task_group children(worker);
     children.spawn(await_first_scoped_result(first_gate, fail_first, first_result, std::make_unique<release_sibling_on_retirement>(second_gate)));
     children.spawn(await_second_scoped_result(second_gate, children, fail_first, second_result));
     EXPECT_EQ(children.size(), 2U);
@@ -234,8 +234,8 @@ ruvia::task<void> verify_scoped_result_retirement_order(ruvia::worker_ref worker
 }
 
 ruvia::task<void> verify_same_wake_completion_and_reuse(ruvia::worker_ref worker) {
-    ruvia::task_scope children(worker);
-    ruvia::operation_scope first_wave(worker);
+    ruvia::task_group children(worker);
+    ruvia::capability_scope first_wave(worker);
     ruvia::worker_signal gate(worker);
     std::unique_ptr<int> first_result;
     std::unique_ptr<int> second_result;
@@ -267,7 +267,7 @@ ruvia::task<void> fail_after_wake(ruvia::worker_signal& gate) {
 }
 
 ruvia::task<void> verify_failure_cancels_sibling(ruvia::worker_ref worker) {
-    ruvia::task_scope children(worker);
+    ruvia::task_group children(worker);
     ruvia::worker_signal gate(worker);
     bool stopped = false;
     children.spawn(wait_for_stop(worker, children.token(), stopped));
@@ -288,8 +288,8 @@ ruvia::task<void> verify_task_and_operation_joins_with_mixed_siblings(ruvia::wor
     ruvia::worker_signal failure_gate(worker);
     ruvia::worker_signal failure_seen(worker);
     ruvia::worker_signal success_gate(worker);
-    ruvia::operation_scope operations(worker);
-    ruvia::task_scope children(worker);
+    ruvia::capability_scope operations(worker);
+    ruvia::task_group children(worker);
     int operation_joins = 0;
     int failure_observations = 0;
     int result_deliveries = 0;
@@ -298,13 +298,13 @@ ruvia::task<void> verify_task_and_operation_joins_with_mixed_siblings(ruvia::wor
         destination = co_await std::move(pending);
         ++deliveries;
     };
-    const auto join_operations = [](ruvia::operation_scope& scope, int& joins, const int& deliveries) -> ruvia::task<void> {
+    const auto join_operations = [](ruvia::capability_scope& scope, int& joins, const int& deliveries) -> ruvia::task<void> {
         co_await scope.close_and_join();
         ++joins;
         EXPECT_FALSE(scope.has_pending_operations());
         EXPECT_EQ(deliveries, 1);
     };
-    const auto join_children = [](ruvia::task_scope& scope, int& failures, const int& deliveries) -> ruvia::task<void> {
+    const auto join_children = [](ruvia::task_group& scope, int& failures, const int& deliveries) -> ruvia::task<void> {
         try {
             co_await scope.join();
         } catch (const std::runtime_error& error) {
@@ -320,7 +320,7 @@ ruvia::task<void> verify_task_and_operation_joins_with_mixed_siblings(ruvia::wor
     });
     children.spawn(operations.attach(fail_after_wake(failure_gate)));
     children.spawn(operations.attach(consume_success(operations.attach(return_after_wake(success_gate, std::make_unique<int>(29))), result, result_deliveries)));
-    ruvia::task_scope observers(worker);
+    ruvia::task_group observers(worker);
     observers.spawn(join_operations(operations, operation_joins, result_deliveries));
     observers.spawn(join_children(children, failure_observations, result_deliveries));
     EXPECT_FALSE(operations.active());
@@ -342,7 +342,7 @@ ruvia::task<void> verify_task_and_operation_joins_with_mixed_siblings(ruvia::wor
 }
 
 ruvia::task<void> verify_stop_callback_starts_child(ruvia::worker_ref worker) {
-    ruvia::task_scope children(worker);
+    ruvia::task_group children(worker);
     ruvia::worker_signal wake(worker);
     bool suspended_child_saw_stop = false;
     bool immediate_child_saw_stop = false;
@@ -384,7 +384,7 @@ struct unjoined_scope_holder final {
         }
     }
     bool& clean_;
-    ruvia::task_scope scope_;
+    ruvia::task_group scope_;
 };
 
 ruvia::task<void> child_with_holder(ruvia::worker_ref worker, std::shared_ptr<unjoined_scope_holder> owned, int delay_ms) {
@@ -396,7 +396,7 @@ ruvia::task<void> child_with_holder(ruvia::worker_ref worker, std::shared_ptr<un
 
 ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     {
-        ruvia::task_scope empty_scope(worker_value);
+        ruvia::task_group empty_scope(worker_value);
         if (!empty_scope.empty()) {
             co_return;
         }
@@ -423,7 +423,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     }
 
     {
-        ruvia::task_scope empty_task_scope(worker_value);
+        ruvia::task_group empty_task_scope(worker_value);
         auto moved_from = no_op();
         auto retained = std::move(moved_from);
         static_cast<void>(retained);
@@ -441,7 +441,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
 
     {
         int completed = 0;
-        ruvia::task_scope cold_join_scope(worker_value);
+        ruvia::task_group cold_join_scope(worker_value);
         auto cold_child = increment(worker_value, completed);
         auto moved_child = std::move(cold_child);
         EXPECT_EQ(completed, 0);
@@ -450,7 +450,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
         EXPECT_EQ(cold_join_scope.size(), 1U);
         auto cold_join = cold_join_scope.join();
         auto first_join = std::move(cold_join);
-        std::optional<ruvia::task_scope::join_operation> second_join;
+        std::optional<ruvia::task_group::join_operation> second_join;
         bool spawn_before_join_started = false;
         try {
             second_join.emplace(cold_join_scope.join());
@@ -479,12 +479,12 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
 
     {
         int completed = 0;
-        ruvia::task_scope running_scope(worker_value);
+        ruvia::task_group running_scope(worker_value);
         auto first_join = running_scope.join();
         auto competing_join = running_scope.join();
         running_scope.spawn(increment(worker_value, completed));
         bool join_completed = false;
-        ruvia::task_scope observer(worker_value);
+        ruvia::task_group observer(worker_value);
         observer.spawn(observe_join(std::move(first_join), join_completed));
         bool competing_join_rejected = false;
         try {
@@ -508,7 +508,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
         ruvia::stop_token retained;
         int notifications = 0;
         {
-            ruvia::task_scope scope(worker_value);
+            ruvia::task_group scope(worker_value);
             const auto& observed = scope;
             retained = observed.token();
             ruvia::stop_registration registration;
@@ -527,7 +527,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     }
 
     {
-        ruvia::task_scope cancelled_scope(worker_value);
+        ruvia::task_group cancelled_scope(worker_value);
         {
             auto discarded_join = cancelled_scope.join();
             static_cast<void>(discarded_join);
@@ -551,7 +551,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
         // join; an unobserved failure is reported instead of lost.
         int completed = 0;
         {
-            ruvia::task_scope unjoined_scope(worker_value);
+            ruvia::task_group unjoined_scope(worker_value);
             unjoined_scope.spawn(increment(worker_value, completed));
             unjoined_scope.spawn(fail());
             // Completion is delivered after the timer pass that resumed the
@@ -584,7 +584,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     }
 
     {
-        ruvia::task_scope completed_failure_scope(worker_value);
+        ruvia::task_group completed_failure_scope(worker_value);
         completed_failure_scope.spawn(fail());
         static_cast<void>(co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds(1)));
         bool completed_failure_observed = false;
@@ -599,7 +599,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker_value, bool& success) {
     }
 
     int calls = 0;
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn(increment(worker_value, calls));
     scope.spawn(fail());
     try {
@@ -616,7 +616,7 @@ ruvia::task<void> fail_distinct() {
 }
 
 ruvia::task<void> join_distinct_failures(ruvia::worker_ref worker_value, bool& first_rethrown) {
-    ruvia::task_scope scope(worker_value);
+    ruvia::task_group scope(worker_value);
     scope.spawn(fail());
     scope.spawn(fail());
     scope.spawn(fail_distinct());
@@ -752,9 +752,9 @@ TEST(Ruvia, task_scope_spawn_rejects_live_scoped_task_before_cross_worker_handof
     ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
     const auto owner_loop = owner.loop();
     const auto other_loop = other.loop();
-    ruvia::operation_scope operations(owner_loop.worker());
-    ruvia::task_scope owner_children(owner_loop.worker());
-    ruvia::task_scope other_children(other_loop.worker());
+    ruvia::capability_scope operations(owner_loop.worker());
+    ruvia::task_group owner_children(owner_loop.worker());
+    ruvia::task_group other_children(other_loop.worker());
     std::optional<ruvia::task<void>> child;
     auto payload = std::make_shared<int>(27);
     const std::weak_ptr<int> observed = payload;
@@ -781,7 +781,7 @@ TEST(Ruvia, task_scope_spawn_rejects_live_scoped_task_before_cross_worker_handof
         const ruvia::event_loop_runner_guard runner(owner);
         owner_children.spawn(std::move(*child));
     }
-    const auto join_owned = [](ruvia::task_scope& children, ruvia::operation_scope& scope) -> ruvia::task<void> {
+    const auto join_owned = [](ruvia::task_group& children, ruvia::capability_scope& scope) -> ruvia::task<void> {
         co_await children.join();
         EXPECT_FALSE(scope.has_pending_operations());
     };
@@ -799,9 +799,9 @@ TEST(Ruvia, task_scope_wrong_worker_await_consumes_only_that_join_operation) {
     ruvia::event_loop_attachment owner(owner_io, {.blocking_pool_ = nullptr});
     ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
     const auto owner_loop = owner.loop();
-    ruvia::task_scope children(owner_loop.worker());
-    std::optional<ruvia::task_scope::join_operation> failed_join;
-    std::optional<ruvia::task_scope::join_operation> independent_join;
+    ruvia::task_group children(owner_loop.worker());
+    std::optional<ruvia::task_group::join_operation> failed_join;
+    std::optional<ruvia::task_group::join_operation> independent_join;
     {
         const ruvia::event_loop_runner_guard runner(owner);
         failed_join.emplace(children.join());
@@ -854,7 +854,7 @@ TEST(Ruvia, task_scope_join_waits_for_deadline_result) {
 }
 
 TEST(Ruvia, task_scope_settled_failure_reaches_pool_join_during_stop) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
+    ruvia::worker_pool pool({.loop_count_ = 1, .queue_capacity_ = 1, .blocking_pool_ = nullptr});
     const auto loop = pool.loop(0);
     const auto payload = std::make_shared<int>(27);
     auto submitted = loop.submit(ruvia::test::task_scope_tests::join_failed_child(loop.worker(), payload));
@@ -885,7 +885,7 @@ TEST(RuviaDeathTest, task_scope_join_terminates_when_destroyed_before_await_resu
         const auto loop = attachment.loop();
         const auto worker = loop.worker();
         const ruvia::event_loop_runner_guard runner(attachment);
-        ruvia::task_scope scope(worker);
+        ruvia::task_group scope(worker);
         ruvia::stop_source stop;
         scope.spawn([](const ruvia::worker_ref& w, ruvia::stop_token tok) -> ruvia::task<void> {
             (void)co_await ruvia::sleep_for(w, std::chrono::hours(1), std::move(tok));

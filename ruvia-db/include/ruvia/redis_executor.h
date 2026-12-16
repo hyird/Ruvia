@@ -28,17 +28,17 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/entity_storage.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_value.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/redis_config.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -55,8 +55,8 @@ class redis_value;
 struct redis_map_entry;
 class redis_key_value;
 class redis_scored_value;
-class redis_transaction_queue;
-class redis_watched_transaction;
+class redis_watch_queue;
+class redis_watch_session;
 
 class redis_search_mapping;
 
@@ -1263,14 +1263,14 @@ void validate_redis_watched_command(std::span<const std::string_view> args);
     stop_token request_stop,
     request_io_metrics* io_metrics);
 
-[[nodiscard]] operation_scope& watched_session_scope(redis_watched_session& session) noexcept;
+[[nodiscard]] capability_scope& watched_session_scope(redis_watched_session& session) noexcept;
 [[nodiscard]] task<redis_value> run_redis_watched_session_raw(redis_watched_session& session, redis_owned_command command);
 [[nodiscard]] task<void> run_redis_watched_session_direct(redis_watched_session& session, redis_owned_command command, redis_direct_sink& sink);
 
 [[nodiscard]] task<bool> execute_pool_watched_transaction(
     redis_pool& pool,
     redis_owned_command watch_command,
-    function_ref<task<void>(redis_watched_transaction&)> callback,
+    function_ref<task<void>(redis_watch_session&)> callback,
     operation_options options,
     stop_token request_stop,
     request_io_metrics* io_metrics);
@@ -1309,8 +1309,8 @@ struct redis_watched_task_traits<task<inner_type>> final {
 };
 
 template <typename fn_type, typename slot_type>
-[[nodiscard]] task<void> invoke_watched_transaction_callback(fn_type& fn, slot_type& inner_result, redis_watched_transaction& tx) {
-    using inner_result_t = typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watched_transaction&>>::inner_result_type;
+[[nodiscard]] task<void> invoke_watched_transaction_callback(fn_type& fn, slot_type& inner_result, redis_watch_session& tx) {
+    using inner_result_t = typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::inner_result_type;
     if constexpr (std::is_void_v<inner_result_t>) {
         co_await std::invoke(fn, tx);
         inner_result.emplace();
@@ -1324,27 +1324,27 @@ struct watched_transaction_invoker final {
     fn_type& fn_;
     slot_type& inner_result_;
 
-    [[nodiscard]] task<void> operator()(redis_watched_transaction& tx) const {
+    [[nodiscard]] task<void> operator()(redis_watch_session& tx) const {
         return invoke_watched_transaction_callback(fn_, inner_result_, tx);
     }
 };
 
 template <typename fn_type>
-[[nodiscard]] task<typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watched_transaction&>>::outer_result_type> run_watched_transaction(
+[[nodiscard]] task<typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::outer_result_type> run_watched_transaction(
     redis_pool& pool,
     operation_options options,
     stop_token request_stop,
     request_io_metrics* io_metrics,
     redis_owned_command watch_command,
     fn_type fn) {
-    using inner_result_t = typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watched_transaction&>>::inner_result_type;
+    using inner_result_t = typename redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::inner_result_type;
     using slot_type = std::optional<std::conditional_t<std::is_void_v<inner_result_t>, std::monostate, inner_result_t>>;
     slot_type inner_result;
     watched_transaction_invoker<fn_type, slot_type> invoker{.fn_ = fn, .inner_result_ = inner_result};
     const bool committed = co_await execute_pool_watched_transaction(
         pool,
         std::move(watch_command),
-        function_ref<task<void>(redis_watched_transaction&)>(invoker),
+        function_ref<task<void>(redis_watch_session&)>(invoker),
         std::move(options),
         std::move(request_stop),
         io_metrics);
@@ -1366,13 +1366,15 @@ concept redis_direct_unpackable = detail::redis_direct_unpackable<t_type>;
 template <typename fn_type>
 concept redis_watched_callback =
     std::move_constructible<fn_type> &&
-    std::invocable<fn_type&, redis_watched_transaction&> &&
+    std::invocable<fn_type&, redis_watch_session&> &&
     requires {
-        typename detail::redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watched_transaction&>>::outer_result_type;
+        typename detail::redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::outer_result_type;
     };
 
 template <redis_watched_callback fn_type>
-using redis_watched_result_t = typename detail::redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watched_transaction&>>::outer_result_type;
+using redis_watched_result_t = typename detail::redis_watched_task_traits<std::invoke_result_t<fn_type&, redis_watch_session&>>::outer_result_type;
+
+namespace detail {
 
 enum class redis_batch_mode : std::uint8_t {
     pipeline,
@@ -1381,8 +1383,6 @@ enum class redis_batch_mode : std::uint8_t {
 
 template <redis_batch_mode mode>
 class redis_batch;
-
-namespace detail {
 
 // What one typed command returns on a command surface: the executor's awaited,
 // decoded reply, or the batch itself after queueing the command.
@@ -1396,15 +1396,15 @@ struct redis_command_reply<redis_executor> final {
 };
 
 template <>
-struct redis_command_reply<redis_watched_transaction> final {
+struct redis_command_reply<redis_watch_session> final {
     template <typename result_type>
     using type = task<result_type>;
 };
 
 template <>
-struct redis_command_reply<redis_transaction_queue> final {
+struct redis_command_reply<redis_watch_queue> final {
     template <typename result_type>
-    using type = redis_transaction_queue&;
+    using type = redis_watch_queue&;
 };
 
 template <redis_batch_mode mode>
@@ -1434,8 +1434,8 @@ class redis_command_set {
     using command_surface = std::conditional_t<std::same_as<surface_type, redis_executor>, const surface_type, surface_type>;
 
     static constexpr bool is_executor_surface = std::same_as<surface_type, redis_executor>;
-    static constexpr bool is_watched_tx_surface = std::same_as<surface_type, redis_watched_transaction>;
-    static constexpr bool is_queue_surface = std::same_as<surface_type, redis_transaction_queue>;
+    static constexpr bool is_watched_tx_surface = std::same_as<surface_type, redis_watch_session>;
+    static constexpr bool is_queue_surface = std::same_as<surface_type, redis_watch_queue>;
     static constexpr bool is_lvalue_only_surface = is_watched_tx_surface || is_queue_surface;
     static constexpr bool is_batch_surface = !is_executor_surface && !is_lvalue_only_surface;
 
@@ -1786,12 +1786,10 @@ template <typename result_type>
     }
 }
 
-}  // namespace detail
-
 // Typed commands come from redis_command_set; exec() returns their raw replies,
 // while exec_as<...>() and exec_each<...>() run each command's typed decoder.
 template <redis_batch_mode mode>
-class redis_batch final : public redis_command_set<redis_batch<mode>> {
+class redis_batch final : public ::ruvia::redis_command_set<redis_batch<mode>> {
 public:
     redis_batch(const redis_batch&) = delete;
     redis_batch& operator=(const redis_batch&) = delete;
@@ -1869,12 +1867,12 @@ public:
     }
 
 private:
-    friend class redis_executor;
-    friend class redis_command_set<redis_batch>;
+    friend class ::ruvia::redis_executor;
+    friend class ::ruvia::redis_command_set<redis_batch>;
 
     // `io_metrics` is the request's counter block, or null outside a request;
     // `request_stop` is the caller request's cancellation, empty outside one.
-    redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics) noexcept;
+    redis_batch(detail::redis_pool& pool, operation_options options, stop_token request_stop, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics) noexcept;
     void require_ready() const;
     [[nodiscard]] task<std::vector<redis_value>> consume();
     redis_batch& append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder);
@@ -1913,32 +1911,34 @@ private:
     ::ruvia::capability_registration<&redis_batch::expire_capability> registration_;
 };
 
-using redis_pipeline = redis_batch<redis_batch_mode::pipeline>;
-using redis_transaction = redis_batch<redis_batch_mode::transaction>;
+}  // namespace detail
+
+using redis_pipeline = detail::redis_batch<detail::redis_batch_mode::pipeline>;
+using redis_transaction = detail::redis_batch<detail::redis_batch_mode::transaction>;
 
 // Queued write buffer for an optimistic WATCH transaction. Every command is
 // flushed inside MULTI ... EXEC after the user callback completes.
-class redis_transaction_queue final : public redis_command_set<redis_transaction_queue> {
+class redis_watch_queue final : public redis_command_set<redis_watch_queue> {
 public:
-    redis_transaction_queue(const redis_transaction_queue&) = delete;
-    redis_transaction_queue& operator=(const redis_transaction_queue&) = delete;
-    redis_transaction_queue(redis_transaction_queue&&) = delete;
-    redis_transaction_queue& operator=(redis_transaction_queue&&) = delete;
+    redis_watch_queue(const redis_watch_queue&) = delete;
+    redis_watch_queue& operator=(const redis_watch_queue&) = delete;
+    redis_watch_queue(redis_watch_queue&&) = delete;
+    redis_watch_queue& operator=(redis_watch_queue&&) = delete;
 
-    redis_transaction_queue& command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND;
-    redis_transaction_queue&& command(std::span<const std::string_view> args) && = delete;
-    redis_transaction_queue& command(std::initializer_list<std::string_view> args) & = delete;
-    redis_transaction_queue&& command(std::initializer_list<std::string_view> args) && = delete;
+    redis_watch_queue& command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND;
+    redis_watch_queue&& command(std::span<const std::string_view> args) && = delete;
+    redis_watch_queue& command(std::initializer_list<std::string_view> args) & = delete;
+    redis_watch_queue&& command(std::initializer_list<std::string_view> args) && = delete;
 
     template <typename... args_type>
         requires redis_argument_pack<args_type...>
-    redis_transaction_queue& command(args_type&&... args) & RUVIA_LIFETIMEBOUND {
+    redis_watch_queue& command(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         const std::string_view views[]{std::string_view(args)...};
         return command(std::span<const std::string_view>(views));
     }
     template <typename... args_type>
         requires redis_argument_pack<args_type...>
-    redis_transaction_queue&& command(args_type&&...) && = delete;
+    redis_watch_queue&& command(args_type&&...) && = delete;
 
     [[nodiscard]] bool empty() const noexcept {
         return commands_.size() == 0;
@@ -1948,20 +1948,20 @@ public:
     }
 
 private:
-    friend class redis_watched_transaction;
-    friend class redis_command_set<redis_transaction_queue>;
+    friend class redis_watch_session;
+    friend class redis_command_set<redis_watch_queue>;
     friend class detail::redis_pool;
 
-    redis_transaction_queue() noexcept = default;
+    redis_watch_queue() noexcept = default;
     void require_ready() const;
     void invalidate() noexcept {
         active_ = false;
     }
 
-    redis_transaction_queue& append_owned(detail::redis_owned_command&& command);
+    redis_watch_queue& append_owned(detail::redis_owned_command&& command);
 
     template <typename result_type, typename decoder_type>
-    redis_transaction_queue& issue(detail::redis_owned_command&& command, decoder_type) {
+    redis_watch_queue& issue(detail::redis_owned_command&& command, decoder_type) {
         require_ready();
         return append_owned(std::move(command));
     }
@@ -1974,17 +1974,17 @@ private:
 // `redis_executor::in_watched_transaction()`. Commands invoked directly on `*this`
 // execute immediately on the WATCH-bound physical connection; commands queued
 // via `queue()` execute atomically inside `MULTI ... EXEC` upon return.
-class redis_watched_transaction final : public redis_command_set<redis_watched_transaction> {
+class redis_watch_session final : public redis_command_set<redis_watch_session> {
 public:
-    redis_watched_transaction(const redis_watched_transaction&) = delete;
-    redis_watched_transaction& operator=(const redis_watched_transaction&) = delete;
-    redis_watched_transaction(redis_watched_transaction&&) = delete;
-    redis_watched_transaction& operator=(redis_watched_transaction&&) = delete;
+    redis_watch_session(const redis_watch_session&) = delete;
+    redis_watch_session& operator=(const redis_watch_session&) = delete;
+    redis_watch_session(redis_watch_session&&) = delete;
+    redis_watch_session& operator=(redis_watch_session&&) = delete;
 
-    [[nodiscard]] redis_transaction_queue& queue() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] redis_watch_queue& queue() & noexcept RUVIA_LIFETIMEBOUND {
         return queue_;
     }
-    redis_transaction_queue& queue() && = delete;
+    redis_watch_queue& queue() && = delete;
 
     template <typename result_type = redis_value>
         requires(std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>)
@@ -2018,9 +2018,9 @@ public:
 
 private:
     friend class detail::redis_pool;
-    friend class redis_command_set<redis_watched_transaction>;
+    friend class redis_command_set<redis_watch_session>;
 
-    explicit redis_watched_transaction(detail::redis_watched_session& session) noexcept :
+    explicit redis_watch_session(detail::redis_watched_session& session) noexcept :
         session_(&session) {}
 
     [[nodiscard]] detail::redis_watched_session& require_session() const;
@@ -2036,7 +2036,7 @@ private:
     }
 
     detail::redis_watched_session* session_{nullptr};
-    redis_transaction_queue queue_{};
+    redis_watch_queue queue_{};
 };
 
 enum class redis_pubsub_confirmation_kind : std::uint8_t {
@@ -2244,7 +2244,7 @@ public:
 private:
     friend class redis_executor;
 
-    redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::operation_scope& scope, const operation_options& options, const stop_token& request_stop);
+    redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::capability_scope& scope, const operation_options& options, const stop_token& request_stop);
 
     void expire_capability() noexcept;
     task<void> send(std::string_view command, std::span<const std::string_view> names, bool subscribes);
@@ -2483,9 +2483,9 @@ private:
     }
 
     // `io_metrics` is the request's counter block, or null outside a request.
-    redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics) noexcept;
+    redis_executor(detail::redis_client_runtime& runtime, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics) noexcept;
     // A standalone client handle: no request, so no request I/O metrics.
-    redis_executor(detail::redis_client_runtime& runtime, ::ruvia::operation_scope& operation_scope, operation_options options) noexcept;
+    redis_executor(detail::redis_client_runtime& runtime, ::ruvia::capability_scope& capability_scope, operation_options options) noexcept;
 
     // `reply_timeout` starts when the command is written (see redis_pool).
     [[nodiscard]] task<redis_value> execute(detail::redis_pool& pool, detail::redis_owned_command&& command, std::optional<timeout_duration> reply_timeout = std::nullopt) const;
@@ -2501,7 +2501,7 @@ private:
 
     friend redis_executor detail::redis_from_services(ruvia::const_worker_services);
     friend redis_executor detail::redis_from_services(ruvia::const_worker_services, std::string_view);
-    [[nodiscard]] redis_executor bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
+    [[nodiscard]] redis_executor bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
     void expire_capability() noexcept;
     [[nodiscard]] detail::redis_pool& pool() const noexcept;
     [[nodiscard]] detail::redis_pool& blocking_pool() const noexcept;
@@ -2514,14 +2514,14 @@ private:
     ::ruvia::capability_registration<&redis_executor::expire_capability> registration_;
 };
 
-// One Redis client bound to one event_loop, independent of HTTP and application.
+// One Redis client bound to one event_loop_ref, independent of HTTP and application.
 // Handles, repositories and operations are worker-affine capabilities. shutdown()
 // retires their scope and joins started operations. Owning command results use
 // standard containers and may outlive the client; Pub/Sub events still borrow
 // their subscription's current reply.
 class redis_client final {
 public:
-    redis_client(event_loop loop, const redis_config& config);
+    redis_client(event_loop_ref loop, const redis_config& config);
     ~redis_client();
     redis_client(const redis_client&) = delete;
     redis_client& operator=(const redis_client&) = delete;
@@ -2554,8 +2554,8 @@ private:
     std::shared_ptr<detail::redis_client_state> state_;
 };
 
-// Immediate host installer for `host.install(use_redis(...))`. Pass nullptr to
-// `use_redis(nullptr)` to clear all registered Redis aliases before start.
+// Immediate host installer for `host.install(use_redis(...))` or
+// `host.install(clear_redis())` to clear all registered Redis aliases before start.
 class redis_installer final {
 public:
     void operator()(application& app) &&;
@@ -2567,7 +2567,7 @@ public:
 private:
     friend redis_installer use_redis(redis_registration_config config) noexcept;
     friend redis_installer use_redis(redis_config config) noexcept;
-    friend redis_installer use_redis(std::nullptr_t) noexcept;
+    friend redis_installer clear_redis() noexcept;
 
     explicit redis_installer(std::optional<redis_registration_config> config) noexcept :
         config_(std::move(config)) {}
@@ -2601,7 +2601,7 @@ private:
 [[nodiscard]] inline redis_installer use_redis(redis_config config) noexcept {
     return redis_installer(redis_registration_config{.config_ = std::move(config)});
 }
-[[nodiscard]] inline redis_installer use_redis(std::nullptr_t) noexcept {
+[[nodiscard]] inline redis_installer clear_redis() noexcept {
     return redis_installer(std::nullopt);
 }
 [[nodiscard]] inline borrowed_redis_installer bind_redis(borrowed_text alias, const redis_client& client RUVIA_LIFETIMEBOUND) noexcept {

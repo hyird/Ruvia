@@ -30,7 +30,7 @@
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 // Application-wide response policy (CORS, access log, session commit) on the
 // heads that do not pass through the buffered response tail: response streams
@@ -57,7 +57,7 @@ std::vector<access_entry> access_entries{};
 }
 
 [[maybe_unused]] const bool policy_configured = [] {
-    ruvia::app().callbacks({.access_ = [](const ruvia::access_log_record& record) noexcept {
+    ruvia::app().set_callbacks({.access_ = [](const ruvia::access_log_record& record) noexcept {
         try {
             std::lock_guard lock(access_mutex);
             access_entries.push_back({std::string(record.method()), std::string(record.path()), record.status()});
@@ -259,7 +259,7 @@ class response_policy_routes final {
             if (phase == ruvia::stream_commit_result::body) {
                 co_await output.write("first");
             }
-            const auto body = co_await context_value.read_body_text();
+            const auto body = co_await context_value.read_body_text_view();
             {
                 std::lock_guard lock(read_after_write_mutex);
                 read_after_write_body.assign(body);

@@ -34,7 +34,7 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_server.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 namespace server_connection_test {
 
 using namespace std::chrono_literals;
@@ -258,16 +258,16 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
 
     observed().clear();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2})
+    app.set_workers({.worker_count_ = 2})
         .set_listeners({raw_listener, routes_listener})
-        .on_start(nullptr)
-        .on_start([] {
+        .clear_start_hooks()
+        .add_start_hook([] {
         started().release();
-    }).callbacks({.connection_ = &echo});
+    }).set_callbacks({.connection_ = &echo});
 
     ruvia::test::app_run runner(app);
     ASSERT_TRUE(started().try_acquire_for(10s));
-    EXPECT_THROW(app.callbacks({}), std::logic_error);
+    EXPECT_THROW(app.set_callbacks({}), std::logic_error);
 
     constexpr std::string_view payload = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
     std::uint16_t plain_client_port = 0;
@@ -385,13 +385,13 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
     listener.https_ = tls_endpoint.port();
     listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1})
+    app.set_workers({.worker_count_ = 1})
         .set_listeners({listener})
-        .on_start(nullptr)
-        .on_start([] {
+        .clear_start_hooks()
+        .add_start_hook([] {
         started().release();
     })
-        .callbacks({.connection_ = [results](ruvia::server_connection& connection) -> ruvia::task<void> {
+        .set_callbacks({.connection_ = [results](ruvia::server_connection& connection) -> ruvia::task<void> {
         const auto input = co_await connection.read();
         if (!input || input->empty()) {
             throw std::runtime_error("missing abort command");
@@ -418,7 +418,7 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
             co_return;
         }
         if (command == 'w' || command == 'n') {
-            ruvia::task_scope outputs(connection.worker());
+            ruvia::task_group outputs(connection.worker());
             bool completed = false;
             const auto send = [&]() -> ruvia::task<void> {
                 try {
@@ -506,7 +506,7 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
     }
     app.request_stop();
     runner.join();
-    app.callbacks({});
+    app.set_callbacks({});
     EXPECT_EQ(results->closed_reads_.load(), 2U);
     EXPECT_EQ(results->closed_writes_.load(), 2U);
     EXPECT_EQ(results->canceled_finishes_.load(), 2U);
@@ -524,9 +524,9 @@ TEST(Ruvia, connection_idle_timeout_closes_raw_connection) {
     const auto endpoint = reservation.endpoint();
     observed().clear();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = 300ms, .connection_scan_interval_ = 50ms}).set_listeners({connection_listener(endpoint)}).on_start(nullptr).on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_server_config({.idle_timeout_ = 300ms, .connection_scan_interval_ = 50ms}).set_listeners({connection_listener(endpoint)}).clear_start_hooks().add_start_hook([] {
         started().release();
-    }).callbacks({.connection_ = &wait_for_input});
+    }).set_callbacks({.connection_ = &wait_for_input});
 
     ruvia::test::app_run runner(app);
     ASSERT_TRUE(started().try_acquire_for(10s));
@@ -558,12 +558,12 @@ TEST(Ruvia, stop_disconnects_raw_connections) {
     const auto endpoint = reservation.endpoint();
     observed().clear();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2})
+    app.set_workers({.worker_count_ = 2})
         .set_listeners({connection_listener(endpoint)})
-        .on_start(nullptr)
-        .on_start([] {
+        .clear_start_hooks()
+        .add_start_hook([] {
         started().release();
-    }).callbacks({.connection_ = &wait_for_input});
+    }).set_callbacks({.connection_ = &wait_for_input});
 
     ruvia::test::app_run runner(app);
     ASSERT_TRUE(started().try_acquire_for(10s));
@@ -593,13 +593,13 @@ TEST(Ruvia, raw_handler_failure_reaches_connection_failure_hook) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1})
+    app.set_workers({.worker_count_ = 1})
         .set_listeners({connection_listener(endpoint)})
-        .on_start(nullptr)
-        .on_start([] {
+        .clear_start_hooks()
+        .add_start_hook([] {
         started().release();
     })
-        .callbacks({.connection_ = &fail_after_first_read, .connection_failure_ = &record_failure});
+        .set_callbacks({.connection_ = &fail_after_first_read, .connection_failure_ = &record_failure});
 
     ruvia::test::app_run runner(app);
     ASSERT_TRUE(started().try_acquire_for(10s));
@@ -612,7 +612,7 @@ TEST(Ruvia, raw_handler_failure_reaches_connection_failure_hook) {
     }, 10s);
     app.request_stop();
     runner.join();
-    app.callbacks({});
+    app.set_callbacks({});
     std::lock_guard lock(failures_mutex());
     ASSERT_EQ(failures().size(), 1U);
     EXPECT_EQ(failures()[0].remote_address_, "127.0.0.1");
@@ -625,12 +625,12 @@ TEST(Ruvia, raw_connection_return_expires_unstarted_read_write_and_finish) {
     const auto endpoint = reservation.endpoint();
     const auto pending = std::make_shared<unstarted_connection_operations>();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1})
+    app.set_workers({.worker_count_ = 1})
         .set_listeners({connection_listener(endpoint)})
-        .on_start(nullptr)
-        .on_start([] {
+        .clear_start_hooks()
+        .add_start_hook([] {
         started().release();
-    }).callbacks({.connection_ = [pending](ruvia::server_connection& connection) -> ruvia::task<void> {
+    }).set_callbacks({.connection_ = [pending](ruvia::server_connection& connection) -> ruvia::task<void> {
         if (!pending->read_) {
             pending->read_.emplace(connection.read());
             pending->read_text_.emplace(connection.read_text());
@@ -696,35 +696,35 @@ TEST(Ruvia, connection_dispatch_configuration_is_validated) {
     ruvia::test::tls_identity identity("localhost");
     const ruvia::tls_config tls{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1}).set_listeners({connection_listener(endpoint)}).on_start(nullptr).callbacks({});
+    app.set_workers({.worker_count_ = 1}).set_listeners({connection_listener(endpoint)}).clear_start_hooks().set_callbacks({});
     EXPECT_THROW(app.run(), std::invalid_argument);
-    app.listen(nullptr);
+    app.clear_listeners();
 
     auto with_http3 = connection_listener(endpoint);
     with_http3.https_ = tls_port;
     with_http3.http3_ = with_http3.https_;
     with_http3.tls_ = tls;
-    EXPECT_THROW(app.listen(with_http3), std::invalid_argument);
+    EXPECT_THROW(app.append_listener(with_http3), std::invalid_argument);
 
     auto redirecting = connection_listener(endpoint);
     redirecting.https_ = tls_port;
     redirecting.tls_ = tls;
     redirecting.auto_https_redirect_ = true;
-    EXPECT_THROW(app.listen(redirecting), std::invalid_argument);
+    EXPECT_THROW(app.append_listener(redirecting), std::invalid_argument);
 
     auto empty_protocol = connection_listener(endpoint);
     empty_protocol.https_ = tls_port;
     empty_protocol.tls_ = tls;
     empty_protocol.tls_.alpn_ = {"h2", ""};
-    EXPECT_THROW(app.listen(empty_protocol), std::invalid_argument);
+    EXPECT_THROW(app.append_listener(empty_protocol), std::invalid_argument);
 
     auto cleartext_protocols = connection_listener(endpoint);
     cleartext_protocols.tls_.alpn_ = {"h2"};
-    EXPECT_THROW(app.listen(cleartext_protocols), std::invalid_argument);
+    EXPECT_THROW(app.append_listener(cleartext_protocols), std::invalid_argument);
 
     auto routes_protocols = ruvia::listen_config{.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = tls};
     routes_protocols.tls_.alpn_ = {"h2"};
-    EXPECT_THROW(app.listen(routes_protocols), std::invalid_argument);
+    EXPECT_THROW(app.append_listener(routes_protocols), std::invalid_argument);
 }
 
 // Each operation's operation_options bound only that wait. A read that times
@@ -768,12 +768,12 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
         co_return received;
     };
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1})
+    app.set_workers({.worker_count_ = 1})
         .set_listeners({listener})
-        .on_start(nullptr)
-        .on_start([] {
+        .clear_start_hooks()
+        .add_start_hook([] {
         started().release();
-    }).callbacks({.connection_ = [results, read_text](ruvia::server_connection& connection) -> ruvia::task<void> {
+    }).set_callbacks({.connection_ = [results, read_text](ruvia::server_connection& connection) -> ruvia::task<void> {
         const auto command = co_await read_text(connection, 1);
         if (command == "r") {
             try {

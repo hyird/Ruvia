@@ -26,7 +26,7 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
 #include "ruvia/websocket.h"
 namespace startup_test {
@@ -374,9 +374,9 @@ TEST(Ruvia, app_trusted_proxy_config_requires_network_addresses_and_valid_prefix
     auto& app = ruvia::app();
     for (const auto& entry : cases) {
         SCOPED_TRACE(entry.cidr_);
-        app.trusted_proxies({.cidrs_ = {entry.cidr_}});
+        app.set_trusted_proxies({.cidrs_ = {entry.cidr_}});
         ruvia::test_app probe;
-        probe.controllers<trusted_proxy_client_controller>().trusted_proxies({.cidrs_ = {entry.cidr_}});
+        probe.controllers<trusted_proxy_client_controller>().set_trusted_proxies({.cidrs_ = {entry.cidr_}});
         const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(entry.trusted_peer_, 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         EXPECT_EQ(trusted.body(), "203.0.113.9");
         if (entry.untrusted_peer_ != nullptr) {
@@ -389,9 +389,9 @@ TEST(Ruvia, app_trusted_proxy_config_requires_network_addresses_and_valid_prefix
     }
     for (const auto cidr : {"127.0.0.1/8", "::ffff:127.0.0.0/96", "::ffff:127.0.0.0/0", "fe80::%12/64", "127.0.0.0/33"}) {
         SCOPED_TRACE(cidr);
-        EXPECT_THROW(app.trusted_proxies({.cidrs_ = {cidr}}), std::invalid_argument);
+        EXPECT_THROW(app.set_trusted_proxies({.cidrs_ = {cidr}}), std::invalid_argument);
     }
-    app.trusted_proxies({});
+    app.set_trusted_proxies({});
 }
 
 // A bare address denotes a full-width CIDR; proxy configuration rejects
@@ -400,9 +400,9 @@ TEST(Ruvia, app_trusted_proxy_config_accepts_only_strict_ip_literals) {
     auto& app = ruvia::app();
     for (const auto* literal : {"192.0.2.1", "fe80::1", "::ffff:192.0.2.1"}) {
         SCOPED_TRACE(literal);
-        app.trusted_proxies({.cidrs_ = {literal}});
+        app.set_trusted_proxies({.cidrs_ = {literal}});
         ruvia::test_app probe;
-        probe.controllers<trusted_proxy_client_controller>().trusted_proxies({.cidrs_ = {literal}});
+        probe.controllers<trusted_proxy_client_controller>().set_trusted_proxies({.cidrs_ = {literal}});
         const auto trusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote(literal, 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         EXPECT_EQ(trusted.body(), "203.0.113.9");
         const auto untrusted = probe.dispatch(ruvia::test_request::get("/client-ip").remote("198.51.100.2", 1234).set_header("X-Forwarded-For", "203.0.113.9"));
@@ -410,13 +410,13 @@ TEST(Ruvia, app_trusted_proxy_config_accepts_only_strict_ip_literals) {
     }
     for (const std::string_view literal : {std::string_view{}, std::string_view("not an address"), std::string_view("192.0.2.1\0suffix", 16), std::string_view("192.0.2.1:80"), std::string_view("[::1]"), std::string_view("01.2.3.4"), std::string_view("fe80::1%0")}) {
         SCOPED_TRACE(literal);
-        EXPECT_THROW(app.trusted_proxies({.cidrs_ = {std::string(literal)}}), std::invalid_argument);
+        EXPECT_THROW(app.set_trusted_proxies({.cidrs_ = {std::string(literal)}}), std::invalid_argument);
     }
     for (const auto* scoped : {"fe80::1%12"}) {
         SCOPED_TRACE(scoped);
-        EXPECT_THROW(app.trusted_proxies({.cidrs_ = {scoped}}), std::invalid_argument);
+        EXPECT_THROW(app.set_trusted_proxies({.cidrs_ = {scoped}}), std::invalid_argument);
     }
-    app.trusted_proxies({});
+    app.set_trusted_proxies({});
 }
 
 // application is a process singleton with sealed controller registration. This functional
@@ -426,7 +426,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
     const auto private_key = identity.private_key_file();
     auto state_value = std::make_shared<startup_state>();
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2, .worker_queue_capacity_ = 16}).server({.max_connections_per_worker_ = 4}).trusted_proxies({.cidrs_ = {"::ffff:127.0.0.0/104"}, .trust_x_forwarded_proto_ = true}).blocking_pool(nullptr).use_worker_state<worker_state>([state_value] {
+    app.set_workers({.worker_count_ = 2, .worker_queue_capacity_ = 16}).set_server_config({.max_connections_per_worker_ = 4}).set_trusted_proxies({.cidrs_ = {"::ffff:127.0.0.0/104"}, .trust_x_forwarded_proto_ = true}).disable_blocking_pool().use_worker_state<worker_state>([state_value] {
         if (state_value->outcome_ == startup_outcome::stop_during_worker_startup && !state_value->worker_startup_blocked_.exchange(true)) {
             // Hold one worker inside startup while the lifecycle caller waits for it.
             state_value->hook_entered_.release();
@@ -492,7 +492,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         EXPECT_TRUE(error == asio::error::connection_refused);
     }
 
-    app.on_start([state_value, &app] {
+    app.add_start_hook([state_value, &app] {
         state_value->start_thread_ = std::this_thread::get_id();
         auto workers = app.worker_refs();
         if (workers.size() != 2 || state_value->live_workers_.load() != 2) {
@@ -541,11 +541,11 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
             app.request_stop();
         }
     });
-    app.on_start([state_value] {
+    app.add_start_hook([state_value] {
         ++state_value->second_hooks_;
         state_value->initialized_.store(true);
     });
-    app.on_stop([state_value] {
+    app.add_stop_hook([state_value] {
         ++state_value->stop_hooks_;
         state_value->stop_thread_ = std::this_thread::get_id();
     });
@@ -713,20 +713,20 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
         EXPECT_EQ(state_value->second_hooks_, second_hooks);
         EXPECT_EQ(state_value->stop_hooks_, stop_hooks + 2);
     }
-    app.trusted_proxies({});
-    app.on_start(nullptr).on_stop(nullptr);
+    app.set_trusted_proxies({});
+    app.clear_start_hooks().clear_stop_hooks();
 }
 
 TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     auto& app = ruvia::app();
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
-    app.workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = port.endpoint().port()}});
+    app.set_workers({.worker_count_ = 1, .worker_queue_capacity_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = port.endpoint().port()}});
     std::binary_semaphore blocker_entered(0);
     std::binary_semaphore release_blocker(0);
     std::atomic<bool> ran{false};
     std::optional<ruvia::root_task<void>> cancelled;
-    app.on_start([&] {
+    app.add_start_hook([&] {
         auto worker = app.worker_for(std::uint64_t{0});
         auto payload = std::make_shared<int>(42);
         const std::weak_ptr<int> retired = payload;
@@ -778,7 +778,7 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     });
 
     app.run();
-    app.on_start(nullptr);
+    app.clear_start_hooks();
     EXPECT_FALSE(ran.load());
     ASSERT_TRUE(cancelled && cancelled->ready());
     try {

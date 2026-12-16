@@ -18,7 +18,8 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/capability_scope.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_authority.h"
@@ -36,11 +37,10 @@
 #include "ruvia/http_tunnel.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/websocket.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 namespace ruvia {
 
 class body_reader;
@@ -99,17 +99,17 @@ public:
     [[nodiscard]] http_status_code status() const noexcept {
         return status_;
     }
-    [[nodiscard]] const http_field_block& headers() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_header_block& headers() const& noexcept RUVIA_LIFETIMEBOUND {
         return headers_;
     }
-    const http_field_block& headers() const&& = delete;
+    const http_header_block& headers() const&& = delete;
 
 private:
     friend class detail::http_client_response_state;
     explicit http_client_informational_response(http_status_code status) noexcept :
         status_(status) {}
     http_status_code status_;
-    http_field_block headers_;
+    http_header_block headers_;
 };
 
 // Independently owned bytes collected from an outbound HTTP response body.
@@ -252,7 +252,7 @@ private:
 
 // Owns worker-affine response storage independently of its client transport.
 // May survive client shutdown/destruction on that worker, but must be destroyed
-// before the bound event_loop retires. Metadata views borrow this response;
+// before the bound event_loop_ref retires. Metadata views borrow this response;
 // body chunks remain valid until the next body operation starts.
 class http_client_response final {
 public:
@@ -288,13 +288,13 @@ public:
     // Worker-affine; the connection driver owns writing the queued frame.
     [[nodiscard]] tl::expected<void, http_client_failure> reprioritize(http_priority priority) &;
     tl::expected<void, http_client_failure> reprioritize(http_priority) && = delete;
-    [[nodiscard]] const http_field_block& headers() const& RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] const http_field_block& headers() const&& = delete;
+    [[nodiscard]] const http_header_block& headers() const& RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] const http_header_block& headers() const&& = delete;
     // Transfers the existing field storage; metadata borrows are invalidated.
-    [[nodiscard]] http_field_block take_headers() &&;
-    [[nodiscard]] const http_field_block& trailers() const& RUVIA_LIFETIMEBOUND;
-    const http_field_block& trailers() const&& = delete;
-    [[nodiscard]] http_field_block take_trailers() &&;
+    [[nodiscard]] http_header_block take_headers() &&;
+    [[nodiscard]] const http_header_block& trailers() const& RUVIA_LIFETIMEBOUND;
+    const http_header_block& trailers() const&& = delete;
+    [[nodiscard]] http_header_block take_trailers() &&;
     // Case-insensitive; the first field line wins. unique_header() reports a
     // repeated field instead of choosing one of its lines.
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& RUVIA_LIFETIMEBOUND;
@@ -336,8 +336,8 @@ public:
 
 private:
     // The one forwarding chain of both pipe_to() destinations.
-    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::operation_scope& destination, operation_options operation);
-    [[nodiscard]] ::ruvia::operation_scope& body_scope() &;
+    [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to_destination(context& output, response_stream_writer& writer, ::ruvia::capability_scope& destination, operation_options operation);
+    [[nodiscard]] ::ruvia::capability_scope& body_scope() &;
     // Invokes parse synchronously on the read lane; it must not retain its input.
     [[nodiscard]] static tl::expected<bool, http_client_failure> try_parse_ready_response_body(detail::http_client_response_state& state, std::size_t max_bytes, const operation_options& operation, detail::http_client_json_parser parse);
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> parse_response_body(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, detail::http_client_json_parser parse);
@@ -436,10 +436,10 @@ public:
         return response_.connection_info();
     }
     const http_client_connection_info& connection_info() const&& = delete;
-    [[nodiscard]] const http_field_block& headers() const& RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_header_block& headers() const& RUVIA_LIFETIMEBOUND {
         return response_.headers();
     }
-    const http_field_block& headers() const&& = delete;
+    const http_header_block& headers() const&& = delete;
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const& RUVIA_LIFETIMEBOUND {
         return response_.header(name);
     }
@@ -512,7 +512,7 @@ private:
 
 // A worker-affine, independently owned observation. Its metadata survives
 // client shutdown and later observations, and expires when this owner dies.
-// Destroy before the event_loop retires. A slot identifies the pool position
+// Destroy before the event_loop_ref retires. A slot identifies the pool position
 // of the observing connection owner, not a persistent connection: positions
 // are reused once their owner is reclaimed.
 class http_client_advertisement final {
@@ -539,7 +539,7 @@ private:
 
 // An accepted promise owns its copied request and response storage on the
 // client worker. Destruction cancels unfinished push. Like an ordinary response,
-// it can survive client shutdown but must retire before the event_loop.
+// it can survive client shutdown but must retire before the event_loop_ref.
 class http_client_push final {
 public:
     http_client_push(const http_client_push&) = delete;
@@ -636,15 +636,15 @@ private:
     http_client_request_body_writer body_;
 };
 
-class http_client_ref final {
+class http_executor final {
 public:
-    http_client_ref(const http_client_ref& other) noexcept;
-    http_client_ref& operator=(const http_client_ref&) = delete;
+    http_executor(const http_executor& other) noexcept;
+    http_executor& operator=(const http_executor&) = delete;
 
     // Inherits an empty token; a supplied state replaces user cancellation.
     // Timeout can only tighten. Accumulate with linked_operation_options.
     // Request-host cancellation remains independent and cannot be replaced.
-    [[nodiscard]] http_client_ref with_options(operation_options options) const;
+    [[nodiscard]] http_executor with_options(operation_options options) const;
     [[nodiscard]] http_client_request request(std::string_view method, std::string_view path) const;
     [[nodiscard]] http_client_request get(std::string_view path) const;
     [[nodiscard]] http_client_request post(std::string_view path) const;
@@ -686,16 +686,16 @@ private:
     friend class detail::http_client_registry;
     friend class detail::http_client_state;
     friend class worker_client_registry_view;
-    http_client_ref(detail::http_client_pool& pool, ::ruvia::operation_scope& scope) noexcept;
-    http_client_ref(detail::http_client_pool& pool, ::ruvia::operation_scope& scope, operation_options options) noexcept;
-    [[nodiscard]] http_client_ref bind_caller_scope(::ruvia::operation_scope& scope, const stop_token& host_stop) && noexcept;
+    http_executor(detail::http_client_pool& pool, ::ruvia::capability_scope& scope) noexcept;
+    http_executor(detail::http_client_pool& pool, ::ruvia::capability_scope& scope, operation_options options) noexcept;
+    [[nodiscard]] http_executor bind_caller_scope(::ruvia::capability_scope& scope, const stop_token& host_stop) && noexcept;
     void expire_capability() noexcept;
 
     detail::http_client_pool* pool_{nullptr};
     std::shared_ptr<detail::http_client_pool> pool_owner_;
     operation_options options_;
     stop_token host_stop_token_;
-    ::ruvia::capability_registration<&http_client_ref::expire_capability> registration_;
+    ::ruvia::capability_registration<&http_executor::expire_capability> registration_;
     const detail::http_client_registry* registry_{};
 };
 
@@ -780,12 +780,12 @@ public:
     task<tl::expected<http_client_tunnel_result, http_client_failure>> upgrade(http_client_tunnel_config = {}) & = delete;
 
 private:
-    friend class http_client_ref;
+    friend class http_executor;
     friend class detail::http_client_response_handoff;
-    http_client_request(const http_client_ref& client, std::string_view method, std::string_view path);
+    http_client_request(const http_executor& client, std::string_view method, std::string_view path);
     static task<tl::expected<http_client_exchange, http_client_failure>> upload_owned(http_client_request request, http_client_upload_config config);
     static task<tl::expected<http_client_response, http_client_failure>> follow_redirects(http_client_request request, std::optional<http_client_response> initial_response, std::optional<operation_deadline> initial_deadline);
-    http_client_ref client_;
+    http_executor client_;
     std::string method_;
     std::string target_;
     std::vector<http_header> headers_;
@@ -800,7 +800,7 @@ private:
     bool has_body_{false};
 };
 
-// Built by http_client_ref::connect(authority) or connect_udp(path); consumed by
+// Built by http_executor::connect(authority) or connect_udp(path); consumed by
 // open(), which yields the tunnel. Setters keep the value category like
 // http_client_request.
 class http_client_tunnel_request final {
@@ -837,9 +837,9 @@ public:
     task<tl::expected<http_client_tunnel_result, http_client_failure>> open(http_client_tunnel_config = {}) & = delete;
 
 private:
-    friend class http_client_ref;
-    http_client_tunnel_request(const http_client_ref& client, std::string_view authority, std::string_view target, bool udp);
-    http_client_ref client_;
+    friend class http_executor;
+    http_client_tunnel_request(const http_executor& client, std::string_view authority, std::string_view target, bool udp);
+    http_executor client_;
     std::string authority_;
     std::string protocol_;
     std::string target_;
@@ -853,8 +853,8 @@ private:
 // 构造不创建线程；send() 按需建连。
 class http_client final {
 public:
-    http_client(event_loop loop, const http_client_config& config, const http_client_worker_config& worker = {});
-    http_client(event_loop loop, argument_list<http_client_config> configs, const http_client_worker_config& worker = {});
+    http_client(event_loop_ref loop, const http_client_config& config, const http_client_worker_config& worker = {});
+    http_client(event_loop_ref loop, argument_list<http_client_config> configs, const http_client_worker_config& worker = {});
     ~http_client();
 
     http_client(const http_client&) = delete;
@@ -868,10 +868,10 @@ public:
     // a handle carries no operation options; derive them with with_options().
     // ref() selects the sole configuration, or alias "default" in a set.
     // 默认重定向仅可到达已注册 origin；请求策略可显式扩充集合。
-    [[nodiscard]] http_client_ref ref() const& RUVIA_LIFETIMEBOUND;
-    http_client_ref ref() const&& = delete;
-    [[nodiscard]] http_client_ref ref(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
-    http_client_ref ref(std::string_view) const&& = delete;
+    [[nodiscard]] http_executor executor() const& RUVIA_LIFETIMEBOUND;
+    http_executor executor() const&& = delete;
+    [[nodiscard]] http_executor executor(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
+    http_executor executor(std::string_view) const&& = delete;
     // Worker-local 发布；调用时拥有配置，await 在 blocking_pool 准备 TLS 后原子替换。
     // 无 TLS 文件准备时无需 blocking_pool；取消或准备失败不改变既有 alias。
     // 旧池取消并 join，最后一个旧句柄/冷操作释放后回收；其他 alias 不变。
@@ -887,7 +887,7 @@ public:
     // Cancels and joins client producers/send operations, then retires their
     // transport borrows on the bound loop. Response body consumers are owned by
     // the response, not this shutdown: finish/join them and destroy responses
-    // on the owning worker before the event_loop retires.
+    // on the owning worker before the event_loop_ref retires.
     [[nodiscard]] task<void> shutdown() &;
     task<void> shutdown() && = delete;
 
@@ -901,7 +901,7 @@ private:
 // Standalone non-destructive asynchronous DNS resolution bound to a worker or
 // event loop. Returns a sorted, deduplicated list of numeric IP addresses.
 [[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(const worker_ref& worker, std::string_view host, operation_options options = {});
-[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop loop, std::string_view host, operation_options options = {});
+[[nodiscard]] task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop_ref loop, std::string_view host, operation_options options = {});
 
 // Every input is owned before connect() returns its cold operation, which
 // consumes the builder; headers remain application fields, never handshake
@@ -952,12 +952,12 @@ public:
     task<tl::expected<websocket, http_client_failure>> connect() & = delete;
 
 private:
-    friend class http_client_ref;
-    http_client_websocket_request(const http_client_ref& client, std::string_view path);
+    friend class http_executor;
+    http_client_websocket_request(const http_executor& client, std::string_view path);
     [[nodiscard]] static task<tl::expected<websocket, http_client_failure>> connect_owned(http_client_websocket_request request);
     // Requires an active client on its worker.
     void require_worker() const;
-    http_client_ref client_;
+    http_executor client_;
     std::string path_;
     std::vector<http_header> headers_;
     std::vector<std::string> subprotocols_;

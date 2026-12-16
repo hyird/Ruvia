@@ -16,7 +16,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -27,6 +26,7 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/validation_issue.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
@@ -255,14 +255,14 @@ private:
 class test_app final : public dispatch_configuration<test_app> {
 public:
     test_app();
-    // Reuses a caller-owned running event_loop (for example from a shared
-    // event_loop_pool) instead of spawning private event-loop and
+    // Reuses a caller-owned running event_loop_ref (for example from a shared
+    // worker_pool) instead of spawning private event-loop and
     // blocking-pool threads. The loop must stay valid and driven on another
     // thread for the lifetime of this test_app; test_app never stops or joins
     // it.
-    explicit test_app(event_loop loop);
-    explicit test_app(event_loop_pool& pool);
-    explicit test_app(event_loop_pool&&) = delete;
+    explicit test_app(event_loop_ref loop);
+    explicit test_app(worker_pool& pool);
+    explicit test_app(worker_pool&&) = delete;
     ~test_app();
 
     test_app(const test_app&) = delete;
@@ -282,16 +282,16 @@ public:
         requires(sizeof...(controller_types) > 0)
     test_app& controllers() && = delete;
 
-    test_app& server(server_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& server(server_config) && = delete;
-    test_app& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& trusted_proxies(trusted_proxy_config) && = delete;
-    test_app& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    test_app& trusted_proxies(std::nullptr_t) && = delete;
-    test_app& http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& http_client(http_client_config) && = delete;
-    test_app& http_client(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    test_app& http_client(std::nullptr_t) && = delete;
+    test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
+    test_app& set_server_config(server_config) && = delete;
+    test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
+    test_app& set_trusted_proxies(trusted_proxy_config) && = delete;
+    test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
+    test_app& clear_trusted_proxies() && = delete;
+    test_app& register_http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
+    test_app& register_http_client(http_client_config) && = delete;
+    test_app& clear_http_clients() & RUVIA_LIFETIMEBOUND;
+    test_app& clear_http_clients() && = delete;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
     template <typename edit_type>
         requires std::invocable<edit_type&, std::vector<worker_capability_extension>&>
@@ -309,8 +309,8 @@ public:
     // tests can construct and connect standalone http_client (or ruvia::db
     // clients bound via ruvia::bind_db() / ruvia::bind_redis()) on the exact
     // worker that executes test_app requests and lend them below.
-    [[nodiscard]] event_loop loop() const& noexcept RUVIA_LIFETIMEBOUND;
-    event_loop loop() const&& = delete;
+    [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
+    event_loop_ref loop() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 

@@ -23,7 +23,7 @@
 #include "ruvia/db_migration.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/middleware.h"
 
 namespace ruvia::examples {

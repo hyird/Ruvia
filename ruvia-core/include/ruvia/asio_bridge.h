@@ -27,11 +27,11 @@
 #include <asio/use_awaitable.hpp>
 
 #include "ruvia/blocking_pool_options.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
@@ -352,10 +352,10 @@ asio::io_context& asio_context(worker_runtime&&) = delete;
 // The loop's underlying io_context and executor for native Asio interop.
 // Both borrow the loop's physical context storage, so the loop owner must
 // outlive any I/O bound to them. Empty or retired loops throw std::logic_error.
-[[nodiscard]] asio::io_context& asio_context(const event_loop& loop RUVIA_LIFETIMEBOUND);
-asio::io_context& asio_context(event_loop&&) = delete;
-asio::io_context& asio_context(const event_loop&&) = delete;
-[[nodiscard]] asio::io_context::executor_type asio_executor(const event_loop& loop);
+[[nodiscard]] asio::io_context& asio_context(const event_loop_ref& loop RUVIA_LIFETIMEBOUND);
+asio::io_context& asio_context(event_loop_ref&&) = delete;
+asio::io_context& asio_context(const event_loop_ref&&) = delete;
+[[nodiscard]] asio::io_context::executor_type asio_executor(const event_loop_ref& loop);
 
 struct event_loop_attachment_options final {
     std::size_t queue_capacity_{1024};
@@ -382,7 +382,7 @@ struct event_loop_attachment_options final {
 // The attachment never calls io_context::stop() and never restarts or joins a
 // context it does not own.
 //
-// Retirement runs the same stop/finalize sequence as an event_loop_pool loop.
+// Retirement runs the same stop/finalize sequence as an worker_pool loop.
 // request_stop(), or destroying the attachment, closes admission at once, from any
 // thread, including while another thread is inside run(). Stop callbacks,
 // root tasks, and deferred cleanup then drain, timers are cancelled, and the
@@ -398,7 +398,7 @@ struct event_loop_attachment_options final {
 // std::logic_error to the unhandled-failure diagnostic and terminates,
 // because that work is owned by handlers that will never run.
 //
-// After retirement, event_loop handles become invalid; asio_context() and
+// After retirement, event_loop_ref handles become invalid; asio_context() and
 // asio_executor() throw std::logic_error. The external io_context remains owned
 // by its caller.
 class event_loop_attachment final {
@@ -419,8 +419,8 @@ public:
     event_loop_attachment& operator=(event_loop_attachment&& other) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] event_loop loop() const& noexcept RUVIA_LIFETIMEBOUND;
-    event_loop loop() const&& = delete;
+    [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
+    event_loop_ref loop() const&& = delete;
     // Runs the attached context on the current thread with Ruvia's worker
     // identity installed. A callback may destroy the attachment during run();
     // the caller-owned context must remain alive until this call returns.
@@ -439,7 +439,7 @@ private:
 class event_loop_runner_guard final {
 public:
     explicit event_loop_runner_guard(const event_loop_attachment& attachment);
-    explicit event_loop_runner_guard(const event_loop& loop);
+    explicit event_loop_runner_guard(const event_loop_ref& loop);
     ~event_loop_runner_guard();
 
     event_loop_runner_guard(const event_loop_runner_guard&) = delete;

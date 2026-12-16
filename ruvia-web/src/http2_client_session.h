@@ -13,7 +13,7 @@
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
@@ -66,8 +66,8 @@ class http2_client_session final {
 public:
     // `ping_interval` bounds silence: no received frame for one interval sends
     // a PING, and another silent interval fails the session with timeout.
-    http2_client_session(http_client_connection& handler, client_tcp_transport& transport, task_scope& tasks, const worker_ref& worker_value, std::optional<timeout_duration> ping_interval);
-    http2_client_session(http_client_connection&, client_tcp_transport&, task_scope&, worker_ref&&, std::optional<timeout_duration>) = delete;
+    http2_client_session(http_client_connection& handler, client_tcp_transport& transport, task_group& tasks, const worker_ref& worker_value, std::optional<timeout_duration> ping_interval);
+    http2_client_session(http_client_connection&, client_tcp_transport&, task_group&, worker_ref&&, std::optional<timeout_duration>) = delete;
 
     http2_client_session(const http2_client_session&) = delete;
     http2_client_session& operator=(const http2_client_session&) = delete;
@@ -96,7 +96,7 @@ public:
     void submit_reset(http_stream_id stream_id, http2_error_code error = http2_error_code::cancel) noexcept;
 
     [[nodiscard]] task<http2_client_data_status> send_data(const http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output = nullptr, bool* end_submitted = nullptr);
-    [[nodiscard]] task<http2_client_data_status> finish_request(const http2_client_stream& stream, const http_field_block& trailers, const http_client_output_queue* output = nullptr);
+    [[nodiscard]] task<http2_client_data_status> finish_request(const http2_client_stream& stream, const http_header_block& trailers, const http_client_output_queue* output = nullptr);
     [[nodiscard]] bool output_flushed() const noexcept;
     [[nodiscard]] task<void> wait_output_flushed(const http2_client_stream& stream, const http_client_output_queue* output = nullptr);
 
@@ -107,7 +107,7 @@ private:
     static constexpr std::size_t write_batch_bytes = 4 * http2_default_max_frame_size + 4096;
 
     [[nodiscard]] bool ended(std::uint64_t generation) const noexcept;
-    [[nodiscard]] http_finish_status submit_request_finish(http_stream_id stream_id, const http_field_block& trailers);
+    [[nodiscard]] http_finish_status submit_request_finish(http_stream_id stream_id, const http_header_block& trailers);
     [[nodiscard]] task<void> wait_output_flushed(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output);
     [[nodiscard]] bool should_wait_for_send_window(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output) const noexcept;
 
@@ -131,7 +131,7 @@ private:
 
     http_client_connection& handler_;
     client_tcp_transport& transport_;
-    task_scope& tasks_;
+    task_group& tasks_;
     const worker_ref& worker_;
     std::optional<timeout_duration> ping_interval_;
     std::optional<::ruvia::http2_connection> connection_;

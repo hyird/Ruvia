@@ -49,7 +49,6 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client.h"
@@ -58,7 +57,8 @@
 #include "ruvia/quic_connection_id.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 namespace {
@@ -1114,7 +1114,7 @@ TEST(Ruvia, http3_client_does_not_replay_an_admitted_post_when_drain_ends) {
 
     const auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), config);
-        const auto result = co_await client.ref().post("/drain-interrupted").body("work").send();
+        const auto result = co_await client.executor().post("/drain-interrupted").body("work").send();
         EXPECT_FALSE(result.has_value());
         if (!result) {
             EXPECT_TRUE(result.error().request_written());
@@ -1144,7 +1144,7 @@ TEST(Ruvia, http3_client_reports_the_response_abort_class_to_the_peer) {
         ruvia::http_client client(loop, config);
         std::exception_ptr failure;
         try {
-            auto response = (co_await client.ref().get("/response-budget").send()).value();
+            auto response = (co_await client.executor().get("/response-budget").send()).value();
             const auto body = co_await response.body().read_text();
             EXPECT_FALSE(body.has_value());
             if (!body) {
@@ -1154,7 +1154,7 @@ TEST(Ruvia, http3_client_reports_the_response_abort_class_to_the_peer) {
                 return server.wait_for_response_stop();
             });
             EXPECT_EQ(stop.value(), std::optional(ruvia::http3_error_code::message_error));
-            auto recovery = (co_await client.ref().get("/hello").send()).value();
+            auto recovery = (co_await client.executor().get("/hello").send()).value();
             const auto recovered = (co_await recovery.bytes()).value();
             EXPECT_EQ(recovered.text(), "hello over http/3");
             EXPECT_EQ(recovery.connection_info().id_, response.connection_info().id_);
@@ -1225,7 +1225,7 @@ public:
     }
 
     ruvia::task<ruvia::http_response> route_upload(ruvia::context& context) {
-        (void)co_await context.read_body_text();
+        (void)co_await context.read_body_text_view();
         co_return co_await route(context);
     }
 
@@ -1250,7 +1250,7 @@ public:
     }
 
     ruvia::task<ruvia::http_response> body(ruvia::context& context) {
-        const auto bytes = co_await context.read_body_text();
+        const auto bytes = co_await context.read_body_text_view();
         std::string result(context.early_data() ? "early:" : "one-rtt:");
         result.append(bytes);
         co_return context.text(std::move(result));
@@ -1310,7 +1310,7 @@ public:
         identity_("localhost", "DNS:localhost,DNS:a.localhost,DNS:b.localhost,DNS:c.localhost"),
         app_(ruvia::app()) {
         const auto& key = identity_.private_key_file();
-        app_.workers({.worker_count_ = 4})
+        app_.set_workers({.worker_count_ = 4})
             .set_listeners(
                 {{
                      .address_ = "127.0.0.1",
@@ -1332,7 +1332,7 @@ public:
                         .http3_retry_ = true,
                         .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = key}}},
                     }})
-            .on_start([this] {
+            .add_start_hook([this] {
             started_.set_value();
         });
         auto ready = started_.get_future();
@@ -1423,11 +1423,11 @@ ruvia::test::http3_test_resumption ticket(bool enabled = true) {
     return client.capture_resumption();
 }
 
-ruvia::task<void> exercise_outbound_resumption(ruvia::event_loop loop, ruvia::http_client_config config) {
+ruvia::task<void> exercise_outbound_resumption(ruvia::event_loop_ref loop, ruvia::http_client_config config) {
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        auto client = owner.ref();
+        auto client = owner.executor();
         {
             auto response = (co_await client.get("/resumption/safe").send()).value();
             auto text = (co_await response.bytes()).value();
@@ -1476,7 +1476,7 @@ ruvia::task<void> exercise_outbound_resumption(ruvia::event_loop loop, ruvia::ht
 // while blocked, independent of scheduler and network timing.
 class migration_relay final {
 public:
-    migration_relay(const ruvia::event_loop& loop, asio::ip::udp::endpoint server) :
+    migration_relay(const ruvia::event_loop_ref& loop, asio::ip::udp::endpoint server) :
         socket_(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0}),
         server_(server),
         done_(loop.worker()) {
@@ -1551,7 +1551,7 @@ ruvia::task<void> exercise_blocked_migration(ruvia::event_loop_attachment& attac
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        auto client = owner.ref();
+        auto client = owner.executor();
         {
             ruvia::http_client_request_options warm_options;
             warm_options.dial_host_.emplace("127.0.0.1");
@@ -1571,7 +1571,7 @@ ruvia::task<void> exercise_blocked_migration(ruvia::event_loop_attachment& attac
             }
             complete = true;
         };
-        ruvia::task_scope tasks(loop.worker());
+        ruvia::task_group tasks(loop.worker());
         const auto started = std::chrono::steady_clock::now();
         tasks.spawn(migrate());
         (void)co_await ruvia::sleep_for(loop.worker(), 5ms);
@@ -1605,13 +1605,13 @@ ruvia::task<void> exercise_blocked_migration(ruvia::event_loop_attachment& attac
     }
 }
 
-ruvia::task<void> exercise_outbound_migration(ruvia::event_loop loop, ruvia::http_client_config config) {
+ruvia::task<void> exercise_outbound_migration(ruvia::event_loop_ref loop, ruvia::http_client_config config) {
     config.idle_timeout_ = 30s;
     config.http3_.enable_early_data_ = false;
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        auto client = owner.ref();
+        auto client = owner.executor();
         std::string worker{};
         for (int change = 0; change <= 16; ++change) {
             if (change != 0) {
@@ -1644,7 +1644,7 @@ ruvia::task<void> exercise_outbound_migration(ruvia::event_loop loop, ruvia::htt
     }
 }
 
-ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http_client_config config, ruvia::http_client_config retry_config) {
+ruvia::task<void> exercise_outbound_features(ruvia::event_loop_ref loop, ruvia::http_client_config config, ruvia::http_client_config retry_config) {
     config.idle_timeout_ = 30s;
     config.http3_.enable_early_data_ = false;
     config.advertisements_.receive_origins_ = true;
@@ -1653,7 +1653,7 @@ ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http
     std::optional<ruvia::http_client_advertisement> advertisement;
     std::exception_ptr failure;
     try {
-        auto client = owner.ref();
+        auto client = owner.executor();
         {
             auto response = (co_await client.get("/resumption/advertise").set_header("priority", "u=4, i").send()).value();
             auto text = (co_await response.bytes()).value();
@@ -1680,7 +1680,7 @@ ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http
             EXPECT_EQ(remainder, "u=1,i=1");
         }
         {
-            auto retry_client = retry_owner.ref();
+            auto retry_client = retry_owner.executor();
             auto response = (co_await retry_client.get("/resumption/safe").send()).value();
             auto text = (co_await response.bytes()).value();
             EXPECT_TRUE(response.ok());
@@ -1705,7 +1705,7 @@ ruvia::task<void> exercise_outbound_features(ruvia::event_loop loop, ruvia::http
     }
 }
 
-ruvia::task<void> run_resumption_lane(ruvia::http_client_ref c, ruvia::http_client_ref rc, int lane) {
+ruvia::task<void> run_resumption_lane(ruvia::http_executor c, ruvia::http_executor rc, int lane) {
     for (int round = 0; round < 4; ++round) {
         auto r1 = (co_await c.get("/resumption/retry").send()).value();
         EXPECT_TRUE(r1.ok());
@@ -1725,7 +1725,7 @@ ruvia::task<void> run_resumption_lane(ruvia::http_client_ref c, ruvia::http_clie
     }
 }
 
-ruvia::task<void> exercise_concurrent_early_data_and_retry_worker(ruvia::event_loop loop, ruvia::http_client_config config, ruvia::http_client_config retry_config) {
+ruvia::task<void> exercise_concurrent_early_data_and_retry_worker(ruvia::event_loop_ref loop, ruvia::http_client_config config, ruvia::http_client_config retry_config) {
     config.connection_limits_.max_open_ = 2;
     config.http3_.enable_early_data_ = true;
     config.advertisements_.receive_origins_ = true;
@@ -1735,13 +1735,13 @@ ruvia::task<void> exercise_concurrent_early_data_and_retry_worker(ruvia::event_l
     std::exception_ptr err;
     try {
         {
-            auto seed = (co_await owner.ref().get("/resumption/safe").send()).value();
+            auto seed = (co_await owner.executor().get("/resumption/safe").send()).value();
             EXPECT_TRUE(seed.ok());
             (void)co_await seed.bytes();
         }
-        ruvia::task_scope scope(loop.worker());
+        ruvia::task_group scope(loop.worker());
         for (int lane = 0; lane < 8; ++lane) {
-            scope.spawn(run_resumption_lane(owner.ref(), retry_owner.ref(), lane));
+            scope.spawn(run_resumption_lane(owner.executor(), retry_owner.executor(), lane));
         }
         co_await scope.join();
     } catch (...) {
@@ -1763,7 +1763,7 @@ struct route_observation final {
     bool reused_{false};
 };
 
-ruvia::task<route_observation> observe_route(ruvia::http_client_ref client, ruvia::http_client_request_options options) {
+ruvia::task<route_observation> observe_route(ruvia::http_executor client, ruvia::http_client_request_options options) {
     auto response = (co_await client.get("/resumption/route").configure(std::move(options)).send()).value();
     EXPECT_TRUE(response.ok());
     EXPECT_TRUE(response.protocol_version() == ruvia::http_protocol_version::http3);
@@ -1794,13 +1794,13 @@ ruvia::task<route_observation> observe_route(ruvia::http_client_ref client, ruvi
     return options;
 }
 
-ruvia::task<void> exercise_outbound_routes(ruvia::event_loop loop, ruvia::http_client_config config, std::uint16_t port) {
+ruvia::task<void> exercise_outbound_routes(ruvia::event_loop_ref loop, ruvia::http_client_config config, std::uint16_t port) {
     config.http3_.enable_early_data_ = false;
     config.idle_timeout_ = 10s;
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        const auto client = owner.ref();
+        const auto client = owner.executor();
         const auto authority = [port](std::string_view host) {
             return std::string(host).append(":").append(std::to_string(port));
         };
@@ -1837,17 +1837,17 @@ ruvia::task<void> exercise_outbound_routes(ruvia::event_loop loop, ruvia::http_c
 
 // Each idle period retires the QUIC connection and lets the pool reclaim its
 // owner; resumption state survives only in the pool's per-route ticket cache.
-ruvia::task<route_observation> observe_after_idle(ruvia::event_loop& loop, ruvia::http_client_ref client, ruvia::http_client_request_options options) {
+ruvia::task<route_observation> observe_after_idle(ruvia::event_loop_ref& loop, ruvia::http_executor client, ruvia::http_client_request_options options) {
     (void)co_await ruvia::sleep_for(loop.worker(), 250ms);
     co_return co_await observe_route(client, std::move(options));
 }
 
-ruvia::task<void> exercise_route_tickets(ruvia::event_loop loop, ruvia::http_client_config config, std::uint16_t port) {
+ruvia::task<void> exercise_route_tickets(ruvia::event_loop_ref loop, ruvia::http_client_config config, std::uint16_t port) {
     config.http3_.enable_early_data_ = true;
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        const auto client = owner.ref();
+        const auto client = owner.executor();
         const auto authority = std::string("a.localhost:").append(std::to_string(port));
         const auto first = co_await observe_route(client, route_options(authority));
         EXPECT_FALSE(first.early_);
@@ -1883,7 +1883,7 @@ ruvia::task<void> exercise_route_tickets(ruvia::event_loop loop, ruvia::http_cli
 }
 
 // Alt-Svc is learned and used per route (dial host, dial port, server name).
-ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_client_config config, std::uint16_t tcp_port, std::uint16_t udp_port) {
+ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop_ref loop, ruvia::http_client_config config, std::uint16_t tcp_port, std::uint16_t udp_port) {
     const std::string base_url("https://localhost:" + std::string(std::to_string(tcp_port)));
     config.base_url_ = base_url;
     config.dial_host_ = "127.0.0.1";
@@ -1893,7 +1893,7 @@ ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_cli
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        const auto client = owner.ref();
+        const auto client = owner.executor();
         const auto authority = [tcp_port](std::string_view host) {
             return std::string(host).append(":").append(std::to_string(tcp_port));
         };
@@ -2000,7 +2000,7 @@ ruvia::task<void> exercise_route_alt_svc(ruvia::event_loop loop, ruvia::http_cli
 TEST(Ruvia, http3_outbound_alt_svc_is_learned_and_used_per_route) {
     auto& server = http3_resumption_test::server::shared();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         loops.loop(0).submit(http3_resumption_test::exercise_route_alt_svc(loops.loop(0), server.outbound_config(), server.enabled_tcp_port(), server.enabled_endpoint().port())).take_value().take_value();
@@ -2016,7 +2016,7 @@ TEST(Ruvia, http3_outbound_alt_svc_is_learned_and_used_per_route) {
 TEST(Ruvia, http3_outbound_request_routes_send_their_authority_and_server_name_per_connection) {
     auto& server = http3_resumption_test::server::shared();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         loops.loop(0).submit(http3_resumption_test::exercise_outbound_routes(loops.loop(0), server.outbound_config(), server.enabled_endpoint().port())).take_value().take_value();
@@ -2032,7 +2032,7 @@ TEST(Ruvia, http3_outbound_request_routes_send_their_authority_and_server_name_p
 TEST(Ruvia, http3_outbound_session_tickets_resume_only_their_route) {
     auto& server = http3_resumption_test::server::shared();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         loops.loop(0).submit(http3_resumption_test::exercise_route_tickets(loops.loop(0), server.outbound_config(), server.enabled_endpoint().port())).take_value().take_value();
@@ -2048,7 +2048,7 @@ TEST(Ruvia, http3_outbound_session_tickets_resume_only_their_route) {
 TEST(Ruvia, http3_outbound_idle_reconnect_serves_requests_and_bounds_425_retries) {
     const auto config = http3_resumption_test::server::shared().outbound_config();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         auto loop = loops.loop(0);
@@ -2065,7 +2065,7 @@ TEST(Ruvia, http3_outbound_idle_reconnect_serves_requests_and_bounds_425_retries
 TEST(Ruvia, http3_outbound_consecutive_migrations_wait_for_connection_ids) {
     const auto config = http3_resumption_test::server::shared().outbound_config();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         auto loop = loops.loop(0);
@@ -2260,7 +2260,7 @@ TEST(Ruvia, http3_outbound_advertises_origins_and_reprioritizes_active_streams) 
     const auto config = http3_resumption_test::server::shared().outbound_config();
     const auto retry_config = http3_resumption_test::server::shared().retry_outbound_config();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         auto loop = loops.loop(0);
@@ -2278,7 +2278,7 @@ TEST(Ruvia, http3_outbound_concurrent_early_data_retry_and_goaway_drain_stress) 
     const auto config = http3_resumption_test::server::shared().outbound_config();
     const auto retry_config = http3_resumption_test::server::shared().retry_outbound_config();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 4, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 4, .blocking_pool_ = &blocking});
     loops.start();
     try {
         std::vector<ruvia::root_task<void>> futures{};
@@ -2301,7 +2301,7 @@ TEST(Ruvia, http3_outbound_concurrent_early_data_retry_and_goaway_drain_stress) 
 
 namespace http3_resumption_test {
 
-ruvia::task<void> exercise_continue_timeout_invalid_migration_and_zero_cid(ruvia::event_loop loop, ruvia::http_client_config config, asio::ip::udp::endpoint server_endpoint) {
+ruvia::task<void> exercise_continue_timeout_invalid_migration_and_zero_cid(ruvia::event_loop_ref loop, ruvia::http_client_config config, asio::ip::udp::endpoint server_endpoint) {
     {
         // Zero-length DCID and SCID QUIC v1 Long Header Initial datagram.
         asio::ip::udp::socket raw_udp(ruvia::asio_context(loop), asio::ip::udp::v4());
@@ -2320,7 +2320,7 @@ ruvia::task<void> exercise_continue_timeout_invalid_migration_and_zero_cid(ruvia
     ruvia::http_client owner(loop, config);
     std::exception_ptr failure;
     try {
-        auto client = owner.ref();
+        auto client = owner.executor();
         auto upload = (co_await client.post("/resumption/route")
                            .upload({
                                .expectation_ = ruvia::http_client_request_expectation::continue_,
@@ -2362,7 +2362,7 @@ TEST(Ruvia, http3_outbound_continue_timeout_invalid_migration_ip_and_zero_cid_pa
     auto& shared_server = http3_resumption_test::server::shared();
     const auto config = shared_server.outbound_config();
     ruvia::blocking_pool blocking;
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    ruvia::worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &blocking});
     loops.start();
     try {
         auto loop = loops.loop(0);

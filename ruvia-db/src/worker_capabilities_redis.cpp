@@ -12,7 +12,7 @@
 #include "redis_pool.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/router.h"
 #include "ruvia/test_app.h"
@@ -25,7 +25,7 @@ namespace {
 
 constexpr int redis_capability_start_order = 10;
 
-void* create_redis_registry(const event_loop& loop, const void* app_config, worker_capability_extension::peer_lookup_type, void*) {
+void* create_redis_registry(const event_loop_ref& loop, const void* app_config, worker_capability_extension::peer_lookup_type, void*) {
     const auto* const definitions = static_cast<const std::vector<redis_definition_type>*>(app_config);
     if (definitions == nullptr || definitions->empty()) {
         return nullptr;
@@ -52,14 +52,14 @@ redis_executor resolve_redis(const const_worker_services& services, std::optiona
     const auto clients = services.client_registries();
     if (clients.has_borrowed()) {
         if (const auto* client = static_cast<const redis_client*>(clients.borrowed_extension(type_key<redis_client>(), alias.value_or(default_capability_alias)))) {
-            return redis_executor_access::make_scoped(*client, services.operation_scope(), services.io_metrics(), services.stop_token());
+            return redis_executor_access::make_scoped(*client, services.capability_scope(), services.io_metrics(), services.stop_token());
         }
     }
     const auto* redis = static_cast<const redis_registry*>(clients.capability_registry(type_key<redis_registry>()));
     if (redis == nullptr) {
         throw redis_error(backend_error_code::not_configured, "redis is not configured");
     }
-    return redis_executor_access::make_scoped(redis->runtime_for(alias), services.operation_scope(), services.io_metrics(), {}, services.stop_token());
+    return redis_executor_access::make_scoped(redis->runtime_for(alias), services.capability_scope(), services.io_metrics(), {}, services.stop_token());
 }
 
 }  // namespace

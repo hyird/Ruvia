@@ -29,7 +29,7 @@ class inbound_buffer_budget;
 
 namespace ruvia::detail {
 
-class document_root_publisher;
+class static_root_publisher;
 class worker_codecs;
 
 using access_log_callback_ref = function_ref<void(const access_log_record&) noexcept>;
@@ -156,11 +156,11 @@ struct http_server_options final {
     public:
         document_root_state() noexcept = default;
 
-        [[nodiscard]] static document_root_state refreshing(document_root_publisher& publisher) noexcept {
+        [[nodiscard]] static document_root_state refreshing(static_root_publisher& publisher) noexcept {
             return document_root_state(&publisher);
         }
 
-        [[nodiscard]] document_root_publisher* publisher() const noexcept {
+        [[nodiscard]] static_root_publisher* publisher() const noexcept {
             return publisher_;
         }
 
@@ -178,10 +178,10 @@ struct http_server_options final {
         }
 
     private:
-        explicit document_root_state(document_root_publisher* publisher) noexcept :
+        explicit document_root_state(static_root_publisher* publisher) noexcept :
             publisher_(publisher) {}
 
-        document_root_publisher* publisher_{nullptr};
+        static_root_publisher* publisher_{nullptr};
         document_root_generation* current_{nullptr};
     };
 

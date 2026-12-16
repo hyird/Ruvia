@@ -644,16 +644,16 @@ bool binary_request_head_decoder::finalize(completion_options options) {
     return true;
 }
 
-http_field_block binary_request_head_decoder::extract_push_headers() const {
+http_header_block binary_request_head_decoder::extract_push_headers() const {
     const auto cookie_value = event_.slice(event_.cookie_);
     const auto total_bytes = event_.text_size_ - event_.regular_fields_offset() + (cookie_value.empty() ? 0 : std::string_view("cookie").size());
-    http_field_block block;
+    http_header_block block;
     block.reserve(event_.header_count_ + static_cast<std::size_t>(!cookie_value.empty()), total_bytes);
     event_.visit_headers([&block](http_header_view field, http_field_kind) {
-        http_field_block_access::append_reserved(block, field.name(), field.value());
+        http_header_block_access::append_reserved(block, field.name(), field.value());
     });
     if (!cookie_value.empty()) {
-        http_field_block_access::append_reserved(block, "cookie", cookie_value);
+        http_header_block_access::append_reserved(block, "cookie", cookie_value);
     }
     return block;
 }

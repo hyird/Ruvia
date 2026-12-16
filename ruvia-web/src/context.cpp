@@ -56,8 +56,9 @@
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
 #include "ruvia/json_codec.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/middleware.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
@@ -231,19 +232,19 @@ const context& request_exchange<host_type>::exchange() const noexcept {
 }
 
 template <typename host_type>
-http_response request_exchange<host_type>::body(response_options options) const {
+http_response request_exchange<host_type>::response_body(response_options options) const {
     return detail::make_response(options);
 }
 
 template <typename host_type>
-http_response request_exchange<host_type>::body(outbound_bytes body, response_options options) const {
+http_response request_exchange<host_type>::response_body(outbound_bytes body, response_options options) const {
     auto response = detail::make_response(options);
     response.body(std::move(body).take_text());
     return response;
 }
 
 template <typename host_type>
-http_response request_exchange<host_type>::body(static_text body, response_options options) const {
+http_response request_exchange<host_type>::response_body(static_text body, response_options options) const {
     auto response = detail::make_response(options);
     response.static_body(body);
     return response;
@@ -264,7 +265,7 @@ http_response request_exchange<host_type>::text(static_text body, response_optio
 }
 
 template <typename host_type>
-context_response_editor request_exchange<host_type>::response_policy() & noexcept {
+context_response_editor request_exchange<host_type>::response_overrides() & noexcept {
     return context_response_editor(exchange(), context_response_editor::target_type::policy);
 }
 
@@ -344,12 +345,12 @@ task<http_response> request_exchange<host_type>::file(file_response_options opti
 }
 
 template <typename host_type>
-task<http_response> request_exchange<host_type>::static_file(const static_root& root, static_file_response_options options, response_options head) & {
+task<http_response> request_exchange<host_type>::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) & {
     return static_cast<host_type&>(*this).operation_scope_.attach(detail::context_access::static_file(exchange(), root, options, head));
 }
 
 template <typename host_type>
-http_response request_exchange<host_type>::error(http_error_view info, response_options extra) const {
+http_response request_exchange<host_type>::error_response(http_error_view info, response_options extra) const {
     validate_error_response_options(extra);
     auto response = detail::make_default_error_response(info);
     apply_response_options(response, extra);
@@ -357,8 +358,8 @@ http_response request_exchange<host_type>::error(http_error_view info, response_
 }
 
 template <typename host_type>
-http_response request_exchange<host_type>::error(http_status_code status, response_options extra) const {
-    return error(http_error_view{.status_ = status}, extra);
+http_response request_exchange<host_type>::error_response(http_status_code status, response_options extra) const {
+    return error_response(http_error_view{.status_ = status}, extra);
 }
 
 template <typename host_type>
@@ -696,12 +697,12 @@ task<void> http_interim_response_output::inform(const http_interim_response_head
     return scope_.attach(write_owned(response.status(), http_field_snapshot::interim(response.headers()), std::move(operation), context_value));
 }
 task<void> http_interim_response_output::write_owned(http_status_code status, http_field_snapshot fields, operation_options operation, context& context_value) {
-    auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
+    auto lease = acquire_lane(output_active_, "interim response output is already active");
     if (final_committed_) {
         throw std::logic_error("the final response has already started");
     }
     const http_interim_response_head head(status, fields.view());
-    operation_interrupt interrupt(interrupts_, context_value.worker(), operation, &context_value, &context_access::reset_interrupted_request, "interim response write");
+    operation_abort_guard interrupt(interrupts_, context_value.worker(), operation, &context_value, &context_access::reset_interrupted_request, "interim response write");
     if (write_sync_ != nullptr) {
         interrupt.throw_if_interrupted();
         write_sync_(target_, head);
@@ -719,7 +720,7 @@ task<void> http_interim_response_output::send_continue() {
     if (try_send_continue_sync() || final_committed_) {
         co_return;
     }
-    auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
+    auto lease = acquire_lane(output_active_, "interim response output is already active");
     co_await write_(target_, http_interim_response_head(http_status::continue_));
 }
 }  // namespace ruvia::detail
@@ -1623,11 +1624,11 @@ void require_streaming_identity_request_coding(const http_request& request) {
 }
 
 void require_request_body_read(const operation_steps& steps) {
-    if (steps.interrupted_by(ruvia::operation_interrupt_cause::cancelled)) {
-        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "request body read");
+    if (steps.interrupted_by(ruvia::operation_abort_cause::cancelled)) {
+        ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::cancelled, "request body read");
     }
-    if (steps.interrupted_by(ruvia::operation_interrupt_cause::timed_out)) {
-        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::timed_out, "request body read");
+    if (steps.interrupted_by(ruvia::operation_abort_cause::timed_out)) {
+        ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::timed_out, "request body read");
     }
 }
 
@@ -1826,7 +1827,7 @@ void decoded_request_body_stream::note_failure(const operation_steps& steps) noe
 }
 
 task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::read(operation_options operation) {
-    auto lane = acquire_operation_lane(operation_active_, "request body read is already in progress");
+    auto lane = acquire_lane(operation_active_, "request body read is already in progress");
     if (phase_ == stream_phase::discarded) {
         throw std::logic_error("request body was discarded");
     }
@@ -1912,7 +1913,7 @@ task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::rea
 }
 
 task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_options operation) {
-    auto lane = acquire_operation_lane(operation_active_, "buffered request body operation is already active");
+    auto lane = acquire_lane(operation_active_, "buffered request body operation is already active");
     if (phase_ == stream_phase::discarded) {
         throw std::logic_error("request body was discarded");
     }
@@ -2015,10 +2016,10 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
             const operation_deadline offload_deadline(step_options.timeout_);
             const linked_operation_options offload_options(step_options, storage_.services_.stop_token());
             if (offload_options.options().stop_token_.stop_requested()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
+                operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "request body read");
             }
             if (offload_deadline.expired()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+                operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "request body read");
             }
             std::string offload_encoded;
             inbound_buffer_reservation offload_copy_reservation(account);
@@ -2064,10 +2065,10 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
                 inbound_discard(raw_encoded_, raw_encoded_reservation_);
             }
             if (result.status() == blocking_status::timed_out) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+                operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "request body read");
             }
             if (result.status() == blocking_status::cancelled) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
+                operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "request body read");
             }
             auto outcome = std::move(result).take_value();
             if (moved_raw_encoded) {
@@ -2075,10 +2076,10 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
                 raw_encoded_ = std::move(outcome.encoded_);
             }
             if (offload_options.options().stop_token_.stop_requested()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "request body read");
+                operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "request body read");
             }
             if (offload_deadline.expired()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "request body read");
+                operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "request body read");
             }
             if (!outcome.decoded_.has_value()) {
                 throw make_http_protocol_error(outcome.decoded_.error(), http_coding_field::content_encoding);
@@ -2106,7 +2107,7 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
 }
 
 task<void> decoded_request_body_stream::discard(operation_options operation) {
-    auto lane = acquire_operation_lane(operation_active_, "buffered request body operation is already active");
+    auto lane = acquire_lane(operation_active_, "buffered request body operation is already active");
     if (phase_ == stream_phase::failed) {
         throw std::logic_error("request body consumption previously failed");
     }
@@ -2204,11 +2205,11 @@ std::optional<std::string_view> context_request::header(std::string_view name) c
 }
 
 template <typename host_type>
-const http_field_block& request_exchange<host_type>::trailers() const& noexcept {
+const http_header_block& request_exchange<host_type>::trailers() const& noexcept {
     if (const auto* trailers = exchange().runtime_services().request_trailers()) {
         return trailers->fields();
     }
-    static const http_field_block empty;
+    static const http_header_block empty;
     return empty;
 }
 
@@ -2407,11 +2408,11 @@ http_tunnel& require_route_tunnel(context& context_value) {
 
 }  // namespace detail
 
-task<std::string_view> context::read_body_text(operation_options operation) & {
+task<std::string_view> context::read_body_text_view(operation_options operation) & {
     return operation_scope_.attach(detail::read_unscoped_request_body_text(*this, std::move(operation)));
 }
 
-task<std::span<const std::byte>> context::read_body_bytes(operation_options operation) & {
+task<std::span<const std::byte>> context::read_body_bytes_view(operation_options operation) & {
     return operation_scope_.attach(read_request_body<std::span<const std::byte>>(*this, std::move(operation)));
 }
 

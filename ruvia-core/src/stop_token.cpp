@@ -313,7 +313,7 @@ private:
 
 stop_registration::~stop_registration() {
     // Adopt the registration's reference before a callback target retires.
-    const detail::stop_state_ref anchor(invocation_state_.load(std::memory_order_relaxed));
+    const detail::stop_state_ref anchor(invocation_state_.load(std::memory_order_acquire));
     unlink_and_join(retirement::destroy);
 }
 

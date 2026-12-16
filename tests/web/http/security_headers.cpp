@@ -229,8 +229,8 @@ TEST(Ruvia, security_headers_respect_existing_header_conflict_policy) {
 TEST(Ruvia, security_headers_policy_edits_are_local_to_one_request) {
     auto serve = [](ruvia::context& ctx) -> ruvia::task<void> {
         if (ctx.request().path() == "/edit") {
-            ctx.response_policy().remove_header("x-frame-options");
-            ctx.response_policy().header("X-Report", "edited");
+            ctx.response_overrides().remove_header("x-frame-options");
+            ctx.response_overrides().header("X-Report", "edited");
         }
         ctx.respond(ctx.text("ok"));
         co_return;
@@ -281,7 +281,7 @@ TEST(Ruvia, security_headers_hsts_follows_transport_for_shared_redirect) {
 
     for (const auto conflict : {security_header_conflict_policy::preserve_existing, security_header_conflict_policy::replace_existing}) {
         ruvia::test_app app;
-        app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+        app.set_trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
         app.use<ruvia::security_headers_middleware>(security_headers_config{.existing_headers_ = conflict});
         app.use<ruvia::test::context_callback<decltype(redirect)>>(&redirect);
 
@@ -301,7 +301,7 @@ TEST(Ruvia, security_headers_hsts_follows_transport_for_shared_redirect) {
 TEST(Ruvia, security_headers_hsts_applies_to_https_no_content_and_not_found) {
     using namespace security_header_test;
     ruvia::test_app app;
-    app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+    app.set_trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
     app.use<ruvia::security_headers_middleware>();
     app.use<no_content_on_empty_path>();
 
@@ -318,7 +318,7 @@ TEST(Ruvia, security_headers_hsts_applies_to_https_no_content_and_not_found) {
 TEST(Ruvia, security_headers_hsts_custom_value_can_disable_policy_over_https) {
     using namespace security_header_test;
     ruvia::test_app app;
-    app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+    app.set_trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
     app.use<ruvia::security_headers_middleware>(security_headers_config{
         .custom_headers_ = {{"strict-transport-security", "max-age=0"}},
     });
@@ -384,7 +384,7 @@ TEST(Ruvia, security_headers_middleware_copy_preserves_original_and_replica_head
             co_return;
         };
         ruvia::test_app app;
-        app.trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
+        app.set_trusted_proxies({.cidrs_ = {"192.0.2.1/32"}, .trust_x_forwarded_proto_ = true});
         app.use<forward_security_headers>(&instance);
         app.use<ruvia::test::context_callback<decltype(ok_handler)>>(&ok_handler);
 
@@ -813,11 +813,11 @@ constexpr std::chrono::steady_clock::time_point window_origin{std::chrono::hours
 }
 
 void configure_saturating_limit(ruvia::test_app& app, ruvia::rate_limit_overflow_policy overflow_policy) {
-    app.rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = 2, .window_ = std::chrono::minutes(10), .overflow_policy_ = overflow_policy}, .capacity_per_worker_ = held_addresses.size()});
+    app.set_rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = 2, .window_ = std::chrono::minutes(10), .overflow_policy_ = overflow_policy}, .capacity_per_worker_ = held_addresses.size()});
 }
 
 void configure_window_limit(ruvia::test_app& app, std::size_t max_requests, std::chrono::milliseconds window, std::size_t capacity = ruvia::default_rate_limit_capacity_per_worker) {
-    app.rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = max_requests, .window_ = window}, .capacity_per_worker_ = capacity});
+    app.set_rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = max_requests, .window_ = window}, .capacity_per_worker_ = capacity});
 }
 
 TEST(Ruvia, rate_limit_saturated_table_denies_new_keys_and_keeps_counting_held_keys) {
@@ -1026,7 +1026,7 @@ void populate_dotfile_root(const fs::path& dir) {
     write(dir / ".git" / "config", "[core]");
 }
 
-[[nodiscard]] bool served(const ruvia::static_root& root, std::string_view path) {
+[[nodiscard]] bool served(const ruvia::static_root_snapshot& root, std::string_view path) {
     bool found = false;
     static_cast<void>(ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& ctx) -> ruvia::task<void> {
         found = (co_await ctx.static_file(root, {.relative_path_ = path})).status() == ruvia::http_status::ok;
@@ -1044,7 +1044,7 @@ struct served_body final {
 
 // Serves `path` and reports whether the response names a file for the
 // transport or carries its bytes in memory.
-[[nodiscard]] served_body serve_body(const ruvia::static_root& root, std::string_view path) {
+[[nodiscard]] served_body serve_body(const ruvia::static_root_snapshot& root, std::string_view path) {
     served_body result;
     static_cast<void>(ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& ctx) -> ruvia::task<void> {
         const auto response = co_await ctx.static_file(root, {.relative_path_ = path});
@@ -1079,7 +1079,7 @@ TEST(Ruvia, static_root_hides_dotfiles_even_under_all_policy) {
     ruvia::static_root_options options;
     // The hidden-path default-deny must still keep secrets out of responses.
     options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    ruvia::static_root root(dir, std::move(options));
+    ruvia::static_root_snapshot root(dir, std::move(options));
 
     EXPECT_TRUE(served(root, "app.js"));
     EXPECT_TRUE(!served(root, ".env"));
@@ -1095,7 +1095,7 @@ TEST(Ruvia, static_root_serves_dotfiles_when_opted_in) {
     ruvia::static_root_options options;
     options.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
     options.dotfiles_ = ruvia::static_dotfile_policy::serve;
-    ruvia::static_root root(dir, std::move(options));
+    ruvia::static_root_snapshot root(dir, std::move(options));
 
     EXPECT_TRUE(served(root, ".env"));
     EXPECT_TRUE(served(root, ".git/config"));
@@ -1106,7 +1106,7 @@ TEST(Ruvia, static_root_without_resident_opt_in_stays_file_backed_and_fails_clos
     const ruvia::test::scoped_temp_directory directory("ruvia_static_resident");
     const auto& dir = directory.path();
     populate_resident_root(dir);
-    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
+    ruvia::static_root_snapshot root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
 
     const auto before = serve_body(root, "nested/page.txt");
     EXPECT_EQ(before.status_, ruvia::http_status::ok);
@@ -1128,7 +1128,7 @@ TEST(Ruvia, static_root_resident_opt_in_serves_indexed_bytes_from_memory) {
     const ruvia::test::scoped_temp_directory directory("ruvia_static_resident");
     const auto& dir = directory.path();
     populate_resident_root(dir);
-    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = 32, .resident_budget_bytes_ = 1024});
+    ruvia::static_root_snapshot root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = 32, .resident_budget_bytes_ = 1024});
 
     // Rewrite and delete after indexing: resident files keep serving the
     // indexed bytes; the file over resident_max_bytes_ stays on disk.
@@ -1156,7 +1156,7 @@ TEST(Ruvia, static_root_resident_budget_bounds_the_kept_bytes) {
     populate_resident_root(dir);
     // Index order is large.txt, nested/page.txt, small.txt; only the first
     // eligible files that fit the budget stay resident.
-    ruvia::static_root root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = 9, .resident_budget_bytes_ = 9});
+    ruvia::static_root_snapshot root(dir, {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = 9, .resident_budget_bytes_ = 9});
     EXPECT_TRUE(!serve_body(root, "nested/page.txt").file_backed_);
     EXPECT_TRUE(serve_body(root, "small.txt").file_backed_);
 }

@@ -71,7 +71,7 @@ private:
 
     ruvia::task<ruvia::http_response> asset(ruvia::context& c) {
         const std::array headers{ruvia::http_header_view{"content-type", "text/css"}};
-        co_return c.body(ruvia::static_text("body { color: #234; }\n"), {.headers_ = headers});
+        co_return c.response_body(ruvia::static_text("body { color: #234; }\n"), {.headers_ = headers});
     }
 
     ruvia::task<ruvia::http_response> safe(ruvia::context& c) {
@@ -114,7 +114,7 @@ private:
         while (auto message = co_await socket.read()) {
             // Borrow the payload for the echo; send() holds the read lane until
             // the frame is written, so the next read cannot replace it early.
-            co_await socket.send(std::move(*message));
+            co_await socket.send_borrowed(std::move(*message));
         }
     }
 };
@@ -134,7 +134,7 @@ int main() {
 #endif
             listener_value.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
         }
-        app.workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).server({.compression_ = ruvia::compression_config{.min_bytes_ = 16}}).listen(std::move(listener_value)).run();
+        app.set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).set_server_config({.compression_ = ruvia::compression_config{.min_bytes_ = 16}}).append_listener(std::move(listener_value)).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

@@ -44,7 +44,7 @@
 #ifdef RUVIA_ENABLE_DATABASE
 #include "ruvia/db_executor.h"
 #endif
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_orm.h"
 #endif

@@ -66,7 +66,7 @@ public:
     [[nodiscard]] http_request_trailer_status append(std::string_view name, std::string_view value);
     [[nodiscard]] http_request_trailer_status append(argument_list<http_header_view> fields);
     [[nodiscard]] http_request_trailer_status append(std::span<const http_header> fields);
-    [[nodiscard]] http_request_trailer_status append(const http_field_block& fields);
+    [[nodiscard]] http_request_trailer_status append(const http_header_block& fields);
     // Appends a received trailer section all-or-nothing, as decoded by any
     // protocol version (http1_chunked_body_decoder, HTTP/2 or HTTP/3 message
     // end events). Every field must be a valid regular field with a lowercase
@@ -76,29 +76,29 @@ public:
     // not permitted in request trailers are discarded rather than retained
     // (RFC 9110 section 6.5.1, RFC 9112 section 7.1.2). Consumes the source
     // only on success, taking over its storage when the destination is empty.
-    [[nodiscard]] http_request_trailer_status append_received(http_field_block&& fields);
-    [[nodiscard]] http_field_block take_fields() && noexcept {
+    [[nodiscard]] http_request_trailer_status append_received(http_header_block&& fields);
+    [[nodiscard]] http_header_block take_fields() && noexcept {
         budget_ = http_trailer_section_budget();
         return std::move(fields_);
     }
-    [[nodiscard]] const http_field_block& fields() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const http_header_block& fields() const& noexcept RUVIA_LIFETIMEBOUND {
         return fields_;
     }
-    const http_field_block& fields() const&& = delete;
+    const http_header_block& fields() const&& = delete;
     // Case-insensitive; the first matching field line wins.
     [[nodiscard]] std::optional<std::string_view> field(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> field(std::string_view) const&& = delete;
 
 private:
     friend struct detail::http_validated_trailers_access;
-    http_field_block fields_;
+    http_header_block fields_;
     http_field_section_budget budget_{http_trailer_section_budget()};
 };
 
 namespace detail {
 
 struct http_validated_trailers_access final {
-    static http_request_trailer_status adopt_validated(http_request_trailers& target, http_field_block&& fields, const http_field_section_budget& budget);
+    static http_request_trailer_status adopt_validated(http_request_trailers& target, http_header_block&& fields, const http_field_section_budget& budget);
 };
 
 }  // namespace detail

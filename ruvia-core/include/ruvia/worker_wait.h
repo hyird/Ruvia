@@ -358,8 +358,9 @@ private:
     }
 
     static void run_completion(worker_completion_node* node) noexcept {
-        const auto continuation = static_cast<worker_single_wait_awaiter*>(node)->completion_.continuation();
-        continuation.resume();
+        auto* const waiter = static_cast<worker_single_wait_awaiter*>(node);
+        waiter->bounds_.cancel_deadline();
+        waiter->completion_.continuation().resume();
     }
 
     [[nodiscard]] bool complete_result(wait_result<t_type>&& result_value) noexcept {
@@ -371,7 +372,6 @@ private:
     // unrecoverable and shares the same explicit terminate boundary as
     // worker_signal and timer cancellation.
     void wake() noexcept {
-        bounds_.cancel_deadline();
         const auto worker = state().worker();
         this->next_ = nullptr;
         worker.enqueue_completion_or_terminate(*this);

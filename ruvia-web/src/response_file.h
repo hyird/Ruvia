@@ -507,7 +507,7 @@ inline void close_response_file_descriptor(http_response_file_descriptor::native
 // pool (application::blocking_pool(nullptr)) cannot produce a file body: the
 // read fails with blocking_status::unavailable on every platform.
 //
-// A response framed from an open handle (context::file, static_root) is read
+// A response framed from an open handle (context::file, static_root_snapshot) is read
 // through a duplicate of that handle, so the path is never resolved again.
 //
 // Every file range is re-validated against its snapshot identity on the read

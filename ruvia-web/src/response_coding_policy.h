@@ -17,7 +17,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {

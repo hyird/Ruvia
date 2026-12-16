@@ -31,7 +31,8 @@ enum class http_known_method : std::uint8_t { get,
     unknown };
 
 [[nodiscard]] constexpr std::uint32_t http_known_method_bit(http_known_method method) noexcept {
-    return method == http_known_method::unknown ? 0U : (std::uint32_t{1} << static_cast<std::uint32_t>(method));
+    const auto index = static_cast<std::uint8_t>(method);
+    return index < static_cast<std::uint8_t>(http_known_method::unknown) ? (std::uint32_t{1} << index) : 0U;
 }
 
 // HTTP methods are an extensible, case-sensitive token space. http_known_method is

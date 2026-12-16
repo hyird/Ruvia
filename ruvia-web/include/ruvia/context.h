@@ -51,12 +51,12 @@ class request_state;
 template <typename host_type>
 class request_exchange;
 class env;
-class static_root;
+class static_root_snapshot;
 // Capabilities handlers reach through the orthogonal request contexts; include
 // the defining header where they are used: http_client.h, websocket.h
 // (upgraded_context, websocket), http_tunnel.h (upgraded_context, http_tunnel),
 // streaming.h (multipart_reader) and session.h (ruvia::session).
-class http_client_ref;
+class http_executor;
 class http_client_response;
 class websocket;
 class http_tunnel;
@@ -706,8 +706,8 @@ public:
     // Read after request_body() reaches EOF to observe the complete terminal
     // section. The results borrow this exchange. Trailers never replace
     // initial headers or change route selection.
-    [[nodiscard]] const http_field_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND;
-    const http_field_block& trailers() const&& = delete;
+    [[nodiscard]] const http_header_block& trailers() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_header_block& trailers() const&& = delete;
     [[nodiscard]] std::optional<std::string_view> trailer(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> trailer(std::string_view) const&& = delete;
     [[nodiscard]] http_unique_field_lookup unique_trailer(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
@@ -723,11 +723,11 @@ public:
     // error() 与抛出的错误；builder 不继承它。在 next() 前写入的 header 覆盖
     // handler 的同名字段。header/cookie 覆盖同名或同 cookie 身份的响应字段；
     // append 保留重复语义。
-    // 警告：显式 response_policy().status() 也覆盖错误响应；默认不强制任何状态。
-    // context::response() 观察的是尚未应用 response_policy 的选定响应，不是最终 wire head。
+    // 警告：显式 response_overrides().status() 也覆盖错误响应；默认不强制任何状态。
+    // context::response() 观察的是尚未应用 response_overrides 的选定响应，不是最终 wire head。
     // 提交后任何修改均抛 logic_error。
-    [[nodiscard]] context_response_editor response_policy() & noexcept;
-    context_response_editor response_policy() && = delete;
+    [[nodiscard]] context_response_editor response_overrides() & noexcept;
+    context_response_editor response_overrides() && = delete;
 
     // 流式响应的 writer。流头选项应用到待提交的流响应头；默认选项不做任何事。
     // 提交后传入非默认选项抛 logic_error。先构造候选头再整体应用，失败不改动
@@ -753,9 +753,9 @@ public:
     // response_options set status, header lines, cookies and priority of the
     // built response. A builder only builds: hand the result to respond(), or
     // return it from a buffered route handler.
-    [[nodiscard]] http_response body(response_options options = {}) const;
-    [[nodiscard]] http_response body(outbound_bytes body, response_options options = {}) const;
-    [[nodiscard]] http_response body(static_text body, response_options options = {}) const;
+    [[nodiscard]] http_response response_body(response_options options = {}) const;
+    [[nodiscard]] http_response response_body(outbound_bytes body, response_options options = {}) const;
+    [[nodiscard]] http_response response_body(static_text body, response_options options = {}) const;
 
     // text/plain; charset=UTF-8 with X-Content-Type-Options: nosniff, like
     // stream_text(); a Content-Type or X-Content-Type-Options in options is kept.
@@ -783,8 +783,8 @@ public:
 
     // The status and Content-Type come from `info`; extra.status_ or a
     // Content-Type in extra.headers_ throws std::invalid_argument.
-    [[nodiscard]] http_response error(http_status_code status, response_options extra = {}) const;
-    [[nodiscard]] http_response error(http_error_view info, response_options extra = {}) const;
+    [[nodiscard]] http_response error_response(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] http_response error_response(http_error_view info, response_options extra = {}) const;
 
     // Formats `info` through the active scoped/global on_error handler (or
     // default JSON/text fallback) and stores the resulting response on the
@@ -807,8 +807,8 @@ public:
     //
     // Both copy their options before returning and static_file() pins the
     // root's immutable index. A cold task remains bound to the host's request
-    // scope, but never uses the caller's options or static_root object again.
-    // An empty static_root throws std::logic_error and invalid response_options
+    // scope, but never uses the caller's options or static_root_snapshot object again.
+    // An empty static_root_snapshot throws std::logic_error and invalid response_options
     // throw std::invalid_argument at the call. Path, lookup, representation,
     // precondition and file-open failures return the corresponding error
     // response through on_error (or the default renderer).
@@ -831,10 +831,10 @@ public:
     // interior empty segment, absolute path or embedded NUL), or a request
     // for the root without a directory index, returns 403. An unindexed name
     // returns 404; a file no longer matching the index returns 500.
-    [[nodiscard]] task<http_response> static_file(const static_root& root, static_file_response_options options, response_options head = {}) &;
-    task<http_response> static_file(const static_root&, static_file_response_options, response_options = {}) && = delete;
+    [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) &;
+    task<http_response> static_file(const static_root_snapshot&, static_file_response_options, response_options = {}) && = delete;
     // The public overload requires an lvalue even though the task pins the index.
-    task<http_response> static_file(const static_root&&, static_file_response_options, response_options = {}) = delete;
+    task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) = delete;
 
 private:
     friend host_type;
@@ -896,10 +896,10 @@ public:
     // Pulls remaining request body bytes through body_stream(), decoding
     // Content-Encoding incrementally and caching the decoded body on the
     // context. read_body() returns an owning copy while retaining the cache.
-    [[nodiscard]] task<std::string_view> read_body_text(operation_options operation = {}) &;
-    task<std::string_view> read_body_text(operation_options = {}) && = delete;
-    [[nodiscard]] task<std::span<const std::byte>> read_body_bytes(operation_options operation = {}) &;
-    task<std::span<const std::byte>> read_body_bytes(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::string_view> read_body_text_view(operation_options operation = {}) &;
+    task<std::string_view> read_body_text_view(operation_options = {}) && = delete;
+    [[nodiscard]] task<std::span<const std::byte>> read_body_bytes_view(operation_options operation = {}) &;
+    task<std::span<const std::byte>> read_body_bytes_view(operation_options = {}) && = delete;
     [[nodiscard]] task<std::string> read_body(operation_options operation = {}) &;
     task<std::string> read_body(operation_options = {}) && = delete;
     [[nodiscard]] task<void> discard_body(operation_options operation = {}) &;
@@ -1036,7 +1036,7 @@ private:
 
     // Declared last so it closes first, while every request-owned object and its
     // memory resource are still alive.
-    mutable ::ruvia::operation_scope operation_scope_;
+    mutable ::ruvia::capability_scope operation_scope_;
 };
 
 // Orthogonal request context for negotiated WebSocket and CONNECT / Extended

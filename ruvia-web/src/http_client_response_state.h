@@ -26,6 +26,7 @@
 #include "connection_lifecycle.h"
 #include "http_client_request_storage.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -41,14 +42,13 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
@@ -127,7 +127,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
 
 // Validates an RFC 8441 Extended CONNECT WebSocket response head (HTTP/2 or
 // HTTP/3) and records the negotiated subprotocol and compression on `websocket`.
-void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_field_block& headers, bool stream_ended, std::string_view error_message);
+void accept_extended_connect_websocket_response(http_client_websocket_handshake& websocket, http_status_code status, const http_header_block& headers, bool stream_ended, std::string_view error_message);
 
 // Transport EOF checks the exchange deadline. Only the consumer drains the
 // decoder and validates the final coding boundary.
@@ -710,7 +710,7 @@ private:
     bool chunk_in_flight_{};
 
 public:
-    operation_scope output_scope_;
+    capability_scope output_scope_;
 };
 
 // Transfers the response of an exchange or a push to its consumer once, after
@@ -737,7 +737,7 @@ public:
 private:
     [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> receive_owned(http_client_response pin, std::string_view head_message, operation_options operation);
 
-    operation_scope scope_;
+    capability_scope scope_;
     bool taken_{false};
     bool active_{false};
 };
@@ -787,7 +787,7 @@ public:
     std::vector<http_header> request_headers_;
     http_client_output_queue output_;
     http_client_upload_config config_;
-    http_field_block trailers_;
+    http_header_block trailers_;
     bool abandoned_{};
     std::exception_ptr failure_;
     bool content_released_{};
@@ -1120,11 +1120,11 @@ public:
         pending_.append(chunk);
     }
 
-    void set_headers(http_field_block&& fields) {
+    void set_headers(http_header_block&& fields) {
         headers_reservation_.resize_to(fields.heap_bytes());
         headers_ = std::move(fields);
     }
-    void set_trailers(http_field_block&& fields) {
+    void set_trailers(http_header_block&& fields) {
         trailers_reservation_.resize_to(fields.heap_bytes());
         trailers_ = std::move(fields);
     }
@@ -1321,8 +1321,8 @@ public:
     std::optional<std::uint64_t> content_length_;
     http_client_connection_info connection_info_;
     std::vector<http_client_informational_response> informational_;
-    http_field_block headers_;
-    http_field_block trailers_;
+    http_header_block headers_;
+    http_header_block trailers_;
     http_client_body_buffer buffered_;
     http_client_body_buffer pending_;
     std::size_t offset_{0};
@@ -1332,8 +1332,8 @@ public:
     std::exception_ptr failure_;
     std::size_t references_{1};
     std::optional<std::size_t> collection_limit_;
-    const operation_interrupt* read_operation_{};
-    const operation_interrupt* output_operation_{};
+    const operation_abort_guard* read_operation_{};
+    const operation_abort_guard* output_operation_{};
     std::unique_ptr<http_client_content_decoder> content_decoder_;
     std::optional<::ruvia::http_received_data_credit> data_credit_{};
     http_client_in_flight_reservation body_reservation_;
@@ -1351,10 +1351,10 @@ public:
     bool body_decoded_{false};
     bool body_decode_blocks_forwarding_{false};
     bool informational_failed_{false};
-    operation_interrupt_source interrupt_source_;
+    operation_abort_source interrupt_source_;
     // Declared after every field a body coroutine borrows, so the operation
     // scope closes while they are alive.
-    operation_scope body_operation_scope_;
+    capability_scope body_operation_scope_;
 
 private:
     void detach_transport_bindings() noexcept;
@@ -1463,7 +1463,7 @@ template <typename release_type, typename settle_type>
 }
 
 template <typename release_type, typename settle_type>
-void queue_multiplexed_client_informational(task_scope& tasks, http_client_response_state& response, client_exchange_deadline_tracker& deadlines, const operation_deadline& timeout, std::size_t& borrowed_operations, release_type release, settle_type settle_stream) {
+void queue_multiplexed_client_informational(task_group& tasks, http_client_response_state& response, client_exchange_deadline_tracker& deadlines, const operation_deadline& timeout, std::size_t& borrowed_operations, release_type release, settle_type settle_stream) {
     if (!response.has_informational_callback() || response.informational_active()) {
         return;
     }
@@ -1527,7 +1527,7 @@ private:
 
     http_client_response_state& state_;
     http_client_operation_lane lane_;
-    operation_interrupt interrupt_;
+    operation_abort_guard interrupt_;
 };
 
 enum class http_client_idle_kind : std::uint8_t {

@@ -21,7 +21,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 
 namespace ruvia::detail {
 

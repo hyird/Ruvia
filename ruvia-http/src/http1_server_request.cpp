@@ -186,6 +186,9 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
             request_line_end_ = lf + 1;
             method_bytes_ = line->method_bytes_;
             line_version_ = line->protocol_version_;
+            // Preserve the accepted request version before any header-section
+            // failure so an HTTP/1.0 error response is not upgraded to HTTP/1.1.
+            connection_plan_ = plan_http1_request_connection(line_version_, {.close_ = true});
         } else if (!start.empty() && start != "\r" && !is_http_token_char(static_cast<unsigned char>(start.front()))) {
             // A lone CR may still complete another leading empty line.
             return fail(http_parse_error::invalid_request_line);

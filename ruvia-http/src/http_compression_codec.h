@@ -93,17 +93,14 @@ inline constexpr int zlib_default_mem_level = 8;
 inline constexpr int zlib_gzip_window_bits = 15 + 16;
 inline constexpr int zlib_deflate_window_bits = 15;
 
-[[nodiscard]] inline char* non_null_empty_char_sentinel() noexcept {
-    static char sentinel = 0;
-    return &sentinel;
-}
+inline constexpr char empty_char_sentinel = '\0';
 
 [[nodiscard]] inline const char* non_null_char_data(std::string_view view) noexcept {
-    return view.empty() ? non_null_empty_char_sentinel() : view.data();
+    return view.empty() ? &empty_char_sentinel : view.data();
 }
 
-[[nodiscard]] inline char* non_null_char_data(std::span<char> span) noexcept {
-    return span.empty() ? non_null_empty_char_sentinel() : span.data();
+[[nodiscard]] inline char* non_null_char_data(std::span<char> span, char& empty_scratch) noexcept {
+    return span.empty() ? &empty_scratch : span.data();
 }
 
 // Supplies the next window of `input` once zlib has consumed the previous
@@ -115,7 +112,7 @@ inline void zlib_refill_input(z_stream& stream, std::string_view input, std::siz
     }
     if (supplied == input.size()) {
         if (stream.next_in == nullptr) {
-            stream.next_in = reinterpret_cast<Bytef*>(non_null_empty_char_sentinel());
+            stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(&empty_char_sentinel));
         }
         return;
     }

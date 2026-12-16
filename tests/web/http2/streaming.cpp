@@ -23,13 +23,13 @@
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #include "ruvia/http_client.h"
 #include "ruvia/model_json.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 
 namespace http2_streaming_test {
@@ -135,7 +135,7 @@ class sleeping_stream_routes final {
     }
 
     ruvia::task<ruvia::http_response> bounded_buffered(ruvia::context& context_value) {
-        co_return context_value.text(co_await context_value.read_body_text());
+        co_return context_value.text(co_await context_value.read_body_text_view());
     }
 
     ruvia::task<ruvia::http_response> bounded_delayed_stream(ruvia::context& context_value) {
@@ -160,7 +160,7 @@ class sleeping_stream_routes final {
     // Streams the request body and answers with the byte count.
     // A buffered POST body is readable before the SSE response starts.
     ruvia::task<void> post_sse(ruvia::context& context_value) {
-        const auto received = co_await context_value.read_body_text();
+        const auto received = co_await context_value.read_body_text_view();
         auto writer = context_value.stream_sse();
         if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
@@ -762,12 +762,12 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
         EXPECT_EQ(response_heads, 1U);
         const auto error = ruvia::json_object::parse(body).value();
         const auto status = error.get<std::uint32_t>("status").take_value();
-        const auto code = error.get<ruvia::string>("code").take_value();
+        const auto code = error.get<ruvia::model_string>("code").take_value();
         EXPECT_TRUE(status && *status == 413);
         EXPECT_TRUE(code && code->view() == "request_body_too_large");
         // The rejection owns its message: a borrowed one would serialise a
         // dead stack slot here.
-        const auto detail = error.get<ruvia::string>("detail").take_value();
+        const auto detail = error.get<ruvia::model_string>("detail").take_value();
         EXPECT_TRUE(detail && detail->view() == "request body is too large");
     };
 
@@ -979,7 +979,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_cold_reads
         {
             const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
             ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .versions_ = ruvia::http_client_versions{.http1_ = false}, .push_ = {.enabled_ = true}});
-            auto client_origin = client.ref();
+            auto client_origin = client.executor();
             std::exception_ptr failure;
             try {
                 for (unsigned repeat = 0; repeat != 128; ++repeat) {
@@ -1079,7 +1079,7 @@ TEST(Ruvia, http2_push_queue_overflow_and_disabled_permission_keep_parent_respon
         auto run = [&]() -> ruvia::task<void> {
             const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
             ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .versions_ = ruvia::http_client_versions{.http1_ = false}, .push_ = {.enabled_ = enabled, .max_queued_pushes_ = 1}});
-            auto client_origin = client.ref();
+            auto client_origin = client.executor();
             std::exception_ptr failure;
             try {
                 auto parent_value = (co_await client_origin.get("/two").send()).value();
@@ -1119,7 +1119,7 @@ TEST(Ruvia, http2_push_response_wait_honours_its_operation) {
     auto run = [&]() -> ruvia::task<void> {
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .versions_ = ruvia::http_client_versions{.http1_ = false}, .push_ = {.enabled_ = true}});
-        auto client_origin = client.ref();
+        auto client_origin = client.executor();
         std::exception_ptr failure;
         try {
             auto parent_value = (co_await client_origin.get("/delayed-parent").send()).value();

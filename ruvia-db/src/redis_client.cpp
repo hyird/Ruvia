@@ -17,7 +17,7 @@
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/worker_capability.h"
 
 namespace ruvia::detail {
@@ -111,7 +111,7 @@ task<void> redis_registry::connect(operation_options options) {
         }
     };
 
-    task_scope connect_tasks(runtimes_.front()->worker());
+    task_group connect_tasks(runtimes_.front()->worker());
     std::exception_ptr spawn_failure;
     try {
         for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
@@ -217,17 +217,17 @@ task<void> redis_client_runtime::join() {
     co_await subscriptions_.join();
 }
 
-redis_executor redis_client_runtime::executor(operation_scope& scope, request_io_metrics* io_metrics) {
+redis_executor redis_client_runtime::executor(capability_scope& scope, request_io_metrics* io_metrics) {
     return redis_executor(*this, scope, io_metrics);
 }
 
-redis_executor redis_client_runtime::executor(operation_scope& scope, operation_options options) {
+redis_executor redis_client_runtime::executor(capability_scope& scope, operation_options options) {
     return redis_executor(*this, scope, std::move(options));
 }
 
 class redis_client_state final : public std::enable_shared_from_this<redis_client_state> {
 public:
-    redis_client_state(event_loop loop, const redis_config& config);
+    redis_client_state(event_loop_ref loop, const redis_config& config);
 
     redis_client_state(const redis_client_state&) = delete;
     redis_client_state& operator=(const redis_client_state&) = delete;
@@ -239,7 +239,7 @@ public:
         lifecycle_.emplace(*this, loop_);
     }
     [[nodiscard]] redis_executor executor();
-    [[nodiscard]] redis_executor scoped_executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
+    [[nodiscard]] redis_executor scoped_executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -253,13 +253,13 @@ private:
         return runtime_;
     }
 
-    event_loop loop_;
+    event_loop_ref loop_;
     worker_ref worker_;
     redis_client_runtime runtime_;
     // Retires scopes before backend storage is destroyed.
     std::optional<client_lifecycle<redis_client_state>> lifecycle_;
 };
-redis_client_state::redis_client_state(event_loop loop, const redis_config& config) :
+redis_client_state::redis_client_state(event_loop_ref loop, const redis_config& config) :
     loop_(client_lifecycle<redis_client_state>::require_loop(std::move(loop))),
     worker_(loop_.worker()),
     runtime_(asio_context(loop_), worker_, redis_config_storage(config)) {}
@@ -274,17 +274,17 @@ redis_executor redis_client_state::executor() {
     // Use the client's lifetime as the default, not as an extra user source.
     // A with_options() token replaces it; runtime_.close_now() independently
     // cancels all command pools and subscriptions during client shutdown.
-    return runtime_.executor(lifecycle().operation_scope(), {.stop_token_ = lifecycle().token()});
+    return runtime_.executor(lifecycle().capability_scope(), {.stop_token_ = lifecycle().token()});
 }
 
-redis_executor redis_client_state::scoped_executor(operation_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
+redis_executor redis_client_state::scoped_executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
     lifecycle().require_ready();
     return redis_executor_access::make_scoped(runtime_, scope, io_metrics, {.stop_token_ = lifecycle().token()}, request_stop);
 }
 
 redis_executor redis_executor_access::make_scoped(
     const redis_client& client,
-    operation_scope& scope,
+    capability_scope& scope,
     request_io_metrics* io_metrics,
     const stop_token& request_stop) {
     return client.state_->scoped_executor(scope, io_metrics, request_stop);
@@ -294,7 +294,7 @@ redis_executor redis_executor_access::make_scoped(
 
 namespace ruvia {
 
-redis_client::redis_client(event_loop loop, const redis_config& config) :
+redis_client::redis_client(event_loop_ref loop, const redis_config& config) :
     state_(std::make_shared<detail::redis_client_state>(std::move(loop), config)) {
     state_->init_lifecycle();
 }

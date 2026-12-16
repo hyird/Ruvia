@@ -693,10 +693,10 @@ TEST(Ruvia, db_repository_scalar_results_own_text_across_reads_and_returning) {
         auto read = repository.query_builder("i");
         read.select({"name"});
         const auto one = co_await read.get_scalar<std::string>();
-        const auto many = co_await read.get_scalars<string>();
+        const auto many = co_await read.get_scalars<model_string>();
         auto update = repository.update_builder();
         update.set(entity_type::column<"name">().set(second)).where(entity_type::column<"id">() == 1).returning({"name"});
-        const auto returned_one = co_await update.get_scalar<string>();
+        const auto returned_one = co_await update.get_scalar<model_string>();
         auto remove = repository.delete_builder();
         remove.where(entity_type::column<"id">() > 0).returning({"name"});
         const auto returned_many = co_await remove.get_scalars<std::string>();
@@ -733,7 +733,7 @@ TEST(Ruvia, db_repository_scalar_results_own_text_across_reads_and_returning) {
 
 using nullable_text_array = std::vector<std::optional<std::string>>;
 RUVIA_DB_ENTITY(array_entity, "array_items", db_column<"id", std::int64_t, db_column_options{.primary_key_ = true}>, db_column<"values", nullable_text_array>);
-RUVIA_DB_PROJECTION(array_projection, db_column<"values", std::vector<std::optional<string>>>);
+RUVIA_DB_PROJECTION(array_projection, db_column<"values", std::vector<std::optional<model_string>>>);
 
 TEST(Ruvia, db_repository_array_results_own_tokens_in_scalars_entities_and_projections) {
     const std::string long_text(256, 'x');

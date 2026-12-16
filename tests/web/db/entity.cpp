@@ -32,13 +32,13 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/entity_storage.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_server.h"
 #include "ruvia/model_json.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -46,7 +46,7 @@ namespace db_entity_fixture {
 
 RUVIA_DB_ENTITY(entity, "users", ruvia::db_column<ruvia::fixed_string{"id"}, int>, ruvia::db_column<ruvia::fixed_string{"name"}, std::string, ruvia::db_column_options{.nullable_ = true}>);
 
-RUVIA_DB_ENTITY(owned_type, "owned", ruvia::db_column<"text", ruvia::string>, ruvia::db_column<"values", std::vector<std::optional<std::string>>>);
+RUVIA_DB_ENTITY(owned_type, "owned", ruvia::db_column<"text", ruvia::model_string>, ruvia::db_column<"values", std::vector<std::optional<std::string>>>);
 
 RUVIA_DB_ENTITY(string_array_entity, "string_arrays", ruvia::db_column<"values", std::vector<std::string>>);
 
@@ -204,7 +204,7 @@ TEST(Ruvia, db_entity_numeric_set_accepts_representable_boundaries_and_scalar_wr
 TEST(Ruvia, db_entity_set_owns_nested_values_and_supports_reset) {
     owned_type entity;
     {
-        ruvia::string text(std::string(200, 'x'));
+        ruvia::model_string text(std::string(200, 'x'));
         entity.set<"text">(std::move(text));
         std::vector<std::optional<std::string>> values;
         values.emplace_back(std::string(200, 'y'));
@@ -667,7 +667,7 @@ TEST(Ruvia, db_transaction_can_prepare_cold_operations_while_a_statement_is_runn
         };
         co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
             bool first_completed = false;
-            task_scope running(connected.worker());
+            task_group running(connected.worker());
             running.spawn(run_first(transaction, first_completed));
             std::unique_ptr<queued_transaction_operations> queued;
             bool concurrent_created = false;
@@ -745,7 +745,7 @@ TEST(Ruvia, db_stream_cold_reads_and_close_wait_for_the_started_read_to_finish) 
         const auto prefetched = co_await stream.read();
         EXPECT_TRUE(prefetched && prefetched->at("v").as<std::string_view>() == "prefetched");
         bool first_completed = false;
-        task_scope reading(connected.worker());
+        task_group reading(connected.worker());
         const auto first = [&]() -> task<void> {
             const auto row = co_await stream.read();
             first_completed = row && row->at("v").as<std::string_view>() == "first";
@@ -810,7 +810,7 @@ TEST(Ruvia, db_stream_read_takes_its_own_operation_options) {
             const auto first = co_await stream.read();
             EXPECT_TRUE(first && first->at("v").as<std::string_view>() == "first");
             stop_source stop;
-            task_scope stopper(connected.worker());
+            task_group stopper(connected.worker());
             const auto stop_later = [&]() -> task<void> {
                 (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(30));
                 stop.request_stop();
@@ -1535,7 +1535,7 @@ TEST(Ruvia, db_mariadb_unicode_savepoint_shares_one_timeout_across_both_commands
         const auto executor = connected.executor();
         bool still_active = false;
         co_await executor.in_transaction([&connected, &peer, &still_active](db_transaction& transaction) -> task<void> {
-            task_scope replies(connected.worker());
+            task_group replies(connected.worker());
             const auto release_replies = [&connected, &peer]() -> task<void> {
                 // Each reply takes less than a second; the two together take
                 // longer. A fresh timeout on the second wait would accept it.
@@ -1925,7 +1925,7 @@ ruvia::task<bool> can_create_operation(ruvia::db_client& client) {
 
 TEST(Ruvia, db_client_rejects_duplicate_connect_without_interrupting_startup) {
     ruvia::test::backend_startup_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto loop = pool.loop(0);
     ruvia::db_client client(loop, peer.config());
     pool.start();
@@ -1954,7 +1954,7 @@ TEST(Ruvia, db_client_rejects_duplicate_connect_without_interrupting_startup) {
 
 TEST(Ruvia, db_client_rejects_duplicate_connect_without_closing_connected_client) {
     ruvia::test::backend_startup_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto loop = pool.loop(0);
     ruvia::db_client client(loop, peer.config());
     pool.start();
@@ -1983,7 +1983,7 @@ TEST(Ruvia, db_client_rejects_duplicate_connect_without_closing_connected_client
 
 TEST(Ruvia, db_client_fresh_request_stop_and_loop_stop_share_worker_completion) {
     for (int iteration = 0; iteration < 64; ++iteration) {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::db_client client(pool.loop(0), {.driver_ = ruvia::db_driver::postgresql});
         pool.start();
         std::barrier rendezvous(2);
@@ -2000,7 +2000,7 @@ TEST(Ruvia, db_client_fresh_request_stop_and_loop_stop_share_worker_completion) 
 }
 
 TEST(Ruvia, db_client_cold_connect_can_be_discarded_before_pool_start) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     {
         ruvia::db_client client(pool.loop(0), {.driver_ = ruvia::db_driver::postgresql});
         auto cold = client.connect();
@@ -2045,7 +2045,7 @@ TEST(Ruvia, db_client_event_loop_stop_awaits_retirement_of_pending_authenticatio
 
 TEST(Ruvia, db_client_shutdown_waiters_join_pending_authentication) {
     ruvia::test::backend_startup_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     auto loop = pool.loop(0);
     ruvia::db_client client(loop, peer.config());
     pool.start();
@@ -2111,7 +2111,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(balance, ruvia::decimal),
     RUVIA_DB_COLUMN(joined_on, ruvia::civil_date),
     RUVIA_DB_COLUMN(updated_at, ruvia::utc_microseconds),
-    RUVIA_DB_COLUMN(avatar, ruvia::bytes, {.nullable_ = true}),
+    RUVIA_DB_COLUMN(avatar, ruvia::model_bytes, {.nullable_ = true}),
     RUVIA_DB_COLUMN(metadata, std::string, {.data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true}),
     RUVIA_DB_COLUMN(tags, std::vector<std::string>),
     RUVIA_DB_COLUMN(audit_seq, std::int64_t, {.read_only_ = true}),
@@ -2125,35 +2125,35 @@ RUVIA_DB_PROJECTION(
 RUVIA_MODEL(
     surface_department_dto,
     RUVIA_REQUIRED_FIELD(id, std::int64_t),
-    RUVIA_REQUIRED_FIELD(title, ruvia::string));
+    RUVIA_REQUIRED_FIELD(title, ruvia::model_string));
 
 RUVIA_MODEL(
     surface_account_patch_dto,
-    RUVIA_OPTIONAL_FIELD(handle, ruvia::string),
+    RUVIA_OPTIONAL_FIELD(handle, ruvia::model_string),
     RUVIA_OPTIONAL_FIELD(tier, account_tier),
     RUVIA_OPTIONAL_FIELD(balance, ruvia::decimal),
-    RUVIA_OPTIONAL_FIELD(avatar, ruvia::bytes, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(avatar, ruvia::model_bytes, RUVIA_NULLABLE),
     RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE),
-    RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>),
     RUVIA_OPTIONAL_FIELD(audit_seq, std::int64_t));
 
 RUVIA_MODEL(
     surface_account_dto,
     RUVIA_REQUIRED_FIELD(id, ruvia::uuid),
-    RUVIA_REQUIRED_FIELD(handle, ruvia::string),
+    RUVIA_REQUIRED_FIELD(handle, ruvia::model_string),
     RUVIA_REQUIRED_FIELD(tier, account_tier),
     RUVIA_REQUIRED_FIELD(balance, ruvia::decimal),
     RUVIA_REQUIRED_FIELD(joined_on, ruvia::civil_date),
     RUVIA_REQUIRED_FIELD(updated_at, ruvia::utc_microseconds),
-    RUVIA_OPTIONAL_FIELD(avatar, ruvia::bytes, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(avatar, ruvia::model_bytes, RUVIA_NULLABLE),
     RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object, RUVIA_NULLABLE),
-    RUVIA_REQUIRED_FIELD(tags, ruvia::array<ruvia::string>),
+    RUVIA_REQUIRED_FIELD(tags, ruvia::model_array<ruvia::model_string>),
     RUVIA_OPTIONAL_FIELD(department, surface_department_dto, RUVIA_NULLABLE));
 
 RUVIA_MODEL(
     bad_null_patch,
     RUVIA_OPTIONAL_FIELD(balance, ruvia::decimal),
-    RUVIA_OPTIONAL_FIELD(handle, ruvia::string, RUVIA_NULLABLE));
+    RUVIA_OPTIONAL_FIELD(handle, ruvia::model_string, RUVIA_NULLABLE));
 
 }  // namespace db_entity_interop_test
 
@@ -2227,7 +2227,7 @@ TEST(Ruvia, orm_rich_types_json_serialization_transactional_patch_and_field_comp
     EXPECT_EQ(dto.get<"tier">(), account_tier::enterprise);
     EXPECT_TRUE(dto.is_null<"avatar">());
     ASSERT_TRUE(dto.has_value<"metadata">());
-    const auto theme_lookup = dto.get<"metadata">()->get<ruvia::string>("theme");
+    const auto theme_lookup = dto.get<"metadata">()->get<ruvia::model_string>("theme");
     ASSERT_TRUE(theme_lookup.value().has_value());
     EXPECT_EQ(theme_lookup.value()->view(), "light");
     ASSERT_TRUE(dto.has_value<"department">());

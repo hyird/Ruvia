@@ -26,7 +26,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -73,7 +73,7 @@ constexpr std::size_t chunked_encoded_buffer_bytes = max_http_header_bytes;
 // Publishes the running read's interrupt to the waits below it.
 class read_interrupt_scope final {
 public:
-    read_interrupt_scope(const operation_interrupt*& slot, const operation_interrupt& interrupt) noexcept :
+    read_interrupt_scope(const operation_abort_guard*& slot, const operation_abort_guard& interrupt) noexcept :
         slot_(slot) {
         slot_ = &interrupt;
     }
@@ -84,7 +84,7 @@ public:
     read_interrupt_scope& operator=(const read_interrupt_scope&) = delete;
 
 private:
-    const operation_interrupt*& slot_;
+    const operation_abort_guard*& slot_;
 };
 
 }  // namespace
@@ -250,7 +250,7 @@ std::size_t stream_body_reader::pipeline_size() const noexcept {
 
 task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operation_options operation) {
     require_not_failed();
-    operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
+    operation_abort_guard interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
     try {
         if (chunked()) {
@@ -313,7 +313,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operati
 
 task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_buffer_reservation& body_reservation, std::size_t max_bytes, operation_options operation) {
     require_not_failed();
-    operation_interrupt interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
+    operation_abort_guard interrupt(interrupts_, worker_, operation, &read_cancellation_, &wake_read, "request body read");
     const read_interrupt_scope running(read_interrupt_, interrupt);
     try {
         if (known_length()) {

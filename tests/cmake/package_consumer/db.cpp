@@ -5,7 +5,7 @@
 #include "ruvia/db_config.h"
 #include "ruvia/db_executor.h"
 #endif
-#include "ruvia/event_loop.h"
+#include "ruvia/worker_pool.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_config.h"
 #include "ruvia/redis_executor.h"
@@ -19,7 +19,7 @@
 namespace {
 
 template <typename client_type, typename config_type>
-ruvia::task<bool> rejects_disconnected_executor(ruvia::event_loop loop, config_type config) {
+ruvia::task<bool> rejects_disconnected_executor(ruvia::event_loop_ref loop, config_type config) {
     client_type client(loop, config);
     bool rejected = false;
     try {
@@ -31,7 +31,7 @@ ruvia::task<bool> rejects_disconnected_executor(ruvia::event_loop loop, config_t
     co_return rejected;
 }
 
-ruvia::task<int> check_backends(ruvia::event_loop loop) {
+ruvia::task<int> check_backends(ruvia::event_loop_ref loop) {
 #ifdef RUVIA_ENABLE_MARIADB
     if (!(co_await rejects_disconnected_executor<ruvia::db_client>(loop, ruvia::db_config{.driver_ = ruvia::db_driver::mariadb}))) {
         co_return 1;
@@ -53,7 +53,7 @@ ruvia::task<int> check_backends(ruvia::event_loop loop) {
 }  // namespace
 
 int main() {
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+    ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
     pool.start();
     const auto loop = pool.loop(0);
     auto root = loop.submit(check_backends(loop)).take_value();

@@ -851,6 +851,21 @@ TEST(Ruvia, http1_parse_failure_preserves_accepted_http10_version) {
     EXPECT_TRUE(invalid_framing.head_error_.has_value());
     EXPECT_TRUE(invalid_framing.state_.connection_plan().protocol_version() == http_protocol_version::http10);
     EXPECT_TRUE(invalid_framing.state_.connection_plan().close_policy() == http1_close_policy::close_after_response);
+
+    // Failures during header-section scanning or field parsing must also
+    // preserve the accepted HTTP/1.0 version.
+    const std::string oversized_header = "GET / HTTP/1.0\r\nX-Pad: " + std::string(ruvia::max_http_header_bytes, 'a') + "\r\n\r\n";
+    for (const std::string_view wire : {
+             std::string_view("GET / HTTP/1.0\r\nX-Bad: a\n\r\n"),
+             std::string_view("GET / HTTP/1.0\r\nBad Header: value\r\n\r\n"),
+             std::string_view("POST / HTTP/1.0\r\nContent-Length: nope\r\n\r\n"),
+             std::string_view(oversized_header),
+         }) {
+        const auto failure = parse_http1_request_message(wire);
+        EXPECT_TRUE(failure.head_error_.has_value());
+        EXPECT_EQ(failure.state_.connection_plan().protocol_version(), http_protocol_version::http10);
+        EXPECT_EQ(failure.state_.connection_plan().close_policy(), http1_close_policy::close_after_response);
+    }
 }
 
 TEST(Ruvia, http1_parse_head_failures_close_persistent_connections) {

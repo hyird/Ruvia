@@ -14,7 +14,7 @@
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 class websocket_controller final {
 public:
     RUVIA_CONTROLLER_GROUP("/ws")
@@ -42,7 +42,7 @@ private:
         while (auto message = co_await ws.read()) {
             // Zero-copy echo: the frame borrows the read buffer and keeps the
             // read lane until it is written, preserving the message opcode.
-            co_await ws.send(std::move(*message));
+            co_await ws.send_borrowed(std::move(*message));
         }
     }
 
@@ -50,7 +50,7 @@ private:
         co_await ws.text("welcome");
         while (auto message = co_await ws.read()) {
             if (message->is_text()) {
-                co_await ws.send(std::move(*message));
+                co_await ws.send_borrowed(std::move(*message));
             }
         }
         co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});
@@ -59,7 +59,7 @@ private:
     // close() claims only the write lane, so the pending read below returns
     // nullopt once the peer answers the 4001 Close (or abort() ends it).
     ruvia::task<void> ticker(ruvia::upgraded_context& c, ruvia::websocket& ws) {
-        ruvia::task_scope readers(c.worker());
+        ruvia::task_group readers(c.worker());
         readers.spawn(drain(ws));
         std::exception_ptr failure;
         try {
@@ -97,12 +97,12 @@ private:
 int main() {
     try {
         ruvia::app()
-            .listen({.address_ = "0.0.0.0", .http_ = 8084})
-            .workers({
+            .append_listener({.address_ = "0.0.0.0", .http_ = 8084})
+            .set_workers({
                 .worker_count_ = 2,
                 .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
             })
-            .server({
+            .set_server_config({
                 .max_websocket_message_bytes_ = 16 * 1024 * 1024,
             })
             .run();

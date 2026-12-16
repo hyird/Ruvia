@@ -150,7 +150,7 @@ private:
     std::string_view payload_;
 };
 
-class websocket_connection;
+class websocket_protocol;
 
 enum class websocket_transport_disposition : std::uint8_t { keep_open,
     end_transport };
@@ -200,12 +200,12 @@ enum class websocket_termination : std::uint8_t {
 enum class websocket_output_consume_status : std::uint8_t { pending,
     drained,
     out_of_range };
-enum class websocket_connection_role : std::uint8_t { server,
+enum class websocket_protocol_role : std::uint8_t { server,
     client };
 
 // The pending transport output: frame_bytes() followed by
 // borrowed_payload_bytes(), written in that order. borrowed_payload_bytes() is
-// a payload the driver submitted by reference (websocket_connection::submit_frame
+// a payload the driver submitted by reference (websocket_protocol::submit_frame
 // with a websocket_borrowed_payload); it is empty otherwise.
 class websocket_output_plan final {
 public:
@@ -230,7 +230,7 @@ public:
     }
 
 private:
-    friend class websocket_connection;
+    friend class websocket_protocol;
     constexpr websocket_output_plan(std::string_view bytes_value, std::string_view borrowed_bytes_value, websocket_transport_disposition disposition) noexcept :
         bytes_(bytes_value),
         borrowed_bytes_(borrowed_bytes_value),
@@ -346,7 +346,7 @@ public:
     const websocket_transport_end_event* transport_end() const&& = delete;
 
 private:
-    friend class websocket_connection;
+    friend class websocket_protocol;
     using value_type = std::variant<websocket_message, websocket_ping_event, websocket_pong_event, websocket_close_event, websocket_protocol_error_event, websocket_transport_end_event>;
     template <typename event_type>
     explicit websocket_event(event_type event) noexcept :
@@ -443,7 +443,7 @@ struct websocket_frame_options final {
     bool compress_{true};
 };
 
-// A frame payload websocket_connection::submit_frame() queues by reference
+// A frame payload websocket_protocol::submit_frame() queues by reference
 // instead of copying. Construction rejects temporary owning containers, whose
 // bytes would expire before the transport writes them.
 class websocket_borrowed_payload final {
@@ -484,13 +484,13 @@ struct websocket_receive_storage_budget final {
     void* context_{nullptr};
 };
 
-struct websocket_connection_options final {
+struct websocket_protocol_options final {
     protocol_byte_limit message_limit_{protocol_byte_limit::limited(default_max_websocket_message_bytes)};
     // Additional receive-only ceiling, including message aggregation and inflation.
     // The smaller of this limit and message_limit_ applies to input; output is unchanged.
     protocol_byte_limit receive_message_limit_{};
     websocket_compression compression_{(websocket_compression{})};
-    websocket_connection_role role_{websocket_connection_role::server};
+    websocket_protocol_role role_{websocket_protocol_role::server};
     websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
     // The private deflater of a direction negotiated with context takeover.
@@ -523,15 +523,15 @@ struct websocket_connection_options final {
 // remain valid until next_event(), submit_frame(), submit_close(),
 // consume_output(), or destruction. Input, EOF and abort do not invalidate an
 // in-flight write.
-class websocket_connection final {
+class websocket_protocol final {
 public:
-    explicit websocket_connection(websocket_connection_options options = {});
-    explicit websocket_connection(http_io_buffer& input RUVIA_LIFETIMEBOUND, websocket_connection_options options = {});
-    ~websocket_connection();
-    websocket_connection(const websocket_connection&) = delete;
-    websocket_connection& operator=(const websocket_connection&) = delete;
-    websocket_connection(websocket_connection&&) noexcept;
-    websocket_connection& operator=(websocket_connection&&) noexcept;
+    explicit websocket_protocol(websocket_protocol_options options = {});
+    explicit websocket_protocol(http_io_buffer& input RUVIA_LIFETIMEBOUND, websocket_protocol_options options = {});
+    ~websocket_protocol();
+    websocket_protocol(const websocket_protocol&) = delete;
+    websocket_protocol& operator=(const websocket_protocol&) = delete;
+    websocket_protocol(websocket_protocol&&) noexcept;
+    websocket_protocol& operator=(websocket_protocol&&) noexcept;
 
     // Input may borrow the previous event payload; any required snapshot is
     // taken before reclaiming consumed input storage.

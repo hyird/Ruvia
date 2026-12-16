@@ -46,7 +46,7 @@ public:
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
 
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        c.response_policy().header("X-Static-Middleware", "entered");
+        c.response_overrides().header("X-Static-Middleware", "entered");
         co_await next_value();
         if (const auto* selected = c.response(); selected != nullptr && selected->status() == ruvia::http_status::precondition_failed) {
             c.edit_response().header("X-Static-Status", "precondition-failed");
@@ -61,7 +61,7 @@ struct document_root_files final {
     fs::path public_path_{directory_.path() / "public.txt"};
     fs::path gzip_path_{directory_.path() / "public.txt.gz"};
     std::string gzip_;
-    ruvia::static_root index_;
+    ruvia::static_root_snapshot index_;
 };
 
 [[nodiscard]] const document_root_files& root_files() {
@@ -143,10 +143,10 @@ document_root_files::document_root_files() :
         std::ofstream(gzip_path_, std::ios::binary) << gzip_;
         return directory_.path();
     }()) {
-    ruvia::document_root_config config;
+    ruvia::static_root_publisher_config config;
     config.root_ = directory_.path();
     config.static_options_.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    ruvia::app().document_root(std::move(config)).use<document_root_response_stamp>();
+    ruvia::app().set_static_root(std::move(config)).use<document_root_response_stamp>();
 }
 
 [[nodiscard]] ruvia::test::http_server_fixture document_root_server() {

@@ -26,12 +26,12 @@
 
 namespace ruvia {
 
-class operation_scope;
+class capability_scope;
 template <typename t_type>
 class task;
 template <typename t_type>
 class task_awaiter;
-class task_scope;
+class task_group;
 
 namespace detail {
 struct task_start_access;
@@ -44,7 +44,7 @@ class task_promise;
 template <typename t_type, typename handler_type>
 class task_completion_state;
 
-// Heap-allocated only when a task is attached to an operation_scope. Its fixed
+// Heap-allocated only when a task is attached to an capability_scope. Its fixed
 // address lets scope retirement destroy a cold coroutine while leaving a valid
 // control block for the task owner.
 class scoped_task_node final {
@@ -61,7 +61,7 @@ public:
     scoped_task_node(void* coroutine_address, const worker_ref& worker) noexcept;
 
     ~scoped_task_node() {
-        const auto phase = phase_.load(std::memory_order_relaxed);
+        const auto phase = phase_.load(std::memory_order_acquire);
         if (scope_ != nullptr || phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::retiring) [[unlikely]] {
             terminate_contract_violation();
         }
@@ -87,7 +87,7 @@ public:
     }
 
     [[nodiscard]] bool forbids_owner_move() const noexcept {
-        const auto phase = phase_.load(std::memory_order_relaxed);
+        const auto phase = phase_.load(std::memory_order_acquire);
         return phase == scope_phase::running || phase == scope_phase::retiring;
     }
 
@@ -103,7 +103,7 @@ public:
     void retire_from_scope() noexcept;
 
 private:
-    friend class ::ruvia::operation_scope;
+    friend class ::ruvia::capability_scope;
 
     void inc_ref() noexcept {
         refs_.fetch_add(1, std::memory_order_relaxed);
@@ -115,7 +115,7 @@ private:
     void* coroutine_address_{nullptr};
     // Snapshot the endpoint without extending its lifetime past scope retirement.
     const std::weak_ptr<worker_dispatcher> dispatcher_;
-    operation_scope* scope_{nullptr};
+    capability_scope* scope_{nullptr};
     scoped_task_node* previous_{nullptr};
     scoped_task_node* next_{nullptr};
     // Foreign takeover checks may only observe the phase and weak endpoint.
@@ -127,12 +127,12 @@ static_assert(alignof(scoped_task_node) >= 2);
 [[nodiscard]] void* task_frame_allocate(std::size_t bytes_value, std::size_t alignment);
 void task_frame_deallocate(void* pointer) noexcept;
 
-struct task_scope_completion_node final : worker_completion_node {
-    task_scope* scope_{nullptr};
+struct task_group_completion_node final : worker_completion_node {
+    task_group* scope_{nullptr};
     std::uintptr_t task_raw_{0};
 };
 
-void complete_task_scope_child(task_scope_completion_node& node) noexcept;
+void complete_task_group_child(task_group_completion_node& node) noexcept;
 
 struct task_completion_callback final {
     void* state_{nullptr};
@@ -164,7 +164,7 @@ union task_delivery_storage<true> {
     std::uint8_t empty_;
     std::coroutine_handle<> continuation_;
     task_completion_callback callback_;
-    task_scope_completion_node scope_completion_;
+    task_group_completion_node scope_completion_;
 };
 
 static_assert(std::is_trivially_destructible_v<task_delivery_storage<false>>);
@@ -208,13 +208,13 @@ public:
         kind_ = task_delivery_kind::callback;
     }
 
-    void arm_scope_completion(task_scope* scope, std::uintptr_t task_raw, void (*run)(worker_completion_node*) noexcept) noexcept
+    void arm_scope_completion(task_group* scope, std::uintptr_t task_raw, void (*run)(worker_completion_node*) noexcept) noexcept
         requires(allow_scope_spawn)
     {
         if (kind_ != task_delivery_kind::none) [[unlikely]] {
             scoped_task_node::terminate_contract_violation();
         }
-        auto* const node = ::new (static_cast<void*>(&storage_.scope_completion_)) task_scope_completion_node{};
+        auto* const node = ::new (static_cast<void*>(&storage_.scope_completion_)) task_group_completion_node{};
         node->next_ = nullptr;
         node->run_ = run;
         node->scope_ = scope;
@@ -239,7 +239,7 @@ public:
             }
             case task_delivery_kind::scope_child:
                 if constexpr (allow_scope_spawn) {
-                    complete_task_scope_child(storage_.scope_completion_);
+                    complete_task_group_child(storage_.scope_completion_);
                 } else {
                     scoped_task_node::terminate_contract_violation();
                 }
@@ -403,7 +403,7 @@ private:
     friend class task_completion_state;
     template <typename>
     friend class root_task_state;
-    friend class ruvia::task_scope;
+    friend class ruvia::task_group;
     friend struct task_final_awaiter;
 
     [[nodiscard]] std::exception_ptr take_failure() noexcept {
@@ -420,7 +420,7 @@ private:
 }  // namespace detail
 
 // task is a pointer-sized, structured, lazy coroutine owner. A cold task may be
-// discarded (and optionally attached to an operation_scope) and a completed
+// discarded (and optionally attached to an capability_scope) and a completed
 // task may be destroyed, but a started task must run to completion.
 // Frame allocation happens when the coroutine is called; allocation failure
 // throws std::bad_alloc before a task is returned.
@@ -467,7 +467,7 @@ public:
     [[nodiscard]] task_awaiter<t_type> operator co_await() const&& = delete;
 
 private:
-    friend class operation_scope;
+    friend class capability_scope;
     friend struct detail::task_start_access;
     template <typename>
     friend class detail::task_promise;
@@ -477,7 +477,7 @@ private:
     friend class detail::task_completion_state;
     template <typename>
     friend class detail::root_task_state;
-    friend class task_scope;
+    friend class task_group;
 
     static constexpr std::uintptr_t scoped_tag_bit = 1;
     static constexpr std::uintptr_t expired_raw = scoped_tag_bit;

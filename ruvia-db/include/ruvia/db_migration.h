@@ -13,10 +13,10 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_pool.h"
 
 namespace ruvia {
 
@@ -141,7 +141,7 @@ public:
     // The configuration and migration-table name are copied during construction,
     // so their source storage may be released afterwards. An invalid loop, or a
     // DNS host on a loop without a blocking pool, throws std::invalid_argument.
-    db_migrator(event_loop loop, const db_config& config, const db_migrator_options& options = {});
+    db_migrator(event_loop_ref loop, const db_config& config, const db_migrator_options& options = {});
     ~db_migrator();
 
     db_migrator(const db_migrator&) = delete;
@@ -161,7 +161,7 @@ public:
     task<db_migration_report> migrate(std::span<const db_migration>, operation_options = {}) const&& = delete;
 
     // Startup bridge for the host thread: runs the migrations on a short-lived
-    // one-loop event_loop_pool, whose blocking pool looks a DNS host up, joins
+    // one-loop worker_pool, whose blocking pool looks a DNS host up, joins
     // it and returns the report or rethrows the run's failure. On an event-loop
     // worker it throws std::logic_error before starting another pool.
     static db_migration_report run(const db_config& config, std::span<const db_migration> migrations, const db_migrator_options& options = {}, operation_options operation = {});
@@ -170,7 +170,7 @@ private:
     class storage_type;
     using storage_owner_type = std::unique_ptr<storage_type>;
 
-    [[nodiscard]] static storage_owner_type make_storage(event_loop loop, const db_config& config, const db_migrator_options& options);
+    [[nodiscard]] static storage_owner_type make_storage(event_loop_ref loop, const db_config& config, const db_migrator_options& options);
 
     storage_owner_type storage_;
 };

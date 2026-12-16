@@ -37,8 +37,8 @@ class admin_auth_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         if (!token_.matches(c.request().unique_header("X-Admin-Token"))) {
-            c.response_policy().header("WWW-Authenticate", R"(AdminToken realm="basic-http")");
-            c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}));
+            c.response_overrides().header("WWW-Authenticate", R"(AdminToken realm="basic-http")");
+            c.respond(c.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}));
             co_return;
         }
         co_await next_value();
@@ -48,22 +48,22 @@ private:
     example::header_token token_{"RUVIA_ADMIN_TOKEN"};
 };
 
-RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, ruvia::string), RUVIA_OPTIONAL_FIELD(name, ruvia::string), RUVIA_OPTIONAL_FIELD(active, bool));
+RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(active, bool));
 
 ruvia::task<ruvia::http_response> example_error_handler(ruvia::context& c, ruvia::http_error_view error) {
-    co_return c.error(error);
+    co_return c.error_response(error);
 }
 
 // Prefix-scoped fallbacks: the longest matching registered prefix wins, on
 // whole path segments ("/api" scopes "/api/x" but never "/apix"); requests
 // outside every prefix keep using the app-wide handlers above.
 ruvia::task<ruvia::http_response> api_not_found(ruvia::context& c) {
-    co_return c.error({.status_ = ruvia::http_status::not_found, .code_ = "api_not_found", .message_ = "no such API endpoint"});
+    co_return c.error_response({.status_ = ruvia::http_status::not_found, .code_ = "api_not_found", .message_ = "no such API endpoint"});
 }
 
 ruvia::task<ruvia::http_response> api_error(ruvia::context& c, ruvia::http_error_view error) {
-    c.response_policy().header("X-Api-Error", "true");
-    co_return c.error(error);
+    c.response_overrides().header("X-Api-Error", "true");
+    co_return c.error_response(error);
 }
 
 class basic_http_controller final {
@@ -117,7 +117,7 @@ private:
         body.append("\npage=");
         const auto page_query = c.request().query<std::uint32_t>("page");
         if (!page_query.has_value()) {
-            co_return c.error(page_query.error());
+            co_return c.error_response(page_query.error());
         }
         const std::uint32_t page = (std::max)(std::uint32_t{1}, page_query->value_or(1));
         ruvia::append_decimal(body, page);
@@ -172,12 +172,12 @@ private:
 int main() {
     try {
         ruvia::app()
-            .listen({.address_ = "127.0.0.1", .http_ = 8080})
-            .workers({
+            .append_listener({.address_ = "127.0.0.1", .http_ = 8080})
+            .set_workers({
                 .worker_count_ = 2,
                 .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
             })
-            .server({
+            .set_server_config({
                 .idle_timeout_ = std::chrono::seconds(75),
                 .request_header_timeout_ = std::chrono::seconds(60),
                 .request_body_timeout_ = std::chrono::seconds(60),
@@ -186,8 +186,8 @@ int main() {
                 .max_requests_per_connection_ = 1000,
             })
             .on_error(&example_error_handler)
-            .on_error({.prefix_ = "/api", .handler_ = &api_error})
-            .on_not_found({.prefix_ = "/api", .handler_ = &api_not_found})
+            .on_error_at({.prefix_ = "/api", .handler_ = &api_error})
+            .on_not_found_at({.prefix_ = "/api", .handler_ = &api_not_found})
             .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';

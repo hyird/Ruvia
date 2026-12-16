@@ -240,7 +240,7 @@ constexpr std::size_t min_initial_datagram_bytes = 1200;
 
 }  // namespace
 
-http3_endpoint::http3_endpoint(const http3_worker_services& services, http_server_session_config& session, asio::ip::udp::endpoint endpoint, std::size_t listener_index, task_scope& tasks, connection_count& listener_connections)
+http3_endpoint::http3_endpoint(const http3_worker_services& services, http_server_session_config& session, asio::ip::udp::endpoint endpoint, std::size_t listener_index, task_group& tasks, connection_count& listener_connections)
 #if !defined(_WIN32)
     :
     activated_(services.worker_),

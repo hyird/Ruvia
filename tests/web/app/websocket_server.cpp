@@ -25,15 +25,15 @@
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_protocol.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
@@ -124,7 +124,7 @@ ruvia::task<void> close_under_pending_read(ruvia::websocket& websocket, const ru
     bool cancelled = false;
     {
         ruvia::stop_source stop;
-        ruvia::task_scope reads(worker);
+        ruvia::task_group reads(worker);
         reads.spawn(expect_read_interrupted(websocket.read({.stop_token_ = stop.token()}), std::errc::operation_canceled, cancelled));
         stop.request_stop();
         co_await reads.join();
@@ -136,7 +136,7 @@ ruvia::task<void> close_under_pending_read(ruvia::websocket& websocket, const ru
     const auto resumed = co_await websocket.read();
     EXPECT_TRUE(resumed && resumed->text() == "resume");
     bool ended = false;
-    ruvia::task_scope reads(worker);
+    ruvia::task_group reads(worker);
     reads.spawn(read_to_end(websocket, ended));
     std::exception_ptr failure;
     try {
@@ -246,7 +246,7 @@ ruvia::task<void> serve(ruvia::request_stream& request, observation& observed) {
     }
     if (path == "/wire") {
         for (unsigned index = 0; index < 20; ++index) {
-            request.response_policy().header(std::string("X-Scatter-").append(std::to_string(index)), "owned-handshake-field");
+            request.response_overrides().header(std::string("X-Scatter-").append(std::to_string(index)), "owned-handshake-field");
         }
     }
     if (path == "/exchange") {
@@ -447,7 +447,7 @@ public:
             if (invalid_version) {
                 throw std::logic_error("malformed extended CONNECT needs the raw wire fixture");
             }
-            result_.emplace(unwrap_client(co_await client.ref().connect(destination.authority_).protocol("websocket").target(path).set_header("Sec-WebSocket-Version", "13").set_header("Sec-WebSocket-Protocol", "standalone.v1").set_header("Sec-WebSocket-Extensions", "permessage-deflate").open()));
+            result_.emplace(unwrap_client(co_await client.executor().connect(destination.authority_).protocol("websocket").target(path).set_header("Sec-WebSocket-Version", "13").set_header("Sec-WebSocket-Protocol", "standalone.v1").set_header("Sec-WebSocket-Extensions", "permessage-deflate").open()));
             auto* tunnel = result_->tunnel();
             if (tunnel == nullptr) {
                 throw std::runtime_error("extended CONNECT was refused");
@@ -775,13 +775,13 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     }
     {
         observed.scenario_ = "/shared";
-        auto websocket = unwrap_client(co_await client.ref().websocket("/shared").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
+        auto websocket = unwrap_client(co_await client.executor().websocket("/shared").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
         co_await exchange_fragmented(websocket);
     }
     co_await await_retirement(server, observed);
     {
         observed.scenario_ = "/moved";
-        auto websocket = unwrap_client(co_await client.ref().websocket("/moved").subprotocol("standalone.v1").connect());
+        auto websocket = unwrap_client(co_await client.executor().websocket("/moved").subprotocol("standalone.v1").connect());
         EXPECT_FALSE((co_await websocket.read()).has_value());
         co_await await_retirement(server, observed);
         bool expired = false;
@@ -795,7 +795,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     }
     {
         observed.scenario_ = "/exchange";
-        auto websocket = unwrap_client(co_await client.ref().websocket("/exchange").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
+        auto websocket = unwrap_client(co_await client.executor().websocket("/exchange").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
         EXPECT_EQ(websocket.subprotocol(), "standalone.v1");
         co_await websocket.text(std::string(4096, 'z'));
         auto message = co_await websocket.read();
@@ -852,7 +852,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     }
     {
         observed.scenario_ = "/assemble";
-        auto websocket = unwrap_client(co_await client.ref().websocket("/assemble").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
+        auto websocket = unwrap_client(co_await client.executor().websocket("/assemble").subprotocol("standalone.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
         for (const bool compress : {false, true}) {
             const auto sent_before = websocket.bytes_sent();
             auto message = websocket.begin_binary({.compress_ = compress});
@@ -886,7 +886,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     }
     {
         observed.scenario_ = "/graceful";
-        auto original = unwrap_client(co_await client.ref().websocket("/graceful").subprotocol("standalone.v1").connect());
+        auto original = unwrap_client(co_await client.executor().websocket("/graceful").subprotocol("standalone.v1").connect());
         auto cold_read = original.read({.timeout_ = 20ms});
         auto websocket = std::move(original);
         // The server stays silent until "start", so these client reads can
@@ -900,7 +900,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
         bool cancelled = false;
         {
             ruvia::stop_source stop;
-            ruvia::task_scope reads(websocket.worker());
+            ruvia::task_group reads(websocket.worker());
             reads.spawn(expect_read_interrupted(websocket.read({.stop_token_ = stop.token()}), std::errc::operation_canceled, cancelled));
             auto moved = std::move(websocket);
             stop.request_stop();
@@ -927,7 +927,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     for (const bool deflate : {false, true}) {
         observed.scenario_ = "/count";
         const std::string payload = deflate ? std::string(4096, 'c') : std::string("hello");
-        auto request = client.ref().websocket("/count");
+        auto request = client.executor().websocket("/count");
         request.subprotocol("standalone.v1");
         if (deflate) {
             request.deflate({.compression_ = {.enabled_ = true}});
@@ -953,7 +953,7 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     }
     for (const auto path : {"/forbidden", "/missing-subprotocol", "/cold"}) {
         observed.scenario_ = path;
-        const auto opened = co_await client.ref().websocket(path).connect();
+        const auto opened = co_await client.executor().websocket(path).connect();
         EXPECT_FALSE(opened.has_value());
         if (!opened) {
             const auto& error = opened.error();
@@ -1070,10 +1070,10 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& destination
     {
         observed.scenario_ = "/cancel";
         std::optional<ruvia::websocket> websocket;
-        websocket.emplace(unwrap_client(co_await client.ref().websocket("/cancel").subprotocol("standalone.v1").connect()));
+        websocket.emplace(unwrap_client(co_await client.executor().websocket("/cancel").subprotocol("standalone.v1").connect()));
         auto cold = websocket->read();
         bool ended = false;
-        ruvia::task_scope reads(client.worker());
+        ruvia::task_group reads(client.worker());
         reads.spawn(read_operation_to_end(websocket->read(), ended));
         websocket.reset();
         co_await reads.join();
@@ -1168,12 +1168,12 @@ void exercise_protocol(ruvia::http_client_versions protocol) {
             return serve(request, observed);
         }},
             {.connection_scan_interval_ = 5ms});
-        server.listen({.address_ = "127.0.0.1", .http_ = plain.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .http_ = plain.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         ruvia::listen_config tls{.address_ = "127.0.0.1", .https_ = secure.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::request_stream};
 #if defined(RUVIA_ENABLE_HTTP3)
         tls.http3_ = udp.endpoint().port();
 #endif
-        server.listen(std::move(tls));
+        server.append_listener(std::move(tls));
         std::exception_ptr failure;
         try {
             co_await server.start();

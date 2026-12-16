@@ -12,24 +12,24 @@
 
 #include "connection_lifecycle.h"
 #include "context_access.h"
-#include "document_root_publisher.h"
 #include "rate_limit.h"
 #include "response_coding_policy.h"
 #include "route_table.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/web_worker.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
 #include "ruvia/worker_signal.h"
 #include "server_listener.h"
 #include "server_options.h"
+#include "static_root_publisher.h"
 #include "tls_server.h"
 #include "worker_capabilities.h"
 #include "worker_connections.h"
@@ -46,7 +46,7 @@ namespace ruvia::detail {
 // The endpoint behind every web_worker_ref. Core owns admission: posts go
 // through worker_ref::post_payload and accepted jobs start only while that
 // worker accepts and its stop token is clear. Started jobs run in the worker's
-// task_scope, which the server worker joins before retiring capabilities.
+// task_group, which the server worker joins before retiring capabilities.
 //
 // Escaped handles share this object so their terminal queries (valid,
 // accepting, id, stats) remain safe after the server is gone. The borrowed
@@ -57,7 +57,7 @@ public:
     using job_type = move_only_function<ruvia::task<void>(web_worker_context&)>;
     using completion_type = std::shared_ptr<root_result_state<void>>;
 
-    web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_scope& jobs, const stop_token& stop_token_value);
+    web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_group& jobs, const stop_token& stop_token_value);
 
     web_worker_dispatch(const web_worker_dispatch&) = delete;
     web_worker_dispatch& operator=(const web_worker_dispatch&) = delete;
@@ -84,7 +84,7 @@ private:
     worker_client_registry_view client_registries_;
     const worker_capabilities& capabilities_;
     const env* env_;
-    task_scope& jobs_;
+    task_group& jobs_;
     const stop_token& stop_token_;
     std::atomic_uint64_t accepted_{0};
     std::atomic_uint64_t queue_full_{0};
@@ -204,7 +204,7 @@ private:
     // Borrowed through options_.codecs_ by requests and connections, which
     // all end before it is destroyed.
     worker_codecs codecs_;
-    task_scope background_tasks_;
+    task_group background_tasks_;
     http_server_worker_state worker_state_{http_server_worker_state::fresh};
     bool service_stopped_{false};
     http_server_options options_;

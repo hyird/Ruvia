@@ -172,19 +172,19 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms}).set_listeners({{
-                                                                                                   .address_ = "127.0.0.1",
-                                                                                                   .http_ = http_endpoint.port(),
-                                                                                                   .https_ = https_endpoint.port(),
-                                                                                                   .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                               }})
-        .on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms}).set_listeners({{
+                                                                                                                  .address_ = "127.0.0.1",
+                                                                                                                  .http_ = http_endpoint.port(),
+                                                                                                                  .https_ = https_endpoint.port(),
+                                                                                                                  .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+                                                                                                              }})
+        .add_start_hook([] {
         started.release();
     });
     const auto ip_host = std::move(std::string("127.0.0.1:").append(std::to_string(https_endpoint.port())));
     for (const bool trusted : {false, true}) {
         if (trusted) {
-            app.trusted_proxies({.cidrs_ = {"127.0.0.1/32"}});
+            app.set_trusted_proxies({.cidrs_ = {"127.0.0.1/32"}});
         }
         ruvia::test::app_run runner(app);
         const bool ready = started.try_acquire_for(10s);
@@ -252,7 +252,7 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
         app.request_stop();
         runner.join();
     }
-    app.trusted_proxies({});
+    app.set_trusted_proxies({});
 }
 
 }  // namespace misdirected_request_test

@@ -22,7 +22,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
@@ -162,7 +162,7 @@ private:
 #endif
     std::unordered_map<std::string_view, fill_pointer> fills_;
     std::unordered_map<std::string, std::vector<fill*>, transparent_string_hash, std::equal_to<>> fills_by_tag_;
-    task_scope maintenance_scope_;
+    task_group maintenance_scope_;
 };
 
 }  // namespace ruvia::detail

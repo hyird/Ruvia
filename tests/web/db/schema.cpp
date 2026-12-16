@@ -319,7 +319,7 @@ TEST(Ruvia, db_schema_column_types_respect_backend_precision) {
     EXPECT_NE(pg_migrations[0].sql().find("\"exact\" DECIMAL(3,5) NOT NULL"), std::string_view::npos);
 }
 
-RUVIA_DB_ENTITY(computed_events_entity_type, "computed_events", ruvia::db_column<"first_name", ruvia::string>, ruvia::db_column<"last_name", ruvia::string>, ruvia::db_column<"display_name", ruvia::string, ruvia::db_column_options{.generated_type_ = db_generated_type::stored}>);
+RUVIA_DB_ENTITY(computed_events_entity_type, "computed_events", ruvia::db_column<"first_name", ruvia::model_string>, ruvia::db_column<"last_name", ruvia::model_string>, ruvia::db_column<"display_name", ruvia::model_string, ruvia::db_column_options{.generated_type_ = db_generated_type::stored}>);
 RUVIA_DB_ENTITY(maria_computed_entity_type, "maria_computed", ruvia::db_column<"value", std::int64_t>, ruvia::db_column<"double_value", std::int64_t, ruvia::db_column_options{.generated_type_ = db_generated_type::virtual_, .nullable_ = true}>);
 
 TEST(Ruvia, db_schema_entity_computed_columns_render_and_validate) {

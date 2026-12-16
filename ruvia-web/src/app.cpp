@@ -19,7 +19,6 @@
 #include "app_state.h"
 #include "config_validation.h"
 #include "connection_lifecycle.h"
-#include "document_root_publisher.h"
 #include "http_client_pool.h"
 #include "route_table.h"
 #include "runtime_control.h"
@@ -32,6 +31,7 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
+#include "static_root_publisher.h"
 #include "web_worker_runtime.h"
 #include "worker_capacity.h"
 #if defined(_WIN32)
@@ -210,7 +210,7 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
 
 }  // namespace
 
-application& application::document_root(document_root_config config) & {
+application& application::set_static_root(static_root_publisher_config config) & {
     detail::document_root_config_storage replacement(std::move(config));
     std::optional<detail::document_root_config_storage> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::app_state& state_value) {
@@ -218,7 +218,7 @@ application& application::document_root(document_root_config config) & {
     });
 }
 
-application& application::document_root(std::nullptr_t) & {
+application& application::clear_static_root() & {
     std::optional<detail::document_root_config_storage> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&retired](detail::app_state& state_value) {
         retired = std::exchange(state_value.document_root_config_, std::nullopt);
@@ -233,13 +233,13 @@ void application::edit_configuration(function_ref<void(detail::app_configuration
     edit(state_value.configuration_);
 }
 
-application& application::blocking_pool(blocking_pool_options config) & {
+application& application::set_blocking_pool(blocking_pool_options config) & {
     return detail::mutate_stopped_app(*this, *state_, "cannot change the blocking pool while app is running", [&config](detail::app_state& state_value) {
         state_value.blocking_pool_ = detail::resolve_blocking_pool_options(config);
     });
 }
 
-application& application::blocking_pool(std::nullptr_t) & {
+application& application::disable_blocking_pool() & {
     return detail::mutate_stopped_app(*this, *state_, "cannot change the blocking pool while app is running", [](detail::app_state& state_value) {
         state_value.blocking_pool_.reset();
     });
@@ -263,13 +263,13 @@ application& application::load_dotenv(const std::filesystem::path& path, dotenv_
     return *this;
 }
 
-application& application::workers(application_worker_config config) & {
+application& application::set_workers(application_worker_config config) & {
     return detail::mutate_stopped_app(*this, *state_, "cannot change worker config while app is running", [&config](detail::app_state& state_value) {
         detail::set_worker_config(state_value, config);
     });
 }
 
-application& application::server(server_config config) & {
+application& application::set_server_config(server_config config) & {
     detail::http_server_options validated;
     validated.set_server(config);
     std::optional<server_config> retired_server;
@@ -284,28 +284,28 @@ application& application::server(server_config config) & {
     });
 }
 
-application& application::on_start(app_hook hook) & {
+application& application::add_start_hook(app_hook hook) & {
     return append_app_hook_stopped(*this, *state_, &detail::app_state::on_start_hooks_, std::move(hook), "cannot register on_start hook while app is running", "on_start hook must not be null");
 }
 
-application& application::on_start(std::nullptr_t) & {
+application& application::clear_start_hooks() & {
     return detail::mutate_stopped_app(*this, *state_, "cannot register on_start hook while app is running", [retired = std::vector<detail::callback_registration<app_hook>>{}](detail::app_state& state_value) mutable {
         // The cleared targets retire with this lambda, after the app lock.
         retired.swap(state_value.on_start_hooks_);
     });
 }
 
-application& application::on_stop(app_hook hook) & {
+application& application::add_stop_hook(app_hook hook) & {
     return append_app_hook_stopped(*this, *state_, &detail::app_state::on_stop_hooks_, std::move(hook), "cannot register on_stop hook while app is running", "on_stop hook must not be null");
 }
 
-application& application::on_stop(std::nullptr_t) & {
+application& application::clear_stop_hooks() & {
     return detail::mutate_stopped_app(*this, *state_, "cannot register on_stop hook while app is running", [retired = std::vector<detail::callback_registration<app_hook>>{}](detail::app_state& state_value) mutable {
         retired.swap(state_value.on_stop_hooks_);
     });
 }
 
-application& application::trusted_proxies(trusted_proxy_config config) & {
+application& application::set_trusted_proxies(trusted_proxy_config config) & {
     detail::http_server_options validated;
     validated.set_trusted_proxies(config);
     http_client_ip_extractor retired;
@@ -314,14 +314,14 @@ application& application::trusted_proxies(trusted_proxy_config config) & {
     });
 }
 
-application& application::trusted_proxies(std::nullptr_t) & {
+application& application::clear_trusted_proxies() & {
     http_client_ip_extractor retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot change trusted proxies while app is running", [&retired](detail::app_state& state_value) {
         retired = std::exchange(state_value.options_.trusted_proxies_, http_client_ip_extractor{});
     });
 }
 
-application& application::callbacks(http_server_callbacks callbacks) & {
+application& application::set_callbacks(http_server_callbacks callbacks) & {
     // Built outside the lock; the swapped-out set retires with this lambda,
     // after the app lock, so a target's destructor may reenter the app.
     return detail::mutate_stopped_app(*this, *state_, "cannot change host callbacks while app is running", [replacement = std::make_unique<http_server_callbacks>(std::move(callbacks))](detail::app_state& state_value) mutable {
@@ -330,7 +330,7 @@ application& application::callbacks(http_server_callbacks callbacks) & {
     });
 }
 
-application& application::http_client(http_client_config config) & {
+application& application::register_http_client(http_client_config config) & {
     require_stopped("cannot configure HTTP client while app is running");
     validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
@@ -368,7 +368,7 @@ application& application::http_client(http_client_config config) & {
     }
 }
 
-application& application::http_client(std::nullptr_t) & {
+application& application::clear_http_clients() & {
     std::vector<detail::http_client_definition_type> retired;
     return detail::mutate_stopped_app(*this, *state_, "cannot configure HTTP client while app is running", [&retired](detail::app_state& state_value) {
         retired.swap(state_value.http_clients_);

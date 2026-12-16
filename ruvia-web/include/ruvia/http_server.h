@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_client_types.h"
@@ -586,7 +586,7 @@ struct http_server_callbacks final {
 // they are released on the loop once shutdown has joined every session.
 class http_server final {
 public:
-    http_server(event_loop loop, http_server_callbacks callbacks, server_config config = {});
+    http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config = {});
     ~http_server();
     http_server(const http_server&) = delete;
     http_server& operator=(const http_server&) = delete;
@@ -595,19 +595,15 @@ public:
 
     // Owner loop, before start only: stages owned configuration without
     // loading credentials; start() loads and checks it, dispatch_ included.
-    // listen(config) appends one listener; set_listeners() replaces staged
-    // listeners; listen(nullptr) clears staged listeners.
+    // append_listener(config) appends one staged listener; set_listeners()
+    // replaces staged listeners; clear_listeners() clears staged listeners.
     // Runtime additions use add_listener().
-    http_server& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
-    http_server& listen(listen_config) && = delete;
+    http_server& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
+    http_server& append_listener(listen_config) && = delete;
     http_server& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
     http_server& set_listeners(argument_list<listen_config>) && = delete;
-    template <std::same_as<std::nullptr_t> null_type>
-    http_server& listen(null_type) & RUVIA_LIFETIMEBOUND {
-        return clear_listeners();
-    }
-    template <std::same_as<std::nullptr_t> null_type>
-    http_server& listen(null_type) && = delete;
+    http_server& clear_listeners() & RUVIA_LIFETIMEBOUND;
+    http_server& clear_listeners() && = delete;
     // 整批准备并共享一次提交/回滚；所有配置均就绪后才返回。单个配置用单元素列表。
     // 地址/TLS 配置在调用时复制，继承 socket 的所有权同时转入，包括冷任务。
     [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
@@ -629,11 +625,11 @@ public:
     void adopt(const listener_endpoint&, native_socket, adopt_options = {}) && = delete;
 
     // Before start only. Replaces the complete trusted set atomically; invalid
-    // CIDRs leave it unchanged. An empty config or nullptr trusts no forwarded headers.
-    http_server& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    http_server& trusted_proxies(trusted_proxy_config) && = delete;
-    http_server& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    http_server& trusted_proxies(std::nullptr_t) && = delete;
+    // CIDRs leave it unchanged. An empty config or clear_trusted_proxies() trusts no forwarded headers.
+    http_server& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
+    http_server& set_trusted_proxies(trusted_proxy_config) && = delete;
+    http_server& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
+    http_server& clear_trusted_proxies() && = delete;
     // Owner loop only. Starts every staged service once; a failure closes and
     // joins all prepared resources before propagating. An empty host may start
     // and have services added later.
@@ -682,7 +678,6 @@ public:
     const worker_ref& worker() const&& = delete;
 
 private:
-    http_server& clear_listeners() &;
     // A one-member http_server_group_state: one implementation serves both hosts.
     std::shared_ptr<detail::http_server_group_state> state_;
 };
@@ -707,7 +702,7 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // already built retire on their own loops after their sessions, as at shutdown.
 class http_server_group final : public listener_controls {
 public:
-    http_server_group(argument_list<event_loop> loops, http_server_callbacks_factory callbacks, server_config config = {});
+    http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config = {});
     ~http_server_group();
     http_server_group(const http_server_group&) = delete;
     http_server_group& operator=(const http_server_group&) = delete;
@@ -716,25 +711,21 @@ public:
 
     // Any thread, before start only. start() loads and checks the staged
     // configuration, dispatch_ included.
-    http_server_group& listen(listen_config config) & RUVIA_LIFETIMEBOUND;
-    http_server_group& listen(listen_config) && = delete;
+    http_server_group& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
+    http_server_group& append_listener(listen_config) && = delete;
     http_server_group& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
     http_server_group& set_listeners(argument_list<listen_config>) && = delete;
-    template <std::same_as<std::nullptr_t> null_type>
-    http_server_group& listen(null_type) & RUVIA_LIFETIMEBOUND {
-        return clear_listeners();
-    }
-    template <std::same_as<std::nullptr_t> null_type>
-    http_server_group& listen(null_type) && = delete;
+    http_server_group& clear_listeners() & RUVIA_LIFETIMEBOUND;
+    http_server_group& clear_listeners() && = delete;
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
     task<void> add_connection_service(worker_ref, listen_config) && = delete;
     // Before start only; replaces the complete set on every worker. Parsing
     // and allocation finish before publication; invalid input changes nothing.
-    // An empty config or nullptr trusts no forwarded headers.
-    http_server_group& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    http_server_group& trusted_proxies(trusted_proxy_config) && = delete;
-    http_server_group& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND;
-    http_server_group& trusted_proxies(std::nullptr_t) && = delete;
+    // An empty config or clear_trusted_proxies() trusts no forwarded headers.
+    http_server_group& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
+    http_server_group& set_trusted_proxies(trusted_proxy_config) && = delete;
+    http_server_group& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
+    http_server_group& clear_trusted_proxies() && = delete;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without
     // cancelling unrelated caller work.
@@ -755,7 +746,6 @@ public:
 
 private:
     explicit http_server_group(std::shared_ptr<detail::http_server_group_state> state);
-    http_server_group& clear_listeners() &;
     std::shared_ptr<detail::http_server_group_state> state_;
 };
 

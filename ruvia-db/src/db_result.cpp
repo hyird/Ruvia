@@ -57,14 +57,14 @@ db_value::db_value(std::string_view value) noexcept :
 db_value::db_value(byte_view value) noexcept :
     storage_(std::in_place_type<borrowed_bytes>, value) {}
 
-db_value::db_value(const ruvia::bytes& value) noexcept :
+db_value::db_value(const ruvia::model_bytes& value) noexcept :
     storage_(std::in_place_type<borrowed_bytes>, value.view()) {}
 
 db_value::db_value(std::in_place_type_t<std::string>, std::string value) noexcept :
     storage_(std::in_place_type<std::string>, std::move(value)) {}
 
-db_value::db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value) noexcept :
-    storage_(std::in_place_type<ruvia::bytes>, std::move(value)) {}
+db_value::db_value(std::in_place_type_t<ruvia::model_bytes>, ruvia::model_bytes value) noexcept :
+    storage_(std::in_place_type<ruvia::model_bytes>, std::move(value)) {}
 
 db_value::db_value(const uuid& value) noexcept :
     storage_(std::in_place_type<uuid>, value) {}
@@ -88,8 +88,8 @@ db_value::db_value(const db_value& other) :
     storage_(std::visit(
         [](const auto& value) -> storage_type {
             using value_type = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<value_type, ruvia::bytes>) {
-                return storage_type(std::in_place_type<ruvia::bytes>, value.clone());
+            if constexpr (std::is_same_v<value_type, ruvia::model_bytes>) {
+                return storage_type(std::in_place_type<ruvia::model_bytes>, value.clone());
             } else {
                 return storage_type(std::in_place_type<value_type>, value);
             }
@@ -114,7 +114,7 @@ db_value_type db_value::type() const noexcept {
             return db_value_type::double_;
         } else if constexpr (std::is_same_v<value_type, bool>) {
             return db_value_type::bool_;
-        } else if constexpr (std::is_same_v<value_type, borrowed_bytes> || std::is_same_v<value_type, ruvia::bytes>) {
+        } else if constexpr (std::is_same_v<value_type, borrowed_bytes> || std::is_same_v<value_type, ruvia::model_bytes>) {
             return db_value_type::bytes;
         } else if constexpr (std::is_same_v<value_type, ::ruvia::civil_date>) {
             return db_value_type::civil_date;
@@ -139,7 +139,7 @@ std::string_view db_value::text() const& {
 }
 
 byte_view db_value::bytes() const& {
-    if (const auto* owned = std::get_if<ruvia::bytes>(&storage_)) {
+    if (const auto* owned = std::get_if<ruvia::model_bytes>(&storage_)) {
         return owned->view();
     }
     return std::get<borrowed_bytes>(storage_).view();
@@ -603,16 +603,16 @@ tl::expected<std::optional<std::string_view>, conversion_error> db_field_decoder
     return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database field has no raw text view"));
 }
 
-tl::expected<std::optional<ruvia::bytes>, conversion_error> db_field_decoder::to_bytes(const db_field& field) {
+tl::expected<std::optional<ruvia::model_bytes>, conversion_error> db_field_decoder::to_bytes(const db_field& field) {
     const auto* slot = field.slot_ptr();
     if (slot == nullptr || slot->kind_ == db_cell_kind::null_value) {
-        return decode_result<ruvia::bytes>(tl::in_place, std::nullopt);
+        return decode_result<ruvia::model_bytes>(tl::in_place, std::nullopt);
     }
     if (slot->kind_ == db_cell_kind::wire_bytes || slot->kind_ == db_cell_kind::uuid) {
-        return decode_result<ruvia::bytes>(tl::in_place, std::in_place, ruvia::bytes(*field.raw_bytes()));
+        return decode_result<ruvia::model_bytes>(tl::in_place, std::in_place, ruvia::model_bytes(*field.raw_bytes()));
     }
     if (slot->kind_ == db_cell_kind::wire_text) {
-        return decode_result<ruvia::bytes>(tl::in_place, std::in_place, ruvia::bytes(as_bytes(*field.raw_text())));
+        return decode_result<ruvia::model_bytes>(tl::in_place, std::in_place, ruvia::model_bytes(as_bytes(*field.raw_text())));
     }
     return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "database field cannot be converted to bytes"));
 }
@@ -712,7 +712,7 @@ tl::expected<std::optional<db_value>, conversion_error> db_field_decoder::to_db_
         case db_cell_kind::wire_text:
             return decode_result<db_value>(tl::in_place, std::in_place, db_value_access::owned_string(std::string(*field.raw_text())));
         case db_cell_kind::wire_bytes:
-            return decode_result<db_value>(tl::in_place, std::in_place, db_value_access::owned_bytes(ruvia::bytes(*field.raw_bytes())));
+            return decode_result<db_value>(tl::in_place, std::in_place, db_value_access::owned_bytes(ruvia::model_bytes(*field.raw_bytes())));
         case db_cell_kind::boolean:
             return decode_result<db_value>(tl::in_place, std::in_place, db_value(slot->primary_ != 0));
         case db_cell_kind::signed_int:
@@ -1095,10 +1095,10 @@ void decode_postgresql_bytea_into(std::vector<std::byte>& decoded, std::string_v
 
 }  // namespace
 
-bytes unescape_postgresql_bytea(std::string_view text) {
+model_bytes unescape_postgresql_bytea(std::string_view text) {
     std::vector<std::byte> decoded;
     decode_postgresql_bytea_into(decoded, text);
-    return bytes(std::move(decoded));
+    return model_bytes(std::move(decoded));
 }
 
 void append_unescaped_postgresql_bytea(db_rows_storage& storage, std::string_view text) {

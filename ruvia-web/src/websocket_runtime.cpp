@@ -1,4 +1,4 @@
-#include "websocket_session.h"
+#include "websocket_runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -25,13 +25,14 @@
 #include "ruvia/crypto.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket.h"
-#include "ruvia/websocket_connection.h"
-#include "ruvia/websocket_session.h"
+#include "ruvia/websocket_protocol.h"
+#include "ruvia/websocket_runtime.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
@@ -151,7 +152,7 @@ void restart_websocket_pong_window(websocket_liveness_state_type& state_value, s
     return any ? std::optional(interval) : std::nullopt;
 }
 
-task<void> join_websocket_session(websocket_session_core& core) {
+task<void> join_websocket_session(websocket_runtime_core& core) {
     co_await core.detach_and_drain_writes();
     if (auto failure = core.take_background_failure()) {
         std::rethrow_exception(failure);
@@ -221,13 +222,13 @@ task<void> websocket_write_lane::wait_for_idle(bool for_reader, duplex_read_chec
 
 // One operation's deadline and stop token. Both deliver on this worker
 // and only flag the interruption; the operation unwinds at its next wait.
-class websocket_session_core::operation_interrupt_registration final {
+class websocket_runtime_core::operation_interrupt_registration final {
 public:
-    operation_interrupt_registration(websocket_session_core& connection, operation_lane lane, const operation_options& options) {
+    operation_interrupt_registration(websocket_runtime_core& connection, operation_lane lane, const operation_options& options) {
         if (options.timeout_.has_value()) {
             (void)timer_.schedule(connection.worker_, options.timeout_->deadline_from(std::chrono::steady_clock::now()), [&connection, lane](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
-                    connection.interrupt(lane, operation_interrupt::timed_out);
+                    connection.interrupt(lane, operation_abort_guard::timed_out);
                 }
             });
         }
@@ -246,9 +247,9 @@ private:
     std::optional<worker_cancellation_registration<cancellation_target_type>> cancellation_;
 };
 
-class websocket_session_core::write_guard_type final {
+class websocket_runtime_core::write_guard_type final {
 public:
-    explicit write_guard_type(websocket_session_core& connection, write_boundary boundary) :
+    explicit write_guard_type(websocket_runtime_core& connection, write_boundary boundary) :
         connection_(connection),
         pong_window_(boundary == write_boundary::reader_poll ? pong_window_policy::preserve : pong_window_policy::restart) {
         if (boundary != write_boundary::heartbeat_handoff) {
@@ -273,13 +274,13 @@ public:
     write_guard_type& operator=(const write_guard_type&) = delete;
 
 private:
-    websocket_session_core& connection_;
+    websocket_runtime_core& connection_;
     pong_window_policy pong_window_;
 };
 
-class websocket_session_core::write_operation_lease_type final {
+class websocket_runtime_core::write_operation_lease_type final {
 public:
-    explicit write_operation_lease_type(websocket_session_core& connection) :
+    explicit write_operation_lease_type(websocket_runtime_core& connection) :
         connection_(&connection) {
         if (connection_->write_active_) {
             connection_ = nullptr;
@@ -305,7 +306,7 @@ public:
     }
 
 private:
-    websocket_session_core* connection_;
+    websocket_runtime_core* connection_;
 };
 
 // Submits an application payload by reference. Its owner is the caller of
@@ -314,9 +315,9 @@ private:
 // guard aborts protocol and transport: every exit after the submit,
 // exceptions and frame destruction included, leaves no view the protocol
 // could still copy or send.
-class websocket_session_core::borrowed_frame_guard_type final {
+class websocket_runtime_core::borrowed_frame_guard_type final {
 public:
-    borrowed_frame_guard_type(websocket_session_core& connection, websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent) :
+    borrowed_frame_guard_type(websocket_runtime_core& connection, websocket_opcode opcode, std::string_view payload, bool compress, websocket_write_extent extent) :
         connection_(&connection) {
         const websocket_frame_options options{.final_ = extent != websocket_write_extent::fragment, .compress_ = compress};
         const bool borrow = [&] {
@@ -357,12 +358,12 @@ public:
     }
 
 private:
-    websocket_session_core* connection_;
+    websocket_runtime_core* connection_;
 };
 
-class websocket_session_core::read_guard_type final {
+class websocket_runtime_core::read_guard_type final {
 public:
-    explicit read_guard_type(websocket_session_core& connection) :
+    explicit read_guard_type(websocket_runtime_core& connection) :
         connection_(connection) {
         if (connection_.reading_) {
             throw std::logic_error("concurrent websocket reads are not supported");
@@ -386,10 +387,10 @@ public:
     }
 
 private:
-    websocket_session_core& connection_;
+    websocket_runtime_core& connection_;
 };
 
-websocket_session_core::websocket_session_core(duplex_byte_transport transport, const worker_ref& worker_value, websocket_session_options options) :
+websocket_runtime_core::websocket_runtime_core(duplex_byte_transport transport, const worker_ref& worker_value, websocket_runtime_options options) :
     transport_(transport),
     worker_(worker_value),
     lifecycle_options_(normalize_websocket_lifecycle_options(options.lifecycle_)),
@@ -398,7 +399,7 @@ websocket_session_core::websocket_session_core(duplex_byte_transport transport, 
     protocol_(buffer_,
         [&] {
             auto& protocol_options = options.protocol_;
-            if (protocol_options.role_ == websocket_connection_role::client && protocol_options.mask_key_generator_ == nullptr) {
+            if (protocol_options.role_ == websocket_protocol_role::client && protocol_options.mask_key_generator_ == nullptr) {
                 protocol_options.mask_key_generator_ = &generate_mask_key;
             }
             if (options.inbound_ != nullptr) {
@@ -416,7 +417,7 @@ websocket_session_core::websocket_session_core(duplex_byte_transport transport, 
     inbound_append(buffer_, buffer_reservation_, options.initial_bytes_.view());
 }
 
-websocket_session_core::~websocket_session_core() {
+websocket_runtime_core::~websocket_runtime_core() {
     join_operations_.close();
     close_operations_.close();
     if (facade_) {
@@ -427,12 +428,12 @@ websocket_session_core::~websocket_session_core() {
     }
 }
 
-void websocket_session_core::bind_scanner(connection_scanner::entry& entry) {
+void websocket_runtime_core::bind_scanner(connection_scanner::entry& entry) {
     scanner_entry_ = &entry;
-    entry.register_periodic_check(periodic_check_, this, &websocket_session_core::heartbeat_tick_thunk);
+    entry.register_periodic_check(periodic_check_, this, &websocket_runtime_core::heartbeat_tick_thunk);
 }
 
-std::shared_ptr<websocket_state> websocket_session_core::open() {
+std::shared_ptr<websocket_state> websocket_runtime_core::open() {
     require_current_worker();
     if (facade_ != nullptr || liveness_stopped_) {
         throw std::logic_error("websocket session was already opened");
@@ -443,7 +444,7 @@ std::shared_ptr<websocket_state> websocket_session_core::open() {
     return state;
 }
 
-void websocket_session_core::arm_liveness_timer() noexcept {
+void websocket_runtime_core::arm_liveness_timer() noexcept {
     if (scanner_entry_ != nullptr || liveness_stopped_ || !liveness_interval_.has_value() || !liveness_active()) {
         return;
     }
@@ -460,15 +461,15 @@ void websocket_session_core::arm_liveness_timer() noexcept {
     }
 }
 
-void websocket_session_core::heartbeat_tick_thunk(void* target, std::int64_t now) noexcept {
-    static_cast<websocket_session_core*>(target)->heartbeat_tick(now);
+void websocket_runtime_core::heartbeat_tick_thunk(void* target, std::int64_t now) noexcept {
+    static_cast<websocket_runtime_core*>(target)->heartbeat_tick(now);
 }
 
-bool websocket_session_core::generate_mask_key(void* /*context*/, websocket_mask_key& key) noexcept {
+bool websocket_runtime_core::generate_mask_key(void* /*context*/, websocket_mask_key& key) noexcept {
     return fill_random_bytes(key);
 }
 
-bool websocket_session_core::resize_receive_storage(void* context, std::size_t bytes) noexcept {
+bool websocket_runtime_core::resize_receive_storage(void* context, std::size_t bytes) noexcept {
     try {
         static_cast<inbound_buffer_reservation*>(context)->resize_to(bytes);
         return true;
@@ -477,15 +478,15 @@ bool websocket_session_core::resize_receive_storage(void* context, std::size_t b
     }
 }
 
-void websocket_session_core::throw_if_read_interrupted_thunk(void* target) {
-    static_cast<const websocket_session_core*>(target)->throw_if_read_interrupted();
+void websocket_runtime_core::throw_if_read_interrupted_thunk(void* target) {
+    static_cast<const websocket_runtime_core*>(target)->throw_if_read_interrupted();
 }
 
-void websocket_session_core::throw_if_write_interrupted_thunk(void* target) {
-    static_cast<const websocket_session_core*>(target)->throw_if_write_interrupted();
+void websocket_runtime_core::throw_if_write_interrupted_thunk(void* target) {
+    static_cast<const websocket_runtime_core*>(target)->throw_if_write_interrupted();
 }
 
-void websocket_session_core::touch_activity() noexcept {
+void websocket_runtime_core::touch_activity() noexcept {
     if (scanner_entry_ != nullptr) {
         scanner_entry_->touch();
     } else if (external_activity_ms_ != nullptr) {
@@ -495,42 +496,42 @@ void websocket_session_core::touch_activity() noexcept {
     }
 }
 
-std::int64_t websocket_session_core::last_active_ms() const noexcept {
+std::int64_t websocket_runtime_core::last_active_ms() const noexcept {
     if (scanner_entry_ != nullptr) {
         return scanner_entry_->last_active_ms();
     }
     return external_activity_ms_ != nullptr ? *external_activity_ms_ : local_activity_ms_;
 }
 
-void websocket_session_core::require_current_worker() const noexcept {
+void websocket_runtime_core::require_current_worker() const noexcept {
     if (!worker_.is_current()) {
         std::terminate();
     }
 }
 
-void websocket_session_core::cancel_operation_by_id(std::uint64_t id) noexcept {
+void websocket_runtime_core::cancel_operation_by_id(std::uint64_t id) noexcept {
     if (id == 0) {
         return;
     }
     if (id == read_operation_id_) {
-        interrupt(operation_lane::read, operation_interrupt::cancelled);
+        interrupt(operation_lane::read, operation_abort_guard::cancelled);
     } else if (id == write_operation_id_) {
-        interrupt(operation_lane::write, operation_interrupt::cancelled);
+        interrupt(operation_lane::write, operation_abort_guard::cancelled);
     }
 }
 
-void websocket_session_core::abort() noexcept {
+void websocket_runtime_core::abort() noexcept {
     if (!worker_.is_current()) {
         std::terminate();
     }
     abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
 }
 
-bool websocket_session_core::liveness_active() const noexcept {
+bool websocket_runtime_core::liveness_active() const noexcept {
     return protocol_.liveness_mode() != websocket_liveness_mode::inactive;
 }
 
-void websocket_session_core::resume_pong_window_on_read_start() noexcept {
+void websocket_runtime_core::resume_pong_window_on_read_start() noexcept {
     const auto observation = websocket_pong_observation_for(write_lane_, reading_);
     const auto* pong = std::get_if<websocket_awaiting_pong>(&liveness_state_);
     const auto& timeout = lifecycle_options_.heartbeat_.pong_timeout_;
@@ -539,7 +540,7 @@ void websocket_session_core::resume_pong_window_on_read_start() noexcept {
     }
 }
 
-void websocket_session_core::finish_write(pong_window_policy pong_window) noexcept {
+void websocket_runtime_core::finish_write(pong_window_policy pong_window) noexcept {
     write_lane_.release();
     if (pong_window == pong_window_policy::restart && std::holds_alternative<websocket_awaiting_pong>(liveness_state_)) {
         restart_websocket_pong_window(liveness_state_, steady_stamp_ms());
@@ -547,7 +548,7 @@ void websocket_session_core::finish_write(pong_window_policy pong_window) noexce
     write_lane_.notify();
 }
 
-void websocket_session_core::heartbeat_tick(std::int64_t now) noexcept {
+void websocket_runtime_core::heartbeat_tick(std::int64_t now) noexcept {
     const auto observation = websocket_pong_observation_for(write_lane_, reading_);
     const auto mode = protocol_.liveness_mode();
     if (mode == websocket_liveness_mode::open) {
@@ -588,7 +589,7 @@ void websocket_session_core::heartbeat_tick(std::int64_t now) noexcept {
     }
 }
 
-void websocket_session_core::track_message_completion() noexcept {
+void websocket_runtime_core::track_message_completion() noexcept {
     const auto& timeout = lifecycle_options_.message_completion_timeout_;
     if (!timeout.has_value()) {
         return;
@@ -600,21 +601,21 @@ void websocket_session_core::track_message_completion() noexcept {
     }
 }
 
-void websocket_session_core::resume_message_clock() noexcept {
+void websocket_runtime_core::resume_message_clock() noexcept {
     if (message_remaining_ms_.has_value()) {
         message_deadline_ms_ = steady_deadline_ms(steady_stamp_ms(), std::chrono::milliseconds(*message_remaining_ms_));
         message_remaining_ms_.reset();
     }
 }
 
-void websocket_session_core::pause_message_clock() noexcept {
+void websocket_runtime_core::pause_message_clock() noexcept {
     if (message_deadline_ms_.has_value()) {
         message_remaining_ms_ = (std::max)(std::int64_t{0}, *message_deadline_ms_ - steady_now_ms());
         message_deadline_ms_.reset();
     }
 }
 
-task<void> websocket_session_core::write_heartbeat_ping() {
+task<void> websocket_runtime_core::write_heartbeat_ping() {
     write_guard_type write_guard(*this, write_boundary::heartbeat_handoff);
     try {
         const auto* sending = std::get_if<websocket_sending_ping>(&liveness_state_);
@@ -638,21 +639,21 @@ task<void> websocket_session_core::write_heartbeat_ping() {
     }
 }
 
-void websocket_session_core::fail_background(std::exception_ptr failure) noexcept {
+void websocket_runtime_core::fail_background(std::exception_ptr failure) noexcept {
     abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
     if (background_failure_ == nullptr) {
         background_failure_ = std::move(failure);
     }
 }
 
-const std::shared_ptr<websocket_session_core::cancellation_target_type>& websocket_session_core::cancellation_target() {
+const std::shared_ptr<websocket_runtime_core::cancellation_target_type>& websocket_runtime_core::cancellation_target() {
     if (!cancellation_target_) {
         cancellation_target_ = make_worker_cancellation_target(*this, worker_);
     }
     return cancellation_target_;
 }
 
-void websocket_session_core::interrupt(operation_lane lane, operation_interrupt reason) noexcept {
+void websocket_runtime_core::interrupt(operation_lane lane, operation_abort_guard reason) noexcept {
     if (lane == operation_lane::read) {
         if (!reading_ || read_interrupt_.has_value()) {
             return;
@@ -667,39 +668,39 @@ void websocket_session_core::interrupt(operation_lane lane, operation_interrupt 
         return;
     }
     write_interrupt_ = reason;
-    abort_transport(reason == operation_interrupt::timed_out ? websocket_termination::timeout : websocket_termination::aborted, transport_abort_mode::force);
+    abort_transport(reason == operation_abort_guard::timed_out ? websocket_termination::timeout : websocket_termination::aborted, transport_abort_mode::force);
 }
 
-void websocket_session_core::throw_if_read_interrupted() const {
+void websocket_runtime_core::throw_if_read_interrupted() const {
     if (read_interrupt_.has_value()) {
         throw_interrupted(*read_interrupt_, "websocket read");
     }
 }
 
-void websocket_session_core::throw_if_write_interrupted() const {
+void websocket_runtime_core::throw_if_write_interrupted() const {
     if (write_interrupt_.has_value()) {
         throw_interrupted(*write_interrupt_, "websocket write");
     }
 }
 
-void websocket_session_core::throw_interrupted(operation_interrupt reason, const char* operation_name) {
-    if (reason == operation_interrupt::timed_out) {
+void websocket_runtime_core::throw_interrupted(operation_abort_guard reason, const char* operation_name) {
+    if (reason == operation_abort_guard::timed_out) {
         throw websocket_interruption(std::make_error_code(std::errc::timed_out), operation_name);
     }
     throw websocket_interruption(std::make_error_code(std::errc::operation_canceled), operation_name);
 }
 
-task<std::optional<websocket_message>> websocket_session_core::read(operation_options options, duplex_byte_lane* facade_lane) {
+task<std::optional<websocket_message>> websocket_runtime_core::read(operation_options options, duplex_byte_lane* facade_lane) {
     require_current_worker();
-    std::optional<operation_lane_lease> facade_lease;
+    std::optional<lane_lease> facade_lease;
     if (facade_lane != nullptr) {
         facade_lease.emplace(facade_lane->claim_read("concurrent websocket reads are not supported"));
     }
-    std::optional<operation_interrupt> interrupted;
+    std::optional<operation_abort_guard> interrupted;
     {
         const read_guard_type active_read(*this);
         if (options.stop_token_.stop_requested()) {
-            throw_interrupted(operation_interrupt::cancelled, "websocket read cancelled");
+            throw_interrupted(operation_abort_guard::cancelled, "websocket read cancelled");
         }
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::read, options);
         const duplex_read_check check_interrupt{this, &throw_if_read_interrupted_thunk};
@@ -801,7 +802,7 @@ task<std::optional<websocket_message>> websocket_session_core::read(operation_op
     co_return std::nullopt;
 }
 
-task<bool> websocket_session_core::read_more() {
+task<bool> websocket_runtime_core::read_more() {
     throw_if_read_interrupted();
     const bool between_frames = buffer_.empty();
     // Return a large frame's storage between frames on every transport, so a
@@ -881,19 +882,19 @@ task<bool> websocket_session_core::read_more() {
     co_return true;
 }
 
-task<void> websocket_session_core::write(websocket_opcode opcode, std::string_view payload_value, bool compress, websocket_write_extent extent, operation_options options) {
+task<void> websocket_runtime_core::write(websocket_opcode opcode, std::string_view payload_value, bool compress, websocket_write_extent extent, operation_options options) {
     require_current_worker();
     return write_owned(opcode, payload_value, write_operation_lease_type(*this), compress, extent, std::move(options));
 }
 
-task<void> websocket_session_core::write_owned(websocket_opcode opcode, std::string_view payload_value, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options) {
+task<void> websocket_runtime_core::write_owned(websocket_opcode opcode, std::string_view payload_value, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options) {
     require_current_worker();
-    std::optional<operation_interrupt> interrupted;
+    std::optional<operation_abort_guard> interrupted;
     {
         write_operation_lease_type active_write(std::move(write_lease));
         static_cast<void>(active_write);
         if (options.stop_token_.stop_requested()) {
-            throw_interrupted(operation_interrupt::cancelled, "websocket write");
+            throw_interrupted(operation_abort_guard::cancelled, "websocket write");
         }
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, options);
@@ -921,15 +922,15 @@ task<void> websocket_session_core::write_owned(websocket_opcode opcode, std::str
     }
 }
 
-task<void> websocket_session_core::close(websocket_close_code code, std::string reason, operation_options operation) {
+task<void> websocket_runtime_core::close(websocket_close_code code, std::string reason, operation_options operation) {
     require_current_worker();
-    std::optional<operation_interrupt> interrupted;
+    std::optional<operation_abort_guard> interrupted;
     bool handshake_timed_out = false;
     {
         const write_operation_lease_type active_write(*this);
         static_cast<void>(active_write);
         if (operation.stop_token_.stop_requested()) {
-            throw_interrupted(operation_interrupt::cancelled, "websocket close");
+            throw_interrupted(operation_abort_guard::cancelled, "websocket close");
         }
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, operation);
@@ -998,7 +999,7 @@ task<void> websocket_session_core::close(websocket_close_code code, std::string 
     }
 }
 
-task<void> websocket_session_core::detach_and_drain_writes() {
+task<void> websocket_runtime_core::detach_and_drain_writes() {
     require_current_worker();
     join_operations_.seal();
     close_operations_.seal();
@@ -1033,11 +1034,11 @@ task<void> websocket_session_core::detach_and_drain_writes() {
     }
 }
 
-void websocket_session_core::notify_write_idle() noexcept {
+void websocket_runtime_core::notify_write_idle() noexcept {
     write_lane_.notify();
 }
 
-bool websocket_session_core::accept_submitted_frame(websocket_frame_submit_status status) {
+bool websocket_runtime_core::accept_submitted_frame(websocket_frame_submit_status status) {
     switch (status) {
         case websocket_frame_submit_status::accepted:
             return true;
@@ -1057,9 +1058,9 @@ bool websocket_session_core::accept_submitted_frame(websocket_frame_submit_statu
     throw std::logic_error("unexpected websocket frame submit status");
 }
 
-task<void> websocket_session_core::flush_protocol_output_now() {
+task<void> websocket_runtime_core::flush_protocol_output_now() {
     struct flush_abort_guard final {
-        websocket_session_core* connection_;
+        websocket_runtime_core* connection_;
         websocket_termination cause_{websocket_termination::aborted};
         ~flush_abort_guard() noexcept {
             if (connection_ != nullptr) {
@@ -1124,7 +1125,7 @@ task<void> websocket_session_core::flush_protocol_output_now() {
     }
 }
 
-void websocket_session_core::abort_transport(websocket_termination cause, transport_abort_mode mode) noexcept {
+void websocket_runtime_core::abort_transport(websocket_termination cause, transport_abort_mode mode) noexcept {
     liveness_state_ = websocket_liveness_idle{};
     const auto disposition = protocol_.abort(cause);
     if (mode == transport_abort_mode::force || disposition == websocket_abort_disposition::abort_transport) {
@@ -1133,7 +1134,7 @@ void websocket_session_core::abort_transport(websocket_termination cause, transp
     }
 }
 
-void websocket_session_core::close_stream() noexcept {
+void websocket_runtime_core::close_stream() noexcept {
     transport_.abort();
 }
 
@@ -1148,7 +1149,7 @@ void websocket_session_core::close_stream() noexcept {
 // here, since nothing after this frame holds any of them. The sink classifies
 // each: a peer that resets instead of answering the Close, or a close-handshake
 // timeout that aborted the transport, ends the connection normally.
-task<void> finish_websocket_session(websocket_session& session, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
+task<void> finish_websocket_session(websocket_runtime& session, std::exception_ptr exception, const connection_failure_sink& connection_failure, std::string_view remote_address) {
     connection_failure.invoke(remote_address, exception);
     try {
         if (exception != nullptr) {
@@ -1170,30 +1171,30 @@ task<void> finish_websocket_session(websocket_session& session, std::exception_p
 
 namespace ruvia {
 
-websocket_session::websocket_session(duplex_byte_transport transport, const worker_ref& worker, websocket_session_options options) {
+websocket_runtime::websocket_runtime(duplex_byte_transport transport, const worker_ref& worker, websocket_runtime_options options) {
     if (!worker.is_current()) {
         throw std::logic_error("websocket session must be created on its worker");
     }
     try {
-        core_ = std::make_unique<detail::websocket_session_core>(transport, worker, std::move(options));
+        core_ = std::make_unique<detail::websocket_runtime_core>(transport, worker, std::move(options));
     } catch (...) {
         transport.abort();
         throw;
     }
 }
 
-websocket_session::~websocket_session() = default;
+websocket_runtime::~websocket_runtime() = default;
 
-websocket websocket_session::open() & {
+websocket websocket_runtime::open() & {
     return websocket(core_->open());
 }
 
-task<void> websocket_session::close(websocket_close_options options) & {
+task<void> websocket_runtime::close(websocket_close_options options) & {
     core_->require_current_worker();
     return core_->attach_session_close(core_->close(options.code_, std::string(options.reason_.view())));
 }
 
-task<void> websocket_session::join() & {
+task<void> websocket_runtime::join() & {
     core_->require_current_worker();
     return core_->attach_session_join(detail::join_websocket_session(*core_));
 }

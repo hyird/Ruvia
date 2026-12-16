@@ -42,15 +42,15 @@ private:
         // group already exists and is reported, never recreated.
         if (created.is_error()) {
             if (created.error().starts_with("BUSYGROUP")) {
-                co_return c.error({.status_ = ruvia::http_status::conflict, .message_ = "consumer group already exists"});
+                co_return c.error_response({.status_ = ruvia::http_status::conflict, .message_ = "consumer group already exists"});
             }
-            co_return c.error({.status_ = ruvia::http_status::bad_gateway, .message_ = "consumer group setup failed"});
+            co_return c.error_response({.status_ = ruvia::http_status::bad_gateway, .message_ = "consumer group setup failed"});
         }
         co_return c.text(created.string());
     }
 
     ruvia::task<ruvia::http_response> publish(ruvia::context& c) {
-        const auto body = co_await c.read_body_text();
+        const auto body = co_await c.read_body_text_view();
         auto result_value = co_await ruvia::redis(c).command("XADD", stream_key, "*", "body", body);
         co_return c.text(result_value.string());
     }
@@ -92,8 +92,8 @@ int main() {
         // Blocking readers do not occupy ordinary command connections.
         config.blocking_pool_size_per_worker_ = 2;
         app.install(ruvia::use_redis(config))
-            .workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .listen({.address_ = "127.0.0.1", .http_ = 8095})
+            .set_workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .append_listener({.address_ = "127.0.0.1", .http_ = 8095})
             .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';

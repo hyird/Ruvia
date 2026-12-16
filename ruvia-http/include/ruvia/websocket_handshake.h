@@ -18,7 +18,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 
 namespace ruvia {
 

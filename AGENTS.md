@@ -26,7 +26,7 @@
   - 启动期：原子校验、路由编译、预分配并封存只读（运行态改配置抛 `std::logic_error`）。
   - 运行期：动态索引后台建不可变快照，无锁切换。
 - **异步与内存模型**
-  - Share-Nothing 单线程连接亲和 Worker + 单指针冷协程 `ruvia::task<T>`（`sizeof == sizeof(void*)`）+ `task_scope`/`operation_scope` + `stop_group` + `blocking_pool`。
+  - Share-Nothing 单线程连接亲和 Worker + 单指针冷协程 `ruvia::task<T>`（`sizeof == sizeof(void*)`）+ `task_group`/`capability_scope` + `stop_group` + `blocking_pool`。
   - 两阶段启动（`start()` 绑端 → `serve()` 接入），直接断连停机（无排空）。
   - 静态 `mimalloc` 全局接管（关 Asio 小块与帧缓存），**禁 `pmr`/Arena/`mi_heap_t`/空闲块池及隐式 `thread_local` 池**。
   - 入站留存入单连接 + Worker 两级预算（超限 `bad_alloc` → `503`），外部声明长度受上界约束按到达几何扩容。
@@ -35,9 +35,9 @@
 
 - **协程与锁**
   - 仅真异步挂起返 `task<T>`，禁无意义 `co_return co_await` 与依赖 HALO。
-  - 成员协程不延 `*this` 寿命，可留存冷任务须拥有化或绑 `operation_scope`。
+  - 成员协程不延 `*this` 寿命，可留存冷任务须拥有化或绑 `capability_scope`。
   - 逃逸 lambda 禁默认捕获 `[&]`/`[=]`。
-  - 并发子任务经 `task_scope` 退出前 `co_await join()`，**禁析构阻塞 Worker**。
+  - 并发子任务经 `task_group` 退出前 `co_await join()`，**禁析构阻塞 Worker**。
   - **线程互斥锁须在可能挂起的 `co_await` 前释放**，锁内禁回调、移动与析构。
   - `await_suspend` 交接后禁访等待物、禁抛、禁返 `false`。
   - Worker 局部等待资源归属绑定 Worker，跨线程唤醒仅入队完成节点。

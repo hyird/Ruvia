@@ -36,14 +36,14 @@
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_header.h"
 #include "ruvia/model_json.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
+#include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
 
 using ruvia::http_client_test::check_client;
@@ -158,14 +158,14 @@ void exercise_legacy_http_peer(int version, ruvia::http_client_versions protocol
     SSL_CTX_set_security_level(context, 0);
     legacy_http_peer peer(identity.context_);
     const auto url = peer.url();
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::http_client client(pool.loop(0), {.base_url_ = url, .connect_timeout_ = std::chrono::seconds(2), .request_timeout_ = std::chrono::seconds(2), .versions_ = protocol, .tls_ = {.ca_file_ = identity.ca_file_, .server_name_ = "server.example"}});
     std::optional<std::error_code> failure_code;
     std::exception_ptr unexpected;
     bool exchanged = false;
     const auto run = [&]() -> ruvia::task<void> {
         try {
-            auto response = unwrap_client(co_await client.ref().get("/legacy").send());
+            auto response = unwrap_client(co_await client.executor().get("/legacy").send());
             EXPECT_TRUE(response.protocol_version() == ruvia::http_protocol_version::http11);
             EXPECT_TRUE(response.status() == ruvia::http_status::ok);
             const auto body = unwrap_client(co_await response.bytes());
@@ -206,7 +206,7 @@ TEST(Ruvia, http_client_ref_origin_and_expired_send_reject_after_shutdown) {
     std::exception_ptr failure;
     auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8089"});
-        auto origin_ref = client.ref();
+        auto origin_ref = client.executor();
         try {
             EXPECT_TRUE(origin_ref.scheme() == ruvia::http_scheme::http);
             EXPECT_EQ(origin_ref.host(), std::string_view("127.0.0.1"));
@@ -298,7 +298,7 @@ TEST(Ruvia, http_client_response_and_body_moved_from_throw_logic_error) {
         const std::string client_url("http://127.0.0.1:" + std::string(std::to_string(peer.local_endpoint().port())));
         ruvia::http_client client(attachment.loop(), {.base_url_ = client_url, .request_timeout_ = std::chrono::seconds(5)});
         try {
-            auto original = unwrap_client(co_await client.ref().get("/moved").send());
+            auto original = unwrap_client(co_await client.executor().get("/moved").send());
             auto active = std::move(original);
 
             EXPECT_TRUE(throws_logic_error([&] {
@@ -435,7 +435,7 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
             for (const auto& test : cases) {
                 SCOPED_TRACE(test.status_);
                 SCOPED_TRACE(test.next_target_);
-                auto response = unwrap_client(co_await client.ref().get(source_target).send());
+                auto response = unwrap_client(co_await client.executor().get(source_target).send());
                 const auto body = unwrap_client(co_await response.bytes());
                 if (test.next_target_.empty()) {
                     EXPECT_EQ(response.received_status().value(), test.status_);
@@ -447,7 +447,7 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
                     EXPECT_EQ(body.text(), "landed");
                 }
             }
-            auto initial = unwrap_client(co_await client.ref().get(cached_target).send());
+            auto initial = unwrap_client(co_await client.executor().get(cached_target).send());
             const auto cached_body = unwrap_client(co_await initial.bytes());
             EXPECT_EQ(initial.status(), ruvia::http_status::ok);
             EXPECT_EQ(cached_body.text(), "cached");
@@ -455,7 +455,7 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
 
             // RFC 9110 §15.4.5: a conditional 304 directs reuse of the stored
             // representation; Location does not turn it into a redirect.
-            auto revalidated = unwrap_client(co_await client.ref().get(cached_target).set_header("If-None-Match", initial.header("etag").value()).on_redirect([](const ruvia::http_client_redirect_hop&) {
+            auto revalidated = unwrap_client(co_await client.executor().get(cached_target).set_header("If-None-Match", initial.header("etag").value()).on_redirect([](const ruvia::http_client_redirect_hop&) {
                 ADD_FAILURE() << "304 Location was offered as a redirect";
                 return false;
             }).send());
@@ -481,10 +481,10 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
 
 }  // namespace client_ref_core_tests
 
-RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, ruvia::string, RUVIA_MIN_BYTES(5, "body too short")));
-RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, ruvia::string));
+RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, ruvia::model_string, RUVIA_MIN_BYTES(5, "body too short")));
+RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, ruvia::model_string));
 
-RUVIA_MODEL(fluent_client_observation, RUVIA_REQUIRED_FIELD(method, ruvia::string), RUVIA_REQUIRED_FIELD(body, ruvia::string), RUVIA_REQUIRED_FIELD(query, ruvia::string), RUVIA_REQUIRED_FIELD(single_header, ruvia::string), RUVIA_REQUIRED_FIELD(span_header, ruvia::string), RUVIA_REQUIRED_FIELD(authorization, ruvia::string), RUVIA_REQUIRED_FIELD(proxy_authorization, ruvia::string), RUVIA_REQUIRED_FIELD(cookie, ruvia::string), RUVIA_REQUIRED_FIELD(content_type, ruvia::string), RUVIA_REQUIRED_FIELD(authority, ruvia::string));
+RUVIA_MODEL(fluent_client_observation, RUVIA_REQUIRED_FIELD(method, ruvia::model_string), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(query, ruvia::model_string), RUVIA_REQUIRED_FIELD(single_header, ruvia::model_string), RUVIA_REQUIRED_FIELD(span_header, ruvia::model_string), RUVIA_REQUIRED_FIELD(authorization, ruvia::model_string), RUVIA_REQUIRED_FIELD(proxy_authorization, ruvia::model_string), RUVIA_REQUIRED_FIELD(cookie, ruvia::model_string), RUVIA_REQUIRED_FIELD(content_type, ruvia::model_string), RUVIA_REQUIRED_FIELD(authority, ruvia::model_string));
 
 namespace fluent_client_tests {
 
@@ -539,7 +539,7 @@ public:
     RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> inspect(ruvia::context& c) {
-        const auto body = co_await c.read_body_bytes();
+        const auto body = co_await c.read_body_bytes_view();
         fluent_client_observation observed;
         observed.set<"method">(c.request().method()).set<"body">(std::string_view(reinterpret_cast<const char*>(body.data()), body.size())).set<"query">(c.request().query("escaped name").value_or("")).set<"single_header">(c.request().header("x-owned").value_or("")).set<"span_header">(c.request().header("x-span").value_or("")).set<"authorization">(c.request().header("authorization").value_or("")).set<"proxy_authorization">(c.request().header("proxy-authorization").value_or("")).set<"cookie">(c.request().header("cookie").value_or("")).set<"content_type">(c.request().header("content-type").value_or("")).set<"authority">(c.request().authority().empty() ? c.request().header("host").value_or("") : c.request().authority());
         const auto cookie = c.request().query("set-cookie");
@@ -548,7 +548,7 @@ public:
     }
 
     ruvia::task<ruvia::http_response> redirect(ruvia::context& c) {
-        (void)co_await c.read_body_bytes();
+        (void)co_await c.read_body_bytes_view();
         const std::array headers{ruvia::http_header_view{"location", c.request().query("location").value_or("/fluent/inspect")}};
         co_return c.text("redirect", {.status_ = ruvia::http_status_code(c.request().query<std::uint16_t>("status").value().value_or(302)), .headers_ = headers});
     }
@@ -598,7 +598,7 @@ public:
         auto response = unwrap_client(co_await origin.post("/fluent/redirect").query("location", std::string(target) + "/fluent/inspect").query("status", c.request().query("status").value_or("302")).set_header("authorization", "Bearer source-secret").set_header("proxy-authorization", "Basic proxy-secret").set_header("cookie", "explicit=source-secret").set_header("content-type", "text/plain").body("source-body").send());
         const auto status = response.status();
         auto body = unwrap_client(co_await response.bytes());
-        co_return c.body(body.bytes(), {.status_ = status});
+        co_return c.response_body(body.bytes(), {.status_ = status});
     }
 
     ruvia::task<void> stream_source(ruvia::context& c) {
@@ -775,7 +775,7 @@ public:
             co_await ws.text(payload);
         }
         while (auto message = co_await ws.read()) {
-            co_await ws.send(std::move(*message));
+            co_await ws.send_borrowed(std::move(*message));
         }
     }
 };
@@ -796,11 +796,11 @@ public:
         const auto& key = identity_.private_key_file();
         const std::array listeners{ruvia::listen_config{.address_ = "127.0.0.1", .http_ = source_port_.endpoint().port(), .https_ = secure_port_.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = key}}}}, ruvia::listen_config{.address_ = "127.0.0.1", .http_ = destination_port_.endpoint().port()}};
         auto& app = ruvia::app();
-        app.workers({.worker_count_ = 1}).set_listeners(std::span<const ruvia::listen_config>(listeners)).http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}}).http_client({.alias_ = "destination", .base_url_ = targets_->destination_, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}}).http_client({.alias_ = "secure", .base_url_ = targets_->secure_, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .tls_ = {.ca_file_ = identity_.ca_file_, .server_name_ = "localhost"}});
+        app.set_workers({.worker_count_ = 1}).set_listeners(std::span<const ruvia::listen_config>(listeners)).register_http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}}).register_http_client({.alias_ = "destination", .base_url_ = targets_->destination_, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}}).register_http_client({.alias_ = "secure", .base_url_ = targets_->secure_, .request_timeout_ = std::chrono::seconds(3), .versions_ = ruvia::http_client_versions{.http2_ = false}, .tls_ = {.ca_file_ = identity_.ca_file_, .server_name_ = "localhost"}});
         app.use_worker_state<std::shared_ptr<redirect_destinations>>([targets = targets_] {
             return targets;
         });
-        app.on_start([this] {
+        app.add_start_hook([this] {
             ready_.set_value();
         });
         auto ready = ready_.get_future();
@@ -841,7 +841,7 @@ private:
     std::optional<ruvia::test::app_run> run_;
 };
 
-ruvia::task<void> verify_redirect_observer(const ruvia::http_client_ref& origin, const std::string& base_url) {
+ruvia::task<void> verify_redirect_observer(const ruvia::http_executor& origin, const std::string& base_url) {
     struct observed_uri final {
         std::string_view target_;
         std::string_view fragment_;
@@ -919,7 +919,7 @@ TEST(Ruvia, http_client_moved_upload_response_retains_buffered_body_and_trailers
         {
             ruvia::http_client client(attachment.loop(), {.base_url_ = url, .request_timeout_ = std::chrono::seconds(2), .versions_ = {.http2_ = false}});
             try {
-                const auto origin = client.ref();
+                const auto origin = client.executor();
                 const auto shared = origin;
                 auto exchange = unwrap_client(co_await shared.post("/upload").upload({}));
                 check_client(co_await exchange.body().write("data"));
@@ -965,7 +965,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
     const auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client client(attachment.loop(), {.base_url_ = server.targets().source_, .request_timeout_ = std::chrono::seconds(5), .versions_ = ruvia::http_client_versions{.http2_ = false}});
         try {
-            const auto origin = client.ref();
+            const auto origin = client.executor();
             auto cold = [&] {
                 std::string path("/fluent/inspect");
                 std::string name("x-owned");
@@ -1193,15 +1193,15 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
             auto echoed_model = std::move(ruvia::parse_json<fluent_client_observation>(json_observed.value().get<"body">().view())).value();
             EXPECT_EQ(echoed_model.get<"body">().view(), "owned-payload");
 
-            using method_factory = ruvia::http_client_request (ruvia::http_client_ref::*)(std::string_view) const;
+            using method_factory = ruvia::http_client_request (ruvia::http_executor::*)(std::string_view) const;
             const std::array<std::pair<std::string_view, method_factory>, 7> methods{{
-                {"GET", &ruvia::http_client_ref::get},
-                {"POST", &ruvia::http_client_ref::post},
-                {"PUT", &ruvia::http_client_ref::put},
-                {"PATCH", &ruvia::http_client_ref::patch},
-                {"DELETE", &ruvia::http_client_ref::delete_},
-                {"HEAD", &ruvia::http_client_ref::head},
-                {"OPTIONS", &ruvia::http_client_ref::options},
+                {"GET", &ruvia::http_executor::get},
+                {"POST", &ruvia::http_executor::post},
+                {"PUT", &ruvia::http_executor::put},
+                {"PATCH", &ruvia::http_executor::patch},
+                {"DELETE", &ruvia::http_executor::delete_},
+                {"HEAD", &ruvia::http_executor::head},
+                {"OPTIONS", &ruvia::http_executor::options},
             }};
             for (const auto& [method, make] : methods) {
                 auto result = unwrap_client(co_await (origin.*make)("/fluent/inspect").send());
@@ -1285,7 +1285,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                         const std::string value("pooled");
                         const std::string subprotocol("echo.v1");
                         const std::array fields{ruvia::http_header_view{"x-owned", value}};
-                        return websocket_client.ref().websocket(path).append_headers(fields).subprotocol(subprotocol).deflate({.compression_ = {.enabled_ = true}}).connect();
+                        return websocket_client.executor().websocket(path).append_headers(fields).subprotocol(subprotocol).deflate({.compression_ = {.enabled_ = true}}).connect();
                     }();
                     auto connected = unwrap_client(co_await std::move(connecting));
                     auto session = std::move(connected);
@@ -1312,7 +1312,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                     co_await session.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "pooled"});
                     EXPECT_TRUE(!(co_await session.read()));
                     {
-                        auto timed = unwrap_client(co_await websocket_client.ref().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").connect());
+                        auto timed = unwrap_client(co_await websocket_client.executor().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").connect());
                         bool timed_out = false;
                         try {
                             (void)co_await timed.read({.timeout_ = std::chrono::milliseconds(20)});
@@ -1331,7 +1331,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                         EXPECT_TRUE(timed.termination() == ruvia::websocket_termination::local_close);
                     }
                     {
-                        auto limited = unwrap_client(co_await websocket_client.ref().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").max_message_bytes(32).connect());
+                        auto limited = unwrap_client(co_await websocket_client.executor().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").max_message_bytes(32).connect());
                         bool rejected = false;
                         try {
                             co_await limited.text(std::string(33, 'm'));
@@ -1343,15 +1343,15 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                         limited.abort();
                     }
                     {
-                        auto limited = unwrap_client(co_await websocket_client.ref().websocket("/fluent/websocket?oversize=1").set_header("x-owned", "pooled").subprotocol("echo.v1").max_message_bytes(32).connect());
+                        auto limited = unwrap_client(co_await websocket_client.executor().websocket("/fluent/websocket?oversize=1").set_header("x-owned", "pooled").subprotocol("echo.v1").max_message_bytes(32).connect());
                         EXPECT_FALSE((co_await limited.read()).has_value());
                         EXPECT_TRUE(limited.termination() == ruvia::websocket_termination::message_too_large);
                         limited.abort();
                     }
-                    auto active = unwrap_client(co_await websocket_client.ref().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").connect());
+                    auto active = unwrap_client(co_await websocket_client.executor().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").connect());
                     const auto loop_for_worker = attachment.loop();
                     const auto worker = loop_for_worker.worker();
-                    ruvia::task_scope readers(worker);
+                    ruvia::task_group readers(worker);
                     bool cancelled = false;
                     const auto receive = [&]() -> ruvia::task<void> {
                         try {
@@ -1408,8 +1408,8 @@ void fluent_client_tests::verify_standalone_origins(server& server) {
         const std::array configs{ruvia::http_client_config{.base_url_ = server.targets().source_, .versions_ = ruvia::http_client_versions{.http2_ = false}, .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send, .user_agent_ = "source-agent", .cookies_ = {{"configured", "source"}}}, ruvia::http_client_config{.alias_ = "destination", .base_url_ = server.targets().destination_, .versions_ = ruvia::http_client_versions{.http2_ = false}, .user_agent_ = "destination-agent", .cookies_ = {{"configured", "destination"}}}, secure, untrusted};
         ruvia::http_client client(attachment.loop(), std::span<const ruvia::http_client_config>(configs));
         try {
-            const auto source = client.ref();
-            const auto destination = client.ref("destination");
+            const auto source = client.executor();
+            const auto destination = client.executor("destination");
             for (const auto status : {"302", "307"}) {
                 auto result = unwrap_client(co_await source.post("/fluent/redirect").query("status", status).query("location", std::string(server.targets().destination_) + "/fluent/inspect").set_header("authorization", "Bearer source-secret").set_header("proxy-authorization", "Basic proxy-secret").set_header("cookie", "explicit=source-secret").set_header("content-type", "text/plain").body("source-body").send());
                 EXPECT_TRUE(result.ok());
@@ -1445,21 +1445,21 @@ void fluent_client_tests::verify_standalone_origins(server& server) {
                 EXPECT_EQ(text.text(), "redirect");
             }
             {
-                auto result = unwrap_client(co_await client.ref("secure").get("/fluent/redirect").query("location", std::string(server.targets().destination_) + "/fluent/inspect").send());
+                auto result = unwrap_client(co_await client.executor("secure").get("/fluent/redirect").query("location", std::string(server.targets().destination_) + "/fluent/inspect").send());
                 EXPECT_TRUE(result.status() == ruvia::http_status::found);
                 const auto text = unwrap_client(co_await result.bytes());
                 EXPECT_EQ(text.text(), "redirect");
             }
             bool tls_rejected = false;
             try {
-                (void)unwrap_client(co_await client.ref("untrusted").get("/fluent/inspect").send());
+                (void)unwrap_client(co_await client.executor("untrusted").get("/fluent/inspect").send());
             } catch (const ruvia::http_client_error& error) {
                 tls_rejected = error.code() == ruvia::make_error_code(ruvia::http_client_errc::tls_failed);
             }
             EXPECT_TRUE(tls_rejected);
             bool unknown_rejected = false;
             try {
-                (void)client.ref("unknown");
+                (void)client.executor("unknown");
             } catch (const ruvia::http_client_error& error) {
                 unknown_rejected = error.code() == ruvia::make_error_code(ruvia::http_client_errc::not_configured);
             }
@@ -1472,10 +1472,10 @@ void fluent_client_tests::verify_standalone_origins(server& server) {
             const std::span<const ruvia::http_client_config> origins(configs.data(), 2);
             ruvia::http_client bounded(attachment.loop(), origins, {.result_budget_ = {.max_retained_bytes_ = 16}});
             try {
-                auto first = unwrap_client(co_await bounded.ref().get("/fluent/stream-source").send());
+                auto first = unwrap_client(co_await bounded.executor().get("/fluent/stream-source").send());
                 const auto retained = unwrap_client(co_await first.bytes(11));
                 EXPECT_EQ(retained.text(), "firstsecond");
-                auto second = unwrap_client(co_await bounded.ref("destination").get("/fluent/stream-source").send());
+                auto second = unwrap_client(co_await bounded.executor("destination").get("/fluent/stream-source").send());
                 bool exhausted = false;
                 try {
                     (void)unwrap_client(co_await second.bytes(11));
@@ -1509,12 +1509,12 @@ void fluent_client_tests::verify_request_host_cancellation(server& server) {
             bool cancelled = false;
             const auto request = [&]() -> ruvia::task<void> {
                 try {
-                    (void)unwrap_client(co_await owner.ref().with_options({.stop_token_ = stop.token()}).get("/fluent/host-cancel").send());
+                    (void)unwrap_client(co_await owner.executor().with_options({.stop_token_ = stop.token()}).get("/fluent/host-cancel").send());
                 } catch (const ruvia::http_client_error& error) {
                     cancelled = error.code() == std::make_error_code(std::errc::operation_canceled);
                 }
             };
-            ruvia::task_scope tasks(owner.worker());
+            ruvia::task_group tasks(owner.worker());
             tasks.spawn(request());
             const auto started = std::chrono::steady_clock::now();
             while (fluent_client_tests::host_cancel_waiters.load() == before_waiters && std::chrono::steady_clock::now() - started < std::chrono::seconds(1)) {
@@ -1555,7 +1555,7 @@ TEST(Ruvia, http_client_unconsumed_builders_outlive_shutdown_and_client_storage)
                 const std::string value(16384, 'v');
                 const std::string body(32768, 'b');
                 const std::string authority(std::string(63, 'a') + "." + std::string(63, 'b') + ".test:443");
-                const auto origin = client.ref();
+                const auto origin = client.executor();
                 request.emplace(origin.post(path));
                 request->set_header("x-owned", value).query("owned", path).body(body);
                 connect.emplace(origin.connect(authority));
@@ -1678,9 +1678,9 @@ TEST(Ruvia, http_client_connection_limits_default_max_open_and_tunnel_zero_idle_
         std::exception_ptr failure;
         try {
             const ruvia::http_client_tunnel_config zero_idle{.idle_timeout_ = 0ms};
-            EXPECT_THROW((void)client.ref().connect("127.0.0.1:8089").open(zero_idle), std::invalid_argument);
-            EXPECT_THROW((void)client.ref().connect_udp("/udp").open(zero_idle), std::invalid_argument);
-            EXPECT_THROW((void)client.ref().get("/chat").set_header("Connection", "Upgrade").set_header("Upgrade", "chat").upgrade(zero_idle), std::invalid_argument);
+            EXPECT_THROW((void)client.executor().connect("127.0.0.1:8089").open(zero_idle), std::invalid_argument);
+            EXPECT_THROW((void)client.executor().connect_udp("/udp").open(zero_idle), std::invalid_argument);
+            EXPECT_THROW((void)client.executor().get("/chat").set_header("Connection", "Upgrade").set_header("Upgrade", "chat").upgrade(zero_idle), std::invalid_argument);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -1722,7 +1722,7 @@ TEST(Ruvia, http_client_builders_set_header_replaces_first_and_clears_case_insen
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .request_timeout_ = std::chrono::seconds(3), .versions_ = {.http2_ = false}});
         std::exception_ptr failure;
         try {
-            const auto origin = client.ref();
+            const auto origin = client.executor();
             const std::array batch{
                 ruvia::http_header_view{"X-Middle", "keep-middle"},
                 ruvia::http_header_view{"X-DUP", "second"},
@@ -1811,11 +1811,11 @@ TEST(Ruvia, http_client_response_bytes_take_transfers_data_and_immediately_relea
             {.result_budget_ = {.max_retained_bytes_ = payload.size()}});
         std::exception_ptr failure;
         try {
-            auto first_response = unwrap_client(co_await client.ref().get("/first").send());
+            auto first_response = unwrap_client(co_await client.executor().get("/first").send());
             auto first_bytes = unwrap_client(co_await first_response.bytes());
             EXPECT_EQ(first_bytes.size(), payload.size());
 
-            auto second_response = unwrap_client(co_await client.ref().get("/second").send());
+            auto second_response = unwrap_client(co_await client.executor().get("/second").send());
             const auto blocked_by_first = co_await second_response.bytes();
             EXPECT_FALSE(blocked_by_first.has_value());
             if (!blocked_by_first) {
@@ -1832,7 +1832,7 @@ TEST(Ruvia, http_client_response_bytes_take_transfers_data_and_immediately_relea
             auto second_bytes = unwrap_client(co_await second_response.bytes());
             EXPECT_EQ(second_bytes.size(), payload.size());
 
-            auto third_response = unwrap_client(co_await client.ref().get("/third").send());
+            auto third_response = unwrap_client(co_await client.executor().get("/third").send());
             const auto blocked_by_second = co_await third_response.bytes();
             EXPECT_FALSE(blocked_by_second.has_value());
             if (!blocked_by_second) {
@@ -1867,10 +1867,10 @@ TEST(Ruvia, http_client_expired_ref_refresh_dns_throws_logic_error) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(io);
     const auto run = [&attachment]() -> ruvia::task<void> {
-        std::optional<ruvia::http_client_ref> outlived;
+        std::optional<ruvia::http_executor> outlived;
         {
             ruvia::http_client client(attachment.loop(), {.base_url_ = "http://127.0.0.1:8089"});
-            auto active_ref = client.ref();
+            auto active_ref = client.executor();
             outlived.emplace(active_ref);
             co_await client.shutdown();
             EXPECT_THROW((void)active_ref.refresh_dns(), std::logic_error);

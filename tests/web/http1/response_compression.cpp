@@ -29,14 +29,14 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_server.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_frame.h"
@@ -74,8 +74,8 @@ const std::string offloaded_body(make_body(128 * 1024, 3));
     return directory.path();
 }
 
-std::unique_ptr<ruvia::static_root> resident_root;
-std::unique_ptr<ruvia::static_root> coded_root;
+std::unique_ptr<ruvia::static_root_snapshot> resident_root;
+std::unique_ptr<ruvia::static_root_snapshot> coded_root;
 
 class response_compression_routes final {
     RUVIA_ROUTES_BEGIN(response_compression_routes)
@@ -192,13 +192,13 @@ class response_compression_routes final {
     ruvia::task<ruvia::http_response> echo_decoded(ruvia::context& context_value) {
         const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())};
         try {
-            (void)co_await context_value.read_body_text(expired);
+            (void)co_await context_value.read_body_text_view(expired);
             ADD_FAILURE() << "expired initial read returned the request body";
         } catch (const std::system_error& error) {
             EXPECT_EQ(error.code(), std::errc::timed_out);
         }
-        const auto bytes = co_await context_value.read_body_bytes();
-        const auto body = co_await context_value.read_body_text();
+        const auto bytes = co_await context_value.read_body_bytes_view();
+        const auto body = co_await context_value.read_body_text_view();
         try {
             (void)co_await context_value.read_body(expired);
             ADD_FAILURE() << "expired collection returned cached bytes";
@@ -240,13 +240,13 @@ class response_compression_routes final {
         ruvia::stop_source stop;
         const auto first_read = [&]() -> ruvia::task<void> {
             try {
-                (void)co_await ctx.read_body_bytes({.stop_token_ = stop.token()});
+                (void)co_await ctx.read_body_bytes_view({.stop_token_ = stop.token()});
                 ADD_FAILURE() << "cancelled read returned the body";
             } catch (const std::system_error& error) {
                 EXPECT_EQ(error.code(), std::errc::operation_canceled);
             }
         };
-        ruvia::task_scope reads(ctx.worker());
+        ruvia::task_group reads(ctx.worker());
         reads.spawn(first_read());
         bool rejected = false;
         std::exception_ptr failure;
@@ -264,8 +264,8 @@ class response_compression_routes final {
         if (failure) {
             std::rethrow_exception(failure);
         }
-        const auto text = co_await ctx.read_body_text();
-        const auto bytes = co_await ctx.read_body_bytes();
+        const auto text = co_await ctx.read_body_text_view();
+        const auto bytes = co_await ctx.read_body_bytes_view();
         EXPECT_EQ(bytes.data(), reinterpret_cast<const std::byte*>(text.data()));
         co_return ctx.text(text);
     }
@@ -512,7 +512,7 @@ TEST(Ruvia, http2_buffered_request_body_rejects_overlapping_decode_and_allows_re
         ruvia::http_client client(attachment.loop(), {.base_url_ = url, .versions_ = ruvia::http_client_versions{.http1_ = false}});
         std::exception_ptr failure;
         try {
-            auto response = (co_await client.ref().post("/compression-overlap").set_header("Content-Encoding", "gzip").body(std::move(*encoded)).send()).value();
+            auto response = (co_await client.executor().post("/compression-overlap").set_header("Content-Encoding", "gzip").body(std::move(*encoded)).send()).value();
             EXPECT_EQ(response.status(), ruvia::http_status::ok);
             const auto received = (co_await response.bytes()).value();
             EXPECT_EQ(received.text(), plain);
@@ -673,7 +673,7 @@ TEST(Ruvia, http1_file_representations_are_not_runtime_compressed) {
     for (const auto* name : {"file.txt", "resident.txt"}) {
         std::ofstream(file_dir() / name, std::ios::binary) << small_body;
     }
-    resident_root = std::make_unique<ruvia::static_root>(file_dir(),
+    resident_root = std::make_unique<ruvia::static_root_snapshot>(file_dir(),
         ruvia::static_root_options{
             .file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all},
             .resident_max_bytes_ = 16 * 1024,
@@ -837,7 +837,7 @@ TEST(Ruvia, http1_precompressed_variant_answers_multiple_ranges_in_full) {
     const std::string sidecar("gz-sidecar-bytes");
     std::ofstream(dir / "asset.txt", std::ios::binary) << "plain-asset-body";
     std::ofstream(dir / "asset.txt.gz", std::ios::binary) << sidecar;
-    coded_root = std::make_unique<ruvia::static_root>(dir,
+    coded_root = std::make_unique<ruvia::static_root_snapshot>(dir,
         ruvia::static_root_options{
             .file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all},
             .range_requests_ = ruvia::static_range_request_policy::honor,
@@ -919,7 +919,7 @@ TEST(Ruvia, http1_head_fallback_on_empty_get_files_and_redirects_matches_get_hea
         std::ofstream(file_dir() / "zero.txt", std::ios::binary);
         std::ofstream(file_dir() / "file.txt", std::ios::binary) << small_body;
     }
-    resident_root = std::make_unique<ruvia::static_root>(file_dir(),
+    resident_root = std::make_unique<ruvia::static_root_snapshot>(file_dir(),
         ruvia::static_root_options{
             .file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all},
             .resident_max_bytes_ = 16 * 1024,

@@ -17,6 +17,7 @@
 
 #include "connection_lifecycle.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
@@ -28,9 +29,9 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -185,7 +186,7 @@ struct streaming_access final {
         return body_reader(worker_value, target, read);
     }
 
-    [[nodiscard]] static response_stream_writer make_response_stream_writer(const worker_ref& worker_value, void* target, operation_interrupt_source& interrupts, response_stream_writer::commit_type commit, response_stream_writer::write_type write, response_stream_writer::end_type end, response_stream_writer::sleep_type sleep, response_stream_writer::bind_context_type bind_context, response_stream_writer::release_context_type release_context, response_stream_writer::committed_type committed, response_stream_writer::aborted_type aborted) noexcept {
+    [[nodiscard]] static response_stream_writer make_response_stream_writer(const worker_ref& worker_value, void* target, operation_abort_source& interrupts, response_stream_writer::commit_type commit, response_stream_writer::write_type write, response_stream_writer::end_type end, response_stream_writer::sleep_type sleep, response_stream_writer::bind_context_type bind_context, response_stream_writer::release_context_type release_context, response_stream_writer::committed_type committed, response_stream_writer::aborted_type aborted) noexcept {
         return response_stream_writer(worker_value, target, interrupts, commit, write, end, sleep, bind_context, release_context, committed, aborted);
     }
 
@@ -193,7 +194,7 @@ struct streaming_access final {
         return writer.output_active_;
     }
 
-    [[nodiscard]] static ::ruvia::operation_scope& operation_scope(response_stream_writer& writer) noexcept {
+    [[nodiscard]] static ::ruvia::capability_scope& capability_scope(response_stream_writer& writer) noexcept {
         return writer.operation_scope_;
     }
 
@@ -279,7 +280,7 @@ public:
         if (final_committed_) {
             return true;
         }
-        auto lease = acquire_operation_lane(output_active_, "interim response output is already active");
+        auto lease = acquire_lane(output_active_, "interim response output is already active");
         write_sync_(target_, http_interim_response_head(http_status::continue_));
         return true;
     }
@@ -298,8 +299,8 @@ private:
     sync_write_type write_sync_{nullptr};
     bool final_committed_{};
     bool output_active_{};
-    operation_interrupt_source interrupts_;
-    operation_scope scope_;
+    operation_abort_source interrupts_;
+    capability_scope scope_;
 };
 
 struct context_worker_services final {

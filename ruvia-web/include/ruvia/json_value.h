@@ -104,13 +104,13 @@ template <typename t_type>
 inline constexpr bool model_field_value = is_ruvia_string<t_type> || is_ruvia_bytes<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type> || is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type> || is_model<t_type> || is_tagged_variant<t_type>;
 
 template <typename value_type>
-inline constexpr bool model_field_value<array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
+inline constexpr bool model_field_value<model_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
 
 template <typename value_type>
-inline constexpr bool model_field_value<boxed_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
+inline constexpr bool model_field_value<model_boxed_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
 
 template <typename value_type>
-inline constexpr bool model_field_value<map<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
+inline constexpr bool model_field_value<model_map<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
 
 template <typename t_type>
 inline constexpr bool is_model_field = model_field_value<std::remove_cvref_t<t_type>>;
@@ -122,13 +122,13 @@ template <typename t_type>
 inline constexpr bool contains_schema_json_value = is_schema_json_leaf<std::remove_cvref_t<t_type>>;
 
 template <typename value_type>
-inline constexpr bool contains_schema_json_value<array<value_type>> = contains_schema_json_value<std::remove_cvref_t<value_type>>;
+inline constexpr bool contains_schema_json_value<model_array<value_type>> = contains_schema_json_value<std::remove_cvref_t<value_type>>;
 
 template <typename value_type>
-inline constexpr bool contains_schema_json_value<boxed_array<value_type>> = contains_schema_json_value<std::remove_cvref_t<value_type>>;
+inline constexpr bool contains_schema_json_value<model_boxed_array<value_type>> = contains_schema_json_value<std::remove_cvref_t<value_type>>;
 
 template <typename value_type>
-inline constexpr bool contains_schema_json_value<map<value_type>> = contains_schema_json_value<std::remove_cvref_t<value_type>>;
+inline constexpr bool contains_schema_json_value<model_map<value_type>> = contains_schema_json_value<std::remove_cvref_t<value_type>>;
 
 template <typename t_type>
 inline constexpr bool contains_schema_json_type = contains_schema_json_value<std::remove_cvref_t<t_type>>;
@@ -1288,15 +1288,15 @@ template <typename visitor_type>
         return false;
     }
     const auto doc = doc_;
-    const auto array = node_index_;
-    const auto& node = doc->nodes_[array];
+    const auto model_array = node_index_;
+    const auto& node = doc->nodes_[model_array];
     if (node.kind() != kind_type::array) {
         return false;
     }
     auto& visitor_ref = visitor;
     const auto count = node.child_count();
     for (std::uint32_t i = 0; i < count; ++i) {
-        const auto child_idx = doc->array_element(array, i);
+        const auto child_idx = doc->array_element(model_array, i);
         const json_value element(doc, child_idx, doc->node_slice(doc->nodes_[child_idx]));
         if (!static_cast<bool>(visitor_ref(element))) {
             return false;
@@ -1351,7 +1351,7 @@ public:
     }
 
     template <typename mapped_type>
-    void visit_map(map<mapped_type>& values, const mapped_type* removed = nullptr) {
+    void visit_map(model_map<mapped_type>& values, const mapped_type* removed = nullptr) {
         for (auto& entry : values) {
             if (std::addressof(entry.value_) != removed) {
                 visit(entry.value_);

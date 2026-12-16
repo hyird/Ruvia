@@ -96,15 +96,15 @@ TEST(Ruvia, model_array_failed_append_preserves_the_source_element_for_retry) {
             return values.back().view() == text;
         });
     };
-    check.template operator()<ruvia::array<ruvia::string>>();
-    check.template operator()<ruvia::boxed_array<ruvia::string>>();
+    check.template operator()<ruvia::model_array<ruvia::model_string>>();
+    check.template operator()<ruvia::model_boxed_array<ruvia::model_string>>();
 }
 
 TEST(Ruvia, model_map_failed_insert_preserves_the_source_and_lookup_for_retry) {
     const std::string text(96, 'x');
     check_retry(
         [&] {
-        ruvia::map<ruvia::string> values;
+        ruvia::model_map<ruvia::model_string> values;
         for (int i = 0; i < 8; ++i) {
             values.insert_or_assign(std::to_string(i), text);
         }

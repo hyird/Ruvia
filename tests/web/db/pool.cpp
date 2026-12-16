@@ -32,11 +32,11 @@
 #include "ruvia/db_pg.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_wait.h"
 #include "worker_task_fixture.h"
 
@@ -287,7 +287,7 @@ TEST(Ruvia, db_native_startup_cancellation_joins_offloaded_steps_before_retireme
                     co_await client.shutdown();
                     retired = true;
                 };
-                ruvia::task_scope tasks(worker);
+                ruvia::task_group tasks(worker);
                 tasks.spawn(connect());
                 if (mode == 0) {
                     stop.request_stop();
@@ -316,7 +316,7 @@ TEST(Ruvia, db_client_needs_a_loop_with_a_blocking_pool_to_look_up_a_dns_host) {
         const ruvia::db_config config{.driver_ = driver, .host_ = "localhost", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}};
         bool rejected = false;
         {
-            ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
+            ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
             try {
                 ruvia::db_client client(pool.loop(0), config);
             } catch (const std::invalid_argument&) {
@@ -327,7 +327,7 @@ TEST(Ruvia, db_client_needs_a_loop_with_a_blocking_pool_to_look_up_a_dns_host) {
         EXPECT_TRUE(rejected);
         // The same configuration is accepted once the loop borrows a pool.
         ruvia::blocking_pool lookups({.thread_count_ = 1});
-        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = &lookups});
+        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &lookups});
         {
             ruvia::db_client client(pool.loop(0), config);
         }
@@ -400,7 +400,7 @@ TEST(Ruvia, db_client_connect_options_cover_authentication_and_own_their_values)
             auto config = peer.config();
             config.driver_ = driver;
             config.connect_timeout_ = std::chrono::seconds(5);
-            event_loop_pool loops({.loop_count_ = 1});
+            worker_pool loops({.loop_count_ = 1});
             db_client client(loops.loop(0), config);
             stop_source stop;
             operation_options options{.timeout_ = cancel ? std::chrono::seconds(5) : std::chrono::milliseconds(200), .stop_token_ = stop.token()};
@@ -438,7 +438,7 @@ TEST(Ruvia, db_client_connect_relative_timeout_starts_when_the_cold_task_starts)
         peer_type peer(driver == db_driver::postgresql ? peer_type::protocol::postgresql : peer_type::protocol::mariadb);
         auto config = peer.config();
         config.driver_ = driver;
-        event_loop_pool loops({.loop_count_ = 1});
+        worker_pool loops({.loop_count_ = 1});
         db_client client(loops.loop(0), config);
         auto cold = client.connect({.timeout_ = std::chrono::seconds(1)});
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
@@ -471,7 +471,7 @@ TEST(Ruvia, db_client_connect_options_cancel_and_timeout_queued_dns_without_wait
                 released.wait();
             });
             running.wait();
-            event_loop_pool loops({.loop_count_ = 1, .blocking_pool_ = &lookups});
+            worker_pool loops({.loop_count_ = 1, .blocking_pool_ = &lookups});
             db_client client(loops.loop(0), {.driver_ = driver, .host_ = "localhost", .port_ = 9, .tls_ = {.mode_ = client_tls_mode::disabled}});
             stop_source stop;
             loops.start();
@@ -565,7 +565,7 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
         tx_signal first_closed;
         tx_signal second_entered;
         tx_signal second_release;
-        task_scope held(value.worker());
+        task_group held(value.worker());
         held.spawn(hold_rolled_back_tx(executor, value.worker(), first_entered, first_release, &first_closed));
         co_await first_entered.wait(value.worker());
         held.spawn(hold_rolled_back_tx(executor, value.worker(), second_entered, second_release, nullptr));
@@ -580,7 +580,7 @@ TEST(Ruvia, db_pool_allows_parallel_transactions_and_reuses_released_connections
         EXPECT_TRUE(timed_out);
 
         stop_source stop;
-        task_scope pending(value.worker());
+        task_group pending(value.worker());
         bool cancelled = false;
         const auto wait_for_connection = [&]() -> task<void> {
             try {
@@ -845,12 +845,12 @@ TEST(Ruvia, db_pool_shutdown_wakes_waiters_while_all_connections_are_leased) {
         tx_signal first_entered;
         tx_signal second_entered;
         stop_source release;
-        task_scope held(value.worker());
+        task_group held(value.worker());
         held.spawn(hold_idle_tx(executor, value.worker(), first_entered, release.token()));
         co_await first_entered.wait(value.worker());
         held.spawn(hold_idle_tx(executor, value.worker(), second_entered, release.token()));
         co_await second_entered.wait(value.worker());
-        task_scope pending(value.worker());
+        task_group pending(value.worker());
         bool closing = false;
         const auto wait_for_connection = [&]() -> task<void> {
             try {
@@ -884,9 +884,9 @@ using ruvia::test::throws_on;
 
 // A loop a migrator can bind; its default blocking pool admits a DNS host.
 struct migrator_loop final {
-    ruvia::event_loop_pool loops_{{.loop_count_ = 1}};
+    ruvia::worker_pool loops_{{.loop_count_ = 1}};
 
-    [[nodiscard]] ruvia::event_loop loop() const {
+    [[nodiscard]] ruvia::event_loop_ref loop() const {
         return loops_.loop(0);
     }
 };
@@ -2027,7 +2027,7 @@ void check_unverifiable_history(ruvia::test::backend_startup_peer& peer, ruvia::
 template <typename lock_requested_type>
 [[nodiscard]] std::optional<std::error_code> interrupted_migration(const ruvia::db_config& config, ruvia::operation_options operation, ruvia::stop_source* stop, lock_requested_type lock_requested) {
     const std::array migrations{ruvia::db_migration({.id_ = "001", .sql_ = "CREATE TABLE t(id INT)"})};
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const ruvia::db_migrator migrator(loops.loop(0), config);
     auto migration = migrator.migrate(migrations, std::move(operation));
     loops.start();
@@ -2178,8 +2178,8 @@ TEST(Ruvia, db_migrator_rejects_a_stopped_token_and_non_positive_timeout_before_
 }
 
 TEST(Ruvia, db_migrator_requires_a_valid_loop_and_runs_only_on_it) {
-    EXPECT_THROW((void)ruvia::db_migrator(ruvia::event_loop{}, ruvia::db_config{.driver_ = ruvia::db_driver::postgresql}), std::invalid_argument);
-    ruvia::event_loop_pool without_lookups({.loop_count_ = 2, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
+    EXPECT_THROW((void)ruvia::db_migrator(ruvia::event_loop_ref{}, ruvia::db_config{.driver_ = ruvia::db_driver::postgresql}), std::invalid_argument);
+    ruvia::worker_pool without_lookups({.loop_count_ = 2, .blocking_pool_ = static_cast<ruvia::blocking_pool*>(nullptr)});
     EXPECT_THROW((void)ruvia::db_migrator(without_lookups.loop(0), ruvia::db_config{.driver_ = ruvia::db_driver::postgresql, .host_ = "db.example"}), std::invalid_argument);
     const ruvia::db_migrator migrator(without_lookups.loop(0), ruvia::db_config{.driver_ = ruvia::db_driver::postgresql, .host_ = "127.0.0.1", .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}});
     auto migration = migrator.migrate({});
@@ -2297,7 +2297,7 @@ TEST(Ruvia, db_pool_exclusive_waiter_timeout_immediately_unblocks_queued_shared_
     };
     test::run_db_client(cfg, {.queue_capacity_ = 16}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope scope(connected.worker());
+        task_group scope(connected.worker());
         scope.spawn(pipeline_test::query(executor, "SELECT v FROM first_q", q1));
         scope.spawn(run_timed_out_tx(connected, tx_outcome));
         scope.spawn(pipeline_test::query(executor, "SELECT v FROM second_q", q2));
@@ -2327,7 +2327,7 @@ TEST(Ruvia, db_query_stream_read_honors_host_stop_while_per_call_token_stays_liv
         auto stream = co_await connected.executor().query_stream("SELECT v");
         const auto first = co_await stream.read({.stop_token_ = per_call_stop.token()});
         EXPECT_TRUE(first && first->at("v").as<std::string_view>() == "first");
-        task_scope pending(connected.worker());
+        task_group pending(connected.worker());
         const auto stop_host = [&]() -> task<void> {
             (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(20));
             connected.request_stop();
@@ -2538,18 +2538,18 @@ TEST(Ruvia, db_host_install_clear_bind_and_owned_value_contracts) {
     EXPECT_EQ(owned_str.text(), std::string(64, 'z'));
 
     const auto owned_bin = [] {
-        bytes transient(std::vector<std::byte>{std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}});
+        model_bytes transient(std::vector<std::byte>{std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}});
         return db_value::owned(std::move(transient));
     }();
     EXPECT_EQ(owned_bin.type(), db_value_type::bytes);
     EXPECT_EQ(owned_bin.bytes().size(), std::size_t{4});
 
-    // host.install(use_db(cfg)) followed by host.install(use_db(nullptr)) clears DB registrations.
+    // host.install(use_db(cfg)) followed by host.install(clear_db()) clears DB registrations.
     {
         test_app app;
         db_config cfg{.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}};
         app.install(use_db(cfg))
-            .install(use_db(nullptr))
+            .install(clear_db())
             .controllers<db_public_contract_test::contract_db_install_controller>();
         const auto resp = app.dispatch(test_request::get("/contract-db-install/default"));
         EXPECT_EQ(resp.status(), http_status::ok);
@@ -2567,7 +2567,7 @@ TEST(Ruvia, db_host_install_clear_bind_and_owned_value_contracts) {
     cfg.driver_ = db_driver::mariadb;
     cfg.username_ = "test";
 #endif
-    event_loop_pool pool({.loop_count_ = 1});
+    worker_pool pool({.loop_count_ = 1});
     auto loop = pool.loop(0);
     db_client client(loop, cfg);
     pool.start();

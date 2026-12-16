@@ -31,18 +31,18 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/entity_storage.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/model_value.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
@@ -278,7 +278,7 @@ struct db_mapped_value_traits<std::vector<t_type>, allow_array> : std::bool_cons
 }  // namespace detail
 
 // Mapped SQL values own their text/bytes independently of db_rows: numbers, bool,
-// std::string, ruvia::string, ruvia::bytes, uuid, decimal, dates/timestamps,
+// std::string, ruvia::model_string, ruvia::model_bytes, uuid, decimal, dates/timestamps,
 // RUVIA_ENUM, and one-dimensional std::vector values.
 // Optional wrappers preserve ownership, including nullable array elements;
 // borrowed views, references, and nested arrays are not mapped value types.
@@ -296,7 +296,7 @@ private:
         double,
         bool,
         borrowed_bytes,
-        ruvia::bytes,
+        ruvia::model_bytes,
         ::ruvia::civil_date,
         ::ruvia::utc_microseconds,
         ::ruvia::uuid,
@@ -317,9 +317,9 @@ public:
     db_value(const std::basic_string<char, traits_type, allocator_type>&&) = delete;
 
     db_value(byte_view value) noexcept;
-    db_value(const ruvia::bytes& value) noexcept;
-    db_value(ruvia::bytes&&) = delete;
-    db_value(const ruvia::bytes&&) = delete;
+    db_value(const ruvia::model_bytes& value) noexcept;
+    db_value(ruvia::model_bytes&&) = delete;
+    db_value(const ruvia::model_bytes&&) = delete;
 
     template <typename allocator_type>
     db_value(const std::vector<std::byte, allocator_type>& value) noexcept :
@@ -364,7 +364,7 @@ public:
     [[nodiscard]] static db_value owned(std::string value) noexcept {
         return db_value(std::in_place_type<std::string>, std::move(value));
     }
-    [[nodiscard]] static db_value owned(string value) noexcept {
+    [[nodiscard]] static db_value owned(model_string value) noexcept {
         return db_value(std::in_place_type<std::string>, std::move(value).take_string());
     }
     [[nodiscard]] static db_value owned(std::string_view value) {
@@ -373,19 +373,19 @@ public:
     [[nodiscard]] static db_value owned(const char* value) {
         return value == nullptr ? db_value(nullptr) : db_value(std::in_place_type<std::string>, std::string(value));
     }
-    [[nodiscard]] static db_value owned(ruvia::bytes value) noexcept {
-        return db_value(std::in_place_type<ruvia::bytes>, std::move(value));
+    [[nodiscard]] static db_value owned(ruvia::model_bytes value) noexcept {
+        return db_value(std::in_place_type<ruvia::model_bytes>, std::move(value));
     }
     template <typename allocator_type>
     [[nodiscard]] static db_value owned(std::vector<std::byte, allocator_type> value) {
         if constexpr (std::same_as<allocator_type, std::allocator<std::byte>>) {
-            return db_value(std::in_place_type<ruvia::bytes>, ruvia::bytes(std::move(value)));
+            return db_value(std::in_place_type<ruvia::model_bytes>, ruvia::model_bytes(std::move(value)));
         } else {
-            return db_value(std::in_place_type<ruvia::bytes>, ruvia::bytes(byte_view(value)));
+            return db_value(std::in_place_type<ruvia::model_bytes>, ruvia::model_bytes(byte_view(value)));
         }
     }
     [[nodiscard]] static db_value owned(byte_view value) {
-        return db_value(std::in_place_type<ruvia::bytes>, ruvia::bytes(value));
+        return db_value(std::in_place_type<ruvia::model_bytes>, ruvia::model_bytes(value));
     }
     [[nodiscard]] static inline db_value owned(db_value value);
 
@@ -402,8 +402,8 @@ public:
     std::string take_text() & = delete;
     [[nodiscard]] byte_view bytes() const& RUVIA_LIFETIMEBOUND;
     byte_view bytes() const&& = delete;
-    [[nodiscard]] inline ruvia::bytes take_bytes() &&;
-    ruvia::bytes take_bytes() & = delete;
+    [[nodiscard]] inline ruvia::model_bytes take_bytes() &&;
+    ruvia::model_bytes take_bytes() & = delete;
     [[nodiscard]] std::int64_t signed_value() const;
     [[nodiscard]] std::uint64_t unsigned_value() const;
     [[nodiscard]] double double_value() const;
@@ -419,7 +419,7 @@ private:
     // Tagged so they never compete with the public borrowing constructors: an
     // owning lvalue argument still borrows through string_view / byte_view.
     db_value(std::in_place_type_t<std::string>, std::string value) noexcept;
-    db_value(std::in_place_type_t<ruvia::bytes>, ruvia::bytes value) noexcept;
+    db_value(std::in_place_type_t<ruvia::model_bytes>, ruvia::model_bytes value) noexcept;
 
     template <typename t_type>
     [[nodiscard]] static storage_type make_integer_storage(t_type value) noexcept {
@@ -450,8 +450,8 @@ struct db_value_access final {
         return db_value(std::in_place_type<std::string>, std::move(value));
     }
 
-    [[nodiscard]] static db_value owned_bytes(ruvia::bytes value) {
-        return db_value(std::in_place_type<ruvia::bytes>, std::move(value));
+    [[nodiscard]] static db_value owned_bytes(ruvia::model_bytes value) {
+        return db_value(std::in_place_type<ruvia::model_bytes>, std::move(value));
     }
 
     [[nodiscard]] static db_value own(db_value&& value) {
@@ -459,7 +459,7 @@ struct db_value_access final {
             return owned_string(std::string(borrowed->view()));
         }
         if (const auto* borrowed = std::get_if<borrowed_bytes>(&value.storage_)) {
-            return owned_bytes(ruvia::bytes(borrowed->view()));
+            return owned_bytes(ruvia::model_bytes(borrowed->view()));
         }
         return std::move(value);
     }
@@ -473,13 +473,13 @@ struct db_value_access final {
         return std::string(std::get<borrowed_text>(value.storage_).view());
     }
 
-    [[nodiscard]] static ruvia::bytes take_bytes(db_value&& value) {
-        if (auto* owned = std::get_if<ruvia::bytes>(&value.storage_)) {
+    [[nodiscard]] static ruvia::model_bytes take_bytes(db_value&& value) {
+        if (auto* owned = std::get_if<ruvia::model_bytes>(&value.storage_)) {
             auto result_value = std::move(*owned);
             value.storage_.template emplace<std::monostate>();
             return result_value;
         }
-        return ruvia::bytes(std::get<borrowed_bytes>(value.storage_).view());
+        return ruvia::model_bytes(std::get<borrowed_bytes>(value.storage_).view());
     }
 
     // Prepared statement parameters own their text and bytes. Requiring those
@@ -490,7 +490,7 @@ struct db_value_access final {
     static const std::string& owned_text(const db_value&&) = delete;
 
     [[nodiscard]] static byte_view owned_byte_span(const db_value& value) {
-        return std::get<ruvia::bytes>(value.storage_).view();
+        return std::get<ruvia::model_bytes>(value.storage_).view();
     }
     static byte_view owned_byte_span(const db_value&&) = delete;
 };
@@ -502,13 +502,13 @@ template <typename traits_type, typename allocator_type>
 inline constexpr bool db_owning_char_string<std::basic_string<char, traits_type, allocator_type>> = true;
 
 template <>
-inline constexpr bool db_owning_char_string<string> = true;
+inline constexpr bool db_owning_char_string<model_string> = true;
 
 template <typename t_type>
 inline constexpr bool db_owning_byte_buffer = false;
 
 template <>
-inline constexpr bool db_owning_byte_buffer<ruvia::bytes> = true;
+inline constexpr bool db_owning_byte_buffer<ruvia::model_bytes> = true;
 
 template <typename allocator_type>
 inline constexpr bool db_owning_byte_buffer<std::vector<std::byte, allocator_type>> = true;
@@ -535,12 +535,12 @@ template <typename param_type>
 [[nodiscard]] db_value make_immediate_db_parameter(param_type&& param) {
     if constexpr (std::same_as<param_type&&, std::string&&>) {
         return db_value_access::owned_string(std::move(param));
-    } else if constexpr (std::same_as<param_type&&, string&&>) {
+    } else if constexpr (std::same_as<param_type&&, model_string&&>) {
         return db_value_access::owned_string(std::move(param).take_string());
-    } else if constexpr (std::same_as<param_type&&, ruvia::bytes&&>) {
+    } else if constexpr (std::same_as<param_type&&, ruvia::model_bytes&&>) {
         return db_value_access::owned_bytes(std::move(param));
     } else if constexpr (std::same_as<param_type&&, std::vector<std::byte>&&>) {
-        return db_value_access::owned_bytes(ruvia::bytes(std::move(param)));
+        return db_value_access::owned_bytes(ruvia::model_bytes(std::move(param)));
     } else if constexpr (std::same_as<param_type&&, db_value&&>) {
         return db_value_access::own(std::move(param));
     } else if constexpr (std::same_as<std::remove_cvref_t<param_type>, db_value>) {
@@ -570,7 +570,7 @@ inline std::string db_value::take_text() && {
     return detail::db_value_access::take_text(std::move(*this));
 }
 
-inline ruvia::bytes db_value::take_bytes() && {
+inline ruvia::model_bytes db_value::take_bytes() && {
     return detail::db_value_access::take_bytes(std::move(*this));
 }
 
@@ -666,7 +666,7 @@ struct db_field_decoder final {
     [[nodiscard]] static tl::expected<std::optional<double>, conversion_error> to_double(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<std::string>, conversion_error> to_string(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<std::string_view>, conversion_error> to_string_view(const db_field& field);
-    [[nodiscard]] static tl::expected<std::optional<ruvia::bytes>, conversion_error> to_bytes(const db_field& field);
+    [[nodiscard]] static tl::expected<std::optional<ruvia::model_bytes>, conversion_error> to_bytes(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<byte_view>, conversion_error> to_byte_view(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<civil_date>, conversion_error> to_civil_date(const db_field& field);
     [[nodiscard]] static tl::expected<std::optional<utc_microseconds>, conversion_error> to_utc_microseconds(const db_field& field);
@@ -731,7 +731,7 @@ inline tl::expected<std::optional<t_type>, conversion_error> db_field::try_as() 
         return detail::db_field_decoder::to_double(*this);
     } else if constexpr (std::same_as<value_type, std::string>) {
         return detail::db_field_decoder::to_string(*this);
-    } else if constexpr (std::same_as<value_type, string>) {
+    } else if constexpr (std::same_as<value_type, model_string>) {
         auto parsed = detail::db_field_decoder::to_string(*this);
         if (!parsed) {
             return tl::unexpected(parsed.error());
@@ -739,10 +739,10 @@ inline tl::expected<std::optional<t_type>, conversion_error> db_field::try_as() 
         if (!*parsed) {
             return result_type(tl::in_place, std::nullopt);
         }
-        return result_type(tl::in_place, std::in_place, string(std::move(**parsed)));
+        return result_type(tl::in_place, std::in_place, model_string(std::move(**parsed)));
     } else if constexpr (std::same_as<value_type, std::string_view>) {
         return detail::db_field_decoder::to_string_view(*this);
-    } else if constexpr (std::same_as<value_type, ruvia::bytes>) {
+    } else if constexpr (std::same_as<value_type, ruvia::model_bytes>) {
         return detail::db_field_decoder::to_bytes(*this);
     } else if constexpr (std::same_as<value_type, byte_view>) {
         return detail::db_field_decoder::to_byte_view(*this);
@@ -1290,7 +1290,7 @@ private:
     db_stream_result() noexcept = default;
     db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options);
     void reset() noexcept;
-    void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
+    void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
     static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
     static task<void> close_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
@@ -1305,7 +1305,7 @@ private:
 
 namespace detail {
 
-[[nodiscard]] bytes unescape_postgresql_bytea(std::string_view text);
+[[nodiscard]] model_bytes unescape_postgresql_bytea(std::string_view text);
 
 // The public result objects stay backend-neutral. Concrete drivers populate
 // their contiguous storage through this internal access point.
@@ -2324,7 +2324,7 @@ private:
     template <typename result_type>
     task<result_type> run_advisory_lock(std::string_view sql, std::span<const db_value> params, operation_options options);
     void reset() noexcept;
-    void bind_operation_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
+    void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
 
     [[nodiscard]] detail::db_query_backend query_backend(const lease_type& lease) const;
@@ -2429,7 +2429,7 @@ public:
 
 private:
     friend class db_executor;
-    db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept;
+    db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept;
     void expire_capability() noexcept;
     detail::db_query_cache_state* state_;
     request_io_metrics* io_metrics_;
@@ -2640,10 +2640,10 @@ private:
     // cache is nullptr when the alias has no query cache; without Redis
     // support it is always nullptr. `io_metrics` is the request's counter
     // block, or null outside a request.
-    db_executor(detail::db_pool_ref_type client, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy = db_statement_policy::cached) noexcept;
+    db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy = db_statement_policy::cached) noexcept;
     [[nodiscard]] detail::db_query_backend query_backend() const;
-    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::operation_scope& operation_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
-    static task<db_transaction> begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::operation_scope& operation_scope, operation_options operation_options, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy);
+    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
+    static task<db_transaction> begin_transaction_prepared(detail::db_query_backend backend, ::ruvia::capability_scope& capability_scope, operation_options operation_options, stop_token request_stop, db_transaction_options transaction_options, db_statement_policy statement_policy);
 
     detail::db_query_cache_state* cache_{nullptr};
     detail::db_pool_ref_type client_;
@@ -2655,7 +2655,7 @@ private:
     stop_token request_stop_;
     friend db_executor detail::db_from_services(ruvia::const_worker_services);
     friend db_executor detail::db_from_services(ruvia::const_worker_services, std::string_view);
-    [[nodiscard]] db_executor bind_caller_scope(::ruvia::operation_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
+    [[nodiscard]] db_executor bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
     void expire_capability() noexcept;
     ::ruvia::capability_registration<&db_executor::expire_capability> registration_;
 };
@@ -2827,7 +2827,7 @@ private:
     friend class db_transaction;
     friend class db_transaction_operations;
 
-    db_pipeline(detail::db_pool_ref_type client, ::ruvia::operation_scope& scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, operation_options options, stop_token request_stop, db_driver driver, db_statement_policy statement_policy) noexcept;
+    db_pipeline(detail::db_pool_ref_type client, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, operation_options options, stop_token request_stop, db_driver driver, db_statement_policy statement_policy) noexcept;
     db_pipeline(db_transaction& transaction, operation_options options, db_statement_policy statement_policy) noexcept;
 
     db_pipeline& add_command(std::string_view sql, std::span<const db_value> params, bool returns_rows, db_statement_policy policy);
@@ -2872,14 +2872,14 @@ public:
     [[nodiscard]] task<result_type> query_mapped(const db_query& query, mapper_type mapper) const {
         auto prepared = start_query_task(query);
         auto mapped = detail::map_db_query<result_type>(std::move(prepared), std::move(mapper));
-        return operation_scope().attach(std::move(mapped));
+        return capability_scope().attach(std::move(mapped));
     }
 
     template <typename result_type, typename mapper_type>
     [[nodiscard]] task<std::pair<result_type, std::uint64_t>> query_mapped_and_count(const db_query& query, const db_query& count, mapper_type mapper) const {
         auto prepared = start_query_and_count_task(query, count);
         auto mapped = detail::map_db_query_and_count<result_type>(std::move(prepared), std::move(mapper));
-        return operation_scope().attach(std::move(mapped));
+        return capability_scope().attach(std::move(mapped));
     }
 
 private:
@@ -2895,7 +2895,7 @@ private:
     [[nodiscard]] task<db_stream_result> query_stream_prepared(std::string sql, std::vector<db_value> params) const;
     [[nodiscard]] task<db_rows> start_query_task(const db_query& query) const;
     [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> start_query_and_count_task(const db_query& query, const db_query& count) const;
-    [[nodiscard]] ::ruvia::operation_scope& operation_scope() const;
+    [[nodiscard]] ::ruvia::capability_scope& capability_scope() const;
 
     std::variant<db_executor, db_transaction*, db_transaction_operations> target_;
 };
@@ -2905,14 +2905,14 @@ private:
 // the same worker-local backend without an HTTP application or a special context.
 class db_client final {
 public:
-    db_client(event_loop loop, const db_config& config);
+    db_client(event_loop_ref loop, const db_config& config);
     // Cache operations delegate to a caller-supplied db_query_cache_store on
     // the same worker. Shut this client down before retiring the store's dependencies.
-    db_client(event_loop loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
+    db_client(event_loop_ref loop, const db_config& config, std::shared_ptr<db_query_cache_store> cache_store, const db_cache_config& cache_policy);
 #ifdef RUVIA_ENABLE_REDIS
     // Cache operations borrow an existing Redis capability on the same worker.
     // Connect Redis first and shut this client down before its Redis owner.
-    db_client(event_loop loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
+    db_client(event_loop_ref loop, const db_config& config, const redis_executor& cache_store, const db_cache_config& cache_policy);
 #endif
     ~db_client();
 
@@ -2954,8 +2954,8 @@ private:
     std::shared_ptr<detail::db_client_state> state_;
 };
 
-// Immediate host installer for `host.install(use_db(...))`. Pass nullptr to
-// `use_db(nullptr)` to clear all registered database aliases before start.
+// Immediate host installer for `host.install(use_db(...))` or
+// `host.install(clear_db())` to clear all registered database aliases before start.
 class db_installer final {
 public:
     void operator()(application& app) &&;
@@ -2967,7 +2967,7 @@ public:
 private:
     friend db_installer use_db(db_registration_config config) noexcept;
     friend db_installer use_db(db_config config) noexcept;
-    friend db_installer use_db(std::nullptr_t) noexcept;
+    friend db_installer clear_db() noexcept;
 
     explicit db_installer(std::optional<db_registration_config> config) noexcept :
         config_(std::move(config)) {}
@@ -3001,7 +3001,7 @@ private:
 [[nodiscard]] inline db_installer use_db(db_config config) noexcept {
     return db_installer(db_registration_config{.config_ = std::move(config)});
 }
-[[nodiscard]] inline db_installer use_db(std::nullptr_t) noexcept {
+[[nodiscard]] inline db_installer clear_db() noexcept {
     return db_installer(std::nullopt);
 }
 [[nodiscard]] inline borrowed_db_installer bind_db(borrowed_text alias, const db_client& client RUVIA_LIFETIMEBOUND) noexcept {

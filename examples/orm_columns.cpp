@@ -19,9 +19,9 @@
 #include "ruvia/db_migration.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/middleware.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_timer.h"
 
 namespace ruvia::examples::orm_columns_example {
@@ -89,7 +89,7 @@ task<void> verify_operation_options(db_client& db) {
     {
         stop_source stop;
         bool cancelled = false;
-        task_scope pending(db.worker());
+        task_group pending(db.worker());
         pending.spawn(run_cancelled_transaction(session, stop.token(), cancelled));
         (void)co_await sleep_for(db.worker(), std::chrono::milliseconds(50));
         stop.request_stop();

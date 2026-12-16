@@ -1,13 +1,13 @@
-// Static files: c.file(...), c.static_file(...), static_root, a document root,
+// Static files: c.file(...), c.static_file(...), static_root_snapshot, a document root,
 // response-validator/range-request policies and gzip configuration.
 //
-// A standalone static_root is immutable. application document roots refresh every
+// A standalone static_root_snapshot is immutable. application document roots refresh every
 // second; see the commented interval configuration below.
 // Run ruvia_example_files_static, then GET http://127.0.0.1:8083/index.html
 // or /files/assets/hello.txt. /files/download describes a file-backed response.
 // Try Range: bytes=0-4 (206), If-None-Match with the returned ETag (304), and
 // Accept-Encoding: gzip. Compression depends on type, size, and negotiation.
-// The document root refreshes; the explicitly constructed static_root is a
+// The document root refreshes; the explicitly constructed static_root_snapshot is a
 // snapshot shared by both workers.
 
 #include <exception>
@@ -24,7 +24,7 @@
 
 namespace {
 
-using asset_snapshot = std::shared_ptr<const ruvia::static_root>;
+using asset_snapshot = std::shared_ptr<const ruvia::static_root_snapshot>;
 
 std::filesystem::path examples_root() {
     return std::filesystem::path(RUVIA_EXAMPLES_SOURCE_DIR);
@@ -62,7 +62,7 @@ private:
 
 int main() {
     try {
-        auto assets = std::make_shared<const ruvia::static_root>(examples_root() / "public",
+        auto assets = std::make_shared<const ruvia::static_root_snapshot>(examples_root() / "public",
             ruvia::static_root_options{
                 .cache_control_ = "public, max-age=3600",
                 .index_file_ = "index.html",
@@ -73,7 +73,7 @@ int main() {
                 .dotfiles_ = ruvia::static_dotfile_policy::deny,
             });
 
-        auto document_root = ruvia::document_root_config{
+        auto document_root = ruvia::static_root_publisher_config{
             .root_ = examples_root() / "public",
             .static_options_ =
                 {
@@ -94,10 +94,10 @@ int main() {
             return assets;
         });
         ruvia::app()
-            .listen({.address_ = "0.0.0.0", .http_ = 8083})
-            .workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .server({.compression_ = ruvia::compression_config{}})
-            .document_root(std::move(document_root))
+            .append_listener({.address_ = "0.0.0.0", .http_ = 8083})
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .set_server_config({.compression_ = ruvia::compression_config{}})
+            .set_static_root(std::move(document_root))
             .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';

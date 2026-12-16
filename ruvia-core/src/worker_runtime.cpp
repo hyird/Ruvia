@@ -21,7 +21,7 @@
 #include "event_loop_state.h"
 #include "join_dependency.h"
 #include "runtime_thread.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_ref.h"
@@ -781,9 +781,9 @@ const worker_ref& worker_runtime::worker() const& noexcept {
     return impl_->worker_;
 }
 
-event_loop worker_runtime::loop() & {
+event_loop_ref worker_runtime::loop() & {
     const auto impl = impl_;
-    return event_loop(impl->loop(*this));
+    return event_loop_ref(impl->loop(*this));
 }
 
 void worker_runtime::finish_loop_stop_admission() noexcept {

@@ -35,7 +35,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -50,12 +50,12 @@
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/middleware.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
@@ -1050,10 +1050,10 @@ public:
     const worker_ref& worker() const&& = delete;
 
     // Routes the stop requests of the writer's output operations.
-    [[nodiscard]] operation_interrupt_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] operation_abort_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
         return output_interrupts_;
     }
-    operation_interrupt_source& output_interrupts() && = delete;
+    operation_abort_source& output_interrupts() && = delete;
 
     task<stream_commit_result> commit() {
         if (state_.committed()) {
@@ -1183,7 +1183,7 @@ protected:
     http_known_method request_method_{http_known_method::unknown};
     const http_cors_policy* cors_;
     http_streaming_response_compression compression_;
-    operation_interrupt_source output_interrupts_;
+    operation_abort_source output_interrupts_;
 
 private:
     [[nodiscard]] derived_type& derived() noexcept {
@@ -1227,7 +1227,7 @@ public:
     // An interrupted read leaves queued chunks and flow-control credit for the
     // next read.
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) {
-        operation_interrupt interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        operation_abort_guard interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
         throw_if_body_failed();
         if (auto* continue_output = std::exchange(continue_output_, nullptr)) {
             if (!continue_output->try_send_continue_sync()) {
@@ -1259,7 +1259,7 @@ public:
     // double-charging `inbound_buffer_account`. An interruption retains bytes
     // already moved into `body` and leaves remaining chunks queued.
     [[nodiscard]] task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) {
-        operation_interrupt interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        operation_abort_guard interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
         throw_if_body_failed();
         if (body.size() > max_bytes) {
             throw make_http_protocol_error(http_request_body_failure::too_large);
@@ -1309,7 +1309,7 @@ protected:
     multiplexed_request_stream_state& state_;
     multiplexed_stream_signal& signal_;
     http_interim_response_output* continue_output_;
-    operation_interrupt_source interrupts_;
+    operation_abort_source interrupts_;
 
 private:
     static void wake_signal(void* raw) noexcept {

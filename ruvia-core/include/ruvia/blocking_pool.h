@@ -157,6 +157,8 @@ enum class blocking_status : std::uint8_t {
     timed_out,
     // The worker's event loop was given no blocking pool. The callable never ran.
     unavailable,
+    // The result was moved from and no longer holds an outcome.
+    moved_from,
 };
 
 [[nodiscard]] std::string_view describe_blocking_status(blocking_status status) noexcept;
@@ -424,9 +426,9 @@ private:
 }  // namespace detail
 
 // A blocking operation's value, exception, or rejection before execution.
-// The outcome category is fixed after construction. Moving a failed result
-// preserves its failure in the source as well; it must not become a successful
-// result without a value. Replace an owning optional by emplacing a new result.
+// The outcome category is fixed after construction. Moving transfers the
+// outcome and leaves the source in blocking_status::moved_from (valid() == false).
+// Replace an owning optional by emplacing a new result.
 // from_value(), from_error() and from_status() build the same outcomes for a
 // composed offload.
 template <blocking_result_value t_type>
@@ -436,13 +438,13 @@ public:
     blocking_result& operator=(const blocking_result&) = delete;
     blocking_result(blocking_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
         payload_(std::move(other.payload_)) {
-        if (const auto* const err = std::get_if<1>(&payload_.outcome_)) {
-            if (auto* const other_err = std::get_if<1>(&other.payload_.outcome_)) {
-                *other_err = *err;
-            }
-        }
+        other.payload_.outcome_.template emplace<2>(blocking_status::moved_from);
     }
     blocking_result& operator=(blocking_result&&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return status() != blocking_status::moved_from;
+    }
 
     [[nodiscard]] blocking_status status() const noexcept {
         if (const auto* const rejected_status = std::get_if<2>(&payload_.outcome_)) {
@@ -540,6 +542,7 @@ public:
                 return blocking_result(std::in_place_index<2>, status);
             case blocking_status::completed:
             case blocking_status::failed:
+            case blocking_status::moved_from:
                 break;
         }
         throw std::invalid_argument("blocking status result requires a rejection status");
@@ -560,6 +563,9 @@ private:
             std::rethrow_exception(*err);
         }
         if (const auto* const rejected_status = std::get_if<2>(&payload_.outcome_)) {
+            if (*rejected_status == blocking_status::moved_from) {
+                throw std::logic_error("blocking_result has been moved from");
+            }
             throw blocking_operation_rejected(*rejected_status);
         }
     }
@@ -769,8 +775,9 @@ private:
     friend struct blocking_offload_state<t_type>;
 
     static void run_completion(worker_completion_node* node) noexcept {
-        const auto continuation = static_cast<blocking_offload_wait*>(node)->completion_.continuation();
-        continuation.resume();
+        auto* const waiter = static_cast<blocking_offload_wait*>(node);
+        waiter->bounds_.cancel_deadline();
+        waiter->completion_.continuation().resume();
     }
 
     [[nodiscard]] bool complete_result(blocking_status status) noexcept {
@@ -778,7 +785,6 @@ private:
     }
 
     void wake() noexcept {
-        bounds_.cancel_deadline();
         const auto worker = state_->worker();
         this->next_ = nullptr;
         worker.enqueue_completion_or_terminate(*this);

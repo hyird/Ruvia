@@ -87,7 +87,7 @@ private:
             return slow_checksum(input);
         }, {.timeout_ = std::chrono::seconds(2)});
         if (!result_value.completed()) {
-            co_return c.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "busy", .message_ = ruvia::describe_blocking_status(result_value.status())});
+            co_return c.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "busy", .message_ = ruvia::describe_blocking_status(result_value.status())});
         }
         std::string body;
         body.append("checksum=");
@@ -121,8 +121,8 @@ private:
 int main() {
     try {
         ruvia::app()
-            .listen({.address_ = "0.0.0.0", .http_ = 8090})
-            .workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .append_listener({.address_ = "0.0.0.0", .http_ = 8090})
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             // Each worker builds its own worker_stats before serving; the factory
             // form (use_worker_state<T>(fn)) covers non-default-constructible types.
             .use_worker_state<worker_stats>()
@@ -130,7 +130,7 @@ int main() {
             // a bounded pool by default; this overrides its size for the example.
             // application::blocking_pool_stats() reports queue depth and rejections for
             // production tuning.
-            .blocking_pool({
+            .set_blocking_pool({
                 .thread_count_ = 4,
                 .queue_capacity_ = 128,
             })

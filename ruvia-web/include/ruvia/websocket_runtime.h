@@ -7,23 +7,23 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
 class duplex_byte_transport;
 class inbound_buffer_account;
 namespace detail {
-class websocket_session_core;
-struct websocket_session_access;
+class websocket_runtime_core;
+struct websocket_runtime_access;
 }  // namespace detail
 
 // What a completed opening handshake fixed, plus the runtime policy.
-struct websocket_session_options final {
+struct websocket_runtime_options final {
     // Role, negotiated permessage-deflate parameters and message limits. A
     // client without mask_key_generator_ masks frames with the CSPRNG (RFC
     // 6455 section 5.3). receive_storage_ is replaced when inbound_ is set.
-    websocket_connection_options protocol_{};
+    websocket_protocol_options protocol_{};
     // The subprotocol the handshake selected; empty when none.
     std::string subprotocol_{};
     // Validated and normalized like a route's: an unset pong timeout takes
@@ -43,16 +43,16 @@ struct websocket_session_options final {
 // close-handshake timeouts. It borrows the transport and stays at a stable
 // address; construct, use and destroy it on its worker. Liveness is measured
 // from completed transport reads and writes and runs from open() on.
-class websocket_session final {
+class websocket_runtime final {
 public:
     // Throws std::logic_error off `worker`, leaving the transport untouched;
     // any other failure, such as std::invalid_argument for invalid options,
     // aborts the transport first.
-    websocket_session(duplex_byte_transport transport, const worker_ref& worker, websocket_session_options options);
-    websocket_session(const websocket_session&) = delete;
-    websocket_session& operator=(const websocket_session&) = delete;
+    websocket_runtime(duplex_byte_transport transport, const worker_ref& worker, websocket_runtime_options options);
+    websocket_runtime(const websocket_runtime&) = delete;
+    websocket_runtime& operator=(const websocket_runtime&) = delete;
     // A session whose websocket was opened must complete join() first.
-    ~websocket_session();
+    ~websocket_runtime();
 
     // The session's websocket, borrowing this session: after join() its
     // operations throw std::logic_error and its accessors return none and
@@ -76,8 +76,8 @@ public:
     task<void> join() && = delete;
 
 private:
-    friend struct detail::websocket_session_access;
-    std::unique_ptr<detail::websocket_session_core> core_;
+    friend struct detail::websocket_runtime_access;
+    std::unique_ptr<detail::websocket_runtime_core> core_;
 };
 
 }  // namespace ruvia

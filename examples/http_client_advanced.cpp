@@ -20,12 +20,12 @@
 
 #include "backend_config.h"
 #include "ruvia/app.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
+#include "ruvia/worker_pool.h"
 namespace ruvia::examples::http_client_advanced_example {
 
 template <typename t_type>
@@ -44,7 +44,7 @@ inline void check_client(tl::expected<void, ruvia::http_client_failure> result) 
     }
 }
 
-ruvia::task<void> follow_redirect(const ruvia::http_client_ref& origin) {
+ruvia::task<void> follow_redirect(const ruvia::http_executor& origin) {
     std::string target("/features/redirect");
     for (unsigned hop = 0; hop != 4; ++hop) {
         // Disable the fluent client's automatic redirects to inspect each hop.
@@ -75,15 +75,15 @@ ruvia::task<void> follow_redirect(const ruvia::http_client_ref& origin) {
     throw std::runtime_error("redirect hop limit exceeded");
 }
 
-ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop loop, ruvia::http_client_config config) {
+ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop_ref loop, ruvia::http_client_config config) {
     // Construction performs no I/O. A client owns one fixed origin and binds
     // to this loop; its first request lazily establishes the connection.
     ruvia::http_client client(loop, config, {.result_budget_ = {.max_retained_bytes_ = 1024 * 1024, .max_in_flight_bytes_ = 4 * 1024 * 1024}});
     std::optional<ruvia::http_client_response_bytes> retained;
     std::exception_ptr failure;
     try {
-        auto origin = client.ref();
-        auto bounded = client.ref().with_options({.timeout_ = std::chrono::seconds(5)});
+        auto origin = client.executor();
+        auto bounded = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         {
             const std::array<ruvia::http_header_view, 1> headers{{
                 {"content-type", "application/octet-stream"},
@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
             .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},
             .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send,
         };
-        ruvia::event_loop_pool loops({.loop_count_ = 1});
+        ruvia::worker_pool loops({.loop_count_ = 1});
         loops.start();
         auto done = loops.loop(0).submit(exercise(loops.loop(0), std::move(config))).take_value();
         auto body = std::move(done).take_value();

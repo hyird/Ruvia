@@ -17,21 +17,21 @@
 #include "backend_config.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_repository.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/middleware.h"
 #include "ruvia/redis_orm.h"
+#include "ruvia/worker_pool.h"
 
 namespace ruvia::examples::event_loop_backends_example {
 using namespace ruvia;
 
 RUVIA_DB_ENTITY(device, "orm_demo_device", RUVIA_DB_COLUMN(id, std::int64_t, db_column_options{.primary_key_ = true}), RUVIA_DB_COLUMN(name, std::string));
 
-RUVIA_REDIS_ENTITY(cached_device, "devices", RUVIA_REDIS_COLUMN(id, string, redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, string));
+RUVIA_REDIS_ENTITY(cached_device, "devices", RUVIA_REDIS_COLUMN(id, model_string, redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, model_string));
 
 // Application composition, not a framework service registry. Each instance
 // owns independent pools and memory; only its loop may use these clients.
 struct loop_backends final {
-    loop_backends(event_loop owner_value, const db_config& sql, const redis_config& cache) :
+    loop_backends(event_loop_ref owner_value, const db_config& sql, const redis_config& cache) :
         loop_(std::move(owner_value)),
         db_(loop_, sql),
         redis_(loop_, cache) {}
@@ -74,7 +74,7 @@ struct loop_backends final {
         }
     }
 
-    event_loop loop_;
+    event_loop_ref loop_;
     db_client db_;
     redis_client redis_;
 };
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
             sql.database_ = "postgres";
         }
         auto cache = example::redis_config(env);
-        event_loop_pool pool({.loop_count_ = 2});
+        worker_pool pool({.loop_count_ = 2});
         std::vector<std::unique_ptr<loop_backends>> backends;
         for (std::size_t index = 0; index < pool.loop_count(); ++index) {
             backends.push_back(std::make_unique<loop_backends>(pool.loop(index), sql, cache));

@@ -25,7 +25,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_representation.h"
@@ -101,7 +101,7 @@ TEST(Ruvia, context_negotiate_borrows_the_selected_offer_after_dispatch) {
         selected = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {"text/html", selected_offer});
         vector_selected = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, vector_offers);
         array_selected = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, array_offers);
-        context_value.respond(context_value.body({.status_ = ruvia::http_status::no_content}));
+        context_value.respond(context_value.response_body({.status_ = ruvia::http_status::no_content}));
         co_return;
     });
     EXPECT_EQ(response.status(), ruvia::http_status::no_content);
@@ -1161,7 +1161,7 @@ TEST(Ruvia, context_static_text_builders_borrow_static_storage) {
     (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
         static constexpr std::string_view page = "<b>html</b>";
         constexpr ruvia::static_text body_text("bo\0dy");
-        const auto body_response = context.body(body_text);
+        const auto body_response = context.response_body(body_text);
         const auto text_response = context.text(ruvia::static_text("text"));
         const auto html_response = context.html(ruvia::static_text(page));
 
@@ -1184,7 +1184,7 @@ TEST(Ruvia, context_character_array_builders_copy_until_terminator) {
         const auto text_response = context.text(buffer);
         const auto html_response = context.html(buffer);
         std::string owned_string = "abc";
-        const auto body_response = context.body(owned_string);
+        const auto body_response = context.response_body(owned_string);
         owned_string[0] = 'Z';
         buffer[0] = 'X';
 
@@ -1215,10 +1215,10 @@ TEST(Ruvia, context_rejects_informational_final_status) {
 
 TEST(Ruvia, context_error_normalizes_non_error_status_before_response_state) {
     (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto ok = context.error({.status_ = ruvia::http_status::ok, .code_ = "bad", .message_ = "not an error"});
+        const auto ok = context.error_response({.status_ = ruvia::http_status::ok, .code_ = "bad", .message_ = "not an error"});
         EXPECT_EQ(ok.status(), ruvia::http_status::internal_server_error);
 
-        const auto redirect = context.error({.status_ = ruvia::http_status::temporary_redirect, .code_ = "bad", .message_ = "not an error"});
+        const auto redirect = context.error_response({.status_ = ruvia::http_status::temporary_redirect, .code_ = "bad", .message_ = "not an error"});
         EXPECT_EQ(redirect.status(), ruvia::http_status::internal_server_error);
         co_return;
     });
@@ -1229,12 +1229,12 @@ TEST(Ruvia, context_response_metadata_uses_http_response_validation) {
         const std::array connection{http_header_view{"Connection", "close,"}};
         bool threw = false;
         try {
-            (void)context.body("rejected", {.headers_ = connection});
+            (void)context.response_body("rejected", {.headers_ = connection});
         } catch (const std::invalid_argument&) {
             threw = true;
         }
         EXPECT_TRUE(threw);
-        const auto response = context.body("unchanged");
+        const auto response = context.response_body("unchanged");
         EXPECT_TRUE(!response.header("Connection").has_value());
         co_return;
     });
@@ -1246,7 +1246,7 @@ TEST(Ruvia, context_body_applies_context_headers) {
             http_header_view{"Content-Type", "text/plain"},
             http_header_view{"X-Custom", "v"},
         };
-        const auto response = context.body("data", {.status_ = ruvia::http_status::ok, .headers_ = headers});
+        const auto response = context.response_body("data", {.status_ = ruvia::http_status::ok, .headers_ = headers});
         EXPECT_EQ(response.status(), ruvia::http_status::ok);
         EXPECT_EQ(response.body(), std::string_view("data"));
         EXPECT_EQ(response.header("Content-Type"), std::string_view("text/plain"));
@@ -1292,8 +1292,8 @@ TEST(Ruvia, context_response_header_transactions_preserve_owned_body_storage) {
 
 TEST(Ruvia, context_response_header_transactions_preserve_cookie_policy_and_spilled_headers) {
     const auto delivered = ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        context.response_policy().header("Set-Cookie", "session=new; Path=/");
-        context.response_policy().header("Cache-Control", "no-store");
+        context.response_overrides().header("Set-Cookie", "session=new; Path=/");
+        context.response_overrides().header("Cache-Control", "no-store");
         ruvia::http_response response;
         response.header("Set-Cookie", "session=old; Path=/");
         response.header("Set-Cookie", "other=kept; Path=/", ruvia::http_response_header_mode::append);
@@ -1325,7 +1325,7 @@ TEST(Ruvia, context_response_header_transactions_preserve_cookie_policy_and_spil
 }
 
 // edit_response() edits only the selected response: it needs one, and a
-// replacement drops its fields. response_policy() survives replacement and covers
+// replacement drops its fields. response_overrides() survives replacement and covers
 // error() answers and thrown errors.
 TEST(Ruvia, context_edit_response_is_per_response_and_policy_crosses_replacement) {
     const auto delivered = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& context) -> ruvia::task<void> {
@@ -1336,8 +1336,8 @@ TEST(Ruvia, context_edit_response_is_per_response_and_policy_crosses_replacement
             missing_rejected = true;
         }
         EXPECT_TRUE(missing_rejected);
-        context.response_policy().header("X-Policy", "kept");
-        context.respond(context.body("abc"));
+        context.response_overrides().header("X-Policy", "kept");
+        context.respond(context.response_body("abc"));
         context.edit_response().header("ETag", "\"first\"");
         context.edit_response().set_cookie({.name_ = "edited", .value_ = "first"});
         context.respond(context.text("second"));
@@ -1352,15 +1352,15 @@ TEST(Ruvia, context_edit_response_is_per_response_and_policy_crosses_replacement
     EXPECT_TRUE(!delivered.header("Set-Cookie").has_value());
 
     const auto error = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& context) -> ruvia::task<void> {
-        context.response_policy().header("X-Policy", "kept");
-        context.respond(context.error({.status_ = ruvia::http_status::conflict}));
+        context.response_overrides().header("X-Policy", "kept");
+        context.respond(context.error_response({.status_ = ruvia::http_status::conflict}));
         co_return;
     });
     EXPECT_EQ(error.status(), ruvia::http_status::conflict);
     EXPECT_EQ(error.header("X-Policy"), std::string_view("kept"));
 
     const auto responded_error = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& context) -> ruvia::task<void> {
-        context.response_policy().header("X-Policy", "kept");
+        context.response_overrides().header("X-Policy", "kept");
         if (!context.committed()) {
             co_await context.respond_error({.status_ = ruvia::http_status::conflict});
         }
@@ -1374,16 +1374,16 @@ TEST(Ruvia, context_policy_is_explicit_and_independent_of_response_selection_tim
     for (const bool after : {false, true}) {
         const auto delivered = ruvia::test::with_context(ruvia::test_request::get("/"), [after](ruvia::context& context) -> ruvia::task<void> {
             if (!after) {
-                context.response_policy().header("X-Policy", "retained");
-                context.response_policy().set_cookie({.name_ = "session", .value_ = "policy"});
+                context.response_overrides().header("X-Policy", "retained");
+                context.response_overrides().set_cookie({.name_ = "session", .value_ = "policy"});
             }
             context.respond(context.text("first"));
             if (after) {
-                context.response_policy().header("X-Policy", "retained");
-                context.response_policy().set_cookie({.name_ = "session", .value_ = "policy"});
+                context.response_overrides().header("X-Policy", "retained");
+                context.response_overrides().set_cookie({.name_ = "session", .value_ = "policy"});
             }
             context.edit_response().header("X-Discarded", "first-only");
-            context.respond(context.error({.status_ = ruvia::http_status::conflict}));
+            context.respond(context.error_response({.status_ = ruvia::http_status::conflict}));
             EXPECT_TRUE(!context.response()->header("X-Policy").has_value());
             co_return;
         });
@@ -1409,7 +1409,7 @@ TEST(Ruvia, context_response_options_keep_repeated_header_lines_in_order) {
             http_header_view{"Link", "</app.js>; rel=preload; as=script"},
         };
         for (const bool error_response : {false, true}) {
-            const auto response = error_response ? context.error({.status_ = ruvia::http_status::conflict}, {.headers_ = headers}) : context.text("linked", {.headers_ = headers});
+            const auto response = error_response ? context.error_response({.status_ = ruvia::http_status::conflict}, {.headers_ = headers}) : context.text("linked", {.headers_ = headers});
             std::vector<std::string_view> links;
             for (const auto& header : response.headers()) {
                 if (header.name() == std::string_view("Link")) {
@@ -1477,7 +1477,7 @@ TEST(Ruvia, response_options_reject_repeated_singletons_across_other_fields) {
 
 TEST(Ruvia, context_body_null_gives_empty_body_with_status) {
     (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto response = context.body({.status_ = ruvia::http_status::no_content});
+        const auto response = context.response_body({.status_ = ruvia::http_status::no_content});
         EXPECT_EQ(response.status(), ruvia::http_status::no_content);
         EXPECT_TRUE(response.body().empty());
         co_return;
@@ -1491,7 +1491,7 @@ TEST(Ruvia, context_body_byte_span_copies_into_response_storage) {
             std::byte{0x41},
             std::byte{0xff},
         };
-        const auto response = context.body(std::span<const std::byte>(bytes_value));
+        const auto response = context.response_body(std::span<const std::byte>(bytes_value));
         const auto body = response.body();
 
         EXPECT_EQ(body.size(), std::size(bytes_value));
@@ -1596,10 +1596,10 @@ TEST(Ruvia, response_builders_reject_options_for_fields_they_own) {
         };
         const std::array rules{
             rule{"error status", [](ruvia::context& c, ruvia::response_options extra) {
-            return c.error({.status_ = ruvia::http_status::conflict}, extra);
+            return c.error_response({.status_ = ruvia::http_status::conflict}, extra);
         }, {.status_ = ruvia::http_status::accepted}},
             rule{"error content type", [](ruvia::context& c, ruvia::response_options extra) {
-            return c.error({.status_ = ruvia::http_status::conflict}, extra);
+            return c.error_response({.status_ = ruvia::http_status::conflict}, extra);
         }, {.headers_ = content_type}},
             rule{"redirect status", [](ruvia::context& c, ruvia::response_options extra) {
             return c.redirect({.location_ = "/next"}, extra);

@@ -14,7 +14,6 @@
 
 #include <asio/ip/tcp.hpp>
 
-#include "document_root_publisher.h"
 #include "http_client_pool.h"
 #include "route_table.h"
 #include "runtime_control.h"
@@ -29,6 +28,7 @@
 #include "ruvia/worker_runtime.h"
 #include "server_listener.h"
 #include "server_options.h"
+#include "static_root_publisher.h"
 #include "web_worker_runtime.h"
 #include "worker_capabilities.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -211,7 +211,7 @@ struct app_runtime_graph final {
     std::unique_ptr<blocking_pool> blocking_pool_;
     // The one document-root refresher; null without a document root. Workers
     // borrow it and adopt its snapshots, so it is declared before them.
-    std::unique_ptr<document_root_publisher> document_root_;
+    std::unique_ptr<static_root_publisher> document_root_;
     // Every worker's route_table binds its instances to this one immutable plan.
     compiled_route_plan_ptr_type route_plan_;
     // A non-routed run keeps its original empty plan alive if its first routed

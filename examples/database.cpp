@@ -87,7 +87,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> create_user(ruvia::context& c) {
-        const auto name = co_await c.read_body_text();
+        const auto name = co_await c.read_body_text_view();
         std::uint64_t id = 0;
         co_await insert_user(c, name, id);
         std::string body;
@@ -202,7 +202,7 @@ int main() {
         database_controller::set_driver(config.driver_);
         app.install(ruvia::use_db(config));
 
-        app.listen({.address_ = "0.0.0.0", .http_ = 8086}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        app.append_listener({.address_ = "0.0.0.0", .http_ = 8086}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

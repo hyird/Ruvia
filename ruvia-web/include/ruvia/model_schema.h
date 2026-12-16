@@ -438,7 +438,7 @@ template <typename t_type>
     }
 }
 
-// Text accepted by the standalone text rules: ruvia::string fields or any value viewable as std::string_view.
+// Text accepted by the standalone text rules: ruvia::model_string fields or any value viewable as std::string_view.
 template <typename t_type>
 inline constexpr bool is_rule_text = detail::is_ruvia_string<t_type> || std::is_convertible_v<const std::remove_cvref_t<t_type>&, std::string_view>;
 
@@ -467,7 +467,7 @@ template <auto bound_type>
 
 template <auto bound_type, typename value_type, typename compare_type>
 [[nodiscard]] bool beyond_model_bound(const value_type& value, compare_type beyond) {
-    static_assert(!detail::is_ruvia_string<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept ruvia::string; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
+    static_assert(!detail::is_ruvia_string<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept ruvia::model_string; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
     if constexpr (model_has_container_size_rule<value_type>()) {
         static_assert(valid_model_size_bound<bound_type>(), "container size rules require a nonnegative integral bound representable as size_t");
         return beyond(model_size(value), bound_type);
@@ -517,7 +517,7 @@ template <typename value_type, typename visitor_type>
         }
         return true;
     } else {
-        static_assert(detail::always_false<value_type>, "each_rule (RUVIA_EACH) requires an array, boxed_array, or map value");
+        static_assert(detail::always_false<value_type>, "each_rule (RUVIA_EACH) requires an array, model_boxed_array, or map value");
     }
 }
 
@@ -671,7 +671,7 @@ struct min_bytes_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or ruvia::bytes");
+        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or ruvia::model_bytes");
         if constexpr (detail::is_ruvia_bytes<value_type>) {
             return value.size() >= bound;
         } else {
@@ -687,7 +687,7 @@ struct max_bytes_rule final {
 
     template <typename value_type>
     [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or ruvia::bytes");
+        static_assert(detail::model::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or ruvia::model_bytes");
         if constexpr (detail::is_ruvia_bytes<value_type>) {
             return value.size() <= bound;
         } else {
@@ -1389,7 +1389,7 @@ struct model_validation_access final {
         using type = typename t_type::value_type;
     };
     template <typename v_type>
-    struct ruvia_container_element_type<map<v_type>> final {
+    struct ruvia_container_element_type<model_map<v_type>> final {
         using type = v_type;
     };
 
@@ -1941,7 +1941,7 @@ class model_field final {
         }
         return false;
     }()),
-        "RUVIA_BYTES_* requires ruvia::bytes or ruvia::array<ruvia::bytes>");
+        "RUVIA_BYTES_* requires ruvia::model_bytes or ruvia::model_array<ruvia::model_bytes>");
 
 public:
     using value_type = field_value_type;

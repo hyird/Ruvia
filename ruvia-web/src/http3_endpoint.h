@@ -37,7 +37,7 @@
 #include "ruvia/quic_connection_id.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "server_listener.h"
@@ -390,7 +390,7 @@ public:
     // `listener_index` names this listener's endpoint on every worker (and in
     // the Windows acceptor), for datagrams handed between them. Its receive
     // loop and connections run in `tasks`, its listener's scope.
-    http3_endpoint(const http3_worker_services& services, http_server_session_config& session, asio::ip::udp::endpoint endpoint, std::size_t listener_index, task_scope& tasks, connection_count& listener_connections);
+    http3_endpoint(const http3_worker_services& services, http_server_session_config& session, asio::ip::udp::endpoint endpoint, std::size_t listener_index, task_group& tasks, connection_count& listener_connections);
     ~http3_endpoint();
     http3_endpoint(const http3_endpoint&) = delete;
     http3_endpoint& operator=(const http3_endpoint&) = delete;
@@ -479,7 +479,7 @@ private:
     asio::ip::udp::endpoint configured_endpoint_;
     asio::ip::udp::endpoint local_endpoint_;
     std::size_t listener_index_;
-    task_scope& tasks_;
+    task_group& tasks_;
     connection_count& listener_connections_;
 #if !defined(_WIN32)
     asio::ip::udp::socket socket_;

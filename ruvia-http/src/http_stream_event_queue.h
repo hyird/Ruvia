@@ -69,7 +69,7 @@ public:
             return result;
         }
         const auto deliver_end = [&](http_stream_id id, http_message_content_semantics semantics) {
-            result.emplace(make_event(http_stream_event_access::make<http_stream_message_end_event>(id, http_field_block{}, semantics)));
+            result.emplace(make_event(http_stream_event_access::make<http_stream_message_end_event>(id, http_header_block{}, semantics)));
         };
         if (event_offset_ < events_.size() && events_[event_offset_].position_ == position_) {
             auto& entry = events_[event_offset_];

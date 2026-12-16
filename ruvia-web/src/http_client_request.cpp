@@ -29,8 +29,9 @@
 #include "inline_storage.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_redirect.h"
@@ -45,7 +46,6 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/url_encoding.h"
@@ -451,7 +451,7 @@ void validate_tunnel_policy(const http_client_tunnel_config& config, const char*
 
 // The origin a request addresses: its authority override, else the alias.
 // Redirect targets resolve against it without reparsing stored overrides.
-[[nodiscard]] http_origin_view request_origin(const http_client_ref& client, const detail::http_client_stored_request_options& options) {
+[[nodiscard]] http_origin_view request_origin(const http_executor& client, const detail::http_client_stored_request_options& options) {
     if (!options.authority_) {
         return client.origin();
     }
@@ -460,7 +460,7 @@ void validate_tunnel_policy(const http_client_tunnel_config& config, const char*
 
 }  // namespace
 
-http_client_request::http_client_request(const http_client_ref& client, std::string_view method, std::string_view path) :
+http_client_request::http_client_request(const http_executor& client, std::string_view method, std::string_view path) :
     client_(client),
     method_(method),
     target_(path),
@@ -473,29 +473,29 @@ http_client_request::http_client_request(const http_client_ref& client, std::str
     }
 }
 
-http_client_request http_client_ref::request(std::string_view method, std::string_view path) const {
+http_client_request http_executor::request(std::string_view method, std::string_view path) const {
     registration_.require_active();
     return http_client_request(*this, method, path);
 }
-http_client_request http_client_ref::get(std::string_view path) const {
+http_client_request http_executor::get(std::string_view path) const {
     return request("GET", path);
 }
-http_client_request http_client_ref::post(std::string_view path) const {
+http_client_request http_executor::post(std::string_view path) const {
     return request("POST", path);
 }
-http_client_request http_client_ref::put(std::string_view path) const {
+http_client_request http_executor::put(std::string_view path) const {
     return request("PUT", path);
 }
-http_client_request http_client_ref::patch(std::string_view path) const {
+http_client_request http_executor::patch(std::string_view path) const {
     return request("PATCH", path);
 }
-http_client_request http_client_ref::delete_(std::string_view path) const {
+http_client_request http_executor::delete_(std::string_view path) const {
     return request("DELETE", path);
 }
-http_client_request http_client_ref::head(std::string_view path) const {
+http_client_request http_executor::head(std::string_view path) const {
     return request("HEAD", path);
 }
-http_client_request http_client_ref::options(std::string_view path) const {
+http_client_request http_executor::options(std::string_view path) const {
     return request("OPTIONS", path);
 }
 
@@ -844,18 +844,18 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
     }
 }
 
-http_client_tunnel_request::http_client_tunnel_request(const http_client_ref& client, std::string_view authority, std::string_view target, bool udp) :
+http_client_tunnel_request::http_client_tunnel_request(const http_executor& client, std::string_view authority, std::string_view target, bool udp) :
     client_(client),
     authority_(authority),
     protocol_(),
     target_(target),
     headers_(),
     udp_(udp) {}
-http_client_tunnel_request http_client_ref::connect(std::string_view authority) const {
+http_client_tunnel_request http_executor::connect(std::string_view authority) const {
     registration_.require_active();
     return http_client_tunnel_request(*this, authority, {}, false);
 }
-http_client_tunnel_request http_client_ref::connect_udp(std::string_view path) const {
+http_client_tunnel_request http_executor::connect_udp(std::string_view path) const {
     registration_.require_active();
     return http_client_tunnel_request(*this, pool_->config().authority_, path, true);
 }
@@ -931,7 +931,7 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
 }
 
 #ifdef RUVIA_ENABLE_HTTP3
-task<tl::expected<void, http_client_failure>> http_client_ref::migrate(ip_address local_address, std::optional<port_number> port) const {
+task<tl::expected<void, http_client_failure>> http_executor::migrate(ip_address local_address, std::optional<port_number> port) const {
     registration_.require_active();
     if (!pool_->worker().is_current()) {
         throw std::logic_error("HTTP/3 migration requires its owner worker");
@@ -945,7 +945,7 @@ namespace {
 }
 }  // namespace
 
-task<tl::expected<void, http_client_failure>> http_client_ref::migrate(ip_address, std::optional<port_number>) const {
+task<tl::expected<void, http_client_failure>> http_executor::migrate(ip_address, std::optional<port_number>) const {
     registration_.require_active();
     if (!pool_->worker().is_current()) {
         throw std::logic_error("HTTP/3 migration requires its owner worker");
@@ -1021,16 +1021,16 @@ namespace {
 }
 }  // namespace
 
-http_client_ref::http_client_ref(detail::http_client_pool& pool, ::ruvia::operation_scope& scope) noexcept :
+http_executor::http_executor(detail::http_client_pool& pool, ::ruvia::capability_scope& scope) noexcept :
     pool_(&pool),
     registration_(scope, *this) {}
 
-http_client_ref::http_client_ref(detail::http_client_pool& pool, ::ruvia::operation_scope& scope, operation_options options) noexcept :
+http_executor::http_executor(detail::http_client_pool& pool, ::ruvia::capability_scope& scope, operation_options options) noexcept :
     pool_(&pool),
     options_(std::move(options)),
     registration_(scope, *this) {}
 
-http_client_ref::http_client_ref(const http_client_ref& other) noexcept :
+http_executor::http_executor(const http_executor& other) noexcept :
     pool_(other.pool_),
     pool_owner_(other.pool_owner_),
     options_(other.options_),
@@ -1038,40 +1038,40 @@ http_client_ref::http_client_ref(const http_client_ref& other) noexcept :
     registration_(other.registration_, *this),
     registry_(other.registry_) {}
 
-void http_client_ref::expire_capability() noexcept {
+void http_executor::expire_capability() noexcept {
     pool_ = nullptr;
     pool_owner_.reset();
 }
 
-http_client_ref http_client_ref::with_options(operation_options options) const {
+http_executor http_executor::with_options(operation_options options) const {
     registration_.require_active();
-    http_client_ref copy(*this);
+    http_executor copy(*this);
     copy.options_ = override_operation_options(options_, std::move(options));
     return copy;
 }
 
-http_client_ref http_client_ref::bind_caller_scope(::ruvia::operation_scope& scope, const stop_token& host_stop) && noexcept {
-    http_client_ref bound(*pool_, scope, std::move(options_));
+http_executor http_executor::bind_caller_scope(::ruvia::capability_scope& scope, const stop_token& host_stop) && noexcept {
+    http_executor bound(*pool_, scope, std::move(options_));
     bound.pool_owner_ = std::move(pool_owner_);
     bound.registry_ = registry_;
     bound.host_stop_token_ = host_stop;
     return bound;
 }
 
-http_client_stats http_client_ref::stats() const {
+http_client_stats http_executor::stats() const {
     registration_.require_active();
     return pool_->stats();
 }
 
-std::vector<http_client_endpoint_address> http_client_ref::dns_snapshot() const {
+std::vector<http_client_endpoint_address> http_executor::dns_snapshot() const {
     registration_.require_active();
     return pool_->dns_snapshot();
 }
-void http_client_ref::update_dns(argument_list<http_client_endpoint_address> addresses) const {
+void http_executor::update_dns(argument_list<http_client_endpoint_address> addresses) const {
     registration_.require_active();
     pool_->update_dns(addresses.span());
 }
-task<tl::expected<void, http_client_failure>> http_client_ref::refresh_dns() const {
+task<tl::expected<void, http_client_failure>> http_executor::refresh_dns() const {
     registration_.require_active();
     if (!pool_->worker().is_current()) {
         throw std::logic_error("HTTP DNS refresh requires its owner worker");
@@ -1081,7 +1081,7 @@ task<tl::expected<void, http_client_failure>> http_client_ref::refresh_dns() con
     }
     return registration_.attach(detail::http_client_pool::refresh_dns(pool_owner_, options_, host_stop_token_));
 }
-task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref::resolve_dns(operation_options options) const {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> http_executor::resolve_dns(operation_options options) const {
     registration_.require_active();
     if (pool_->config().dial_host_.empty()) {
         throw std::logic_error("HTTP client alias without a fixed origin or dial host has no default DNS target");
@@ -1089,7 +1089,7 @@ task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref
     return resolve_dns(pool_->config().dial_host_, std::move(options));
 }
 
-task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref::resolve_dns(std::string_view host, operation_options options) const {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> http_executor::resolve_dns(std::string_view host, operation_options options) const {
     registration_.require_active();
     require_client_host_lookup(host, pool_->worker());
     auto merged = override_operation_options(options_, {.timeout_ = options.timeout_});
@@ -1098,36 +1098,36 @@ task<tl::expected<std::vector<ip_address>, http_client_failure>> http_client_ref
     }
     return registration_.attach(resolve_dns_owned(pool_->worker(), std::string(host), std::move(merged), pool_owner_, std::move(options.stop_token_), host_stop_token_));
 }
-bool http_client_ref::close_connection(std::uint64_t id) const {
+bool http_executor::close_connection(std::uint64_t id) const {
     registration_.require_active();
     return pool_->close_connection(id);
 }
-std::optional<http_client_push> http_client_ref::next_push() const {
+std::optional<http_client_push> http_executor::next_push() const {
     registration_.require_active();
     return pool_->next_push();
 }
 
-std::optional<http_client_advertisement> http_client_ref::next_advertisement() const {
+std::optional<http_client_advertisement> http_executor::next_advertisement() const {
     registration_.require_active();
     return pool_->next_advertisement();
 }
 
-std::string_view http_client_ref::host() const& {
+std::string_view http_executor::host() const& {
     registration_.require_active();
     return pool_->host();
 }
 
-port_number http_client_ref::port() const {
+port_number http_executor::port() const {
     registration_.require_active();
     return port_number(pool_->port());
 }
 
-http_scheme http_client_ref::scheme() const {
+http_scheme http_executor::scheme() const {
     registration_.require_active();
     return pool_->scheme();
 }
 
-http_origin_view http_client_ref::origin() const& {
+http_origin_view http_executor::origin() const& {
     registration_.require_active();
     return pool_->origin();
 }
@@ -1140,7 +1140,7 @@ task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(con
     return resolve_dns_owned(worker, std::string(host), std::move(options));
 }
 
-task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop loop, std::string_view host, operation_options options) {
+task<tl::expected<std::vector<ip_address>, http_client_failure>> resolve_dns(event_loop_ref loop, std::string_view host, operation_options options) {
     return resolve_dns(loop.worker(), host, std::move(options));
 }
 }  // namespace ruvia

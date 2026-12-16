@@ -16,7 +16,7 @@
 #include "ruvia/model_json.h"
 #include "ruvia/test_app.h"
 
-RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::string));
+RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
 
 namespace ruvia::examples::testing_example {
 
@@ -55,7 +55,7 @@ private:
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c, const note_request& note) {
         ++c.worker_state<note_counter>().stored_;
-        co_return c.body(note.get<"text">().has_value() ? note.get<"text">()->view() : "empty", {.status_ = ruvia::http_status::created});
+        co_return c.response_body(note.get<"text">().has_value() ? note.get<"text">()->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> stats(ruvia::context& c) {
@@ -85,7 +85,7 @@ int main() {
     using namespace ruvia::examples::testing_example;
     ruvia::test_app app;
     app.controllers<notes_controller>();
-    app.use<audit_middleware>().on_not_found({.prefix_ = "/notes", .handler_ = &notes_missing});
+    app.use<audit_middleware>().on_not_found_at({.prefix_ = "/notes", .handler_ = &notes_missing});
     app.use_worker_state<note_counter>();
 
     // Routing, params and url_for.

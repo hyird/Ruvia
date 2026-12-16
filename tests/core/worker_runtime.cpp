@@ -27,10 +27,10 @@
 #include <asio/steady_timer.hpp>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
@@ -856,7 +856,7 @@ TEST(RuviaDeathTest, event_loop_pool_rejects_join_during_reserved_post_without_s
             std::this_thread::sleep_for(std::chrono::seconds(5));
             std::_Exit(2);
         }).detach();
-        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
         const auto loop = pool.loop(0);
         bool ran = false;
         EXPECT_EQ(loop.worker().post_factory([&]() -> ruvia::move_only_function<void()> {
@@ -886,9 +886,9 @@ TEST(Ruvia, worker_group_settled_join_refuses_a_late_first_failure) {
 TEST(Ruvia, event_loop_pool_stop_observer_cannot_consume_the_pool_failure) {
     struct observer final {
         ruvia::worker_shutdown_registration registration_;
-        ruvia::event_loop_pool& pool_;
+        ruvia::worker_pool& pool_;
         bool rejected_{false};
-        explicit observer(ruvia::event_loop_pool& pool) :
+        explicit observer(ruvia::worker_pool& pool) :
             pool_(pool) {}
         void worker_stopping() noexcept {
             try {
@@ -898,7 +898,7 @@ TEST(Ruvia, event_loop_pool_stop_observer_cannot_consume_the_pool_failure) {
             }
         }
     };
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+    ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
     const auto loop = pool.loop(0);
     auto listener = std::make_shared<observer>(pool);
     ASSERT_TRUE(loop.worker().register_shutdown(listener, &observer::registration_));
@@ -1452,7 +1452,7 @@ struct cleanup_payload final {
 };
 
 TEST(Ruvia, event_loop_cleanup_drains_owned_inputs_after_business_admission_closes) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     const auto loop = pool.loop(0);
     const auto worker_value = loop.worker();
     ruvia::worker_signal gate(worker_value);
@@ -1491,7 +1491,7 @@ TEST(Ruvia, event_loop_cleanup_can_be_drained_without_starting_business_workers)
         bool& moved_;
     };
 
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     const auto loop = pool.loop(0);
     const auto worker_value = loop.worker();
     bool moved = false;
@@ -1512,7 +1512,7 @@ TEST(Ruvia, event_loop_cleanup_can_be_drained_without_starting_business_workers)
 }
 
 TEST(Ruvia, event_loop_draining_post_can_schedule_defer_cleanup_after_stop) {
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     const auto loop = pool.loop(0);
     const auto worker_value = loop.worker();
     bool post_ran = false;
@@ -1684,7 +1684,7 @@ TEST(Ruvia, worker_runtime_loop_reports_failures_to_its_runtime) {
 }
 
 TEST(Ruvia, worker_ref_post_payload_returns_refused_payload) {
-    ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 1});
     const auto loop_for_worker_value = loops.loop(0);
     const auto worker_value = loop_for_worker_value.worker();
     std::promise<int> ran;
@@ -1735,7 +1735,7 @@ TEST(Ruvia, worker_ref_post_payload_returns_refused_payload) {
 TEST(Ruvia, worker_queue_rejects_capacity_that_overflows_batch_storage) {
     constexpr auto overflow = (std::numeric_limits<std::size_t>::max)() / 2 + 1;
     EXPECT_THROW((void)ruvia::worker_runtime({.queue_capacity_ = overflow}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::event_loop_pool({.loop_count_ = 1, .queue_capacity_ = overflow}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::worker_pool({.loop_count_ = 1, .queue_capacity_ = overflow}), std::invalid_argument);
     asio::io_context context;
     EXPECT_THROW((void)ruvia::event_loop_attachment(context, {.queue_capacity_ = overflow}), std::invalid_argument);
     ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 1, .blocking_pool_ = nullptr});
@@ -1753,12 +1753,12 @@ TEST(Ruvia, worker_queue_rejects_capacity_that_overflows_batch_storage) {
 TEST(Ruvia, worker_io_policy_rejects_unknown_values) {
     constexpr auto unknown = static_cast<ruvia::worker_io_policy>(255);
     EXPECT_THROW((void)ruvia::worker_runtime({.io_policy_ = unknown}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::event_loop_pool({.loop_count_ = 1, .io_policy_ = unknown}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::worker_pool({.loop_count_ = 1, .io_policy_ = unknown}), std::invalid_argument);
 }
 
 TEST(Ruvia, worker_io_policy_dispatches_tasks_with_both_concurrency_hints) {
     for (const auto policy : {ruvia::worker_io_policy::single_owner, ruvia::worker_io_policy::synchronized}) {
-        ruvia::event_loop_pool loops({.loop_count_ = 1, .queue_capacity_ = 8, .io_policy_ = policy});
+        ruvia::worker_pool loops({.loop_count_ = 1, .queue_capacity_ = 8, .io_policy_ = policy});
         loops.start();
         auto root = loops.loop(0).submit([]() -> ruvia::task<int> {
             co_return 7;
@@ -1790,7 +1790,7 @@ TEST(Ruvia, worker_runtime_failure_hook_and_retained_loop_handle_lifetime_safe) 
         EXPECT_EQ(runtime, nullptr);
     }
 
-    // 2. A retained event_loop handle calling report_failure after worker_runtime
+    // 2. A retained event_loop_ref handle calling report_failure after worker_runtime
     // destruction routes the late failure safely via report_unhandled_failure.
     {
         static std::atomic<int> late_reports{0};
@@ -1813,7 +1813,7 @@ TEST(Ruvia, worker_runtime_failure_hook_and_retained_loop_handle_lifetime_safe) 
             rt->mark_ready();
         },
         });
-        ruvia::event_loop loop = runtime->loop();
+        ruvia::event_loop_ref loop = runtime->loop();
         ASSERT_TRUE(runtime->start());
         ASSERT_TRUE(runtime->wait_until_ready());
         runtime.reset();

@@ -28,7 +28,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 namespace http2_goaway_test {
 using namespace std::chrono_literals;
 
@@ -69,7 +69,7 @@ public:
         co_return context.text(std::string(std::size_t{64} * 1024, 'x'));
     }
     ruvia::task<ruvia::http_response> upload(ruvia::context& context) {
-        const auto body = co_await context.read_body_text();
+        const auto body = co_await context.read_body_text_view();
         observed().uploaded_bytes_ = body.size();
         ++observed().uploads_;
         co_return context.text("uploaded");
@@ -156,7 +156,7 @@ std::uint32_t uint32(std::string_view bytes) {
 void register_start_hook(ruvia::application& app) {
     static std::once_flag hooks;
     std::call_once(hooks, [&app] {
-        app.on_start([] {
+        app.add_start_hook([] {
             observed().started_.release();
         });
     });
@@ -182,7 +182,7 @@ void check_stop_closes_connection() {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     app_run run(app);
     if (!state.started_.try_acquire_for(3s)) {
@@ -255,7 +255,7 @@ public:
 private:
     static ruvia::application& configure(ruvia::application& app, ruvia::server_config config, const asio::ip::tcp::endpoint& endpoint) {
         register_start_hook(app);
-        app.workers({.worker_count_ = 1}).server(std::move(config));
+        app.set_workers({.worker_count_ = 1}).set_server_config(std::move(config));
         app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
         return app;
     }

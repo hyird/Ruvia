@@ -106,8 +106,8 @@ codec_state http1_body_decoder::state() const noexcept {
     return state_;
 }
 
-http_field_block http1_body_decoder::extract_trailers() & noexcept {
-    return chunked_ ? chunked_->extract_trailers() : http_field_block{};
+http_header_block http1_body_decoder::extract_trailers() & noexcept {
+    return chunked_ ? chunked_->extract_trailers() : http_header_block{};
 }
 
 void http1_body_decoder::discard_content() noexcept {
@@ -256,7 +256,7 @@ http1_body_decode_result http1_body_decoder::step_chunked(std::string_view avail
         if (std::holds_alternative<decode_need_input>(pulled)) {
             return need_input_or_incomplete(cursor, eof);
         }
-        if (const auto* const* completed_trailers = std::get_if<const http_field_block*>(&pulled)) {
+        if (const auto* const* completed_trailers = std::get_if<const http_header_block*>(&pulled)) {
             chunked_phase_ = chunked_phase_type::trailers_published;
             return http1_body_decode_result(cursor, http1_body_trailers(**completed_trailers));
         }

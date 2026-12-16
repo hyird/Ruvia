@@ -16,7 +16,7 @@
 #include "ruvia/json_codec.h"
 #include "ruvia/model_form.h"
 #include "ruvia/model_json.h"
-RUVIA_MODEL(import_record, RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(count, std::int64_t), RUVIA_OPTIONAL_FIELD(ratio, double), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(labels, ruvia::array<ruvia::string>), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object));
+RUVIA_MODEL(import_record, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(count, std::int64_t), RUVIA_OPTIONAL_FIELD(ratio, double), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(labels, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object));
 
 namespace {
 void print_issues(const std::vector<ruvia::validation_issue>& issues) {
@@ -64,7 +64,7 @@ int main() {
                 return 1;
             }
             if (!labels.value() || !labels.value()->for_each_element([](const ruvia::json_value& element) {
-                const auto label = element.get<ruvia::string>();
+                const auto label = element.get<ruvia::model_string>();
                 if (!label) {
                     return false;
                 }
@@ -100,7 +100,7 @@ int main() {
 
         // Scalar and array codecs do not require a wrapper model. Integer
         // conversion is exact: no fraction, overflow, or trailing junk.
-        auto parsed_numbers = ruvia::parse_json<ruvia::array<std::uint64_t>>("[1,2,3]");
+        auto parsed_numbers = ruvia::parse_json<ruvia::model_array<std::uint64_t>>("[1,2,3]");
         if (!parsed_numbers.has_value()) {
             print_parse_error(parsed_numbers.error());
             return 1;

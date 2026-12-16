@@ -27,17 +27,17 @@
 #include "inbound_buffer_ops.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/lifetimebound.h"
-#include "ruvia/operation_interrupt.h"
-#include "ruvia/operation_scope.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "server_options.h"
@@ -68,7 +68,7 @@ public:
     [[nodiscard]] task<std::error_code> flush();
     [[nodiscard]] task<std::error_code> finish();
     void abort() noexcept;
-    [[nodiscard]] task_scope::join_operation join();
+    [[nodiscard]] task_group::join_operation join();
 
 private:
     static BIO_METHOD* bio_method();
@@ -94,7 +94,7 @@ private:
     bool send_ended_{false};
     worker_signal available_;
     worker_signal flushed_;
-    task_scope tasks_;
+    task_group tasks_;
 };
 
 // An outbound CONNECT/Upgrade borrows its established transport and drains TLS
@@ -104,7 +104,7 @@ class client_tcp_tunnel final {
 public:
     explicit client_tcp_tunnel(client_tcp_transport& transport);
     [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes, http_stream_end end, std::size_t& completed_bytes);
-    [[nodiscard]] std::optional<task_scope::join_operation> join() {
+    [[nodiscard]] std::optional<task_group::join_operation> join() {
         if (!tls_) {
             return std::nullopt;
         }
@@ -259,7 +259,7 @@ public:
     // scanner check stays registered until the session is destroyed.
     void watch_idle(connection_scanner::entry& scanner, std::optional<timeout_duration> timeout) noexcept;
     [[nodiscard]] task<void> drain();
-    [[nodiscard]] operation_scope::join_operation join();
+    [[nodiscard]] capability_scope::join_operation join();
 
 private:
     template <typename>

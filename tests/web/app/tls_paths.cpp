@@ -578,7 +578,7 @@ TEST(Ruvia, https_serves_credentials_from_non_ascii_paths_across_runs) {
         };
     };
     // listen() owns configuration; credential failures belong to startup.
-    app.workers({.worker_count_ = 1});
+    app.set_workers({.worker_count_ = 1});
     app.set_listeners({listener("wrong password", certificate)});
     EXPECT_TRUE(throws_system_error([&] {
         app.run();
@@ -589,7 +589,7 @@ TEST(Ruvia, https_serves_credentials_from_non_ascii_paths_across_runs) {
     }));
 
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 1}).set_listeners({listener(password, certificate)}).on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_listeners({listener(password, certificate)}).add_start_hook([] {
         started.release();
     });
     for (int round = 0; round < 2; ++round) {
@@ -641,7 +641,7 @@ TEST(Ruvia, https_hot_stream_yields_to_worker_control_lane) {
 
     static std::binary_semaphore started{0};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}).on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}).add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);
@@ -662,7 +662,7 @@ TEST(Ruvia, https_alpn_selects_only_served_http_versions) {
 
     static std::binary_semaphore started{0};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}).on_start(nullptr).on_start([] {
+    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .https_ = endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}).clear_start_hooks().add_start_hook([] {
         started.release();
     });
     {
@@ -702,7 +702,7 @@ TEST(Ruvia, https_alpn_selects_only_served_http_versions) {
                 ruvia::http_client_config config{.base_url_ = origin, .versions_ = {.http1_ = false}};
                 config.tls_.ca_file_ = identity.ca_file_;
                 ruvia::http_client client(attachment.loop(), config);
-                auto response = co_await client.ref().get("/tls").send();
+                auto response = co_await client.executor().get("/tls").send();
                 EXPECT_TRUE(response.has_value());
                 if (response) {
                     EXPECT_EQ(response->status(), ruvia::http_status::ok);
@@ -723,7 +723,7 @@ TEST(Ruvia, https_alpn_selects_only_served_http_versions) {
         app.request_stop();
         runner.join();
     }
-    app.on_start(nullptr);
+    app.clear_start_hooks();
 }
 
 TEST(Ruvia, default_trust_store_loads_unicode_cert_dir_and_deduplicates_crl) {

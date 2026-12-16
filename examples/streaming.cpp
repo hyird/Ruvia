@@ -20,7 +20,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/middleware.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 class streaming_controller final {
 public:
     RUVIA_CONTROLLER_GROUP("/streaming")
@@ -104,12 +104,12 @@ private:
 int main() {
     try {
         ruvia::app()
-            .listen({.address_ = "0.0.0.0", .http_ = 8082})
-            .workers({
+            .append_listener({.address_ = "0.0.0.0", .http_ = 8082})
+            .set_workers({
                 .worker_count_ = 2,
                 .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
             })
-            .server({
+            .set_server_config({
                 .max_buffered_body_bytes_ = 16 * 1024 * 1024,
                 .max_stream_body_bytes_ = std::nullopt,
             })

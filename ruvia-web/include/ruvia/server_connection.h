@@ -11,11 +11,11 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/connection_transport.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"

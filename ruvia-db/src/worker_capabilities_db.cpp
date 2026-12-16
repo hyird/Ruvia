@@ -16,7 +16,7 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/router.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
@@ -30,7 +30,7 @@ namespace {
 
 constexpr int db_capability_start_order = 20;
 
-void* create_db_registry(const event_loop& loop, const void* app_config, worker_capability_extension::peer_lookup_type lookup_peer, void* lookup_context) {
+void* create_db_registry(const event_loop_ref& loop, const void* app_config, worker_capability_extension::peer_lookup_type lookup_peer, void* lookup_context) {
     const auto* const definitions = static_cast<const std::vector<db_definition>*>(app_config);
     if (definitions == nullptr || definitions->empty()) {
         return nullptr;
@@ -69,14 +69,14 @@ db_executor resolve_db(const const_worker_services& services, std::optional<std:
     const auto clients = services.client_registries();
     if (clients.has_borrowed()) {
         if (const auto* client = static_cast<const db_client*>(clients.borrowed_extension(type_key<db_client>(), alias.value_or(default_capability_alias)))) {
-            return db_executor_access::make_scoped(*client, services.operation_scope(), services.io_metrics(), services.stop_token());
+            return db_executor_access::make_scoped(*client, services.capability_scope(), services.io_metrics(), services.stop_token());
         }
     }
     const auto* databases = static_cast<const db_registry*>(clients.capability_registry(type_key<db_registry>()));
     if (databases == nullptr) {
         throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
     }
-    return databases->get(services.operation_scope(), services.io_metrics(), services.stop_token(), alias);
+    return databases->get(services.capability_scope(), services.io_metrics(), services.stop_token(), alias);
 }
 
 }  // namespace

@@ -49,7 +49,7 @@ set(ruvia_http_sources
     src/proxy_protocol.cpp
     src/url_encoding.cpp
     src/websocket_client_handshake.cpp
-    src/websocket_connection.cpp
+    src/websocket_protocol.cpp
     src/websocket_deflate.cpp
     src/websocket_frame.cpp
     src/websocket_handshake.cpp
@@ -164,7 +164,7 @@ set(ruvia_http_headers
     include/ruvia/url_encoding.h
     include/ruvia/utf8.h
     include/ruvia/websocket_client_handshake.h
-    include/ruvia/websocket_connection.h
+    include/ruvia/websocket_protocol.h
     include/ruvia/websocket_frame.h
     include/ruvia/websocket_handshake.h
 )

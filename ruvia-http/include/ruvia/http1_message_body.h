@@ -51,15 +51,15 @@ enum class http1_body_decode_error : std::uint8_t {
 // call, or until the decoder is destroyed.
 class http1_body_trailers final {
 public:
-    [[nodiscard]] constexpr const http_field_block& fields() const noexcept {
+    [[nodiscard]] constexpr const http_header_block& fields() const noexcept {
         return fields_;
     }
 
 private:
     friend class http1_body_decoder;
-    explicit constexpr http1_body_trailers(const http_field_block& fields RUVIA_LIFETIMEBOUND) noexcept :
+    explicit constexpr http1_body_trailers(const http_header_block& fields RUVIA_LIFETIMEBOUND) noexcept :
         fields_(fields) {}
-    const http_field_block& fields_;
+    const http_header_block& fields_;
 };
 
 using http1_body_decode_failure = decode_failure<http1_body_decode_error>;
@@ -77,7 +77,7 @@ namespace detail {
 // called with the exact byte count accepted by the consumer.
 class http1_chunk_cursor final {
 public:
-    using pull_step = std::variant<decode_need_input, decode_output, const http_field_block*, http1_chunk_decode_error>;
+    using pull_step = std::variant<decode_need_input, decode_output, const http_header_block*, http1_chunk_decode_error>;
 
     explicit http1_chunk_cursor(http1_chunked_body_decoder_options config = {}) noexcept;
     ~http1_chunk_cursor();
@@ -91,7 +91,7 @@ public:
     [[nodiscard]] bool has_remaining_payload() const noexcept {
         return remaining_ != 0;
     }
-    [[nodiscard]] http_field_block extract_trailers() & noexcept;
+    [[nodiscard]] http_header_block extract_trailers() & noexcept;
     void retire_trailers() noexcept;
     void reset() noexcept;
 
@@ -114,7 +114,7 @@ private:
     std::size_t framing_overhead_bytes_{0};
     std::size_t unreported_bytes_{0};
     http1_trailer_message trailer_message_;
-    http_field_block trailers_;
+    http_header_block trailers_;
 };
 
 }  // namespace detail
@@ -183,8 +183,8 @@ public:
     [[nodiscard]] codec_state state() const noexcept;
     // Extracts owned trailers after decode() or finish_input() reported
     // http1_body_trailers, without copying the fields.
-    [[nodiscard]] http_field_block extract_trailers() & noexcept;
-    http_field_block extract_trailers() && = delete;
+    [[nodiscard]] http_header_block extract_trailers() & noexcept;
+    http_header_block extract_trailers() && = delete;
     // Starts another body with the constructed framing and configuration.
     // Allocation failure while recreating discarded codecs preserves the
     // previous body's state and progress.

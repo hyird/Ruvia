@@ -28,7 +28,7 @@
 #include "connection_scanner.h"
 #include "route_table.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http1_server_response.h"
@@ -37,7 +37,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "server_socket_stream.h"
 

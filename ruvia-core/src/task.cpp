@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "ruvia/operation_scope.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/worker_runtime.h"
 #include "task_allocator.h"
 #include "worker_dispatcher.h"

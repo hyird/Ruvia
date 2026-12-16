@@ -28,12 +28,12 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #endif
@@ -60,7 +60,7 @@ struct loops final {
     ruvia::blocking_pool pool_{{.thread_count_ = 2}};
     ruvia::event_loop_attachment first_attachment_{ruvia::event_loop_attachment(first_, {.blocking_pool_ = &pool_})};
     ruvia::event_loop_attachment second_attachment_{ruvia::event_loop_attachment(second_, {.blocking_pool_ = &pool_})};
-    std::array<ruvia::event_loop, 2> connections_{first_attachment_.loop(), second_attachment_.loop()};
+    std::array<ruvia::event_loop_ref, 2> connections_{first_attachment_.loop(), second_attachment_.loop()};
     std::jthread first_thread_{[this] {
         first_attachment_.run();
     }};
@@ -151,14 +151,14 @@ TEST(Ruvia, connection_admission_rejects_before_tcp_tls_or_quic_handshake) {
             ++closes;
         }};
     });
-    server.listen(raw(plain.endpoint().port()));
+    server.append_listener(raw(plain.endpoint().port()));
     std::uint16_t udp_port{};
 #if defined(RUVIA_ENABLE_HTTP3)
     asio::ip::udp::socket udp_picker(io, {asio::ip::address_v4::loopback(), 0});
     udp_port = udp_picker.local_endpoint().port();
     udp_picker.close();
 #endif
-    server.listen(secure("127.0.0.1", tls.endpoint().port(), identity, udp_port));
+    server.append_listener(secure("127.0.0.1", tls.endpoint().port(), identity, udp_port));
     runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
     asio::ip::tcp::socket peer(io);
     peer.connect(plain.endpoint());
@@ -221,7 +221,7 @@ TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owne
             ended.release();
         }};
     });
-    server.listen(raw(listening.endpoint().port()));
+    server.append_listener(raw(listening.endpoint().port()));
     runtime.connections_[0].submit(server.add_connection_service(runtime.connections_[0].worker(), raw(adoptor.local_endpoint().port()))).take_value().take_value();
     runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
     std::uint64_t previous{};
@@ -342,8 +342,8 @@ TEST(Ruvia, connection_endpoint_snapshots_outlive_request_and_listener_callbacks
             return {};
         }};
     });
-    server.listen(raw(raw_port.endpoint().port()));
-    server.listen({.address_ = "127.0.0.1", .http_ = stream_port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+    server.append_listener(raw(raw_port.endpoint().port()));
+    server.append_listener({.address_ = "127.0.0.1", .http_ = stream_port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
     runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
     asio::ip::tcp::socket raw_peer(io), stream_peer(io);
     raw_peer.connect(raw_port.endpoint());
@@ -393,7 +393,7 @@ TEST(Ruvia, single_owner_connection_close_event_can_reenter_retired_id_control) 
     }});
     owner = &server;
     const auto start = [](ruvia::http_server& host, std::uint16_t listen_port) -> ruvia::task<void> {
-        host.listen(raw(listen_port));
+        host.append_listener(raw(listen_port));
         co_await host.start();
     };
     runtime.connections_[0].submit(start(server, port.endpoint().port())).take_value().take_value();
@@ -454,7 +454,7 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
                 ++closed_count;
             }};
         });
-        server.listen(secure(v6 ? "::" : "0.0.0.0", tcp_port, identity, udp_port));
+        server.append_listener(secure(v6 ? "::" : "0.0.0.0", tcp_port, identity, udp_port));
         runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
         const std::vector<std::string> destinations = v6 ? std::vector<std::string>{"::1"} : std::vector<std::string>{"127.0.0.1", "127.0.0.2"};
         for (const auto& destination : destinations) {
@@ -496,7 +496,7 @@ TEST(Ruvia, accepted_tls_handshake_failure_and_shutdown_each_close_once) {
             ended.release();
         }};
     });
-    server.listen(secure("127.0.0.1", port.endpoint().port(), identity));
+    server.append_listener(secure("127.0.0.1", port.endpoint().port(), identity));
     runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
     asio::ip::tcp::socket malformed(io);
     malformed.connect(port.endpoint());
@@ -544,7 +544,7 @@ TEST(Ruvia, request_stream_abort_connection_wakes_every_http2_body_reader) {
             ++closes;
         }};
     });
-    server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+    server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
     runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
     asio::ip::tcp::socket peer(io);
     peer.connect(port.endpoint());
@@ -603,7 +603,7 @@ TEST(Ruvia, request_stream_abort_connection_wakes_every_http3_body_reader) {
             ++closes;
         }};
     });
-    server.listen(secure("127.0.0.1", tcp.endpoint().port(), identity, udp_port));
+    server.append_listener(secure("127.0.0.1", tcp.endpoint().port(), identity, udp_port));
     runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
     ruvia::test::http3_test_client client({asio::ip::address_v4::loopback(), udp_port}, identity.ca_file_, "localhost", 5s);
     (void)client.start_streaming_request("POST", "/wait");
@@ -661,13 +661,13 @@ TEST(Ruvia, application_hooks_connection_id_control_context_abort_and_virtual_lo
     std::atomic<unsigned> admissions{}, opens{}, closes{};
     std::atomic<std::uint64_t> id{};
     auto& app = ruvia::app();
-    app.workers({.worker_count_ = 2})
+    app.set_workers({.worker_count_ = 2})
         .set_listeners({{.address_ = "127.0.0.1", .http_ = port.endpoint().port()}})
-        .on_start(nullptr)
-        .on_start([&] {
+        .clear_start_hooks()
+        .add_start_hook([&] {
         ready.release();
     })
-        .callbacks({
+        .set_callbacks({
             .connection_admission_ = [&](const ruvia::connection_event&) noexcept {
         ++admissions;
         return true;
@@ -717,7 +717,7 @@ TEST(Ruvia, application_hooks_connection_id_control_context_abort_and_virtual_lo
     runner.join();
     EXPECT_EQ(admissions.load(), 4u);
     EXPECT_EQ(opens.load(), closes.load());
-    app.on_start(nullptr).callbacks({});
+    app.clear_start_hooks().set_callbacks({});
 }
 
 TEST(Ruvia, request_stream_abort_connection_prevents_pipelining_and_preserves_callback_failures) {
@@ -745,7 +745,7 @@ TEST(Ruvia, request_stream_abort_connection_prevents_pipelining_and_preserves_ca
                 ++closes;
             }};
         });
-        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         runtime.connections_[0].submit(server.start(runtime.connections_[0].worker())).take_value().take_value();
         asio::ip::tcp::socket peer(io);
         peer.connect(port.endpoint());
@@ -783,7 +783,7 @@ TEST(Ruvia, group_cold_shutdown_joins_connection_callbacks_after_facade_destruct
             ++closes;
         }};
     });
-    server->listen(raw(port.endpoint().port()));
+    server->append_listener(raw(port.endpoint().port()));
     runtime.connections_[0].submit(server->start(runtime.connections_[0].worker())).take_value().take_value();
     asio::ip::tcp::socket peer(io);
     peer.connect(port.endpoint());

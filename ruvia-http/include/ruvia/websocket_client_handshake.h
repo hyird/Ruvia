@@ -18,7 +18,7 @@
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 
 namespace ruvia {
 
@@ -58,7 +58,7 @@ namespace detail {
 // against the offer; `extended` (RFC 8441) also rejects connection-specific
 // fields. The result view borrows `fields`.
 [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, std::span<const http_header> fields, bool extended);
-[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_field_block& fields, bool extended);
+[[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_block& fields, bool extended);
 }  // namespace detail
 
 // HTTP-version-independent RFC 6455/7692 client negotiation owner. Configuration
@@ -83,8 +83,8 @@ public:
     // The server's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions selection
     // in `fields` alone, without status or connection-specific field checks.
     [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(std::span<const http_header> fields RUVIA_LIFETIMEBOUND) const;
-    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_field_block& fields RUVIA_LIFETIMEBOUND) const;
-    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_field_block&&) const = delete;
+    [[nodiscard]] tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_block& fields RUVIA_LIFETIMEBOUND) const;
+    tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(const http_header_block&&) const = delete;
     template <detail::temporary_owning_contiguous_range<http_header> fields_type>
     tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> validate_fields(fields_type&&) const = delete;
     template <typename element_type>
@@ -93,7 +93,7 @@ public:
 
 private:
     friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, std::span<const http_header>, bool);
-    friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, const http_field_block&, bool);
+    friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, const http_header_block&, bool);
 
     websocket_client_deflate_offer deflate_;
     std::array<http_header, 3> fields_{};

@@ -17,7 +17,7 @@ namespace {
 
 // Notes scenario adapted from v1.3.0's examples/testing.cpp, using only the
 // installed ruvia::web target and in-memory dispatch.
-RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::string));
+RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
 
 class audit_middleware final {
 public:
@@ -48,13 +48,13 @@ private:
 
     ruvia::task<ruvia::http_response> create(ruvia::context& context, const note_request& request) {
         const auto& text = request.get<"text">();
-        co_return context.body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
+        co_return context.response_body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
     // Port of v1.3.0's examples/api_surface.cpp replace_item: the buffered
-    // body reader moved from c.request().body_text() to c.read_body_text().
+    // body reader moved from c.request().body_text() to c.read_body_text_view().
     ruvia::task<ruvia::http_response> replace_note(ruvia::context& context) {
-        const auto body = co_await context.read_body_text();
+        const auto body = co_await context.read_body_text_view();
         std::string output = "replace id=";
         output.append(context.request().param("id").value_or(""));
         output.append(" text=");
@@ -68,7 +68,7 @@ ruvia::task<ruvia::http_response> notes_missing(ruvia::context& context) {
 }
 
 ruvia::task<ruvia::http_response> not_found(ruvia::context& context) {
-    co_return context.body("installed fallback", {.status_ = ruvia::http_status::not_found});
+    co_return context.response_body("installed fallback", {.status_ = ruvia::http_status::not_found});
 }
 
 }  // namespace
@@ -77,7 +77,7 @@ int main() {
     ruvia::test_app app;
     app.on_not_found(&not_found);
     app.controllers<notes_controller>();
-    app.use<audit_middleware>().on_not_found({.prefix_ = "/notes", .handler_ = &notes_missing});
+    app.use<audit_middleware>().on_not_found_at({.prefix_ = "/notes", .handler_ = &notes_missing});
 
     bool passed = true;
     const auto expect = [&passed](bool condition, const char* description) {

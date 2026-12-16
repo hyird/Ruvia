@@ -12,24 +12,24 @@
 
 namespace ruvia {
 
-class task_scope final {
+class task_group final {
 public:
     // The worker is borrowed: the scope must not outlive the caller's
     // address-stable worker_ref, matching the borrow-only hot-path rule.
-    explicit task_scope(const worker_ref& worker_value RUVIA_LIFETIMEBOUND);
-    task_scope(worker_ref&&) = delete;
-    task_scope(const worker_ref&&) = delete;
+    explicit task_group(const worker_ref& worker_value RUVIA_LIFETIMEBOUND);
+    task_group(worker_ref&&) = delete;
+    task_group(const worker_ref&&) = delete;
     // Destruction requires that no child is active and no join is pending;
     // violating that is a lifecycle contract violation and terminates. A
     // scope whose children all completed may be destroyed without a join; a
     // child failure nobody awaited is then routed to
     // report_unhandled_failure.
-    ~task_scope();
+    ~task_group();
 
-    task_scope(const task_scope&) = delete;
-    task_scope& operator=(const task_scope&) = delete;
-    task_scope(task_scope&&) = delete;
-    task_scope& operator=(task_scope&&) = delete;
+    task_group(const task_group&) = delete;
+    task_group& operator=(const task_group&) = delete;
+    task_group(task_group&&) = delete;
+    task_group& operator=(task_group&&) = delete;
 
     // Every operation is bound to this scope's stable address: child
     // completion nodes point back to it, and lazy join tasks borrow it.
@@ -72,12 +72,12 @@ public:
         void await_resume();
 
     private:
-        friend class task_scope;
+        friend class task_group;
 
-        explicit join_operation(task_scope& scope) noexcept :
+        explicit join_operation(task_group& scope) noexcept :
             scope_(&scope) {}
 
-        task_scope* scope_;
+        task_group* scope_;
         bool started_{false};
         bool suspended_{false};
     };
@@ -92,20 +92,20 @@ public:
 private:
     struct retiring_guard;
 
-    struct task_scope_open_type final {};
-    struct task_scope_joining_type final {
+    struct task_group_open_type final {};
+    struct task_group_joining_type final {
         // Empty once the join is ready, including while its resumption is queued.
         std::coroutine_handle<> continuation_{};
     };
-    struct task_scope_joined_type final {};
+    struct task_group_joined_type final {};
 
-    friend void detail::complete_task_scope_child(detail::task_scope_completion_node& node) noexcept;
+    friend void detail::complete_task_group_child(detail::task_group_completion_node& node) noexcept;
 
     static void run_child_completion(worker_completion_node* raw) noexcept;
     void finish(task<void> completed_task) noexcept;
     void resume_join_if_idle() noexcept;
 
-    using lifecycle_type = std::variant<task_scope_open_type, task_scope_joining_type, task_scope_joined_type>;
+    using lifecycle_type = std::variant<task_group_open_type, task_group_joining_type, task_group_joined_type>;
 
     const worker_ref& worker_;
     stop_source stop_source_;

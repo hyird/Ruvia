@@ -25,7 +25,7 @@
 
 namespace ruvia::examples::redis_orm_example {
 
-RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
+RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{.primary_key_ = true}), RUVIA_REDIS_COLUMN(name, ruvia::model_string), RUVIA_REDIS_COLUMN(age, std::uint32_t));
 
 // Validated once and shared read-only by every worker; repositories borrow it.
 [[nodiscard]] const ruvia::redis_search_mapping& cached_user_mapping() {
@@ -38,11 +38,11 @@ RUVIA_REDIS_ENTITY(cached_user, "users", RUVIA_REDIS_COLUMN(id, ruvia::string, r
     return mapping;
 }
 
-RUVIA_MODEL(create_cached_user, RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_MIN_BYTES(1, "id is required"), RUVIA_MAX_BYTES(64, "id is too long")), RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_MIN_BYTES(1, "name is required"), RUVIA_MAX_BYTES(120, "name is too long")), RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_MAX(130, "age is too large")));
+RUVIA_MODEL(create_cached_user, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_MIN_BYTES(1, "id is required"), RUVIA_MAX_BYTES(64, "id is too long")), RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(1, "name is required"), RUVIA_MAX_BYTES(120, "name is too long")), RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_MAX(130, "age is too large")));
 
-RUVIA_MODEL(cached_user_response, RUVIA_REQUIRED_FIELD(id, ruvia::string), RUVIA_REQUIRED_FIELD(name, ruvia::string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
+RUVIA_MODEL(cached_user_response, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
 
-RUVIA_MODEL(cached_users_response, RUVIA_REQUIRED_FIELD(users, ruvia::array<cached_user_response>));
+RUVIA_MODEL(cached_users_response, RUVIA_REQUIRED_FIELD(users, ruvia::model_array<cached_user_response>));
 
 class cached_user_controller final {
 public:
@@ -67,7 +67,7 @@ private:
         auto users = ruvia::redis(c).repository<cached_user>(cached_user_mapping());
         const auto result_value = co_await users.insert(user_value, {.ttl_ = std::chrono::hours(1)});
         if (result_value.affected_entities() == 0) {
-            co_return c.error({.status_ = ruvia::http_status::conflict, .message_ = "user already exists"});
+            co_return c.error_response({.status_ = ruvia::http_status::conflict, .message_ = "user already exists"});
         }
         cached_user_response response;
         fill(response, user_value);
@@ -76,7 +76,7 @@ private:
     ruvia::task<ruvia::http_response> find(ruvia::context& c) {
         auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = cached_user::column<"id">() == c.request().param("id").value_or("")});
         if (!user_value) {
-            co_return c.error({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
+            co_return c.error_response({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
         }
         cached_user_response response;
         fill(response, *user_value);
@@ -116,9 +116,9 @@ int main(int argc, char** argv) {
         const example::environment env_value(&app.env());
         auto config = example::redis_config(env_value);
         app.install(ruvia::use_redis(config))
-            .listen({.address_ = "127.0.0.1", .http_ = 8091})
-            .workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .on_start([create_index, &failed] {
+            .append_listener({.address_ = "127.0.0.1", .http_ = 8091})
+            .set_workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .add_start_hook([create_index, &failed] {
             if (!create_index) {
                 return;
             }

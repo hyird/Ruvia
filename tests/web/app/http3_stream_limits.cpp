@@ -144,7 +144,7 @@ public:
 
     // Runs only with a complete buffered body.
     ruvia::task<ruvia::http_response> inbound_buffered(ruvia::context& context) {
-        const auto body = co_await context.read_body_text();
+        const auto body = co_await context.read_body_text_view();
         ++observed().buffered_bodies_;
         co_return context.text(std::string(std::to_string(body.size())));
     }
@@ -221,7 +221,7 @@ public:
         co_await tunnel.finish();
     }
     ruvia::task<ruvia::http_response> upload(ruvia::context& context) {
-        const auto body = co_await context.read_body_text();
+        const auto body = co_await context.read_body_text_view();
         observed().uploaded_bytes_ = body.size();
         ++observed().uploads_;
         co_return context.text("uploaded");
@@ -269,7 +269,7 @@ private:
                 .http3_ = udp_.endpoint().port(),
                 .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity_.ca_file_, .private_key_file_ = identity_.private_key_file()}}},
             }})
-            .on_start([this] {
+            .add_start_hook([this] {
             started_.release();
         });
     }
@@ -290,7 +290,7 @@ class served_case final {
 public:
     explicit served_case(ruvia::server_config config) :
         listener_(listener::shared()),
-        run_(ruvia::app().workers({.worker_count_ = 1}).server(std::move(config))) {
+        run_(ruvia::app().set_workers({.worker_count_ = 1}).set_server_config(std::move(config))) {
         if (!listener_.await_start()) {
             throw std::runtime_error("HTTP/3 stream limit app did not start");
         }

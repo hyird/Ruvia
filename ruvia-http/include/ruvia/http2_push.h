@@ -23,7 +23,7 @@ struct http2_push_request final {
     std::string scheme_;
     std::string authority_;
     std::string target_;
-    http_field_block headers_;
+    http_header_block headers_;
 };
 
 struct http2_push_promise_event final {

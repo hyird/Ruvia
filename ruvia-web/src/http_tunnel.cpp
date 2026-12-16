@@ -20,10 +20,11 @@
 #include "ruvia/http_client.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "transport_stream_end.h"
 namespace ruvia::detail {
@@ -56,7 +57,7 @@ public:
             throw std::logic_error("capsule stream requires its owner worker");
         }
     }
-    [[nodiscard]] operation_lane_lease claim_lane(bool output) {
+    [[nodiscard]] lane_lease claim_lane(bool output) {
         require();
         constexpr const char* message = "capsule stream operation is already active";
         return output ? lane_.claim_write(message) : lane_.claim_read(message);
@@ -140,22 +141,22 @@ public:
     }
     // Interruptions are std::system_error (timed_out / operation_canceled);
     // a client tunnel reports them as its http_client_error subclass.
-    [[noreturn]] void throw_interrupted(operation_interrupt_cause cause, const char* operation_name) const {
+    [[noreturn]] void throw_interrupted(operation_abort_cause cause, const char* operation_name) const {
         if (memory_pin_) {
-            throw http_client_error(std::make_error_code(cause == operation_interrupt_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name);
+            throw http_client_error(std::make_error_code(cause == operation_abort_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name);
         }
-        operation_interrupt::throw_cause(cause, operation_name);
+        operation_abort_guard::throw_cause(cause, operation_name);
     }
     // A stop requested before an operation starts leaves the stream untouched.
     void throw_if_stopped_before_start(const operation_options& operation, const char* operation_name) const {
         if (operation.stop_token_.stop_requested()) {
-            throw_interrupted(operation_interrupt_cause::cancelled, operation_name);
+            throw_interrupted(operation_abort_cause::cancelled, operation_name);
         }
     }
     [[nodiscard]] operation_options next_step(const operation_steps& steps, const char* operation_name) const {
         auto step = steps.try_next();
         if (!step.has_value()) {
-            throw_interrupted(operation_interrupt_cause::timed_out, operation_name);
+            throw_interrupted(operation_abort_cause::timed_out, operation_name);
         }
         return std::move(*step);
     }
@@ -275,7 +276,7 @@ private:
     http_capsule_stream_state& state_;
     int exceptions_;
     bool aborts_{true};
-    operation_lane_lease lane_;
+    lane_lease lane_;
 };
 }  // namespace
 }  // namespace ruvia::detail

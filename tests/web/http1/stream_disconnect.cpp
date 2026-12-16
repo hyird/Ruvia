@@ -34,7 +34,7 @@
 #include "ruvia/http2_hpack.h"
 #endif
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 namespace stream_disconnect_test {
 using namespace std::chrono_literals;
 using clock_type = std::chrono::steady_clock;
@@ -129,12 +129,12 @@ class routes final {
         const bool early = c.request().query("early").has_value();
         if (early) {
             if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
-                static_cast<void>(co_await c.read_body_text());
+                static_cast<void>(co_await c.read_body_text_view());
                 co_return;
             }
             co_await writer.write("early");
         }
-        const auto received = co_await c.read_body_text();
+        const auto received = co_await c.read_body_text_view();
         body_complete.fetch_add(1);
         if (!early && co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
@@ -146,7 +146,7 @@ class routes final {
     }
 
     ruvia::task<void> post_sse(ruvia::context& c) {
-        const auto received = co_await c.read_body_text();
+        const auto received = co_await c.read_body_text_view();
         auto writer = c.stream_sse();
         if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
             co_return;
@@ -155,7 +155,7 @@ class routes final {
     }
 
     ruvia::task<ruvia::http_response> echo(ruvia::context& c) {
-        const auto text = co_await c.read_body_text();
+        const auto text = co_await c.read_body_text_view();
         co_return c.text(text);
     }
 
@@ -556,11 +556,11 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
     const auto tls_endpoint = tls_reservation.endpoint();
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
-    app.workers({.worker_count_ = 2}).server({.idle_timeout_ = 15s, .connection_scan_interval_ = 5ms, .write_timeout_ = 150ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = plain_endpoint.port(), .https_ = tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}).on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+    app.set_workers({.worker_count_ = 2}).set_server_config({.idle_timeout_ = 15s, .connection_scan_interval_ = 5ms, .write_timeout_ = 150ms}).set_listeners({{.address_ = "127.0.0.1", .http_ = plain_endpoint.port(), .https_ = tls_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}).on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         errors.fetch_add(1);
         std::cerr << "stream_disconnect error: " << error.code() << ": " << error.message() << '\n';
         co_return c.text("unexpected-error", {.status_ = error.status()});
-    }).on_start([] {
+    }).add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);

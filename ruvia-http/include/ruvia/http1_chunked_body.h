@@ -59,15 +59,15 @@ public:
     // The received trailer section, empty when there was none. The fields
     // borrow the decoder that produced this result (see
     // http1_chunked_body_decoder).
-    [[nodiscard]] constexpr const http_field_block& trailers() const noexcept {
+    [[nodiscard]] constexpr const http_header_block& trailers() const noexcept {
         return trailers_;
     }
 
 private:
     friend class http1_chunked_body_decoder;
-    explicit constexpr http1_chunk_decode_complete(const http_field_block& trailers RUVIA_LIFETIMEBOUND) noexcept :
+    explicit constexpr http1_chunk_decode_complete(const http_header_block& trailers RUVIA_LIFETIMEBOUND) noexcept :
         trailers_(trailers) {}
-    const http_field_block& trailers_;
+    const http_header_block& trailers_;
 };
 
 using http1_chunk_decode_failure = decode_failure<http1_chunk_decode_error>;
@@ -146,8 +146,8 @@ public:
     [[nodiscard]] codec_state state() const noexcept;
     // Extracts owned trailers after decode() reported http1_chunk_decode_complete,
     // without copying them before the next decode() or reset() retires them.
-    [[nodiscard]] http_field_block extract_trailers() & noexcept;
-    http_field_block extract_trailers() && = delete;
+    [[nodiscard]] http_header_block extract_trailers() & noexcept;
+    http_header_block extract_trailers() && = delete;
     // Starts a new body with the constructed configuration, keeping only
     // small trailer storage.
     void reset() noexcept;
@@ -174,7 +174,7 @@ private:
     // max_http_header_bytes.
     std::size_t framing_overhead_bytes_{0};
     http1_trailer_message trailer_message_;
-    http_field_block trailers_;
+    http_header_block trailers_;
 };
 
 [[nodiscard]] inline http_protocol_error make_http_protocol_error(http1_chunk_decode_error error) noexcept {

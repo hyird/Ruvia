@@ -20,48 +20,9 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
-// Interruptible I/O operation primitives: single-operation lane leases,
-// parent-linked operation options, and deadline/stop delivery to running
+// Interruptible I/O operation primitives: parent-linked operation options, and deadline/stop delivery to running
 // worker-affine operations.
 namespace ruvia {
-
-// A failed claim leaves the lane untouched; the caller supplies its domain error.
-class operation_lane_lease final {
-public:
-    explicit operation_lane_lease(bool& active RUVIA_LIFETIMEBOUND) noexcept :
-        active_(active ? nullptr : &active) {
-        if (active_ != nullptr) {
-            *active_ = true;
-        }
-    }
-
-    operation_lane_lease(const operation_lane_lease&) = delete;
-    operation_lane_lease& operator=(const operation_lane_lease&) = delete;
-    operation_lane_lease(operation_lane_lease&& other) noexcept :
-        active_(std::exchange(other.active_, nullptr)) {}
-    operation_lane_lease& operator=(operation_lane_lease&&) = delete;
-
-    ~operation_lane_lease() noexcept {
-        if (active_ != nullptr) {
-            *active_ = false;
-        }
-    }
-
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return active_ != nullptr;
-    }
-
-private:
-    bool* active_;
-};
-
-[[nodiscard]] inline operation_lane_lease acquire_operation_lane(bool& active RUVIA_LIFETIMEBOUND, const char* in_progress_message) {
-    operation_lane_lease lease(active);
-    if (!lease) {
-        throw std::logic_error(in_progress_message != nullptr ? in_progress_message : "operation lane is already active");
-    }
-    return lease;
-}
 
 namespace detail {
 
@@ -118,21 +79,21 @@ template <linked_operation_starter start_type>
     return std::make_unique<const linked_operation_options>(options, host_stop);
 }
 
-class operation_interrupt;
+class operation_abort_guard;
 
 // Routes stop requests to the running operations of one I/O owner on its
 // worker. The first operation binds the source to that worker. The owner
 // keeps the source at a stable address until all operations have completed.
 // Only stoppable operations use the shared target and running list. The
 // target is detached on destruction, so a later stop reaches no owner.
-class operation_interrupt_source final {
+class operation_abort_source final {
 public:
-    operation_interrupt_source() noexcept = default;
-    operation_interrupt_source(const operation_interrupt_source&) = delete;
-    operation_interrupt_source& operator=(const operation_interrupt_source&) = delete;
-    operation_interrupt_source(operation_interrupt_source&&) = delete;
-    operation_interrupt_source& operator=(operation_interrupt_source&&) = delete;
-    ~operation_interrupt_source() {
+    operation_abort_source() noexcept = default;
+    operation_abort_source(const operation_abort_source&) = delete;
+    operation_abort_source& operator=(const operation_abort_source&) = delete;
+    operation_abort_source(operation_abort_source&&) = delete;
+    operation_abort_source& operator=(operation_abort_source&&) = delete;
+    ~operation_abort_source() {
         if (target_) {
             target_->detach(*this);
         }
@@ -141,7 +102,7 @@ public:
     void cancel_operation_by_id(std::uint64_t id) noexcept;
 
 private:
-    friend class operation_interrupt;
+    friend class operation_abort_guard;
 
     static void require_worker(worker_id bound, worker_id current) {
         if (bound != 0 && bound != current) {
@@ -152,11 +113,11 @@ private:
     // The first caller publishes the identity before accessing worker state,
     // so competing attempts from another worker never touch the target/list.
     std::atomic<worker_id> worker_id_{0};
-    std::shared_ptr<worker_cancellation_target<operation_interrupt_source>> target_;
-    operation_interrupt* running_{};
+    std::shared_ptr<worker_cancellation_target<operation_abort_source>> target_;
+    operation_abort_guard* running_{};
 };
 
-enum class operation_interrupt_cause : std::uint8_t {
+enum class operation_abort_cause : std::uint8_t {
     cancelled,
     timed_out,
     worker_stopping,
@@ -166,11 +127,11 @@ enum class operation_interrupt_cause : std::uint8_t {
 // the operation's worker, where the first records its cause and calls
 // `interrupt(target)` once. A stop requested before construction throws
 // operation_canceled before anything is armed.
-class operation_interrupt final {
+class operation_abort_guard final {
 public:
     using interrupt_type = void (*)(void*) noexcept;
 
-    operation_interrupt(operation_interrupt_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND) :
+    operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value RUVIA_LIFETIMEBOUND, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND) :
         source_(source),
         target_(target),
         interrupt_(interrupt),
@@ -180,23 +141,23 @@ public:
         }
         const auto current = worker_value.id();
         auto bound = source_.worker_id_.load(std::memory_order_acquire);
-        operation_interrupt_source::require_worker(bound, current);
+        operation_abort_source::require_worker(bound, current);
         if (interrupt_ == nullptr || operation_name_ == nullptr) {
             throw std::invalid_argument("operation interrupt requires a callback and operation name");
         }
         if (options.stop_token_.stop_requested()) {
-            throw_cause(operation_interrupt_cause::cancelled, operation_name_);
+            throw_cause(operation_abort_cause::cancelled, operation_name_);
         }
         std::optional<std::chrono::steady_clock::time_point> deadline;
         if (options.timeout_.has_value()) {
             const auto now = std::chrono::steady_clock::now();
             deadline = options.timeout_->deadline_from(now);
             if (*deadline <= now) {
-                throw_cause(operation_interrupt_cause::timed_out, operation_name_);
+                throw_cause(operation_abort_cause::timed_out, operation_name_);
             }
         }
         if (bound == 0 && !source_.worker_id_.compare_exchange_strong(bound, current, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            operation_interrupt_source::require_worker(bound, current);
+            operation_abort_source::require_worker(bound, current);
         }
         const bool stoppable = options.stop_token_.stoppable();
         if (stoppable && !source_.target_) {
@@ -205,12 +166,12 @@ public:
         if (deadline.has_value()) {
             if (!timer_.schedule(worker_value, *deadline, [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
-                    fire(operation_interrupt_cause::timed_out);
+                    fire(operation_abort_cause::timed_out);
                 } else if (outcome == worker_timer_status::cancelled) {
-                    fire(operation_interrupt_cause::worker_stopping);
+                    fire(operation_abort_cause::worker_stopping);
                 }
             })) {
-                throw_cause(operation_interrupt_cause::worker_stopping, operation_name_);
+                throw_cause(operation_abort_cause::worker_stopping, operation_name_);
             }
         }
         if (stoppable) {
@@ -230,14 +191,14 @@ public:
 
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
         requires std::is_nothrow_invocable_v<fn_type, target_type&>
-    operation_interrupt(
-        operation_interrupt_source& source RUVIA_LIFETIMEBOUND,
+    operation_abort_guard(
+        operation_abort_source& source RUVIA_LIFETIMEBOUND,
         const worker_ref& worker_value RUVIA_LIFETIMEBOUND,
         const operation_options& options,
         target_type& target RUVIA_LIFETIMEBOUND,
         std::integral_constant<fn_type, interrupt_fn>,
         const char* operation_name RUVIA_LIFETIMEBOUND) :
-        operation_interrupt(
+        operation_abort_guard(
             source,
             worker_value,
             options,
@@ -248,24 +209,24 @@ public:
             operation_name) {}
 
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
-    operation_interrupt(operation_interrupt_source&&, const worker_ref&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    operation_abort_guard(operation_abort_source&&, const worker_ref&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
-    operation_interrupt(operation_interrupt_source&, worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    operation_abort_guard(operation_abort_source&, worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
-    operation_interrupt(operation_interrupt_source&, const worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    operation_abort_guard(operation_abort_source&, const worker_ref&&, const operation_options&, target_type&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
     template <typename fn_type, fn_type interrupt_fn, typename target_type>
         requires(!std::is_lvalue_reference_v<target_type>)
-    operation_interrupt(operation_interrupt_source&, const worker_ref&, const operation_options&, target_type&&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
+    operation_abort_guard(operation_abort_source&, const worker_ref&, const operation_options&, target_type&&, std::integral_constant<fn_type, interrupt_fn>, const char*) = delete;
 
     template <auto interrupt_fn, typename target_type>
         requires std::is_nothrow_invocable_v<decltype(interrupt_fn), target_type&>
-    [[nodiscard]] static operation_interrupt bind(
-        operation_interrupt_source& source RUVIA_LIFETIMEBOUND,
+    [[nodiscard]] static operation_abort_guard bind(
+        operation_abort_source& source RUVIA_LIFETIMEBOUND,
         const worker_ref& worker_value RUVIA_LIFETIMEBOUND,
         const operation_options& options,
         target_type& target RUVIA_LIFETIMEBOUND,
         const char* operation_name RUVIA_LIFETIMEBOUND) {
-        return operation_interrupt(
+        return operation_abort_guard(
             source,
             worker_value,
             options,
@@ -277,24 +238,24 @@ public:
     }
 
     template <auto interrupt_fn, typename target_type>
-    static operation_interrupt bind(operation_interrupt_source&&, const worker_ref&, const operation_options&, target_type&, const char*) = delete;
+    static operation_abort_guard bind(operation_abort_source&&, const worker_ref&, const operation_options&, target_type&, const char*) = delete;
     template <auto interrupt_fn, typename target_type>
-    static operation_interrupt bind(operation_interrupt_source&, worker_ref&&, const operation_options&, target_type&, const char*) = delete;
+    static operation_abort_guard bind(operation_abort_source&, worker_ref&&, const operation_options&, target_type&, const char*) = delete;
     template <auto interrupt_fn, typename target_type>
-    static operation_interrupt bind(operation_interrupt_source&, const worker_ref&&, const operation_options&, target_type&, const char*) = delete;
+    static operation_abort_guard bind(operation_abort_source&, const worker_ref&&, const operation_options&, target_type&, const char*) = delete;
     template <auto interrupt_fn, typename target_type>
         requires(!std::is_lvalue_reference_v<target_type>)
-    static operation_interrupt bind(operation_interrupt_source&, const worker_ref&, const operation_options&, target_type&&, const char*) = delete;
+    static operation_abort_guard bind(operation_abort_source&, const worker_ref&, const operation_options&, target_type&&, const char*) = delete;
 
-    operation_interrupt(operation_interrupt_source&&, const worker_ref&, const operation_options&, void*, interrupt_type, const char*) = delete;
-    operation_interrupt(operation_interrupt_source&, worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
-    operation_interrupt(operation_interrupt_source&, const worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
-    operation_interrupt(const operation_interrupt&) = delete;
-    operation_interrupt& operator=(const operation_interrupt&) = delete;
-    operation_interrupt(operation_interrupt&&) = delete;
-    operation_interrupt& operator=(operation_interrupt&&) = delete;
+    operation_abort_guard(operation_abort_source&&, const worker_ref&, const operation_options&, void*, interrupt_type, const char*) = delete;
+    operation_abort_guard(operation_abort_source&, worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
+    operation_abort_guard(operation_abort_source&, const worker_ref&&, const operation_options&, void*, interrupt_type, const char*) = delete;
+    operation_abort_guard(const operation_abort_guard&) = delete;
+    operation_abort_guard& operator=(const operation_abort_guard&) = delete;
+    operation_abort_guard(operation_abort_guard&&) = delete;
+    operation_abort_guard& operator=(operation_abort_guard&&) = delete;
 
-    ~operation_interrupt() {
+    ~operation_abort_guard() {
         if (cancellation_.has_value()) {
             // Joins a stop callback before this operation leaves the source.
             cancellation_.reset();
@@ -306,7 +267,7 @@ public:
         return cause_.has_value();
     }
 
-    [[nodiscard]] std::optional<operation_interrupt_cause> cause() const noexcept {
+    [[nodiscard]] std::optional<operation_abort_cause> cause() const noexcept {
         return cause_;
     }
 
@@ -317,12 +278,12 @@ public:
         }
     }
 
-    [[noreturn]] static void throw_cause(operation_interrupt_cause cause, const char* operation_name) {
-        throw std::system_error(std::make_error_code(cause == operation_interrupt_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name != nullptr ? operation_name : "operation interrupted");
+    [[noreturn]] static void throw_cause(operation_abort_cause cause, const char* operation_name) {
+        throw std::system_error(std::make_error_code(cause == operation_abort_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name != nullptr ? operation_name : "operation interrupted");
     }
 
 private:
-    friend class operation_interrupt_source;
+    friend class operation_abort_source;
 
     void unlink() noexcept {
         for (auto** link = &source_.running_; *link != nullptr; link = &(*link)->next_) {
@@ -333,7 +294,7 @@ private:
         }
     }
 
-    void fire(operation_interrupt_cause cause) noexcept {
+    void fire(operation_abort_cause cause) noexcept {
         if (cause_.has_value()) {
             return;
         }
@@ -341,25 +302,25 @@ private:
         interrupt_(target_);
     }
 
-    operation_interrupt_source& source_;
+    operation_abort_source& source_;
     void* target_;
     interrupt_type interrupt_;
     const char* operation_name_;
-    std::optional<operation_interrupt_cause> cause_;
-    operation_interrupt* next_{};
+    std::optional<operation_abort_cause> cause_;
+    operation_abort_guard* next_{};
     std::uint64_t id_{};
     worker_timer_registration timer_;
     // Declared last: its reset joins a pending stop callback first.
-    std::optional<worker_cancellation_registration<worker_cancellation_target<operation_interrupt_source>>> cancellation_;
+    std::optional<worker_cancellation_registration<worker_cancellation_target<operation_abort_source>>> cancellation_;
 };
 
-inline void operation_interrupt_source::cancel_operation_by_id(std::uint64_t id) noexcept {
+inline void operation_abort_source::cancel_operation_by_id(std::uint64_t id) noexcept {
     if (id == 0) {
         return;
     }
     for (auto* running = running_; running != nullptr; running = running->next_) {
         if (running->id_ == id) {
-            running->fire(operation_interrupt_cause::cancelled);
+            running->fire(operation_abort_cause::cancelled);
             return;
         }
     }
@@ -384,13 +345,13 @@ public:
     }
 
     // Whether this operation's own deadline or stop token accounts for `cause`.
-    [[nodiscard]] bool interrupted_by(operation_interrupt_cause cause) const noexcept {
+    [[nodiscard]] bool interrupted_by(operation_abort_cause cause) const noexcept {
         switch (cause) {
-            case operation_interrupt_cause::timed_out:
+            case operation_abort_cause::timed_out:
                 return deadline_.expired();
-            case operation_interrupt_cause::cancelled:
+            case operation_abort_cause::cancelled:
                 return stop_.stop_requested();
-            case operation_interrupt_cause::worker_stopping:
+            case operation_abort_cause::worker_stopping:
                 return false;
         }
         return false;
@@ -398,7 +359,7 @@ public:
 
     // Whether `error` is a step interrupted by this operation's deadline or stop token.
     [[nodiscard]] bool interrupted(const std::system_error& error) const noexcept {
-        return (error.code() == std::errc::timed_out && interrupted_by(operation_interrupt_cause::timed_out)) || (error.code() == std::errc::operation_canceled && interrupted_by(operation_interrupt_cause::cancelled));
+        return (error.code() == std::errc::timed_out && interrupted_by(operation_abort_cause::timed_out)) || (error.code() == std::errc::operation_canceled && interrupted_by(operation_abort_cause::cancelled));
     }
 
 private:

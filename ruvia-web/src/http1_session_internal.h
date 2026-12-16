@@ -37,13 +37,13 @@
 #include "ruvia/http_response_stream.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
@@ -294,7 +294,7 @@ private:
     http_interim_response_output& interim_output_;
     const worker_ref& worker_;
     // The running read's interrupt; null between reads.
-    const operation_interrupt* read_interrupt_{};
+    const operation_abort_guard* read_interrupt_{};
     // Offset of the first unconsumed byte in the active source: the borrowed
     // initial view while it is set, buffer_ otherwise. Consumed buffer_ bytes are
     // dropped only when read_more() needs room for socket input.
@@ -305,7 +305,7 @@ private:
     bool continue_pending_{false};
     void* completion_target_{};
     completion_observer_type completion_observer_{};
-    operation_interrupt_source interrupts_;
+    operation_abort_source interrupts_;
 };
 
 // HTTP/1 流式响应的读侧终止检测：请求体完整消费后由 route 自动启动（同 Go
@@ -350,7 +350,7 @@ private:
 
     server_byte_stream& stream_;
     stop_source& request_stop_;
-    task_scope tasks_;
+    task_group tasks_;
     http1_inbound_input input_;
     asio::cancellation_signal cancellation_;
     std::size_t allowance_;
@@ -736,10 +736,10 @@ public:
         return connection_plan_;
     }
 
-    [[nodiscard]] operation_interrupt_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] operation_abort_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
         return output_interrupts_;
     }
-    operation_interrupt_source& output_interrupts() && = delete;
+    operation_abort_source& output_interrupts() && = delete;
 
     void arm_peer_monitor();
     void retire_peer_monitor() noexcept;
@@ -816,7 +816,7 @@ private:
     bool request_pipelined_;
     std::optional<http1_peer_eof_monitor> peer_monitor_;
     bool peer_monitor_retired_{false};
-    operation_interrupt_source output_interrupts_;
+    operation_abort_source output_interrupts_;
 };
 
 [[nodiscard]] task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value);

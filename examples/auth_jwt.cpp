@@ -60,8 +60,8 @@ public:
         const auto token = authorization.status_ == ruvia::unique_lookup_status::found ? ruvia::extract_bearer_token(authorization.value_) : std::nullopt;
         if (!token) {
             // RFC 9110 15.5.2: a 401 names the scheme that would succeed.
-            c.response_policy().header("WWW-Authenticate", "Bearer");
-            c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "missing_token", .message_ = "missing bearer token"}));
+            c.response_overrides().header("WWW-Authenticate", "Bearer");
+            c.respond(c.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "missing_token", .message_ = "missing bearer token"}));
             co_return;
         }
 
@@ -70,8 +70,8 @@ public:
         auto verified = ruvia::verify_jwt(verify_options(*token));
         if (!verified.has_value()) {
             // RFC 6750 3.1: a presented but unusable token is invalid_token.
-            c.response_policy().header("WWW-Authenticate", R"(Bearer error="invalid_token")");
-            c.respond(c.error({.status_ = ruvia::http_status::unauthorized, .code_ = "invalid_token", .message_ = "invalid bearer token"}));
+            c.response_overrides().header("WWW-Authenticate", R"(Bearer error="invalid_token")");
+            c.respond(c.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "invalid_token", .message_ = "invalid bearer token"}));
             co_return;
         }
 
@@ -100,7 +100,7 @@ private:
         options.subject_ = c.request().query("sub").value_or("example-user");
         auto jwt = ruvia::sign_jwt(options);
         if (!jwt.has_value()) {
-            co_return c.error({.status_ = ruvia::http_status::internal_server_error, .code_ = "token_issue_failed", .message_ = "could not issue bearer token"});
+            co_return c.error_response({.status_ = ruvia::http_status::internal_server_error, .code_ = "token_issue_failed", .message_ = "could not issue bearer token"});
         }
         co_return c.text(std::move(*jwt));
     }
@@ -120,7 +120,7 @@ private:
 int main() {
     try {
         (void)example::signing_key();
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8085}).workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8085}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

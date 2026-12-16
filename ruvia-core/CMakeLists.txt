@@ -2,15 +2,15 @@ option(RUVIA_CORE_USE_SYSTEM_ALLOCATOR "Default Core executables and shared libr
 
 set(ruvia_core_sources
     src/blocking_pool.cpp
-    src/event_loop.cpp
+    src/capability_scope.cpp
     src/failure_report.cpp
-    src/operation_scope.cpp
     src/pool_lease.cpp
     src/stop_token.cpp
     src/task.cpp
-    src/task_scope.cpp
+    src/task_group.cpp
     src/worker_dispatcher.cpp
     src/worker_group.cpp
+    src/worker_pool.cpp
     src/worker_runtime.cpp
     src/worker_timer.cpp
 )
@@ -83,27 +83,29 @@ ruvia_install_public_headers(core
     include/ruvia/asio_bridge.h
     include/ruvia/blocking_pool.h
     include/ruvia/blocking_pool_options.h
+    include/ruvia/capability_scope.h
     include/ruvia/channel.h
     include/ruvia/client_lifecycle.h
     include/ruvia/delivery_result.h
-    include/ruvia/event_loop.h
+    include/ruvia/event_loop_ref.h
     include/ruvia/failure_report.h
     include/ruvia/function_ref.h
+    include/ruvia/lane_lease.h
     include/ruvia/lifetimebound.h
     include/ruvia/move_only_function.h
     include/ruvia/one_shot.h
-    include/ruvia/operation_interrupt.h
+    include/ruvia/operation_abort.h
     include/ruvia/operation_options.h
-    include/ruvia/operation_scope.h
     include/ruvia/pool_lease.h
     include/ruvia/slot_pool.h
     include/ruvia/stop_token.h
     include/ruvia/suspend_race.h
     include/ruvia/task.h
-    include/ruvia/task_scope.h
+    include/ruvia/task_group.h
     include/ruvia/timeout_duration.h
     include/ruvia/wait_result.h
     include/ruvia/worker_cancellation.h
+    include/ruvia/worker_pool.h
     include/ruvia/worker_ref.h
     include/ruvia/worker_runtime.h
     include/ruvia/worker_signal.h

@@ -14,8 +14,8 @@
 class decorate_response final {
 public:
     ruvia::task<void> invoke(ruvia::context& context_value, ruvia::next& next_value) {
-        // response_policy() fields cross response replacement and replace same-name handler fields.
-        context_value.response_policy().header("X-Before", "set");
+        // response_overrides() fields cross response replacement and replace same-name handler fields.
+        context_value.response_overrides().header("X-Before", "set");
         // next() is a single-shot continuation. Await it exactly once; do not
         // store it, detach it, or attempt to restart the downstream handler.
         co_await next_value();
@@ -60,7 +60,7 @@ private:
 
 int main() {
     try {
-        ruvia::app().listen({.address_ = "127.0.0.1", .http_ = 8089}).workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8089}).set_workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

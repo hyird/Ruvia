@@ -415,7 +415,7 @@ host_type& dispatch_configuration<host_type>::on_not_found(http_not_found_handle
 
 // A cleared handler leaves through `retired`, destroyed once edit() returned.
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::on_error(std::nullptr_t) & {
+host_type& dispatch_configuration<host_type>::clear_error_handler() & {
     detail::callback_registration<http_error_handler> retired;
     return edit([&retired](detail::app_configuration& configuration) {
         retired = configuration.on_error(nullptr);
@@ -423,7 +423,7 @@ host_type& dispatch_configuration<host_type>::on_error(std::nullptr_t) & {
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::on_not_found(std::nullptr_t) & {
+host_type& dispatch_configuration<host_type>::clear_not_found_handler() & {
     detail::callback_registration<http_not_found_handler> retired;
     return edit([&retired](detail::app_configuration& configuration) {
         retired = configuration.on_not_found(nullptr);
@@ -431,7 +431,7 @@ host_type& dispatch_configuration<host_type>::on_not_found(std::nullptr_t) & {
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::on_error(scoped_error_handler_options options) & {
+host_type& dispatch_configuration<host_type>::on_error_at(scoped_error_handler_options options) & {
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
         configuration.on_error(std::move(owned));
@@ -439,7 +439,7 @@ host_type& dispatch_configuration<host_type>::on_error(scoped_error_handler_opti
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::on_not_found(scoped_not_found_handler_options options) & {
+host_type& dispatch_configuration<host_type>::on_not_found_at(scoped_not_found_handler_options options) & {
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
         configuration.on_not_found(std::move(owned));
@@ -447,14 +447,14 @@ host_type& dispatch_configuration<host_type>::on_not_found(scoped_not_found_hand
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::rate_limit(rate_limit_config config) & {
+host_type& dispatch_configuration<host_type>::set_rate_limit(rate_limit_config config) & {
     return edit([&config](detail::app_configuration& configuration) {
         configuration.rate_limit(config);
     });
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::rate_limit(std::nullptr_t) & {
+host_type& dispatch_configuration<host_type>::clear_rate_limit() & {
     return edit([](detail::app_configuration& configuration) {
         configuration.rate_limit(nullptr);
     });

@@ -1,4 +1,4 @@
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 
 #include <array>
 #include <cstddef>
@@ -32,8 +32,8 @@ enum class websocket_payload_storage : std::uint8_t {
 
 // RFC 6455 §7.4.1 uses 1010 only for a client reporting an extension that
 // was not negotiated; a server can fail the opening handshake instead.
-[[nodiscard]] constexpr bool can_send_websocket_close_code(websocket_connection_role role, std::uint16_t code) noexcept {
-    return role != websocket_connection_role::server || code != 1010;
+[[nodiscard]] constexpr bool can_send_websocket_close_code(websocket_protocol_role role, std::uint16_t code) noexcept {
+    return role != websocket_protocol_role::server || code != 1010;
 }
 
 [[nodiscard]] constexpr websocket_termination websocket_failure_termination(websocket_protocol_failure failure) noexcept {
@@ -125,7 +125,7 @@ struct websocket_outbound_fragments final {
 
 }  // namespace
 
-class websocket_connection::impl_type final {
+class websocket_protocol::impl_type final {
 public:
     enum class close_phase_type : std::uint8_t {
         open,
@@ -147,7 +147,7 @@ public:
     };
 
     // A null `input` gives the connection an input buffer of its own.
-    impl_type(http_io_buffer* input, const websocket_connection_options& options) :
+    impl_type(http_io_buffer* input, const websocket_protocol_options& options) :
         input_(input != nullptr ? *input : owned_input_),
         max_buffered_input_bytes_(options.max_buffered_input_bytes_),
         message_limit_(options.message_limit_),
@@ -159,12 +159,12 @@ public:
         initialize_codecs(options);
     }
 
-    void initialize_codecs(const websocket_connection_options& options) {
+    void initialize_codecs(const websocket_protocol_options& options) {
         const auto& compression = options.compression_;
         if (max_buffered_input_bytes_ == 0) {
             throw std::invalid_argument("WebSocket input buffer limit must be greater than zero");
         }
-        if (role_ != websocket_connection_role::server && role_ != websocket_connection_role::client) {
+        if (role_ != websocket_protocol_role::server && role_ != websocket_protocol_role::client) {
             throw std::invalid_argument("invalid WebSocket connection role");
         }
         const websocket_deflate::direction_options server{
@@ -178,12 +178,12 @@ public:
         if (server.window_bits_ < websocket_deflate::min_window_bits || server.window_bits_ > websocket_deflate::max_window_bits || client.window_bits_ < websocket_deflate::min_window_bits || client.window_bits_ > websocket_deflate::max_window_bits) {
             throw std::invalid_argument("invalid WebSocket compression window");
         }
-        if (role_ == websocket_connection_role::client && mask_key_generator_ == nullptr) {
+        if (role_ == websocket_protocol_role::client && mask_key_generator_ == nullptr) {
             throw std::invalid_argument("WebSocket client connection requires a mask key generator");
         }
         validate_websocket_zlib_options(options.deflater_);
         if (compression.enabled_) {
-            const bool local_is_server = role_ == websocket_connection_role::server;
+            const bool local_is_server = role_ == websocket_protocol_role::server;
             deflate_.emplace(websocket_deflate::options{
                 .shared_ = options.shared_deflate_,
                 .deflater_ = options.deflater_,
@@ -223,7 +223,7 @@ public:
     }
 
     void append_frame(websocket_opcode opcode, std::string_view payload_value, bool rsv1 = false, websocket_payload_storage storage = websocket_payload_storage::copy, websocket_fragment_position position = websocket_fragment_position::whole) {
-        const bool masked = role_ == websocket_connection_role::client;
+        const bool masked = role_ == websocket_protocol_role::client;
         const auto queued = out_buffer_.view();
         auto offset = std::string_view::npos;
         std::optional<std::string> snapshot;
@@ -303,7 +303,7 @@ public:
     // client waits for the server to do so.
     [[nodiscard]] close_phase_type handshake_complete_phase() const noexcept {
         const bool output_queued = !out_buffer_.empty() || !borrowed_output_.empty();
-        if (role_ == websocket_connection_role::client) {
+        if (role_ == websocket_protocol_role::client) {
             return output_queued ? close_phase_type::handshake_output_queued : close_phase_type::awaiting_peer_eof;
         }
         return output_queued ? close_phase_type::final_output_queued : close_phase_type::transport_end_ready;
@@ -535,7 +535,7 @@ public:
     void* mask_key_context_{nullptr};
 
     std::optional<websocket_inbound_fragments> inbound_fragments_;
-    const websocket_connection_role role_;
+    const websocket_protocol_role role_;
     close_phase_type close_phase_{close_phase_type::open};
     bool eof_received_{false};
     websocket_termination termination_{websocket_termination::none};
@@ -543,17 +543,17 @@ public:
     std::uint64_t bytes_sent_{0};
 };
 
-websocket_connection::websocket_connection(websocket_connection_options options) :
+websocket_protocol::websocket_protocol(websocket_protocol_options options) :
     impl_(std::make_unique<impl_type>(nullptr, options)) {}
 
-websocket_connection::websocket_connection(http_io_buffer& input, websocket_connection_options options) :
+websocket_protocol::websocket_protocol(http_io_buffer& input, websocket_protocol_options options) :
     impl_(std::make_unique<impl_type>(&input, options)) {}
 
-websocket_connection::~websocket_connection() = default;
-websocket_connection::websocket_connection(websocket_connection&&) noexcept = default;
-websocket_connection& websocket_connection::operator=(websocket_connection&&) noexcept = default;
+websocket_protocol::~websocket_protocol() = default;
+websocket_protocol::websocket_protocol(websocket_protocol&&) noexcept = default;
+websocket_protocol& websocket_protocol::operator=(websocket_protocol&&) noexcept = default;
 
-websocket_feed_status websocket_connection::feed(std::string_view input) & {
+websocket_feed_status websocket_protocol::feed(std::string_view input) & {
     const auto liveness = impl_->liveness_mode();
     if (liveness == websocket_liveness_mode::inactive) {
         return websocket_feed_status::inactive;
@@ -579,7 +579,7 @@ websocket_feed_status websocket_connection::feed(std::string_view input) & {
     return websocket_feed_status::accepted;
 }
 
-std::optional<websocket_event> websocket_connection::next_event() & {
+std::optional<websocket_event> websocket_protocol::next_event() & {
     using close_phase_type = impl_type::close_phase_type;
     try {
         impl_->needed_input_bytes_ = 0;
@@ -612,7 +612,7 @@ std::optional<websocket_event> websocket_connection::next_event() & {
         };
         const websocket_frame_read_options frame_options{
             .permessage_deflate_ = impl_->deflate_.has_value(),
-            .masking_ = impl_->role_ == websocket_connection_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
+            .masking_ = impl_->role_ == websocket_protocol_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
         };
         std::span<char> batch;
         std::size_t missing = 0;
@@ -707,16 +707,16 @@ std::optional<websocket_event> websocket_connection::next_event() & {
     }
 }
 
-std::size_t websocket_connection::needed_input_bytes() const noexcept {
+std::size_t websocket_protocol::needed_input_bytes() const noexcept {
     return impl_->needed_input_bytes_;
 }
 
-bool websocket_connection::message_pending() const noexcept {
+bool websocket_protocol::message_pending() const noexcept {
     return impl_->can_read_frames() &&
         (impl_->inbound_fragments_.has_value() || impl_->pending_input_bytes() != 0);
 }
 
-websocket_output_plan websocket_connection::output_plan() const& noexcept {
+websocket_output_plan websocket_protocol::output_plan() const& noexcept {
     using close_phase_type = impl_type::close_phase_type;
     // EOF/abort may race an async transport write. Keep the backing allocation
     // untouched until destruction, but make discarded bytes unreachable from the
@@ -729,7 +729,7 @@ websocket_output_plan websocket_connection::output_plan() const& noexcept {
     return websocket_output_plan(bytes_value, impl_->borrowed_output_, disposition);
 }
 
-websocket_output_consume_status websocket_connection::consume_output(std::size_t bytes_value) noexcept {
+websocket_output_consume_status websocket_protocol::consume_output(std::size_t bytes_value) noexcept {
     using close_phase_type = impl_type::close_phase_type;
     // EOF/abort makes unsent bytes unreachable without clearing their storage:
     // an async write may still borrow it. A zero-byte transport-end write has
@@ -764,13 +764,13 @@ websocket_output_consume_status websocket_connection::consume_output(std::size_t
     return websocket_output_consume_status::drained;
 }
 
-void websocket_connection::commit_transport_end() noexcept {
+void websocket_protocol::commit_transport_end() noexcept {
     if (impl_->close_phase_ == impl_type::close_phase_type::transport_end_ready) {
         impl_->close_phase_ = impl_type::close_phase_type::closed;
     }
 }
 
-void websocket_connection::notify_transport_eof() noexcept {
+void websocket_protocol::notify_transport_eof() noexcept {
     if (impl_->eof_received_) {
         return;
     }
@@ -782,7 +782,7 @@ void websocket_connection::notify_transport_eof() noexcept {
     }
 }
 
-websocket_abort_disposition websocket_connection::abort(websocket_termination cause) noexcept {
+websocket_abort_disposition websocket_protocol::abort(websocket_termination cause) noexcept {
     if (impl_->eof_received_) {
         impl_->record_termination(websocket_termination::eof);
     }
@@ -794,31 +794,31 @@ websocket_abort_disposition websocket_connection::abort(websocket_termination ca
     return websocket_abort_disposition::abort_transport;
 }
 
-websocket_liveness_mode websocket_connection::liveness_mode() const noexcept {
+websocket_liveness_mode websocket_protocol::liveness_mode() const noexcept {
     return impl_->liveness_mode();
 }
 
-websocket_termination websocket_connection::termination() const noexcept {
+websocket_termination websocket_protocol::termination() const noexcept {
     return impl_->termination_;
 }
 
-std::uint64_t websocket_connection::bytes_received() const noexcept {
+std::uint64_t websocket_protocol::bytes_received() const noexcept {
     return impl_->bytes_received_;
 }
 
-std::uint64_t websocket_connection::bytes_sent() const noexcept {
+std::uint64_t websocket_protocol::bytes_sent() const noexcept {
     return impl_->bytes_sent_;
 }
 
-websocket_frame_submit_status websocket_connection::submit_frame(websocket_opcode opcode, std::string_view payload_value, websocket_frame_options options) {
+websocket_frame_submit_status websocket_protocol::submit_frame(websocket_opcode opcode, std::string_view payload_value, websocket_frame_options options) {
     return impl_->submit_frame(opcode, payload_value, options, websocket_payload_storage::copy);
 }
 
-websocket_frame_submit_status websocket_connection::submit_frame(websocket_opcode opcode, websocket_borrowed_payload payload_value, websocket_frame_options options) {
+websocket_frame_submit_status websocket_protocol::submit_frame(websocket_opcode opcode, websocket_borrowed_payload payload_value, websocket_frame_options options) {
     return impl_->submit_frame(opcode, payload_value.text(), options, websocket_payload_storage::borrow);
 }
 
-websocket_close_submit_status websocket_connection::submit_close(websocket_close_code code, std::string_view reason) {
+websocket_close_submit_status websocket_protocol::submit_close(websocket_close_code code, std::string_view reason) {
     using close_phase_type = impl_type::close_phase_type;
     if (impl_->close_phase_ == close_phase_type::closed) {
         return websocket_close_submit_status::closed;

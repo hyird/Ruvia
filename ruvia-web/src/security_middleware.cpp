@@ -394,7 +394,7 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
             .http_only_ = http_only_ ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
             .secure_ = secure_transport ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
         };
-        c.response_policy().set_cookie({.name_ = cookie_name_, .value_ = active_token, .attributes_ = options});
+        c.response_overrides().set_cookie({.name_ = cookie_name_, .value_ = active_token, .attributes_ = options});
     }
 
     const csrf_token_binding binding{active_token};

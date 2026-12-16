@@ -657,13 +657,13 @@ void append_select_in_key_part(std::string& key, const val_type& value) {
         key.push_back('f');
         append_db_number(key, static_cast<double>(value));
         key.push_back(';');
-    } else if constexpr (std::is_same_v<type, std::string> || std::is_same_v<type, string>) {
+    } else if constexpr (std::is_same_v<type, std::string> || std::is_same_v<type, model_string>) {
         const std::string_view sv(value);
         key.push_back('s');
         append_db_number(key, static_cast<std::uint64_t>(sv.size()));
         key.push_back(':');
         key.append(sv);
-    } else if constexpr (std::is_same_v<type, bytes>) {
+    } else if constexpr (std::is_same_v<type, model_bytes>) {
         const auto bv = value.view();
         key.push_back('x');
         append_db_number(key, static_cast<std::uint64_t>(bv.size()));
@@ -1948,9 +1948,9 @@ private:
     [[nodiscard]] task<result_type> attach_read(task<result_type> mapped) const {
         if (!preloads_.empty()) {
             const auto filter = with_deleted_ ? db_soft_delete_filter::include_deleted : db_soft_delete_filter::active_only;
-            return runner_.operation_scope().attach(run_with_preload(runner_, std::move(mapped), preloads_, filter));
+            return runner_.capability_scope().attach(run_with_preload(runner_, std::move(mapped), preloads_, filter));
         }
-        return runner_.operation_scope().attach(std::move(mapped));
+        return runner_.capability_scope().attach(std::move(mapped));
     }
     template <typename result_type>
     [[nodiscard]] static task<result_type> run_with_preload(db_statement_runner runner, task<result_type> mapped, std::vector<detail::db_preload_node> preloads, db_soft_delete_filter filter) {

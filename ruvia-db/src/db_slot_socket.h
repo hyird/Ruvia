@@ -23,7 +23,7 @@
 #include <asio/io_context.hpp>
 
 #include "ruvia/db_executor.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 
 namespace ruvia::detail {

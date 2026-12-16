@@ -16,13 +16,13 @@
 
 #include "backend_client_fixture.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/db_query.h"
 #include "ruvia/redis_executor.h"
 #endif
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 
 namespace mariadb_pipeline_test {
@@ -76,7 +76,7 @@ TEST(Ruvia, db_mariadb_concurrent_statements_are_pipelined_on_one_connection) {
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         statements.spawn(pipeline_test::execute(executor, "UPDATE c SET v = 1", outcomes[2]));
@@ -101,7 +101,7 @@ TEST(Ruvia, db_mariadb_failed_pipelined_statement_does_not_fail_the_others) {
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -125,7 +125,7 @@ TEST(Ruvia, db_mariadb_pipelined_executes_report_their_own_affected_rows_and_ins
     std::array<pipeline_test::outcome, 3> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO a (v) VALUES (1)", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, "UPDATE b SET v = 2", outcomes[1]));
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO c (v) SELECT v FROM d", outcomes[2]));
@@ -148,7 +148,7 @@ TEST(Ruvia, db_mariadb_procedure_results_are_drained_before_the_next_statement) 
     std::array<pipeline_test::outcome, 2> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "CALL p()", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]));
         co_await statements.join();
@@ -270,7 +270,7 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_keeps_metadata_and_drains_call_sta
             const auto write = [&]() -> task<void> {
                 affected.emplace(co_await db.execute("UPDATE pipeline_items SET v = 22 WHERE id = 2"));
             };
-            task_scope statements(db.worker());
+            task_group statements(db.worker());
             statements.spawn(read(db.query(select, 0), empty));
             statements.spawn(read(db.query(call, 1), called));
             statements.spawn(read(db.query("SELECT ROW_COUNT() AS call_affected"), call_status));
@@ -444,7 +444,7 @@ TEST(Ruvia, db_mariadb_live_prepared_stream_preserves_columns_and_releases_waiti
                     // The temporary table proves reuse of this exact session.
                     buffered.emplace(co_await db.query("SELECT item_value AS buffered_value FROM cursor_items WHERE id = 1"));
                 };
-                task_scope work(db.worker());
+                task_group work(db.worker());
                 work.spawn(read_buffered());
                 EXPECT_FALSE(buffered.has_value());
                 work.spawn(finish_stream());
@@ -525,7 +525,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
         });
 
         const auto read_stream = [&](task<db_stream_result> query, bool native) -> task<void> {
-            std::array<std::array<std::optional<ruvia::bytes>, 2>, original.size()> copied{};
+            std::array<std::array<std::optional<ruvia::model_bytes>, 2>, original.size()> copied{};
             {
                 auto stream = co_await std::move(query);
                 EXPECT_TRUE(std::ranges::equal(stream.column_names(), names));
@@ -537,7 +537,7 @@ TEST(Ruvia, db_mariadb_live_native_transaction_keeps_binary_results_across_empty
                     }
                     check_row(*row, static_cast<int>(i) + 1, original[i], native);
                     // Stream rows borrow storage until the next read; keep only owning copies.
-                    copied[i] = {row->at("tag").as<ruvia::bytes>(), row->at("payload").as<ruvia::bytes>()};
+                    copied[i] = {row->at("tag").as<ruvia::model_bytes>(), row->at("payload").as<ruvia::model_bytes>()};
                 }
                 if (stream.active()) {
                     EXPECT_FALSE(co_await stream.read());
@@ -1488,7 +1488,7 @@ TEST(Ruvia, db_mariadb_stream_completion_preserves_result_boundaries_and_pipelin
                 co_await stream.close();
                 EXPECT_EQ(stream.column_names().data(), names.data());
                 EXPECT_TRUE(!names.empty() && names.front() == "v");
-                task_scope statements(connected.worker());
+                task_group statements(connected.worker());
                 statements.spawn(pipeline_test::query(executor, "SELECT v FROM after_a", outcomes[0]));
                 statements.spawn(pipeline_test::query(executor, "SELECT v FROM after_b", outcomes[1]));
                 co_await statements.join();
@@ -1524,7 +1524,7 @@ TEST(Ruvia, db_mariadb_stream_eof_and_procedure_status_share_one_read_deadline) 
         if (first) {
             EXPECT_TRUE(first->at("v").as<std::string_view>() == "first");
         }
-        task_scope reading(connected.worker());
+        task_group reading(connected.worker());
         reading.spawn(mariadb_pipeline_test::finish_stream(stream, false, result, completed));
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(120));
         peer.release_hold(1);
@@ -1566,7 +1566,7 @@ TEST(Ruvia, db_mariadb_explicit_stream_close_has_its_own_operation_deadline) {
         }
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(250));
         EXPECT_TRUE(stream.active());
-        task_scope closing(connected.worker());
+        task_group closing(connected.worker());
         closing.spawn(mariadb_pipeline_test::finish_stream(stream, true, result, completed));
         peer.release_hold(1);
         (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(80));
@@ -1651,7 +1651,7 @@ TEST(Ruvia, db_mariadb_pipelined_statement_of_the_wrong_shape_is_refused_alone) 
     std::array<pipeline_test::outcome, 3> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "SELECT v FROM x", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "UPDATE y SET v = 1", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM z", outcomes[2]));
@@ -1690,8 +1690,8 @@ TEST(Ruvia, db_mariadb_abandoned_pipelined_statement_does_not_affect_the_others)
                 const auto executor = connected.executor();
                 stop_source stop;
                 const auto abandoning = cancel ? executor.with_options({.stop_token_ = stop.token()}) : executor.with_options({.timeout_ = std::chrono::milliseconds(100)});
-                task_scope others(connected.worker());
-                task_scope abandoned(connected.worker());
+                task_group others(connected.worker());
+                task_group abandoned(connected.worker());
                 for (std::size_t index = 0; index < sql.size(); ++index) {
                     if (index == abandoned_index) {
                         abandoned.spawn(pipeline_test::query(abandoning, sql[index], outcomes[index]));
@@ -1734,7 +1734,7 @@ TEST(Ruvia, db_mariadb_connection_is_closed_when_every_pipelined_statement_is_ab
         const auto executor = connected.executor();
         stop_source stop;
         const auto stoppable = executor.with_options({.stop_token_ = stop.token()});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(stoppable, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(stoppable, "SELECT v FROM b", outcomes[1]));
         stop.request_stop();
@@ -1760,7 +1760,7 @@ TEST(Ruvia, db_mariadb_waiting_transaction_is_not_starved_by_pipelined_statement
     std::array<pipeline_test::outcome, 5> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope work(connected.worker());
+        task_group work(connected.worker());
         work.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         work.spawn(pipeline_test::begin_and_commit(executor, outcomes[4]));
         work.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
@@ -1793,7 +1793,7 @@ TEST(Ruvia, db_mariadb_lost_connection_fails_every_pipelined_statement) {
         std::array<pipeline_test::outcome, 3> outcomes;
         test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
             const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            task_scope statements(connected.worker());
+            task_group statements(connected.worker());
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
             statements.spawn(pipeline_test::execute(executor, "UPDATE b SET v = 1", outcomes[1]));
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -1820,7 +1820,7 @@ TEST(Ruvia, db_mariadb_close_ends_pipelined_statements_in_every_phase) {
     std::vector<pipeline_test::outcome> outcomes(statement_count);
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         for (auto& result : outcomes) {
             statements.spawn(pipeline_test::query(executor, "SELECT v FROM t", result));
         }
@@ -1843,7 +1843,7 @@ TEST(Ruvia, db_mariadb_read_timeout_fails_every_pipelined_statement) {
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(config, {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor();
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -1877,7 +1877,7 @@ TEST(Ruvia, db_mariadb_transaction_read_timeout_is_millisecond_bounded_and_retir
         bool tx_retired = false;
         co_await executor.in_transaction([&](db_transaction& transaction) -> task<void> {
             EXPECT_TRUE(transaction.active());
-            task_scope querying(connected.worker());
+            task_group querying(connected.worker());
             querying.spawn(mariadb_pipeline_test::transaction_query(transaction, result, completed));
             (void)co_await sleep_for(connected.worker(), std::chrono::milliseconds(350));
             completed_before_reply = completed;
@@ -1926,7 +1926,7 @@ TEST(Ruvia, db_mariadb_pipelined_server_error_above_the_client_range_fails_alone
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, "INSERT INTO t (v) VALUES (-1)", outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -1951,7 +1951,7 @@ TEST(Ruvia, db_mariadb_server_error_ending_the_session_closes_the_connection) {
     std::array<pipeline_test::outcome, 3> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM b", outcomes[1]));
         co_await statements.join();
@@ -1974,7 +1974,7 @@ TEST(Ruvia, db_mariadb_statement_behind_an_sql_mode_change_waits_and_executes_pr
     std::array<pipeline_test::outcome, 3> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "SET sql_mode = 'NO_BACKSLASH_ESCAPES'", outcomes[0]));
         statements.spawn(mariadb_pipeline_test::query_with(executor, "SELECT ? AS v", "x' , 1 AS w -- ", outcomes[1]));
         statements.spawn(mariadb_pipeline_test::query_with(executor, "SELECT ? AS v", "y\\' , 2 AS w -- ", outcomes[2]));
@@ -2009,7 +2009,7 @@ TEST(Ruvia, db_mariadb_disables_local_infile_even_for_leading_load_command) {
     std::array<pipeline_test::outcome, 4> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, load, outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -2037,7 +2037,7 @@ TEST(Ruvia, db_mariadb_refused_load_data_local_infile_fails_alone) {
     std::array<pipeline_test::outcome, 3> outcomes;
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM a", outcomes[0]));
         statements.spawn(pipeline_test::execute(executor, load, outcomes[1]));
         statements.spawn(pipeline_test::query(executor, "SELECT v FROM c", outcomes[2]));
@@ -2068,7 +2068,7 @@ TEST(Ruvia, db_mariadb_multibyte_and_nul_parameters_execute_in_binary_protocol_w
     const std::string nul_param("a\0\\b", 4);
     test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [&](db_client& connected) -> task<void> {
         const auto executor = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        task_scope statements(connected.worker());
+        task_group statements(connected.worker());
         statements.spawn(pipeline_test::execute(executor, "SET NAMES gbk", outcomes[0]));
         statements.spawn(mariadb_pipeline_test::query_with(executor, "SELECT ? AS v", "\xbf\\' , 1 -- ", outcomes[1]));
         statements.spawn(mariadb_pipeline_test::query_with(executor, "SELECT ? AS v", nul_param, outcomes[2]));

@@ -25,13 +25,13 @@
 
 #include "content_decoding_fixture.h"
 #include "http_server_fixture.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
@@ -61,7 +61,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
     const auto serve_stream = [&](auto& socket) -> asio::awaitable<void> {
         auto connection = ruvia::http2_connection::server();
         ruvia::http_io_buffer websocket_input;
-        std::optional<ruvia::websocket_connection> websocket;
+        std::optional<ruvia::websocket_protocol> websocket;
         std::optional<ruvia::http_stream_request_head_event> request_lease;
         std::string outbound{};
         bool finish_value = false;
@@ -107,7 +107,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
                         if (!submitted) {
                             throw std::runtime_error("HTTP/2 WebSocket handshake failed");
                         }
-                        websocket.emplace(websocket_input, ruvia::websocket_connection_options{.compression_ = submitted->compression()});
+                        websocket.emplace(websocket_input, ruvia::websocket_protocol_options{.compression_ = submitted->compression()});
                         if (reset_peer) {
                             EXPECT_TRUE(connection.submit_reset(1, ruvia::http2_error_code::cancel) == ruvia::http_submit_status::accepted);
                         }
@@ -171,7 +171,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
         ruvia::http_client client(attachment.loop(), config);
         std::exception_ptr failure;
         try {
-            auto websocket = (co_await client.ref().websocket("/").append_headers(headers).deflate({.compression_ = {.enabled_ = true}}).connect()).value();
+            auto websocket = (co_await client.executor().websocket("/").append_headers(headers).deflate({.compression_ = {.enabled_ = true}}).connect()).value();
             auto& client_task = websocket;
             if (reset_peer) {
                 (void)co_await client_task.read();
@@ -239,7 +239,7 @@ void exercise_closing_peer(closing_peer behavior) {
         auto connection = ruvia::http2_connection::server();
         std::optional<ruvia::http_stream_request_head_event> request;
         ruvia::http_io_buffer websocket_input;
-        std::optional<ruvia::websocket_connection> websocket;
+        std::optional<ruvia::websocket_protocol> websocket;
         std::array<char, 16384> input{};
         std::string output{};
         for (;;) {
@@ -334,7 +334,7 @@ void exercise_closing_peer(closing_peer behavior) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .versions_ = ruvia::http_client_versions{.http1_ = false}});
         std::exception_ptr failure;
         try {
-            auto websocket = (co_await client.ref().websocket("/").connect()).value();
+            auto websocket = (co_await client.executor().websocket("/").connect()).value();
             auto& client_task = websocket;
             co_await client_task.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "complete"});
             close_completed = client_task.termination() == ruvia::websocket_termination::local_close;
@@ -451,7 +451,7 @@ void exercise_handshake_end(handshake_end mode) {
                         const auto submitted = connection.submit_websocket_handshake(head->stream_id(), built_request, validation);
                         EXPECT_TRUE(submitted.has_value());
                         ruvia::http_io_buffer websocket_input;
-                        ruvia::websocket_connection websocket(websocket_input);
+                        ruvia::websocket_protocol websocket(websocket_input);
                         EXPECT_TRUE(websocket.submit_close(ruvia::websocket_close_status::normal_closure, "bye") == ruvia::websocket_close_submit_status::accepted);
                         const auto close = websocket.output_plan();
                         const auto end_flag = mode == handshake_end::close_without_end_stream ? ruvia::http_stream_end::keep_open : ruvia::http_stream_end::end_stream;
@@ -477,7 +477,7 @@ void exercise_handshake_end(handshake_end mode) {
         ruvia::http_client client(attachment.loop(), {.base_url_ = base_url, .versions_ = ruvia::http_client_versions{.http1_ = false}});
         std::exception_ptr failure;
         try {
-            auto ws_result = co_await client.ref().websocket("/").lifecycle({.close_handshake_timeout_ = std::chrono::milliseconds(50)}).connect();
+            auto ws_result = co_await client.executor().websocket("/").lifecycle({.close_handshake_timeout_ = std::chrono::milliseconds(50)}).connect();
             if (!ws_result) {
                 connect_error = ws_result.error().code();
             } else {
@@ -576,7 +576,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
     std::exception_ptr peer_failure;
     struct websocket_stream final {
         std::optional<ruvia::http_stream_request_head_event> request_;
-        std::optional<ruvia::websocket_connection> websocket_;
+        std::optional<ruvia::websocket_protocol> websocket_;
         bool received_message_{false};
         bool received_close_{false};
         bool received_end_{false};
@@ -590,7 +590,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
     const auto serve = [&]() -> asio::awaitable<void> {
         auto socket = co_await peer.async_accept(asio::use_awaitable);
         auto connection = ruvia::http2_connection::server();
-        const auto submit_frames = [&](ruvia::http_stream_id id, ruvia::websocket_connection& websocket, ruvia::http_stream_end end) {
+        const auto submit_frames = [&](ruvia::http_stream_id id, ruvia::websocket_protocol& websocket, ruvia::http_stream_end end) {
             const auto bytes = websocket.output_plan().frame_text();
             const auto submitted = connection.submit_data(id, bytes, end, 16384);
             if (submitted.status_ != ruvia::http_data_submit_status::complete || submitted.consumed_bytes_ != bytes.size()) {
@@ -662,7 +662,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
                         }
                         auto& stream = streams[index];
                         stream.request_.emplace(std::move(*head));
-                        auto& websocket = stream.websocket_.emplace(ruvia::websocket_connection_options{.compression_ = submitted->compression()});
+                        auto& websocket = stream.websocket_.emplace(ruvia::websocket_protocol_options{.compression_ = submitted->compression()});
                         EXPECT_TRUE(websocket.submit_frame(ruvia::websocket_opcode::text, greetings[index]) == ruvia::websocket_frame_submit_status::accepted);
                         // Queue DATA with the response HEADERS in the same socket write.
                         submit_frames(id, websocket, ruvia::http_stream_end::keep_open);
@@ -725,7 +725,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
         const auto timeout = std::chrono::seconds(2);
         ruvia::http_client client(loop, {.base_url_ = base_url, .connection_limits_ = {.max_open_ = 1}, .connect_timeout_ = timeout, .write_timeout_ = timeout, .read_timeout_ = timeout, .request_timeout_ = timeout, .versions_ = ruvia::http_client_versions{.http1_ = false}});
         const auto open = [&](std::string_view path) {
-            return client.ref().websocket(path).subprotocol(protocols[1]).subprotocol(protocols[0]).deflate({.compression_ = {.enabled_ = true}}).lifecycle({.close_handshake_timeout_ = timeout}).connect();
+            return client.executor().websocket(path).subprotocol(protocols[1]).subprotocol(protocols[0]).deflate({.compression_ = {.enabled_ = true}}).lifecycle({.close_handshake_timeout_ = timeout}).connect();
         };
         std::exception_ptr failure;
         try {
@@ -754,7 +754,7 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
             EXPECT_EQ(plain.peer_close_code(), ruvia::websocket_close_status::normal_closure);
             EXPECT_EQ(plain.peer_close_reason(), close_reasons[1]);
 
-            auto response = (co_await client.ref().get("/after").send()).value();
+            auto response = (co_await client.executor().get("/after").send()).value();
             EXPECT_TRUE(response.status() == ruvia::http_status::ok);
             EXPECT_EQ(response.header("x-after"), "ordinary response");
             EXPECT_TRUE(response.connection_info().reused_);

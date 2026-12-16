@@ -1067,7 +1067,7 @@ private:
         }
     }
 
-    [[nodiscard]] static http3_test_fields copy_fields(const http_field_block& source) {
+    [[nodiscard]] static http3_test_fields copy_fields(const http_header_block& source) {
         http3_test_fields fields{};
         fields.reserve(source.size());
         for (const auto& field : source) {

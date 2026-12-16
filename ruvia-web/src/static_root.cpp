@@ -263,7 +263,7 @@ void link_static_files(detail::static_root_state& state) {
 
 }  // namespace
 
-detail::static_root_access::lookup_result detail::static_root_access::resolve(const static_root& root, std::string_view relative) noexcept {
+detail::static_root_access::lookup_result detail::static_root_access::resolve(const static_root_snapshot& root, std::string_view relative) noexcept {
     const auto key = normalize_static_relative_path(relative);
     if (!key) {
         return {.status_ = static_root_lookup_status::invalid_path};
@@ -326,7 +326,7 @@ void install_entry_variants(const detail::static_root_state& state, detail::stat
 
 }  // namespace
 
-void detail::static_root_access::seal(static_root& root, const static_root* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression) {
+void detail::static_root_access::seal(static_root_snapshot& root, const static_root_snapshot* previous, const static_root_resident_options& resident, const static_root_precompression_options& precompression) {
     auto& state = *root.state_;
     link_static_files(state);
     const bool keep_resident = resident.enabled();
@@ -368,7 +368,7 @@ void detail::static_root_access::seal(static_root& root, const static_root* prev
     }
 }
 
-bool detail::static_root_access::same_snapshot(const static_root& left, const static_root& right) noexcept {
+bool detail::static_root_access::same_snapshot(const static_root_snapshot& left, const static_root_snapshot& right) noexcept {
     const auto& lhs = *left.state_;
     const auto& rhs = *right.state_;
     constexpr auto directory_path = &static_root_directory::relative_path_;
@@ -530,36 +530,36 @@ namespace {
 
 }  // namespace
 
-static_root detail::static_root_access::make(const std::filesystem::path& root, static_root_config_storage config) {
-    return static_root(build_static_root_state(root, std::move(config)));
+static_root_snapshot detail::static_root_access::make(const std::filesystem::path& root, static_root_config_storage config) {
+    return static_root_snapshot(build_static_root_state(root, std::move(config)));
 }
 
-static_root::static_root(std::shared_ptr<detail::static_root_state> state) noexcept :
+static_root_snapshot::static_root_snapshot(std::shared_ptr<detail::static_root_state> state) noexcept :
     state_(std::move(state)) {}
 
-static_root::static_root(const std::filesystem::path& root, static_root_options options) :
+static_root_snapshot::static_root_snapshot(const std::filesystem::path& root, static_root_options options) :
     state_([&] {
         if (worker_ref::current().valid()) {
-            throw std::logic_error("synchronous static_root construction must not run on an active worker; use static_root::open_async()");
+            throw std::logic_error("synchronous static_root_snapshot construction must not run on an active worker; use static_root_snapshot::open_async()");
         }
         return build_static_root_state(root, {root, options});
     }()) {
     detail::static_root_access::seal(*this, nullptr, detail::make_static_root_resident_options(options), {});
 }
 
-static_root::static_root(static_root&&) noexcept = default;
-static_root& static_root::operator=(static_root&&) noexcept = default;
-static_root::~static_root() = default;
+static_root_snapshot::static_root_snapshot(static_root_snapshot&&) noexcept = default;
+static_root_snapshot& static_root_snapshot::operator=(static_root_snapshot&&) noexcept = default;
+static_root_snapshot::~static_root_snapshot() = default;
 
 namespace {
 
-[[nodiscard]] task<static_root> take_static_root(task<blocking_result<static_root>> opening) {
+[[nodiscard]] task<static_root_snapshot> take_static_root(task<blocking_result<static_root_snapshot>> opening) {
     auto result = co_await std::move(opening);
     co_return std::move(result).take_value();
 }
 
 // Bind the pool and own all borrowed options before returning a cold task.
-[[nodiscard]] task<static_root> open_static_root_offloaded(blocking_pool* pool, worker_ref worker, std::filesystem::path root, const static_root_options& options, operation_options operation) {
+[[nodiscard]] task<static_root_snapshot> open_static_root_offloaded(blocking_pool* pool, worker_ref worker, std::filesystem::path root, const static_root_options& options, operation_options operation) {
     detail::static_root_config_storage config(root, options);
     auto work = [root_path = std::move(root), cfg = std::move(config), resident = detail::make_static_root_resident_options(options)]() mutable {
         auto built = detail::static_root_access::make(root_path, std::move(cfg));
@@ -571,7 +571,7 @@ namespace {
 
 }  // namespace
 
-task<static_root> static_root::open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options, operation_options operation) {
+task<static_root_snapshot> static_root_snapshot::open_async(blocking_pool& pool, std::filesystem::path root, static_root_options options, operation_options operation) {
     auto worker = worker_ref::current();
     if (!worker.valid()) {
         throw std::logic_error("static_root::open_async requires an active worker context");
@@ -579,14 +579,14 @@ task<static_root> static_root::open_async(blocking_pool& pool, std::filesystem::
     return open_static_root_offloaded(&pool, std::move(worker), std::move(root), options, std::move(operation));
 }
 
-task<static_root> static_root::open_async(worker_ref worker, std::filesystem::path root, static_root_options options, operation_options operation) {
+task<static_root_snapshot> static_root_snapshot::open_async(worker_ref worker, std::filesystem::path root, static_root_options options, operation_options operation) {
     if (!worker.valid()) {
         throw std::invalid_argument("static_root::open_async requires a valid worker");
     }
     return open_static_root_offloaded(nullptr, std::move(worker), std::move(root), options, std::move(operation));
 }
 
-task<static_root> static_root::open_async(std::filesystem::path root, static_root_options options, operation_options operation) {
+task<static_root_snapshot> static_root_snapshot::open_async(std::filesystem::path root, static_root_options options, operation_options operation) {
     auto worker = worker_ref::current();
     if (!worker.valid()) {
         throw std::logic_error("static_root::open_async without worker_ref must run on an active worker");
@@ -594,7 +594,7 @@ task<static_root> static_root::open_async(std::filesystem::path root, static_roo
     return open_static_root_offloaded(nullptr, std::move(worker), std::move(root), options, std::move(operation));
 }
 
-std::filesystem::path static_root::path() const {
+std::filesystem::path static_root_snapshot::path() const {
     return state_ ? http_make_path_from_native_path(state_->root_) : std::filesystem::path{};
 }
 
@@ -613,11 +613,11 @@ namespace {
 
 }  // namespace
 
-std::size_t static_root::entry_count() const noexcept {
+std::size_t static_root_snapshot::entry_count() const noexcept {
     return state_ ? state_->servable_count_ : 0;
 }
 
-std::optional<static_file_metadata> static_root::find(std::string_view relative_path) const& noexcept {
+std::optional<static_file_metadata> static_root_snapshot::find(std::string_view relative_path) const& noexcept {
     if (!state_) {
         return std::nullopt;
     }
@@ -625,7 +625,7 @@ std::optional<static_file_metadata> static_root::find(std::string_view relative_
     return entry ? std::optional<static_file_metadata>(to_static_file_metadata(*state_, *entry)) : std::nullopt;
 }
 
-std::optional<static_file_metadata> static_root::resolve(std::string_view relative_path) const& {
+std::optional<static_file_metadata> static_root_snapshot::resolve(std::string_view relative_path) const& {
     if (!state_) {
         return std::nullopt;
     }

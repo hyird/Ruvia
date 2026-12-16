@@ -11,24 +11,21 @@
 #include <utility>
 
 #include <asio/buffer.hpp>
+#include <asio/fwd.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/socket_base.hpp>
 
 #include "ruvia/asio_bridge.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-
-namespace asio::ssl {
-class context;
-}  // namespace asio::ssl
 
 namespace ruvia {
 
@@ -252,7 +249,7 @@ private:
     bool retain_dns_io_{false};
     static constexpr std::uint8_t max_inline_io = 64;
     std::uint8_t remaining_inline_io_{max_inline_io};
-    operation_scope operations_;
+    capability_scope operations_;
 };
 
 }  // namespace ruvia

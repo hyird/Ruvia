@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -117,9 +116,10 @@ private:
 // hopped to the worker by id -- because that is where waits differ.
 //
 // Declare it before the owner's stop_registration, which must be the last
-// member. Completion paths that hold a lock the stop callback also takes call
-// cancel_deadline(), never a stop-registration reset, which would join that
-// callback and deadlock. A cold wait_bounds may move; a started one is
+// member. cancel_deadline() belongs to the bound worker thread (run_completion,
+// await_suspend rollback, or worker-side cleanup), never cross-thread wake
+// paths; never call stop-registration reset while holding a lock the stop
+// callback also takes. A cold wait_bounds may move; a started one is
 // referenced by its timer and must stay address-stable.
 class wait_bounds final {
 public:

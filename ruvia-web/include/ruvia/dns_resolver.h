@@ -21,11 +21,11 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -355,7 +355,7 @@ private:
     bool cancelled_{false};
     bool started_{false};
     worker_timer_registration delay_;
-    operation_scope operations_;
+    capability_scope operations_;
 };
 
 }  // namespace ruvia

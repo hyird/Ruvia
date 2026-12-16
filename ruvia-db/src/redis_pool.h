@@ -30,14 +30,14 @@ struct redisReader;
 #include "ruvia/client_transport_config.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/ip_address.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_orm.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
@@ -233,7 +233,7 @@ public:
     // until completion. Transport writes borrow only pool-owned buffers.
     task<void> execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt);
     task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics);
-    task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watched_transaction&)> callback, operation_options options, request_io_metrics* io_metrics);
+    task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watch_session&)> callback, operation_options options, request_io_metrics* io_metrics);
     task<std::vector<redis_value>> execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
     static void prepare_write_buffer(std::string& write_buffer, redis_owned_command& source);
 
@@ -339,7 +339,7 @@ private:
     shared_member* parked_head_{nullptr};
     shared_member* parked_tail_{nullptr};
     std::shared_ptr<shared_cancellation_target_type> shared_cancellation_target_;
-    task_scope io_tasks_;
+    task_group io_tasks_;
 };
 
 template <typename result_type, typename source_type, typename decoder_type>
@@ -388,7 +388,7 @@ public:
     void abort(client_abort_reason reason) noexcept;
 
     [[nodiscard]] const worker_ref& worker() const noexcept;
-    [[nodiscard]] operation_scope& scope() noexcept {
+    [[nodiscard]] capability_scope& scope() noexcept {
         return scope_;
     }
     [[nodiscard]] bool has_active_operations() const noexcept {
@@ -406,7 +406,7 @@ private:
     // Idle probe of one read(); `ping_writes` is that read's scope and
     // `read_timeout` its overall deadline, both borrowed until
     // end_idle_probe().
-    void begin_idle_probe(task_scope& ping_writes, const operation_deadline& read_timeout) noexcept;
+    void begin_idle_probe(task_group& ping_writes, const operation_deadline& read_timeout) noexcept;
     void end_idle_probe() noexcept;
     void arm_idle_probe(clock_type::time_point deadline) noexcept;
     void idle_probe_expired() noexcept;
@@ -436,7 +436,7 @@ private:
     std::size_t pending_pings_{0};
     // The read()'s scope its PING writes join and that read's deadline; null
     // while no read waits.
-    task_scope* ping_writes_{nullptr};
+    task_group* ping_writes_{nullptr};
     const operation_deadline* read_timeout_{nullptr};
     // Idle clock: the latest received bytes, the start of the waiting read,
     // the latest request written (a command or PING whose reply is owed when
@@ -456,10 +456,10 @@ private:
     // completion addresses this connection.
     worker_timer_registration idle_probe_timer_;
     // Routes the stop request of the waiting read().
-    operation_interrupt_source read_stops_;
+    operation_abort_source read_stops_;
     // Owned scope for cold tasks of this subscription so destroying the
     // subscription discards unstarted cold frames before connection teardown.
-    operation_scope scope_;
+    capability_scope scope_;
     // Declared last: it is armed with the stop token once the connection is
     // linked and is released before any other member is destroyed.
     std::optional<worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>>> cancellation_;
@@ -532,9 +532,9 @@ public:
     [[nodiscard]] task<void> join();
     // An application-registry handle; `io_metrics` is the request's counter
     // block, or null outside a request.
-    [[nodiscard]] redis_executor executor(operation_scope& scope, request_io_metrics* io_metrics);
+    [[nodiscard]] redis_executor executor(capability_scope& scope, request_io_metrics* io_metrics);
     // A standalone client handle, which never belongs to a request.
-    [[nodiscard]] redis_executor executor(operation_scope& scope, operation_options options);
+    [[nodiscard]] redis_executor executor(capability_scope& scope, operation_options options);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -605,14 +605,14 @@ private:
 struct redis_executor_access final {
     [[nodiscard]] static redis_executor make_scoped(
         redis_client_runtime& runtime,
-        operation_scope& scope,
+        capability_scope& scope,
         request_io_metrics* io_metrics,
         operation_options options,
         stop_token request_stop) noexcept;
 
     [[nodiscard]] static redis_executor make_scoped(
         const redis_client& client,
-        operation_scope& scope,
+        capability_scope& scope,
         request_io_metrics* io_metrics,
         const stop_token& request_stop);
 };

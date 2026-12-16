@@ -25,8 +25,8 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_status.h"
-#include "ruvia/websocket_connection.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_protocol.h"
 #include "websocket_negotiation.h"
 
 namespace ruvia {
@@ -258,7 +258,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> websocket_cli
     return detail::validate_websocket_client_selection(*this, fields_value, false);
 }
 
-tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_field_block& fields_value) const {
+tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_header_block& fields_value) const {
     return detail::validate_websocket_client_selection(*this, fields_value, false);
 }
 
@@ -280,7 +280,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate_webs
     return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
 }
 
-tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_field_block& fields, bool extended) {
+tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_block& fields, bool extended) {
     return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
 }
 }  // namespace detail

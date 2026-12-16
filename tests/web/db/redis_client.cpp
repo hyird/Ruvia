@@ -43,14 +43,14 @@
 #include "redis_peer.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_server.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
 
 namespace redis_client_test {
@@ -280,7 +280,7 @@ void with_live_redis_commands(exercise_type exercise) {
             };
             co_await ruvia::test::exercise_backend_client(peer, exercise_with_peer);
         });
-    } else if constexpr (std::invocable<exercise_type&, ruvia::redis_client&, ruvia::event_loop, const ruvia::redis_config&>) {
+    } else if constexpr (std::invocable<exercise_type&, ruvia::redis_client&, ruvia::event_loop_ref, const ruvia::redis_config&>) {
         ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) {
             return exercise(connected, worker.loop(), config);
         });
@@ -291,7 +291,7 @@ void with_live_redis_commands(exercise_type exercise) {
 
 TEST(Ruvia, redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied) {
     using namespace ruvia;
-    with_live_redis_commands([](redis_client& admin, event_loop loop, const redis_config& config) -> task<void> {
+    with_live_redis_commands([](redis_client& admin, event_loop_ref loop, const redis_config& config) -> task<void> {
         const auto control = admin.executor();
         const auto username = test::isolated_name("ruvia_watch_denied");
         auto restricted_config = config;
@@ -303,7 +303,7 @@ TEST(Ruvia, redis_watched_empty_transaction_retires_connection_when_unwatch_is_d
             auto exercise = [&](redis_client& connected) -> task<void> {
                 const auto redis = connected.executor();
                 try {
-                    (void)co_await redis.in_watched_transaction(username, [](redis_watched_transaction& tx) -> task<void> {
+                    (void)co_await redis.in_watched_transaction(username, [](redis_watch_session& tx) -> task<void> {
                         EXPECT_EQ(co_await tx.ping("watched"), "watched");
                     });
                     ADD_FAILURE() << "expected UNWATCH to be denied";
@@ -346,7 +346,7 @@ TEST(Ruvia, redis_shared_batches_preserve_binary_commands_across_large_and_small
         };
         for (const bool large_first : {false, true}) {
             const std::string_view large_view(large);
-            ruvia::task_scope wave(connected.worker());
+            ruvia::task_group wave(connected.worker());
             wave.spawn(expect_echo(redis, large_first ? large_view : small));
             wave.spawn(expect_echo(redis, large_first ? small : large_view));
             co_await wave.join();
@@ -791,7 +791,7 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
         constexpr std::string_view unblocked = "\r\nblocked_clients:0\r\n";
 
         ruvia::stop_source cancellation;
-        ruvia::task_scope cancelling(connected.worker());
+        ruvia::task_group cancelling(connected.worker());
         const auto cancelled_pop = [&]() -> ruvia::task<void> {
             std::optional<std::error_code> code;
             try {
@@ -815,7 +815,7 @@ TEST(Ruvia, redis_list_commands_against_live_redis) {
         co_await cancelling.join();
         EXPECT_TRUE(co_await wait_for_blocked_clients(unblocked));
 
-        ruvia::task_scope waking(connected.worker());
+        ruvia::task_group waking(connected.worker());
         const auto wake_pop = [&]() -> ruvia::task<void> {
             const auto value = co_await redis.with_options({.timeout_ = 3s}).brpop(queue, indefinite);
             EXPECT_TRUE(value && value->key() == queue && value->value() == binary);
@@ -1537,7 +1537,7 @@ TEST(Ruvia, redis_transaction_drains_queue_errors_before_reusing_the_connection_
             EXPECT_NE(std::string_view(error.what()).find("reply 2:"), std::string_view::npos);
         }
 
-        const auto committed = co_await redis.in_watched_transaction(key, [&key](redis_watched_transaction& tx) -> task<void> {
+        const auto committed = co_await redis.in_watched_transaction(key, [&key](redis_watch_session& tx) -> task<void> {
             EXPECT_EQ(co_await tx.get(key), std::nullopt);
             auto& queue = tx.queue();
             queue.set(key, std::string(64 * 1024, 'x'));
@@ -1633,7 +1633,7 @@ void check_request_cancellation_with_user_token(bool pipeline) {
         ruvia::http_server server(attachment.loop(), {.request_stream_ = [&](ruvia::request_stream& stream) {
             return routes.dispatch(stream);
         }});
-        server.listen({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
         co_await server.start();
 
         asio::ip::tcp::socket peer(io_context);
@@ -1652,7 +1652,7 @@ void check_request_cancellation_with_user_token(bool pipeline) {
         EXPECT_TRUE(waiting);
 
         ruvia::stop_source done;
-        ruvia::task_scope safety(worker);
+        ruvia::task_group safety(worker);
         safety.spawn(stop_unless_done(worker, user, done.token()));
         // Server shutdown disconnects the request, which must reach the Redis
         // wait although the handler replaced the user token.
@@ -1971,7 +1971,7 @@ private:
 TEST(Ruvia, redis_disconnect_during_auth_is_a_connection_failure) {
     using namespace std::chrono_literals;
     scripted_redis_peer peer({std::string{}});
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     const ruvia::redis_config config{
         .host_ = "127.0.0.1",
         .port_ = peer.port(),
@@ -3128,7 +3128,7 @@ ruvia::task<void> check_read_operation_options(ruvia::redis_client& client, bool
     auto confirmed = co_await subscription.read();
     EXPECT_TRUE(confirmed && confirmed->confirmation() && confirmed->confirmation()->name() == "silent");
     ruvia::stop_source stop;
-    ruvia::task_scope stopper(client.worker());
+    ruvia::task_group stopper(client.worker());
     const auto stop_later = [&]() -> ruvia::task<void> {
         (void)co_await ruvia::sleep_for(client.worker(), std::chrono::milliseconds(30));
         stop.request_stop();
@@ -3175,7 +3175,7 @@ ruvia::task<void> check_abort_and_concurrent_reads(ruvia::redis_client& client) 
 
     bool pending_ended = false;
     bool second_rejected = false;
-    ruvia::task_scope scope(client.worker());
+    ruvia::task_group scope(client.worker());
     scope.spawn([](ruvia::redis_subscription& target, bool& ended) -> ruvia::task<void> {
         ended = !(co_await target.read()).has_value();
     }(subscription, pending_ended));
@@ -3262,7 +3262,7 @@ ruvia::task<void> check_answered_probes_keep_an_idle_subscription(ruvia::redis_c
     auto confirmed = co_await subscription.read();
     EXPECT_TRUE(confirmed && confirmed->confirmation() && confirmed->confirmation()->name() == "quiet");
     std::optional<std::string> payload;
-    ruvia::task_scope scope(client.worker());
+    ruvia::task_group scope(client.worker());
     scope.spawn(read_late_message(subscription, payload));
     scope.spawn(publish_after_idle_intervals(client.executor(), client.worker()));
     co_await scope.join();
@@ -3380,7 +3380,7 @@ TEST(Ruvia, redis_subscription_read_requires_a_completed_subscribe_write) {
             // so the write is suspended when spawn() returns on this worker.
             const std::string name(8 * 1024 * 1024, 'x');
             bool written = false;
-            ruvia::task_scope writer(connected.worker());
+            ruvia::task_group writer(connected.worker());
             writer.spawn([](ruvia::task<void> write, bool& finished) -> ruvia::task<void> {
                 co_await std::move(write);
                 finished = true;
@@ -3398,7 +3398,7 @@ TEST(Ruvia, redis_subscription_read_requires_a_completed_subscribe_write) {
 
 TEST(Ruvia, redis_subscription_delivers_confirmations_and_messages_in_wire_order) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_events_arrive_in_wire_order(client)).take_value().take_value();
@@ -3408,7 +3408,7 @@ TEST(Ruvia, redis_subscription_delivers_confirmations_and_messages_in_wire_order
 
 TEST(Ruvia, redis_subscription_error_reply_leaves_the_connection_open) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_error_reply_keeps_connection(client)).take_value().take_value();
@@ -3418,7 +3418,7 @@ TEST(Ruvia, redis_subscription_error_reply_leaves_the_connection_open) {
 
 TEST(Ruvia, redis_subscription_reports_server_close_and_stays_closed) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_server_close_is_an_io_error(client)).take_value().take_value();
@@ -3428,7 +3428,7 @@ TEST(Ruvia, redis_subscription_reports_server_close_and_stays_closed) {
 
 TEST(Ruvia, redis_subscription_closes_on_a_malformed_push) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_malformed_push_closes(client)).take_value().take_value();
@@ -3438,7 +3438,7 @@ TEST(Ruvia, redis_subscription_closes_on_a_malformed_push) {
 
 TEST(Ruvia, redis_subscription_read_honors_the_operation_timeout) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_read_timeout(client)).take_value().take_value();
@@ -3448,7 +3448,7 @@ TEST(Ruvia, redis_subscription_read_honors_the_operation_timeout) {
 
 TEST(Ruvia, redis_subscription_expired_read_rejects_a_buffered_confirmation) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_expired_read_rejects_buffered_confirmation(client)).take_value().take_value();
@@ -3460,7 +3460,7 @@ TEST(Ruvia, redis_subscription_read_takes_its_own_operation_options) {
     for (const bool cancel : {false, true}) {
         SCOPED_TRACE(cancel ? "cancelled" : "timed out");
         pubsub_peer peer;
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         ruvia::redis_client client(pool.loop(0), peer.config());
         pool.start();
         pool.loop(0).submit(check_read_operation_options(client, cancel)).take_value().take_value();
@@ -3471,7 +3471,7 @@ TEST(Ruvia, redis_subscription_read_takes_its_own_operation_options) {
 
 TEST(Ruvia, redis_subscription_stop_token_ends_the_stream) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     ruvia::stop_source stop;
     pool.start();
@@ -3486,7 +3486,7 @@ TEST(Ruvia, redis_subscription_stop_token_ends_the_stream) {
 
 TEST(Ruvia, redis_subscription_abort_ends_a_pending_read_and_rejects_a_second) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_abort_and_concurrent_reads(client)).take_value().take_value();
@@ -3496,7 +3496,7 @@ TEST(Ruvia, redis_subscription_abort_ends_a_pending_read_and_rejects_a_second) {
 
 TEST(Ruvia, redis_subscription_client_request_stop_ends_a_pending_read) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     std::promise<void> confirmed;
@@ -3510,7 +3510,7 @@ TEST(Ruvia, redis_subscription_client_request_stop_ends_a_pending_read) {
 
 TEST(Ruvia, redis_subscription_distinguishes_empty_channel_empty_pattern_and_nil) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), peer.config());
     pool.start();
     pool.loop(0).submit(check_empty_names_keep_their_wire_identity(client)).take_value().take_value();
@@ -3595,7 +3595,7 @@ TEST(Ruvia, redis_subscription_cancellation_and_reuse_against_live_redis) {
         co_await expect_subscription_confirmation(subscription, ruvia::redis_pubsub_confirmation_kind::subscribed, channel, 1);
 
         ruvia::stop_source in_flight;
-        ruvia::task_scope waiting(client.worker());
+        ruvia::task_group waiting(client.worker());
         waiting.spawn(expect_cancelled_read(in_flight.token()));
         in_flight.request_stop();
         co_await waiting.join();
@@ -3620,7 +3620,7 @@ TEST(Ruvia, redis_subscription_cancellation_and_reuse_against_live_redis) {
 
 TEST(Ruvia, redis_subscription_idle_probe_fails_a_silent_peer) {
     pubsub_peer peer(ping_policy::ignore);
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), probed_config(peer));
     pool.start();
     pool.loop(0).submit(check_silent_peer_fails_the_idle_probe(client, peer)).take_value().take_value();
@@ -3630,7 +3630,7 @@ TEST(Ruvia, redis_subscription_idle_probe_fails_a_silent_peer) {
 
 TEST(Ruvia, redis_subscription_answered_probes_keep_an_idle_subscription) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), probed_config(peer));
     pool.start();
     pool.loop(0).submit(check_answered_probes_keep_an_idle_subscription(client, peer)).take_value().take_value();
@@ -3640,7 +3640,7 @@ TEST(Ruvia, redis_subscription_answered_probes_keep_an_idle_subscription) {
 
 TEST(Ruvia, redis_subscription_idle_probe_accepts_the_unsubscribed_pong) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), probed_config(peer));
     pool.start();
     pool.loop(0).submit(check_unsubscribed_connection_consumes_plain_pong(client, peer)).take_value().take_value();
@@ -3650,7 +3650,7 @@ TEST(Ruvia, redis_subscription_idle_probe_accepts_the_unsubscribed_pong) {
 
 TEST(Ruvia, redis_subscription_idle_probe_relies_on_an_unanswered_command) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_client client(pool.loop(0), probed_config(peer));
     pool.start();
     pool.loop(0).submit(check_unanswered_command_stands_in_for_the_ping(client, peer)).take_value().take_value();
@@ -3724,7 +3724,7 @@ ruvia::task<void> check_subscription_retained_past_shutdown(std::optional<ruvia:
 
 TEST(Ruvia, redis_subscription_retained_past_client_shutdown_expires_cleanly) {
     pubsub_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     std::optional<ruvia::redis_client> client;
     client.emplace(pool.loop(0), probed_config(peer));
     pool.start();
@@ -3804,7 +3804,7 @@ ruvia::task<void> run_redis_get_command(ruvia::redis_client& client, std::string
 ruvia::task<void> check_command_timeout_excludes_connect_and_admission(ruvia::redis_client& client, std::optional<std::string>& hold, std::optional<std::string>& parked, std::optional<std::string>& reconnected) {
     using namespace std::chrono_literals;
     co_await client.connect();
-    ruvia::task_scope tasks(client.worker());
+    ruvia::task_group tasks(client.worker());
     tasks.spawn(run_redis_hold_pipeline(client, hold));
     tasks.spawn(run_redis_get_command(client, "parked", parked));
     co_await tasks.join();
@@ -3816,7 +3816,7 @@ ruvia::task<void> check_command_timeout_excludes_connect_and_admission(ruvia::re
 TEST(Ruvia, redis_command_timeout_starts_after_slot_admission_and_connect) {
     using namespace std::chrono_literals;
     delayed_connect_redis_peer peer;
-    ruvia::event_loop_pool pool({.loop_count_ = 1});
+    ruvia::worker_pool pool({.loop_count_ = 1});
     ruvia::redis_config config{
         .host_ = "127.0.0.1",
         .port_ = peer.port(),
@@ -4253,9 +4253,9 @@ static void check_cancelled_redis_wave(cancelled_reply_kind head) {
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.executor().with_options({.timeout_ = 5s});
         ruvia::stop_source cancel;
-        ruvia::task_scope first_scope(connected.worker());
-        ruvia::task_scope live_scope(connected.worker());
-        ruvia::task_scope cancel_scope(connected.worker());
+        ruvia::task_group first_scope(connected.worker());
+        ruvia::task_group live_scope(connected.worker());
+        ruvia::task_group cancel_scope(connected.worker());
         for (std::size_t i = 0; i < 4; ++i) {
             std::string key = "k" + std::to_string(i);
             if (i == 0) {
@@ -4414,7 +4414,7 @@ TEST(Ruvia, redis_watched_transaction_rejects_further_commands_and_commit_after_
     ruvia::test::drive_backend_client(worker, client, [&](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.executor().with_options({.timeout_ = 5s});
         try {
-            (void)co_await redis.in_watched_transaction("k", [&](ruvia::redis_watched_transaction& tx) -> ruvia::task<void> {
+            (void)co_await redis.in_watched_transaction("k", [&](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
                 try {
                     (void)co_await tx.get("k");
                     ADD_FAILURE() << "expected I/O failure on disconnected GET";
@@ -4572,7 +4572,7 @@ static_assert(!can_bind_redis_temp_alias<ruvia::redis_client>);
 static_assert(!can_bind_redis_rvalue_client<ruvia::redis_client>);
 static_assert(!has_legacy_free_use_redis<ruvia::test_app>);
 static_assert(!has_legacy_free_bind_redis<ruvia::router, ruvia::redis_client>);
-static_assert(!can_call_rvalue_watched_tx<ruvia::redis_watched_transaction>);
+static_assert(!can_call_rvalue_watched_tx<ruvia::redis_watch_session>);
 static_assert(ruvia::redis_direct_unpackable<std::unordered_map<std::string, std::int64_t>>);
 static_assert(!ruvia::redis_direct_unpackable<std::string_view>);
 static_assert(!ruvia::redis_direct_unpackable<int&>);
@@ -4613,7 +4613,7 @@ TEST(Ruvia, redis_host_install_and_bind_contracts) {
         test_app app;
         const redis_config cfg{.host_ = "127.0.0.1", .port_ = 6379, .tls_ = {.mode_ = client_tls_mode::disabled}};
         app.install(use_redis(cfg))
-            .install(use_redis(nullptr))
+            .install(clear_redis())
             .controllers<redis_public_contract_test::contract_redis_install_controller>();
         const auto resp = app.dispatch(test_request::get("/contract-redis-install/default"));
         EXPECT_EQ(resp.status(), http_status::ok);
@@ -4621,7 +4621,7 @@ TEST(Ruvia, redis_host_install_and_bind_contracts) {
     }
 
     redis_client_test::scripted_redis_peer peer({"$10\r\nbound-pong\r\n"});
-    event_loop_pool pool({.loop_count_ = 1});
+    worker_pool pool({.loop_count_ = 1});
     auto loop = pool.loop(0);
     redis_client client(loop, ruvia::test::redis_peer_config(peer.port()));
     pool.start();
@@ -4687,7 +4687,7 @@ TEST(Ruvia, redis_watched_transaction_commit_conflict_rollback_escape_and_lane_c
         const auto redis = connected.executor().with_options({.timeout_ = 5s});
 
         // 1. void callback commit -> true
-        const bool void_committed = co_await redis.in_watched_transaction("k", [](ruvia::redis_watched_transaction& tx) -> ruvia::task<void> {
+        const bool void_committed = co_await redis.in_watched_transaction("k", [](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
             const auto cur = co_await tx.get("k");
             EXPECT_EQ(cur, std::optional<std::string>("10"));
             tx.queue().set("k", "11");
@@ -4695,7 +4695,7 @@ TEST(Ruvia, redis_watched_transaction_commit_conflict_rollback_escape_and_lane_c
         EXPECT_TRUE(void_committed);
 
         // 2. value callback commit -> optional<int64_t>(12)
-        const auto val_committed = co_await redis.in_watched_transaction("k", [](ruvia::redis_watched_transaction& tx) -> ruvia::task<std::int64_t> {
+        const auto val_committed = co_await redis.in_watched_transaction("k", [](ruvia::redis_watch_session& tx) -> ruvia::task<std::int64_t> {
             const auto cur = co_await tx.command<std::optional<std::string>>("GET", "k");
             EXPECT_EQ(cur, std::optional<std::string>("11"));
             tx.queue().incr("k");
@@ -4704,13 +4704,13 @@ TEST(Ruvia, redis_watched_transaction_commit_conflict_rollback_escape_and_lane_c
         EXPECT_EQ(val_committed, std::optional<std::int64_t>(12));
 
         // 3 & 4. WATCH conflict -> false / std::nullopt
-        const bool void_conflict = co_await redis.in_watched_transaction("k", [](ruvia::redis_watched_transaction& tx) -> ruvia::task<void> {
+        const bool void_conflict = co_await redis.in_watched_transaction("k", [](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
             tx.queue().set("k", "x");
             co_return;
         });
         EXPECT_FALSE(void_conflict);
 
-        const auto val_conflict = co_await redis.in_watched_transaction("k", [](ruvia::redis_watched_transaction& tx) -> ruvia::task<int> {
+        const auto val_conflict = co_await redis.in_watched_transaction("k", [](ruvia::redis_watch_session& tx) -> ruvia::task<int> {
             tx.queue().set("k", "x");
             co_return 99;
         });
@@ -4718,7 +4718,7 @@ TEST(Ruvia, redis_watched_transaction_commit_conflict_rollback_escape_and_lane_c
 
         // 5. Exception in callback sends UNWATCH and returns clean connection to pool
         EXPECT_THROW(
-            (void)co_await redis.in_watched_transaction("k", [](ruvia::redis_watched_transaction& tx) -> ruvia::task<void> {
+            (void)co_await redis.in_watched_transaction("k", [](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
             (void)co_await tx.get("k");
             tx.queue().set("k", "aborted");
             throw std::runtime_error("user abort");
@@ -4730,7 +4730,7 @@ TEST(Ruvia, redis_watched_transaction_commit_conflict_rollback_escape_and_lane_c
         std::optional<ruvia::task<std::optional<std::string>>> escaped_typed;
         std::optional<ruvia::task<ruvia::redis_value>> escaped_raw;
         std::optional<ruvia::task<std::optional<std::string>>> escaped_unpacked;
-        (void)co_await redis.in_watched_transaction("k", [&](ruvia::redis_watched_transaction& tx) -> ruvia::task<void> {
+        (void)co_await redis.in_watched_transaction("k", [&](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
             escaped_typed.emplace(tx.get("k"));
             escaped_raw.emplace(tx.command("GET", "k"));
             escaped_unpacked.emplace(tx.command<std::optional<std::string>>("GET", "k"));
@@ -4742,9 +4742,9 @@ TEST(Ruvia, redis_watched_transaction_commit_conflict_rollback_escape_and_lane_c
 
         // 7. Concurrent lane conflict inside callback throws std::logic_error
         bool lane_conflict_detected = false;
-        (void)co_await redis.in_watched_transaction("k", [&](ruvia::redis_watched_transaction& tx) -> ruvia::task<void> {
+        (void)co_await redis.in_watched_transaction("k", [&](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
             peer.hold_next_reply();
-            ruvia::task_scope scope(connected.worker());
+            ruvia::task_group scope(connected.worker());
             const auto first_read = [&tx]() -> ruvia::task<void> {
                 EXPECT_EQ(co_await tx.get("k"), std::optional<std::string>("ok"));
             };
@@ -4797,7 +4797,7 @@ TEST(Ruvia, redis_subscription_escaped_cold_task_and_moved_from_script_contracts
             escaped_subscribe.emplace(sub.subscribe("events"));
             escaped_read.emplace(sub.read());
         }
-        // Destroying redis_subscription closes its own operation_scope; awaiting escaped cold tasks
+        // Destroying redis_subscription closes its own capability_scope; awaiting escaped cold tasks
         // throws std::logic_error without touching freed subscription state, while parent redis stays healthy.
         EXPECT_THROW((void)co_await std::move(*escaped_subscribe), std::logic_error);
         EXPECT_THROW((void)co_await std::move(*escaped_read), std::logic_error);
@@ -4811,7 +4811,7 @@ TEST(Ruvia, redis_resp3_handshake_try_as_direct_unpack_and_protocol_validation) 
 
     // 1. Invalid protocol_version_ enum value rejected synchronously at configuration time.
     {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         auto bad_cfg = ruvia::redis_config{
             .host_ = "127.0.0.1",
             .port_ = 6379,
@@ -4939,7 +4939,7 @@ namespace {
 struct non_movable_watched_cb final {
     non_movable_watched_cb() = default;
     non_movable_watched_cb(non_movable_watched_cb&&) = delete;
-    ruvia::task<void> operator()(ruvia::redis_watched_transaction&) {
+    ruvia::task<void> operator()(ruvia::redis_watch_session&) {
         co_return;
     }
 };
@@ -4948,7 +4948,7 @@ struct move_only_watched_cb final {
     move_only_watched_cb() = default;
     move_only_watched_cb(move_only_watched_cb&&) = default;
     move_only_watched_cb(const move_only_watched_cb&) = delete;
-    ruvia::task<int> operator()(ruvia::redis_watched_transaction&) {
+    ruvia::task<int> operator()(ruvia::redis_watch_session&) {
         co_return 1;
     }
 };

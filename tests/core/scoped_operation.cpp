@@ -22,23 +22,23 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/one_shot.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::scoped_operation_tests {
 
-static_assert(!std::is_default_constructible_v<operation_scope>);
-static_assert(std::is_constructible_v<operation_scope, const worker_ref&>);
-static_assert(!std::is_constructible_v<operation_scope, worker_ref&&>);
-static_assert(!std::is_constructible_v<operation_scope, const worker_ref&&>);
+static_assert(!std::is_default_constructible_v<capability_scope>);
+static_assert(std::is_constructible_v<capability_scope, const worker_ref&>);
+static_assert(!std::is_constructible_v<capability_scope, worker_ref&&>);
+static_assert(!std::is_constructible_v<capability_scope, const worker_ref&&>);
 
 class payload_counter final {
 public:
@@ -69,7 +69,7 @@ template <typename t_type>
 struct closing_allocator {
     using value_type = t_type;
 
-    closing_allocator(operation_scope& scope, payload_counter& counter) noexcept :
+    closing_allocator(capability_scope& scope, payload_counter& counter) noexcept :
         scope_(&scope),
         counter_(&counter) {}
 
@@ -90,7 +90,7 @@ struct closing_allocator {
         counter_->release(count * sizeof(t_type));
     }
 
-    operation_scope* scope_;
+    capability_scope* scope_;
     payload_counter* counter_;
 };
 
@@ -167,15 +167,15 @@ ruvia::task<void> direct_scoped_child(std::shared_ptr<int> payload, ruvia::worke
     }
 }
 
-ruvia::task<void> observe_direct_retirement(ruvia::operation_scope& operations, direct_retirement_observation& observation) {
+ruvia::task<void> observe_direct_retirement(ruvia::capability_scope& operations, direct_retirement_observation& observation) {
     co_await operations.close_and_join();
     observation.joined_after_expiry_ = observation.expirations_ == 1 && observation.payload_.expired() && !operations.has_pending_operations();
 }
 
 ruvia::task<void> exercise_direct_retirement(ruvia::worker_ref worker, direct_child_outcome outcome, direct_retirement_observation& observation) {
-    ruvia::operation_scope operations(worker);
-    ruvia::task_scope children(worker);
-    ruvia::task_scope observers(worker);
+    ruvia::capability_scope operations(worker);
+    ruvia::task_group children(worker);
+    ruvia::task_group observers(worker);
     ruvia::worker_signal gate(worker);
     auto payload = std::make_shared<int>(42);
     observation.payload_ = payload;
@@ -197,7 +197,7 @@ ruvia::task<void> exercise_direct_retirement(ruvia::worker_ref worker, direct_ch
 struct attached_worker final {
     asio::io_context io_;
     event_loop_attachment attachment_{io_, {.queue_capacity_ = 8}};
-    const event_loop loop_{attachment_.loop()};
+    const event_loop_ref loop_{attachment_.loop()};
     const worker_ref worker_{loop_.worker()};
 
     void run(const auto& exercise) {
@@ -207,7 +207,7 @@ struct attached_worker final {
 };
 
 struct retiring_capability final {
-    retiring_capability(ruvia::operation_scope& scope, payload_counter& resource, int& expired_count, bool& expired_before_cleanup, std::unique_ptr<retiring_capability>* self, std::unique_ptr<retiring_capability>* sibling) :
+    retiring_capability(ruvia::capability_scope& scope, payload_counter& resource, int& expired_count, bool& expired_before_cleanup, std::unique_ptr<retiring_capability>* self, std::unique_ptr<retiring_capability>* sibling) :
         payload_(1024, 'p', &resource),
         expired_count_(expired_count),
         expired_before_cleanup_(expired_before_cleanup),
@@ -242,7 +242,7 @@ struct retiring_capability final {
 
 class test_scoped_capability final {
 public:
-    test_scoped_capability(ruvia::operation_scope& scope, int& expired_count, payload_counter* resource = nullptr, std::size_t* bytes_at_expire = nullptr, const bool* lease_active = nullptr, bool* lease_at_expire = nullptr) :
+    test_scoped_capability(ruvia::capability_scope& scope, int& expired_count, payload_counter* resource = nullptr, std::size_t* bytes_at_expire = nullptr, const bool* lease_active = nullptr, bool* lease_at_expire = nullptr) :
         expired_count_(&expired_count),
         resource_(resource),
         bytes_at_expire_(bytes_at_expire),
@@ -300,7 +300,7 @@ struct frame_retirement final {
     std::size_t bytes_at_expire_{(std::numeric_limits<std::size_t>::max)()};
     std::optional<test_scoped_capability> capability_;
 
-    void observe(operation_scope& scope, const bool* lease_active = nullptr, bool* lease_at_expire = nullptr) {
+    void observe(capability_scope& scope, const bool* lease_active = nullptr, bool* lease_at_expire = nullptr) {
         capability_.emplace(scope, expired_, &resource_, &bytes_at_expire_, lease_active, lease_at_expire);
     }
 
@@ -313,7 +313,7 @@ struct frame_retirement final {
 };
 
 struct closing_frames final {
-    explicit closing_frames(operation_scope& scope) :
+    explicit closing_frames(capability_scope& scope) :
         scope_(scope) {
         frame_.observe(scope_);
     }
@@ -357,7 +357,7 @@ struct closing_frames final {
         frame_.expect_released();
     }
 
-    operation_scope& scope_;
+    capability_scope& scope_;
     frame_retirement frame_;
     int retired_{};
     bool premature_expiry_{};
@@ -397,7 +397,7 @@ private:
     bool* active_;
 };
 
-ruvia::task<std::size_t> join_and_observe_bytes(ruvia::operation_scope& scope, const payload_counter& resource) {
+ruvia::task<std::size_t> join_and_observe_bytes(ruvia::capability_scope& scope, const payload_counter& resource) {
     co_await scope.close_and_join();
     co_return resource.live_bytes();
 }
@@ -521,11 +521,11 @@ task<void> await_scoped_operation(task<throw_on_second_move>& operation) {
 
 template <typename value_type>
 struct suspended_operation final {
-    event_loop_pool loops_{{.loop_count_ = 1}};
-    const event_loop loop_{loops_.loop(0)};
+    worker_pool loops_{{.loop_count_ = 1}};
+    const event_loop_ref loop_{loops_.loop(0)};
     const worker_ref worker_{loop_.worker()};
     worker_signal signal_{worker_};
-    operation_scope scope_{worker_};
+    capability_scope scope_{worker_};
     frame_retirement frame_;
     std::promise<void> started_;
     std::future<void> entered_{started_.get_future()};
@@ -570,7 +570,7 @@ void expect_operation_failure(root_task<void>& root, const char* message) {
     }
 }
 
-void expect_rejected_await(const event_loop& loop, task<void>& operation) {
+void expect_rejected_await(const event_loop_ref& loop, task<void>& operation) {
     auto root = loop.submit(await_scoped_operation(operation)).take_value();
     EXPECT_THROW(std::move(root).take_value(), std::logic_error);
 }
@@ -595,15 +595,15 @@ ruvia::task<std::unique_ptr<int>> use_capability_after_release(
     co_return std::make_unique<int>(42);
 }
 
-ruvia::task<void> join_operation_scope(ruvia::operation_scope& operations) {
+ruvia::task<void> join_operation_scope(ruvia::capability_scope& operations) {
     co_await operations.close_and_join();
 }
 
 struct reentrant_retirement final {
-    explicit reentrant_retirement(operation_scope& scope) :
+    explicit reentrant_retirement(capability_scope& scope) :
         scope_(scope) {}
 
-    operation_scope& scope_;
+    capability_scope& scope_;
     frame_retirement frame_;
     bool child_spawned_{};
     bool pending_operations_at_spawn_{};
@@ -622,7 +622,7 @@ struct reentrant_retirement final {
 };
 
 struct reentrant_frame_input final {
-    reentrant_frame_input(task_scope& children, reentrant_retirement& stats) :
+    reentrant_frame_input(task_group& children, reentrant_retirement& stats) :
         payload_(1024, 'r', &stats.frame_.resource_),
         children_(&children),
         stats_(stats) {}
@@ -645,7 +645,7 @@ struct reentrant_frame_input final {
     }
 
     tracked_payload payload_;
-    task_scope* children_;
+    task_group* children_;
     reentrant_retirement& stats_;
 };
 
@@ -687,7 +687,7 @@ enum class retirement_trigger { drop_task,
     close_scope };
 
 task<void> run_reentrant_cold_drop(const worker_ref& worker, reentrant_retirement& stats, retirement_trigger trigger) {
-    task_scope children(worker);
+    task_group children(worker);
     {
         auto operation = stats.scope_.attach(cold_with_reentrant_input(reentrant_frame_input(children, stats)));
         if (trigger == retirement_trigger::close_scope) {
@@ -698,10 +698,10 @@ task<void> run_reentrant_cold_drop(const worker_ref& worker, reentrant_retiremen
 }
 
 void check_reentrant_retirement(retirement_trigger trigger) {
-    event_loop_pool loops({.loop_count_ = 1});
+    worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker = loop.worker();
-    operation_scope scope(worker);
+    capability_scope scope(worker);
     reentrant_retirement stats(scope);
     loops.start();
     const auto exercise = [&worker, &scope, &stats, trigger]() -> task<void> {
@@ -729,7 +729,7 @@ struct reentrant_closer final {
         scope_.close();
     }
 
-    operation_scope& scope_;
+    capability_scope& scope_;
     int& expired_;
 };
 
@@ -737,7 +737,7 @@ struct reentrant_closer final {
 
 TEST(Ruvia, scoped_operation_direct_spawn_retires_frame_before_join_and_capability_expiry) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     loops.start();
     for (auto outcome : {direct_child_outcome::immediate, direct_child_outcome::suspended, direct_child_outcome::failed, direct_child_outcome::cancelled}) {
@@ -785,7 +785,7 @@ TEST(Ruvia, scoped_operation_nested_creation_during_parameter_move_keeps_frames_
     owner.run([&] {
         payload_counter outer, inner;
         std::optional<ruvia::task<void>> sibling;
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         auto task = scope.attach(make_outer(frame_input(tracked_payload(64, 'o', &outer), inner, sibling)));
         ASSERT_TRUE(task.valid());
         EXPECT_EQ(outer.live_bytes(), 64U);
@@ -804,7 +804,7 @@ TEST(Ruvia, scoped_operation_cold_frame_cleanup_can_reenter_scope_close) {
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         closing_frames frames(scope);
         auto first = frames.attach('a');
         auto second = frames.attach('b');
@@ -821,7 +821,7 @@ TEST(Ruvia, scoped_operation_dropping_cold_frame_can_close_scope) {
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         closing_frames frames(scope);
         auto sibling = frames.attach('a');
         {
@@ -837,7 +837,7 @@ TEST(Ruvia, scoped_operation_scope_close_allows_retiring_frame_to_drop_its_task)
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         frame_retirement frame;
         frame.observe(scope);
         std::unique_ptr<ruvia::task<void>> operation;
@@ -901,7 +901,7 @@ TEST(Ruvia, scoped_operation_cooperative_cancellation_releases_frame_before_expi
 TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finishes) {
     using namespace ruvia::test::scoped_operation_tests;
     auto exercise = [](const ruvia::worker_ref& worker) -> ruvia::task<void> {
-        ruvia::operation_scope scope(worker);
+        ruvia::capability_scope scope(worker);
         int expired_count = 0;
         bool lease_active = false;
         bool lease_at_expire = true;
@@ -909,8 +909,8 @@ TEST(Ruvia, scoped_operation_seal_retires_capabilities_when_last_operation_finis
         ruvia::worker_signal signal(worker);
         ruvia::stop_source stop;
         auto last_status = ruvia::sleep_status::elapsed;
-        ruvia::task_scope first(worker);
-        ruvia::task_scope last(worker);
+        ruvia::task_group first(worker);
+        ruvia::task_group last(worker);
         payload_counter cold_resource;
         auto oldest = scope.attach(cold_with_payload(tracked_payload(1024, 'o', &cold_resource)));
         first.spawn(scope.attach([](ruvia::worker_signal& completion) -> ruvia::task<void> {
@@ -971,7 +971,7 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
         };
 
         int first_expirations = 0;
-        ruvia::operation_scope first(worker);
+        ruvia::capability_scope first(worker);
         test_scoped_capability first_capability(first, first_expirations);
         for (const int expected : {1, 2}) {
             EXPECT_EQ(co_await first_capability.attach(wait_for_tick(worker, tick, ticks, timer)), expected);
@@ -982,7 +982,7 @@ TEST(Ruvia, scoped_operation_reuses_worker_timer_and_signal_across_scopes) {
         EXPECT_EQ(first_expirations, 1);
 
         int second_expirations = 0;
-        ruvia::operation_scope second(worker);
+        ruvia::capability_scope second(worker);
         test_scoped_capability second_capability(second, second_expirations);
         EXPECT_EQ(co_await second_capability.attach(wait_for_tick(worker, tick, ticks, timer)), 3);
         EXPECT_FALSE(second.has_pending_operations());
@@ -1019,7 +1019,7 @@ TEST(Ruvia, scoped_operation_result_survives_join_after_frame_release) {
         EXPECT_EQ(result_resource.live_allocations(), allocations_per_result);
         {
             const auto repeat = [](const ruvia::worker_ref& worker, payload_counter& parameters, payload_counter& results) -> ruvia::task<owned_result> {
-                ruvia::operation_scope repeated_scope(worker);
+                ruvia::capability_scope repeated_scope(worker);
                 co_return co_await repeated_scope.attach(return_with_payload(tracked_payload(1024, 'q', &parameters), results));
             };
             auto repeated_result = run.loop_.submit(repeat(run.worker_, parameter_resource, result_resource)).take_value().take_value();
@@ -1046,11 +1046,11 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
         ruvia::event_loop_attachment attachment(context, {.queue_capacity_ = 8, .blocking_pool_ = nullptr});
         const auto loop = attachment.loop();
         const auto& worker = loop.worker();
-        ruvia::operation_scope scope(worker);
+        ruvia::capability_scope scope(worker);
         ruvia::worker_signal started(worker);
         ruvia::worker_signal release(worker);
 
-        const auto produce = [](tracked_payload input, ruvia::worker_signal& entered, ruvia::worker_signal& resume, ruvia::operation_scope& operations, int& write_count, payload_counter& result_allocations) -> ruvia::task<owned_result> {
+        const auto produce = [](tracked_payload input, ruvia::worker_signal& entered, ruvia::worker_signal& resume, ruvia::capability_scope& operations, int& write_count, payload_counter& result_allocations) -> ruvia::task<owned_result> {
             entered.notify();
             co_await resume.wait();
             EXPECT_FALSE(operations.active());
@@ -1063,7 +1063,7 @@ TEST(Ruvia, scoped_operation_publishes_one_owned_root_result_after_close) {
             pending.emplace(loop.submit(scope.attach(produce(tracked_payload(1024, 'p', &frame_resource), started, release, scope, writes, result_resource))).take_value());
         });
         context.poll();
-        const auto close = [](ruvia::worker_signal& entered, ruvia::worker_signal& resume, const ruvia::root_task<owned_result>& result, const ruvia::worker_ref& target, ruvia::operation_scope& operations, const payload_counter& frame_allocations) -> ruvia::task<void> {
+        const auto close = [](ruvia::worker_signal& entered, ruvia::worker_signal& resume, const ruvia::root_task<owned_result>& result, const ruvia::worker_ref& target, ruvia::capability_scope& operations, const payload_counter& frame_allocations) -> ruvia::task<void> {
             co_await entered.wait();
             EXPECT_FALSE(result.ready());
             // Post the release so close_and_join seals the running operation first.
@@ -1098,7 +1098,7 @@ TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_result
     const auto& worker = loop.worker();
     ruvia::worker_signal release_early(worker);
     ruvia::worker_signal release_late(worker);
-    ruvia::operation_scope operations(worker);
+    ruvia::capability_scope operations(worker);
     int expired_count = 0;
     std::optional<test_scoped_capability> capability;
 
@@ -1117,7 +1117,7 @@ TEST(Ruvia, scoped_operation_join_waits_for_both_independently_ready_root_result
     auto& late = *late_opt;
     auto& early = *early_opt;
 
-    const auto close = [](ruvia::operation_scope& scope, const int& expirations) -> ruvia::task<void> {
+    const auto close = [](ruvia::capability_scope& scope, const int& expirations) -> ruvia::task<void> {
         co_await scope.close_and_join();
         EXPECT_FALSE(scope.has_pending_operations());
         EXPECT_EQ(expirations, 1);
@@ -1164,7 +1164,7 @@ TEST(Ruvia, scoped_operation_can_swap_pending_root_results_during_join) {
         const auto loop = attachment.loop();
         const auto& worker = loop.worker();
         ruvia::worker_signal release(worker);
-        ruvia::operation_scope operations(worker);
+        ruvia::capability_scope operations(worker);
 
         const auto produce = [](ruvia::worker_signal& resume, payload_counter& result_allocations, std::size_t size, char fill) -> ruvia::task<owned_result> {
             co_await resume.wait();
@@ -1227,17 +1227,17 @@ TEST(Ruvia, scoped_operation_join_leaves_result_consumer_owned_by_task_scope) {
             co_await finish.wait();
             finished = true;
         };
-        ruvia::task_scope children(worker);
+        ruvia::task_group children(worker);
         {
             payload_counter cold_resource;
             int expired_count = 0;
-            ruvia::operation_scope operations(worker);
+            ruvia::capability_scope operations(worker);
             test_scoped_capability capability(operations, expired_count);
             auto cold = capability.attach(cold_with_payload(tracked_payload(1024, 'c', &cold_resource)));
             children.spawn(consume(capability.attach(use_capability_after_release(release_result, capability)), result, result_received, finish_consumer, consumer_finished));
             EXPECT_GT(cold_resource.live_bytes(), 0U);
 
-            ruvia::task_scope closer(worker);
+            ruvia::task_group closer(worker);
             closer.spawn(join_operation_scope(operations));
             EXPECT_FALSE(operations.active());
             EXPECT_TRUE(operations.has_pending_operations());
@@ -1281,7 +1281,7 @@ TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compe
         ruvia::worker_signal delivered(worker);
         std::optional<completion_type> completion;
         {
-            ruvia::operation_scope scope(worker);
+            ruvia::capability_scope scope(worker);
             int expired_count = 0;
             std::size_t bytes_at_expire = std::numeric_limits<std::size_t>::max();
             test_scoped_capability capability(scope, expired_count, &parameter_resource, &bytes_at_expire);
@@ -1302,7 +1302,7 @@ TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compe
                 if (stop_first) {
                     stop.request_stop();
                 }
-                if (!producer.complete(owned_result(2048, 'r', &result_resource)).accepted()) {
+                if (!producer.send(owned_result(2048, 'r', &result_resource)).accepted()) {
                     ADD_FAILURE() << "one-shot rejected the owned result";
                     receiver.close();
                 }
@@ -1354,7 +1354,7 @@ TEST(Ruvia, scoped_operation_join_retires_frame_when_owned_result_and_stop_compe
 
 TEST(Ruvia, root_result_publication_retires_delivery_borrows_before_get_returns) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     loops.start();
     std::atomic_uint borrows{0};
@@ -1377,7 +1377,7 @@ TEST(Ruvia, root_result_publication_retires_delivery_borrows_before_get_returns)
 
 TEST(Ruvia, root_rejected_launch_retires_cold_input_before_publishing_failure) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     std::atomic_uint borrows{0};
     EXPECT_TRUE(loop.worker().post([] {
@@ -1416,7 +1416,7 @@ TEST(Ruvia, scoped_operation_scope_close_reclaims_cold_frame_before_capability_e
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         frame_retirement frame;
         frame.observe(scope);
         auto operation = scope.attach(cold_with_payload(tracked_payload(1024, 'p', &frame.resource_)));
@@ -1432,12 +1432,12 @@ TEST(Ruvia, scoped_operation_scope_close_reclaims_cold_frame_before_capability_e
 
 TEST(Ruvia, scoped_operation_expired_by_scope_close_rejects_start) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     payload_counter resource;
     loops.start();
     {
-        ruvia::operation_scope scope(loop.worker());
+        ruvia::capability_scope scope(loop.worker());
         std::optional<ruvia::task<void>> operation;
         loop.submit([&]() -> ruvia::task<void> {
             operation.emplace(scope.attach(cold_with_payload(tracked_payload(1024, 'p', &resource))));
@@ -1465,7 +1465,7 @@ TEST(Ruvia, event_loop_submit_rejects_live_scoped_task_before_cross_worker_hando
     ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
     const auto owner_loop = owner.loop();
     const auto other_loop = other.loop();
-    ruvia::operation_scope scope(owner_loop.worker());
+    ruvia::capability_scope scope(owner_loop.worker());
     payload_counter resource;
     std::optional<ruvia::task<int>> operation;
     const auto value_on_owner = [](tracked_payload input, const ruvia::worker_ref& bound_worker) -> ruvia::task<int> {
@@ -1485,7 +1485,7 @@ TEST(Ruvia, event_loop_submit_rejects_live_scoped_task_before_cross_worker_hando
         ASSERT_EQ(rejected.status(), ruvia::post_status::queue_full);
         operation.emplace(std::move(rejected).take_rejected());
 
-        auto stopping = ruvia::event_loop{}.submit(std::move(*operation));
+        auto stopping = ruvia::event_loop_ref{}.submit(std::move(*operation));
         ASSERT_EQ(stopping.status(), ruvia::post_status::stopping);
         operation.emplace(std::move(stopping).take_rejected());
     }
@@ -1522,7 +1522,7 @@ TEST(Ruvia, event_loop_submit_admits_empty_and_expired_scoped_tasks_before_repor
     ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
     const auto owner_loop = owner.loop();
     const auto other_loop = other.loop();
-    ruvia::operation_scope scope(owner_loop.worker());
+    ruvia::capability_scope scope(owner_loop.worker());
     std::optional<ruvia::task<void>> empty;
     std::optional<ruvia::task<void>> expired;
     {
@@ -1557,7 +1557,7 @@ TEST(Ruvia, asio_scoped_start_retires_foreign_completion_on_start_worker_before_
     ruvia::event_loop_attachment attachment(owner_io, {.blocking_pool_ = nullptr});
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
-    ruvia::operation_scope scope(worker);
+    ruvia::capability_scope scope(worker);
     payload_counter frames;
     ruvia::move_only_function<void()> finish;
     const auto produce = [&](tracked_payload frame) -> ruvia::task<int> {
@@ -1605,7 +1605,7 @@ TEST(Ruvia, asio_deferred_start_rejects_task_expired_before_initiation) {
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         auto operation = scope.attach(expired_task());
         auto deferred = ruvia::async_start(std::move(operation), asio::deferred);
         scope.close();
@@ -1623,7 +1623,7 @@ TEST(Ruvia, asio_start_rejects_live_scoped_task_before_cross_worker_handoff) {
     ruvia::event_loop_attachment owner(owner_io, {.blocking_pool_ = nullptr});
     ruvia::event_loop_attachment other(other_io, {.blocking_pool_ = nullptr});
     const auto owner_loop = owner.loop();
-    ruvia::operation_scope scope(owner_loop.worker());
+    ruvia::capability_scope scope(owner_loop.worker());
     payload_counter resource;
     std::size_t runs = 0;
     const auto work = [](tracked_payload input, const ruvia::worker_ref& bound_worker, std::size_t& started_count) -> ruvia::task<int> {
@@ -1674,7 +1674,7 @@ TEST(Ruvia, asio_start_rolls_back_when_allocator_expires_task) {
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         payload_counter allocations;
         auto operation = scope.attach(expired_task());
         auto completion = asio::bind_allocator(closing_allocator<int>(scope, allocations), asio::bind_executor(owner.io_.get_executor(), unexpected_completion));
@@ -1686,9 +1686,9 @@ TEST(Ruvia, asio_start_rolls_back_when_allocator_expires_task) {
 
 TEST(Ruvia, scoped_operation_created_after_scope_close_discards_cold_frame) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
-    ruvia::operation_scope scope(loop.worker());
+    ruvia::capability_scope scope(loop.worker());
     payload_counter resource;
     scope.close();
 
@@ -1718,10 +1718,10 @@ TEST(Ruvia, scoped_operation_cold_frame_drop_allows_reentrant_parent_join) {
 
 TEST(Ruvia, scoped_operation_completed_operation_rejects_second_await) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
-    ruvia::operation_scope scope(worker_value);
+    ruvia::capability_scope scope(worker_value);
     std::optional<ruvia::task<void>> operation;
     loops.start();
     loop.submit([&]() -> ruvia::task<void> {
@@ -1741,9 +1741,9 @@ TEST(Ruvia, scoped_operation_completed_operation_rejects_second_await) {
 
 TEST(Ruvia, scoped_operation_rejects_empty_task_without_starting) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
-    ruvia::operation_scope scope(loop.worker());
+    ruvia::capability_scope scope(loop.worker());
     auto source = complete_immediately();
     auto retained = std::move(source);
     loops.start();
@@ -1773,9 +1773,9 @@ TEST(Ruvia, scoped_operation_scope_drain_allows_reentrant_join_after_all_frames_
 
 TEST(Ruvia, scoped_operation_join_retires_cold_frames_when_cleanup_drops_a_sibling) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
-    ruvia::operation_scope scope(loop.worker());
+    ruvia::capability_scope scope(loop.worker());
     frame_retirement frame;
     auto& resource = frame.resource_;
     std::unique_ptr<ruvia::task<void>> sibling;
@@ -1805,7 +1805,7 @@ TEST(Ruvia, scoped_capabilities_copy_move_and_unregister_without_expiring_other_
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         int expired_count = 0;
         int discarded_count = 0;
         test_scoped_capability tail(scope, expired_count);
@@ -1834,7 +1834,7 @@ TEST(Ruvia, scoped_capability_cleanup_can_destroy_its_owner_and_a_sibling) {
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         payload_counter resource;
         int expired_count = 0;
         bool expired_before_cleanup = false;
@@ -1856,7 +1856,7 @@ TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close) {
     using namespace ruvia::test::scoped_operation_tests;
     attached_worker owner;
     owner.run([&] {
-        ruvia::operation_scope scope(owner.worker_);
+        ruvia::capability_scope scope(owner.worker_);
         int expired = 0;
         reentrant_closer state{scope, expired};
         ruvia::capability_registration<&reentrant_closer::expire> registration(scope, state);
@@ -1876,8 +1876,8 @@ TEST(Ruvia, scoped_capability_reentrant_join_waits_for_cleanup) {
                 *cleanup_active_ = false;
             }
 
-            std::unique_ptr<ruvia::operation_scope>* scope_;
-            ruvia::task_scope* children_;
+            std::unique_ptr<ruvia::capability_scope>* scope_;
+            ruvia::task_group* children_;
             bool* cleanup_active_;
             bool* joined_during_cleanup_;
         };
@@ -1887,8 +1887,8 @@ TEST(Ruvia, scoped_capability_reentrant_join_waits_for_cleanup) {
             value.scope_->reset();
         }
         static ruvia::task<void> drive(const ruvia::worker_ref& worker, bool& joined_during_cleanup) {
-            auto scope = std::make_unique<ruvia::operation_scope>(worker);
-            ruvia::task_scope children(worker);
+            auto scope = std::make_unique<ruvia::capability_scope>(worker);
+            ruvia::task_group children(worker);
             bool cleanup_active = false;
             state value{&scope, &children, &cleanup_active, &joined_during_cleanup};
             ruvia::capability_registration<&state::expire> capability(*scope, value);
@@ -1896,7 +1896,7 @@ TEST(Ruvia, scoped_capability_reentrant_join_waits_for_cleanup) {
             co_await children.join();
         }
     };
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     bool joined_during_cleanup = false;
     auto root = loop.submit(reentrant_join_case::drive(loop.worker(), joined_during_cleanup)).take_value();
@@ -1909,11 +1909,11 @@ TEST(Ruvia, scoped_capability_reentrant_join_waits_for_cleanup) {
 
 TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close_during_join_resume) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
     ruvia::worker_signal signal(worker_value);
-    ruvia::operation_scope scope(worker_value);
+    ruvia::capability_scope scope(worker_value);
     int expired = 0;
     reentrant_closer state{scope, expired};
     std::optional<ruvia::capability_registration<&reentrant_closer::expire>> registration;
@@ -1921,14 +1921,14 @@ TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close_during_join_resume
         static ruvia::task<void> wait_for_signal(ruvia::worker_signal& sig) {
             static_cast<void>(co_await sig.wait());
         }
-        static ruvia::task<void> run_join(ruvia::operation_scope& target_scope, bool& completed) {
+        static ruvia::task<void> run_join(ruvia::capability_scope& target_scope, bool& completed) {
             co_await target_scope.close_and_join();
             completed = true;
         }
-        static ruvia::task<void> drive(const ruvia::worker_ref& worker, ruvia::worker_signal& sig, ruvia::operation_scope& target_scope, std::optional<ruvia::capability_registration<&reentrant_closer::expire>>& reg, reentrant_closer& closer_state, bool& completed) {
+        static ruvia::task<void> drive(const ruvia::worker_ref& worker, ruvia::worker_signal& sig, ruvia::capability_scope& target_scope, std::optional<ruvia::capability_registration<&reentrant_closer::expire>>& reg, reentrant_closer& closer_state, bool& completed) {
             reg.emplace(target_scope, closer_state);
             auto op = target_scope.attach(wait_for_signal(sig));
-            ruvia::task_scope tasks(worker);
+            ruvia::task_group tasks(worker);
             tasks.spawn(await_scoped_operation(op));
             tasks.spawn(run_join(target_scope, completed));
             sig.notify();
@@ -1947,14 +1947,14 @@ TEST(Ruvia, scoped_capability_cleanup_can_reenter_scope_close_during_join_resume
 
 TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_inline) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool loops({.loop_count_ = 1});
+    ruvia::worker_pool loops({.loop_count_ = 1});
     const auto loop = loops.loop(0);
     const auto worker_value = loop.worker();
     payload_counter resource;
     int expired_count = 0;
     bool join_destroyed_scope = false;
     struct inline_destroy_input final {
-        inline_destroy_input(payload_counter& res, ruvia::task_scope& children, std::unique_ptr<ruvia::operation_scope>& owned_scope, int& expired, bool& destroyed) :
+        inline_destroy_input(payload_counter& res, ruvia::task_group& children, std::unique_ptr<ruvia::capability_scope>& owned_scope, int& expired, bool& destroyed) :
             payload_(512, 'd', &res),
             children_(&children),
             owned_scope_(&owned_scope),
@@ -1969,7 +1969,7 @@ TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_
             expired_(other.expired_),
             destroyed_(other.destroyed_) {}
         inline_destroy_input& operator=(inline_destroy_input&&) = delete;
-        static ruvia::task<void> join_and_reset(std::unique_ptr<ruvia::operation_scope>* owned_scope, int* expired, bool* destroyed) {
+        static ruvia::task<void> join_and_reset(std::unique_ptr<ruvia::capability_scope>* owned_scope, int* expired, bool* destroyed) {
             co_await (*owned_scope)->close_and_join();
             *destroyed = (*expired == 1);
             owned_scope->reset();
@@ -1981,8 +1981,8 @@ TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_
             children_->spawn(join_and_reset(owned_scope_, expired_, destroyed_));
         }
         tracked_payload payload_;
-        ruvia::task_scope* children_;
-        std::unique_ptr<ruvia::operation_scope>* owned_scope_;
+        ruvia::task_group* children_;
+        std::unique_ptr<ruvia::capability_scope>* owned_scope_;
         int* expired_;
         bool* destroyed_;
     };
@@ -1992,8 +1992,8 @@ TEST(Ruvia, scoped_operation_close_drain_allows_reentrant_join_to_destroy_scope_
             co_return;
         }
         static ruvia::task<void> drive(const ruvia::worker_ref& worker, payload_counter& res, int& expired, bool& destroyed) {
-            ruvia::task_scope children(worker);
-            auto owned_scope = std::make_unique<ruvia::operation_scope>(worker);
+            ruvia::task_group children(worker);
+            auto owned_scope = std::make_unique<ruvia::capability_scope>(worker);
             test_scoped_capability capability(*owned_scope, expired);
             {
                 auto cold_op = owned_scope->attach(cold_body(inline_destroy_input(res, children, owned_scope, expired, destroyed)));
@@ -2023,7 +2023,7 @@ TEST(Ruvia, task_is_pointer_sized_and_attached_task_enforces_worker_affinity) {
     const auto worker = loop.worker();
 
     asio::post(io_context, [&] {
-        ruvia::operation_scope scope(worker);
+        ruvia::capability_scope scope(worker);
         auto op = scope.attach(complete_immediately());
         static_assert(sizeof(op) == sizeof(void*));
         EXPECT_TRUE(op.valid());
@@ -2036,7 +2036,7 @@ TEST(Ruvia, task_is_pointer_sized_and_attached_task_enforces_worker_affinity) {
         // Destroying a constructed awaiter before await_suspend() retires the cold
         // scoped task cleanly instead of terminating on a premature running phase.
         {
-            ruvia::operation_scope unwind_scope(worker);
+            ruvia::capability_scope unwind_scope(worker);
             auto unwind_op = unwind_scope.attach(complete_immediately());
             {
                 auto awaiter = std::move(unwind_op).operator co_await();
@@ -2069,8 +2069,8 @@ TEST(Ruvia, task_is_pointer_sized_and_attached_task_enforces_worker_affinity) {
     const auto affinity_worker = affinity_loop.worker();
 
     const ruvia::worker_ref empty_worker;
-    EXPECT_THROW((void)ruvia::operation_scope(empty_worker), std::invalid_argument);
-    ruvia::operation_scope bound_scope(affinity_worker);
+    EXPECT_THROW((void)ruvia::capability_scope(empty_worker), std::invalid_argument);
+    ruvia::capability_scope bound_scope(affinity_worker);
 
     // Off-worker attach() and capability_registration must fail before linking.
     EXPECT_THROW((void)bound_scope.attach(complete_immediately()), std::logic_error);
@@ -2114,12 +2114,12 @@ TEST(RuviaDeathTest, operation_scope_join_terminates_when_destroyed_before_await
         const auto loop = attachment.loop();
         const auto worker = loop.worker();
         const ruvia::event_loop_runner_guard runner(attachment);
-        ruvia::operation_scope scope(worker);
+        ruvia::capability_scope scope(worker);
         ruvia::stop_source stop;
         auto attached = scope.attach([](const ruvia::worker_ref& w, ruvia::stop_token tok) -> ruvia::task<void> {
             (void)co_await ruvia::sleep_for(w, std::chrono::hours(1), std::move(tok));
         }(worker, stop.token()));
-        ruvia::task_scope driver(worker);
+        ruvia::task_group driver(worker);
         driver.spawn(std::move(attached));
 
         auto join_op = scope.close_and_join();
@@ -2144,13 +2144,13 @@ TEST(RuviaDeathTest, operation_scope_join_terminates_when_destroyed_before_await
 
 TEST(Ruvia, task_valid_concurrent_during_scope_retirement) {
     using namespace ruvia::test::scoped_operation_tests;
-    ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 64});
+    ruvia::worker_pool pool({.loop_count_ = 1, .queue_capacity_ = 64});
     pool.start();
     const auto loop = pool.loop(0);
     const auto worker = loop.worker();
 
     for (int iteration = 0; iteration < 200; ++iteration) {
-        std::optional<ruvia::operation_scope> scope;
+        std::optional<ruvia::capability_scope> scope;
         std::optional<ruvia::task<void>> attached;
         std::promise<void> attached_ready;
         ASSERT_TRUE(worker.post([&] {

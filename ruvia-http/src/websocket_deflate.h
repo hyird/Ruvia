@@ -13,7 +13,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_protocol.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 
 namespace ruvia::detail {
 

@@ -24,13 +24,14 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/middleware.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "transport_stream_end.h"
 
@@ -75,7 +76,7 @@ namespace {
 
 template <typename view_type>
 task<std::optional<view_type>> read_body(function_ref<task<std::optional<std::span<const std::byte>>>(operation_options)> read, bool& read_active, operation_options operation) {
-    auto lease = ruvia::acquire_operation_lane(read_active, "request body read is already in progress");
+    auto lease = ruvia::acquire_lane(read_active, "request body read is already in progress");
     const auto chunk = co_await read(std::move(operation));
     if (!chunk) {
         co_return std::nullopt;
@@ -197,7 +198,7 @@ void multipart_reader::expire_capability() noexcept {
 }
 
 task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation_options operation) {
-    auto lease = ruvia::acquire_operation_lane(read_active_, "multipart body read is already in progress");
+    auto lease = ruvia::acquire_lane(read_active_, "multipart body read is already in progress");
     if (std::holds_alternative<finished_state_type>(state_)) {
         co_return std::nullopt;
     }
@@ -209,7 +210,7 @@ task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation
     }
 
     if (operation.stop_token_.stop_requested()) {
-        ruvia::operation_interrupt::throw_cause(ruvia::operation_interrupt_cause::cancelled, "multipart body read");
+        ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::cancelled, "multipart body read");
     }
     const ruvia::operation_steps steps(std::move(operation));
     const auto next_step = [&steps] {

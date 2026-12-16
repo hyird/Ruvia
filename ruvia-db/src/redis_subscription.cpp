@@ -14,6 +14,7 @@
 #include "redis_pool.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
+#include "ruvia/lane_lease.h"
 
 namespace ruvia::detail {
 
@@ -131,7 +132,7 @@ struct redis_subscription_set::active_operation final {
 
 task<void> redis_subscription_connection::send(redis_owned_command command, bool subscribes) {
     redis_subscription_set::active_operation active(owner_);
-    auto lease = acquire_operation_lane(write_active_, "redis subscription command is already in progress");
+    auto lease = acquire_lane(write_active_, "redis subscription command is already in progress");
     throw_if_closed();
     const operation_deadline operation_timeout_value(options_.timeout_);
     try {
@@ -169,14 +170,14 @@ bool redis_subscription_connection::accept_reply(redis_value&& reply) {
 
 task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(operation_options operation) {
     redis_subscription_set::active_operation active(owner_);
-    auto lease = acquire_operation_lane(read_active_, "redis subscription read is already in progress");
+    auto lease = acquire_lane(read_active_, "redis subscription read is already in progress");
     if (closed_) {
         co_return std::nullopt;
     }
     if (!subscription_written_) {
         throw std::logic_error("redis subscription must finish writing a subscribe command before reading");
     }
-    std::optional<operation_interrupt> read_stop;
+    std::optional<operation_abort_guard> read_stop;
     try {
         read_stop.emplace(read_stops_, owner_.worker_, operation_options{.stop_token_ = operation.stop_token_}, this, &redis_subscription_connection::cancel_read, "redis subscription read");
     } catch (const std::system_error& error) {
@@ -215,7 +216,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     }
     if (!buffered_reply) {
         std::exception_ptr failure;
-        task_scope ping_writes(owner_.worker_);
+        task_group ping_writes(owner_.worker_);
         begin_idle_probe(ping_writes, timeout_value);
         try {
             for (;;) {
@@ -274,7 +275,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     }
 }
 
-void redis_subscription_connection::begin_idle_probe(task_scope& ping_writes, const operation_deadline& read_timeout) noexcept {
+void redis_subscription_connection::begin_idle_probe(task_group& ping_writes, const operation_deadline& read_timeout) noexcept {
     const auto& interval = owner_.config_.subscription_ping_interval_;
     if (!interval.has_value()) {
         return;
@@ -457,7 +458,7 @@ void redis_subscription_set::unlink(redis_subscription_connection& connection) n
 
 namespace ruvia {
 
-redis_subscription::redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::operation_scope& scope, const operation_options& options, const stop_token& request_stop) :
+redis_subscription::redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::capability_scope& scope, const operation_options& options, const stop_token& request_stop) :
     cancellation_(options, request_stop),
     connection_(subscriptions.open(cancellation_.options())),
     registration_(scope, *this) {}

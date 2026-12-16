@@ -7,7 +7,7 @@
 #include <asio/io_context.hpp>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_runtime.h"
 

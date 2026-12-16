@@ -527,12 +527,12 @@ TEST(RuviaHttpPublicApi, http2_client_preserves_content_language_list_lines_in_w
 }
 #endif
 
-static_assert(ruvia::http_header_field_range<ruvia::http_field_block>);
-static_assert(std::ranges::random_access_range<ruvia::http_field_block>);
-static_assert(std::is_constructible_v<ruvia::http_header_range_view, const ruvia::http_field_block&>);
+static_assert(ruvia::http_header_field_range<ruvia::http_header_block>);
+static_assert(std::ranges::random_access_range<ruvia::http_header_block>);
+static_assert(std::is_constructible_v<ruvia::http_header_range_view, const ruvia::http_header_block&>);
 
 TEST(RuviaHttpPublicApi, http_field_block_stores_contiguous_arena_and_handles_aliasing) {
-    ruvia::http_field_block block;
+    ruvia::http_header_block block;
     EXPECT_TRUE(block.empty());
     block.reserve(4, 64);
     block.append_lowercase("X-Custom", "first");
@@ -574,7 +574,7 @@ TEST(RuviaHttpPublicApi, http_field_block_stores_contiguous_arena_and_handles_al
 }
 
 TEST(RuviaHttpPublicApi, http_field_block_compaction_preserves_empty_fields_and_distinct_boundaries) {
-    ruvia::http_field_block block;
+    ruvia::http_header_block block;
     block.append("drop", "first");
     block.append("ab", "");
     block.append("", "");
@@ -595,7 +595,7 @@ TEST(RuviaHttpPublicApi, http_field_block_compaction_preserves_empty_fields_and_
     EXPECT_TRUE(block.back().name().empty());
     EXPECT_EQ(block.back().value(), "cd");
 
-    ruvia::http_field_block other;
+    ruvia::http_header_block other;
     other.append("a", "b");
     other.append("", "");
     other.append("", "cd");

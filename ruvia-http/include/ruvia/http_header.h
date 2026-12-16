@@ -28,7 +28,7 @@ class http_response;
 class http_response_headers;
 
 namespace detail {
-struct http_field_block_access;
+struct http_header_block_access;
 struct http_response_header_batch_access;
 
 // The first set high bit identifies the first invalid input byte. DEL detection
@@ -789,7 +789,7 @@ using http_unique_field_lookup = unique_lookup<std::string_view>;
 // Contiguous single-arena owner for decoded HTTP field lines (response heads,
 // trailers, and push promises). Avoids per-field string heap allocations while
 // exposing value-returning http_header_view iteration and lookups.
-class http_field_block final {
+class http_header_block final {
 public:
     struct entry final {
         std::size_t name_offset_{0};
@@ -870,16 +870,16 @@ public:
         [[nodiscard]] constexpr auto operator<=>(const const_iterator&) const noexcept = default;
 
     private:
-        friend class http_field_block;
-        constexpr const_iterator(const http_field_block* owner, std::size_t index) noexcept :
+        friend class http_header_block;
+        constexpr const_iterator(const http_header_block* owner, std::size_t index) noexcept :
             owner_(owner),
             index_(index) {}
 
-        const http_field_block* owner_{nullptr};
+        const http_header_block* owner_{nullptr};
         std::size_t index_{0};
     };
 
-    http_field_block() noexcept = default;
+    http_header_block() noexcept = default;
 
     [[nodiscard]] std::size_t size() const noexcept {
         return entries_.size();
@@ -984,10 +984,10 @@ public:
         append(field.name(), field.value());
     }
     void append_lowercase(std::string_view name, std::string_view value);
-    friend bool operator==(const http_field_block& left, const http_field_block& right) noexcept;
+    friend bool operator==(const http_header_block& left, const http_header_block& right) noexcept;
 
 private:
-    friend struct detail::http_field_block_access;
+    friend struct detail::http_header_block_access;
 
     // Text is packed without gaps: the previous value ends where this name begins.
     struct field_ends final {
@@ -1008,11 +1008,11 @@ private:
     std::vector<field_ends> entries_;
 };
 
-inline http_header_view http_field_block::const_iterator::operator*() const noexcept {
+inline http_header_view http_header_block::const_iterator::operator*() const noexcept {
     return (*owner_)[index_];
 }
 
-inline http_header_view http_field_block::const_iterator::operator[](difference_type offset) const noexcept {
+inline http_header_view http_header_block::const_iterator::operator[](difference_type offset) const noexcept {
     return (*owner_)[static_cast<std::size_t>(static_cast<difference_type>(index_) + offset)];
 }
 

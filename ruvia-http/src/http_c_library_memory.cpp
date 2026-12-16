@@ -240,74 +240,24 @@ void* http_c_library_memory::reallocate(void* pointer, std::size_t size, void* c
     if (pointer == nullptr) {
         return allocate(size, context);
     }
-    auto& self = *static_cast<http_c_library_memory*>(context);
     const auto old_header = read_allocation_header(pointer);
     const std::size_t old_size = old_header.total_ - allocation_prefix_bytes;
     const std::size_t new_size = size == 0 ? std::size_t{1} : size;
     if (new_size == old_size) {
         return pointer;
     }
-    if (new_size > (std::numeric_limits<std::size_t>::max)() - allocation_prefix_bytes) {
-        record_overflow_failure(context);
+    // Both blocks coexist until the copy completes, so charge the transient
+    // peak through allocate() before retiring the old block.
+    void* const replacement = allocate(new_size, context);
+    if (replacement == nullptr) {
         return nullptr;
     }
-    const std::size_t new_total = new_size + allocation_prefix_bytes;
-    std::size_t covered = 0;
-    std::size_t extra = 0;
-    if (new_size > old_size) {
-        const std::size_t need = new_size - old_size;
-        covered = (std::min)(need, self.reserved_remaining_);
-        extra = need - covered;
-        if (extra > 0) {
-            if (extra > self.native_budget_ - self.live_bytes_) {
-                self.budget_exceeded_ = true;
-                if (self.throw_on_budget_exceeded_ && !self.failure_) {
-                    self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-                }
-                return nullptr;
-            }
-            if (self.memory_ != nullptr && extra > self.memory_->max_bytes_ - self.memory_->live_bytes_) {
-                if (!self.failure_) {
-                    self.failure_ = std::make_exception_ptr(std::bad_alloc{});
-                }
-                return nullptr;
-            }
-        }
+    const std::size_t copy_bytes = (std::min)(size, old_size);
+    if (copy_bytes != 0) {
+        std::memcpy(replacement, pointer, copy_bytes);
     }
-    bool reserved_external = false;
-    try {
-        if (self.memory_ != nullptr && extra > 0) {
-            self.memory_->reserve_bytes(extra);
-            reserved_external = true;
-        }
-        auto* new_base = static_cast<std::byte*>(self.memory_ != nullptr ? self.memory_->allocate_storage(new_total, allocation_alignment) : ::operator new(new_total, std::align_val_t{allocation_alignment}));
-        write_allocation_header(new_base, new_total);
-        const std::size_t copy_bytes = (std::min)(size, old_size);
-        if (copy_bytes != 0) {
-            std::memcpy(new_base + allocation_prefix_bytes, pointer, copy_bytes);
-        }
-        auto* const old_base = allocation_base(pointer);
-        if (self.memory_ != nullptr) {
-            self.memory_->deallocate_storage(old_base, old_header.total_, allocation_alignment);
-        } else {
-            ::operator delete(old_base, old_header.total_, std::align_val_t{allocation_alignment});
-        }
-        if (new_size >= old_size) {
-            self.reserved_remaining_ -= covered;
-            self.live_bytes_ += extra;
-        } else {
-            self.release_budgeted(old_size - new_size);
-        }
-        return new_base + allocation_prefix_bytes;
-    } catch (...) {
-        if (reserved_external) {
-            self.memory_->release_bytes(extra);
-        }
-        if (!self.failure_) {
-            self.failure_ = std::current_exception();
-        }
-        return nullptr;
-    }
+    deallocate(pointer, context);
+    return replacement;
 }
 
 }  // namespace ruvia::detail

@@ -55,7 +55,7 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
     // RFC 9112 section 7.1.2: a recipient may discard received trailer fields;
     // the sender-only prohibition of RFC 9110 section 6.5.1 does not fail the section.
     EXPECT_EQ(append_received_http1(trailers, "0\r\nX-Second: 2\r\nContent-Length: 3\r\nCache-Control: no-cache\r\n\r\n"), ruvia::http_request_trailer_status::accepted);
-    ruvia::http_field_block received;
+    ruvia::http_header_block received;
     received.append("x-third", "3");
     received.append("content-length", "3");
     EXPECT_EQ(trailers.append_received(std::move(received)), ruvia::http_request_trailer_status::accepted);
@@ -68,7 +68,7 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
     // Even a known field that would be discarded must have a lowercase
     // wire name. A malformed section leaves both source and target intact.
     for (const auto name : {":path", "content-Length"}) {
-        ruvia::http_field_block invalid;
+        ruvia::http_header_block invalid;
         invalid.append("x-fourth", "4");
         invalid.append(name, "3");
         EXPECT_EQ(trailers.append_received(std::move(invalid)), ruvia::http_request_trailer_status::invalid_field);
@@ -76,13 +76,13 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
         EXPECT_EQ(invalid[0].value(), "4");
         EXPECT_EQ(trailers.fields().size(), std::size_t{3});
     }
-    ruvia::http_field_block invalid_value;
+    ruvia::http_header_block invalid_value;
     invalid_value.append("x-extra", "bad\r\nvalue");
     EXPECT_EQ(trailers.append_received(std::move(invalid_value)), ruvia::http_request_trailer_status::invalid_field);
     EXPECT_EQ(trailers.fields().size(), std::size_t{3});
 
     // A section that would exceed the remaining byte budget leaves no partial fields behind.
-    ruvia::http_field_block oversized;
+    ruvia::http_header_block oversized;
     oversized.append("x-fill", "v");
     oversized.append("x-oversize", std::string(ruvia::max_http_header_bytes, 'x'));
     EXPECT_EQ(trailers.append_received(std::move(oversized)), ruvia::http_request_trailer_status::section_too_large);
@@ -96,7 +96,7 @@ TEST(Ruvia, request_trailers_append_received_is_atomic_and_discards_fields_not_p
 
 TEST(Ruvia, discarded_request_trailer_section_spends_field_budget_until_extraction) {
     ruvia::http_request_trailers trailers;
-    ruvia::http_field_block forbidden;
+    ruvia::http_header_block forbidden;
     for (std::size_t i = 0; i < ruvia::max_http_header_fields; ++i) {
         forbidden.append("content-length", "0");
     }
@@ -110,7 +110,7 @@ TEST(Ruvia, discarded_request_trailer_section_spends_field_budget_until_extracti
 TEST(Ruvia, request_trailers_owned_section_keeps_order_across_discarded_fields) {
     ruvia::http_request_trailers trailers;
     for (const auto& [first, second] : {std::pair{"one", "two"}, std::pair{"three", "four"}}) {
-        ruvia::http_field_block received;
+        ruvia::http_header_block received;
         received.append("content-length", "3");
         received.append("x-result", first);
         received.append("cache-control", "no-cache");
@@ -141,7 +141,7 @@ TEST(Ruvia, request_trailers_cap_field_count) {
             EXPECT_EQ(trailers.fields().size(), ruvia::max_http_header_fields);
             // A full section admits no further field through either entry.
             EXPECT_EQ(trailers.append("X", "b"), ruvia::http_request_trailer_status::section_too_large);
-            ruvia::http_field_block more;
+            ruvia::http_header_block more;
             more.append("x", "b");
             EXPECT_EQ(trailers.append_received(std::move(more)), ruvia::http_request_trailer_status::section_too_large);
             EXPECT_EQ(trailers.fields().size(), ruvia::max_http_header_fields);
@@ -467,7 +467,7 @@ TEST(Ruvia, request_unique_header_distinguishes_absent_found_and_repeated) {
 
 TEST(Ruvia, request_trailers_singular_lookup_uses_first_match) {
     ruvia::http_request_trailers trailers;
-    ruvia::http_field_block fields;
+    ruvia::http_header_block fields;
     fields.append("x-check", "a");
     fields.append("x-check", "b");
     EXPECT_EQ(trailers.append_received(std::move(fields)), ruvia::http_request_trailer_status::accepted);
@@ -481,6 +481,7 @@ TEST(Ruvia, request_body_string_view_and_known_method_bits_match_contracts) {
     EXPECT_EQ(request.body(), std::string_view("data"));
     EXPECT_EQ(request.body_bytes().size(), std::size_t{4});
     static_assert(ruvia::http_known_method_bit(http_known_method::unknown) == 0U);
+    static_assert(ruvia::http_known_method_bit(static_cast<http_known_method>(255)) == 0U);
 }
 
 namespace {

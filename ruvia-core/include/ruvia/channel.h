@@ -629,8 +629,9 @@ private:
         bounds_(std::move(options)) {}
 
     static void run_completion(worker_completion_node* node_value) noexcept {
-        const auto continuation = static_cast<channel_send_operation*>(node_value)->completion_.continuation();
-        continuation.resume();
+        auto* const waiter = static_cast<channel_send_operation*>(node_value);
+        waiter->bounds_.cancel_deadline();
+        waiter->completion_.continuation().resume();
     }
 
     [[nodiscard]] static channel_send_status send_status(wait_status status) noexcept {
@@ -665,7 +666,6 @@ private:
     }
 
     void wake() noexcept {
-        bounds_.cancel_deadline();
         const auto worker = worker_;
         this->next_ = nullptr;
         worker.enqueue_completion_or_terminate(*this);
@@ -848,8 +848,9 @@ private:
         bounds_(std::move(options)) {}
 
     static void run_completion(worker_completion_node* node_value) noexcept {
-        const auto continuation = static_cast<channel_receive_operation*>(node_value)->completion_.continuation();
-        continuation.resume();
+        auto* const waiter = static_cast<channel_receive_operation*>(node_value);
+        waiter->bounds_.cancel_deadline();
+        waiter->completion_.continuation().resume();
     }
 
     [[nodiscard]] bool complete_result(wait_result<node*>&& result_value) noexcept {
@@ -861,7 +862,6 @@ private:
     }
 
     void wake() noexcept {
-        bounds_.cancel_deadline();
         const auto worker = state_->worker();
         this->next_ = nullptr;
         worker.enqueue_completion_or_terminate(*this);

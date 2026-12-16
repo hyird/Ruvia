@@ -25,11 +25,11 @@
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
@@ -313,7 +313,7 @@ constexpr std::string_view migration_lock_prefix = "ruvia:migrations:";
 class detail::db_migration_runner final {
 public:
     // The cold task may outlive both the migrator and the caller's plan.
-    [[nodiscard]] static task<db_migration_report> run(event_loop loop, db_config_storage config, std::vector<db_migration> migrations, db_migrator_options_storage options, operation_options operation) {
+    [[nodiscard]] static task<db_migration_report> run(event_loop_ref loop, db_config_storage config, std::vector<db_migration> migrations, db_migrator_options_storage options, operation_options operation) {
         if (!loop.worker().is_current()) {
             throw std::logic_error("database migration must run on its bound event loop");
         }
@@ -339,16 +339,16 @@ public:
         detail::db_registry registry(asio_context(loop), loop.worker(), std::move(config));
         // One bound for the whole run, connection included: its expiry or stop
         // request closes the dedicated connection, which also releases the lock.
-        operation_interrupt_source interrupts;
-        std::optional<operation_interrupt> interrupt;
+        operation_abort_source interrupts;
+        std::optional<operation_abort_guard> interrupt;
         try {
             interrupt.emplace(interrupts, loop.worker(), operation, &registry, &close_registry, "database migration");
         } catch (const std::system_error& error) {
             if (error.code() == std::errc::timed_out) {
-                throw migration_interrupt_error(driver, operation_interrupt_cause::timed_out);
+                throw migration_interrupt_error(driver, operation_abort_cause::timed_out);
             }
             if (error.code() == std::errc::operation_canceled) {
-                throw migration_interrupt_error(driver, operation_interrupt_cause::cancelled);
+                throw migration_interrupt_error(driver, operation_abort_cause::cancelled);
             }
             throw;
         }
@@ -356,8 +356,8 @@ public:
         std::exception_ptr failure;
         try {
             co_await registry.connect();
-            ::ruvia::operation_scope operation_scope(loop.worker());
-            auto executor = registry.get(operation_scope, nullptr);
+            ::ruvia::capability_scope capability_scope(loop.worker());
+            auto executor = registry.get(capability_scope, nullptr);
             co_await acquire_lock(executor, driver, lock_name, options.lock_timeout_);
             co_await apply_migrations(executor, driver, migrations, options, report);
             // Release explicitly only after a clean run. After a failure the
@@ -391,8 +391,8 @@ public:
     }
 
 private:
-    [[nodiscard]] static db_error migration_interrupt_error(db_driver driver, operation_interrupt_cause cause) {
-        if (cause == operation_interrupt_cause::timed_out) {
+    [[nodiscard]] static db_error migration_interrupt_error(db_driver driver, operation_abort_cause cause) {
+        if (cause == operation_abort_cause::timed_out) {
             return db_error(backend_error_code::timeout, driver, "database migration timed out");
         }
         return db_error(backend_error_code::cancelled, driver, "database migration cancelled");
@@ -547,17 +547,17 @@ bool db_migration_report::changed() const noexcept {
 
 class db_migrator::storage_type final {
 public:
-    storage_type(event_loop loop, detail::db_config_storage config, db_migrator_options_storage options) :
+    storage_type(event_loop_ref loop, detail::db_config_storage config, db_migrator_options_storage options) :
         loop_(std::move(loop)),
         config_(std::move(config)),
         options_(std::move(options)) {}
 
-    event_loop loop_;
+    event_loop_ref loop_;
     detail::db_config_storage config_;
     db_migrator_options_storage options_;
 };
 
-db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const db_config& config, const db_migrator_options& options) {
+db_migrator::storage_owner_type db_migrator::make_storage(event_loop_ref loop, const db_config& config, const db_migrator_options& options) {
     if (!loop.valid()) {
         throw std::invalid_argument("database migrator requires a valid event loop");
     }
@@ -567,7 +567,7 @@ db_migrator::storage_owner_type db_migrator::make_storage(event_loop loop, const
     return std::make_unique<storage_type>(std::move(loop), std::move(stored_config), std::move(stored_options));
 }
 
-db_migrator::db_migrator(event_loop loop, const db_config& config, const db_migrator_options& options) :
+db_migrator::db_migrator(event_loop_ref loop, const db_config& config, const db_migrator_options& options) :
     storage_(make_storage(std::move(loop), config, options)) {}
 
 db_migrator::~db_migrator() = default;
@@ -589,7 +589,7 @@ db_migration_report db_migrator::run(const db_config& config, std::span<const db
         throw std::logic_error("use db_migrator::migrate on an event-loop worker");
     }
     // The pool owns the one-thread blocking pool that looks a DNS host up.
-    event_loop_pool loops({.loop_count_ = 1});
+    worker_pool loops({.loop_count_ = 1});
     const db_migrator migrator(loops.loop(0), config, options);
     auto migration = migrator.migrate(migrations, std::move(operation));
     loops.start();

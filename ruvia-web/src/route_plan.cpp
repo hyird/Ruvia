@@ -19,9 +19,9 @@
 #include "ruvia/middleware.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/websocket.h"
-#include "ruvia/websocket_connection.h"
 #include "ruvia/websocket_handshake.h"
-#include "websocket_session.h"
+#include "ruvia/websocket_protocol.h"
+#include "websocket_runtime.h"
 
 namespace ruvia::detail {
 namespace {

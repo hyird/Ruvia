@@ -797,9 +797,9 @@ class pg_field_reference final {
         using item_type = typename detail::is_std_vector<t_type>::value_type;
         using scalar_type = typename detail::db_entity_type_traits<item_type>::value_type;
         using in_type = std::conditional_t<
-            std::same_as<scalar_type, std::string> || std::same_as<scalar_type, string>,
+            std::same_as<scalar_type, std::string> || std::same_as<scalar_type, model_string>,
             std::string_view,
-            std::conditional_t<std::same_as<scalar_type, bytes>, byte_view, scalar_type>>;
+            std::conditional_t<std::same_as<scalar_type, model_bytes>, byte_view, scalar_type>>;
     };
 
 public:

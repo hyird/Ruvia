@@ -15,16 +15,16 @@
 
 #include "backend_config.h"
 #include "ruvia/app.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/http_client.h"
 #include "ruvia/middleware.h"
+#include "ruvia/worker_pool.h"
 namespace ruvia::examples::websocket_client_example {
 
-ruvia::task<void> exchange(ruvia::event_loop loop, ruvia::http_client_config config) {
+ruvia::task<void> exchange(ruvia::event_loop_ref loop, ruvia::http_client_config config) {
     ruvia::http_client client(loop, config);
     std::exception_ptr failure;
     try {
-        auto peer_result = co_await client.ref().websocket("/features/ws").connect();
+        auto peer_result = co_await client.executor().websocket("/features/ws").connect();
         if (!peer_result) {
             const auto& err = peer_result.error();
             throw ruvia::http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
             .versions_ = protocol == "2" ? ruvia::http_client_versions{.http1_ = false} : ruvia::http_client_versions{.http2_ = false},
             .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},
         };
-        ruvia::event_loop_pool loops({.loop_count_ = 1});
+        ruvia::worker_pool loops({.loop_count_ = 1});
         loops.start();
         auto done = loops.loop(0).submit(exchange(loops.loop(0), std::move(config))).take_value();
         std::move(done).take_value();

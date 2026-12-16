@@ -22,9 +22,9 @@
 
 namespace ruvia {
 
-enum class one_shot_complete_status : std::uint8_t {
-    completed,
-    already_completed,
+enum class one_shot_send_status : std::uint8_t {
+    sent,
+    already_sent,
     in_progress,
     receiver_closed,
     worker_stopping,
@@ -37,10 +37,10 @@ template <typename t_type>
 concept one_shot_value = one_shot_payload<t_type> && (std::is_void_v<t_type> || std::move_constructible<t_type>);
 
 template <one_shot_payload t_type>
-class one_shot_completion;
+class one_shot_sender;
 
 template <one_shot_payload t_type>
-using one_shot_complete_result = delivery_result<t_type, one_shot_complete_status, one_shot_complete_status::completed>;
+using one_shot_send_result = delivery_result<t_type, one_shot_send_status, one_shot_send_status::sent>;
 
 namespace detail {
 
@@ -87,22 +87,22 @@ struct one_shot_state final : one_shot_receiver_state {
         return worker_.accepting();
     }
 
-    [[nodiscard]] std::optional<one_shot_complete_status> completion_rejection() const noexcept {
+    [[nodiscard]] std::optional<one_shot_send_status> send_rejection() const noexcept {
         switch (lifecycle_) {
             case one_shot_phase::pending:
                 if (accepts_completion()) {
                     return std::nullopt;
                 }
-                return one_shot_complete_status::worker_stopping;
+                return one_shot_send_status::worker_stopping;
             case one_shot_phase::completing:
-                return one_shot_complete_status::in_progress;
+                return one_shot_send_status::in_progress;
             case one_shot_phase::ready:
             case one_shot_phase::consumed:
-                return one_shot_complete_status::already_completed;
+                return one_shot_send_status::already_sent;
             case one_shot_phase::receiver_closed:
-                return one_shot_complete_status::receiver_closed;
+                return one_shot_send_status::receiver_closed;
             case one_shot_phase::worker_stopping:
-                return one_shot_complete_status::worker_stopping;
+                return one_shot_send_status::worker_stopping;
         }
         std::terminate();
     }
@@ -198,81 +198,81 @@ void one_shot_state<t_type>::close_receiver() noexcept {
 }  // namespace detail
 
 template <one_shot_payload t_type>
-class one_shot_completion final {
+class one_shot_sender final {
     using value_arg_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
 
 public:
-    one_shot_completion() noexcept = default;
-    one_shot_completion(const one_shot_completion&) = delete;
-    one_shot_completion& operator=(const one_shot_completion&) = delete;
-    one_shot_completion(one_shot_completion&&) noexcept = default;
-    one_shot_completion& operator=(one_shot_completion&&) noexcept = default;
-    ~one_shot_completion() = default;
+    one_shot_sender() noexcept = default;
+    one_shot_sender(const one_shot_sender&) = delete;
+    one_shot_sender& operator=(const one_shot_sender&) = delete;
+    one_shot_sender(one_shot_sender&&) noexcept = default;
+    one_shot_sender& operator=(one_shot_sender&&) noexcept = default;
+    ~one_shot_sender() = default;
 
     [[nodiscard]] bool valid() const noexcept {
         return static_cast<bool>(state_);
     }
 
-    // Keep this completion handle alive through the call, including payload
+    // Keep this sender handle alive through the call, including payload
     // moves and destruction. Concurrent attempts report in_progress while the
     // first value is being constructed.
-    [[nodiscard]] one_shot_complete_result<t_type> complete(value_arg_type&& value) const
+    [[nodiscard]] one_shot_send_result<t_type> send(value_arg_type&& value) const
         requires(!std::is_void_v<t_type> && one_shot_value<t_type>)
     {
-        return complete_impl(std::move(value));
+        return send_impl(std::move(value));
     }
-    [[nodiscard]] one_shot_complete_result<t_type> complete(const value_arg_type& value) const
+    [[nodiscard]] one_shot_send_result<t_type> send(const value_arg_type& value) const
         requires(!std::is_void_v<t_type> && std::copy_constructible<value_arg_type>)
     {
-        return complete_impl(value);
+        return send_impl(value);
     }
-    [[nodiscard]] one_shot_complete_result<void> complete() const
+    [[nodiscard]] one_shot_send_result<void> send() const
         requires std::is_void_v<t_type>
     {
         const auto state = state_;
         if (state == nullptr) {
-            return detail::delivery_access::reject<one_shot_complete_result<void>>(one_shot_complete_status::receiver_closed);
+            return detail::delivery_access::reject<one_shot_send_result<void>>(one_shot_send_status::receiver_closed);
         }
-        std::optional<one_shot_complete_status> rejection;
+        std::optional<one_shot_send_status> rejection;
         typename detail::one_shot_state<t_type>::deferred_wake wake_waiter;
         {
             auto lock = state->lock_state();
-            rejection = state->completion_rejection();
+            rejection = state->send_rejection();
             if (!rejection) {
                 wake_waiter = state->publish_ready();
-            } else if (*rejection == one_shot_complete_status::worker_stopping) {
+            } else if (*rejection == one_shot_send_status::worker_stopping) {
                 wake_waiter = state->stop_exchange();
             }
         }
         wake_waiter.wake();
         if (rejection) {
-            return detail::delivery_access::reject<one_shot_complete_result<void>>(*rejection);
+            return detail::delivery_access::reject<one_shot_send_result<void>>(*rejection);
         }
-        return detail::delivery_access::accept<one_shot_complete_result<void>>();
+        return detail::delivery_access::accept<one_shot_send_result<void>>();
     }
 
 private:
-    explicit one_shot_completion(std::shared_ptr<detail::one_shot_state<t_type>> state_value) noexcept :
+    explicit one_shot_sender(std::shared_ptr<detail::one_shot_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
 
     template <typename arg_type>
         requires(!std::is_void_v<t_type>)
-    [[nodiscard]] one_shot_complete_result<t_type> complete_impl(arg_type&& value) const {
+    [[nodiscard]] one_shot_send_result<t_type> send_impl(arg_type&& value) const {
         // Payload code may synchronously rebind this handle while the call is active.
         const auto state = state_;
         if (state == nullptr) {
-            return detail::delivery_access::reject<one_shot_complete_result<t_type>>(one_shot_complete_status::receiver_closed, std::forward<arg_type>(value));
+            return detail::delivery_access::reject<one_shot_send_result<t_type>>(one_shot_send_status::receiver_closed, std::forward<arg_type>(value));
         }
-        std::optional<one_shot_complete_status> rejection;
+        std::optional<one_shot_send_status> rejection;
         {
             auto lock = state->lock_state();
-            rejection = state->completion_rejection();
+            rejection = state->send_rejection();
             if (!rejection) {
                 state->lifecycle_ = detail::one_shot_phase::completing;
             }
         }
         if (rejection) {
-            return detail::delivery_access::reject<one_shot_complete_result<t_type>>(*rejection, std::forward<arg_type>(value));
+            return detail::delivery_access::reject<one_shot_send_result<t_type>>(*rejection, std::forward<arg_type>(value));
         }
         try {
             state->ready_value_.emplace(std::forward<arg_type>(value));
@@ -287,10 +287,10 @@ private:
         {
             auto lock = state->lock_state();
             if (state->lifecycle_ == detail::one_shot_phase::receiver_closed) {
-                rejection = one_shot_complete_status::receiver_closed;
+                rejection = one_shot_send_status::receiver_closed;
             } else if (state->lifecycle_ == detail::one_shot_phase::worker_stopping || !state->accepts_completion()) {
                 wake_waiter = state->stop_exchange();
-                rejection = one_shot_complete_status::worker_stopping;
+                rejection = one_shot_send_status::worker_stopping;
             } else {
                 wake_waiter = state->publish_ready();
             }
@@ -298,10 +298,10 @@ private:
         wake_waiter.wake();
         if (rejection) {
             return state->take_ready([&](value_arg_type&& ready_value) {
-                return detail::delivery_access::reject<one_shot_complete_result<t_type>>(*rejection, std::move(ready_value));
+                return detail::delivery_access::reject<one_shot_send_result<t_type>>(*rejection, std::move(ready_value));
             });
         }
-        return detail::delivery_access::accept<one_shot_complete_result<t_type>>();
+        return detail::delivery_access::accept<one_shot_send_result<t_type>>();
     }
     std::shared_ptr<detail::one_shot_state<t_type>> state_;
     friend struct detail::one_shot_access;
@@ -433,8 +433,8 @@ namespace detail {
 
 struct one_shot_access final {
     template <one_shot_value t_type>
-    [[nodiscard]] static auto completion(std::shared_ptr<one_shot_state<t_type>> state) noexcept {
-        return one_shot_completion<t_type>(std::move(state));
+    [[nodiscard]] static auto sender(std::shared_ptr<one_shot_state<t_type>> state) noexcept {
+        return one_shot_sender<t_type>(std::move(state));
     }
 
     template <one_shot_value t_type>
@@ -449,10 +449,10 @@ template <one_shot_value t_type>
 // The value parameter accepts both lvalue and rvalue worker refs before
 // transferring the stable dispatcher endpoint into the one-shot state.
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
-[[nodiscard]] std::pair<one_shot_completion<t_type>, one_shot_receiver<t_type>> make_one_shot(worker_ref worker_value) {
+[[nodiscard]] std::pair<one_shot_sender<t_type>, one_shot_receiver<t_type>> make_one_shot(worker_ref worker_value) {
     auto state_value = make_worker_wait_state<detail::one_shot_state<t_type>>(std::move(worker_value));
-    auto completion = detail::one_shot_access::completion(state_value);
-    return std::pair(std::move(completion), detail::one_shot_access::receiver(std::move(state_value)));
+    auto sender = detail::one_shot_access::sender(state_value);
+    return std::pair(std::move(sender), detail::one_shot_access::receiver(std::move(state_value)));
 }
 
 }  // namespace ruvia

@@ -24,9 +24,9 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_schema.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 
 namespace mariadb_statement_test {
@@ -586,7 +586,7 @@ TEST(Ruvia, db_mariadb_cached_statements_arriving_together_run_as_pipelined_text
     with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT v FROM t", outcomes[1]);
-        task_scope together(executor.worker());
+        task_group together(executor.worker());
         for (std::size_t index = 2; index < outcomes.size(); ++index) {
             together.spawn(pipeline_test::query(executor, "SELECT v FROM t", outcomes[index]));
         }
@@ -981,7 +981,7 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_orders_nullable_aliases_like_trans
         const auto collect = [&](const db_query& page, std::span<const ranked_row> expected) -> task<void> {
             expect_page(co_await db.query(page), expected);
         };
-        task_scope queries(db.worker());
+        task_group queries(db.worker());
         queries.spawn(collect(first_page, all));
         queries.spawn(duplicate(db));
         queries.spawn(collect(tail_page, tail));
@@ -1054,7 +1054,7 @@ TEST(Ruvia, db_mariadb_live_prepared_cancellation_retires_session_after_transact
                     const auto locked = co_await observer.query("SELECT GET_LOCK(?, 0) AS acquired", gate);
                     EXPECT_EQ(locked[0].at("acquired").template as<int>(), 1);
                     stop_source stop;
-                    task_scope pending(db.worker());
+                    task_group pending(db.worker());
                     pending.spawn(wait(gate, commands.with_options({.stop_token_ = stop.token()})));
                     entered = co_await observe_session(true);
                     EXPECT_TRUE(entered) << "The prepared statement never reached the server lock wait";
@@ -2542,7 +2542,7 @@ TEST(Ruvia, db_mariadb_concurrent_connections_run_prepared_and_parameterized_str
         std::array<pipeline_test::outcome, 2> concurrent;
         with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
             co_await query_with(executor, "SELECT v FROM t WHERE id = ?", warm[0], std::int64_t{10});
-            task_scope parallel(executor.worker());
+            task_group parallel(executor.worker());
             parallel.spawn(query_with(executor, "SELECT v FROM t WHERE id = ?", concurrent[0], std::int64_t{11}));
             parallel.spawn(query_with(executor, "SELECT v FROM t WHERE id = ?", concurrent[1], std::int64_t{12}));
             (void)co_await sleep_for(executor.worker(), std::chrono::milliseconds(30));
@@ -2812,8 +2812,8 @@ TEST(Ruvia, db_mariadb_abandoned_prepare_is_finished_from_the_cached_statement_t
         co_await pipeline_test::query(executor, sql, outcomes[0]);
         stop_source stop;
         const auto stoppable = executor.with_options({.stop_token_ = stop.token()});
-        task_scope first(connected.worker());
-        task_scope second(connected.worker());
+        task_group first(connected.worker());
+        task_group second(connected.worker());
         first.spawn(pipeline_test::query(stoppable, sql, outcomes[1]));
         second.spawn(pipeline_test::query(executor, "SELECT v FROM t", outcomes[2]));
         stop.request_stop();
@@ -2898,7 +2898,7 @@ TEST(Ruvia, db_mariadb_prepared_statement_runs_again_after_its_rows_failed) {
     with_scripted_mariadb(peer, [&](const db_executor executor) -> task<void> {
         co_await pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[0]);
         co_await pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[1]);
-        task_scope together(executor.worker());
+        task_group together(executor.worker());
         together.spawn(pipeline_test::query(executor, "SELECT (SELECT v FROM t)", outcomes[2]));
         together.spawn(pipeline_test::query(executor, "SELECT v FROM f1", outcomes[3]));
         together.spawn(pipeline_test::query(executor, "SELECT v FROM f2", outcomes[4]));

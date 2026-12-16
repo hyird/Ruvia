@@ -22,7 +22,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/one_shot.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -480,10 +480,10 @@ private:
         const operation_options wait_options{.timeout_ = deadline.timeout(), .stop_token_ = stopping.token()};
         for (;;) {
             if (deadline.expired()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::timed_out, "wait_connections_closed");
+                operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "wait_connections_closed");
             }
             if (wait_options.stop_token_.stop_requested()) {
-                operation_interrupt::throw_cause(operation_interrupt_cause::cancelled, "wait_connections_closed");
+                operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "wait_connections_closed");
             }
             auto* busy = connection_count::first_active(counts);
             if (busy == nullptr) {
@@ -496,7 +496,7 @@ private:
             }
             const auto result = co_await receiver.wait(wait_options);
             if (!result.has_value()) {
-                operation_interrupt::throw_cause(result.status() == wait_status::timed_out ? operation_interrupt_cause::timed_out : operation_interrupt_cause::cancelled, "wait_connections_closed");
+                operation_abort_guard::throw_cause(result.status() == wait_status::timed_out ? operation_abort_cause::timed_out : operation_abort_cause::cancelled, "wait_connections_closed");
             }
         }
     }

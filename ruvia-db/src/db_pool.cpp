@@ -24,7 +24,7 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -503,7 +503,7 @@ task<void> db_pool<driver_type>::connect(operation_options options) {
         co_return;
     }
 
-    task_scope startup_scope(worker_);
+    task_group startup_scope(worker_);
     stop_source startup_cancel;
     const stop_token shared_stop = startup_cancel.token();
     stop_registration user_stop_link;

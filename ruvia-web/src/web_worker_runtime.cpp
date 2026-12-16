@@ -21,7 +21,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/web_worker.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
@@ -153,7 +153,7 @@ struct queued_web_job final {
 
 }  // namespace
 
-web_worker_dispatch::web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_scope& jobs, const stop_token& stop_token_value) :
+web_worker_dispatch::web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_group& jobs, const stop_token& stop_token_value) :
     worker_(runtime.worker()),
     runtime_(runtime),
     client_registries_(capabilities.client_registries()),

@@ -30,7 +30,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
@@ -40,7 +40,7 @@
 #include "ruvia/server_connection.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"
 
@@ -62,54 +62,54 @@ bool throws_invalid(fn_type&& fn) {
 // files, and is never handed PEM text it would silently ignore.
 TEST(Ruvia, client_tls_rejects_in_memory_pem_identity) {
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}});
+        ruvia::app().register_http_client({.alias_ = "tls-pem-identity", .base_url_ = "https://example.com", .tls_ = {.identity_ = ruvia::tls_identity_config{.certificate_chain_file_ = "client.pem", .private_key_file_ = "client.key", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}});
     }));
 }
 
 TEST(Ruvia, app_workers_rejects_invalid_queue_capacity_at_configuration) {
     constexpr auto overflow = (std::numeric_limits<std::size_t>::max)() / 2 + 1;
-    EXPECT_THROW(ruvia::app().workers({.worker_queue_capacity_ = 0}), std::invalid_argument);
-    EXPECT_THROW(ruvia::app().workers({.worker_queue_capacity_ = overflow}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().set_workers({.worker_queue_capacity_ = 0}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().set_workers({.worker_queue_capacity_ = overflow}), std::invalid_argument);
 }
 
 TEST(Ruvia, app_blocking_pool_rejects_overflow_at_configuration) {
     constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
-    EXPECT_THROW(ruvia::app().blocking_pool({.thread_count_ = maximum / 64 + 1}), std::invalid_argument);
-    EXPECT_THROW(ruvia::app().blocking_pool({.thread_count_ = 1, .queue_capacity_ = maximum}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().set_blocking_pool({.thread_count_ = maximum / 64 + 1}), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().set_blocking_pool({.thread_count_ = 1, .queue_capacity_ = maximum}), std::invalid_argument);
 }
 
 TEST(Ruvia, app_document_root_rejects_invalid_static_options_at_configuration) {
-    ruvia::document_root_config config;
+    ruvia::static_root_publisher_config config;
     config.root_ = "public";
     config.static_options_.cache_control_ = " private";
 
     EXPECT_TRUE(throws_invalid([&config] {
-        ruvia::app().document_root(std::move(config));
+        ruvia::app().set_static_root(std::move(config));
     }));
 }
 
 TEST(Ruvia, app_document_root_rejects_embedded_null_before_startup) {
     using namespace std::string_literals;
-    ruvia::document_root_config config;
+    ruvia::static_root_publisher_config config;
     config.root_ = "public\0other"s;
-    EXPECT_THROW(ruvia::app().document_root(std::move(config)), std::invalid_argument);
+    EXPECT_THROW(ruvia::app().set_static_root(std::move(config)), std::invalid_argument);
 }
 
 TEST(Ruvia, app_document_root_rejects_disabled_refresh) {
-    ruvia::document_root_config disabled_refresh;
+    ruvia::static_root_publisher_config disabled_refresh;
     disabled_refresh.root_ = "public";
     disabled_refresh.refresh_interval_ = std::chrono::milliseconds::zero();
     EXPECT_TRUE(throws_invalid([&disabled_refresh] {
-        ruvia::app().document_root(std::move(disabled_refresh));
+        ruvia::app().set_static_root(std::move(disabled_refresh));
     }));
 }
 
 TEST(Ruvia, app_compression_rejects_invalid_thresholds_at_configuration) {
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().server({.compression_ = ruvia::compression_config{.min_bytes_ = 1024, .sync_bytes_ = 512}});
+        ruvia::app().set_server_config({.compression_ = ruvia::compression_config{.min_bytes_ = 1024, .sync_bytes_ = 512}});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().server({.compression_ = ruvia::compression_config{.min_bytes_ = 1024, .sync_bytes_ = 2048, .max_bytes_ = 1024}});
+        ruvia::app().set_server_config({.compression_ = ruvia::compression_config{.min_bytes_ = 1024, .sync_bytes_ = 2048, .max_bytes_ = 1024}});
     }));
 }
 
@@ -118,13 +118,13 @@ TEST(Ruvia, app_compression_rejects_invalid_thresholds_at_configuration) {
 TEST(Ruvia, app_server_rejects_non_positive_header_completion_timeout) {
     using namespace std::chrono_literals;
     EXPECT_FALSE(throws_invalid([] {
-        ruvia::app().server({});
+        ruvia::app().set_server_config({});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().server({.header_completion_timeout_ = 0ms});
+        ruvia::app().set_server_config({.header_completion_timeout_ = 0ms});
     }));
     EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().server({.header_completion_timeout_ = -1ms});
+        ruvia::app().set_server_config({.header_completion_timeout_ = -1ms});
     }));
 }
 
@@ -542,6 +542,7 @@ public:
     RUVIA_GET("/:section/panel/", panel_slash);
     RUVIA_GET("/admin/settings", settings);
     RUVIA_GET("/assets/*", asset);
+    RUVIA_GET("/", only_static);
     RUVIA_GET("/slash/static", static_bare);
     RUVIA_GET("/slash/static/", static_slash);
     RUVIA_GET("/slash/:id", dynamic_bare);
@@ -561,7 +562,7 @@ private:
             body.push_back('/');
             body.append(second);
         }
-        co_return c.body(std::move(body));
+        co_return c.response_body(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> a_wildcard(ruvia::context& c) {
@@ -626,12 +627,20 @@ private:
 
     ruvia::task<ruvia::http_response> slash_links(ruvia::context& c) {
         std::string body;
+        body.append(c.url_for("/"));
+        body.push_back(' ');
         body.append(c.url_for("/slash/static/"));
         body.push_back(' ');
         body.append(c.url_for("/slash/:id/", {"7"}));
         body.push_back(' ');
         body.append(c.url_for("/slash/:id", {"7"}));
-        co_return c.body(std::move(body));
+        try {
+            (void)c.url_for("/", {"extra"});
+            body.append(" bad");
+        } catch (const std::invalid_argument&) {
+            body.append(" rejected");
+        }
+        co_return c.response_body(std::move(body));
     }
 };
 
@@ -681,21 +690,21 @@ public:
 
 private:
     ruvia::task<ruvia::http_response> guarded(ruvia::context& c) {
-        co_return c.body("guarded");
+        co_return c.response_body("guarded");
     }
 
     ruvia::task<ruvia::http_response> user(ruvia::context& c) {
         std::string body;
         body.append("user:");
         body.append(c.request().param("id").value_or("-"));
-        co_return c.body(std::move(body));
+        co_return c.response_body(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> file(ruvia::context& c) {
         std::string body;
         body.append("file:");
         body.append(c.request().param("name").value_or("-"));
-        co_return c.body(std::move(body));
+        co_return c.response_body(std::move(body));
     }
 
     ruvia::task<void> stream(ruvia::context& c) {
@@ -745,7 +754,7 @@ private:
 }
 
 ruvia::task<ruvia::http_response> route_shapes_api_miss(ruvia::context& c) {
-    co_return c.body("api-miss", {.status_ = ruvia::http_status::not_found});
+    co_return c.response_body("api-miss", {.status_ = ruvia::http_status::not_found});
 }
 
 TEST(Ruvia, route_shapes_static_side_wins_over_parameter_pair) {
@@ -839,7 +848,7 @@ TEST(Ruvia, route_shapes_url_for_keeps_the_registered_trailing_slash) {
     app.controllers<route_shapes_controller>();
     const auto links = app.dispatch(ruvia::test_request::get("/slash-links"));
     EXPECT_EQ(links.status(), ruvia::http_status::ok);
-    EXPECT_EQ(links.body(), "/slash/static/ /slash/7/ /slash/7");
+    EXPECT_EQ(links.body(), "/ /slash/static/ /slash/7/ /slash/7 rejected");
     EXPECT_EQ(body_of(app, "/slash/7/"), std::string("dyn-slash:7"));
     EXPECT_EQ(body_of(app, "/slash/7"), std::string("dyn:7"));
 }
@@ -911,22 +920,22 @@ TEST(Ruvia, route_shapes_error_responses_survive_an_unfinished_unmatched_chain) 
 
 TEST(Ruvia, route_shapes_fallback_prefixes_compare_percent_decoded) {
     ruvia::test_app app;
-    app.on_not_found({.prefix_ = "/api", .handler_ = &route_shapes_api_miss});
+    app.on_not_found_at({.prefix_ = "/api", .handler_ = &route_shapes_api_miss});
 
     // An escaped spelling of a registered scope is the same scope.
     bool rejected = false;
     try {
-        app.on_not_found({.prefix_ = "/%61pi/", .handler_ = &route_shapes_api_miss});
+        app.on_not_found_at({.prefix_ = "/%61pi/", .handler_ = &route_shapes_api_miss});
     } catch (const std::invalid_argument& error) {
         rejected = std::string_view(error.what()) == "duplicate fallback prefix";
     }
     EXPECT_TRUE(rejected);
 
-    app.on_not_found({.prefix_ = "/%61pi/private", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.body("private-miss", {.status_ = ruvia::http_status::not_found});
+    app.on_not_found_at({.prefix_ = "/%61pi/private", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.response_body("private-miss", {.status_ = ruvia::http_status::not_found});
     }});
-    app.on_not_found({.prefix_ = "/api%2Fprivate", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.body("encoded-slash-miss", {.status_ = ruvia::http_status::not_found});
+    app.on_not_found_at({.prefix_ = "/api%2Fprivate", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.response_body("encoded-slash-miss", {.status_ = ruvia::http_status::not_found});
     }});
 
     const auto escaped = app.dispatch(ruvia::test_request::get("/%61pi/missing"));
@@ -1065,7 +1074,7 @@ struct runtime final {
     asio::io_context io_;
     ruvia::blocking_pool pool_{{.thread_count_ = 1}};
     ruvia::event_loop_attachment attachment_{ruvia::event_loop_attachment(io_, {.blocking_pool_ = &pool_})};
-    ruvia::event_loop loop_{attachment_.loop()};
+    ruvia::event_loop_ref loop_{attachment_.loop()};
     std::jthread thread_{[this] {
         attachment_.run();
     }};
@@ -1110,13 +1119,13 @@ std::string proxy_v2(bool local, std::uint16_t port) {
 }
 
 ruvia::task<void> start(ruvia::http_server& server, ruvia::listen_config config) {
-    server.listen(std::move(config));
+    server.append_listener(std::move(config));
     co_await server.start();
 }
 
 ruvia::task<void> configure_and_start_proxy_server(ruvia::http_server& server, ruvia::trusted_proxy_config trusted, ruvia::listen_config config) {
-    server.trusted_proxies(std::move(trusted));
-    server.listen(std::move(config));
+    server.set_trusted_proxies(std::move(trusted));
+    server.append_listener(std::move(config));
     co_await server.start();
 }
 
@@ -1339,7 +1348,7 @@ TEST(Ruvia, proxy_source_is_the_router_rate_limit_key) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
     std::unique_ptr<ruvia::http_server> server;
-    const auto setup = [](ruvia::event_loop server_loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t listen_port) -> ruvia::task<void> {
+    const auto setup = [](ruvia::event_loop_ref server_loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t listen_port) -> ruvia::task<void> {
         auto routes = std::make_shared<ruvia::router>(server_loop.worker());
         routes->use<ruvia::rate_limit<1, 60000>>();
         routes->add("GET", "/", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
@@ -1480,37 +1489,37 @@ TEST(Ruvia, cross_host_listener_append_replace_and_clear_share_validation_semant
                 .dispatch_ = dispatch_mode,
             };
         };
-        host.listen(nullptr);
-        host.listen(make_cfg(18081));
+        host.clear_listeners();
+        host.append_listener(make_cfg(18081));
         // Appending the same endpoint immediately throws without losing existing staged listeners.
-        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
-        host.listen(make_cfg(18082));
-        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
-        EXPECT_THROW(host.listen(make_cfg(18082)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18081)), std::invalid_argument);
+        host.append_listener(make_cfg(18082));
+        EXPECT_THROW(host.append_listener(make_cfg(18081)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18082)), std::invalid_argument);
 
         // Empty set_listeners is rejected atomically and preserves prior staged listeners.
         EXPECT_THROW(host.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::invalid_argument);
-        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
-        EXPECT_THROW(host.listen(make_cfg(18082)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18081)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18082)), std::invalid_argument);
 
         // Duplicate inside set_listeners is rejected atomically and preserves prior staged listeners.
         EXPECT_THROW(host.set_listeners({make_cfg(18083), make_cfg(18083)}), std::invalid_argument);
-        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
-        EXPECT_THROW(host.listen(make_cfg(18082)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18081)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18082)), std::invalid_argument);
 
         // set_listeners atomically replaces the staged set with {18083, 18084}.
         host.set_listeners({make_cfg(18083), make_cfg(18084)});
-        EXPECT_THROW(host.listen(make_cfg(18083)), std::invalid_argument);
-        EXPECT_THROW(host.listen(make_cfg(18084)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18083)), std::invalid_argument);
+        EXPECT_THROW(host.append_listener(make_cfg(18084)), std::invalid_argument);
         // Previously staged 18081 is no longer present, so appending it now succeeds.
-        host.listen(make_cfg(18081));
-        EXPECT_THROW(host.listen(make_cfg(18081)), std::invalid_argument);
+        host.append_listener(make_cfg(18081));
+        EXPECT_THROW(host.append_listener(make_cfg(18081)), std::invalid_argument);
 
         // listen(nullptr) clears all unstarted listeners.
-        host.listen(nullptr);
-        host.listen(make_cfg(18081));
-        host.listen(make_cfg(18083));
-        host.listen(nullptr);
+        host.clear_listeners();
+        host.append_listener(make_cfg(18081));
+        host.append_listener(make_cfg(18083));
+        host.clear_listeners();
     };
 
     verify_host_listeners(ruvia::app(), ruvia::listener_dispatch::routes);
@@ -1524,7 +1533,7 @@ TEST(Ruvia, cross_host_listener_append_replace_and_clear_share_validation_semant
     };
     runtime.loop_.submit(check_server()).take_value().take_value();
 
-    const std::array<ruvia::event_loop, 1> group_loops{runtime.loop_};
+    const std::array<ruvia::event_loop_ref, 1> group_loops{runtime.loop_};
     ruvia::http_server_group group(group_loops, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{.request_stream_ = &identify};
     });

@@ -69,7 +69,7 @@ struct http_client_phase_timeouts final {
 // 按线序 await；字段借用只持续到回调完成。回调应响应 stop，不得等待本次
 // exchange 或依赖其释放池容量的操作；异常使该 exchange 失败。HTTP/2/3 只背压
 // 本响应，不阻塞其他流；总截止期不因回调挂起而暂停。重定向的每一跳共用同一回调。
-using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_field_block&, stop_token)>;
+using http_client_informational_callback = move_only_function<task<void>(http_status_code, const http_header_block&, stop_token)>;
 
 // Validates each numeric candidate address (ip_address, port) before it is dialed.
 // Every worker serving the alias calls the same shared target, possibly concurrently.

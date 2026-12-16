@@ -31,7 +31,7 @@
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
@@ -603,7 +603,7 @@ private:
     intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
     // Declared after the lease pool, whose leases it borrows.
     [[no_unique_address]] typename driver_type::state_type state_;
-    task_scope maintenance_scope_;
+    task_group maintenance_scope_;
 };
 
 #ifdef RUVIA_ENABLE_MARIADB

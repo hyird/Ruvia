@@ -13,9 +13,9 @@
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"

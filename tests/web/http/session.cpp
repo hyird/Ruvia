@@ -232,7 +232,7 @@ private:
     }
 
     ruvia::task<ruvia::http_response> write(ruvia::context& c) {
-        const auto body = co_await c.read_body_text();
+        const auto body = co_await c.read_body_text_view();
         ruvia::session(c).set_raw_payload(body);
         co_return c.text("written");
     }

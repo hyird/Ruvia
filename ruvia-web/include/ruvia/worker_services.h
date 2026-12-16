@@ -11,10 +11,10 @@
 #include <variant>
 
 #include "ruvia/blocking_pool.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -35,7 +35,7 @@ enum class blocking_cancellation : std::uint8_t {
 class context;
 class env;
 class http_client;
-class http_client_ref;
+class http_executor;
 class request_io_metrics;
 class request_stream;
 class upgraded_context;
@@ -182,8 +182,8 @@ public:
     [[nodiscard]] const void* borrowed_extension(const void* kind_key, std::string_view alias) const noexcept;
     [[nodiscard]] void* capability_registry(const void* key) const noexcept;
 
-    [[nodiscard]] http_client_ref http_client(operation_scope& operation_scope, const stop_token& stop_token) const;
-    [[nodiscard]] http_client_ref http_client(std::string_view alias, operation_scope& operation_scope, const stop_token& stop_token) const;
+    [[nodiscard]] http_executor http_client(capability_scope& capability_scope, const stop_token& stop_token) const;
+    [[nodiscard]] http_executor http_client(std::string_view alias, capability_scope& capability_scope, const stop_token& stop_token) const;
 
 private:
     friend class const_worker_services;
@@ -252,13 +252,13 @@ public:
 
     [[nodiscard]] const ruvia::env& env() const noexcept;
 
-    [[nodiscard]] http_client_ref http_client() const;
-    [[nodiscard]] http_client_ref http_client(std::string_view alias) const;
+    [[nodiscard]] http_executor http_client() const;
+    [[nodiscard]] http_executor http_client(std::string_view alias) const;
 
     [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
         return clients_;
     }
-    [[nodiscard]] ::ruvia::operation_scope& operation_scope() const noexcept {
+    [[nodiscard]] ::ruvia::capability_scope& capability_scope() const noexcept {
         return *operation_scope_;
     }
     [[nodiscard]] ::ruvia::request_io_metrics* io_metrics() const noexcept {
@@ -275,7 +275,7 @@ private:
     friend class worker_services;
 
     // `io_metrics` is the request's counter block, null for a posted job.
-    constexpr const_worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::operation_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
+    constexpr const_worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::capability_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
         worker_(&worker),
         stop_token_(&stop_token_value),
         worker_stop_token_(&worker_stop_token),
@@ -297,7 +297,7 @@ private:
         return copy;
     }
 
-    [[nodiscard]] constexpr const_worker_services with_operation_scope(::ruvia::operation_scope& scope) const noexcept {
+    [[nodiscard]] constexpr const_worker_services with_operation_scope(::ruvia::capability_scope& scope) const noexcept {
         auto copy = *this;
         copy.operation_scope_ = &scope;
         return copy;
@@ -342,7 +342,7 @@ private:
     const detail::worker_state_registry* worker_states_;
     const detail::worker_state_registry* parent_worker_states_{nullptr};
     worker_client_registry_view clients_;
-    ::ruvia::operation_scope* operation_scope_;
+    ::ruvia::capability_scope* operation_scope_;
     ::ruvia::request_io_metrics* io_metrics_;
     const ruvia::env* env_;
 };
@@ -381,14 +381,14 @@ public:
         return base_.env();
     }
 
-    [[nodiscard]] http_client_ref http_client() const;
-    [[nodiscard]] http_client_ref http_client(std::string_view alias) const;
+    [[nodiscard]] http_executor http_client() const;
+    [[nodiscard]] http_executor http_client(std::string_view alias) const;
 
     [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
         return base_.client_registries();
     }
-    [[nodiscard]] ::ruvia::operation_scope& operation_scope() const noexcept {
-        return base_.operation_scope();
+    [[nodiscard]] ::ruvia::capability_scope& capability_scope() const noexcept {
+        return base_.capability_scope();
     }
     [[nodiscard]] ::ruvia::request_io_metrics* io_metrics() const noexcept {
         return base_.io_metrics();
@@ -413,7 +413,7 @@ private:
     constexpr explicit worker_services(const_worker_services base) noexcept :
         base_(base) {}
 
-    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::operation_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
+    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::capability_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
         base_(worker, stop_token_value, worker_stop_token, worker_states, clients, operation_scope_value, io_metrics, env) {}
 
     // Returns a derived view layering router/scope clients and worker states
@@ -422,7 +422,7 @@ private:
         return worker_services(base_.overlay(clients, states));
     }
 
-    [[nodiscard]] constexpr worker_services with_operation_scope(::ruvia::operation_scope& scope) const noexcept {
+    [[nodiscard]] constexpr worker_services with_operation_scope(::ruvia::capability_scope& scope) const noexcept {
         return worker_services(base_.with_operation_scope(scope));
     }
 
@@ -499,10 +499,10 @@ public:
     const ruvia::env& env() const&& = delete;
 
     // Defined in the library and instantiated there for every host.
-    [[nodiscard]] http_client_ref http_client() const& RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] http_client_ref http_client(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
-    http_client_ref http_client() const&& = delete;
-    http_client_ref http_client(std::string_view) const&& = delete;
+    [[nodiscard]] http_executor http_client() const& RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] http_executor http_client(std::string_view alias) const& RUVIA_LIFETIMEBOUND;
+    http_executor http_client() const&& = delete;
+    http_executor http_client(std::string_view) const&& = delete;
 
     // Exposes the host's worker_services view so capability extensions (such as
     // ruvia::db, ruvia::redis, or downstream worker clients) bind to this

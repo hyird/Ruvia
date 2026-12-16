@@ -59,7 +59,7 @@
 #include "ruvia/proxy_protocol.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_connection.h"
+#include "ruvia/websocket_protocol.h"
 
 // Replacement operators belong only to this isolated test executable.
 // The thread-local arm confines each fault to one public operation.
@@ -603,7 +603,7 @@ TEST(Ruvia, http_field_block_growth_failure_preserves_borrowed_text_and_heap_cha
     }
     const std::string value(512, 'v');
     for (std::size_t failure = 0;; ++failure) {
-        ruvia::http_field_block block;
+        ruvia::http_header_block block;
         block.append("X-Id", "one");
         const auto name = block.front().name();
         const auto charge = block.heap_bytes();
@@ -627,7 +627,7 @@ TEST(Ruvia, http_field_block_growth_failure_preserves_borrowed_text_and_heap_cha
 
 TEST(Ruvia, http_field_block_incremental_append_has_bounded_allocations) {
     for (const bool lowercase : {false, true}) {
-        ruvia::http_field_block block;
+        ruvia::http_header_block block;
         {
             const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
             for (std::size_t i = 0; i < 1024; ++i) {
@@ -1255,12 +1255,12 @@ TEST(Ruvia, multipart_range_slicer_reads_aliased_ranges_without_copying_the_chun
 
 TEST(Ruvia, ws_fragmented_message_reuses_shared_codec_and_reserved_wire_storage) {
     ruvia::websocket_deflate_codecs shared;
-    const ruvia::websocket_connection_options options{.compression_ = {.enabled_ = true}, .shared_deflate_ = &shared};
+    const ruvia::websocket_protocol_options options{.compression_ = {.enabled_ = true}, .shared_deflate_ = &shared};
     const std::string part(2048, 'a');
-    ruvia::websocket_connection warm(options);
+    ruvia::websocket_protocol warm(options);
     ASSERT_EQ(warm.submit_frame(ruvia::websocket_opcode::binary, part), ruvia::websocket_frame_submit_status::accepted);
 
-    ruvia::websocket_connection sender(options);
+    ruvia::websocket_protocol sender(options);
     ASSERT_EQ(sender.submit_frame(ruvia::websocket_opcode::binary, part, {.compress_ = false}), ruvia::websocket_frame_submit_status::accepted);
     ASSERT_EQ(sender.consume_output(sender.output_plan().size()), ruvia::websocket_output_consume_status::drained);
     for (const bool final : {false, true}) {
@@ -1270,7 +1270,7 @@ TEST(Ruvia, ws_fragmented_message_reuses_shared_codec_and_reserved_wire_storage)
         }();
         ASSERT_EQ(status, ruvia::websocket_frame_submit_status::accepted);
     }
-    ruvia::websocket_connection peer({.compression_ = options.compression_, .role_ = ruvia::websocket_connection_role::client, .mask_key_generator_ = [](void*, ruvia::websocket_mask_key& key) noexcept {
+    ruvia::websocket_protocol peer({.compression_ = options.compression_, .role_ = ruvia::websocket_protocol_role::client, .mask_key_generator_ = [](void*, ruvia::websocket_mask_key& key) noexcept {
         key = {};
         return true;
     }});
@@ -2267,6 +2267,7 @@ TEST(Ruvia, http2_shared_codec_memory_reconciles_reallocate_growth_and_budget_fa
             auto& self = *static_cast<tracked_memory*>(ctx);
             if (self.memory_ != nullptr) {
                 self.peak_budget_ = (std::max)(self.peak_budget_, self.memory_->live_bytes());
+                EXPECT_LE(self.memory_->live_bytes(), self.memory_->max_bytes());
             }
             void* ptr = ::operator new(bytes, std::align_val_t{alignment});
             self.storage_live_ += bytes;

@@ -41,22 +41,22 @@ RUVIA_MODEL(scalar_and_rich_model,
     RUVIA_REQUIRED_FIELD(status_code, order_status),
     RUVIA_REQUIRED_FIELD(created_at, ruvia::utc_milliseconds),
     RUVIA_REQUIRED_FIELD(birth_date, ruvia::civil_date),
-    RUVIA_OPTIONAL_FIELD(raw_b64, ruvia::bytes, RUVIA_BYTES_BASE64),
-    RUVIA_OPTIONAL_FIELD(raw_b64url, ruvia::bytes, RUVIA_BYTES_BASE64URL),
-    RUVIA_OPTIONAL_FIELD(raw_hex, ruvia::bytes, RUVIA_BYTES_HEX),
+    RUVIA_OPTIONAL_FIELD(raw_b64, ruvia::model_bytes, RUVIA_BYTES_BASE64),
+    RUVIA_OPTIONAL_FIELD(raw_b64url, ruvia::model_bytes, RUVIA_BYTES_BASE64URL),
+    RUVIA_OPTIONAL_FIELD(raw_hex, ruvia::model_bytes, RUVIA_BYTES_HEX),
     RUVIA_OPTIONAL_FIELD(page_size, std::uint32_t, RUVIA_DEFAULT(20U)));
 
 RUVIA_MODEL(string_rules_model,
-    RUVIA_REQUIRED_FIELD(display_name, ruvia::string,
+    RUVIA_REQUIRED_FIELD(display_name, ruvia::model_string,
         RUVIA_ALIAS("legacy_name", "nick"),
         RUVIA_MIN_CHARS(2, "at least 2 chars"),
         RUVIA_MAX_CHARS(4, "at most 4 chars"),
         RUVIA_MAX_BYTES(12, "at most 12 bytes")),
-    RUVIA_OPTIONAL_FIELD(external_ref, ruvia::string, RUVIA_UUID("must be uuid")),
-    RUVIA_OPTIONAL_FIELD(tags, ruvia::array<ruvia::string>,
+    RUVIA_OPTIONAL_FIELD(external_ref, ruvia::model_string, RUVIA_UUID("must be uuid")),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>,
         RUVIA_NOT_EMPTY("tags required"),
         RUVIA_EACH(RUVIA_MIN_BYTES(2, "tag too short"))),
-    RUVIA_OPTIONAL_FIELD(scores, ruvia::map<std::int32_t>,
+    RUVIA_OPTIONAL_FIELD(scores, ruvia::model_map<std::int32_t>,
         RUVIA_NOT_EMPTY("scores required"),
         RUVIA_EACH(RUVIA_MIN(0, "score must be >= 0"))));
 
@@ -72,11 +72,11 @@ RUVIA_MODEL(range_filter_model,
     RUVIA_REQUIRED_FIELD(max_val, std::int32_t));
 
 RUVIA_MODEL(card_payment,
-    RUVIA_REQUIRED_FIELD(last4, ruvia::string, RUVIA_MIN_BYTES(4, "4 digits"), RUVIA_MAX_BYTES(4, "4 digits")),
+    RUVIA_REQUIRED_FIELD(last4, ruvia::model_string, RUVIA_MIN_BYTES(4, "4 digits"), RUVIA_MAX_BYTES(4, "4 digits")),
     RUVIA_REQUIRED_FIELD(amount, std::int64_t, RUVIA_GT(0, "positive")));
 
 RUVIA_MODEL(bank_payment,
-    RUVIA_REQUIRED_FIELD(iban, ruvia::string, RUVIA_NOT_EMPTY("iban required")));
+    RUVIA_REQUIRED_FIELD(iban, ruvia::model_string, RUVIA_NOT_EMPTY("iban required")));
 
 using payment_method = ruvia::tagged_variant<"kind",
     ruvia::tagged_case<"card", card_payment>,
@@ -86,24 +86,24 @@ RUVIA_MODEL(nested_child,
     RUVIA_REQUIRED_FIELD(age, std::int32_t, RUVIA_MIN(18, "adult only")));
 
 RUVIA_MODEL(nested_parent,
-    RUVIA_REQUIRED_FIELD(children, ruvia::array<nested_child>),
-    RUVIA_OPTIONAL_FIELD(by_key, ruvia::map<nested_child>));
+    RUVIA_REQUIRED_FIELD(children, ruvia::model_array<nested_child>),
+    RUVIA_OPTIONAL_FIELD(by_key, ruvia::model_map<nested_child>));
 
 RUVIA_MODEL(form_array_model,
-    RUVIA_REQUIRED_FIELD(id, ruvia::array<std::int32_t>),
-    RUVIA_OPTIONAL_FIELD(tag, ruvia::array<ruvia::string>));
+    RUVIA_REQUIRED_FIELD(id, ruvia::model_array<std::int32_t>),
+    RUVIA_OPTIONAL_FIELD(tag, ruvia::model_array<ruvia::model_string>));
 
 RUVIA_MODEL(uuid_text_model, RUVIA_REQUIRED_FIELD(value, ruvia::uuid));
 
 RUVIA_MODEL(enabled_flags_model,
-    RUVIA_REQUIRED_FIELD(flags, ruvia::array<bool>,
+    RUVIA_REQUIRED_FIELD(flags, ruvia::model_array<bool>,
         RUVIA_MIN(char{2}, "at least two flags"),
         RUVIA_EACH(RUVIA_CUSTOM([](bool enabled) {
             return enabled;
         }, "flag must be enabled"))));
 
 RUVIA_MODEL(plan_tier_model,
-    RUVIA_REQUIRED_FIELD(tier, ruvia::string, RUVIA_ONE_OF("invalid tier", "free", "pro")));
+    RUVIA_REQUIRED_FIELD(tier, ruvia::model_string, RUVIA_ONE_OF("invalid tier", "free", "pro")));
 
 RUVIA_MODEL(timestamp_model,
     RUVIA_REQUIRED_FIELD(at, ruvia::utc_microseconds));
@@ -111,7 +111,7 @@ RUVIA_MODEL(timestamp_model,
 }  // namespace ruvia::test_model_ns
 
 TEST(RuviaHttpModel, boolean_arrays_preserve_bits_through_access_clone_and_json) {
-    using flags = ruvia::array<bool>;
+    using flags = ruvia::model_array<bool>;
 
     auto parsed = ruvia::parse_json<flags>("[false,true]");
     ASSERT_TRUE(parsed.has_value());
@@ -385,12 +385,12 @@ TEST(RuviaHttpModel, tagged_variant_discriminated_union_and_bugfix_regressions) 
     EXPECT_EQ(unknown_res.error().issues()[1].code(), "unknown_field");
 
     constexpr std::string_view escaped_wire = R"("0123456789abcdef\"xy")";
-    const auto escaped = ruvia::parse_json<ruvia::string>(escaped_wire);
+    const auto escaped = ruvia::parse_json<ruvia::model_string>(escaped_wire);
     ASSERT_TRUE(escaped.has_value());
     EXPECT_EQ(escaped.value().view(), "0123456789abcdef\"xy");
 
-    EXPECT_THROW((void)ruvia::parse_json<ruvia::string>(escaped_wire, {.max_representation_bytes_ = 0}), std::invalid_argument);
-    EXPECT_FALSE(ruvia::parse_json<ruvia::string>(escaped_wire, {.max_representation_bytes_ = 1}).has_value());
+    EXPECT_THROW((void)ruvia::parse_json<ruvia::model_string>(escaped_wire, {.max_representation_bytes_ = 0}), std::invalid_argument);
+    EXPECT_FALSE(ruvia::parse_json<ruvia::model_string>(escaped_wire, {.max_representation_bytes_ = 1}).has_value());
 
     // parse_json owns string fields independently of the source buffer.
     std::string backing = R"({"display_name": "zero"})";
@@ -423,7 +423,7 @@ namespace {
 
 RUVIA_MODEL(large_unsigned_bound_model, RUVIA_REQUIRED_FIELD(token, std::uint64_t, RUVIA_MIN(10, "must be >= 10")));
 
-RUVIA_MODEL(variant_alpha, RUVIA_REQUIRED_FIELD(text, ruvia::string));
+RUVIA_MODEL(variant_alpha, RUVIA_REQUIRED_FIELD(text, ruvia::model_string));
 RUVIA_MODEL(variant_beta, RUVIA_REQUIRED_FIELD(count, std::int64_t));
 
 using test_tagged_union = ruvia::tagged_variant<
@@ -432,9 +432,9 @@ using test_tagged_union = ruvia::tagged_variant<
     ruvia::tagged_case<"beta", variant_beta>>;
 
 RUVIA_MODEL(named_tag_entry,
-    RUVIA_REQUIRED_FIELD_NAME("kind", record_kind, ruvia::string),
+    RUVIA_REQUIRED_FIELD_NAME("kind", record_kind, ruvia::model_string),
     RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT(7)),
-    RUVIA_OPTIONAL_FIELD(title, ruvia::string));
+    RUVIA_OPTIONAL_FIELD(title, ruvia::model_string));
 
 using named_tag_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"note😀", named_tag_entry>>;
 using empty_key_variant = ruvia::tagged_variant<"", ruvia::tagged_case<"alpha", variant_alpha>>;
@@ -442,13 +442,13 @@ using empty_key_variant = ruvia::tagged_variant<"", ruvia::tagged_case<"alpha", 
 std::int32_t initial_rank_reads = 0;
 
 RUVIA_MODEL(ranked_entry,
-    RUVIA_REQUIRED_FIELD(title, ruvia::string),
+    RUVIA_REQUIRED_FIELD(title, ruvia::model_string),
     RUVIA_OPTIONAL_FIELD(rank, std::int32_t, RUVIA_INITIAL(++initial_rank_reads)));
 
 using ranked_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"ranked", ranked_entry>>;
 
 RUVIA_MODEL(ranked_list,
-    RUVIA_REQUIRED_FIELD(items, ruvia::array<ranked_variant>),
+    RUVIA_REQUIRED_FIELD(items, ruvia::model_array<ranked_variant>),
     RUVIA_REQUIRED_FIELD(total, std::int32_t));
 
 }  // namespace
@@ -466,7 +466,7 @@ TEST(Ruvia, model_decimal_scale_overflow_uint64_bounds_tagged_variant_self_move_
     EXPECT_EQ(big_u64.value().get<"token">(), (std::numeric_limits<std::uint64_t>::max)());
 
     variant_alpha initial{};
-    initial.set<"text">(ruvia::string("self-owned-payload-exceeding-sso-buffer"));
+    initial.set<"text">(ruvia::model_string("self-owned-payload-exceeding-sso-buffer"));
     test_tagged_union tagged(std::move(initial));
     auto& current_alpha = tagged.get_if<variant_alpha>()->get<"text">();
     EXPECT_NE(current_alpha.view(), "");
@@ -563,7 +563,7 @@ TEST(RuviaHttpModel, json_document_value_categories_preserve_the_same_token_and_
     EXPECT_EQ(moved.view().data(), transferred_buffer);
     EXPECT_EQ(borrowed.value().view().data(), token.data());
     EXPECT_EQ(moved.get<std::uint64_t>("count").take_value(), (std::numeric_limits<std::uint64_t>::max)());
-    const auto title = moved.get<ruvia::string>("title").take_value();
+    const auto title = moved.get<ruvia::model_string>("title").take_value();
     ASSERT_TRUE(title.has_value());
     EXPECT_EQ(title->view(), "😀");
     EXPECT_EQ(std::move(moved).take_string(), token);
@@ -615,8 +615,8 @@ using short_tags_rule = ruvia::each_rule<ruvia::min_bytes_rule<2, "tag too short
 }
 
 struct signup_form final : ruvia::model_base<signup_form,
-                               ruvia::required_field<"email", ruvia::string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
-                               ruvia::optional_field<"tags", ruvia::array<ruvia::string>, short_tags_rule>,
+                               ruvia::required_field<"email", ruvia::model_string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
+                               ruvia::optional_field<"tags", ruvia::model_array<ruvia::model_string>, short_tags_rule>,
                                ruvia::optional_field<"page", std::uint32_t, ruvia::field_default<default_page_size>>> {};
 
 }  // namespace ruvia::test_model_ns
@@ -653,7 +653,7 @@ TEST(RuviaHttpModel, macro_free_model_and_validator_check_report_the_same_rule_i
 
 TEST(Ruvia, model_map_erase_works_on_parsed_json_strings) {
     constexpr std::string_view wire = R"({"alpha":"one","beta":"two","gamma":"three"})";
-    auto parsed = ruvia::parse_json<ruvia::map<ruvia::string>>(wire);
+    auto parsed = ruvia::parse_json<ruvia::model_map<ruvia::model_string>>(wire);
     ASSERT_TRUE(parsed.has_value());
     auto values = std::move(parsed).value();
     EXPECT_TRUE(values.erase("beta"));
@@ -694,8 +694,8 @@ namespace {
 
 struct nested_tag_node;
 RUVIA_MODEL(nested_tag_branch,
-    RUVIA_REQUIRED_FIELD(label, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(children, ruvia::boxed_array<nested_tag_node>));
+    RUVIA_REQUIRED_FIELD(label, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<nested_tag_node>));
 RUVIA_MODEL(nested_tag_leaf,
     RUVIA_REQUIRED_FIELD(value, std::int64_t));
 
@@ -746,12 +746,12 @@ TEST(RuviaHttpModel, map_large_indexed_operations_uniqueness_equality_and_erase_
     }
     body.push_back('}');
 
-    auto parsed = ruvia::parse_json<ruvia::map<std::int32_t>>(body);
+    auto parsed = ruvia::parse_json<ruvia::model_map<std::int32_t>>(body);
     ASSERT_TRUE(parsed.has_value());
     auto values = std::move(parsed).value();
     EXPECT_EQ(values.size(), std::size_t{150});
 
-    ruvia::map<std::int32_t> reversed;
+    ruvia::model_map<std::int32_t> reversed;
     for (int index = 149; index >= 0; --index) {
         const std::string key = "key_" + std::to_string(index);
         EXPECT_TRUE(values.contains(key));
@@ -763,7 +763,7 @@ TEST(RuviaHttpModel, map_large_indexed_operations_uniqueness_equality_and_erase_
     EXPECT_TRUE(values == reversed);
 
     // Duplicate key detection via hash index.
-    EXPECT_FALSE(ruvia::parse_json<ruvia::map<std::int32_t>>(body.substr(0, body.size() - 1) + R"(,"key_42":999})").has_value());
+    EXPECT_FALSE(ruvia::parse_json<ruvia::model_map<std::int32_t>>(body.substr(0, body.size() - 1) + R"(,"key_42":999})").has_value());
 
     // Erase across >8 -> <=8 -> >8 hash-index transition preserves remaining values and insertion order.
     for (int index = 0; index < 144; ++index) {
@@ -784,8 +784,8 @@ TEST(RuviaHttpModel, map_large_indexed_operations_uniqueness_equality_and_erase_
 namespace {
 
 RUVIA_MODEL(form_security_model,
-    RUVIA_REQUIRED_FIELD(title, ruvia::string),
-    RUVIA_OPTIONAL_FIELD(a, ruvia::array<ruvia::string>));
+    RUVIA_REQUIRED_FIELD(title, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(a, ruvia::model_array<ruvia::model_string>));
 
 }  // namespace
 

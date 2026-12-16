@@ -46,13 +46,13 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
-#include "ruvia/websocket_connection.h"
 #include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_protocol.h"
 #include "ruvia/worker_timer.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
 #include "transport_stream_end.h"
-#include "websocket_session.h"
+#include "websocket_runtime.h"
 
 namespace ruvia::detail {
 
@@ -443,9 +443,9 @@ template <typename head_type>
 
 // Directions without context takeover borrow the worker's codecs, which
 // outlive every connection, so they allocate no codec state here.
-[[nodiscard]] inline websocket_session_options make_server_websocket_session_options(const http_server_options& options, const websocket_route_endpoint& endpoint, websocket_compression negotiated, std::string&& subprotocol, std::string_view initial_bytes, inbound_buffer_account& inbound) {
+[[nodiscard]] inline websocket_runtime_options make_server_websocket_session_options(const http_server_options& options, const websocket_route_endpoint& endpoint, websocket_compression negotiated, std::string&& subprotocol, std::string_view initial_bytes, inbound_buffer_account& inbound) {
     const auto server_limit = options.server_.max_websocket_message_bytes_;
-    return websocket_session_options{
+    return websocket_runtime_options{
         .protocol_ = {
             .message_limit_ = protocol_byte_limit::limited(server_limit),
             .receive_message_limit_ = endpoint.message_limit(server_limit),
@@ -463,7 +463,7 @@ template <typename head_type>
 // Selects the refusal response the server sends after the callback returns.
 [[nodiscard]] inline websocket_rejection reject_request_stream_websocket(context& context_value, websocket_handshake_error failure) {
     const auto error = make_http_protocol_error(failure);
-    auto response = context_value.error(borrow_http_protocol_error_info(error));
+    auto response = context_value.error_response(borrow_http_protocol_error_info(error));
     apply_websocket_handshake_error_headers(failure, response);
     const websocket_rejection rejection{response.status(), error.code()};
     context_access::set_response(context_value, std::move(response));
@@ -605,7 +605,7 @@ void open_server_websocket_session(std::optional<websocket_session_connection<st
         committed.abort();
         throw;
     }
-    websocket_session_access::core(session->session()).bind_scanner(scanner_entry);
+    websocket_runtime_access::core(session->session()).bind_scanner(scanner_entry);
 }
 
 template <typename transport_type, typename commit_upgrade_type, typename commit_websocket_type>

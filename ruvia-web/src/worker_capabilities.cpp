@@ -125,7 +125,7 @@ inline constexpr erased_capability_ops http_client_capability_ops{
     .join_ = &http_client_registry_join,
 };
 
-[[nodiscard]] worker_capability_slot_list build_capability_extensions(const event_loop& loop, worker_capability_definitions definitions, const http_client_worker_services& http_client_services) {
+[[nodiscard]] worker_capability_slot_list build_capability_extensions(const event_loop_ref& loop, worker_capability_definitions definitions, const http_client_worker_services& http_client_services) {
     std::vector<const worker_capability_extension*> ordered;
     ordered.reserve(definitions.extensions_.size());
     for (const auto& def : definitions.extensions_) {
@@ -178,7 +178,7 @@ inline constexpr erased_capability_ops http_client_capability_ops{
 
 }  // namespace
 
-worker_capabilities::worker_capabilities(const event_loop& loop, worker_capability_definitions definitions, worker_capability_options options) :
+worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capability_definitions definitions, worker_capability_options options) :
     worker_(require_worker_capabilities_worker(loop.worker())),
     io_(asio_context(loop)),
     options_(require_worker_capability_options(std::move(options))),
@@ -396,16 +396,16 @@ const ::ruvia::http_client* worker_client_registry_view::try_borrowed_http_clien
     return borrowed_ == nullptr ? nullptr : borrowed_->http_clients(alias);
 }
 
-http_client_ref worker_client_registry_view::http_client(operation_scope& operation_scope, const stop_token& stop_token_value) const {
-    return http_client(default_capability_alias, operation_scope, stop_token_value);
+http_executor worker_client_registry_view::http_client(capability_scope& capability_scope, const stop_token& stop_token_value) const {
+    return http_client(default_capability_alias, capability_scope, stop_token_value);
 }
 
-http_client_ref worker_client_registry_view::http_client(std::string_view alias, operation_scope& operation_scope, const stop_token& stop_token_value) const {
+http_executor worker_client_registry_view::http_client(std::string_view alias, capability_scope& capability_scope, const stop_token& stop_token_value) const {
     if (const auto* const borrowed = try_borrowed_http_client(alias)) {
-        return borrowed->ref().bind_caller_scope(operation_scope, stop_token_value);
+        return borrowed->executor().bind_caller_scope(capability_scope, stop_token_value);
     }
     if (auto* const registry = static_cast<detail::http_client_registry*>(capability_registry(detail::http_client_capability_key()))) {
-        return registry->get(alias, operation_scope, stop_token_value);
+        return registry->get(alias, capability_scope, stop_token_value);
     }
     throw http_client_error(make_error_code(http_client_errc::not_configured), "http client is not configured");
 }
@@ -426,39 +426,39 @@ const ruvia::env& const_worker_services::env() const noexcept {
     return env_ != nullptr ? *env_ : empty;
 }
 
-http_client_ref const_worker_services::http_client() const {
+http_executor const_worker_services::http_client() const {
     return clients_.http_client(*operation_scope_, *stop_token_);
 }
 
-http_client_ref const_worker_services::http_client(std::string_view alias) const {
+http_executor const_worker_services::http_client(std::string_view alias) const {
     return clients_.http_client(alias, *operation_scope_, *stop_token_);
 }
 
-http_client_ref worker_services::http_client() const {
+http_executor worker_services::http_client() const {
     return base_.http_client();
 }
 
-http_client_ref worker_services::http_client(std::string_view alias) const {
+http_executor worker_services::http_client(std::string_view alias) const {
     return base_.http_client(alias);
 }
 
 template <typename host_type>
-http_client_ref worker_services_access<host_type>::http_client() const& {
+http_executor worker_services_access<host_type>::http_client() const& {
     return const_services().http_client();
 }
 
 template <typename host_type>
-http_client_ref worker_services_access<host_type>::http_client(std::string_view alias) const& {
+http_executor worker_services_access<host_type>::http_client(std::string_view alias) const& {
     return const_services().http_client(alias);
 }
 
-template http_client_ref worker_services_access<context>::http_client() const&;
-template http_client_ref worker_services_access<context>::http_client(std::string_view) const&;
-template http_client_ref worker_services_access<upgraded_context>::http_client() const&;
-template http_client_ref worker_services_access<upgraded_context>::http_client(std::string_view) const&;
-template http_client_ref worker_services_access<request_stream>::http_client() const&;
-template http_client_ref worker_services_access<request_stream>::http_client(std::string_view) const&;
-template http_client_ref worker_services_access<web_worker_context>::http_client() const&;
-template http_client_ref worker_services_access<web_worker_context>::http_client(std::string_view) const&;
+template http_executor worker_services_access<context>::http_client() const&;
+template http_executor worker_services_access<context>::http_client(std::string_view) const&;
+template http_executor worker_services_access<upgraded_context>::http_client() const&;
+template http_executor worker_services_access<upgraded_context>::http_client(std::string_view) const&;
+template http_executor worker_services_access<request_stream>::http_client() const&;
+template http_executor worker_services_access<request_stream>::http_client(std::string_view) const&;
+template http_executor worker_services_access<web_worker_context>::http_client() const&;
+template http_executor worker_services_access<web_worker_context>::http_client(std::string_view) const&;
 
 }  // namespace ruvia

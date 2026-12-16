@@ -13,12 +13,12 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 
 namespace client_operation_interruption_test {
@@ -32,7 +32,7 @@ void exercise(const std::string& url, ruvia::http_client_versions versions) {
     auto run = [&]() -> ruvia::task<void> {
         ruvia::http_client owner(attachment.loop(), {.base_url_ = url, .versions_ = versions});
         try {
-            co_await ruvia::test::client_operations::exercise(owner.ref(), worker);
+            co_await ruvia::test::client_operations::exercise(owner.executor(), worker);
         } catch (...) {
             failure = std::current_exception();
         }

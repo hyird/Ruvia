@@ -16,7 +16,6 @@
 #include <utility>
 #include <variant>
 
-#include "ruvia/blocking_pool_options.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -24,12 +23,13 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_runtime.h"
 
 namespace ruvia {
 
-class event_loop;
+class event_loop_ref;
 class event_loop_runner_guard;
+class worker_pool;
+class worker_runtime;
 
 namespace detail {
 
@@ -104,7 +104,7 @@ public:
 
     void abandon() noexcept {
         std::exception_ptr unobserved;
-        one_shot_completion<void> dropped_waiter;
+        one_shot_sender<void> dropped_waiter;
         {
             const std::lock_guard lock(mutex_);
             if (!owner_alive_) {
@@ -119,7 +119,7 @@ public:
         report(std::move(unobserved));
     }
 
-    [[nodiscard]] bool attach_async_waiter(one_shot_completion<void> waiter) noexcept {
+    [[nodiscard]] bool attach_async_waiter(one_shot_sender<void> waiter) noexcept {
         const std::lock_guard lock(mutex_);
         if (complete_ || !owner_alive_) {
             return false;
@@ -143,7 +143,7 @@ public:
     [[nodiscard]] bool publish_completion() noexcept {
         std::exception_ptr unobserved;
         bool owner_alive;
-        one_shot_completion<void> waiter;
+        one_shot_sender<void> waiter;
         {
             const std::lock_guard lock(mutex_);
             if (complete_) {
@@ -158,7 +158,7 @@ public:
         }
         completed_.notify_all();
         if (waiter.valid()) {
-            (void)waiter.complete();
+            (void)waiter.send();
         }
         report(std::move(unobserved));
         return owner_alive;
@@ -203,7 +203,7 @@ private:
     mutable std::mutex mutex_;
     mutable std::condition_variable completed_;
     std::exception_ptr failure_;
-    one_shot_completion<void> async_waiter_;
+    one_shot_sender<void> async_waiter_;
     bool complete_{false};
     bool owner_alive_{true};
     bool report_failure_{true};
@@ -542,7 +542,7 @@ private:
 };
 
 namespace detail {
-// event_loop::submit and the web worker runtime both adopt a completed
+// event_loop_ref::submit and the web worker runtime both adopt a completed
 // launch's state into its public handle.
 struct root_task_access final {
     template <typename t_type>
@@ -570,7 +570,7 @@ public:
     }
 
 private:
-    friend class event_loop;
+    friend class event_loop_ref;
     template <typename>
     friend class detail::root_task_state;
 
@@ -579,7 +579,7 @@ private:
     post_status status_;
 };
 
-// The outcome of event_loop::submit(): accepted owns the started
+// The outcome of event_loop_ref::submit(): accepted owns the started
 // root_task (value()/take_value()); a rejection owns the unconsumed cold task
 // (rejected()/take_rejected()) with its post_status.
 template <typename t_type>
@@ -643,16 +643,16 @@ private:
     explicit event_loop_stop_registration(std::shared_ptr<detail::event_loop_stop_listener> listener_value) noexcept;
 
     std::shared_ptr<detail::event_loop_stop_listener> listener_;
-    friend class event_loop;
+    friend class event_loop_ref;
 };
 
-// A stable handle to one Ruvia runtime. event_loop does not own a thread:
-// event_loop_pool or event_loop_attachment owns and drives the runtime that
+// A stable handle to one Ruvia runtime. event_loop_ref does not own a thread:
+// worker_pool or event_loop_attachment owns and drives the runtime that
 // produced it. For native Asio interop (asio_context, asio_executor,
 // event_loop_attachment), include "asio_bridge.h".
-class event_loop final {
+class event_loop_ref final {
 public:
-    event_loop() noexcept = default;
+    event_loop_ref() noexcept = default;
 
     [[nodiscard]] bool valid() const noexcept;
 
@@ -681,7 +681,7 @@ public:
         if (detail::is_null_callable(fn)) {
             throw std::invalid_argument("event loop cleanup must be callable");
         }
-        const event_loop snapshot = *this;
+        const event_loop_ref snapshot = *this;
         return snapshot.defer_cleanup_task([&fn] {
             return move_only_function<void()>(std::forward<fn_type>(fn));
         });
@@ -734,63 +734,21 @@ public:
     template <typename fn_type>
         requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && std::move_constructible<std::decay_t<fn_type>> && std::invocable<std::decay_t<fn_type>&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&>, task<void>>
     [[nodiscard]] event_loop_stop_registration on_stop(fn_type&& fn) const {
-        const event_loop snapshot = *this;
+        const event_loop_ref snapshot = *this;
         return snapshot.register_stop_callback(move_only_function<task<void>()>(std::forward<fn_type>(fn)));
     }
 
 private:
-    explicit event_loop(std::shared_ptr<detail::event_loop_state> state_value) noexcept;
+    explicit event_loop_ref(std::shared_ptr<detail::event_loop_state> state_value) noexcept;
     [[nodiscard]] event_loop_stop_registration register_stop_callback(move_only_function<task<void>()> callback) const;
     [[nodiscard]] bool defer_cleanup_task(move_only_function<move_only_function<void()>()> prepare) const;
 
     std::shared_ptr<detail::event_loop_state> state_;
     friend struct detail::event_loop_access;
-    friend class event_loop_pool;
+    friend class worker_pool;
     friend class event_loop_attachment;
     friend class event_loop_runner_guard;
     friend class worker_runtime;
-};
-
-struct event_loop_pool_options final {
-    std::size_t loop_count_{0};
-    std::size_t queue_capacity_{1024};
-    worker_io_policy io_policy_{worker_io_policy::single_owner};
-    // Pool shared by every loop for run_blocking() and client host lookups.
-    // Options make this pool own one; a pointer borrows a caller-owned pool
-    // that must outlive this pool; nullptr leaves the loops without one.
-    std::variant<blocking_pool_options, blocking_pool*> blocking_pool_{blocking_pool_options{.thread_count_ = 1}};
-};
-
-class event_loop_pool final {
-public:
-    explicit event_loop_pool(event_loop_pool_options options = {});
-    ~event_loop_pool();
-
-    event_loop_pool(const event_loop_pool&) = delete;
-    event_loop_pool& operator=(const event_loop_pool&) = delete;
-    event_loop_pool(event_loop_pool&&) = delete;
-    event_loop_pool& operator=(event_loop_pool&&) = delete;
-
-    void start();
-    // Closes admission on every loop without waiting; safe from any thread.
-    void request_stop() noexcept;
-    // Stops the pool and waits for every worker to finish its managed cleanup.
-    // If join() happens before start(), it creates short-lived owner threads to
-    // drain accepted work and run stop callbacks. Loop handles become invalid
-    // once joined. A member worker, a shutdown observer, the joining thread's
-    // diagnostics, or a caller whose own thread or reservation would have to
-    // drain gets logic_error before join changes the pool's state.
-    void join();
-
-    [[nodiscard]] std::size_t loop_count() const noexcept;
-    [[nodiscard]] event_loop loop(std::size_t index) const;
-    [[nodiscard]] event_loop next_loop() noexcept;
-    [[nodiscard]] event_loop loop_for(std::uint64_t key) const noexcept;
-    [[nodiscard]] event_loop loop_for(std::string_view key) const noexcept;
-
-private:
-    struct impl_type;
-    std::shared_ptr<impl_type> impl_;
 };
 
 }  // namespace ruvia

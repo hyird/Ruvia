@@ -34,7 +34,7 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/server_connection.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
 #endif
@@ -47,7 +47,7 @@ struct external_loops final {
     ruvia::blocking_pool pool_{{.thread_count_ = 2}};
     ruvia::event_loop_attachment first_attachment_{ruvia::event_loop_attachment(first_, {.blocking_pool_ = &pool_})};
     ruvia::event_loop_attachment second_attachment_{ruvia::event_loop_attachment(second_, {.blocking_pool_ = &pool_})};
-    std::array<ruvia::event_loop, 2> loops_{first_attachment_.loop(), second_attachment_.loop()};
+    std::array<ruvia::event_loop_ref, 2> loops_{first_attachment_.loop(), second_attachment_.loop()};
     std::jthread first_thread_, second_thread_;
 
     explicit external_loops(bool drive = true) {
@@ -194,24 +194,24 @@ TEST(Ruvia, independent_group_trusted_proxy_replacement_is_atomic_and_defaults_t
     ruvia::test::tcp_port_reservation trusted_port(ports), direct_port(ports);
     ruvia::http_server_group trusted(runtime.loops_, &answer_callbacks);
     ruvia::http_server_group direct(runtime.loops_, &answer_callbacks);
-    trusted.listen(plain(trusted_port.endpoint().port()));
-    direct.listen(plain(direct_port.endpoint().port()));
+    trusted.append_listener(plain(trusted_port.endpoint().port()));
+    direct.append_listener(plain(direct_port.endpoint().port()));
     ruvia::trusted_proxy_config previous;
     previous.cidrs_.emplace_back("0.0.0.0/0");
-    trusted.trusted_proxies(std::move(previous));
+    trusted.set_trusted_proxies(std::move(previous));
     ruvia::trusted_proxy_config config;
     config.cidrs_.emplace_back("127.0.0.0/8");
     config.cidrs_.emplace_back("10.0.0.0/8");
     config.trust_x_forwarded_proto_ = true;
-    trusted.trusted_proxies(config);
+    trusted.set_trusted_proxies(config);
     config.cidrs_.emplace_back("127.0.0.1/33");
-    EXPECT_THROW(trusted.trusted_proxies(config), std::invalid_argument);
+    EXPECT_THROW(trusted.set_trusted_proxies(config), std::invalid_argument);
     runtime.loops_[0].submit(trusted.start(runtime.loops_[0].worker())).take_value().take_value();
     runtime.loops_[0].submit(direct.start(runtime.loops_[0].worker())).take_value().take_value();
     const std::string forwarded = "X-Forwarded-For: 203.0.113.7, 198.51.100.9, 10.1.2.3\r\nX-Forwarded-Proto: http, https, http\r\n";
     EXPECT_NE(request(trusted_port.endpoint().port(), "/proxy", forwarded).find("198.51.100.9:proxy:https"), std::string::npos);
     EXPECT_NE(request(direct_port.endpoint().port(), "/proxy", forwarded).find("127.0.0.1:direct:http"), std::string::npos);
-    EXPECT_THROW(trusted.trusted_proxies({}), std::logic_error);
+    EXPECT_THROW(trusted.set_trusted_proxies({}), std::logic_error);
     runtime.loops_[0].submit(trusted.shutdown(runtime.loops_[0].worker())).take_value().take_value();
     runtime.loops_[0].submit(direct.shutdown(runtime.loops_[0].worker())).take_value().take_value();
     EXPECT_TRUE(runtime.loops_[0].worker().accepting());
@@ -223,8 +223,8 @@ TEST(Ruvia, independent_group_stages_configuration_before_external_loops_are_dri
     asio::io_context ports;
     ruvia::test::tcp_port_reservation port(ports);
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(plain(port.endpoint().port()));
-    group.trusted_proxies({});
+    group.append_listener(plain(port.endpoint().port()));
+    group.set_trusted_proxies({});
     runtime.start();
     runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
     EXPECT_NE(request(port.endpoint().port()).find(" 200 "), std::string::npos);
@@ -240,12 +240,12 @@ TEST(Ruvia, independent_single_server_installs_trusted_proxy_configuration_befor
         ruvia::trusted_proxy_config config;
         config.cidrs_.emplace_back("127.0.0.0/8");
         config.trust_x_forwarded_proto_ = true;
-        server.trusted_proxies(config);
+        server.set_trusted_proxies(config);
         config.cidrs_.emplace_back("invalid");
-        EXPECT_THROW(server.trusted_proxies(config), std::invalid_argument);
-        server.listen(plain(port.endpoint().port()));
+        EXPECT_THROW(server.set_trusted_proxies(config), std::invalid_argument);
+        server.append_listener(plain(port.endpoint().port()));
         co_await server.start();
-        EXPECT_THROW(server.trusted_proxies({}), std::logic_error);
+        EXPECT_THROW(server.set_trusted_proxies({}), std::logic_error);
     };
     runtime.loops_[0].submit(start()).take_value().take_value();
     EXPECT_NE(request(port.endpoint().port(), "/proxy", "X-Forwarded-For: 198.51.100.4\r\nX-Forwarded-Proto: https\r\n").find("198.51.100.4:proxy:https"), std::string::npos);
@@ -293,7 +293,7 @@ TEST(Ruvia, independent_group_prepares_all_and_rolls_back_failed_dynamic_additio
     asio::ip::tcp::acceptor busy(ports, {asio::ip::address_v4::loopback(), 0});
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(plain(first.endpoint().port()));
+    group.append_listener(plain(first.endpoint().port()));
     runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
     auto bad = secure(busy.local_endpoint().port(), 0, identity);
     bad.http_ = good.endpoint().port();
@@ -318,8 +318,8 @@ TEST(Ruvia, independent_group_start_failure_preserves_external_unrelated_work) {
     ruvia::test::tcp_port_reservation good(ports);
     asio::ip::tcp::acceptor busy(ports, {asio::ip::address_v4::loopback(), 0});
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(plain(good.endpoint().port()));
-    group.listen(plain(busy.local_endpoint().port()));
+    group.append_listener(plain(good.endpoint().port()));
+    group.append_listener(plain(busy.local_endpoint().port()));
     EXPECT_THROW(runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value(), std::system_error);
     runtime.loops_[0].submit(group.shutdown(runtime.loops_[0].worker())).take_value().take_value();
     const auto alive = []() -> ruvia::task<int> {
@@ -328,7 +328,7 @@ TEST(Ruvia, independent_group_start_failure_preserves_external_unrelated_work) {
     EXPECT_EQ(runtime.loops_[0].submit(alive()).take_value().take_value(), 42);
     EXPECT_EQ(runtime.loops_[1].submit(alive()).take_value().take_value(), 42);
     ruvia::http_server_group replacement(runtime.loops_, &answer_callbacks);
-    replacement.listen(plain(good.endpoint().port()));
+    replacement.append_listener(plain(good.endpoint().port()));
     runtime.loops_[0].submit(replacement.start(runtime.loops_[0].worker())).take_value().take_value();
     EXPECT_NE(request(good.endpoint().port()).find(" 200 "), std::string::npos);
     runtime.loops_[0].submit(replacement.shutdown(runtime.loops_[0].worker())).take_value().take_value();
@@ -402,7 +402,7 @@ TEST(Ruvia, independent_group_construction_racing_member_retirement_preserves_ot
     asio::io_context ports;
     ruvia::test::tcp_port_reservation port(ports);
     ruvia::http_server replacement(caller_loop, {.request_stream_ = &answer});
-    replacement.listen(plain(port.endpoint().port()));
+    replacement.append_listener(plain(port.endpoint().port()));
     caller_loop.submit(replacement.start()).take_value().take_value();
     EXPECT_NE(request(port.endpoint().port()).find(" 200 "), std::string::npos);
     caller_loop.submit(replacement.shutdown()).take_value().take_value();
@@ -417,14 +417,14 @@ TEST(Ruvia, independent_group_rejected_handoff_does_not_release_staged_listener)
     const auto socket = acceptor.release();
     inherited.inherited_sockets_ = ruvia::listener_sockets{.http_ = {socket}};
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(inherited);
+    group.append_listener(inherited);
 
-    EXPECT_THROW(group.listen(inherited), std::invalid_argument);
+    EXPECT_THROW(group.append_listener(inherited), std::invalid_argument);
     EXPECT_THROW(group.set_listeners({inherited}), std::invalid_argument);
     EXPECT_THROW((void)group.add_listener(runtime.loops_[0].worker(), inherited), std::invalid_argument);
     EXPECT_GE(::fcntl(socket, F_GETFD), 0);
 
-    group.listen(nullptr);
+    group.clear_listeners();
     EXPECT_EQ(::fcntl(socket, F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 }
@@ -434,7 +434,7 @@ TEST(Ruvia, independent_group_duplicates_in_worker_order_and_rolls_back_invalid_
     asio::io_context ports;
     ruvia::test::tcp_port_reservation port(ports);
     ruvia::http_server_group original(runtime.loops_, &answer_callbacks);
-    original.listen(plain(port.endpoint().port()));
+    original.append_listener(plain(port.endpoint().port()));
     runtime.loops_[0].submit(original.start(runtime.loops_[0].worker())).take_value().take_value();
     auto inherited = runtime.loops_[0].submit(original.duplicate_listener_sockets(runtime.loops_[0].worker(), {.address_ = "127.0.0.1", .port_ = port.endpoint().port()})).take_value().take_value();
     auto valid = runtime.loops_[0].submit(original.duplicate_listener_sockets(runtime.loops_[0].worker(), {.address_ = "127.0.0.1", .port_ = port.endpoint().port()})).take_value().take_value();
@@ -449,7 +449,7 @@ TEST(Ruvia, independent_group_duplicates_in_worker_order_and_rolls_back_invalid_
     // The malformed config consumes its one socket; close the deliberately
     // omitted duplicate through the public native socket owner as well.
     ruvia::http_server_group rejected(runtime.loops_, &answer_callbacks);
-    rejected.listen(std::move(invalid));
+    rejected.append_listener(std::move(invalid));
     EXPECT_THROW(runtime.loops_[0].submit(rejected.start(runtime.loops_[0].worker())).take_value().take_value(), std::invalid_argument);
     runtime.loops_[0].submit(rejected.shutdown(runtime.loops_[0].worker())).take_value().take_value();
     asio::ip::tcp::acceptor omitted(ports);
@@ -457,7 +457,7 @@ TEST(Ruvia, independent_group_duplicates_in_worker_order_and_rolls_back_invalid_
     omitted.close();
     auto adopted = plain(port.endpoint().port());
     adopted.inherited_sockets_ = std::move(valid);
-    replacement.listen(std::move(adopted));
+    replacement.append_listener(std::move(adopted));
     runtime.loops_[0].submit(replacement.start(runtime.loops_[0].worker())).take_value().take_value();
     EXPECT_NE(request(port.endpoint().port()).find(" 200 "), std::string::npos);
     runtime.loops_[0].submit(replacement.shutdown(runtime.loops_[0].worker())).take_value().take_value();
@@ -473,7 +473,7 @@ TEST(Ruvia, independent_group_retires_one_loop_before_delivering_the_other_worke
     ruvia::test::udp_port_reservation udp(ports);
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
+    group.append_listener(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
     runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
     ruvia::test::http3_test_client client({asio::ip::address_v4::loopback(), udp.endpoint().port()}, identity.ca_file_, "localhost", 5s);
     const auto response = client.request("GET", "/worker");
@@ -518,7 +518,7 @@ TEST(Ruvia, independent_group_shared_http3_endpoint_survives_repeated_migration_
     ruvia::test::udp_port_reservation udp(ports);
     const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
+    group.append_listener(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
     runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
     ruvia::test::http3_test_client client({asio::ip::address_v4::loopback(), udp.endpoint().port()}, identity.ca_file_, "localhost", 5s);
     auto previous = client.start_request("GET", "/worker");
@@ -583,7 +583,7 @@ TEST(Ruvia, independent_group_installs_http3_observers_and_requires_identical_pr
         }
         return callbacks;
     });
-    mismatched.listen(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
+    mismatched.append_listener(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
     EXPECT_THROW(runtime.loops_[0].submit(mismatched.start(runtime.loops_[0].worker())).take_value().take_value(), std::invalid_argument);
     runtime.loops_[0].submit(mismatched.shutdown(runtime.loops_[0].worker())).take_value().take_value();
 
@@ -599,7 +599,7 @@ TEST(Ruvia, independent_group_installs_http3_observers_and_requires_identical_pr
         };
         return callbacks;
     });
-    group.listen(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
+    group.append_listener(secure(tcp.endpoint().port(), udp.endpoint().port(), identity));
     runtime.loops_[0].submit(group.start(runtime.loops_[0].worker())).take_value().take_value();
     {
         ruvia::test::http3_test_client client({asio::ip::address_v4::loopback(), udp.endpoint().port()}, identity.ca_file_, "localhost", 5s);
@@ -650,7 +650,7 @@ TEST(Ruvia, independent_group_mixed_listener_preserves_transport_during_rotation
 #if !defined(_WIN32)
     config.inherited_sockets_ = std::move(inherited);
 #endif
-    successor.listen(std::move(config));
+    successor.append_listener(std::move(config));
     runtime.loops_[0].submit(successor.start(runtime.loops_[0].worker())).take_value().take_value();
     EXPECT_NE(request(port, "/proxy").find("127.0.0.1:direct:http"), std::string::npos);
     EXPECT_NE(tls_request(port, second).find("127.0.0.1:direct:https"), std::string::npos);
@@ -860,7 +860,7 @@ TEST(Ruvia, independent_group_discarded_cold_addition_closes_all_inherited_liste
     asio::io_context ports;
     ruvia::test::tcp_port_reservation port(ports);
     ruvia::http_server_group original(runtime.loops_, &answer_callbacks);
-    original.listen(plain(port.endpoint().port()));
+    original.append_listener(plain(port.endpoint().port()));
     runtime.loops_[0].submit(original.start(runtime.loops_[0].worker())).take_value().take_value();
     auto sockets = runtime.loops_[0].submit(original.duplicate_listener_sockets(runtime.loops_[0].worker(), {.address_ = "127.0.0.1", .port_ = port.endpoint().port()})).take_value().take_value();
     ASSERT_EQ(sockets.http_.size(), 2U);
@@ -1031,7 +1031,7 @@ TEST(Ruvia, independent_group_prepared_batch_second_bind_failure_rolls_back_with
     asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
     const auto blocked = blocker.local_endpoint();
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(plain(original.endpoint().port()));
+    group.append_listener(plain(original.endpoint().port()));
     const auto caller = runtime.loops_[0].worker();
     runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
     const std::array configs{plain(first.endpoint().port()), plain(blocked.port())};
@@ -1064,8 +1064,8 @@ TEST(Ruvia, independent_group_force_remove_uses_listener_identity_not_reused_end
             }
         }};
     });
-    group.listen(config(first.endpoint().port()));
-    group.listen(config(second.endpoint().port()));
+    group.append_listener(config(first.endpoint().port()));
+    group.append_listener(config(second.endpoint().port()));
     const auto caller = runtime.loops_[0].worker();
     runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
     const auto echo_byte = [](asio::ip::tcp::socket& socket) {
@@ -1115,7 +1115,7 @@ TEST(Ruvia, independent_group_ipv6_only_controls_tcp_and_quic_socket_families) {
         config.address_ = "::";
         config.ipv6_only_ = only;
         ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-        group.listen(config);
+        group.append_listener(config);
         const auto caller = runtime.loops_[0].worker();
         runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
         asio::ssl::context tls(asio::ssl::context::tls_client);
@@ -1161,8 +1161,8 @@ TEST(Ruvia, independent_group_force_remove_closes_tls_and_quic_but_keeps_other_l
     ruvia::test::udp_port_reservation udp(io);
     const ruvia::test::tls_identity identity("forced-listener", "DNS:localhost");
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(secure(secure_port.endpoint().port(), udp.endpoint().port(), identity));
-    group.listen(plain(other.endpoint().port()));
+    group.append_listener(secure(secure_port.endpoint().port(), udp.endpoint().port(), identity));
+    group.append_listener(plain(other.endpoint().port()));
     const auto caller = runtime.loops_[0].worker();
     runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
     asio::ssl::context tls(asio::ssl::context::tls_client);
@@ -1197,7 +1197,7 @@ TEST(Ruvia, independent_group_force_remove_from_its_own_handler_does_not_join_it
         }};
     });
     owner = &group;
-    group.listen(plain(port.endpoint().port()));
+    group.append_listener(plain(port.endpoint().port()));
     const auto caller = runtime.loops_[0].worker();
     runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
     asio::ip::tcp::socket peer(io);
@@ -1214,8 +1214,8 @@ TEST(Ruvia, independent_group_force_remove_closes_http2_connection_not_only_stre
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io), other(io);
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    group.listen(plain(port.endpoint().port()));
-    group.listen(plain(other.endpoint().port()));
+    group.append_listener(plain(port.endpoint().port()));
+    group.append_listener(plain(other.endpoint().port()));
     const auto caller = runtime.loops_[0].worker();
     runtime.loops_[0].submit(group.start(caller)).take_value().take_value();
     asio::ip::tcp::socket peer(io);
@@ -1303,28 +1303,28 @@ TEST(Ruvia, independent_group_listener_append_atomic_replace_clear_and_trusted_p
     ruvia::test::tcp_port_reservation first(io), second(io), third(io), cleared(io);
 
     ruvia::http_server_group group(runtime.loops_, &answer_callbacks);
-    // .listen(cfg) appends; duplicate endpoint immediately throws std::invalid_argument.
-    group.listen(plain(first.endpoint().port())).listen(plain(second.endpoint().port()));
-    EXPECT_THROW(group.listen(plain(first.endpoint().port())), std::invalid_argument);
-    EXPECT_THROW(group.listen(plain(second.endpoint().port())), std::invalid_argument);
+    // .append_listener(cfg) appends; duplicate endpoint immediately throws std::invalid_argument.
+    group.append_listener(plain(first.endpoint().port())).append_listener(plain(second.endpoint().port()));
+    EXPECT_THROW(group.append_listener(plain(first.endpoint().port())), std::invalid_argument);
+    EXPECT_THROW(group.append_listener(plain(second.endpoint().port())), std::invalid_argument);
 
     // .set_listeners({}) throws std::invalid_argument and keeps staged listeners intact.
     EXPECT_THROW(group.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::invalid_argument);
-    EXPECT_THROW(group.listen(plain(first.endpoint().port())), std::invalid_argument);
+    EXPECT_THROW(group.append_listener(plain(first.endpoint().port())), std::invalid_argument);
 
     // .set_listeners({cfg3}) atomically replaces staged {cfg1, cfg2}.
     group.set_listeners({plain(third.endpoint().port())});
-    EXPECT_THROW(group.listen(plain(third.endpoint().port())), std::invalid_argument);
+    EXPECT_THROW(group.append_listener(plain(third.endpoint().port())), std::invalid_argument);
 
-    // .trusted_proxies(nullptr) clears previously configured trusted proxies across all workers.
+    // .clear_trusted_proxies() clears previously configured trusted proxies across all workers.
     ruvia::trusted_proxy_config trusted;
     trusted.cidrs_.emplace_back("127.0.0.0/8");
     trusted.trust_x_forwarded_proto_ = true;
-    group.trusted_proxies(std::move(trusted)).trusted_proxies(nullptr);
+    group.set_trusted_proxies(std::move(trusted)).clear_trusted_proxies();
 
-    // .listen(nullptr) clears unstarted staged listeners.
+    // .clear_listeners() clears unstarted staged listeners.
     ruvia::http_server_group empty_group(runtime.loops_, &answer_callbacks);
-    empty_group.listen(plain(cleared.endpoint().port())).listen(nullptr);
+    empty_group.append_listener(plain(cleared.endpoint().port())).clear_listeners();
 
     const auto caller = runtime.loops_[0].worker();
     runtime.loops_[0].submit(group.start(caller)).take_value().take_value();

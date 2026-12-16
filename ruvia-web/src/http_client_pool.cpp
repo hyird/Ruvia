@@ -54,7 +54,8 @@
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/operation_interrupt.h"
+#include "ruvia/lane_lease.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/server_observation.h"
@@ -1726,7 +1727,7 @@ http_client_pool::alternative_service* http_client_pool::find_alternative_servic
 }
 
 task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input(http_client_response_state& state, operation_options operation) {
-    auto lane = acquire_operation_lane(state.body_operation_active_, "HTTP/3 tunnel input is already active");
+    auto lane = acquire_lane(state.body_operation_active_, "HTTP/3 tunnel input is already active");
     const http_client_operation_interruption interruption(state, http_client_operation_lane::read, operation);
     for (;;) {
         state.release_consumed_body_prefix();
@@ -1767,7 +1768,7 @@ task<bool> http_client_pool::send_http3_datagram(http_client_response_state& sta
     if (connection_value == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
     }
-    auto lane = acquire_operation_lane(tunnel->output_.operation_active_, "HTTP/3 tunnel output is already active");
+    auto lane = acquire_lane(tunnel->output_.operation_active_, "HTTP/3 tunnel output is already active");
     const http_client_operation_interruption interruption(state, http_client_operation_lane::output, operation);
     try {
         const bool sent = co_await connection_value->send_datagram(state, std::as_bytes(std::span(payload.data(), payload.size())));

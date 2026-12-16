@@ -22,7 +22,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
 #include "ruvia/env.h"
-#include "ruvia/event_loop.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -31,6 +30,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "worker_capabilities.h"
@@ -48,7 +48,7 @@ struct test_app::impl_type final {
 
     struct owned_runtime final {
         blocking_pool blocking_pool_{{.thread_count_ = 1}};
-        event_loop_pool event_loop_pool_{{.loop_count_ = 1, .blocking_pool_ = &blocking_pool_}};
+        worker_pool event_loop_pool_{{.loop_count_ = 1, .blocking_pool_ = &blocking_pool_}};
     };
 
     // The table borrows both the plan and controller instances. Retire them
@@ -71,9 +71,9 @@ struct test_app::impl_type final {
     detail::worker_codecs codecs_;
     // The defaults a server starts from: no listener-specific policy applies.
     detail::http_server_options options_{};
-    // Private runtime when constructed without an external event_loop.
+    // Private runtime when constructed without an external event_loop_ref.
     std::optional<owned_runtime> owned_runtime_;
-    event_loop event_loop_;
+    event_loop_ref event_loop_;
     worker_ref worker_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
@@ -84,7 +84,7 @@ struct test_app::impl_type final {
     lifecycle_type lifecycle_{lifecycle_type::configuring};
     std::exception_ptr startup_failure_{};
 
-    static event_loop require_valid_loop(event_loop loop) {
+    static event_loop_ref require_valid_loop(event_loop_ref loop) {
         if (!loop.valid()) {
             throw std::invalid_argument("test_app requires a valid event loop");
         }
@@ -98,7 +98,7 @@ struct test_app::impl_type final {
         options_.codecs_ = &codecs_;
     }
 
-    explicit impl_type(event_loop loop) :
+    explicit impl_type(event_loop_ref loop) :
         owned_runtime_(std::nullopt),
         event_loop_(require_valid_loop(std::move(loop))),
         worker_(event_loop_.worker()) {
@@ -309,38 +309,38 @@ struct test_app::impl_type final {
 test_app::test_app() :
     impl_(std::make_unique<impl_type>()) {}
 
-test_app::test_app(event_loop loop) :
+test_app::test_app(event_loop_ref loop) :
     impl_(std::make_unique<impl_type>(std::move(loop))) {}
 
-test_app::test_app(event_loop_pool& pool) :
+test_app::test_app(worker_pool& pool) :
     test_app([&pool] {
         if (pool.loop_count() == 0) {
-            throw std::invalid_argument("test_app requires an event_loop_pool with at least one loop");
+            throw std::invalid_argument("test_app requires an worker_pool with at least one loop");
         }
         return pool.next_loop();
     }()) {}
 
 test_app::~test_app() = default;
 
-test_app& test_app::server(server_config config) & {
+test_app& test_app::set_server_config(server_config config) & {
     impl_->require_configurable();
     impl_->options_.set_server(config);
     return *this;
 }
 
-test_app& test_app::trusted_proxies(trusted_proxy_config config) & {
+test_app& test_app::set_trusted_proxies(trusted_proxy_config config) & {
     impl_->require_configurable();
     impl_->options_.set_trusted_proxies(config);
     return *this;
 }
 
-test_app& test_app::trusted_proxies(std::nullptr_t) & {
+test_app& test_app::clear_trusted_proxies() & {
     impl_->require_configurable();
     impl_->options_.clear_trusted_proxies();
     return *this;
 }
 
-event_loop test_app::loop() const& noexcept {
+event_loop_ref test_app::loop() const& noexcept {
     return impl_->event_loop_;
 }
 
@@ -348,7 +348,7 @@ const worker_ref& test_app::worker() const& noexcept {
     return impl_->worker_;
 }
 
-test_app& test_app::http_client(http_client_config config) & {
+test_app& test_app::register_http_client(http_client_config config) & {
     impl_->require_configurable("cannot configure HTTP client after test_app first dispatch()");
     validate_capability_alias(config.alias_.view(), "HTTP client alias must not be empty");
     detail::http_client_definition_type replacement{std::string(config.alias_.view()), detail::http_client_config_storage(config)};
@@ -357,7 +357,7 @@ test_app& test_app::http_client(http_client_config config) & {
     return *this;
 }
 
-test_app& test_app::http_client(std::nullptr_t) & {
+test_app& test_app::clear_http_clients() & {
     impl_->require_configurable("cannot configure HTTP client after test_app first dispatch()");
     impl_->http_clients_.clear();
     return *this;

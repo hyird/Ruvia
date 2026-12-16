@@ -67,9 +67,9 @@ int main() {
             listener_value.https_ = 8445;
             listener_value.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
         }
-        app.workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .listen(std::move(listener_value))
-            .callbacks({.connection_failure_ = [](const ruvia::connection_failure_record& record) noexcept {
+        app.set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .append_listener(std::move(listener_value))
+            .set_callbacks({.connection_failure_ = [](const ruvia::connection_failure_record& record) noexcept {
             try {
                 std::cerr << "tunnel connection failed: " << ruvia::exception_text(record.exception()) << '\n';
             } catch (...) {

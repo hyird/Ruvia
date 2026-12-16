@@ -144,7 +144,7 @@ bool brotli_encoder_stream::encode(std::string_view input, std::string& output, 
             if (BrotliEncoderIsFinished(state_.get()) == BROTLI_TRUE) {
                 return true;
             }
-        } else if (available_input == 0 && BrotliEncoderHasMoreOutput(state_.get()) != BROTLI_TRUE) {
+        } else if (available_input == 0 && BrotliEncoderHasMoreOutput(state_.get()) != BROTLI_TRUE && (operation != BROTLI_OPERATION_FLUSH || produced == 0)) {
             return true;
         }
         if (produced == 0 && available_input == before_input) {

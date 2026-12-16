@@ -15,7 +15,7 @@
 
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/event_loop.h"
+#include "ruvia/event_loop_ref.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"

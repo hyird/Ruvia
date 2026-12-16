@@ -27,7 +27,7 @@
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_scope.h"
+#include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
 #ifdef RUVIA_ENABLE_DATABASE
 #include "ruvia/db_executor.h"
@@ -145,9 +145,9 @@ void install_hooks() {
     static std::once_flag once;
     std::call_once(once, [] {
         ruvia::app()
-            .on_start([] {
+            .add_start_hook([] {
             state().started_.release();
-        }).on_stop([] {
+        }).add_stop_hook([] {
             state().stop_hooks_.fetch_add(1);
         });
     });
@@ -208,7 +208,7 @@ TEST(Ruvia, app_multi_worker_restarts_after_idle_connections_and_pending_accepts
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
-        app.workers({.worker_count_ = 2}).server({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64});
+        app.set_workers({.worker_count_ = 2}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64});
         app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
         app_run run(app);
         EXPECT_TRUE(state().started_.try_acquire_for(3s));
@@ -265,7 +265,7 @@ TEST(Ruvia, app_unsigned_max_timeouts_preserve_response_delivery) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     const auto huge = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()};
-    app.workers({.worker_count_ = 1}).server({.idle_timeout_ = huge, .connection_scan_interval_ = huge, .request_header_timeout_ = huge, .request_body_timeout_ = huge, .header_completion_timeout_ = huge, .body_completion_timeout_ = huge, .write_timeout_ = huge});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.idle_timeout_ = huge, .connection_scan_interval_ = huge, .request_header_timeout_ = huge, .request_body_timeout_ = huge, .header_completion_timeout_ = huge, .body_completion_timeout_ = huge, .write_timeout_ = huge});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     app_run run(app);
     ASSERT_TRUE(state().started_.try_acquire_for(3s));
@@ -296,7 +296,7 @@ TEST(Ruvia, app_stop_closes_every_connection_at_once) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     const auto stop_hooks = state_value.stop_hooks_.load();
 
@@ -354,7 +354,7 @@ TEST(Ruvia, app_stop_closes_an_upgrade_still_in_its_route_chain) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
@@ -387,7 +387,7 @@ TEST(Ruvia, app_stop_closes_websockets_without_close_handshake) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
@@ -423,7 +423,7 @@ TEST(Ruvia, app_stop_closes_tunnels_at_once) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
@@ -469,7 +469,7 @@ TEST(Ruvia, app_connection_cap_evicts_the_oldest_idle_connection) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 2});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 2});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
@@ -531,7 +531,7 @@ TEST(Ruvia, app_connection_timeouts_honor_coarse_scan_clock) {
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
     constexpr auto header_timeout = 200ms;
-    app.workers({.worker_count_ = 1}).server({.connection_scan_interval_ = 300ms, .request_header_timeout_ = header_timeout});
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 300ms, .request_header_timeout_ = header_timeout});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
 
     app_run run(app);
@@ -579,7 +579,7 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     asio::ip::tcp::acceptor silent_redis(io, {asio::ip::address_v4::loopback(), 0});
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
-    app.workers({.worker_count_ = 1});
+    app.set_workers({.worker_count_ = 1});
     app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
     app.install(ruvia::use_redis({.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}));
 #ifdef RUVIA_ENABLE_DATABASE
@@ -616,9 +616,9 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     EXPECT_TRUE(run->failure() == nullptr);
     run.reset();
 #ifdef RUVIA_ENABLE_DATABASE
-    app.install(ruvia::use_db(nullptr));
+    app.install(ruvia::clear_db());
 #endif
-    app.install(ruvia::use_redis(nullptr));
+    app.install(ruvia::clear_redis());
 }
 #endif
 

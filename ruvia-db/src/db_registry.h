@@ -14,8 +14,8 @@
 #include "db_config_storage.h"
 #include "db_pool.h"
 #include "db_query_cache.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/operation_scope.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
@@ -34,7 +34,7 @@ class redis_registry;
 struct db_executor_access final {
     [[nodiscard]] static db_executor make_scoped(
         db_pool_ref_type client,
-        ::ruvia::operation_scope& operation_scope,
+        ::ruvia::capability_scope& capability_scope,
         request_io_metrics* io_metrics,
         db_query_cache_state* cache,
         db_statement_policy statement_policy,
@@ -42,7 +42,7 @@ struct db_executor_access final {
 
     [[nodiscard]] static db_executor make_scoped(
         const db_client& client,
-        ::ruvia::operation_scope& operation_scope,
+        ::ruvia::capability_scope& capability_scope,
         request_io_metrics* io_metrics,
         const stop_token& request_stop);
 };
@@ -66,7 +66,7 @@ public:
     [[nodiscard]] task<void> join_after_operations() &;
     [[nodiscard]] bool empty() const noexcept;
     // `io_metrics` is the request's counter block, or null outside a request.
-    [[nodiscard]] db_executor get(operation_scope& operation_scope, request_io_metrics* io_metrics, const stop_token& request_stop = {}, std::optional<std::string_view> alias = {}) const;
+    [[nodiscard]] db_executor get(capability_scope& capability_scope, request_io_metrics* io_metrics, const stop_token& request_stop = {}, std::optional<std::string_view> alias = {}) const;
 
     template <typename driver_type>
     using pool_owner_ptr_type = std::unique_ptr<db_pool<driver_type>>;
@@ -107,7 +107,7 @@ private:
     std::vector<entry_type> entries_;
     named_capability_index alias_index_;
 #ifdef RUVIA_ENABLE_REDIS
-    mutable operation_scope cache_scope_;
+    mutable capability_scope cache_scope_;
 #endif
 };
 
