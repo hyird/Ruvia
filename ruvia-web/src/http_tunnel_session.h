@@ -146,6 +146,11 @@ public:
         });
         bytes.commit(result.value());
         if (is_stream_read_end(result.code())) {
+            if constexpr (requires { stream_.next_layer(); }) {
+                if (result.code() == asio::ssl::error::stream_truncated) {
+                    peer_truncated_ = true;
+                }
+            }
             co_return false;
         }
         if (result.code()) {
@@ -160,10 +165,10 @@ public:
     // `completed_bytes` receives the plaintext prefix accepted by the stream,
     // including progress reported with the terminal error.
     [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes_value, http_stream_end end, std::size_t* completed_bytes = nullptr) {
-        return write_to(stream_, tls_output_, write_scanner_entry_, bytes_value, end, completed_bytes);
+        return write_to(stream_, tls_output_, write_scanner_entry_, bytes_value, end, completed_bytes, peer_truncated_);
     }
 
-    [[nodiscard]] static task<std::error_code> write_to(stream_type& stream, tls_tunnel_output* tls_output, connection_scanner::entry* write_scanner_entry, std::string_view bytes_value, http_stream_end end, std::size_t* completed_bytes) {
+    [[nodiscard]] static task<std::error_code> write_to(stream_type& stream, tls_tunnel_output* tls_output, connection_scanner::entry* write_scanner_entry, std::string_view bytes_value, http_stream_end end, std::size_t* completed_bytes, bool omit_tls_close_notify = false) {
         if (completed_bytes != nullptr) {
             *completed_bytes = 0;
         }
@@ -217,6 +222,13 @@ public:
         }
         if (end == http_stream_end::end_stream) {
             if constexpr (requires { stream.next_layer(); }) {
+                if (omit_tls_close_notify) {
+                    // RFC 8446 §6.1 / RFC 9846 §6.1: the peer truncated TLS
+                    // without close_notify, so close TCP without emitting a
+                    // clean close_notify alert in reply.
+                    tls_output->abort();
+                    co_return std::error_code{};
+                }
                 co_return co_await tls_output->finish();
             } else {
                 std::error_code error;
@@ -240,6 +252,7 @@ private:
     stream_type& stream_;
     tls_tunnel_output* tls_output_;
     connection_scanner::entry* write_scanner_entry_;
+    bool peer_truncated_{false};
 };
 
 // Non-template HTTP tunnel session state machine compiled once in

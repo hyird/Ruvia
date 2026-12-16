@@ -681,26 +681,17 @@ void http_client_connection::release_response_data(http_client_response_state& s
 }
 
 void http_client_connection::publish_http2_head(http2_client_stream& stream, http_stream_response_head_event& event) {
-    auto& state_value = *stream.state_;
-    const auto request_content_signal = event.request_content_signal();
-    const bool stream_ended = event.stream_ended();
-    const auto received_status = event.head().received_status();
-    const auto protocol_version = event.head().protocol_version();
-    retain_http_client_binary_response_head(state_value, std::move(event).take_head());
-    if (auto* websocket = stream.websocket_) {
-        accept_extended_connect_websocket_response(*websocket, received_status.status(), state_value.headers_, stream_ended, "invalid HTTP/2 WebSocket handshake response");
-    }
-    publish_http_client_final_head(
-        state_value,
-        pool_.policy(),
+    publish_multiplexed_client_final_head(
+        *stream.state_,
+        event,
         {
-            .status_ = received_status,
-            .protocol_version_ = protocol_version,
-            .request_content_signal_ = request_content_signal,
+            .policy_ = pool_.policy(),
+            .deadlines_ = stream.deadlines_,
+            .websocket_ = stream.websocket_,
             .origin_target_ = stream.addresses_origin_ ? std::optional(stream.request_target_) : std::nullopt,
-            .opens_tunnel_ = state_value.tunnel() != nullptr && received_status.status().is_successful(),
+            .protocol_version_ = event.head().protocol_version(),
+            .websocket_error_message_ = "invalid HTTP/2 WebSocket handshake response",
         });
-    stream.deadlines_.on_final_head(state_value.accepted_tunnel() != nullptr, state_value.read_inactivity_suppressed());
     stream.signal_.notify();
     schedule_http2_stream_timer(stream);
 }
@@ -713,20 +704,24 @@ void http_client_connection::consume_http2_data(http_stream_data_event& event) {
         return;
     }
     try {
-        switch (receive_multiplexed_client_data(*stream->state_, stream->deadlines_, event, std::move(credit), pool_.config().max_response_bytes_)) {
-            case http_client_data_receive_status::too_large:
-                stream->error_ = make_error_code(http_client_errc::response_too_large);
-                stream->state_->request_informational_stop();
-                http2_.submit_reset(stream_id);
-                wake_http2_stream(*stream);
-                break;
-            case http_client_data_receive_status::progress:
-                restart_http2_stream_read(*stream);
-                break;
-            case http_client_data_receive_status::waiting_for_credit:
-                schedule_http2_stream_timer(*stream);
-                break;
-        }
+        dispatch_multiplexed_client_data(
+            *stream->state_,
+            stream->deadlines_,
+            event,
+            std::move(credit),
+            pool_.config().max_response_bytes_,
+            [this, stream] {
+            restart_http2_stream_read(*stream);
+        },
+            [this, stream] {
+            schedule_http2_stream_timer(*stream);
+        },
+            [this, stream, stream_id]() noexcept {
+            stream->error_ = make_error_code(http_client_errc::response_too_large);
+            stream->state_->request_informational_stop();
+            http2_.submit_reset(stream_id);
+            wake_http2_stream(*stream);
+        });
     } catch (...) {
         fail_http2_stream(*stream, std::current_exception(), true);
     }
@@ -795,24 +790,25 @@ void http_client_connection::on_http2_event(http2_event& event) {
                     .settle_ = +[](void* owner, http_stream_id stream_id, http_client_response_state& response, std::exception_ptr& failure) noexcept {
                 auto& self = *static_cast<http_client_connection*>(owner);
                 auto* current = self.http2_active_streams_.find(stream_id);
-                if (current == nullptr || current->state_ != &response) {
-                    failure = {};
-                    return;
+                if (current != nullptr && current->state_ != &response) {
+                    current = nullptr;
                 }
-                if (current->failed()) {
-                    failure = {};
-                } else if (!failure && !current->retry_ && !response.data_credit_) {
-                    try {
-                        self.restart_http2_stream_read(*current);
-                    } catch (...) {
-                        failure = std::current_exception();
-                    }
-                }
-                if (failure) {
-                    current->failure_ = failure;
-                    self.http2_.submit_reset(current->stream_id_);
-                }
-                self.wake_http2_stream(*current);
+                settle_multiplexed_client_informational_stream(
+                    current,
+                    response,
+                    current != nullptr && current->failed(),
+                    current != nullptr && current->retry_,
+                    failure,
+                    [&self](http2_client_stream& item) {
+                    self.restart_http2_stream_read(item);
+                },
+                    [&self](http2_client_stream& item, const std::exception_ptr& err) noexcept {
+                    item.failure_ = err;
+                    self.http2_.submit_reset(item.stream_id_);
+                },
+                    [&self](http2_client_stream& item) noexcept {
+                    self.wake_http2_stream(item);
+                });
             },
                 });
             if (!stream->failed()) {
@@ -866,12 +862,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                 stream->signal_.notify();
             } else if (stream->websocket_ && state_value.tunnel_receive_ended() && closed->source() == http_stream_close_source::peer && close_error == http2_error_code::no_error) {
                 stream->complete_ = true;
-                state_value.complete_ = true;
-                auto& output = state_value.tunnel()->output_;
-                output.ended_ = true;
-                output.notify_chunk();
-                output.space_.notify();
-                state_value.body_signal_.notify();
+                complete_client_websocket_tunnel(state_value);
                 stream->signal_.notify();
             } else if (!state_value.tunnel_receive_ended() || !state_value.tunnel()->output_.end_requested_ || close_error != http2_error_code::no_error) {
                 stream->error_ = make_error_code(http_client_errc::protocol_error);
@@ -928,8 +919,16 @@ void http_client_connection::cancel_http2_stream(http2_client_stream& stream, cl
     }
     stream.error_ = http_client_abort_error(reason);
     stream.state_->request_informational_stop();
-    if (reason == client_abort_reason::timeout && stream.stream_id_ != 0 && http2_.running() && http2_.input_reads() == stream.input_mark_) {
-        http2_.fail({.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::timed_out)});
+    if (reason == client_abort_reason::timeout && stream.stream_id_ != 0 && http2_.running()) {
+        handle_multiplexed_client_stream_timeout(
+            http2_.input_reads(),
+            stream.input_mark_,
+            [this]() noexcept {
+            http2_.fail({.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::timed_out)});
+        },
+            [this, &stream, error]() noexcept {
+            http2_.submit_reset(stream.stream_id_, error);
+        });
     } else {
         http2_.submit_reset(stream.stream_id_, error);
     }

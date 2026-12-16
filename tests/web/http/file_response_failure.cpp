@@ -22,10 +22,11 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
+#include "ruvia/blocking_pool_options.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_server.h"
+#include "ruvia/router.h"
 #include "worker_task_fixture.h"
 // A file body that fails before its head is sent is answered with an error
 // response, and only real faults reach the connection failure channel. The
@@ -33,9 +34,7 @@
 // write_timeout_: a pool that cannot run it (here: its single thread held by
 // another request) does not pin the request. Without a blocking pool a file
 // response -- context::file or a standalone static_root_snapshot -- is a reported 503:
-// nothing opens the file on the worker. This executable owns its application
-// because the write timeout, the blocking pool and the failure hook are
-// application-wide.
+// nothing opens the file on the worker.
 
 namespace file_response_failure_test {
 
@@ -145,18 +144,17 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     static_files = std::make_unique<ruvia::static_root_snapshot>(failure_dir() / "static", ruvia::static_root_options{.resident_max_bytes_ = std::nullopt});
 
     asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-
-    auto& app = ruvia::app();
-    static std::binary_semaphore started{0};
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).set_blocking_pool({.thread_count_ = 1, .queue_capacity_ = 4}).set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}}).set_callbacks({.connection_failure_ = &record_failure}).add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run runner(app);
-    const bool ready = started.try_acquire_for(10s);
-    EXPECT_TRUE(ready);
-    if (ready) {
+    {
+        ruvia::test::standalone_server_runner server(
+            [](ruvia::router& routes) {
+            routes.controllers<file_failure_routes>();
+        },
+            {
+                .server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout},
+                .workers_ = {.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}},
+                .callbacks_ = {.connection_failure_ = &record_failure},
+            });
+        const auto endpoint = server.endpoint();
         // A file changed after framing is an expected deployment race: the
         // client gets a 500 that closes the connection, and nothing is
         // reported.
@@ -216,23 +214,25 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
             const auto wire = read_to_close(socket, 5s);
             EXPECT_TRUE(wire.has_value() && wire->starts_with("HTTP/1.1 200 ") && wire->ends_with(std::string(4096, 's')));
         }
-        ruvia::test::wait_until([&app] {
-            return app.stats().active_connections_ == 0;
-        }, 5s);
+        server.finish();
+        release_pool.store(true);
+        server.shutdown();
     }
-    release_pool.store(true);
-    app.request_stop();
-    runner.join();
-    EXPECT_TRUE(runner.failure() == nullptr);
 
     // Without a blocking pool nothing opens a file on the worker, on any
     // platform: context::file and a standalone static_root_snapshot answer 503 before
     // any head, and each missing pool is reported as a fault.
-    app.disable_blocking_pool();
-    ruvia::test::app_run pool_less_runner(app);
-    const bool pool_less_ready = started.try_acquire_for(10s);
-    EXPECT_TRUE(pool_less_ready);
-    if (pool_less_ready) {
+    {
+        ruvia::test::standalone_server_runner pool_less_server(
+            [](ruvia::router& routes) {
+            routes.controllers<file_failure_routes>();
+        },
+            {
+                .server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout},
+                .workers_ = {.loop_count_ = 1, .blocking_pool_ = nullptr},
+                .callbacks_ = {.connection_failure_ = &record_failure},
+            });
+        const auto endpoint = pool_less_server.endpoint();
         for (const std::string_view target : {"/file-failure/file", "/file-failure/static"}) {
             const auto missing_before = reported_missing_pools.load();
             asio::ip::tcp::socket socket(io);
@@ -248,11 +248,8 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
                 return reported_missing_pools.load() > missing_before;
             }, 5s);
         }
+        pool_less_server.shutdown();
     }
-    app.request_stop();
-    pool_less_runner.join();
-    EXPECT_TRUE(pool_less_runner.failure() == nullptr);
-    app.set_blocking_pool(ruvia::blocking_pool_options{});
     static_files.reset();
 }
 

@@ -25,7 +25,6 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
@@ -35,6 +34,7 @@
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_server.h"
+#include "ruvia/router.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
@@ -43,8 +43,7 @@
 #include "ruvia/http2_hpack.h"
 #endif
 // Inline buffered-response compression on one worker, whose encoders are
-// reused across responses. This executable owns its application, so the
-// app-wide compression policy cannot change the bodies of other suites.
+// reused across responses. Each case runs an isolated standalone server.
 
 namespace response_compression_tests {
 
@@ -366,6 +365,14 @@ class response_compression_routes final {
     }
 };
 
+[[nodiscard]] ruvia::test::standalone_server_runner make_compression_server() {
+    return ruvia::test::standalone_server_runner(
+        [](ruvia::router& routes) {
+        routes.controllers<response_compression_routes>();
+    },
+        {.server_ = compressing_server()});
+}
+
 // Sends one request and returns every byte the server wrote before closing,
 // or nullopt when the connection is still open after 5 s.
 [[nodiscard]] std::optional<std::string> fetch_response(const asio::ip::tcp::endpoint& server_endpoint, std::string_view request) {
@@ -443,7 +450,7 @@ class response_compression_routes final {
 // client senders always offer version 13, so the request is written as frames.
 TEST(Ruvia, http2_websocket_handshake_failure_response_is_not_encoded) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -502,7 +509,7 @@ TEST(Ruvia, http2_websocket_handshake_failure_response_is_not_encoded) {
 
 TEST(Ruvia, http2_buffered_request_body_rejects_overlapping_decode_and_allows_retry) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     auto attachment = ruvia::event_loop_attachment(io);
     const std::string plain(96 * 1024, 'x');
     auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, plain, {.max_encoded_bytes_ = plain.size()});
@@ -530,7 +537,7 @@ TEST(Ruvia, http2_buffered_request_body_rejects_overlapping_decode_and_allows_re
 #endif
 
 TEST(Ruvia, http1_streaming_head_preserves_coding_before_following_encoded_get) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     constexpr ruvia::http_content_coding codings[]{ruvia::http_content_coding::identity, ruvia::http_content_coding::gzip};
     for (const auto coding : codings) {
         const auto token = ruvia::http_content_coding_token(coding);
@@ -573,7 +580,7 @@ TEST(Ruvia, http1_streaming_head_preserves_coding_before_following_encoded_get) 
 // Compression removes the declared Content-Length, so a length-delimited
 // stream falls back to chunked framing of the encoded bytes.
 TEST(Ruvia, http1_compressed_stream_with_declared_length_falls_back_to_chunked) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     const auto response = fetch_response(server.endpoint(), get_request("/compression-stream-declared", "Accept-Encoding: gzip\r\n"));
     server.finish();
     ASSERT_TRUE(response.has_value());
@@ -586,8 +593,8 @@ TEST(Ruvia, http1_compressed_stream_with_declared_length_falls_back_to_chunked) 
 
 TEST(Ruvia, http1_compressed_stream_peer_reset_allows_following_response) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(compressing_server());
-    const auto failures_before = ruvia::app().stats().connection_failures_;
+    auto server = make_compression_server();
+    const auto failures_before = server.stats().connection_failures_;
     {
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
@@ -612,11 +619,11 @@ TEST(Ruvia, http1_compressed_stream_peer_reset_allows_following_response) {
     ASSERT_TRUE(decoded.has_value());
     EXPECT_EQ(*decoded, small_body);
     server.finish();
-    EXPECT_EQ(ruvia::app().stats().connection_failures_, failures_before);
+    EXPECT_EQ(server.stats().connection_failures_, failures_before);
 }
 
 TEST(Ruvia, http1_request_decoding_offloads_small_and_large_encoded_inputs) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     for (const bool large_encoded : {false, true}) {
         const auto plain = large_encoded ? make_body(512 * 1024, 5) : std::string(96 * 1024, 'x');
         const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, plain, {.max_encoded_bytes_ = plain.size() + 4096});
@@ -635,7 +642,7 @@ TEST(Ruvia, http1_request_decoding_offloads_small_and_large_encoded_inputs) {
 }
 
 TEST(Ruvia, http1_inline_compression_reuses_worker_encoders_with_identical_bytes) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     constexpr ruvia::http_content_coding codings[]{ruvia::http_content_coding::gzip, ruvia::http_content_coding::deflate, ruvia::http_content_coding::brotli, ruvia::http_content_coding::zstd};
     // Each encoder serves several responses of alternating sizes in a row.
     for (int round = 0; round < 2; ++round) {
@@ -680,7 +687,7 @@ TEST(Ruvia, http1_file_representations_are_not_runtime_compressed) {
             .resident_budget_bytes_ = 16 * 1024,
         });
 
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     for (const std::string_view path : {"/compression-file", "/compression-static"}) {
         const auto fetch = [&](std::string_view method) {
             return fetch_response(server.endpoint(),
@@ -716,7 +723,7 @@ TEST(Ruvia, http1_file_representations_are_not_runtime_compressed) {
 // as sent, including its content coding, so the framework must not encode a
 // body whose integrity fields the application already computed.
 TEST(Ruvia, http1_compression_keeps_responses_with_integrity_fields_identity) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     for (const std::string_view field : {"Content-Digest", "Repr-Digest", "Content-MD5"}) {
         const auto text = fetch_response(server.endpoint(), get_request("/compression-digest?field=" + std::string(field), "Accept-Encoding: gzip\r\n")).value_or(std::string{});
         EXPECT_TRUE(text.starts_with("HTTP/1.1 200 "));
@@ -729,7 +736,7 @@ TEST(Ruvia, http1_compression_keeps_responses_with_integrity_fields_identity) {
 }
 
 TEST(Ruvia, http1_compression_keeps_no_transform_body_or_rejects_when_identity_is_refused) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     const auto identity = fetch_response(server.endpoint(), get_request("/compression-no-transform", "Accept-Encoding: gzip\r\n")).value_or(std::string{});
     EXPECT_TRUE(identity.starts_with("HTTP/1.1 200 "));
     EXPECT_FALSE(has_field(head_fields(identity), "content-encoding:"));
@@ -743,7 +750,7 @@ TEST(Ruvia, http1_compression_keeps_no_transform_body_or_rejects_when_identity_i
 // RFC 9110 §12.5.3: a client that refuses identity accepts a listed coding, so a
 // body below min_bytes_ is encoded instead of answered with 406.
 TEST(Ruvia, http1_compression_encodes_small_bodies_when_identity_is_refused) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     const auto refused = fetch_response(server.endpoint(), get_request("/compression-tiny", "Accept-Encoding: gzip, identity;q=0\r\n")).value_or(std::string{});
     EXPECT_TRUE(refused.starts_with("HTTP/1.1 200 "));
     EXPECT_TRUE(has_field(head_fields(refused), "content-encoding: gzip"));
@@ -761,7 +768,7 @@ TEST(Ruvia, http1_compression_encodes_small_bodies_when_identity_is_refused) {
 // RFC 9110 §8.8.3 / §14.3: a coded representation weakens a strong ETag, drops
 // a value that is not an entity-tag, and stops advertising identity ranges.
 TEST(Ruvia, http1_compression_rewrites_validators_and_range_support) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     const struct {
         std::string_view query_;
         std::optional<std::string_view> expected_;
@@ -793,7 +800,7 @@ TEST(Ruvia, http1_compression_rewrites_validators_and_range_support) {
 // One allowlist decides compressibility: already-compressed and unknown media
 // types, and a response without Content-Type, stay identity.
 TEST(Ruvia, http1_compression_encodes_only_compressible_media_types) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     const struct {
         std::string_view query_;
         bool encoded_;
@@ -816,7 +823,7 @@ TEST(Ruvia, http1_compression_encodes_only_compressible_media_types) {
 // RFC 9110 §12.5.5: an application-encoded body is sent or refused (406)
 // depending on Accept-Encoding, so the 200 varies on it like a framework coding.
 TEST(Ruvia, http1_application_encoded_responses_vary_on_accept_encoding) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     for (const std::string_view path : {std::string_view("/compression-custom-coding"), std::string_view("/compression-stream-custom")}) {
         const auto text = fetch_response(server.endpoint(), get_request(path, "Accept-Encoding: x-custom\r\n")).value_or(std::string{});
         EXPECT_TRUE(text.starts_with("HTTP/1.1 200 "));
@@ -843,7 +850,7 @@ TEST(Ruvia, http1_precompressed_variant_answers_multiple_ranges_in_full) {
             .range_requests_ = ruvia::static_range_request_policy::honor,
         });
 
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     const auto multi = fetch_response(server.endpoint(), get_request("/compression-coded-static", "Accept-Encoding: gzip\r\nRange: bytes=0-1,4-5\r\n")).value_or(std::string{});
     EXPECT_TRUE(multi.starts_with("HTTP/1.1 200 "));
     const auto multi_fields = head_fields(multi);
@@ -884,7 +891,7 @@ TEST(Ruvia, http1_precompressed_variant_answers_multiple_ranges_in_full) {
 // or is absent. An explicit HEAD route that only declares the GET length must
 // get GET's coding without the encoded length of its own empty body.
 TEST(Ruvia, http1_explicit_head_route_matches_get_coding_without_false_length) {
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
     for (const std::string_view fields : {"Accept-Encoding: gzip\r\n", "Accept-Encoding: gzip, identity;q=0\r\n"}) {
         const auto get = fetch_response(server.endpoint(), get_request("/compression-head", fields)).value_or(std::string{});
         EXPECT_TRUE(has_field(head_fields(get), "content-encoding: gzip"));
@@ -926,7 +933,7 @@ TEST(Ruvia, http1_head_fallback_on_empty_get_files_and_redirects_matches_get_hea
             .resident_budget_bytes_ = 16 * 1024,
         });
 
-    ruvia::test::http_server_fixture server(compressing_server());
+    auto server = make_compression_server();
 
     // 1. HEAD fallback on 0-byte GET route matches GET under both identity and refused identity.
     for (const std::string_view fields : {std::string_view("Accept-Encoding: identity\r\n"), std::string_view("Accept-Encoding: gzip, identity;q=0\r\n")}) {

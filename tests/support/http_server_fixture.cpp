@@ -320,6 +320,115 @@ http_server_fixture::server_runtime& http_server_fixture::shared_runtime(const s
     return runtime;
 }
 
+namespace {
+
+[[nodiscard]] worker_pool_options normalize_standalone_workers(worker_pool_options options) {
+    if (options.loop_count_ == 0) {
+        options.loop_count_ = 1;
+    }
+    return options;
+}
+
+task<void> start_standalone_server(event_loop_ref loop, standalone_server_runner::router_setup& setup_router, standalone_server_options& options, listen_config listener, std::unique_ptr<router>& router_out, std::unique_ptr<http_server>& server_out) {
+    router_out = std::make_unique<router>(loop.worker());
+    if (setup_router) {
+        setup_router(*router_out);
+    }
+    router_out->freeze();
+    options.callbacks_.request_stream_ = [r = router_out.get()](request_stream& stream) {
+        return r->dispatch(stream);
+    };
+    server_out = std::make_unique<http_server>(loop, std::move(options.callbacks_), std::move(options.server_));
+    if (options.trusted_proxies_) {
+        server_out->set_trusted_proxies(std::move(*options.trusted_proxies_));
+    }
+    server_out->append_listener(std::move(listener));
+    co_await server_out->start();
+}
+
+task<void> shutdown_standalone_server(std::unique_ptr<http_server>& server, std::unique_ptr<router>& router_value) {
+    if (server) {
+        co_await server->shutdown();
+        server.reset();
+    }
+    router_value.reset();
+}
+
+}  // namespace
+
+standalone_server_runner::standalone_server_runner(router_setup setup_router, standalone_server_options options) :
+    pool_(normalize_standalone_workers(std::move(options.workers_))) {
+    listen_config listener;
+    if (options.listener_) {
+        listener = std::move(*options.listener_);
+        if (listener.http_) {
+            endpoint_ = {asio::ip::address_v4::loopback(), listener.http_->value()};
+        } else if (listener.https_) {
+            endpoint_ = {asio::ip::address_v4::loopback(), listener.https_->value()};
+        }
+    } else {
+        reservation_.emplace(port_io_);
+        endpoint_ = reservation_->endpoint();
+        listener = {.address_ = "127.0.0.1", .http_ = endpoint_.port()};
+    }
+    pool_.start();
+    const auto loop = pool_.loop(0);
+    try {
+        loop.submit(start_standalone_server(loop, setup_router, options, std::move(listener), router_, server_)).take_value().take_value();
+    } catch (...) {
+        try {
+            loop.submit(shutdown_standalone_server(server_, router_)).take_value().take_value();
+        } catch (...) {
+        }
+        pool_.request_stop();
+        pool_.join();
+        shut_down_ = true;
+        throw;
+    }
+}
+
+standalone_server_runner::~standalone_server_runner() {
+    try {
+        shutdown();
+    } catch (...) {
+    }
+}
+
+http_server_stats standalone_server_runner::stats() const {
+    return server_->stats();
+}
+
+void standalone_server_runner::finish() {
+    wait_until([this] {
+        return server_->stats().active_connections_ == 0;
+    }, std::chrono::seconds(5));
+}
+
+void standalone_server_runner::request_stop() noexcept {
+    if (server_) {
+        server_->request_stop();
+    }
+}
+
+void standalone_server_runner::shutdown() {
+    if (shut_down_) {
+        return;
+    }
+    shut_down_ = true;
+    const auto loop = pool_.loop(0);
+    std::exception_ptr failure;
+    try {
+        loop.submit(shutdown_standalone_server(server_, router_)).take_value().take_value();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    pool_.request_stop();
+    pool_.join();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
 #if defined(RUVIA_ENABLE_HTTP2)
 
 void append_frame(std::string& wire, http2_frame_type type, std::uint8_t flags, http_stream_id stream_id, std::string_view payload) {

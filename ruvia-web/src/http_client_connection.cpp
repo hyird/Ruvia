@@ -143,13 +143,7 @@ void http_client_connection::on_http2_stopped() noexcept {
 #endif
 
 void http_client_connection::capture_connection_info(http_client_response_state& response, bool reused) const {
-    if (response.connection_info_.id_ != connection_id_) {
-        response.connection_info_.remote_ = ip_endpoint(peer_ip_, transport_.peer_endpoint().port());
-        response.connection_info_.id_ = connection_id_;
-    }
-    response.connection_info_.reused_ = reused;
-    response.connection_info_.connect_duration_ = reused ? std::chrono::steady_clock::duration{} : transport_.connect_duration();
-    response.connection_info_.tls_duration_ = reused ? std::chrono::steady_clock::duration{} : transport_.tls_duration();
+    capture_http_client_connection_info(response, connection_id_, peer_ip_, transport_.peer_endpoint().port(), transport_.connect_duration(), transport_.tls_duration(), reused);
 }
 
 void http_client_connection::retire_addresses() noexcept {
@@ -241,28 +235,18 @@ void http_client_connection::begin_idle() noexcept {
             }
         }
     }
-    const auto link_if_unused = [this]() noexcept {
-        if (users_ == 0 && idle() && !idle_node_.linked_) {
-            const auto kind = protocol_ == protocol_type::http2 ? http_client_idle_kind::multiplexed : http_client_idle_kind::http1;
-            pool_.link_idle(idle_node_, kind);
-        }
-    };
-    const auto& idle_timeout = pool_.config().idle_timeout_;
-    if (!idle_timeout || idle_timer_.registered()) {
-        link_if_unused();
-        return;
-    }
-    try {
-        (void)idle_timer_.schedule(pool_.worker(), deadline_after(idle_timeout->value()), [this](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                close_idle();
-            }
-        });
-    } catch (...) {
+    arm_http_client_idle(
+        pool_,
+        idle_timer_,
+        &idle_node_,
+        users_ == 0 && idle(),
+        protocol_ == protocol_type::http2 ? http_client_idle_kind::multiplexed : http_client_idle_kind::http1,
+        [this]() noexcept {
+        close_idle();
+    },
+        [this]() noexcept {
         close();
-        return;
-    }
-    link_if_unused();
+    });
 }
 
 void http_client_connection::on_idle_if_unused() noexcept {
@@ -394,14 +378,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
             pool_.admission_changed();
         }
     } publication{pool_};
-    const auto connect_slot = acquired.value();
-    struct connect_lease final {
-        pool_lease_scheduler& scheduler_;
-        std::size_t slot_;
-        ~connect_lease() {
-            scheduler_.release(slot_);
-        }
-    } connect_lease_value{connect_scheduler_, connect_slot};
+    const pool_lease_guard connect_lease_value(connect_scheduler_, acquired.value());
     if (response.abandoned_) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response was abandoned");
     }

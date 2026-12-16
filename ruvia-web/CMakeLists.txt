@@ -26,6 +26,7 @@ set(ruvia_web_sources
     src/http_client_connection.cpp
     src/http_client_context_pipe.cpp
     src/http_client_deadlines.cpp
+    src/http_client_dns.cpp
     src/http_client_pool.cpp
     src/http_client_request.cpp
     src/http_client_response.cpp
@@ -35,6 +36,8 @@ set(ruvia_web_sources
     src/http_error.cpp
     src/http_request_admission.cpp
     src/http_server.cpp
+    src/http_server_group.cpp
+    src/http_server_worker.cpp
     src/http_tunnel.cpp
     src/http_tunnel_session.cpp
     src/json_codec.cpp
@@ -45,6 +48,7 @@ set(ruvia_web_sources
     src/model_binding.cpp
     src/model_validation.cpp
     src/model_value.cpp
+    src/native_listener_socket.cpp
     src/rate_limiting.cpp
     src/request_stream.cpp
     src/response_coding_policy.cpp
@@ -77,15 +81,28 @@ if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_web_sources
         src/http2_client.cpp
         src/http2_session.cpp
+        src/http2_stream_io.cpp
     )
 endif()
 if(RUVIA_ENABLE_HTTP3)
     list(APPEND ruvia_web_sources
-        src/http3_client.cpp
+        src/http3_client_connection.cpp
+        src/http3_client_endpoint_race.cpp
+        src/http3_client_session.cpp
+        src/http3_client_tls.cpp
         src/http3_endpoint.cpp
         src/http3_quic_tls.cpp
         src/http3_session.cpp
+        src/http3_stream_io.cpp
+        src/http3_worker_directory.cpp
+        src/http_client_alt_svc.cpp
+        src/quic_connection_id.cpp
     )
+    if(NOT WIN32)
+        list(APPEND ruvia_web_sources
+            src/http3_udp_socket.cpp
+        )
+    endif()
 endif()
 if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)
     list(APPEND ruvia_web_sources
@@ -117,6 +134,7 @@ set_source_files_properties(
     src/model_binding.cpp
     src/model_validation.cpp
     src/model_value.cpp
+    src/native_listener_socket.cpp
     src/rate_limiting.cpp
     src/response_coding_policy.cpp
     src/route_plan.cpp
@@ -127,6 +145,13 @@ set_source_files_properties(
     src/tls_client_hello.cpp
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON
 )
+if(RUVIA_ENABLE_HTTP3)
+    set_source_files_properties(
+        src/http_client_alt_svc.cpp
+        src/quic_connection_id.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+    )
+endif()
 
 target_link_libraries(ruvia-web
     PUBLIC

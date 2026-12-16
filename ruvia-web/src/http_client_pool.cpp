@@ -31,22 +31,19 @@
 #include "fnv1a.h"
 #include "http1_client_exchange.h"
 #include "http3_client_connection.h"
+#include "http_client_alt_svc.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
 #include "http_client_deadlines.h"
 #include "http_client_idle_lru.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/failure_report.h"
-#include "ruvia/http_alt_svc.h"
-#include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
@@ -98,54 +95,6 @@ template <typename owner_type>
     auto* const connection_value = owners[ex->connection_index_].get();
     return connection_value != nullptr && connection_value->serial() == ex->connection_serial_ ? connection_value : nullptr;
 }
-
-[[nodiscard]] bool is_primary_dial(const http_client_config_storage& config, std::string_view host, std::uint16_t port) noexcept {
-    return port == config.dial_port_ && http_ascii_equals_ignore_case(host, config.dial_host_);
-}
-
-[[nodiscard]] std::string_view connection_dial_host(const http_client_connection& connection) noexcept {
-    return connection.transport_.endpoint().host_;
-}
-
-[[nodiscard]] std::uint16_t connection_dial_port(const http_client_connection& connection) noexcept {
-    return connection.transport_.endpoint().port_.value();
-}
-
-[[nodiscard]] std::optional<asio::ip::tcp::endpoint> connection_peer_endpoint(const http_client_connection& connection) noexcept {
-    return connection.connected_ ? std::optional(connection.transport_.peer_endpoint()) : std::nullopt;
-}
-
-[[nodiscard]] bool connection_is_live(const http_client_connection& connection) noexcept {
-    return connection.connected_ || connection.users_ != 0;
-}
-
-#ifdef RUVIA_ENABLE_HTTP3
-[[nodiscard]] std::string_view connection_dial_host(const http3_client_connection& connection) noexcept {
-    return connection.route().host_;
-}
-
-[[nodiscard]] std::uint16_t connection_dial_port(const http3_client_connection& connection) noexcept {
-    return connection.route().port_;
-}
-
-[[nodiscard]] std::optional<asio::ip::tcp::endpoint> connection_peer_endpoint(const http3_client_connection& connection) noexcept {
-    const auto peer = connection.peer_endpoint();
-    return peer ? std::optional(asio::ip::tcp::endpoint(peer->address(), peer->port())) : std::nullopt;
-}
-
-[[nodiscard]] bool connection_is_live(const http3_client_connection& connection) noexcept {
-    return connection.connection_id() != 0 || connection.users_ != 0;
-}
-
-constexpr std::chrono::minutes alternative_service_retry_delay{5};
-
-[[nodiscard]] std::string_view alt_svc_dial_host(std::string_view advertised_host, std::string_view origin_dial_host) noexcept {
-    if (advertised_host.empty()) {
-        return origin_dial_host;
-    }
-    return advertised_host.starts_with('[') ? advertised_host.substr(1, advertised_host.size() - 2) : advertised_host;
-}
-#endif
 }  // namespace
 
 http_client_cancellation_guard::directory_lease::directory_lease(http_client_pool& pool, http_client_cancel_entry& entry) :
@@ -272,279 +221,6 @@ std::uint64_t http_client_pool::next_connection_id() noexcept {
     return id;
 }
 
-std::vector<http_client_endpoint_address> http_client_pool::dns_snapshot() const {
-    std::vector<http_client_endpoint_address> result;
-    const auto append = [&result](const asio::ip::tcp::endpoint& endpoint) {
-        result.emplace_back(to_ip_address(endpoint.address()).normalized_ipv4(), endpoint.port());
-    };
-    if (dns_addresses_.literal_) {
-        append(*dns_addresses_.literal_);
-    } else {
-        result.reserve(dns_addresses_.addresses_.size());
-        for (const auto& address : dns_addresses_.addresses_) {
-            append(address.endpoint());
-        }
-    }
-    return result;
-}
-
-void http_client_pool::validate_addresses(const dns_resolve_result& result) const {
-    if (!config_.address_validator_) {
-        return;
-    }
-    const auto validate = [this](const asio::ip::tcp::endpoint& endpoint) {
-        if (!(*config_.address_validator_)(to_ip_address(endpoint.address()).normalized_ipv4(), port_number(endpoint.port()))) {
-            throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP dial address rejected");
-        }
-    };
-    if (result.literal_) {
-        validate(*result.literal_);
-    } else {
-        for (const auto& address : result.addresses_) {
-            validate(address.endpoint());
-        }
-    }
-}
-
-void http_client_pool::install_addresses(dns_resolve_result result, dns_update_policy policy) {
-    validate_addresses(result);
-    if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
-        throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed");
-    }
-    const bool had_addresses = dns_addresses_.literal_.has_value() || !dns_addresses_.addresses_.empty();
-    const bool changed = dns_addresses_.literal_ != result.literal_ || !std::equal(dns_addresses_.addresses_.begin(), dns_addresses_.addresses_.end(), result.addresses_.begin(), result.addresses_.end(), [](const auto& left, const auto& right) {
-        return left.endpoint() == right.endpoint();
-    });
-    dns_addresses_ = std::move(result);
-    ++dns_revision_;
-    if (had_addresses && changed) {
-        if (policy == dns_update_policy::retire_missing) {
-            retire_unresolved(config_.dial_host_, config_.dial_port_, dns_addresses_);
-        } else {
-            for_each_connection([this](auto& connection) noexcept {
-                if (is_primary_dial(config_, connection_dial_host(connection), connection_dial_port(connection))) {
-                    connection.retire_addresses();
-                }
-            });
-        }
-#ifdef RUVIA_ENABLE_HTTP3
-        if (http3_tls_) {
-            http3_tls_->forget_endpoints();
-        }
-#endif
-    }
-}
-
-void http_client_pool::update_dns(std::span<const http_client_endpoint_address> addresses) {
-    require_accepting();
-    require_fixed_dial();
-    if (closing_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
-    }
-    if (addresses.empty()) {
-        throw std::invalid_argument("HTTP DNS snapshot must not be empty");
-    }
-    const auto endpoint_from_address = [](const http_client_endpoint_address& value) {
-        const auto port = value.port_.value();
-        if (port == 0) {
-            throw std::invalid_argument("HTTP DNS snapshot requires numeric addresses and positive ports");
-        }
-        return asio::ip::tcp::endpoint(to_asio_address(value.ip_), port);
-    };
-    const auto first = endpoint_from_address(addresses.front());
-    std::vector<asio::ip::tcp::endpoint> endpoints;
-    for (const auto& value : addresses.subspan(1)) {
-        const auto endpoint = endpoint_from_address(value);
-        if (endpoints.empty()) {
-            if (endpoint == first) {
-                continue;
-            }
-            endpoints.reserve(addresses.size());
-            endpoints.push_back(first);
-        } else if (std::ranges::find(endpoints, endpoint) != endpoints.end()) {
-            continue;
-        }
-        endpoints.push_back(endpoint);
-    }
-    dns_resolve_result result;
-    if (endpoints.empty()) {
-        result.literal_ = first;
-    } else {
-        result.addresses_ = asio::ip::tcp::resolver::results_type::create(endpoints.begin(), endpoints.end(), "", "");
-    }
-    install_addresses(std::move(result));
-}
-
-task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout) {
-    const bool primary = is_primary_dial(config_, host, port.value());
-    if (primary && (dns_addresses_.literal_ || !dns_addresses_.addresses_.empty())) {
-        validate_addresses(dns_addresses_);
-        co_return dns_addresses_;
-    }
-    const auto revision = dns_revision_;
-    auto pending = resolver.resolve(host, port, timeout, dns_stop_.token());
-    dns_resolve_result result;
-    if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-        result = std::move(*immediate);
-    } else {
-        result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-    }
-    if (primary && revision != dns_revision_) {
-        validate_addresses(dns_addresses_);
-        co_return dns_addresses_;
-    }
-    if (!result.error_) {
-        if (primary) {
-            install_addresses(result);
-        } else {
-            validate_addresses(result);
-        }
-    }
-    co_return result;
-}
-
-task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop) {
-    self->require_fixed_dial();
-    try {
-        self->require_accepting();
-        if (self->closing_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false);
-        }
-        ++self->dns_active_;
-        struct refresh_lease final {
-            http_client_pool& pool_;
-            ~refresh_lease() {
-                --pool_.dns_active_;
-                pool_.dns_changed_.notify();
-            }
-        } lease{*self};
-        dns_resolver resolver(self->worker_);
-        const linked_operation_options linked(options, host_stop, self->dns_stop_.token());
-        const stop_token& cancellation = linked.options().stop_token_;
-        const operation_deadline timeout(options.timeout_.has_value() ? options.timeout_ : std::optional{self->config_.connect_timeout_});
-        const auto revision = self->dns_revision_;
-        auto pending = resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation);
-        dns_resolve_result result;
-        if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-            result = std::move(*immediate);
-        } else {
-            result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-        }
-        if (cancellation.stop_requested()) {
-            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP DNS refresh cancelled", std::nullopt, nullptr, false);
-        }
-        if (timeout.expired()) {
-            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP DNS refresh timed out", std::nullopt, nullptr, false);
-        }
-        if (revision == self->dns_revision_) {
-            self->install_addresses(std::move(result));
-        }
-        co_return tl::expected<void, http_client_failure>{};
-    } catch (const http_client_error& error) {
-        co_return tl::unexpected(http_client_failure::from_error(error));
-    }
-}
-
-void http_client_pool::schedule_dns_refresh() {
-    if (!config_.dns_refresh_interval_ || closing_ || background_joined_) {
-        return;
-    }
-    (void)dns_refresh_timer_.schedule(worker_, deadline_after(config_.dns_refresh_interval_->value()), [this](worker_timer_status outcome) noexcept {
-        if (outcome != worker_timer_status::expired || closing_) {
-            return;
-        }
-        try {
-            background_tasks_.spawn(background_refresh_dns());
-        } catch (...) {
-            report_unhandled_failure("HTTP DNS refresh", std::current_exception());
-        }
-    });
-}
-
-namespace {
-[[nodiscard]] bool resolved_to(const dns_resolve_result& result, const asio::ip::tcp::endpoint& endpoint) noexcept {
-    if (result.literal_) {
-        return *result.literal_ == endpoint;
-    }
-    return std::ranges::any_of(result.addresses_, [&endpoint](const auto& entry) {
-        return entry.endpoint() == endpoint;
-    });
-}
-}  // namespace
-
-void http_client_pool::retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept {
-    for_each_connection([host, port, &result](auto& connection) noexcept {
-        if (connection_dial_port(connection) != port || !http_ascii_equals_ignore_case(connection_dial_host(connection), host)) {
-            return;
-        }
-        if (const auto peer = connection_peer_endpoint(connection); peer && !resolved_to(result, *peer)) {
-            connection.retire_addresses();
-        }
-    });
-}
-
-task<void> http_client_pool::background_refresh_dns() {
-    try {
-        std::vector<std::pair<std::string, std::uint16_t>> targets;
-        for_each_connection([&targets](const auto& connection) {
-            if (!connection_is_live(connection)) {
-                return;
-            }
-            const auto host = connection_dial_host(connection);
-            if (!client_host_needs_lookup(host)) {
-                return;
-            }
-            const auto port = connection_dial_port(connection);
-            for (const auto& target : targets) {
-                if (target.second == port && http_ascii_equals_ignore_case(target.first, host)) {
-                    return;
-                }
-            }
-            targets.emplace_back(std::string(host), port);
-        });
-        for (const auto& [host, port] : targets) {
-            if (closing_ || !worker_limits_->try_begin_dns_refresh()) {
-                break;
-            }
-            struct refresh_slot final {
-                http_client_worker_limits& limits_;
-                ~refresh_slot() {
-                    limits_.end_dns_refresh();
-                }
-            } slot{*worker_limits_};
-            ++dns_refreshes_;
-            dns_resolver resolver(worker_);
-            const operation_deadline timeout(config_.connect_timeout_);
-            const auto revision = dns_revision_;
-            auto pending = resolver.resolve(host, port, timeout, {.mode_ = dns_resolve_mode::refresh}, dns_stop_.token());
-            dns_resolve_result result;
-            if (auto* immediate = std::get_if<dns_resolve_result>(&pending)) {
-                result = std::move(*immediate);
-            } else {
-                result = co_await std::move(std::get<task<dns_resolve_result>>(pending));
-            }
-            if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
-                continue;
-            }
-            if (is_primary_dial(config_, host, port)) {
-                if (revision == dns_revision_) {
-                    try {
-                        install_addresses(std::move(result), dns_update_policy::retire_missing);
-                    } catch (const http_client_error&) {
-                    }
-                }
-            } else {
-                retire_unresolved(host, port, result);
-            }
-        }
-    } catch (...) {
-        if (!closing_) {
-            report_unhandled_failure("HTTP DNS refresh", std::current_exception());
-        }
-    }
-    schedule_dns_refresh();
-}
-
 bool http_client_pool::close_connection(std::uint64_t id) noexcept {
     if (id == 0) {
         return false;
@@ -623,8 +299,7 @@ task<void> http_client_pool::join() {
         auto retired_connections = std::exchange(connections_, {});
 #ifdef RUVIA_ENABLE_HTTP3
         auto retired_http3 = std::exchange(http3_connections_, {});
-        decltype(alternative_services_) retired_alternatives;
-        retired_alternatives.swap(alternative_services_);
+        alt_svc_cache_.clear();
 #endif
     }
     dns_addresses_ = {};
@@ -826,7 +501,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
                 throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP Upgrade requires HTTP/1.1");
             }
 #ifdef RUVIA_ENABLE_HTTP3
-            const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && !alternative_services_.empty()));
+            const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && !alt_svc_cache_.empty()));
             if (!try_http3 || !co_await execute_http3(request, deadlines, acquire_timeout, cancellation, *state_value, admission)) {
 #endif
                 co_await execute_tcp_request(request, deadlines, acquire_timeout, cancellation, *state_value, admission);
@@ -887,22 +562,6 @@ void http_client_pool::require_open() const {
     if (closing_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
     }
-}
-
-template <typename callback_type>
-void http_client_pool::for_each_connection(callback_type&& callback) const {
-    for (const auto& owner : connections_.owners_) {
-        if (owner) {
-            callback(*owner);
-        }
-    }
-#ifdef RUVIA_ENABLE_HTTP3
-    for (const auto& owner : http3_connections_.owners_) {
-        if (owner) {
-            callback(*owner);
-        }
-    }
-#endif
 }
 
 template <typename predicate_type>
@@ -1067,7 +726,7 @@ void http_client_pool::evict_idle_node(http_client_idle_node& node) noexcept {
 
 void http_client_pool::unlink_all_idle() noexcept {
     for (auto& list : idle_lists_) {
-        while (auto* node = list.oldest()) {
+        while (auto* node = list.front()) {
             unlink_idle(*node);
         }
     }
@@ -1076,25 +735,25 @@ void http_client_pool::unlink_all_idle() noexcept {
 void http_client_pool::enforce_idle_limits() noexcept {
     const auto& limits = config_.connection_limits_;
     while (idle_lists_[0].size() > limits.max_idle_http1_) {
-        evict_idle_node(*idle_lists_[0].oldest());
+        evict_idle_node(*idle_lists_[0].front());
     }
     while (idle_lists_[1].size() > limits.max_idle_multiplexed_) {
-        evict_idle_node(*idle_lists_[1].oldest());
+        evict_idle_node(*idle_lists_[1].front());
     }
     worker_limits_->enforce_idle_limits();
 }
 
 bool http_client_pool::close_least_recent_idle(std::optional<http_client_idle_kind> kind) noexcept {
     if (kind.has_value()) {
-        auto* const victim = idle_lists_[static_cast<std::size_t>(*kind)].oldest();
+        auto* const victim = idle_lists_[static_cast<std::size_t>(*kind)].front();
         if (victim == nullptr) {
             return false;
         }
         evict_idle_node(*victim);
         return true;
     }
-    auto* const oldest_http1 = idle_lists_[0].oldest();
-    auto* const oldest_mux = idle_lists_[1].oldest();
+    auto* const oldest_http1 = idle_lists_[0].front();
+    auto* const oldest_mux = idle_lists_[1].front();
     if (oldest_http1 == nullptr && oldest_mux == nullptr) {
         return false;
     }
@@ -1224,17 +883,7 @@ task<http_client_connection*> http_client_pool::acquire_tcp_connection(const htt
 
 task<void> http_client_pool::execute_tcp_request(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state_value, request_admission& admission) {
     auto* const connection_value = co_await acquire_tcp_connection(request, acquire_timeout, stop, state_value, admission);
-    struct connection_use final {
-        http_client_pool& pool_;
-        http_client_connection& connection_;
-        bool fresh_;
-        ~connection_use() {
-            if (fresh_) {
-                connection_.close();
-            }
-            pool_.release_connection(connection_);
-        }
-    } use{*this, *connection_value, request.options_.fresh_connection_};
+    const connection_use_guard use(*this, *connection_value, request.options_.fresh_connection_);
     auto& ex = state_value.ensure_exchange_control();
     ex.connection_index_ = connection_value->index();
     ex.connection_serial_ = connection_value->serial();
@@ -1296,13 +945,7 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
         ++requests_in_flight_;
         operation.buffered_ = false;
     }
-    struct http1_release final {
-        pool_lease_scheduler& scheduler_;
-        std::size_t slot_;
-        ~http1_release() {
-            scheduler_.release(slot_);
-        }
-    } release{connection_value.http1_scheduler_, slot};
+    const pool_lease_guard release(connection_value.http1_scheduler_, slot);
 
     throw_if_abandoned(state_value);
     if (connection_value.protocol_ == http_client_connection::protocol_type::http2) {
@@ -1437,79 +1080,7 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
     if (!can_observe_alt_svc(route)) {
         return;
     }
-    const auto parsed = parse_http_alt_svc(fields);
-    if (!parsed.present_) {
-        return;
-    }
-    const auto names_route = [&route](const alternative_service& service) noexcept {
-        return service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_);
-    };
-    if (parsed.clear_) {
-        std::erase_if(alternative_services_, names_route);
-        return;
-    }
-    std::vector<alternative_service> previous;
-    previous.reserve(static_cast<std::size_t>(std::ranges::count_if(alternative_services_, names_route)));
-    auto retained = alternative_services_.begin();
-    for (auto position = alternative_services_.begin(); position != alternative_services_.end(); ++position) {
-        if (names_route(*position)) {
-            previous.push_back(std::move(*position));
-        } else {
-            if (retained != position) {
-                *retained = std::move(*position);
-            }
-            ++retained;
-        }
-    }
-    alternative_services_.erase(retained, alternative_services_.end());
-    std::size_t unrelated = alternative_services_.size();
-    std::optional<std::uint64_t> response_age;
-    std::chrono::steady_clock::time_point observed_at;
-    for (const auto& candidate : parsed.entries_) {
-        if (unrelated == 0 && alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
-            break;
-        }
-        if (candidate.protocol_id_ != "h3" || candidate.max_age_ == 0) {
-            continue;
-        }
-        const auto dial_host = alt_svc_dial_host(candidate.host_, route.dial_host_);
-        if (dial_host.size() > 253) {
-            continue;
-        }
-        if (!response_age) {
-            observed_at = std::chrono::steady_clock::now();
-            response_age = 0;
-            if (request_time) {
-                const auto received = std::time(nullptr);
-                response_age = compute_http_cache_age(fields, *request_time, received, received);
-            }
-        }
-        if (candidate.max_age_ <= *response_age) {
-            continue;
-        }
-        const auto expires = deadline_after(observed_at, std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(candidate.max_age_ - *response_age));
-        if (alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
-            const auto unrelated_end = alternative_services_.begin() + static_cast<std::ptrdiff_t>(unrelated);
-            alternative_services_.erase(std::ranges::min_element(alternative_services_.begin(), unrelated_end, {}, &alternative_service::used_));
-            --unrelated;
-        }
-        const auto port = candidate.port_.value();
-        alternative_service entry{
-            .route_host_ = std::string(route.dial_host_),
-            .route_port_ = route.dial_port_,
-            .server_name_ = std::string(route.server_name_),
-            .host_ = candidate.host_,
-            .port_ = port,
-            .expires_ = expires,
-            .used_ = ++alternative_clock_,
-        };
-        for (const auto& failed : previous) {
-            if (failed.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(failed.host_, route.dial_host_), dial_host)) {
-                entry.broken_until_ = failed.broken_until_;
-            }
-        }
-        alternative_services_.push_back(std::move(entry));
-    }
+    alt_svc_cache_.observe(route, fields, config_.http3_.max_alt_svc_entries_, request_time);
 #else
     (void)route;
     (void)fields;
@@ -1542,17 +1113,12 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
         if (request.is_upgrade()) {
             co_return false;
         }
-        const auto now = std::chrono::steady_clock::now();
-        std::erase_if(alternative_services_, [now](const alternative_service& service) {
-            return service.expires_ <= now;
-        });
-        auto* const alternative = find_alternative_service(route, now);
-        if (alternative == nullptr) {
+        auto alternative = alt_svc_cache_.select(route);
+        if (!alternative) {
             co_return false;
         }
-        alternative->used_ = ++alternative_clock_;
-        alternative_host.assign(alternative->host_);
-        host = alt_svc_dial_host(alternative_host, route.dial_host_);
+        alternative_host = std::move(alternative->advertised_host_);
+        host = http_client_alt_svc_dial_host(alternative_host, route.dial_host_);
         port = alternative->port_;
         const auto advertised_host = alternative_host.empty() ? route.origin_.host() : std::string_view(alternative_host);
         if (std::ranges::none_of(state.request_headers(), [](const http_header& field) {
@@ -1603,35 +1169,12 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
         }
     }
     claim_connection(*selected, admission);
-    struct connection_use final {
-        http_client_pool& pool_;
-        http3_client_connection& connection_;
-        bool fresh_;
-        ~connection_use() {
-            if (fresh_) {
-                connection_.close();
-            }
-            pool_.release_connection(connection_);
-        }
-    } use{*this, *selected, fresh};
+    const connection_use_guard use(*this, *selected, fresh);
     const auto used = co_await selected->execute(request, !required, alt_used, deadlines, acquire_timeout, stop, state);
     if (!used) {
-        for (auto& service : alternative_services_) {
-            if (service.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(service.host_, route.dial_host_), host) && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
-                service.broken_until_ = deadline_after(alternative_service_retry_delay);
-            }
-        }
+        alt_svc_cache_.mark_broken(route, host, port);
     }
     co_return used;
-}
-
-http_client_pool::alternative_service* http_client_pool::find_alternative_service(const http_client_route& route, std::chrono::steady_clock::time_point now) noexcept {
-    for (auto& service : alternative_services_) {
-        if (service.broken_until_ <= now && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
-            return &service;
-        }
-    }
-    return nullptr;
 }
 
 task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input(http_client_response_state& state, operation_options operation) {
@@ -1741,7 +1284,7 @@ void http_client_worker_limits::enforce_idle_limits() noexcept {
 void http_client_worker_limits::enforce_idle_limit(http_client_idle_kind kind, std::size_t maximum) noexcept {
     auto& list = idle_lists_[static_cast<std::size_t>(kind)];
     while (list.size() > maximum) {
-        auto* const oldest = list.oldest();
+        auto* const oldest = list.front();
         if (oldest == nullptr) {
             return;
         }

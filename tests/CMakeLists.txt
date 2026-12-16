@@ -237,7 +237,10 @@ if(RUVIA_BUILD_HTTP)
     endif()
     if(RUVIA_ENABLE_HTTP3)
         list(APPEND _ruvia_http_unit_sources
-            http/http3_connection.cpp
+            http/http3_fixture.cpp
+            http/http3_requests_and_connect.cpp
+            http/http3_responses_and_validation.cpp
+            http/http3_transport_and_qpack.cpp
         )
     endif()
 
@@ -334,56 +337,34 @@ if(RUVIA_BUILD_WEB)
     endif()
     ruvia_add_web_test(ruvia_tcp_client_tests 60
         ${_ruvia_tcp_client_test_sources})
-    # Owns an application with an app-wide rate limit, so it cannot share the
-    # process-wide application of the other server suites.
-    ruvia_add_web_test(ruvia_server_admission_tests 60
-        web/http/server_admission.cpp)
-    # Owns an application with an app-wide CORS policy and access-log hook, so
-    # it cannot share the process-wide application of the other server suites.
-    ruvia_add_web_test(ruvia_response_policy_tests 60
-        web/http1/response_overrides.cpp)
-    # Owns an application with an app-wide compression policy, which would
-    # otherwise encode the bodies other server suites compare.
-    ruvia_add_web_test(ruvia_response_compression_tests 60
+    # Isolated standalone http_server + router suites grouped to limit link-heavy executables.
+    ruvia_add_web_test(ruvia_http1_policy_tests 180
+        web/http/server_admission.cpp
+        web/http1/response_overrides.cpp
         web/http1/response_compression.cpp)
-    # Owns an application with small inbound budgets.
-    ruvia_add_web_test(ruvia_inbound_memory_tests 60
-        web/http1/inbound_memory.cpp)
-    # Needs a larger fixed inbound budget than the shared inbound-memory fixture.
-    ruvia_add_web_test(ruvia_http1_known_length_budget 30 web/http1/known_length_budget.cpp)
-    # Owns an application with short tunnel and WebSocket deadlines and small
-    # inbound budgets.
-    ruvia_add_web_test(ruvia_streaming_bounds_tests 60
-        web/http1/streaming_bounds.cpp)
-    # Owns a TLS application with a short write timeout, which must not time
-    # the handler cases of the other server suites.
-    ruvia_add_web_test(ruvia_interim_phase_timeout_tests 30
-        web/http1/interim_phase_timeout.cpp)
-    # Owns a TLS application whose cleartext listener only redirects to HTTPS.
+    ruvia_add_web_test(ruvia_http1_transport_tests 180
+        web/http1/inbound_memory.cpp
+        web/http1/known_length_budget.cpp
+        web/http1/streaming_bounds.cpp
+        web/http1/interim_phase_timeout.cpp
+        web/http1/peer_reset.cpp
+        web/http1/connection_close.cpp)
+    ruvia_add_web_test(ruvia_document_root_tests 90
+        web/http/document_root.cpp
+        web/http/file_response_failure.cpp)
+    # Owns a TLS application whose cleartext listener only redirects to HTTPS
+    # and routes pre-dispatch 406 rejections through application::on_error.
     ruvia_add_web_test(ruvia_auto_https_redirect_tests 30
         web/http1/auto_https_redirect.cpp)
-    # Owns an application with an application-wide error handler that must
-    # observe no peer reset.
-    ruvia_add_web_test(ruvia_peer_reset_tests 60
-        web/http1/peer_reset.cpp)
+    # Exercises application buffered-vs-streamed pipeline disconnect and FD recycle stress.
     ruvia_add_web_test(ruvia_stream_disconnect_tests 120
         web/http1/stream_disconnect.cpp)
-    # Owns an application with a short idle timeout and a TLS listener.
-    ruvia_add_web_test(ruvia_connection_close_tests 30
-        web/http1/connection_close.cpp)
-    # Owns an application with a document root shadowing a guarded route.
-    ruvia_add_web_test(ruvia_document_root_tests 60
-        web/http/document_root.cpp)
     # Owns a multi-worker application whose document root changes under it.
     ruvia_add_web_test(ruvia_document_root_refresh_tests 60
         web/http/document_root_refresh.cpp)
     # Owns application stop/restart with a leased document-root generation.
     ruvia_add_web_test(ruvia_document_root_shutdown_tests 30
         web/http/document_root_shutdown.cpp)
-    # Owns an application with a short write timeout, a one-thread blocking
-    # pool and a connection-failure hook, then runs it without a pool.
-    ruvia_add_web_test(ruvia_file_response_failure_tests 30
-        web/http/file_response_failure.cpp)
     # Owns named fixed origins and redirect policies on the process application.
     ruvia_add_web_test(ruvia_http_client_api_tests 60
         web/client/client_ref_and_response.cpp)
@@ -440,34 +421,46 @@ if(RUVIA_BUILD_WEB)
 endif()
 
 if(RUVIA_BUILD_DB)
-    set(_ruvia_db_unit_sources)
-    if(RUVIA_ENABLE_REDIS)
-        list(APPEND _ruvia_db_unit_sources
-            web/db/redis_client.cpp
-            web/db/redis_repository.cpp
-        )
-    endif()
     if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-        list(APPEND _ruvia_db_unit_sources
-            web/db/cache_invalidation.cpp
+        set(_ruvia_db_offline_sources
+            web/db/cache_invalidation_offline.cpp
+            web/db/query_compiler.cpp
+        )
+        if(RUVIA_ENABLE_POSTGRESQL)
+            list(APPEND _ruvia_db_offline_sources
+                web/db/query_pg_compiler.cpp
+            )
+        endif()
+        ruvia_add_db_test(ruvia_db_offline_tests 120 ${_ruvia_db_offline_sources})
+
+        set(_ruvia_db_sql_sources
+            web/db/cache_invalidation_live.cpp
             web/db/entity.cpp
             web/db/pool.cpp
-            web/db/query.cpp
+            web/db/query_live.cpp
             web/db/repository.cpp
             web/db/schema.cpp
         )
+        if(RUVIA_ENABLE_MARIADB)
+            list(APPEND _ruvia_db_sql_sources
+                web/db/mariadb_pipeline.cpp
+                web/db/mariadb_statements.cpp
+            )
+        endif()
+        if(RUVIA_ENABLE_POSTGRESQL)
+            list(APPEND _ruvia_db_sql_sources
+                web/db/pipeline.cpp
+            )
+        endif()
+        ruvia_add_db_test(ruvia_db_sql_tests 300 ${_ruvia_db_sql_sources})
     endif()
-    if(RUVIA_ENABLE_MARIADB)
-        list(APPEND _ruvia_db_unit_sources
-            web/db/mariadb_pipeline.cpp
-            web/db/mariadb_statements.cpp
+    if(RUVIA_ENABLE_REDIS)
+        ruvia_add_db_test(ruvia_redis_tests 240
+            web/db/redis_commands_live.cpp
+            web/db/redis_pool_and_lifecycle.cpp
+            web/db/redis_protocol_and_batches.cpp
+            web/db/redis_repository.cpp
+            web/db/redis_subscription.cpp
         )
     endif()
-    if(RUVIA_ENABLE_POSTGRESQL)
-        list(APPEND _ruvia_db_unit_sources
-            web/db/pipeline.cpp
-        )
-    endif()
-
-    ruvia_add_db_test(ruvia_db_unit_tests 360 ${_ruvia_db_unit_sources})
 endif()

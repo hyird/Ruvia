@@ -1,13 +1,13 @@
-#include <algorithm>
+#include "http2_session_internal.h"
+
+#if defined(RUVIA_ENABLE_HTTP2)
+
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <limits>
-#include <memory>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -15,7 +15,6 @@
 #include <system_error>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <asio/any_io_executor.hpp>
 #include <asio/bind_executor.hpp>
@@ -26,802 +25,33 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "context_access.h"
-#include "http1_session_state.h"
 #include "http_multiplexed_stream_access.h"
 #include "http_request_admission.h"
 #include "http_validated_trailers_access.h"
-#include "indexed_stream_table.h"
 #include "multiplexed_session_dispatch.h"
 #include "multiplexed_stream_state.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
-#include "route_stream_dispatch.h"
 #include "route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/event_loop_ref.h"
-#include "ruvia/function_ref.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_error.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
-#include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
-#include "ruvia/http_response_stream.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/middleware.h"
-#include "ruvia/operation_abort.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/stop_token.h"
-#include "ruvia/streaming.h"
 #include "ruvia/task.h"
-#include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_signal.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
-#include "transport_stream_end.h"
 #include "worker_connections.h"
-
-namespace ruvia {
-class http_response;
-class http_buffered_response_write_plan;
-}  // namespace ruvia
 
 namespace ruvia::detail {
 namespace {
 
-constexpr std::size_t http2_data_output_credit_bytes = 16 * 1024;
-constexpr std::size_t http2_data_output_credit_slots = 4;
-
-// Four frame-sized DATA reservations bound encoded DATA at 64 KiB per
-// connection through socket completion. HTTP/2 control frames have independent
-// protocol output storage and are deliberately not included in this bound.
-class http2_data_output_budget final {
-public:
-    explicit http2_data_output_budget(const worker_ref& worker_value) :
-        changed_(worker_value) {}
-    http2_data_output_budget(worker_ref&&) = delete;
-    http2_data_output_budget(const worker_ref&&) = delete;
-    http2_data_output_budget(const http2_data_output_budget&) = delete;
-    http2_data_output_budget& operator=(const http2_data_output_budget&) = delete;
-
-    // Only waiting admission is scoped here. A granted slot belongs to the
-    // session ledger until its queued and in-flight bytes have drained.
-    class admission_wait final {
-    public:
-        explicit admission_wait(http2_data_output_budget& budget) noexcept :
-            budget_(budget) {}
-        admission_wait(const admission_wait&) = delete;
-        admission_wait& operator=(const admission_wait&) = delete;
-        admission_wait(admission_wait&&) = delete;
-        admission_wait& operator=(admission_wait&&) = delete;
-        ~admission_wait() {
-            leave_wait();
-        }
-
-        [[nodiscard]] bool try_acquire(http_stream_id stream_id) noexcept {
-            if (budget_.try_acquire(stream_id, waiting_)) {
-                leave_wait();
-                return true;
-            }
-            if (!std::exchange(waiting_, true)) {
-                ++budget_.waiting_streams_;
-            }
-            return false;
-        }
-
-    private:
-        void leave_wait() noexcept {
-            if (std::exchange(waiting_, false)) {
-                --budget_.waiting_streams_;
-                // Only the last remaining waiter becomes newly eligible to
-                // reuse a held stream's otherwise idle slots.
-                if (budget_.waiting_streams_ == 1 && std::ranges::find(budget_.held_, 0) != budget_.held_.end()) {
-                    budget_.changed_.notify();
-                }
-            }
-        }
-
-        http2_data_output_budget& budget_;
-        bool waiting_{false};
-    };
-
-    [[nodiscard]] bool try_acquire(http_stream_id stream_id, bool counted_waiter) noexcept {
-        if (waiting_streams_ > static_cast<std::size_t>(counted_waiter) && std::ranges::find(held_, stream_id) != held_.end()) {
-            return false;
-        }
-        for (std::size_t i = 0; i < held_.size(); ++i) {
-            if (held_[i] == 0) {
-                held_[i] = stream_id;
-                admission_order_[admission_order_size_++] = static_cast<std::uint8_t>(i);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    [[nodiscard]] std::size_t try_acquire_up_to(http_stream_id stream_id, std::size_t max_slots) noexcept {
-        if (max_slots == 0) {
-            return 0;
-        }
-        if (waiting_streams_ != 0) {
-            return try_acquire(stream_id, false) ? 1 : 0;
-        }
-        std::size_t acquired = 0;
-        for (std::size_t i = 0; i < held_.size() && acquired < max_slots; ++i) {
-            if (held_[i] == 0) {
-                held_[i] = stream_id;
-                admission_order_[admission_order_size_++] = static_cast<std::uint8_t>(i);
-                ++acquired;
-            }
-        }
-        return acquired;
-    }
-
-    void commit_acquired_slots(http_stream_id stream_id, std::size_t acquired_slots, std::size_t consumed_bytes) noexcept {
-        if (acquired_slots == 0) {
-            return;
-        }
-        std::array<std::size_t, http2_data_output_credit_slots> slots{};
-        std::size_t found = 0;
-        for (auto pos = admission_order_size_; pos != 0 && found < acquired_slots; --pos) {
-            const auto slot = static_cast<std::size_t>(admission_order_[pos - 1]);
-            if (held_[slot] == stream_id && progress_[slot].queued_ == 0 && progress_[slot].in_flight_ == 0) {
-                slots[acquired_slots - 1 - found] = slot;
-                ++found;
-            }
-        }
-        if (found != acquired_slots) {
-            std::terminate();
-        }
-        std::size_t remaining = consumed_bytes;
-        for (std::size_t idx = 0; idx < acquired_slots; ++idx) {
-            const auto slot = slots[idx];
-            const auto chunk = (std::min)(remaining, http2_data_output_credit_bytes);
-            if (chunk != 0) {
-                progress_[slot].queued_ = chunk;
-                remaining -= chunk;
-            } else {
-                clear(slot);
-            }
-        }
-        if (remaining != 0) {
-            std::terminate();
-        }
-    }
-
-    [[nodiscard]] worker_signal::wait_operation wait() & {
-        return changed_.wait();
-    }
-    worker_signal::wait_operation wait() && = delete;
-
-    void release(http_stream_id stream_id) noexcept {
-        for (std::size_t i = 0; i < held_.size(); ++i) {
-            if (held_[i] == stream_id) {
-                cancelled_[i] = true;
-                if (progress_[i].queued_ == 0 && progress_[i].in_flight_ == 0) {
-                    clear(i);
-                }
-            }
-        }
-    }
-
-    void note_data_output(http_stream_id stream_id, std::size_t bytes_value) noexcept {
-        // DATA bytes retain their order within each stream, even when other
-        // streams' frames interleave or one batch contains several reservations.
-        for (std::size_t position = 0; position < admission_order_size_ && bytes_value != 0; ++position) {
-            const auto i = admission_order_[position];
-            if (held_[i] == stream_id) {
-                const auto emitted = (std::min)(bytes_value, progress_[i].queued_);
-                progress_[i].queued_ -= emitted;
-                progress_[i].in_flight_ += emitted;
-                bytes_value -= emitted;
-            }
-        }
-        if (bytes_value != 0) {
-            std::terminate();
-        }
-    }
-
-    // Stream removal is not evidence that serialized DATA crossed the socket.
-    void release_and_reconcile(http_stream_id stream_id, const ruvia::http2_connection& connection) noexcept {
-        release(stream_id);
-        reconcile(connection, false);
-    }
-
-    void reconcile(const ruvia::http2_connection& connection, bool socket_write_completed) noexcept {
-        for (std::size_t i = 0; i < held_.size(); ++i) {
-            const auto stream_id = held_[i];
-            if (stream_id == 0) {
-                continue;
-            }
-            auto& progress = progress_[i];
-            if (socket_write_completed) {
-                progress.in_flight_ = 0;
-            }
-            if (cancelled_[i] && progress.queued_ != 0 && connection.pending_data_output_bytes(stream_id) == 0) {
-                progress.queued_ = 0;
-            }
-            if (progress.queued_ == 0 && progress.in_flight_ == 0) {
-                clear(i);
-            }
-        }
-    }
-
-    void wake() noexcept {
-        changed_.notify();
-    }
-
-private:
-    // Admission synchronously submits or releases its reservation before
-    // yielding. Each byte is then either queued in the core or held by the writer.
-    struct credit_progress final {
-        std::size_t queued_{};
-        std::size_t in_flight_{};
-    };
-
-    void clear(std::size_t i) noexcept {
-        held_[i] = 0;
-        progress_[i] = {};
-        cancelled_[i] = false;
-        std::size_t position = 0;
-        while (position < admission_order_size_ && admission_order_[position] != i) {
-            ++position;
-        }
-        if (position == admission_order_size_) {
-            std::terminate();
-        }
-        for (; position + 1 < admission_order_size_; ++position) {
-            admission_order_[position] = admission_order_[position + 1];
-        }
-        --admission_order_size_;
-        changed_.notify();
-    }
-
-    worker_signal changed_;
-    std::array<http_stream_id, http2_data_output_credit_slots> held_{};
-    std::array<credit_progress, http2_data_output_credit_slots> progress_{};
-    std::array<bool, http2_data_output_credit_slots> cancelled_{};
-    std::array<std::uint8_t, http2_data_output_credit_slots> admission_order_{};
-    std::size_t admission_order_size_{0};
-    std::size_t waiting_streams_{0};
-};
-
-// Web-side state of one HTTP/2 stream: the shared request stream state plus
-// the owned request head and, for a pushed stream, its parent.
-class http2_sans_io_stream_runtime final : public multiplexed_request_stream_state {
-public:
-    // The owning table resolves metadata and body resources before construction.
-    explicit http2_sans_io_stream_runtime(http_stream_id stream_id, inbound_buffer_account* inbound = nullptr) noexcept :
-        multiplexed_request_stream_state(inbound),
-        stream_id_(stream_id) {}
-    ~http2_sans_io_stream_runtime() {
-        // Return any held receive credit when the stream runtime retires.
-        discard_body();
-    }
-
-    void bind_push_parent(http_stream_id id) noexcept {
-        push_parent_ = id;
-    }
-    [[nodiscard]] http_stream_id push_parent() const noexcept {
-        return push_parent_;
-    }
-    [[nodiscard]] http_stream_id stream_id() const noexcept {
-        return stream_id_;
-    }
-    void mark_response_ended() noexcept {
-        response_ended_ = true;
-    }
-    [[nodiscard]] bool response_ended() const noexcept {
-        return response_ended_;
-    }
-
-    [[nodiscard]] bool hold_request_head(http_stream_request_head_event&& request_head) noexcept {
-        if (request_head_ || request_head.stream_id() != stream_id_) {
-            return false;
-        }
-        request_head_.emplace(std::move(request_head));
-        return true;
-    }
-
-    [[nodiscard]] http_stream_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
-        return request_head_ ? &*request_head_ : nullptr;
-    }
-    http_stream_request_head_event* request_head() && = delete;
-
-private:
-    http_stream_id stream_id_;
-    http_stream_id push_parent_{};
-    bool response_ended_{false};
-    std::optional<http_stream_request_head_event> request_head_;
-};
-
-using http2_stream_table = indexed_stream_table<http_stream_id, http2_sans_io_stream_runtime>;
-
-// Wait for payload window availability. Input processing wakes the Web-owned
-// signal even when SETTINGS/WINDOW_UPDATE produces no application event.
-// Stream existence, abort and session end are re-checked after every wake.
-// The session resets a stream whose wait outlasts write_timeout_ (Pingora
-// bounds the h2 capacity wait by its write timeout), which ends it as aborted.
-[[nodiscard]] task<bool> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted = nullptr);
-
-enum class http2_stream_data_write_status : std::uint8_t {
-    completed,
-    local_aborted,
-    session_terminated,
-    peer_closed,
-    invalid_state,
-    content_length_exceeded,
-};
-
-struct http2_stream_data_submit_result final {
-    http_data_submit_result progress_{};
-    // Only invalid_state or content_length_exceeded; no bytes were consumed.
-    std::optional<http2_stream_data_write_status> failure_{};
-};
-
-// Submits caller-owned input with a credit-sized payload allowance, retaining
-// each unconsumed suffix until window and output credit are available.
-// An empty END_STREAM takes no output credit but, like any DATA frame, waits
-// for both send windows to be positive. The caller keeps bytes alive.
-[[nodiscard]] task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http_stream_end end_stream, const bool* aborted = nullptr);
-
-class http2_sans_io_session_engine;
-
-// Streams of one connection that may open or read a file body on the blocking
-// pool at once. The rest wait holding no read buffer and no pool task. Equal
-// to the DATA output credit slots: more concurrent reads could not be
-// submitted any sooner.
-constexpr std::size_t http2_file_read_slots = http2_data_output_credit_slots;
-
-// Non-transport HTTP/2 buffered/file response driver. The session template owns
-// socket reads/writes and event dispatch; this object owns the single response
-// commit, DATA backpressure, the file body (through response_file_source), and
-// the typed terminal result chain. Keeping it non-template compiles that policy
-// once for plain and TLS sessions. A stream it cannot complete is reset through
-// the owning session's single reset entry point.
-//
-// A file body is validated before HEADERS without being read. Each later
-// chunk is read only after the peer granted send window, at most that much,
-// while holding one of http2_file_read_slots through its DATA submission.
-class http2_buffered_response_writer final {
-public:
-    http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_stream_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io);
-
-    http2_buffered_response_writer(const http2_buffered_response_writer&) = delete;
-    http2_buffered_response_writer& operator=(const http2_buffered_response_writer&) = delete;
-    http2_buffered_response_writer(http2_buffered_response_writer&&) = delete;
-    http2_buffered_response_writer& operator=(http2_buffered_response_writer&&) = delete;
-
-    [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan);
-
-private:
-    struct stream_adapter;
-
-    [[nodiscard]] task<http2_stream_data_write_status> write_data(http_stream_id stream_id, std::string_view chunk, http_stream_end end_stream);
-    [[nodiscard]] bool try_submit_memory_body_sync(http_stream_id stream_id, std::string_view& body);
-    [[nodiscard]] bool stream_ended(http_stream_id stream_id) const noexcept;
-    void wake_writer() noexcept;
-
-    http2_sans_io_session_engine& session_;
-    ruvia::http2_connection& connection_;
-    http2_stream_table& stream_runtimes_;
-    worker_signal& write_signal_;
-    http2_data_output_budget& output_budget_;
-    response_file_io file_io_;
-    multiplexed_file_read_limiter file_reads_;
-};
-
-// Same-executor session state. Writer submission is recorded before co_spawn
-// can invoke completion inline; completion remains true before reader stopping.
-class http2_sans_io_session_lifecycle final {
-public:
-    [[nodiscard]] bool write_failed() const noexcept {
-        return write_failed_;
-    }
-
-    [[nodiscard]] bool stopping() const noexcept {
-        return stopping_;
-    }
-
-    [[nodiscard]] bool writer_join_pending() const noexcept {
-        return writer_ == writer_state::submitted;
-    }
-
-    void mark_writer_submitted() noexcept {
-        if (writer_ != writer_state::not_submitted) {
-            std::terminate();
-        }
-        writer_ = writer_state::submitted;
-    }
-
-    void mark_writer_launch_failed() noexcept {
-        if (writer_ == writer_state::submitted) {
-            writer_ = writer_state::not_submitted;
-        }
-    }
-
-    void mark_write_failed() noexcept {
-        write_failed_ = true;
-    }
-
-    void begin_stopping() noexcept {
-        stopping_ = true;
-    }
-
-    void mark_writer_done() noexcept {
-        if (writer_ != writer_state::submitted) {
-            std::terminate();
-        }
-        writer_ = writer_state::completed;
-    }
-
-    void record_writer_failure(std::exception_ptr failure) noexcept {
-        if (writer_failure_ == nullptr) {
-            writer_failure_ = std::move(failure);
-        }
-    }
-
-    void rethrow_writer_failure() const {
-        if (writer_failure_ != nullptr) {
-            std::rethrow_exception(writer_failure_);
-        }
-    }
-
-private:
-    enum class writer_state : std::uint8_t { not_submitted,
-        submitted,
-        completed };
-    writer_state writer_{writer_state::not_submitted};
-    bool write_failed_{false};
-    bool stopping_{false};
-    std::exception_ptr writer_failure_;
-};
-// Transport-independent application driver for one HTTP/2 connection. The
-// transport wrapper owns only socket/TLS reads and writes; protocol event
-// dispatch, route execution, stream lifetime, and joins compile once.
-class http2_sans_io_session_engine final {
-public:
-    http2_sans_io_session_engine(asio::any_io_executor executor, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value);
-
-    http2_sans_io_session_engine(const http2_sans_io_session_engine&) = delete;
-    http2_sans_io_session_engine& operator=(const http2_sans_io_session_engine&) = delete;
-    http2_sans_io_session_engine(http2_sans_io_session_engine&&) = delete;
-    http2_sans_io_session_engine& operator=(http2_sans_io_session_engine&&) = delete;
-
-    void drain_events();
-    [[nodiscard]] http2_feed_status feed_and_drain(std::string_view bytes);
-
-    [[nodiscard]] bool wants_write() const noexcept;
-    void take_output(std::string& output);
-    [[nodiscard]] bool write_failed() const noexcept;
-    [[nodiscard]] bool writer_should_exit() const noexcept;
-    [[nodiscard]] worker_signal::wait_operation wait_for_write();
-    void writer_write_failed(std::error_code error) noexcept;
-    void output_write_completed() noexcept;
-    void writer_submitting() noexcept;
-    void writer_launch_failed() noexcept;
-    void writer_completed(std::exception_ptr exception) noexcept;
-
-    [[nodiscard]] bool connection_failed() const noexcept;
-    [[nodiscard]] bool terminated() const noexcept;
-    // The drain completed: the final GOAWAY was written and either every stream
-    // ended, or a timeout's drain reached its bound with the write side idle and
-    // the remaining streams were cancelled.
-    [[nodiscard]] bool drain_finished() const noexcept;
-    // The peer ended its input (TCP FIN or TLS close_notify): it can open no
-    // further stream, so the final GOAWAY is queued for the writer to flush
-    // before the session ends (RFC 9113 §6.8). In-flight streams are cancelled
-    // with the session; their responses are not completed.
-    void peer_input_ended() noexcept;
-    void set_inactivity_phase() noexcept;
-    // Feeds one socket read. Only input that advanced a stream, or input the
-    // preface or an unfinished header block still owes (bounded by the
-    // initial-read clocks), renews the inactivity clock: PING, SETTINGS,
-    // WINDOW_UPDATE or PRIORITY traffic alone cannot hold an idle connection.
-    [[nodiscard]] http2_feed_status feed_read(std::string_view bytes);
-    // The connection's scanner entry: the reader times its phases, the
-    // writer runs the entry's write stall clock around each socket write.
-    [[nodiscard]] connection_scanner::entry& scanner_entry() const noexcept {
-        return session_.scanner_entry();
-    }
-    [[nodiscard]] inbound_buffer_account& inbound_buffers() noexcept {
-        return inbound_buffers_;
-    }
-    void wake_writer() noexcept;
-    void terminate(std::error_code error) noexcept;
-    // The one way a stream is reset outside the protocol's own event
-    // handling: queue RST_STREAM, stop the stream's waiters, release its DATA
-    // budget and wake the writer. A RST_STREAM that cannot be queued would
-    // leave the peer's stream open and counted against its concurrency limit,
-    // so that failure terminates the session.
-    void reset_stream_no_throw(http_stream_id stream_id, http2_error_code error) noexcept;
-    void mark_stream_response_ended(http_stream_id stream_id) noexcept {
-        if (auto* runtime = stream_runtimes_.find(stream_id)) {
-            runtime->mark_response_ended();
-        }
-    }
-    [[nodiscard]] task<void> finish();
-
-private:
-    void reset_event_stream(http_stream_id stream_id, http2_error_code error) noexcept;
-    [[nodiscard]] http2_sans_io_stream_runtime* resolve_stream_route(const http_stream_request_head_event& message_head);
-    void on_message_head(http_stream_request_head_event& message_head);
-    void on_body_chunk(http_stream_data_event& body_chunk);
-    void on_tunnel_data(http_stream_data_event& tunnel_data);
-    void on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end) noexcept;
-    void on_message_end(http_stream_message_end_event& message_end);
-    void on_stream_closed(const http_stream_closed_event& stream_closed) noexcept;
-    [[nodiscard]] bool push_request(http_stream_id associated_stream_id, http_request_head_view request);
-    [[nodiscard]] task<void> dispatch_one(http_stream_id stream_id);
-    [[nodiscard]] bool admit_stream(http_stream_id stream_id);
-    [[nodiscard]] bool mark_stream_tunnel(http_stream_id stream_id) noexcept;
-    void remove_stream_runtime(http_stream_id stream_id) noexcept;
-    // Scanner tick: resets each stream whose request body outlasted
-    // request_body_timeout_ / body_completion_timeout_, or whose send-window
-    // wait outlasted write_timeout_. Other streams are unaffected.
-    void expire_stream_deadlines(std::int64_t now_ms) noexcept;
-    void request_drain() noexcept;
-    void begin_drain() noexcept;
-    void arm_drain_timer() noexcept;
-    void drain_timer_expired() noexcept;
-    void finish_drain_if_ready() noexcept;
-
-    asio::any_io_executor executor_;
-    asio::ip::tcp::socket& socket_;
-    const route_table& routes_;
-    http2_sans_io_session_context session_;
-    inbound_buffer_account inbound_buffers_;
-    context_services base_services_;
-    std::string_view remote_address_;
-    ruvia::http2_connection connection_;
-    worker_signal write_signal_;
-    http2_data_output_budget output_budget_;
-    worker_signal handler_finished_;
-    worker_signal writer_finished_;
-    http2_sans_io_session_lifecycle lifecycle_;
-    multiplexed_session_termination termination_;
-    http_request_admission_policy admission_policy_;
-    http2_stream_table stream_runtimes_;
-    http2_buffered_response_writer buffered_response_writer_;
-    std::size_t active_handler_tasks_{0};
-    std::size_t accepted_request_heads_{0};
-    std::size_t tunnel_streams_{0};
-    bool drain_finished_{};
-    // A batch removed from protocol output still belongs to the socket writer.
-    bool output_write_in_flight_{};
-    bool has_pushed_streams_{};
-    // The phase last given to the scanner entry. Re-entering it would renew
-    // the inactivity clock (set_phase() is activity); only feed_read() decides
-    // which input does.
-    std::optional<connection_scanner::phase> inactivity_phase_;
-    // Scanner tick (per-stream deadlines) and drain callback.
-    connection_scanner::periodic_check_registration scanner_checks_;
-    // Declared last: destroyed (and so unregistered) before the state its
-    // completion touches.
-    multiplexed_drain_timer drain_timer_;
-};
-
-// Streaming request-body reader for the sans-I/O session; the body_reader facade wraps
-// it for handler consumption.
-// Admission always binds the runtime-owned signal before this facade can exist.
-class http2_sans_io_request_body_reader final : public multiplexed_request_body_reader_base<http2_sans_io_request_body_reader> {
-public:
-    static constexpr const char* terminated_error_message = "HTTP/2 connection ended during body read";
-    static constexpr const char* reset_error_message = "HTTP/2 request stream reset during body read";
-
-    // continue_output is non-null when the request carries a pending
-    // 100-continue expectation: the first read sends it, as the HTTP/1 reader
-    // does, so an unread content never prompts the client to send it.
-    http2_sans_io_request_body_reader(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_request_stream_state& state, multiplexed_stream_signal& signal, worker_signal& write_signal, http_interim_response_output* continue_output) noexcept :
-        multiplexed_request_body_reader_base(state, signal, continue_output),
-        connection_(connection),
-        stream_id_(stream_id),
-        write_signal_(write_signal) {}
-
-private:
-    friend class multiplexed_request_body_reader_base<http2_sans_io_request_body_reader>;
-
-    [[nodiscard]] bool stream_aborted() const noexcept {
-        return !state_.body_queue().ended() && connection_.stream_receive_status(stream_id_) == http2_stream_receive_status::closed;
-    }
-
-    [[nodiscard]] std::string_view pop_chunk() noexcept {
-        const auto chunk = state_.body_queue().pop();
-        // pop() returns the previous chunk's receive-window credit; the
-        // resulting WINDOW_UPDATE must reach the socket even if this reader
-        // now suspends while the peer is blocked on that window.
-        on_credit_returned();
-        return chunk;
-    }
-
-    void on_credit_returned() noexcept {
-        if (connection_.wants_write()) {
-            write_signal_.notify();
-        }
-    }
-
-    ruvia::http2_connection& connection_;
-    http_stream_id stream_id_;
-    worker_signal& write_signal_;
-};
-
-class http2_sans_io_response_stream_sink final : public multiplexed_response_stream_sink_base<http2_sans_io_response_stream_sink, http2_sans_io_stream_runtime> {
-public:
-    http2_sans_io_response_stream_sink(ruvia::http2_connection& connection, http_stream_id stream_id, http2_sans_io_stream_runtime& stream_runtime, worker_signal& write_signal, multiplexed_stream_signal& stream_signal, http2_data_output_budget& output_budget, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression, const http_cors_policy* cors) noexcept :
-        multiplexed_response_stream_sink_base(stream_runtime, stream_signal, request_method, codecs, response_coding, compression, cors),
-        connection_(connection),
-        stream_id_(stream_id),
-        write_signal_(write_signal),
-        output_budget_(output_budget) {}
-
-private:
-    friend class multiplexed_response_stream_sink_base<http2_sans_io_response_stream_sink, http2_sans_io_stream_runtime>;
-
-    static constexpr const char* terminated_error_message = "HTTP/2 connection ended during response stream";
-    static constexpr const char* sleep_terminated_error_message = "HTTP/2 connection ended during sleep";
-    static constexpr const char* reset_error_message = "HTTP/2 response stream reset";
-    static constexpr const char* sleep_reset_error_message = "HTTP/2 response stream reset during sleep";
-
-    [[nodiscard]] bool stream_aborted() const noexcept {
-        return connection_.stream_aborted(stream_id_);
-    }
-
-    void wake_writer() noexcept {
-        write_signal_.notify();
-    }
-
-    [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent) {
-        const auto head_result = connection_.submit_streaming_response_head(stream_id_, std::move(response), trailer_intent, detail::current_http_date_seconds());
-        if (head_result) {
-            if (head_result->head_disposition() == http_response_stream_head_disposition::message_ended) {
-                stream_.mark_response_ended();
-            }
-            return *head_result;
-        }
-        const auto head_error = head_result.error();
-        if (head_error == ruvia::http_response_head_error::peer_stream_limit_reached) {
-            // A promised push whose stream the client's concurrency limit
-            // cannot admit is cancelled; the connection is unaffected.
-            (void)connection_.submit_reset(stream_id_, ruvia::http2_error_code::cancel);
-            wake_writer();
-        }
-        if (head_error == ruvia::http_response_head_error::closed || head_error == ruvia::http_response_head_error::peer_stream_limit_reached) {
-            throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
-        }
-        throw std::logic_error("HTTP/2 streaming response head submission failed");
-    }
-
-    [[nodiscard]] task<http2_stream_data_write_status> write_encoded_data(std::string_view chunk) {
-        return write_http2_stream_data(connection_, stream_id_, &signal_, write_signal_, output_budget_, chunk, http_stream_end::keep_open);
-    }
-
-    void check_encoded_data_write(http2_stream_data_write_status status) {
-        switch (status) {
-            case http2_stream_data_write_status::completed:
-                return;
-            case http2_stream_data_write_status::session_terminated:
-                throw inbound_transport_error(signal_.terminal_error(), terminated_error_message);
-            case http2_stream_data_write_status::local_aborted:
-            case http2_stream_data_write_status::peer_closed:
-                throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
-            case http2_stream_data_write_status::invalid_state:
-                throw std::logic_error("invalid HTTP/2 response stream DATA state");
-            case http2_stream_data_write_status::content_length_exceeded:
-                throw std::length_error("HTTP/2 response exceeds Content-Length");
-        }
-    }
-
-    task<void> finish_stream_response(const http_response_trailer_section& trailer_section) {
-        // An empty trailer section ends the stream with an empty DATA frame,
-        // which needs both send windows open (RFC 9113 §6.9).
-        for (;;) {
-            http_finish_status result_value{};
-            try {
-                result_value = connection_.finish_response(stream_id_, trailer_section);
-            } catch (...) {
-                wake_writer();
-                throw;
-            }
-            wake_writer();
-            if (result_value == http_finish_status::accepted) {
-                stream_.mark_response_ended();
-                co_return;
-            }
-            if (result_value == http_finish_status::invalid_message) {
-                throw std::invalid_argument("HTTP/2 response cannot end: incomplete Content-Length or oversized trailer section");
-            }
-            if (result_value == http_finish_status::backpressured && co_await await_http2_send_window(connection_, stream_id_, &signal_)) {
-                continue;
-            }
-            throw_if_terminated();
-            throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);
-        }
-    }
-
-    ruvia::http2_connection& connection_;
-    http_stream_id stream_id_;
-    worker_signal& write_signal_;
-    http2_data_output_budget& output_budget_;
-};
-
-// Duplex CONNECT transport driven by one HTTP/2 session reader and writer.
-// Queued input retains its receive-window credit until the application consumes it.
-class http2_sans_io_tunnel_transport final : public multiplexed_tunnel_transport_base<http2_sans_io_tunnel_transport> {
-public:
-    http2_sans_io_tunnel_transport(http2_sans_io_session_engine& engine, ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_request_body_queue& body_queue, multiplexed_stream_signal& signal, worker_signal& write_signal, http2_data_output_budget& output_budget) noexcept :
-        multiplexed_tunnel_transport_base(signal, body_queue),
-        engine_(engine),
-        connection_(connection),
-        stream_id_(stream_id),
-        write_signal_(write_signal),
-        output_budget_(output_budget) {}
-
-    [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes_value, http_stream_end disposition) {
-        const auto status = co_await write_http2_stream_data(connection_, stream_id_, &signal_, write_signal_, output_budget_, bytes_value, disposition, &aborted_);
-        switch (status) {
-            case http2_stream_data_write_status::completed:
-                if (http_stream_ends(disposition)) {
-                    engine_.mark_stream_response_ended(stream_id_);
-                }
-                co_return std::error_code{};
-            case http2_stream_data_write_status::local_aborted:
-                co_return std::make_error_code(std::errc::operation_canceled);
-            case http2_stream_data_write_status::session_terminated:
-                co_return signal_.terminal_error();
-            case http2_stream_data_write_status::peer_closed:
-                co_return std::make_error_code(std::errc::connection_reset);
-            case http2_stream_data_write_status::invalid_state:
-            case http2_stream_data_write_status::content_length_exceeded:
-                co_return std::make_error_code(std::errc::protocol_error);
-        }
-        co_return std::make_error_code(std::errc::protocol_error);
-    }
-
-    // Malformed received data is a stream error of type PROTOCOL_ERROR
-    // (RFC 9113 section 8.1.1); any other abort cancels the stream.
-    void abort(duplex_abort_mode mode = duplex_abort_mode::normal) noexcept {
-        if (aborted_) {
-            return;
-        }
-        aborted_ = true;
-        engine_.reset_stream_no_throw(stream_id_, mode == duplex_abort_mode::malformed_payload ? http2_error_code::protocol_error : http2_error_code::cancel);
-        signal_.wake();
-    }
-
-private:
-    friend class multiplexed_tunnel_transport_base<http2_sans_io_tunnel_transport>;
-
-    void require_live() const {
-        if (aborted_ || signal_.terminated()) {
-            throw inbound_transport_error(aborted_ ? std::make_error_code(std::errc::operation_canceled) : signal_.terminal_error(), "HTTP/2 tunnel read");
-        }
-        if (signal_.stopped() || (!body_queue_.ended() && connection_.stream_receive_status(stream_id_) == http2_stream_receive_status::closed)) {
-            throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), "HTTP/2 tunnel read");
-        }
-    }
-
-    [[nodiscard]] bool receive_ended() const noexcept {
-        return body_queue_.ended();
-    }
-
-    void wake_writer() noexcept {
-        if (connection_.wants_write()) {
-            write_signal_.notify();
-        }
-    }
-
-    http2_sans_io_session_engine& engine_;
-    ruvia::http2_connection& connection_;
-    http_stream_id stream_id_;
-    worker_signal& write_signal_;
-    http2_data_output_budget& output_budget_;
-    bool aborted_{false};
-};
 struct response_output_target final {
     ::ruvia::http2_connection& connection_;
     worker_signal& writer_;
@@ -837,6 +67,135 @@ struct push_target final {
     auto& runtime = *stream_runtimes.try_emplace(stream_id, stream_id, body_account).first;
     return runtime.select_route(resolve_multiplexed_stream_route(routes_value, request_stream, request.method_, request.path_, request.authority_, request.protocol_)) ? &runtime : nullptr;
 }
+
+template <typename stream_type>
+task<void> run_http2_sans_io_writer(stream_type& stream, http2_sans_io_session_engine& engine) {
+    std::string write_scratch;
+    for (;;) {
+        while (engine.wants_write()) {
+            engine.take_output(write_scratch);
+            if (engine.write_failed()) {
+                continue;
+            }
+
+            std::error_code write_error;
+            {
+                // The reader keeps the entry in its own phase (readiness,
+                // awaiting a stream, active streams, or long_lived for an
+                // RFC 8441 tunnel); this clock lets write_timeout close a peer
+                // that stopped reading regardless. Every transfer renews it.
+                const connection_scanner::entry::write_scope write_stall_clock(engine.scanner_entry());
+                const auto write_result = co_await connection_gather_write(stream, std::array<asio::const_buffer, 1>{asio::buffer(write_scratch)});
+                write_error = write_result.error_;
+            }
+            if (write_error) {
+                engine.writer_write_failed(write_error);
+                continue;
+            }
+            engine.output_write_completed();
+            // Leave room for the frame header and string capacity growth, but keep retention bounded.
+            http_clear_string_retaining_small(write_scratch, http2_data_output_credit_slots * http2_data_output_credit_bytes + 4096);
+        }
+        if (engine.writer_should_exit()) {
+            co_return;
+        }
+        co_await engine.wait_for_write();
+    }
+}
+
+template <typename stream_type>
+task<http_connection_close> run_http2_sans_io_session_impl(stream_type& stream, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value, std::string_view initial_bytes) {
+    auto executor = asio::any_io_executor(stream.get_executor());
+    http2_sans_io_session_engine engine(executor, socket, routes_value, std::move(session_value));
+    const adopted_prefix_account_scope prefix_scope(stream, engine.inbound_buffers());
+
+    engine.writer_submitting();
+    try {
+        ruvia::async_start(run_http2_sans_io_writer(stream, engine), asio::bind_executor(executor, [&engine](std::exception_ptr exception) noexcept {
+            engine.writer_completed(exception);
+        }));
+    } catch (...) {
+        engine.writer_launch_failed();
+        engine.terminate(std::make_error_code(std::errc::operation_canceled));
+        throw;
+    }
+
+    std::error_code reader_terminal_error;
+    std::exception_ptr reader_failure;
+    try {
+        engine.drain_events();
+        if (!engine.connection_failed() && !initial_bytes.empty()) {
+            (void)engine.feed_and_drain(initial_bytes);
+        }
+        engine.wake_writer();
+
+        if (!engine.connection_failed() && !engine.terminated()) {
+            std::array<char, 16384> read_buffer;
+            for (;;) {
+                engine.set_inactivity_phase();
+                auto read_completion = co_await ruvia::async_asio<std::size_t>([&stream, &read_buffer](auto handler) mutable {
+                    stream.async_read_some(asio::buffer(read_buffer), std::move(handler));
+                });
+                const auto error = read_completion.code();
+                const auto bytes_read = read_completion.value();
+                if (error || bytes_read == 0) {
+                    reader_terminal_error = error ? error : std::make_error_code(std::errc::connection_reset);
+                    if (reader_terminal_error == asio::error::eof) {
+                        engine.peer_input_ended();
+                    }
+                    break;
+                }
+                const auto result_value = engine.feed_read(std::string_view(read_buffer.data(), bytes_read));
+                engine.wake_writer();
+                if (result_value == http2_feed_status::protocol_failure || engine.write_failed()) {
+                    if (result_value == http2_feed_status::protocol_failure) {
+                        reader_terminal_error = std::make_error_code(std::errc::protocol_error);
+                    }
+                    break;
+                }
+            }
+        }
+    } catch (...) {
+        reader_failure = std::current_exception();
+        reader_terminal_error = std::make_error_code(std::errc::operation_canceled);
+    }
+
+    if (!engine.terminated()) {
+        if (!reader_terminal_error) {
+            reader_terminal_error = engine.connection_failed() ? std::make_error_code(std::errc::protocol_error) : std::make_error_code(std::errc::connection_aborted);
+        }
+        engine.terminate(reader_terminal_error);
+    }
+
+    std::exception_ptr finish_failure;
+    try {
+        co_await engine.finish();
+    } catch (...) {
+        finish_failure = std::current_exception();
+    }
+    if (reader_failure != nullptr) {
+        std::rethrow_exception(reader_failure);
+    }
+    if (finish_failure != nullptr) {
+        std::rethrow_exception(finish_failure);
+    }
+    // A failed write leaves nothing to end gracefully. A clean peer end (FIN,
+    // or TLS close_notify) earns this side's final GOAWAY and close alert. A
+    // completed drain (request limit, or a timeout's drain at its
+    // bound) or a connection error ended the session with GOAWAY while peer
+    // frames may still arrive: close lingering (RFC 9113 §9.1, RFC 9112 §9.6).
+    // Transport errors close at once, and so does a stopping worker, whatever
+    // this mode.
+    if (engine.write_failed()) {
+        co_return http_connection_close::abort;
+    }
+    if (reader_terminal_error == asio::error::eof) {
+        co_return http_connection_close::notify;
+    }
+    co_return engine.drain_finished() || engine.connection_failed() ? http_connection_close::linger : http_connection_close::abort;
+}
+
+}  // namespace
 
 http2_sans_io_session_engine::http2_sans_io_session_engine(asio::any_io_executor executor, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value) :
     executor_(std::move(executor)),
@@ -1045,37 +404,25 @@ void http2_sans_io_session_engine::peer_input_ended() noexcept {
 }
 
 void http2_sans_io_session_engine::set_inactivity_phase() noexcept {
-    const auto next_phase = multiplexed_inactivity_phase({
-        .peer_settings_received_ = connection_.peer_settings().has_value(),
-        .header_block_in_progress_ = connection_.header_block_in_progress(),
-        .stream_active_ = !stream_runtimes_.empty() || active_handler_tasks_ != 0,
-        .tunnel_active_ = tunnel_streams_ != 0,
-    });
-    if (inactivity_phase_ == next_phase) {
-        return;
-    }
-    inactivity_phase_ = next_phase;
-    session_.scanner_entry().set_phase(next_phase);
+    update_multiplexed_inactivity_phase(inactivity_phase_, session_.scanner_entry(), {
+                                                                                         .peer_settings_received_ = connection_.peer_settings().has_value(),
+                                                                                         .header_block_in_progress_ = connection_.header_block_in_progress(),
+                                                                                         .stream_active_ = !stream_runtimes_.empty() || active_handler_tasks_ != 0,
+                                                                                         .tunnel_active_ = tunnel_streams_ != 0,
+                                                                                     });
 }
 
 void http2_sans_io_session_engine::expire_stream_deadlines(std::int64_t now_ms) noexcept {
     if (termination_.terminated()) {
         return;
     }
-    const auto& server = session_.options().server_;
-    // Reentrant-safe single pass: resetting an undispatched stream removes its
-    // runtime without invalidating traversal of the remaining entries.
-    stream_runtimes_.for_each([this, now_ms, &server](http_stream_id stream_id, http2_sans_io_stream_runtime& runtime) noexcept {
-        if (termination_.terminated()) {
-            return;
-        }
-        const auto expiry = check_multiplexed_stream_deadlines(runtime, now_ms, server);
-        if (expiry == multiplexed_stream_deadline_expiry::request_body) {
-            runtime.mark_request_body_closed();
-            reset_event_stream(stream_id, http2_error_code::cancel);
-        } else if (expiry == multiplexed_stream_deadline_expiry::output_wait) {
-            reset_event_stream(stream_id, http2_error_code::cancel);
-        }
+    expire_multiplexed_stream_deadlines(
+        stream_runtimes_, now_ms, session_.options().server_,
+        [this](const http2_sans_io_stream_runtime&) noexcept {
+        return termination_.terminated();
+    },
+        [this](http_stream_id stream_id) noexcept {
+        reset_event_stream(stream_id, http2_error_code::cancel);
     });
 }
 
@@ -1267,11 +614,6 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
         const auto expectation_plan = request_head->expectation_plan(http_unsupported_expectation_policy::reject);
         auto admission_services = base_services_;
         const auto& initial = request_head->snapshot();
-        admission_services.bind_body_state({
-            .framing_ = initial.body_open_ ? request_body_framing::multiplexed : request_body_framing::none,
-            .content_length_ = initial.declared_content_length_,
-            .initial_end_stream_ = (stream_id & 1U) != 0 ? std::optional(initial.initial_end_stream_) : std::nullopt,
-        });
         auto reset_request = [this, stream_id](request_reset_code error) {
             const auto* code = std::get_if<http2_error_code>(&error);
             reset_stream_no_throw(stream_id, code != nullptr ? *code : http2_error_code::cancel);
@@ -1280,13 +622,13 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             return stream_runtime->priority();
         };
         request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
-        admission_services.bind_stream_control(stream_control);
-        admission_services.bind_request_channels({
-            .interim_output_ = &interim_output,
-            .connection_advertisements_ = &advertisements,
-            .push_output_ = &push_output,
-        });
-        admission_services.bind_request_trailers(stream_runtime->trailers(), &stream_runtime->trailers_published());
+        bind_multiplexed_request_services(
+            admission_services, *stream_runtime, initial, (stream_id & 1U) != 0 ? std::optional(initial.initial_end_stream_) : std::nullopt, false, stream_control,
+            {
+                .interim_output_ = &interim_output,
+                .connection_advertisements_ = &advertisements,
+                .push_output_ = &push_output,
+            });
 
         struct dispatch_adapter final {
             using body_reader_type = http2_sans_io_request_body_reader;
@@ -1342,11 +684,13 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
                 return *result;
             }
             [[nodiscard]] tunnel_transport_type finish_upgrade_commit(http_status_code status, context& context_value, http_response_tail& tail) const {
-                runtime_.mark_response_committed();
-                engine_.set_inactivity_phase();
-                context_access::commit_upgrade(context_value);
-                engine_.wake_writer();
-                tail.record_access(engine_.session_.options().access_log_, status);
+                const auto set_phase = [this]() noexcept {
+                    engine_.set_inactivity_phase();
+                };
+                const auto wake = [this]() noexcept {
+                    engine_.wake_writer();
+                };
+                commit_multiplexed_upgrade_common(runtime_, context_value, tail, engine_.session_.options().access_log_, status, set_phase, wake);
                 return tunnel_transport_type(engine_, engine_.connection_, stream_id_, runtime_.body_queue(), signal_, engine_.write_signal_, engine_.output_budget_);
             }
             void prepare_response_stream_dispatch() const noexcept {
@@ -1375,43 +719,47 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
 }
 
 bool http2_sans_io_session_engine::admit_stream(http_stream_id stream_id) {
-    bool counted = false;
-    try {
-        auto* runtime = stream_runtimes_.find(stream_id);
-        auto* signal = runtime != nullptr ? runtime->begin_dispatch(session_.services().worker(), termination_) : nullptr;
-        if (signal == nullptr) {
-            return false;
-        }
-        ++active_handler_tasks_;
-        counted = true;
-        ruvia::async_start(dispatch_one(stream_id), asio::bind_executor(executor_, [this](std::exception_ptr exception) noexcept {
-            if (exception != nullptr) {
-                // dispatch_one() contains its failures, so this is a broken invariant: the session's stream state is no longer trusted and the session ends. HTTP/3 keeps its connection, restoring the one stream outside the coroutine.
-                if (auto* lifecycle = base_services_.connection_lifecycle_value()) {
-                    lifecycle->note_exception(exception);
-                }
-                session_.options().connection_failure_.invoke(remote_address_, std::move(exception));
-                terminate(std::make_error_code(std::errc::operation_canceled));
-            }
-            --active_handler_tasks_;
-            set_inactivity_phase();
-            finish_drain_if_ready();
-            if (active_handler_tasks_ == 0) {
-                handler_finished_.notify();
-            }
-            wake_writer();
-        }));
-    } catch (...) {
-        if (counted) {
-            --active_handler_tasks_;
-        }
-        if (auto* runtime = stream_runtimes_.find(stream_id)) {
-            runtime->discard_body();
-        }
-        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
+    auto* runtime = stream_runtimes_.find(stream_id);
+    if (runtime == nullptr) {
         return false;
     }
-    return true;
+    struct admission_adapter final {
+        http2_sans_io_session_engine* engine_;
+        http_stream_id stream_id_;
+
+        void after_begin_dispatch(multiplexed_stream_signal&) const noexcept {}
+        [[nodiscard]] const asio::any_io_executor& executor() const noexcept {
+            return engine_->executor_;
+        }
+        [[nodiscard]] task<void> make_task() const {
+            return engine_->dispatch_one(stream_id_);
+        }
+        void on_task_finished(std::exception_ptr exception) const noexcept {
+            if (exception != nullptr) {
+                // dispatch_one() contains its failures, so this is a broken invariant: the session's stream state is no longer trusted and the session ends. HTTP/3 keeps its connection, restoring the one stream outside the coroutine.
+                if (auto* lifecycle = engine_->base_services_.connection_lifecycle_value()) {
+                    lifecycle->note_exception(exception);
+                }
+                engine_->session_.options().connection_failure_.invoke(engine_->remote_address_, std::move(exception));
+                engine_->terminate(std::make_error_code(std::errc::operation_canceled));
+            }
+        }
+        void on_launch_failed() const noexcept {
+            if (auto* stream_runtime = engine_->stream_runtimes_.find(stream_id_)) {
+                stream_runtime->discard_body();
+            }
+        }
+        void set_inactivity_phase() const noexcept {
+            engine_->set_inactivity_phase();
+        }
+        void finish_drain_if_ready() const noexcept {
+            engine_->finish_drain_if_ready();
+        }
+        void wake_writer() const noexcept {
+            engine_->wake_writer();
+        }
+    };
+    return admit_multiplexed_stream(admission_adapter{this, stream_id}, *runtime, session_.services().worker(), termination_, active_handler_tasks_, handler_finished_, session_.options(), remote_address_);
 }
 
 void http2_sans_io_session_engine::reset_event_stream(http_stream_id stream_id, http2_error_code error) noexcept {
@@ -1606,19 +954,7 @@ void http2_sans_io_session_engine::drain_events() {
     }
     // SETTINGS and WINDOW_UPDATE can restore DATA capacity without publishing
     // an application event; wake only the streams marked dirty by the engine.
-    const auto progress = http_multiplex_progress_access::peek(connection_);
-    if (progress.wake_all_) {
-        stream_runtimes_.for_each([](http2_sans_io_stream_runtime& runtime) noexcept {
-            runtime.wake_output_waiter();
-        });
-    } else {
-        for (const auto stream_id : progress.dirty_streams_) {
-            if (auto* runtime = stream_runtimes_.find(stream_id)) {
-                runtime->wake_output_waiter();
-            }
-        }
-    }
-    http_multiplex_progress_access::clear(connection_);
+    wake_multiplexed_output_waiters(connection_, stream_runtimes_);
 }
 
 http2_feed_status http2_sans_io_session_engine::feed_and_drain(std::string_view bytes_value) {
@@ -1651,135 +987,6 @@ task<void> http2_sans_io_session_engine::finish() {
     lifecycle_.rethrow_writer_failure();
 }
 
-template <typename stream_type>
-task<void> run_http2_sans_io_writer(stream_type& stream, http2_sans_io_session_engine& engine) {
-    std::string write_scratch;
-    for (;;) {
-        while (engine.wants_write()) {
-            engine.take_output(write_scratch);
-            if (engine.write_failed()) {
-                continue;
-            }
-
-            std::error_code write_error;
-            {
-                // The reader keeps the entry in its own phase (readiness,
-                // awaiting a stream, active streams, or long_lived for an
-                // RFC 8441 tunnel); this clock lets write_timeout close a peer
-                // that stopped reading regardless. Every transfer renews it.
-                const connection_scanner::entry::write_scope write_stall_clock(engine.scanner_entry());
-                const auto write_result = co_await connection_gather_write(stream, std::array<asio::const_buffer, 1>{asio::buffer(write_scratch)});
-                write_error = write_result.error_;
-            }
-            if (write_error) {
-                engine.writer_write_failed(write_error);
-                continue;
-            }
-            engine.output_write_completed();
-            // Leave room for the frame header and string capacity growth, but keep retention bounded.
-            http_clear_string_retaining_small(write_scratch, http2_data_output_credit_slots * http2_data_output_credit_bytes + 4096);
-        }
-        if (engine.writer_should_exit()) {
-            co_return;
-        }
-        co_await engine.wait_for_write();
-    }
-}
-
-template <typename stream_type>
-task<http_connection_close> run_http2_sans_io_session_impl(stream_type& stream, asio::ip::tcp::socket& socket, const route_table& routes_value, http2_sans_io_session_context session_value, std::string_view initial_bytes) {
-    auto executor = asio::any_io_executor(stream.get_executor());
-    http2_sans_io_session_engine engine(executor, socket, routes_value, std::move(session_value));
-    const adopted_prefix_account_scope prefix_scope(stream, engine.inbound_buffers());
-
-    engine.writer_submitting();
-    try {
-        ruvia::async_start(run_http2_sans_io_writer(stream, engine), asio::bind_executor(executor, [&engine](std::exception_ptr exception) noexcept {
-            engine.writer_completed(exception);
-        }));
-    } catch (...) {
-        engine.writer_launch_failed();
-        engine.terminate(std::make_error_code(std::errc::operation_canceled));
-        throw;
-    }
-
-    std::error_code reader_terminal_error;
-    std::exception_ptr reader_failure;
-    try {
-        engine.drain_events();
-        if (!engine.connection_failed() && !initial_bytes.empty()) {
-            (void)engine.feed_and_drain(initial_bytes);
-        }
-        engine.wake_writer();
-
-        if (!engine.connection_failed() && !engine.terminated()) {
-            std::array<char, 16384> read_buffer;
-            for (;;) {
-                engine.set_inactivity_phase();
-                auto read_completion = co_await ruvia::async_asio<std::size_t>([&stream, &read_buffer](auto handler) mutable {
-                    stream.async_read_some(asio::buffer(read_buffer), std::move(handler));
-                });
-                const auto error = read_completion.code();
-                const auto bytes_read = read_completion.value();
-                if (error || bytes_read == 0) {
-                    reader_terminal_error = error ? error : std::make_error_code(std::errc::connection_reset);
-                    if (reader_terminal_error == asio::error::eof) {
-                        engine.peer_input_ended();
-                    }
-                    break;
-                }
-                const auto result_value = engine.feed_read(std::string_view(read_buffer.data(), bytes_read));
-                engine.wake_writer();
-                if (result_value == http2_feed_status::protocol_failure || engine.write_failed()) {
-                    if (result_value == http2_feed_status::protocol_failure) {
-                        reader_terminal_error = std::make_error_code(std::errc::protocol_error);
-                    }
-                    break;
-                }
-            }
-        }
-    } catch (...) {
-        reader_failure = std::current_exception();
-        reader_terminal_error = std::make_error_code(std::errc::operation_canceled);
-    }
-
-    if (!engine.terminated()) {
-        if (!reader_terminal_error) {
-            reader_terminal_error = engine.connection_failed() ? std::make_error_code(std::errc::protocol_error) : std::make_error_code(std::errc::connection_aborted);
-        }
-        engine.terminate(reader_terminal_error);
-    }
-
-    std::exception_ptr finish_failure;
-    try {
-        co_await engine.finish();
-    } catch (...) {
-        finish_failure = std::current_exception();
-    }
-    if (reader_failure != nullptr) {
-        std::rethrow_exception(reader_failure);
-    }
-    if (finish_failure != nullptr) {
-        std::rethrow_exception(finish_failure);
-    }
-    // A failed write leaves nothing to end gracefully. A clean peer end (FIN,
-    // or TLS close_notify) earns this side's final GOAWAY and close alert. A
-    // completed drain (request limit, or a timeout's drain at its
-    // bound) or a connection error ended the session with GOAWAY while peer
-    // frames may still arrive: close lingering (RFC 9113 §9.1, RFC 9112 §9.6).
-    // Transport errors close at once, and so does a stopping worker, whatever
-    // this mode.
-    if (engine.write_failed()) {
-        co_return http_connection_close::abort;
-    }
-    if (reader_terminal_error == asio::error::eof) {
-        co_return http_connection_close::notify;
-    }
-    co_return engine.drain_finished() || engine.connection_failed() ? http_connection_close::linger : http_connection_close::abort;
-}
-
-}  // namespace
-
 task<http_connection_close> run_http2_sans_io_session(inbound_socket_stream& stream, const route_table& routes_value, http2_sans_io_session_context session_value, std::string_view initial_bytes) {
     return run_http2_sans_io_session_impl(stream, stream.lowest_layer(), routes_value, std::move(session_value), initial_bytes);
 }
@@ -1798,325 +1005,6 @@ task<http_connection_close> worker_connections::run_http2(stream_type& stream, t
 template task<http_connection_close> worker_connections::run_http2<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, context_services);
 template task<http_connection_close> worker_connections::run_http2<server_tls_stream>(server_tls_stream&, tcp_socket_type&, context_services);
 
-namespace {
-
-[[nodiscard]] http2_stream_data_write_status classify_aborted_write(const multiplexed_stream_signal* signal, const bool* aborted) noexcept {
-    if (aborted != nullptr && *aborted) {
-        return http2_stream_data_write_status::local_aborted;
-    }
-    if (signal != nullptr && signal->terminated()) {
-        return http2_stream_data_write_status::session_terminated;
-    }
-    return http2_stream_data_write_status::peer_closed;
-}
-
-task<bool> await_http2_send_window(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, const bool* aborted) {
-    // Marks the whole wait, across wakes that find no capacity, so the
-    // session's write_timeout check sees one continuous stall.
-    std::optional<multiplexed_stream_signal::output_wait_guard> wait_guard;
-    for (;;) {
-        if ((aborted != nullptr && *aborted) || connection.stream_aborted(stream_id) || signal == nullptr || signal->terminated()) {
-            co_return false;
-        }
-        const auto window = connection.send_window_state(stream_id);
-        if (!window) {
-            co_return false;
-        }
-        if (window->available_ != 0) {
-            co_return true;
-        }
-        if (!wait_guard.has_value()) {
-            wait_guard.emplace(*signal);
-        }
-        co_await signal->wait();
-    }
-}
-
-http2_stream_data_submit_result submit_http2_stream_data_multi(ruvia::http2_connection& connection, http_stream_id stream_id, worker_signal& write_signal, http2_data_output_budget& output_budget, std::size_t acquired_slots, std::string_view bytes, http_stream_end end_stream) {
-    struct multi_submission_completion final {
-        http2_data_output_budget& budget_;
-        worker_signal& write_signal_;
-        http_stream_id stream_id_;
-        std::size_t uncommitted_slots_;
-        ~multi_submission_completion() noexcept {
-            if (uncommitted_slots_ != 0) {
-                budget_.commit_acquired_slots(stream_id_, uncommitted_slots_, 0);
-            }
-            write_signal_.notify();
-        }
-    } completion{output_budget, write_signal, stream_id, acquired_slots};
-    try {
-        const auto max_bytes = acquired_slots != 0 ? acquired_slots * http2_data_output_credit_bytes : http2_data_output_credit_bytes;
-        const auto progress = connection.submit_data(stream_id, bytes, end_stream, max_bytes);
-        output_budget.commit_acquired_slots(stream_id, acquired_slots, progress.consumed_bytes_);
-        completion.uncommitted_slots_ = 0;
-        if (progress.status_ == http_data_submit_status::invalid_message) {
-            return {.failure_ = http2_stream_data_write_status::content_length_exceeded};
-        }
-        return {.progress_ = progress};
-    } catch (const std::logic_error&) {
-        return {.failure_ = http2_stream_data_write_status::invalid_state};
-    }
-}
-
-task<http2_stream_data_write_status> write_http2_stream_data(ruvia::http2_connection& connection, http_stream_id stream_id, multiplexed_stream_signal* signal, worker_signal& write_signal, http2_data_output_budget& output_budget, std::string_view bytes, http_stream_end end_stream, const bool* aborted) {
-    // The caller owns the suffix until consumed. Each reservation covers only
-    // encoded payload and remains charged through socket write completion.
-    std::optional<multiplexed_stream_signal::output_operation_guard> operation;
-    if (signal != nullptr) {
-        operation.emplace(*signal);
-    }
-    for (;;) {
-        if (aborted != nullptr && *aborted) {
-            co_return http2_stream_data_write_status::local_aborted;
-        }
-        if (signal != nullptr && signal->terminated()) {
-            co_return http2_stream_data_write_status::session_terminated;
-        }
-        if (signal == nullptr) {
-            co_return http2_stream_data_write_status::peer_closed;
-        }
-        // Match the protocol engine's nghttp2 backpressure contract, including
-        // empty END_STREAM DATA.
-        std::size_t available_window = 0;
-        if (!bytes.empty() || http_stream_ends(end_stream)) {
-            const auto window = connection.send_window_state(stream_id);
-            if (!window || connection.stream_aborted(stream_id)) {
-                co_return classify_aborted_write(signal, aborted);
-            }
-            if (window->available_ == 0) {
-                if (!(co_await await_http2_send_window(connection, stream_id, signal, aborted))) {
-                    co_return classify_aborted_write(signal, aborted);
-                }
-                const auto refreshed = connection.send_window_state(stream_id);
-                available_window = refreshed ? refreshed->available_ : 0;
-            } else {
-                available_window = window->available_;
-            }
-        }
-        std::size_t acquired_slots = 0;
-        if (!bytes.empty()) {
-            const auto sendable = available_window != 0 ? (std::min)(bytes.size(), available_window) : bytes.size();
-            const auto needed_slots = (std::min)(http2_data_output_credit_slots, (sendable - 1) / http2_data_output_credit_bytes + 1);
-            acquired_slots = output_budget.try_acquire_up_to(stream_id, needed_slots);
-            if (acquired_slots == 0) {
-                http2_data_output_budget::admission_wait admission(output_budget);
-                while (!admission.try_acquire(stream_id)) {
-                    co_await output_budget.wait();
-                    if ((aborted != nullptr && *aborted) || signal->terminated() || connection.stream_aborted(stream_id)) {
-                        co_return classify_aborted_write(signal, aborted);
-                    }
-                }
-                acquired_slots = 1;
-            }
-        }
-        const auto submitted = submit_http2_stream_data_multi(connection, stream_id, write_signal, output_budget, acquired_slots, bytes, end_stream);
-        if (submitted.failure_) {
-            co_return *submitted.failure_;
-        }
-        const auto& result_value = submitted.progress_;
-        bytes.remove_prefix(result_value.consumed_bytes_);
-        if (result_value.status_ == http_data_submit_status::complete) {
-            co_return http2_stream_data_write_status::completed;
-        }
-        if (result_value.status_ == http_data_submit_status::closed) {
-            co_return http2_stream_data_write_status::peer_closed;
-        }
-        if (result_value.status_ == http_data_submit_status::expectation_pending) {
-            co_await signal->wait();
-        }
-    }
-}
-
-[[nodiscard]] bool data_write_failed(http2_stream_data_write_status status) noexcept {
-    switch (status) {
-        case http2_stream_data_write_status::completed:
-        case http2_stream_data_write_status::local_aborted:
-        case http2_stream_data_write_status::session_terminated:
-        case http2_stream_data_write_status::peer_closed:
-            return false;
-        case http2_stream_data_write_status::invalid_state:
-        case http2_stream_data_write_status::content_length_exceeded:
-            return true;
-    }
-    return true;
-}
-
-http2_buffered_response_writer::http2_buffered_response_writer(http2_sans_io_session_engine& session, ruvia::http2_connection& connection, http2_stream_table& stream_runtimes, worker_signal& write_signal, http2_data_output_budget& output_budget, response_file_io file_io) :
-    session_(session),
-    connection_(connection),
-    stream_runtimes_(stream_runtimes),
-    write_signal_(write_signal),
-    output_budget_(output_budget),
-    file_io_(std::move(file_io)),
-    file_reads_(file_io_.worker_, http2_file_read_slots) {}
-void http2_buffered_response_writer::wake_writer() noexcept {
-    write_signal_.notify();
-}
-
-bool http2_buffered_response_writer::stream_ended(http_stream_id stream_id) const noexcept {
-    if (connection_.stream_aborted(stream_id)) {
-        return true;
-    }
-    auto* runtime = stream_runtimes_.find(stream_id);
-    auto* signal = runtime != nullptr ? runtime->signal() : nullptr;
-    return signal != nullptr && signal->terminated();
-}
-
-task<http2_stream_data_write_status> http2_buffered_response_writer::write_data(http_stream_id stream_id, std::string_view chunk, http_stream_end end_stream) {
-    auto* runtime = stream_runtimes_.find(stream_id);
-    auto* signal = runtime != nullptr ? runtime->signal() : nullptr;
-    return write_http2_stream_data(connection_, stream_id, signal, write_signal_, output_budget_, chunk, end_stream);
-}
-
-struct http2_buffered_response_writer::stream_adapter final {
-    http2_buffered_response_writer& writer_;
-    http_stream_id stream_id_;
-
-    [[nodiscard]] bool stream_ended() const noexcept {
-        return writer_.stream_ended(stream_id_);
-    }
-    void reset_internal_error() const noexcept {
-        writer_.session_.reset_stream_no_throw(stream_id_, http2_error_code::internal_error);
-    }
-    void on_file_body_start() const noexcept {
-        writer_.wake_writer();
-    }
-    [[nodiscard]] task<bool> await_send_capacity() const {
-        auto* runtime = writer_.stream_runtimes_.find(stream_id_);
-        return await_http2_send_window(writer_.connection_, stream_id_, runtime != nullptr ? runtime->signal() : nullptr);
-    }
-    [[nodiscard]] std::optional<std::size_t> available_send_capacity() const noexcept {
-        const auto window = writer_.connection_.send_window_state(stream_id_);
-        return window ? std::optional(window->available_) : std::nullopt;
-    }
-    [[nodiscard]] task<void> finish_file_body() const {
-        if (co_await writer_.write_data(stream_id_, {}, http_stream_end::end_stream) != http2_stream_data_write_status::completed) {
-            reset_internal_error();
-        } else if (auto* runtime = writer_.stream_runtimes_.find(stream_id_)) {
-            runtime->mark_response_ended();
-        }
-    }
-    [[nodiscard]] bool stream_aborted_before_chunk() const noexcept {
-        return writer_.connection_.stream_aborted(stream_id_);
-    }
-    [[nodiscard]] task<http2_stream_data_write_status> write_file_chunk(std::string_view bytes) const {
-        return writer_.write_data(stream_id_, bytes, http_stream_end::keep_open);
-    }
-    [[nodiscard]] bool file_chunk_written(http2_stream_data_write_status status) const noexcept {
-        if (data_write_failed(status)) {
-            reset_internal_error();
-        }
-        return status == http2_stream_data_write_status::completed;
-    }
-    [[nodiscard]] std::optional<multiplexed_committed_head> submit_head(const http_response& response, http_buffered_response_write_plan write_plan) const {
-        const auto head_result = writer_.connection_.submit_response_head(stream_id_, response, std::move(write_plan), detail::current_http_date_seconds());
-        if (!head_result) {
-            const auto error = head_result.error();
-            if (error != http_response_head_error::closed) {
-                // Invalid final metadata cannot leave an open peer stream waiting
-                // for a response that the transactional head submission rejected.
-                writer_.session_.reset_stream_no_throw(stream_id_, error == http_response_head_error::peer_stream_limit_reached ? http2_error_code::cancel : http2_error_code::internal_error);
-            }
-            return std::nullopt;
-        }
-        if (auto* runtime = writer_.stream_runtimes_.find(stream_id_)) {
-            runtime->mark_response_committed();
-        }
-        return multiplexed_committed_head{
-            .status_ = head_result->body_plan().response_status(),
-            .send_body_ = head_result->send_body(),
-        };
-    }
-    void on_bodyless_committed() const noexcept {
-        if (auto* runtime = writer_.stream_runtimes_.find(stream_id_)) {
-            runtime->mark_response_ended();
-        }
-        writer_.wake_writer();
-    }
-    [[nodiscard]] bool try_write_memory_body_sync(http_response& response, std::optional<std::string_view>& remaining_body) const {
-        auto body = response.body();
-        if (body.empty()) {
-            on_bodyless_committed();
-            return true;
-        }
-        if (writer_.try_submit_memory_body_sync(stream_id_, body)) {
-            return true;
-        }
-        remaining_body = body;
-        return false;
-    }
-    [[nodiscard]] task<void> write_memory_body(http_response& response) const {
-        auto body = response.body();
-        if (body.empty()) {
-            on_bodyless_committed();
-            co_return;
-        }
-        if (writer_.try_submit_memory_body_sync(stream_id_, body)) {
-            co_return;
-        }
-        const auto result_value = co_await writer_.write_data(stream_id_, body, http_stream_end::end_stream);
-        if (data_write_failed(result_value)) {
-            reset_internal_error();
-        } else if (result_value == http2_stream_data_write_status::completed) {
-            if (auto* runtime = writer_.stream_runtimes_.find(stream_id_)) {
-                runtime->mark_response_ended();
-            }
-        }
-    }
-};
-
-bool http2_buffered_response_writer::try_submit_memory_body_sync(http_stream_id stream_id, std::string_view& body) {
-    auto* runtime = stream_runtimes_.find(stream_id);
-    auto* signal = runtime != nullptr ? runtime->signal() : nullptr;
-    if (signal != nullptr && !signal->terminated() && !connection_.stream_aborted(stream_id)) {
-        const auto window = connection_.send_window_state(stream_id);
-        if (window && window->available_ != 0) {
-            const auto sendable = (std::min<std::size_t>)(body.size(), window->available_);
-            const auto needed_slots = (std::min)(http2_data_output_credit_slots, (sendable - 1) / http2_data_output_credit_bytes + 1);
-            if (const auto acquired_slots = output_budget_.try_acquire_up_to(stream_id, needed_slots); acquired_slots != 0) {
-                const auto submitted = submit_http2_stream_data_multi(connection_, stream_id, write_signal_, output_budget_, acquired_slots, body, http_stream_end::end_stream);
-                if (submitted.failure_) {
-                    session_.reset_stream_no_throw(stream_id, http2_error_code::internal_error);
-                    return true;
-                }
-                body.remove_prefix(submitted.progress_.consumed_bytes_);
-                if (submitted.progress_.status_ == http_data_submit_status::complete || submitted.progress_.status_ == http_data_submit_status::closed) {
-                    if (submitted.progress_.status_ == http_data_submit_status::complete && runtime != nullptr) {
-                        runtime->mark_response_ended();
-                    }
-                    return true;
-                }
-                return false;
-            }
-        }
-    }
-    wake_writer();
-    return false;
-}
-
-bool http2_buffered_response_writer::try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status) {
-    return try_write_multiplexed_prepared_sync(stream_adapter{*this, stream_id}, response, std::move(write_plan), remaining_body, committed_status);
-}
-
-task<multiplexed_buffered_response_write_result> http2_buffered_response_writer::finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status) {
-    if (!remaining_body.empty()) {
-        const auto result_value = co_await write_data(stream_id, remaining_body, http_stream_end::end_stream);
-        if (data_write_failed(result_value)) {
-            session_.reset_stream_no_throw(stream_id, http2_error_code::internal_error);
-        } else if (result_value == http2_stream_data_write_status::completed) {
-            if (auto* runtime = stream_runtimes_.find(stream_id)) {
-                runtime->mark_response_ended();
-            }
-        }
-    }
-    co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
-}
-
-task<multiplexed_buffered_response_write_result> http2_buffered_response_writer::write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan) {
-    return write_multiplexed_buffered_response(stream_adapter{*this, stream_id}, file_reads_, file_io_, response, std::move(write_plan));
-}
-
-}  // namespace
-
 }  // namespace ruvia::detail
+
+#endif

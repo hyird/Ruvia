@@ -8,6 +8,7 @@
 #include <utility>
 #include <variant>
 
+#include "http_request_admission.h"
 #include "response_stream_state.h"
 #include "ruvia/http_connect_udp.h"
 
@@ -158,7 +159,8 @@ websocket_runtime_options make_server_websocket_session_options(const http_serve
     };
 }
 
-websocket_rejection reject_request_stream_websocket(context& context_value, websocket_handshake_error failure) {
+websocket_rejection reject_request_stream_websocket(context& context_value, websocket_handshake_error failure, http_response_tail& tail) {
+    tail.disable_response_coding();
     const auto error = make_http_protocol_error(failure);
     auto response = context_value.error_response(borrow_http_protocol_error_info(error));
     apply_websocket_handshake_error_headers(failure, response);

@@ -21,16 +21,15 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_server.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/router.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
-// Multiple client connections share one application rate-limit budget.
-// This executable owns its application, so its rate limit and short request
-// phase timeouts cannot leak into other suites.
+// Multiple client connections share one server rate-limit budget.
+// Each case runs an isolated standalone http_server + router.
 
 namespace server_admission_tests {
 
@@ -49,13 +48,6 @@ ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_e
     ++error_handler_calls;
     co_return c.text("rejected", {.status_ = error.status()});
 }
-
-[[maybe_unused]] const bool application_configured = [] {
-    ruvia::app().set_rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}});
-    ruvia::app().set_trusted_proxies({.cidrs_ = {"127.0.0.1/32"}});
-    ruvia::app().on_error(&counted_error);
-    return true;
-}();
 
 class admission_routes final {
     RUVIA_ROUTES_BEGIN(admission_routes)
@@ -90,6 +82,19 @@ class admission_routes final {
         co_await context_value.stream().write("event");
     }
 };
+
+[[nodiscard]] ruvia::test::standalone_server_runner make_admission_server() {
+    return ruvia::test::standalone_server_runner(
+        [](ruvia::router& routes) {
+        routes.set_rate_limit(ruvia::rate_limit_config{.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}});
+        routes.on_error(&counted_error);
+        routes.controllers<admission_routes>();
+    },
+        {
+            .server_ = admission_server_config(),
+            .trusted_proxies_ = ruvia::trusted_proxy_config{.cidrs_ = {"127.0.0.1/32"}},
+        });
+}
 
 // Sends one GET on a fresh connection that the server closes after its
 // response; returns everything the server wrote.
@@ -148,7 +153,7 @@ std::string status_codes(std::string_view output) {
 
 TEST(Ruvia, http1_clients_share_406_admission_and_rate_limit_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(admission_server_config());
+    auto server = make_admission_server();
     constexpr std::string_view refuse_every_coding = "Accept-Encoding: identity;q=0, *;q=0\r\n";
     // Each exchange runs on its own connection from the same client address.
     // A response stream commits its representation before a status can be
@@ -199,7 +204,7 @@ TEST(Ruvia, http1_clients_share_406_admission_and_rate_limit_budget) {
 }
 
 TEST(Ruvia, http1_server_closes_connections_stalled_past_request_phase_timeouts) {
-    ruvia::test::http_server_fixture server(admission_server_config());
+    auto server = make_admission_server();
     const auto loopback = asio::ip::address_v4::loopback();
     // Idle: a connection that never sends a request.
     const auto idle = stalled_connection_output(server.endpoint(), loopback, "");
@@ -224,7 +229,7 @@ TEST(Ruvia, http1_failed_handler_error_response_is_not_renegotiated_into_406) {
     // "gzip, identity;q=0" cannot be satisfied either. Distinct loopback source
     // addresses keep these requests outside the other cases' rate-limit budgets.
 
-    ruvia::test::http_server_fixture server(admission_server_config());
+    auto server = make_admission_server();
     const std::array<std::pair<std::string_view, std::string_view>, 2> cases{{
         {"127.0.0.3", "identity;q=0, *;q=0"},
         {"127.0.0.4", "gzip, identity;q=0"},
@@ -244,7 +249,7 @@ TEST(Ruvia, http1_failed_handler_error_response_is_not_renegotiated_into_406) {
 }
 
 TEST(Ruvia, http1_rate_limits_canonicalize_forwarded_client_addresses) {
-    ruvia::test::http_server_fixture server(admission_server_config());
+    auto server = make_admission_server();
     const auto loopback = asio::ip::address_v4::loopback();
     // Each pair has its own address budget. The second spelling must consume
     // the first spelling's budget through both independently enforced rules.
@@ -299,7 +304,7 @@ TEST(Ruvia, http1_rate_limits_canonicalize_forwarded_client_addresses) {
 // still answered. A body still incomplete closes the connection instead.
 // Distinct loopback source addresses give each case its own rate-limit budget.
 TEST(Ruvia, http1_unread_buffered_body_keeps_the_connection) {
-    ruvia::test::http_server_fixture server(admission_server_config());
+    auto server = make_admission_server();
     const auto output_from = [&](std::string_view source, std::string_view requests) {
         auto output = stalled_connection_output(server.endpoint(), asio::ip::make_address_v4(source), requests);
         EXPECT_TRUE(output.has_value());

@@ -83,6 +83,10 @@ struct multiplexed_inactivity_state final {
 // independent per-stream deadlines.
 [[nodiscard]] connection_scanner::phase multiplexed_inactivity_phase(multiplexed_inactivity_state state) noexcept;
 
+// Updates the cached inactivity phase and notifies `scanner_entry` only when
+// the phase changes so re-entering the same phase never renews the clock.
+void update_multiplexed_inactivity_phase(std::optional<connection_scanner::phase>& cached_phase, connection_scanner::entry& scanner_entry, multiplexed_inactivity_state state) noexcept;
+
 class multiplexed_request_body_deadline final {
 public:
     void open(std::int64_t now_ms) noexcept;

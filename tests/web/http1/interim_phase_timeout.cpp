@@ -31,6 +31,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/router.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -165,26 +166,25 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
     ruvia::test::tcp_port_reservation reservation(io);
     const auto endpoint = reservation.endpoint();
 
-    auto& app = ruvia::app();
-    static std::binary_semaphore started{0};
     // Error handling runs while the response is prepared; it is handler work,
     // timed by idle_timeout, not by write_timeout.
-    app.on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
-        (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
-        co_return c.text("refused", {.status_ = error.status()});
-    });
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}).set_listeners({{
-                                                                                                                                                   .address_ = "127.0.0.1",
-                                                                                                                                                   .https_ = endpoint.port(),
-                                                                                                                                                   .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                                                               }})
-        .add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run runner(app);
-    const bool ready = started.try_acquire_for(10s);
-    EXPECT_TRUE(ready);
-    if (ready) {
+    ruvia::test::standalone_server_runner server(
+        [](ruvia::router& routes) {
+        routes.on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+            (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
+            co_return c.text("refused", {.status_ = error.status()});
+        });
+        routes.controllers<interim_phase_routes>();
+    },
+        {
+            .server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout},
+            .listener_ = ruvia::listen_config{
+                .address_ = "127.0.0.1",
+                .https_ = endpoint.port(),
+                .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+            },
+        });
+    {
         // The first response is held behind the second request, so the 103
         // has to flush it first.
         const auto output = exchange_tls(io, endpoint,
@@ -239,9 +239,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
         EXPECT_TRUE(refused.starts_with("HTTP/1.1 406 "));
         EXPECT_TRUE(refused.ends_with("refused"));
     }
-    app.request_stop();
-    runner.join();
-    EXPECT_TRUE(runner.failure() == nullptr);
+    server.shutdown();
 }
 
 // A peer that keeps reading, so write_timeout never lapses, still cannot hold

@@ -33,7 +33,10 @@
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/router.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
@@ -171,6 +174,45 @@ private:
     static server_runtime& shared_runtime(const server_config& config, const application_worker_config& workers);
 
     server_runtime& runtime_;
+};
+
+struct standalone_server_options final {
+    server_config server_{.connection_scan_interval_ = std::chrono::milliseconds(5)};
+    worker_pool_options workers_{.loop_count_ = 1};
+    http_server_callbacks callbacks_{};
+    std::optional<trusted_proxy_config> trusted_proxies_{};
+    // Optional explicit listener configuration. When absent, binds one loopback
+    // HTTP listener on the runner's reserved port.
+    std::optional<listen_config> listener_{};
+};
+
+// Runs an isolated single-worker http_server + router without touching
+// ruvia::app() or static controller discovery.
+class standalone_server_runner final {
+public:
+    using router_setup = move_only_function<void(router&)>;
+
+    explicit standalone_server_runner(router_setup setup_router, standalone_server_options options = {});
+    standalone_server_runner(const standalone_server_runner&) = delete;
+    standalone_server_runner& operator=(const standalone_server_runner&) = delete;
+    ~standalone_server_runner();
+
+    [[nodiscard]] const asio::ip::tcp::endpoint& endpoint() const noexcept {
+        return endpoint_;
+    }
+    [[nodiscard]] http_server_stats stats() const;
+    void finish();
+    void request_stop() noexcept;
+    void shutdown();
+
+private:
+    asio::io_context port_io_;
+    std::optional<tcp_port_reservation> reservation_;
+    asio::ip::tcp::endpoint endpoint_{};
+    worker_pool pool_;
+    std::unique_ptr<router> router_;
+    std::unique_ptr<http_server> server_;
+    bool shut_down_{false};
 };
 
 template <typename callback_type>

@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <asio/bind_executor.hpp>
 #include <asio/cancellation_signal.hpp>
 #include <tl/expected.hpp>
 
@@ -20,6 +21,7 @@
 #include "context_access.h"
 #include "http_exchange_dispatch.h"
 #include "http_field_snapshot.h"
+#include "http_multiplexed_stream_access.h"
 #include "http_request_admission.h"
 #include "multiplexed_stream_state.h"
 #include "response_coding_policy.h"
@@ -30,6 +32,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -57,6 +60,91 @@
 // Protocol-type-dependent CRTP I/O base classes and request/response dispatch
 // templates shared ONLY by HTTP/2 and HTTP/3 session implementation TUs.
 namespace ruvia::detail {
+
+// Scanner tick: checks every active stream in one reentrant-safe pass,
+// skipping streams for which `skip_stream(stream)` returns true, and invoking
+// `cancel_stream(stream_id)` on request-body or output-wait deadline expiry.
+template <typename stream_table_type, typename skip_stream_type, typename cancel_stream_type>
+void expire_multiplexed_stream_deadlines(stream_table_type& streams, std::int64_t now_ms, const server_config& server, skip_stream_type&& skip_stream, cancel_stream_type&& cancel_stream) noexcept {
+    // Reentrant-safe single pass: resetting an undispatched stream removes its
+    // entry without invalidating traversal of the remaining entries.
+    streams.for_each([now_ms, &server, &skip_stream, &cancel_stream](http_stream_id stream_id, auto& stream) noexcept {
+        if (skip_stream(stream)) {
+            return;
+        }
+        const auto expiry = check_multiplexed_stream_deadlines(stream, now_ms, server);
+        if (expiry == multiplexed_stream_deadline_expiry::request_body) {
+            stream.mark_request_body_closed();
+            cancel_stream(stream_id);
+        } else if (expiry == multiplexed_stream_deadline_expiry::output_wait) {
+            cancel_stream(stream_id);
+        }
+    });
+}
+
+// Wakes stream output waiters whose flow-control or acknowledgement budget may
+// have opened since the last pass, then clears the codec's progress set.
+template <typename codec_type, typename stream_table_type>
+void wake_multiplexed_output_waiters(codec_type& codec, stream_table_type& streams, bool force_wake_all = false) noexcept {
+    const auto progress = http_multiplex_progress_access::peek(codec);
+    if (force_wake_all || progress.wake_all_) {
+        streams.for_each([](auto& stream) noexcept {
+            stream.wake_output_waiter();
+        });
+    } else {
+        for (const auto stream_id : progress.dirty_streams_) {
+            if (auto* stream = streams.find(stream_id)) {
+                stream->wake_output_waiter();
+            }
+        }
+    }
+    http_multiplex_progress_access::clear(codec);
+}
+
+// Admits one stream's dispatch task under `active_handler_tasks`, running the
+// shared completion epilogue (count decrement, inactivity phase update, drain
+// readiness check, idle-handler notification, and writer wake) and rolling back
+// on launch failure.
+template <typename adapter_type>
+[[nodiscard]] bool admit_multiplexed_stream(adapter_type adapter, multiplexed_request_stream_state& stream, const worker_ref& worker, multiplexed_session_termination& termination, std::size_t& active_handler_tasks, worker_signal& handler_finished, const http_server_options& options, std::string_view remote_address) {
+    bool counted = false;
+    try {
+        auto* signal = stream.begin_dispatch(worker, termination);
+        if (signal == nullptr) {
+            return false;
+        }
+        adapter.after_begin_dispatch(*signal);
+        ++active_handler_tasks;
+        counted = true;
+        ruvia::async_start(adapter.make_task(), asio::bind_executor(adapter.executor(), [adapter, &active_handler_tasks, &handler_finished](std::exception_ptr exception) noexcept {
+            adapter.on_task_finished(std::move(exception));
+            --active_handler_tasks;
+            adapter.set_inactivity_phase();
+            adapter.finish_drain_if_ready();
+            if (active_handler_tasks == 0) {
+                handler_finished.notify();
+            }
+            adapter.wake_writer();
+        }));
+    } catch (...) {
+        if (counted) {
+            --active_handler_tasks;
+        }
+        adapter.on_launch_failed();
+        options.connection_failure_.invoke(remote_address, std::current_exception());
+        return false;
+    }
+    return true;
+}
+
+// Binds the per-stream body state, stream control, early-data flag, request
+// channels, and request trailers onto `services` before admission/dispatch.
+void bind_multiplexed_request_services(context_services& services, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept;
+
+// Shared upgrade/tunnel commit tail for HTTP/2 and HTTP/3 after the protocol
+// head is submitted: marks response committed, updates inactivity phase,
+// commits the context upgrade, wakes the writer, and logs access.
+void commit_multiplexed_upgrade_common(multiplexed_request_stream_state& stream, context& context_value, http_response_tail& tail, const access_log_sink& access_log, http_status_code status, function_ref<void() noexcept> set_inactivity_phase, function_ref<void() noexcept> wake_writer);
 
 // Shared state and lifecycle for HTTP/2 and HTTP/3 streaming response sinks.
 // Derived sinks supply the protocol-specific head submission, encoded DATA
@@ -736,7 +824,7 @@ template <typename adapter_type>
                 auto commit_websocket = [&adapter, &request, &tail](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) -> websocket_upgrade_attempt<tunnel_transport_type> {
                     const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
                     if (!validation) {
-                        return tl::unexpected(reject_request_stream_websocket(context_value, validation.error()));
+                        return tl::unexpected(reject_request_stream_websocket(context_value, validation.error(), tail));
                     }
                     const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
                     return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, tail), handshake.compression(), handshake.subprotocol());

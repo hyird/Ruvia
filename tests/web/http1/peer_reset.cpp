@@ -18,10 +18,10 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/model_binding.h"
+#include "ruvia/router.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 // A peer that resets its connection while a buffered handler is still running
@@ -30,8 +30,7 @@
 // handler failing: the error handler does not see it, nothing is counted as a
 // connection failure, and no 500 is attempted. A connection this server closes
 // itself (here: idle_timeout during a stream handler's pause) ends just as
-// normally for the handler's next write. This executable owns its application
-// because the error handler is registered application-wide.
+// normally for the handler's next write.
 
 namespace peer_reset_test {
 
@@ -143,9 +142,9 @@ void send_and_reset(asio::io_context& io, const asio::ip::tcp::endpoint& endpoin
     socket.close(ignored);
 }
 
-void wait_until_idle(ruvia::application& app) {
-    ruvia::test::wait_until([&app] {
-        return app.stats().active_connections_ == 0;
+void wait_until_idle(const ruvia::test::standalone_server_runner& server) {
+    ruvia::test::wait_until([&server] {
+        return server.stats().active_connections_ == 0;
     }, 10s);
 }
 
@@ -156,33 +155,27 @@ void send_and_read_to_close(asio::io_context& io, const asio::ip::tcp::endpoint&
 
 TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connection_end) {
     asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-
-    auto& app = ruvia::app();
-    static std::binary_semaphore started{0};
-    app.set_workers({.worker_count_ = 1})
-        .set_server_config({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms})
-        .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}})
-        .on_error(&count_error)
-        .set_callbacks({.connection_failure_ = &count_connection_failure})
-        .add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run runner(app);
-    const bool ready = started.try_acquire_for(10s);
-    EXPECT_TRUE(ready);
-    if (ready) {
+    ruvia::test::standalone_server_runner server(
+        [](ruvia::router& routes) {
+        routes.on_error(&count_error);
+        routes.controllers<peer_reset_routes>();
+    },
+        {
+            .server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms},
+            .callbacks_ = {.connection_failure_ = &count_connection_failure},
+        });
+    const auto endpoint = server.endpoint();
+    {
         send_and_reset(io, endpoint, "GET /peer-reset/inform HTTP/1.1\r\nHost: localhost\r\n\r\n");
         peer_closed.store(true);
-        wait_until_idle(app);
-        EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
+        wait_until_idle(server);
+        EXPECT_EQ(server.stats().active_connections_, std::size_t{0});
 
         peer_closed.store(false);
         send_and_reset(io, endpoint, "POST /peer-reset/body HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
         peer_closed.store(true);
-        wait_until_idle(app);
-        EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
+        wait_until_idle(server);
+        EXPECT_EQ(server.stats().active_connections_, std::size_t{0});
 
         for (const std::string_view framing : {"Content-Length: 4", "Transfer-Encoding: chunked"}) {
             asio::ip::tcp::socket socket(io);
@@ -195,21 +188,21 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
             EXPECT_TRUE(head.starts_with("HTTP/1.1 100 "));
             socket.set_option(asio::socket_base::linger(true, 0));
             socket.close();
-            wait_until_idle(app);
+            wait_until_idle(server);
         }
 
         send_and_read_to_close(io, endpoint, "GET /peer-reset/idle-stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        wait_until_idle(app);
-        EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
+        wait_until_idle(server);
+        EXPECT_EQ(server.stats().active_connections_, std::size_t{0});
 
         send_and_read_to_close(io, endpoint, "GET /peer-reset/head-only HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        wait_until_idle(app);
-        EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
+        wait_until_idle(server);
+        EXPECT_EQ(server.stats().active_connections_, std::size_t{0});
         EXPECT_TRUE(head_write_failed.load());
         EXPECT_TRUE(head_write_aborted.load());
 
         EXPECT_EQ(error_handler_calls.load(), std::size_t{0});
-        EXPECT_EQ(app.stats().connection_failures_, std::size_t{0});
+        EXPECT_EQ(server.stats().connection_failures_, std::size_t{0});
         // The failed write ended each handler; none ran to its end.
         EXPECT_EQ(handlers_finished.load(), std::size_t{0});
 
@@ -222,14 +215,11 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
         asio::write(tunnel, asio::buffer(std::string_view("x")));
         asio::error_code end;
         EXPECT_TRUE(ruvia::test::read_to_end(tunnel, end).empty());
-        wait_until_idle(app);
+        wait_until_idle(server);
         EXPECT_EQ(tunnel_failures.load(), std::size_t{1});
-        EXPECT_EQ(app.stats().connection_failures_, std::size_t{1});
+        EXPECT_EQ(server.stats().connection_failures_, std::size_t{1});
     }
-    app.request_stop();
-    runner.join();
-    app.set_callbacks({});
-    EXPECT_TRUE(runner.failure() == nullptr);
+    server.shutdown();
 }
 
 }  // namespace peer_reset_test

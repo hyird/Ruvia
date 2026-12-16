@@ -6,8 +6,10 @@
 #include <stdexcept>
 #include <utility>
 
+#include "context_access.h"
 #include "http_request_admission.h"
 #include "inbound_buffer_ops.h"
+#include "multiplexed_session_dispatch.h"
 #include "route_stream_dispatch.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/failure_report.h"
@@ -64,6 +66,15 @@ connection_scanner::phase multiplexed_inactivity_phase(multiplexed_inactivity_st
         return connection_scanner::phase::long_lived;
     }
     return state.stream_active_ ? connection_scanner::phase::idle : connection_scanner::phase::awaiting_stream;
+}
+
+void update_multiplexed_inactivity_phase(std::optional<connection_scanner::phase>& cached_phase, connection_scanner::entry& scanner_entry, multiplexed_inactivity_state state) noexcept {
+    const auto next_phase = multiplexed_inactivity_phase(state);
+    if (cached_phase == next_phase) {
+        return;
+    }
+    cached_phase = next_phase;
+    scanner_entry.set_phase(next_phase);
 }
 
 void multiplexed_request_body_deadline::open(std::int64_t now_ms) noexcept {
@@ -692,6 +703,26 @@ bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_resu
         throw std::logic_error("response stream dispatch returned no terminal alternative");
     }
     return false;
+}
+
+void bind_multiplexed_request_services(context_services& services, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept {
+    services.bind_body_state({
+        .framing_ = snapshot.body_open_ ? request_body_framing::multiplexed : request_body_framing::none,
+        .content_length_ = snapshot.declared_content_length_,
+        .initial_end_stream_ = initial_end_stream,
+    });
+    services.bind_stream_control(stream_control);
+    services.bind_early_data(early_data);
+    services.bind_request_channels(channels);
+    services.bind_request_trailers(stream.trailers(), &stream.trailers_published());
+}
+
+void commit_multiplexed_upgrade_common(multiplexed_request_stream_state& stream, context& context_value, http_response_tail& tail, const access_log_sink& access_log, http_status_code status, function_ref<void() noexcept> set_inactivity_phase, function_ref<void() noexcept> wake_writer) {
+    stream.mark_response_committed();
+    set_inactivity_phase();
+    context_access::commit_upgrade(context_value);
+    wake_writer();
+    tail.record_access(access_log, status);
 }
 
 }  // namespace ruvia::detail

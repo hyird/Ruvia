@@ -21,6 +21,7 @@
 #include <tl/expected.hpp>
 
 #include "http3_client_connection.h"
+#include "http_client_alt_svc.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
 #include "http_client_deadlines.h"
@@ -44,7 +45,9 @@
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -244,6 +247,34 @@ using http_client_cancellation_target = worker_cancellation_target<http_client_p
 
 [[nodiscard]] bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept;
 
+class pool_lease_guard final {
+public:
+    pool_lease_guard(pool_lease_scheduler& scheduler, std::size_t slot) noexcept :
+        scheduler_(scheduler),
+        slot_(slot) {}
+    pool_lease_guard(const pool_lease_guard&) = delete;
+    pool_lease_guard& operator=(const pool_lease_guard&) = delete;
+    pool_lease_guard(pool_lease_guard&&) = delete;
+    pool_lease_guard& operator=(pool_lease_guard&&) = delete;
+    ~pool_lease_guard() noexcept {
+        scheduler_.release(slot_);
+    }
+
+private:
+    pool_lease_scheduler& scheduler_;
+    std::size_t slot_;
+};
+
+inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused) noexcept {
+    if (response.connection_info_.id_ != connection_id) {
+        response.connection_info_.remote_ = ip_endpoint(peer_ip, peer_port);
+        response.connection_info_.id_ = connection_id;
+    }
+    response.connection_info_.reused_ = reused;
+    response.connection_info_.connect_duration_ = reused ? std::chrono::steady_clock::duration{} : connect_duration;
+    response.connection_info_.tls_duration_ = reused ? std::chrono::steady_clock::duration{} : tls_duration;
+}
+
 class http_client_pool final {
 public:
     http_client_pool(asio::io_context& io_context, const worker_ref& worker_value, http_client_config_storage config, const http_client_worker_services& services);
@@ -393,8 +424,45 @@ private:
     [[nodiscard]] task<void> execute_into(http_client_request_storage request, operation_options options, http_client_response_state* state);
     [[nodiscard]] task<http_client_connection*> acquire_tcp_connection(const http_client_request_storage& request, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     [[nodiscard]] task<void> execute_tcp_request(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
+    template <typename connection_type>
+    class connection_use_guard final {
+    public:
+        connection_use_guard(http_client_pool& pool, connection_type& connection, bool fresh) noexcept :
+            pool_(pool),
+            connection_(connection),
+            fresh_(fresh) {}
+        connection_use_guard(const connection_use_guard&) = delete;
+        connection_use_guard& operator=(const connection_use_guard&) = delete;
+        connection_use_guard(connection_use_guard&&) = delete;
+        connection_use_guard& operator=(connection_use_guard&&) = delete;
+        ~connection_use_guard() noexcept {
+            if (fresh_) {
+                connection_.close();
+            }
+            pool_.release_connection(connection_);
+        }
+
+    private:
+        http_client_pool& pool_;
+        connection_type& connection_;
+        bool fresh_;
+    };
+
     template <typename callback_type>
-    void for_each_connection(callback_type&& callback) const;
+    void for_each_connection(callback_type&& callback) const {
+        for (const auto& owner : connections_.owners_) {
+            if (owner) {
+                callback(*owner);
+            }
+        }
+#ifdef RUVIA_ENABLE_HTTP3
+        for (const auto& owner : http3_connections_.owners_) {
+            if (owner) {
+                callback(*owner);
+            }
+        }
+#endif
+    }
     template <typename predicate_type>
     [[nodiscard]] bool any_connection(predicate_type&& predicate) noexcept;
     template <typename connection_type>
@@ -418,17 +486,6 @@ private:
     void spawn_request(http_client_request_storage request, operation_options options, http_client_response_state& state_value);
 
 #ifdef RUVIA_ENABLE_HTTP3
-    struct alternative_service final {
-        std::string route_host_;
-        std::uint16_t route_port_;
-        std::string server_name_;
-        std::string host_;
-        std::uint16_t port_;
-        std::chrono::steady_clock::time_point expires_;
-        std::chrono::steady_clock::time_point broken_until_{(std::chrono::steady_clock::time_point::min)()};
-        std::uint64_t used_;
-    };
-    [[nodiscard]] alternative_service* find_alternative_service(const http_client_route& route, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] task<bool> execute_http3(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     [[nodiscard]] http3_client_connection* find_http3_connection(const http_client_response_state& state) noexcept;
 #endif
@@ -454,8 +511,7 @@ private:
     task_group background_tasks_;
     connection_slots<http_client_connection> connections_;
 #ifdef RUVIA_ENABLE_HTTP3
-    std::vector<alternative_service> alternative_services_{};
-    std::uint64_t alternative_clock_{};
+    http_client_alt_svc_cache alt_svc_cache_{};
     std::unique_ptr<http3_client_tls> http3_tls_{};
     connection_slots<http3_client_connection> http3_connections_;
 #endif
@@ -482,5 +538,32 @@ private:
     worker_timer_registration dns_refresh_timer_;
     stop_source dns_stop_;
 };
+
+// Shared idle-timer registration and two-level pool/worker LRU linking for
+// both TCP (HTTP/1 + HTTP/2) and HTTP/3 connections.
+template <typename on_expired_fn, typename on_schedule_error_fn>
+void arm_http_client_idle(http_client_pool& pool, worker_timer_registration& idle_timer, http_client_idle_node* idle_node, bool can_link_idle, http_client_idle_kind kind, on_expired_fn&& on_expired, on_schedule_error_fn&& on_schedule_error) noexcept {
+    const auto link_if_unused = [&pool, idle_node, can_link_idle, kind]() noexcept {
+        if (idle_node != nullptr && can_link_idle && !idle_node->linked_) {
+            pool.link_idle(*idle_node, kind);
+        }
+    };
+    const auto& idle_timeout = pool.config().idle_timeout_;
+    if (!idle_timeout || idle_timer.registered()) {
+        link_if_unused();
+        return;
+    }
+    try {
+        (void)idle_timer.schedule(pool.worker(), deadline_after(idle_timeout->value()), [expired = std::forward<on_expired_fn>(on_expired)](worker_timer_status outcome) noexcept {
+            if (outcome == worker_timer_status::expired) {
+                expired();
+            }
+        });
+    } catch (...) {
+        on_schedule_error();
+        return;
+    }
+    link_if_unused();
+}
 
 }  // namespace ruvia::detail

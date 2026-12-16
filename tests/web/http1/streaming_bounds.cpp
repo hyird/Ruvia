@@ -18,14 +18,14 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/router.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 // Idle and completion deadlines of server tunnels and WebSockets, and the
-// inbound budget over WebSocket message reassembly. This executable owns its
-// application with a short scan interval and small inbound budgets.
+// inbound budget over WebSocket message reassembly. Each case runs an
+// isolated standalone server with a short scan interval and small budgets.
 
 namespace streaming_bounds_tests {
 
@@ -74,6 +74,14 @@ class streaming_bounds_routes final {
         }
     }
 };
+
+[[nodiscard]] ruvia::test::standalone_server_runner make_streaming_bounds_server() {
+    return ruvia::test::standalone_server_runner(
+        [](ruvia::router& routes) {
+        routes.controllers<streaming_bounds_routes>();
+    },
+        {.server_ = streaming_bounds_config()});
+}
 
 struct server_frame final {
     unsigned opcode_;
@@ -243,7 +251,7 @@ constexpr unsigned close_opcode = 0x8;
 
 TEST(Ruvia, tunnel_idle_timeout_aborts_a_tunnel_without_traffic) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(streaming_bounds_config());
+    auto server = make_streaming_bounds_server();
     raw_client client(io, server.endpoint());
     client.send("CONNECT idle-tunnel.test:443 HTTP/1.1\r\nHost: idle-tunnel.test:443\r\n\r\n");
     const auto head = client.read_head();
@@ -266,7 +274,7 @@ TEST(Ruvia, tunnel_idle_timeout_aborts_a_tunnel_without_traffic) {
 
 TEST(Ruvia, websocket_idle_timeout_aborts_a_session_without_traffic) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(streaming_bounds_config());
+    auto server = make_streaming_bounds_server();
     raw_client client(io, server.endpoint());
     EXPECT_TRUE(open_websocket(client, "/idle-websocket"));
     const auto start = std::chrono::steady_clock::now();
@@ -288,7 +296,7 @@ TEST(Ruvia, websocket_idle_timeout_aborts_a_session_without_traffic) {
 
 TEST(Ruvia, websocket_message_completion_timeout_is_not_extended_by_pongs_or_fragments) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(streaming_bounds_config());
+    auto server = make_streaming_bounds_server();
     raw_client client(io, server.endpoint());
     EXPECT_TRUE(open_websocket(client, "/slow-message"));
     const auto start = std::chrono::steady_clock::now();
@@ -320,7 +328,7 @@ TEST(Ruvia, websocket_message_completion_timeout_is_not_extended_by_pongs_or_fra
 
 TEST(Ruvia, websocket_reassembly_counts_against_the_connection_inbound_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(streaming_bounds_config());
+    auto server = make_streaming_bounds_server();
     raw_client client(io, server.endpoint());
     EXPECT_TRUE(open_websocket(client, "/budget-websocket"));
     const std::string fragment(fragment_size, 'f');

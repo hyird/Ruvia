@@ -11,6 +11,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/router.h"
 #include "worker_task_fixture.h"
 
 namespace known_length_budget_test {
@@ -28,11 +29,15 @@ class body_routes final {
 
 TEST(Ruvia, http1_known_length_body_grows_to_its_declared_length_within_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server({
-        .connection_scan_interval_ = std::chrono::milliseconds(10),
-        .max_inbound_buffer_bytes_per_worker_ = 120000,
-        .max_inbound_buffer_bytes_per_connection_ = 120000,
-    });
+    ruvia::test::standalone_server_runner server(
+        [](ruvia::router& routes) {
+        routes.controllers<body_routes>();
+    },
+        {.server_ = {
+             .connection_scan_interval_ = std::chrono::milliseconds(10),
+             .max_inbound_buffer_bytes_per_worker_ = 120000,
+             .max_inbound_buffer_bytes_per_connection_ = 120000,
+         }});
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());
     asio::write(socket, asio::buffer(std::string_view("POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 90000\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")));

@@ -23,7 +23,6 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
@@ -58,15 +57,6 @@ constexpr auto no_overload_log = (std::numeric_limits<std::uint64_t>::max)();
     static std::atomic<std::uint64_t> value{no_overload_log};
     return value;
 }
-
-[[maybe_unused]] const bool access_log_configured = [] {
-    ruvia::app().set_callbacks({.access_ = [](const ruvia::access_log_record& record) noexcept {
-        if (record.protocol_version() == ruvia::http_protocol_version::http11 && record.status() == ruvia::http_status::service_unavailable) {
-            overload_duration().store(record.duration_micros());
-        }
-    }});
-    return true;
-}();
 
 [[nodiscard]] ruvia::server_config inbound_memory_config() {
     return {
@@ -210,6 +200,21 @@ class inbound_memory_routes final {
 #endif
 };
 
+[[nodiscard]] ruvia::test::standalone_server_runner make_inbound_server(ruvia::server_config config = inbound_memory_config()) {
+    return ruvia::test::standalone_server_runner(
+        [](ruvia::router& routes) {
+        routes.controllers<inbound_memory_routes>();
+    },
+        {
+            .server_ = std::move(config),
+            .callbacks_ = {.access_ = [](const ruvia::access_log_record& record) noexcept {
+        if (record.protocol_version() == ruvia::http_protocol_version::http11 && record.status() == ruvia::http_status::service_unavailable) {
+            overload_duration().store(record.duration_micros());
+        }
+    }},
+        });
+}
+
 class test_client final {
 public:
     test_client(asio::io_context& io, const asio::ip::tcp::endpoint& server_endpoint) :
@@ -286,7 +291,7 @@ constexpr std::string_view connect_request = "CONNECT inbound-tunnel.test:443 HT
 // slot that died before the error handler ran.
 TEST(Ruvia, http1_head_rejections_answer_with_their_complete_error_text) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     {
         test_client client(io, server.endpoint());
         client.send("POST /inbound-bounded HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\nConnection: close\r\n\r\n");
@@ -311,7 +316,7 @@ constexpr std::string_view small_request =
 
 TEST(Ruvia, http1_request_head_growth_uses_the_connection_inbound_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     test_client client(io, server.endpoint());
     client.send("POST /inbound-buffered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\nX-Example: " +
         std::string(9000, 'x') + "\r\n\r\nx");
@@ -329,7 +334,7 @@ TEST(Ruvia, http1_request_head_growth_uses_the_connection_inbound_budget) {
 
 TEST(Ruvia, http1_active_request_heads_share_the_worker_inbound_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     std::array<std::optional<test_client>, 5> holding;
     for (auto& client : holding) {
         client.emplace(io, server.endpoint());
@@ -365,7 +370,7 @@ TEST(Ruvia, http1_active_request_heads_share_the_worker_inbound_budget) {
 
 TEST(Ruvia, http1_stream_pipeline_hands_over_charged_input_at_the_connection_limit) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     test_client client(io, server.endpoint());
     client.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\n\r\n");
     ASSERT_TRUE(client.read_until("first-stream-chunk\r\n"));
@@ -380,7 +385,7 @@ TEST(Ruvia, http1_stream_pipeline_hands_over_charged_input_at_the_connection_lim
 
 TEST(Ruvia, http1_pipeline_merges_preread_and_monitored_input_within_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     // With the short first head, the suffix outlasts the consumed prefix
     // and the destination grows. With the long head, compaction suffices.
     for (const auto [head_padding, suffix_prefix] : std::array<std::pair<std::size_t, std::size_t>, 2>{{{620, 2300}, {2650, 900}}}) {
@@ -402,7 +407,7 @@ TEST(Ruvia, http1_pipeline_merges_preread_and_monitored_input_within_budget) {
 
 TEST(Ruvia, http1_peer_lookahead_uses_the_inbound_budget_after_stream_commit) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     test_client client(io, server.endpoint());
     client.send("GET /inbound-stream-response HTTP/1.1\r\nHost: localhost\r\nX-Large: " + std::string(4500, 'x') + "\r\n\r\n");
     ASSERT_TRUE(client.read_until("first-stream-chunk\r\n"));
@@ -422,7 +427,7 @@ TEST(Ruvia, http1_peer_lookahead_uses_the_inbound_budget_after_stream_commit) {
 
 TEST(Ruvia, streamed_request_body_reads_count_against_the_connection_inbound_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     {
         // Uncoded chunked buffered body charges the connection inbound budget.
         test_client client(io, server.endpoint());
@@ -461,7 +466,7 @@ TEST(Ruvia, streamed_request_body_reads_count_against_the_connection_inbound_bud
 
 TEST(Ruvia, tunnel_reads_reuse_one_window_within_the_connection_inbound_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     test_client client(io, server.endpoint());
     EXPECT_TRUE(open_tunnel(client));
     client.send(std::string(20000, 't'));
@@ -475,7 +480,7 @@ TEST(Ruvia, tunnel_reads_reuse_one_window_within_the_connection_inbound_budget) 
 
 TEST(Ruvia, tunnel_reads_count_against_the_worker_inbound_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     // Two tunnels each hold their read window, within their own connection
     // budgets; a third tunnel's first read exceeds the worker's.
     test_client first(io, server.endpoint());
@@ -628,7 +633,7 @@ TEST(Ruvia, http2_tunnel_read_transfers_the_queued_input_budget) {
     constexpr std::size_t payload_size = connection_budget / 2;
     // Either the receive queue or the read window fits, not both.
     config.max_inbound_buffer_bytes_per_connection_ = 2 * payload_size - 1;
-    ruvia::test::http_server_fixture server(config);
+    auto server = make_inbound_server(config);
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -691,7 +696,7 @@ TEST(Ruvia, http2_tunnel_read_transfers_the_queued_input_budget) {
 }
 
 TEST(Ruvia, http2_request_body_inbound_budget_exhaustion_answers_with_503) {
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
 
     decltype(auto) client_io = ruvia::test::new_test_io_context();
     auto attachment = ruvia::event_loop_attachment(client_io);
@@ -729,7 +734,7 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
     state.release_ = false;
     state.intact_ = false;
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(inbound_memory_config());
+    auto server = make_inbound_server();
     const held_view_release release_at_exit{};
     asio::ip::tcp::socket socket(io);
     socket.connect(server.endpoint());

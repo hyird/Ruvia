@@ -16,15 +16,15 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
+#include "ruvia/router.h"
 #include "ruvia/static_root.h"
 #include "worker_task_fixture.h"
-// A document root shares paths with a guarded wildcard route. This executable
-// owns its application, so the document root cannot leak into other suites.
+// A document root shares paths with a guarded wildcard route. Each case runs
+// an isolated standalone http_server + router.
 
 namespace document_root_test {
 
@@ -62,6 +62,7 @@ struct document_root_files final {
     fs::path gzip_path_{directory_.path() / "public.txt.gz"};
     std::string gzip_;
     ruvia::static_root_snapshot index_;
+    ruvia::static_root_publisher publisher_;
 };
 
 [[nodiscard]] const document_root_files& root_files() {
@@ -142,17 +143,22 @@ document_root_files::document_root_files() :
         gzip_ = std::move(*encoded);
         std::ofstream(gzip_path_, std::ios::binary) << gzip_;
         return directory_.path();
-    }()) {
-    ruvia::static_root_publisher_config config;
-    config.root_ = directory_.path();
-    config.static_options_.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
-    ruvia::app().set_static_root(std::move(config)).use<document_root_response_stamp>();
-}
+    }()),
+    publisher_([this] {
+        ruvia::static_root_publisher_config config;
+        config.root_ = directory_.path();
+        config.refresh_interval_ = std::nullopt;
+        config.static_options_.file_types_ = ruvia::static_file_type_policy{.kind_ = ruvia::static_file_type_policy::kind::all};
+        return config;
+    }()) {}
 
-[[nodiscard]] ruvia::test::http_server_fixture document_root_server() {
-    // Configure the shared application before the first test starts it.
-    (void)root_files();
-    return ruvia::test::http_server_fixture();
+[[nodiscard]] ruvia::test::standalone_server_runner document_root_server() {
+    const auto& files = root_files();
+    return ruvia::test::standalone_server_runner([publisher = files.publisher_](ruvia::router& routes) mutable {
+        routes.set_static_root(std::move(publisher))
+            .use<document_root_response_stamp>()
+            .controllers<document_root_routes>();
+    });
 }
 
 // Sends one request on a fresh connection and returns the complete response.

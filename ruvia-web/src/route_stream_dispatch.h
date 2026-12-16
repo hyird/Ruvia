@@ -41,6 +41,7 @@
 
 namespace ruvia::detail {
 
+class http_response_tail;
 class response_stream_state;
 
 // A normal response writer may reject a tunnel but may never establish one.
@@ -273,8 +274,9 @@ template <typename sink>
 // outlive every connection, so they allocate no codec state here.
 [[nodiscard]] websocket_runtime_options make_server_websocket_session_options(const http_server_options& options, const websocket_route_endpoint& endpoint, websocket_compression negotiated, std::string&& subprotocol, std::string_view initial_bytes, inbound_buffer_account& inbound);
 
-// Selects the refusal response the server sends after the callback returns.
-[[nodiscard]] websocket_rejection reject_request_stream_websocket(context& context_value, websocket_handshake_error failure);
+// Selects the refusal response the server sends after the callback returns
+// and disables negotiated response coding so the rejection stays unencoded.
+[[nodiscard]] websocket_rejection reject_request_stream_websocket(context& context_value, websocket_handshake_error failure, http_response_tail& tail);
 
 struct websocket_accept_access final {
     [[nodiscard]] static websocket_accept_result accepted(websocket& session) noexcept {

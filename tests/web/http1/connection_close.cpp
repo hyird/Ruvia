@@ -21,16 +21,15 @@
 #include <openssl/ssl.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/router.h"
 #include "ruvia/streaming.h"
 // How the server ends connections it closes itself. A final response that
 // closes the connection must reach a peer that is still sending (RFC 9112
 // §9.6: lingering close instead of a reset). Over TLS, a close after an idle
 // timeout, after an HTTP/2 GOAWAY, or while draining sends close_notify
-// (RFC 9112 §9.8). This executable owns its application because of its short
-// idle timeout.
+// (RFC 9112 §9.8).
 
 namespace connection_close_test {
 
@@ -258,21 +257,20 @@ TEST(Ruvia, server_closes_connections_gracefully) {
     const auto plain_endpoint = plain_reservation.endpoint();
     const auto tls_endpoint = tls_reservation.endpoint();
 
-    auto& app = ruvia::app();
-    static std::binary_semaphore started{0};
-    app.set_workers({.worker_count_ = 1}).set_server_config({.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}).set_listeners({{
-                                                                                                                                                 .address_ = "127.0.0.1",
-                                                                                                                                                 .http_ = plain_endpoint.port(),
-                                                                                                                                                 .https_ = tls_endpoint.port(),
-                                                                                                                                                 .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                                                             }})
-        .add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run runner(app);
-    const bool ready = started.try_acquire_for(10s);
-    EXPECT_TRUE(ready);
-    if (ready) {
+    ruvia::test::standalone_server_runner server(
+        [](ruvia::router& routes) {
+        routes.controllers<connection_close_routes>();
+    },
+        {
+            .server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms},
+            .listener_ = ruvia::listen_config{
+                .address_ = "127.0.0.1",
+                .http_ = plain_endpoint.port(),
+                .https_ = tls_endpoint.port(),
+                .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+            },
+        });
+    {
         final_response_survives_unread_request_content(io, plain_endpoint);
         idle_tls_connection_ends_with_close_notify(io, tls_endpoint);
 #if defined(RUVIA_ENABLE_HTTP2)
@@ -286,18 +284,16 @@ TEST(Ruvia, server_closes_connections_gracefully) {
         asio::ssl::context client(asio::ssl::context::tls_client);
         client.set_verify_mode(asio::ssl::verify_none);
         const auto unused = open_unused_tls_connection(io, client, tls_endpoint);
-        std::thread stopper([&app] {
-            app.request_stop();
+        std::thread stopper([&server] {
+            server.request_stop();
         });
         asio::error_code end;
         const auto received = read_to_end(*unused, end);
         stopper.join();
         EXPECT_TRUE(received.empty());
         EXPECT_TRUE(end == asio::ssl::error::stream_truncated || end == asio::error::connection_reset);
-    } else {
-        app.request_stop();
     }
-    runner.join();
+    server.shutdown();
 }
 
 }  // namespace connection_close_test

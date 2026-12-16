@@ -134,6 +134,31 @@ void queue_multiplexed_client_informational(task_group& tasks, http_client_respo
     }
 }
 
+void publish_multiplexed_client_final_head(http_client_response_state& response, http_stream_response_head_event& event, const multiplexed_client_final_head_context& context) {
+    const auto request_content_signal = event.request_content_signal();
+    const bool stream_ended = event.stream_ended();
+    const auto received_status = event.head().received_status();
+    const auto semantic_status = received_status.status();
+    retain_http_client_binary_response_head(response, std::move(event).take_head());
+    if (context.websocket_ != nullptr) {
+        accept_extended_connect_websocket_response(*context.websocket_, semantic_status, response.headers_, stream_ended, context.websocket_error_message_);
+    }
+    publish_http_client_final_head(
+        response,
+        context.policy_,
+        {
+            .status_ = received_status,
+            .protocol_version_ = context.protocol_version_,
+            .request_content_signal_ = request_content_signal,
+            .origin_target_ = context.origin_target_,
+            .opens_tunnel_ = response.tunnel() != nullptr && semantic_status.is_successful(),
+        });
+    // Only accepted WebSockets clear the total request timeout; ordinary
+    // CONNECT and CONNECT-UDP tunnels preserve request_timeout_ and switch
+    // inactivity to tunnel.config_.idle_timeout_.
+    context.deadlines_.on_final_head(response.accepted_tunnel() != nullptr, response.read_inactivity_suppressed());
+}
+
 http_client_data_receive_status receive_multiplexed_client_data(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_data_event& event, http_received_data_credit&& credit, std::size_t max_bytes) {
     if (!response.append_received_data_event(event, max_bytes)) {
         return http_client_data_receive_status::too_large;
@@ -153,6 +178,15 @@ void finish_multiplexed_client_body(http_client_response_state& response, client
     check_response_decode_deadline(response, deadlines.active_deadline());
     deadlines.on_receive_complete();
     response.complete_ = true;
+}
+
+void complete_client_websocket_tunnel(http_client_response_state& response) noexcept {
+    response.complete_ = true;
+    auto& output = response.tunnel()->output_;
+    output.ended_ = true;
+    output.notify_chunk();
+    output.space_.notify();
+    response.body_signal_.notify();
 }
 
 }  // namespace ruvia::detail

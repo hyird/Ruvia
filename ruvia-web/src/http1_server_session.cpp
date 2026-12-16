@@ -77,6 +77,27 @@ task<http1_session_request_completion> dispatch_http1_body_route(http1_route_dis
     co_return complete_successful_http_body_route(d.scanner_entry_, d.response_, d.parsed_.connection_plan(), d.request_sequence_, request_bytes.size(), body_state.reader());
 }
 
+template <typename result_type, typename transport_type, typename make_transport_type>
+[[nodiscard]] task<result_type> commit_http1_websocket_upgrade(http1_route_dispatch& dispatch, http_response_tail& tail, context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> response_headers, make_transport_type make_transport) {
+    if constexpr (!std::is_same_v<result_type, websocket_upgrade_commit<transport_type>>) {
+        const auto validation = validate_http1_websocket_handshake(dispatch.parsed_.request(), dispatch.parsed_.body_plan(), endpoint.handshake_validation());
+        if (!validation) {
+            co_return tl::unexpected(reject_request_stream_websocket(context_value, validation.error(), tail));
+        }
+    }
+    const auto handshake = prepare_http1_websocket_handshake(dispatch.parsed_.request(), {
+                                                                                             .supported_subprotocols_ = endpoint.subprotocols(),
+                                                                                             .response_headers_ = response_headers,
+                                                                                             .deflate_ = endpoint.deflate(),
+                                                                                         });
+    context_access::commit_upgrade(context_value);
+    if (const auto ec = co_await write_http1_upgrade_response_head(dispatch.stream_, dispatch.parsed_.body_plan().expectations(), http_status::switching_protocols, &handshake, dispatch.scanner_entry_); ec) {
+        throw inbound_transport_error(ec, "WebSocket handshake write");
+    }
+    tail.record_access(dispatch.options_.access_log_, http_status::switching_protocols);
+    co_return websocket_upgrade_commit<transport_type>(make_transport(), handshake.compression(), handshake.subprotocol());
+}
+
 template <typename concrete_stream_type>
 struct http1_tunnel_upgrade_commit final {
     using transport_type = http_socket_tunnel_transport<concrete_stream_type>;
@@ -127,17 +148,9 @@ struct http1_tunnel_upgrade_commit final {
     }
 
     [[nodiscard]] task<websocket_upgrade_attempt<transport_type>> accept_websocket(context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) const {
-        const auto validation = validate_http1_websocket_handshake(dispatch_.parsed_.request(), dispatch_.parsed_.body_plan(), endpoint.handshake_validation());
-        if (!validation) {
-            co_return tl::unexpected(reject_request_stream_websocket(context_value, validation.error()));
-        }
-        const auto handshake = prepare_http1_websocket_handshake(dispatch_.parsed_.request(), {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
-        context_access::commit_upgrade(context_value);
-        if (const auto error = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), http_status::switching_protocols, &handshake, dispatch_.scanner_entry_)) {
-            throw inbound_transport_error(error, "WebSocket handshake write");
-        }
-        tail_.record_access(dispatch_.options_.access_log_, http_status::switching_protocols);
-        co_return websocket_upgrade_commit<transport_type>(make_transport(), handshake.compression(), handshake.subprotocol());
+        return commit_http1_websocket_upgrade<websocket_upgrade_attempt<transport_type>, transport_type>(dispatch_, tail_, context_value, endpoint, headers, [self = *this]() {
+            return self.make_transport();
+        });
     }
 };
 
@@ -235,13 +248,9 @@ struct http1_websocket_upgrade_commit final {
     const websocket_route_endpoint& websocket_endpoint_;
 
     [[nodiscard]] task<websocket_upgrade_commit<concrete_stream_type>> operator()(context& context_value, std::span<const http_header_view> response_headers_value) const {
-        const auto handshake = prepare_http1_websocket_handshake(dispatch_.parsed_.request(), {.supported_subprotocols_ = websocket_endpoint_.subprotocols(), .response_headers_ = response_headers_value, .deflate_ = websocket_endpoint_.deflate()});
-        context_access::commit_upgrade(context_value);
-        if (const auto ec = co_await write_http1_upgrade_response_head(dispatch_.stream_, dispatch_.parsed_.body_plan().expectations(), http_status::switching_protocols, &handshake, dispatch_.scanner_entry_); ec) {
-            throw inbound_transport_error(ec, "WebSocket handshake write");
-        }
-        tail_.record_access(dispatch_.options_.access_log_, http_status::switching_protocols);
-        co_return websocket_upgrade_commit<concrete_stream_type>(concrete_stream_, handshake.compression(), handshake.subprotocol());
+        return commit_http1_websocket_upgrade<websocket_upgrade_commit<concrete_stream_type>, concrete_stream_type>(dispatch_, tail_, context_value, websocket_endpoint_, response_headers_value, [&stream = concrete_stream_]() noexcept -> concrete_stream_type& {
+            return stream;
+        });
     }
 };
 
@@ -458,6 +467,29 @@ struct slow_http1_buffered_write final {
     };
 }
 
+void defer_held_http1_response(http_response_tail& tail, const access_log_sink& access_log, http1_deferred_access_log& deferred_access, connection_scanner::entry& scanner_entry, const http1_response_head_plan& plan, const http1_response_write_start& start) {
+    // Logged once the write that carries its head commits it.
+    tail.defer_access(access_log, deferred_access, start.head_bytes_, plan.body_plan().response_status());
+    scanner_entry.set_phase(connection_scanner::phase::idle);
+}
+
+[[nodiscard]] bool start_http1_response_output(http1_response_output& response_output, std::string_view body, const http1_request_connection_plan& connection_plan, const stop_token& stop_token_value) noexcept {
+    return response_output.start(body, connection_plan.close_policy() == http1_close_policy::close_after_response && !stop_token_value.stop_requested());
+}
+
+[[nodiscard]] bool finish_http1_buffered_write(http_response_tail& tail, const access_log_sink& access_log, connection_scanner::entry& scanner_entry, http1_buffered_response_write_result write_result) noexcept {
+    scanner_entry.set_phase(connection_scanner::phase::idle);
+    if (const auto committed_status = write_result.committed_status_) {
+        tail.record_access(access_log, *committed_status);
+    }
+    return write_result.completed_;
+}
+
+[[nodiscard]] bool complete_http1_response_output(http1_response_output& response_output, http_response_tail& tail, const access_log_sink& access_log, connection_scanner::entry& scanner_entry, const http1_response_head_plan& plan, std::size_t head_bytes) noexcept {
+    const auto written = response_output.complete();
+    return finish_http1_buffered_write(tail, access_log, scanner_entry, classify_http1_buffered_response_write(plan, head_bytes, written.error_, written.bytes_));
+}
+
 // Handles buffered responses that require asynchronous preparation (offloaded
 // compression or 406/500 error recovery), file I/O or head-serialization error recovery.
 [[nodiscard]] task<bool> write_slow_http1_buffered_response(http1_connection_session& session, connection_work_set& work_set, const route_table& routes_value, const http_server_options& options, const http_server_worker_state& worker_state, const stop_token& stop_token_value, http1_response_output& response_output, const context_services& services, http_response_tail& tail, slow_http1_buffered_write slow_write, http_response& response, std::optional<http1_session_request_completion>& request_completion, http1_request_connection_plan& connection_plan) {
@@ -537,31 +569,23 @@ struct slow_http1_buffered_write final {
     const auto& response_plan = *planned_response;
     const auto& write_start = *started_write;
     if (write_start.held_) {
-        tail.defer_access(options.access_log_, work_set.deferred_access_, write_start.head_bytes_, response_plan.body_plan().response_status());
-        scanner_entry.set_phase(connection_scanner::phase::idle);
+        defer_held_http1_response(tail, options.access_log_, work_set.deferred_access_, scanner_entry, response_plan, write_start);
         co_return true;
     }
-    std::optional<http1_buffered_response_write_result> write_result;
     if (file_response) {
         scanner_entry.set_phase(connection_scanner::phase::writing);
-        write_result.emplace(co_await file_body->finish(stream, response_head, response_plan, write_start, scanner_entry));
+        const auto write_result = co_await file_body->finish(stream, response_head, response_plan, write_start, scanner_entry);
         response_head.reset();
         if (const auto* file_failure = file_body->failure()) {
             options.connection_failure_.invoke(session.remote_address_, file_failure->fault());
         }
-    } else {
-        if (!response_output.start(write_start.body_, connection_plan.close_policy() == http1_close_policy::close_after_response && !stop_token_value.stop_requested())) {
-            const auto completion = co_await response_output.async_write_remaining();
-            response_output.finish(completion.code(), completion.value());
-        }
-        const auto written = response_output.complete();
-        write_result.emplace(classify_http1_buffered_response_write(response_plan, write_start.head_bytes_, written.error_, written.bytes_));
+        co_return finish_http1_buffered_write(tail, options.access_log_, scanner_entry, write_result);
     }
-    scanner_entry.set_phase(connection_scanner::phase::idle);
-    if (const auto committed_status = write_result->committed_status_) {
-        tail.record_access(options.access_log_, *committed_status);
+    if (!start_http1_response_output(response_output, write_start.body_, connection_plan, stop_token_value)) {
+        const auto completion = co_await response_output.async_write_remaining();
+        response_output.finish(completion.code(), completion.value());
     }
-    co_return write_result->completed_;
+    co_return complete_http1_response_output(response_output, tail, options.access_log_, scanner_entry, response_plan, write_start.head_bytes_);
 }
 
 }  // namespace
@@ -892,21 +916,13 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
             } else {
                 const auto& fast = std::get<fast_http1_buffered_write>(write_step);
                 if (fast.start_.held_) {
-                    // Logged once the write that carries its head commits it.
-                    tail.defer_access(options_.access_log_, work_set.deferred_access_, fast.start_.head_bytes_, fast.plan_.body_plan().response_status());
-                    scanner_entry.set_phase(connection_scanner::phase::idle);
+                    defer_held_http1_response(tail, options_.access_log_, work_set.deferred_access_, scanner_entry, fast.plan_, fast.start_);
                 } else {
-                    if (!response_output.start(fast.start_.body_, connection_plan.close_policy() == http1_close_policy::close_after_response && !stop_token_.stop_requested())) {
+                    if (!start_http1_response_output(response_output, fast.start_.body_, connection_plan, stop_token_)) {
                         const auto completion = co_await response_output.async_write_remaining();
                         response_output.finish(completion.code(), completion.value());
                     }
-                    const auto written = response_output.complete();
-                    const auto write_result = classify_http1_buffered_response_write(fast.plan_, fast.start_.head_bytes_, written.error_, written.bytes_);
-                    scanner_entry.set_phase(connection_scanner::phase::idle);
-                    if (const auto committed_status = write_result.committed_status_) {
-                        tail.record_access(options_.access_log_, *committed_status);
-                    }
-                    if (!write_result.completed_) {
+                    if (!complete_http1_response_output(response_output, tail, options_.access_log_, scanner_entry, fast.plan_, fast.start_.head_bytes_)) {
                         co_return http_connection_close::abort;
                     }
                 }
