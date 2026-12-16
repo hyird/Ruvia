@@ -18,13 +18,13 @@
 - **协程与锁**：仅真异步挂起返 `task<T>`，禁无意义 `co_return co_await` 与依赖 HALO；成员协程不延 `*this` 寿命，可留存冷任务须拥有化或绑 `operation_scope`，逃逸 lambda 禁 `[&]`/`[=]`；并发子任务经 `task_scope` 退出前 `co_await join()`；**禁析构阻塞 Worker**；**线程互斥锁须在可能挂起的 `co_await` 前释放**，锁内禁回调/移动/析构；`await_suspend` 交接后禁访等待物、禁抛、禁返 `false`；Worker 局部等待资源归属绑定 Worker，跨线程唤醒仅入队完成节点。
 - **所有权与连接**：`shared_ptr` 仅限跨异步共享状态、不可变快照与可插拔存储；**超时、取消、I/O 异常或半关闭还租前必立即关断淘汰连接**。
 - **协议、安全与数据**：HTTP/1/2/3、QUIC、TLS 1.3、WebSocket/SSE/Capsule 严守现行 RFC，歧义输入 Fail-Closed，转发头仅可信代理下解析，TLS 强检 SAN（禁 CN 与降级），凭据常量时间比对，阻塞池满返 `503`；**严禁持 DB 事务或锁等待远程网络 I/O**，事务独占连接且禁读写查询缓存（缓存失效在释放槽位后执行），流式查询各出口精确归还连接一次，Redis 流水线池与阻塞池隔离。
-- **工程与构建**：公开头单层放 `include/ruvia/*.h`（跨库私有放 `internal/` 属 `ruvia::detail`），无 PCH 独立自包含且最小 `#include`，第三方 C 头仅在 `src/` 包含，纯非模板实现下沉 `.cpp`；影响公开布局/模板/`inline` 的宏由 CMake `PUBLIC` 导出，公开宏统一 `RUVIA_`、`__VA_OPT__` 与 `::ruvia::`。依赖与编译选项由 `vcpkg`、`cmake/ruvia_targets.cmake`、`cmake/release.cmake` 统一管理（禁 `FetchContent`、`GLOB`、`gmock`、`gtest_discover_tests`），`RUVIA_ENABLE_*` 同源裁剪，不承诺跨版本/开关 ABI 稳定。Linux（glibc/musl）与 Windows x64（MSVC）在 `-Werror` 及 Release LTO/LTCG 零警告，禁大范围 `#pragma` 压制。
+- **工程与构建**：公开头单层放 `include/ruvia/*.h`（跨库私有放 `internal/` 属 `ruvia::detail`），无 PCH 独立自包含且最小 `#include`，第三方 C 头仅在 `src/` 包含，纯非模板实现下沉 `.cpp`；影响公开布局/模板/`inline` 的宏由 CMake `PUBLIC` 导出，公开宏统一 `RUVIA_`、`__VA_OPT__` 与 `::ruvia::`。依赖与编译选项由 `vcpkg` 与仓库 CMake 统一管理（禁 `FetchContent`、`GLOB`、`gmock`、`gtest_discover_tests`），`RUVIA_ENABLE_*` 同源裁剪，不承诺跨版本/开关 ABI 稳定。Linux（glibc/musl）与 Windows x64（MSVC）在 `-Werror` 及 Release LTO/LTCG 零警告，禁大范围 `#pragma` 压制。
 
 ## 3. C++20 契约、错误分流与验证交付
 
-- **C++20 与契约**：锁定 **C++20**（不用 C++23/26）；禁 Modules、编译器扩展、虚继承、业务 `dynamic_cast`、`<regex>`、库内 `<iostream>`、`reinterpret_cast` 类型双关、VLA/`alloca`、污染 `namespace std`（标准定制点除外）、依赖 `[[no_unique_address]]` 在 MSVC 缩 `sizeof`。默认 `final` 值类型，编译期 `concept` + CRTP，封闭结果 `std::variant`，纯虚接口仅限存储插件（`session_store`/`db_query_cache_store`）。外部输入与配置在信任/启动边界单检一次固化强类型或不变量，内部主链直信前置条件（见 [doc/api-contract.md](doc/api-contract.md)）。
-- **错误分流**（返回形状见 [STYLE.md](STYLE.md)）：正常进度/缺席返回值或状态枚举；外部输入与远端故障按契约返回值（`optional`/`tl::expected`/variant）或带类型错误（不吞 `std::bad_alloc`）；程序/配置违约与分配失败抛异常；破坏已启动异步生命期契约 `std::terminate()`。C/DLL 边界禁穿透异常，不可回滚状态机失败置毒至 `reset()`/断连，可能分配或外抛的函数禁盲标 `noexcept`。
-- **验证**：复用根 `build/`（禁本地 LTO），Debug 跑单测与 E2E，DB/Redis 用例在真实后端运行；ASan/TSan 对最终测试目标开 `RUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON`；改公开头须无 PCH 独立 C++20 单编；临时文件禁占 `/tmp`，放根 `build/` 并即清；审查报告不写入源码树；LF 行尾并过 `clang-format --dry-run --Werror`，仅 CI 开 LTO，满足全平台 `Release` + `-Werror`（[build.yml](.github/workflows/build.yml)）；纯文档只做文档校验，性能结论须专用机同条件交错实测。
+- **C++20 与契约**：锁定 **C++20**（不用 C++23/26）；禁 Modules、编译器扩展、虚继承、业务 `dynamic_cast`、`<regex>`、库内 `<iostream>`、`reinterpret_cast` 类型双关、VLA/`alloca`、污染 `namespace std`（标准定制点除外）、依赖 `[[no_unique_address]]` 在 MSVC 缩 `sizeof`。默认 `final` 值类型，编译期 `concept` + CRTP，封闭结果 `std::variant`，纯虚接口仅限存储插件（`session_store`/`db_query_cache_store`）。外部输入与配置在信任/启动边界单检一次固化强类型或不变量，内部主链直信前置条件。
+- **错误分流**：正常进度/缺席返回值或状态枚举；外部输入与远端故障按契约返回值（`optional`/`tl::expected`/variant）或带类型错误（不吞 `std::bad_alloc`）；程序/配置违约与分配失败抛异常；破坏已启动异步生命期契约 `std::terminate()`。C/DLL 边界禁穿透异常，不可回滚状态机失败置毒至 `reset()`/断连，可能分配或外抛的函数禁盲标 `noexcept`。
+- **验证**：复用根 `build/`（禁本地 LTO），Debug 跑单测与 E2E，DB/Redis 用例在真实后端运行；ASan/TSan 对最终测试目标开 `RUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON`；改公开头须无 PCH 独立 C++20 单编；临时文件禁占 `/tmp`，放根 `build/` 并即清；审查报告不写入源码树；LF 行尾并过 `clang-format --dry-run --Werror`，仅 CI 开 LTO，满足全平台 `Release` + `-Werror`；纯文档只做文档校验，性能结论须专用机同条件交错实测。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DRUVIA_BUILD_TESTS=ON
