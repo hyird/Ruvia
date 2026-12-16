@@ -1402,6 +1402,7 @@ task<void> http_client_pool::run_http2_push(std::unique_ptr<http2_push_driver> d
     if (state_value.failure_ != nullptr) {
         state_value.discard_failed_encoded_response();
     }
+    auto response = std::move(driver->response_);
     driver.reset();
     state_value.complete_ = true;
     state_value.finish_exchange_control();
