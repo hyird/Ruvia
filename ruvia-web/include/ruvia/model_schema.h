@@ -1036,11 +1036,7 @@ public:
     model_issue_sink& operator=(model_issue_sink&&) = delete;
     ~model_issue_sink() = default;
 
-    model_issue_sink& add(std::string_view field, std::string_view code, std::string_view message) & RUVIA_LIFETIMEBOUND {
-        const detail::model::model_path target(prefix_, field);
-        add_at_path(target, code, message);
-        return *this;
-    }
+    model_issue_sink& add(std::string_view field, std::string_view code, std::string_view message) & RUVIA_LIFETIMEBOUND;
     model_issue_sink& add(std::string_view, std::string_view, std::string_view) && = delete;
 
     template <typename optional_type>
@@ -1213,30 +1209,6 @@ private:
 
     issue_list_type issues_;
 };
-
-inline void model_issue_sink::add_at_path(const detail::model::model_path& path, std::string_view code, std::string_view message) {
-    if (valid_flag_ != nullptr) {
-        *valid_flag_ = false;
-    }
-    if (validator_ == nullptr) {
-        return;
-    }
-    if (const auto single = path.single_field()) {
-        validator_->add(*single, code, message);
-        return;
-    }
-    static constexpr std::size_t inline_capacity = 128;
-    if (path.size_hint() <= inline_capacity) {
-        std::array<char, inline_capacity> buffer;
-        validator_->add(path.render_to(buffer), code, message);
-        return;
-    }
-    if (!path_) {
-        path_.emplace();
-    }
-    path.render(*path_);
-    validator_->add(*path_, code, message);
-}
 
 }  // namespace ruvia
 

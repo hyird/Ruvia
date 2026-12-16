@@ -10,6 +10,8 @@
 #include <string_view>
 #include <utility>
 
+#include <asio/read_until.hpp>
+#include <asio/write.hpp>
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"

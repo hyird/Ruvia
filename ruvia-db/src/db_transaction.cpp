@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -27,6 +28,7 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
+#include "ruvia/worker_timer.h"
 
 // An open transaction: it owns a pooled connection until commit, rollback, or
 // destruction. An uncommitted transaction dropped while its connection is clean
@@ -629,6 +631,164 @@ void db_transaction::validate_savepoint_entry(std::string_view name) const {
     const auto& lease_value = state_->operation_.preparation_payload();
     const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
     detail::validate_db_identifier(name, policy);
+}
+
+task<void> db_transaction::execute_in_savepoint(
+    state_type& state,
+    operation_guard_type pending,
+    std::string name,
+    function_ref<task<void>()> callback,
+    operation_options options) {
+    struct savepoint_scope_guard final {
+        savepoint_scope_guard(state_type& target, std::optional<operation_timeout> timeout, stop_token stop) noexcept :
+            state_(target),
+            frame_{.parent_ = target.active_savepoint_scope_, .timeout_ = std::move(timeout), .stop_token_ = std::move(stop)} {
+            state_.active_savepoint_scope_ = &frame_;
+        }
+        savepoint_scope_guard(const savepoint_scope_guard&) = delete;
+        savepoint_scope_guard& operator=(const savepoint_scope_guard&) = delete;
+        ~savepoint_scope_guard() {
+            state_.active_savepoint_scope_ = frame_.parent_;
+        }
+
+        state_type& state_;
+        savepoint_scope_options frame_;
+    };
+
+    // Keep the state borrowed across the callback without taking its
+    // operation right: the callback can move the owner and run statements.
+    operation_guard_type borrow(std::move(pending));
+    const operation_deadline sp_deadline(options.timeout_);
+    const auto resolved_timeout = sp_deadline.timeout();
+    co_await state.owner_->savepoint_in_scope(name, operation_options{.timeout_ = resolved_timeout, .stop_token_ = options.stop_token_});
+    std::exception_ptr failure;
+    {
+        savepoint_scope_guard scope_guard(state, resolved_timeout, std::move(options.stop_token_));
+        try {
+            co_await callback();
+            if (state.operation_.active()) {
+                co_await state.owner_->release_savepoint_in_scope(name);
+            }
+            co_return;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+    if (state.operation_.active()) {
+        bool recovered = false;
+        try {
+            co_await recover_savepoint(state, name);
+            recovered = true;
+        } catch (...) {
+            // Preserve the callback or RELEASE failure, not the recovery error.
+        }
+        if (!recovered && state.operation_.active()) {
+            if (auto cleanup = retire_after_savepoint_failure(state, borrow, failure)) {
+                co_await std::move(*cleanup);
+            }
+        }
+    }
+    std::rethrow_exception(failure);
+}
+
+void db_executor::validate_transaction_options(const db_transaction_options& tx_options) {
+    if (tx_options.retry_base_delay_.value() <= timeout_duration::duration_type::zero() ||
+        tx_options.retry_max_delay_.value() < tx_options.retry_base_delay_.value()) {
+        throw std::invalid_argument("database transaction retry backoff delays must be positive and non-decreasing");
+    }
+}
+
+task<void> db_executor::execute_in_transaction(
+    const db_executor& executor,
+    function_ref<task<void>(db_transaction&)> callback,
+    db_transaction_options tx_options) {
+    const auto driver = executor.query_driver();
+    const auto base_ticks = static_cast<std::uint64_t>(tx_options.retry_base_delay_.value().count());
+    const auto max_ticks = static_cast<std::uint64_t>(tx_options.retry_max_delay_.value().count());
+    std::optional<operation_deadline> overall_deadline;
+    if (executor.options_.timeout_) {
+        overall_deadline.emplace(executor.options_.timeout_->deadline_from(std::chrono::steady_clock::now()));
+    }
+
+    for (std::uint32_t attempt = 0;; ++attempt) {
+        if (executor.options_.stop_token_.stop_requested() || executor.request_stop_.stop_requested()) {
+            throw db_error(backend_error_code::cancelled, driver, "database transaction cancelled");
+        }
+        if (overall_deadline && overall_deadline->expired()) {
+            throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
+        }
+
+        auto attempt_executor = executor;
+        if (overall_deadline) {
+            attempt_executor.options_.timeout_ = overall_deadline->timeout();
+        }
+
+        auto tx = co_await attempt_executor.begin_transaction(tx_options);
+        std::exception_ptr failure;
+        bool retryable_failure = false;
+        try {
+            co_await callback(tx);
+            if (tx.active()) {
+                co_await tx.commit_in_scope();
+            }
+            co_return;
+        } catch (const db_error& error) {
+            retryable_failure = is_retryable_db_error(error);
+            failure = std::current_exception();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+
+        if (tx.active()) {
+            try {
+                co_await tx.rollback_in_scope();
+            } catch (const std::bad_alloc&) {
+                if (tx.active()) {
+                    tx.reset();
+                }
+                throw;
+            } catch (...) {
+                if (tx.active()) {
+                    tx.reset();
+                }
+            }
+        }
+
+        if (!retryable_failure || attempt >= tx_options.max_retries_) {
+            std::rethrow_exception(failure);
+        }
+
+        std::uint64_t cap_ticks = max_ticks;
+        if (attempt < 62U) {
+            const std::uint64_t factor = std::uint64_t{1} << attempt;
+            if (base_ticks <= max_ticks / factor) {
+                cap_ticks = (std::min)(max_ticks, base_ticks * factor);
+            }
+        }
+        if (cap_ticks > 0) {
+            auto seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                (static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) ^
+                reinterpret_cast<std::uintptr_t>(&executor);
+            seed += 0x9e3779b97f4a7c15ULL;
+            seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
+            seed ^= (seed >> 31);
+            const auto jitter = timeout_duration::duration_type(static_cast<timeout_duration::duration_type::rep>(seed % (cap_ticks + 1ULL)));
+            if (jitter > timeout_duration::duration_type::zero()) {
+                if (overall_deadline) {
+                    const auto remaining = overall_deadline->remaining();
+                    if (!remaining || *remaining <= jitter) {
+                        throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
+                    }
+                }
+                linked_operation_options linked(executor.options_, executor.request_stop_);
+                const auto sleep_res = co_await sleep_for(executor.worker(), jitter, linked.options().stop_token_);
+                if (sleep_res != sleep_status::elapsed) {
+                    throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
+                }
+            }
+        }
+    }
 }
 
 task<void> db_transaction::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op, statement_context context) {

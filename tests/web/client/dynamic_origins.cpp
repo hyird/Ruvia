@@ -35,6 +35,8 @@
 #include <asio/use_future.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <tl/expected.hpp>
 

@@ -27,6 +27,7 @@
 #include "http_content_decode.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"

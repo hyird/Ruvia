@@ -56,6 +56,10 @@
 //     output, interim & streaming response sinks
 //   - http1_server_session.cpp: connection loop, keep-alive handoff, and
 //     route / upgrade dispatch
+namespace ruvia {
+class http1_websocket_handshake_plan;
+}  // namespace ruvia
+
 namespace ruvia::detail {
 
 class http_server_session_config;
@@ -719,6 +723,11 @@ public:
     response_stream_sink(const response_stream_sink&) = delete;
     response_stream_sink& operator=(const response_stream_sink&) = delete;
 
+    [[nodiscard]] const response_stream_state& state() const& noexcept RUVIA_LIFETIMEBOUND {
+        return state_;
+    }
+    const response_stream_state& state() const&& = delete;
+
     [[nodiscard]] bool committed() const noexcept {
         return state_.committed();
     }
@@ -818,6 +827,17 @@ private:
     bool peer_monitor_retired_{false};
     operation_abort_source output_interrupts_;
 };
+
+// The single writer of every HTTP/1 final head that hands the connection to
+// another protocol: a WebSocket or CONNECT-UDP 101 and a CONNECT 2xx. RFC 9110
+// section 7.8: when the head is 101 (Switching Protocols) and the request
+// carried Expect: 100-continue, the HTTP-owned
+// http_request_expectations::continue_before_switching_protocols() decision
+// puts a 100 (Continue) head before it in the same write, even when no content
+// follows. Any other status is written alone. `head` borrows either encoded
+// bytes or an owned WebSocket handshake plan through task completion.
+[[nodiscard]] task<std::error_code> write_http1_upgrade_response_head(server_byte_stream& stream, const http_request_expectations& expectations, http_status_code status, std::string_view head, connection_scanner::entry& scanner_entry);
+[[nodiscard]] task<std::error_code> write_http1_upgrade_response_head(server_byte_stream& stream, const http_request_expectations& expectations, http_status_code status, const http1_websocket_handshake_plan* head, connection_scanner::entry& scanner_entry);
 
 [[nodiscard]] task<http1_session_request_completion> dispatch_http_response_stream_route(http1_route_dispatch d, http_response_head_buffer& response_head, std::size_t head_bytes, const resolved_route& resolved, std::string_view request_bytes, protocol_byte_limit body_limit_value);
 

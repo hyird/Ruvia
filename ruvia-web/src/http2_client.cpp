@@ -18,9 +18,13 @@
 
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
+#include <tl/expected.hpp>
 
 #include "http2_client_session.h"
 #include "http_client_connection.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
+#include "http_client_multiplexed.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
@@ -577,11 +581,14 @@ void http_client_connection::schedule_http2_stream_timer(http2_client_stream& st
     stream.timer_.schedule_with_retry(
         pool_.worker(),
         stream.deadlines_,
-        [this, &stream]() noexcept {
-        cancel_http2_stream(stream, client_abort_reason::timeout);
+        &stream,
+        +[](void* target) noexcept {
+        auto& target_stream = *static_cast<http2_client_stream*>(target);
+        target_stream.connection_.cancel_http2_stream(target_stream, client_abort_reason::timeout);
     },
-        [this, &stream](std::exception_ptr failure) noexcept {
-        fail_http2_stream(stream, std::move(failure), true);
+        +[](void* target, std::exception_ptr failure) noexcept {
+        auto& target_stream = *static_cast<http2_client_stream*>(target);
+        target_stream.connection_.fail_http2_stream(target_stream, std::move(failure), true);
     });
 }
 
@@ -776,13 +783,18 @@ void http_client_connection::on_http2_event(http2_event& event) {
                 stream->deadlines_,
                 stream->deadlines_.active_deadline(),
                 borrowed_operations_,
-                [this]() noexcept {
-                if (--borrowed_operations_ == 0) {
-                    pool_.connection_retired();
+                multiplexed_client_informational_callbacks{
+                    .owner_ = this,
+                    .stream_id_ = stream->stream_id_,
+                    .release_ = +[](void* owner) noexcept {
+                auto& self = *static_cast<http_client_connection*>(owner);
+                if (--self.borrowed_operations_ == 0) {
+                    self.pool_.connection_retired();
                 }
             },
-                [this, stream_id = stream->stream_id_](http_client_response_state& response, std::exception_ptr& failure) noexcept {
-                auto* current = http2_active_streams_.find(stream_id);
+                    .settle_ = +[](void* owner, http_stream_id stream_id, http_client_response_state& response, std::exception_ptr& failure) noexcept {
+                auto& self = *static_cast<http_client_connection*>(owner);
+                auto* current = self.http2_active_streams_.find(stream_id);
                 if (current == nullptr || current->state_ != &response) {
                     failure = {};
                     return;
@@ -791,17 +803,18 @@ void http_client_connection::on_http2_event(http2_event& event) {
                     failure = {};
                 } else if (!failure && !current->retry_ && !response.data_credit_) {
                     try {
-                        restart_http2_stream_read(*current);
+                        self.restart_http2_stream_read(*current);
                     } catch (...) {
                         failure = std::current_exception();
                     }
                 }
                 if (failure) {
                     current->failure_ = failure;
-                    http2_.submit_reset(current->stream_id_);
+                    self.http2_.submit_reset(current->stream_id_);
                 }
-                wake_http2_stream(*current);
-            });
+                self.wake_http2_stream(*current);
+            },
+                });
             if (!stream->failed()) {
                 restart_http2_stream_read(*stream);
             }
@@ -1085,7 +1098,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
             (void)attempt_deadlines.begin_acquire(attempt_acquire);
         }
 
-        http2_client_stream stream(pool_.worker(), state_value, attempt_deadlines);
+        http2_client_stream stream(*this, pool_.worker(), state_value, attempt_deadlines);
         stream.request_target_ = request.target();
         stream.websocket_ = request.websocket();
         stream.addresses_origin_ = pool_.policy().addresses_origin(request);
@@ -1155,8 +1168,8 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
             }
         }
 
-        if (auto* output = state_value.output(); output && stream.stream_id_ != 0 && !stream.failed() && !stream.retry_) {
-            co_await stream_http2_upload(stream, *output);
+        if (state_value.output() != nullptr && stream.stream_id_ != 0 && !stream.failed() && !stream.retry_) {
+            co_await stream_http2_upload(stream);
         }
         while ((state_value.informational_active() || (!stream.complete_ && !stream.retry_)) && !stream.failed()) {
             if (state_value.tunnel_receive_ended() && state_value.tunnel()->output_.ended_ && !state_value.informational_active()) {
@@ -1235,29 +1248,68 @@ task<bool> http_client_connection::finish_http2_upload(http2_client_stream& stre
     co_return finished == http2_client_data_status::submitted && !http2_stream_write_stopped(stream, &output);
 }
 
-task<void> http_client_connection::stream_http2_upload(http2_client_stream& stream, http_client_output_queue& output) {
+task<void> http_client_connection::stream_http2_upload(http2_client_stream& stream) {
     return run_multiplexed_client_upload(
         *stream.state_,
         stream.signal_,
-        [&stream, &state_signal = http2_.state_signal()]() noexcept {
-        stream.signal_.notify();
-        state_signal.notify();
+        multiplexed_client_upload_ops{
+            .context_ = &stream,
+            .wake_ = +[](void* target) noexcept {
+        auto& target_stream = *static_cast<http2_client_stream*>(target);
+        target_stream.signal_.notify();
+        target_stream.connection_.http2_.state_signal().notify();
     },
-        [&stream]() noexcept {
-        return stream.failed() || stream.retry_;
+            .stopped_ = +[](void* target) noexcept {
+        const auto& target_stream = *static_cast<const http2_client_stream*>(target);
+        return target_stream.failed() || target_stream.retry_;
     },
-        [&stream, &connection = http2_.connection()]() noexcept {
-        return connection.release_request_content(stream.stream_id_) != http_request_content_release_status::closed;
+            .release_content_ = +[](void* target) noexcept {
+        auto& target_stream = *static_cast<http2_client_stream*>(target);
+        return target_stream.connection_.http2_.connection().release_request_content(target_stream.stream_id_) != http_request_content_release_status::closed;
     },
-        [this, &stream, &output](std::string_view chunk) {
-        return send_http2_request_data(stream, chunk, http_stream_end::keep_open, &output);
+            .send_chunk_ = +[](void* target, std::string_view chunk) {
+        auto& target_stream = *static_cast<http2_client_stream*>(target);
+        return target_stream.connection_.send_http2_request_data(target_stream, chunk, http_stream_end::keep_open, target_stream.state_->output());
     },
-        [this, &stream, &output] {
-        return finish_http2_upload(stream, output);
-    });
+            .finish_upload_ = +[](void* target) {
+        auto& target_stream = *static_cast<http2_client_stream*>(target);
+        return target_stream.connection_.finish_http2_upload(target_stream, *target_stream.state_->output());
+    },
+        });
 }
 
 // --- server push: pool policy over a connection's stream registry ---------------
+
+// Optional heavy mode for accepted HTTP/2 server pushes.
+struct http_client_push_state final {
+    http_client_push_state(const worker_ref& worker_value, http2_push_request&& request) noexcept :
+        promised_request_(std::move(request)),
+        response_(worker_value) {}
+    http_client_push_state(worker_ref&&, http2_push_request&&) = delete;
+    http_client_push_state(const worker_ref&&, http2_push_request&&) = delete;
+
+    http2_push_request promised_request_;
+    http_client_response_handoff response_;
+};
+
+void http_client_push_state_deleter::operator()(http_client_push_state* state) const noexcept {
+    delete state;
+}
+
+http_client_push_state& http_client_response_state::emplace_push_mode(http2_push_request&& request) {
+    auto& box = mode_.emplace<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(memory_domain_, memory_domain_.worker(), std::move(request));
+    return *box;
+}
+
+http_client_push_state* http_client_response_state::push() noexcept {
+    auto* box = std::get_if<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(&mode_);
+    return box != nullptr ? box->get() : nullptr;
+}
+
+const http_client_push_state* http_client_response_state::push() const noexcept {
+    const auto* box = std::get_if<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(&mode_);
+    return box != nullptr ? box->get() : nullptr;
+}
 
 struct http_client_pool::http2_push_driver final {
     http2_push_driver(http_client_pool& pool, http_client_connection& connection, http_client_response response, http_client_response_state& state_value) :
@@ -1266,6 +1318,7 @@ struct http_client_pool::http2_push_driver final {
         response_(std::move(response)),
         state_(state_value),
         stream_(
+            connection,
             pool.worker_,
             state_value,
             client_exchange_deadline_tracker(
@@ -1359,4 +1412,52 @@ task<void> http_client_pool::run_http2_push(std::unique_ptr<http2_push_driver> d
 }
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+http_client_push::http_client_push(http_client_response response) noexcept :
+    response_(std::move(response)) {}
+http_client_push::http_client_push(http_client_push&& other) noexcept :
+    response_(std::move(other.response_)) {}
+http_client_push& http_client_push::operator=(http_client_push&& other) noexcept {
+    if (this != &other) {
+        release();
+        response_ = std::move(other.response_);
+    }
+    return *this;
+}
+http_client_push::~http_client_push() {
+    release();
+}
+void http_client_push::release() noexcept {
+    if (auto* state_value = response_.state_; state_value != nullptr) {
+        if (!state_value->memory_domain().worker().is_current()) {
+            std::terminate();
+        }
+        if (auto* push_mode = state_value->push()) {
+            push_mode->response_.release(response_);
+        }
+    }
+    response_.release();
+}
+const http2_push_request& http_client_push::request() const& {
+    const auto* state_value = response_.state_;
+    const auto* push_mode = state_value != nullptr ? state_value->push() : nullptr;
+    if (push_mode == nullptr) {
+        throw std::logic_error("push owner has moved");
+    }
+    if (!state_value->memory_domain().worker().is_current()) {
+        throw std::logic_error("push requires its owner worker");
+    }
+    return push_mode->promised_request_;
+}
+task<tl::expected<http_client_response, http_client_failure>> http_client_push::response(operation_options operation) & {
+    auto* state_value = response_.state_;
+    (void)request();
+    auto& push_mode = *state_value->push();
+    if (push_mode.response_.taken() || push_mode.response_.has_pending_receive()) {
+        throw std::logic_error("push response has already been transferred or is active");
+    }
+    return push_mode.response_.receive(http_client_response(state_value), "HTTP push failed before its response head", std::move(operation));
+}
+}  // namespace ruvia
 #endif

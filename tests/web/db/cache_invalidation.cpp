@@ -34,7 +34,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
+#include "db_test_harness.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"

@@ -31,6 +31,7 @@
 #include <openssl/params.h>
 #include <openssl/ssl.h>
 
+#include "openssl_raii.h"
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
@@ -583,14 +584,14 @@ bool present_fixed_identity(SSL& ssl, const http_server_tls_identities::identity
     if (identity.ocsp_response_.empty() || SSL_client_hello_get0_ext(&ssl, TLSEXT_TYPE_status_request, &extension, &size) != 1 || size == 0 || extension[0] != TLSEXT_STATUSTYPE_ocsp) {
         return true;
     }
-    auto* response = static_cast<unsigned char*>(OPENSSL_memdup(identity.ocsp_response_.data(), identity.ocsp_response_.size()));
-    if (response == nullptr) {
+    openssl_bytes_ptr response(static_cast<unsigned char*>(OPENSSL_memdup(identity.ocsp_response_.data(), identity.ocsp_response_.size())));
+    if (!response) {
         return false;
     }
-    if (SSL_set_tlsext_status_ocsp_resp(&ssl, response, static_cast<int>(identity.ocsp_response_.size())) != 1) {
-        OPENSSL_free(response);
+    if (SSL_set_tlsext_status_ocsp_resp(&ssl, response.get(), static_cast<int>(identity.ocsp_response_.size())) != 1) {
         return false;
     }
+    (void)response.release();
     return true;
 }
 
@@ -764,7 +765,7 @@ void validate_ocsp_response(std::span<const std::byte> bytes) {
     ERR_clear_error();
     const auto* cursor = reinterpret_cast<const unsigned char*>(bytes.data());
     const auto* const end = cursor + bytes.size();
-    const std::unique_ptr<OCSP_RESPONSE, decltype(&OCSP_RESPONSE_free)> response(d2i_OCSP_RESPONSE(nullptr, &cursor, static_cast<long>(bytes.size())), OCSP_RESPONSE_free);
+    const openssl_ptr<OCSP_RESPONSE, &OCSP_RESPONSE_free> response(d2i_OCSP_RESPONSE(nullptr, &cursor, static_cast<long>(bytes.size())));
     if (!response) {
         const auto error = ERR_peek_last_error();
         ERR_clear_error();

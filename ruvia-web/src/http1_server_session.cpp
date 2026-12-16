@@ -36,6 +36,7 @@
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"

@@ -36,6 +36,7 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
+#include <ngtcp2/ngtcp2.h>
 #include <openssl/ssl.h>
 
 #include "http3_test_client.h"
@@ -57,6 +58,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
+#include "web/client/client_operations_fixture.h"
 // End to end over loopback UDP: a real application with an HTTPS listener and
 // an HTTP/3 service on the same port number, four workers, and an ngtcp2 +
 // nghttp3 client (http3_test_client.h).

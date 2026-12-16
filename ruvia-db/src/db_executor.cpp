@@ -25,6 +25,7 @@
 #include "db_query_plan.h"
 #include "db_query_storage.h"
 #include "db_registry.h"
+#include "db_sql_lexer.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg.h"
 #endif
@@ -98,7 +99,7 @@ template <bool exec_statement>
 auto start_observed_statement(const operation_options& options, const stop_token& request_stop, detail::db_query_backend backend, detail::prepared_db_statement&& statement, std::optional<db_statement_policy> policy) {
     detail::db_write_set writes;
     if (backend.cache_ != nullptr) {
-        statement.collect_writes(writes);
+        statement.collect_writes(writes, detail::db_pool_driver(backend.pool_));
     }
     if (writes.empty()) {
         return start_db_statement<exec_statement>(options, request_stop, backend.pool_, std::move(statement.sql_), std::move(statement.params_), policy, backend.io_metrics_);
@@ -107,7 +108,7 @@ auto start_observed_statement(const operation_options& options, const stop_token
 }
 
 task<db_rows> start_cached_query(detail::db_query_step& step, detail::db_query_backend backend, std::optional<db_statement_policy> policy, operation_options options, const operation_deadline& deadline) {
-    auto database = detail::db_cache_query(backend, std::move(step.statement_.sql_), std::move(step.statement_.params_), policy);
+    auto database = detail::db_cache_query(backend, std::move(step.statement_.sql_), std::move(step.statement_.params_), policy, detail::db_pool_driver(backend.pool_));
     return backend.cache_->wrap(step.cache_duration_, std::move(*step.cache_key_), std::move(step.cache_tags_), std::move(database), std::move(options), deadline, std::move(step.precomputed_read_tags_));
 }
 
@@ -418,20 +419,20 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush(operation_options optio
     return flush(std::move(options));
 }
 
-void detail::prepared_db_statement::collect_writes(db_write_set& writes) {
+void detail::prepared_db_statement::collect_writes(db_write_set& writes, db_driver dialect) {
     if (precomputed_writes_) {
         writes.merge_from(std::move(*precomputed_writes_));
     } else {
-        writes.collect(sql_);
+        writes.collect(sql_, dialect);
     }
 }
 
-void detail::db_write_set::collect(std::string_view sql) {
-    if (ascii_iequals_token(leading_sql_keyword(sql), "SELECT") && sql.find(';') == sql.npos && sql.find("/*!") == sql.npos && sql.find("/*M!") == sql.npos) {
+void detail::db_write_set::collect(std::string_view sql, db_driver dialect) {
+    if (sql_ascii_iequals(leading_sql_keyword(sql, dialect), "SELECT") && sql.find(';') == sql.npos && sql.find("/*!") == sql.npos && sql.find("/*M!") == sql.npos) {
         return;
     }
     bool wildcard = false;
-    extract_sql_write_tags(sql, tables_, wildcard);
+    extract_sql_write_tags(sql, tables_, wildcard, dialect);
     wildcard_ |= wildcard;
 }
 
@@ -470,7 +471,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
     if (cache != nullptr) {
         try {
             detail::db_write_set writes;
-            batch.collect_write_tags(writes);
+            batch.collect_write_tags(writes, detail::db_pool_driver(client));
             commands.clear();  // Release SQL and bound values before waiting on the cache.
             if (!writes.empty()) {
                 co_await cache->invalidate_committed_writes(writes, io_metrics);

@@ -23,6 +23,8 @@
 #include "http3_client_connection.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "indexed_waiter_directory.h"

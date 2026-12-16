@@ -23,7 +23,7 @@
 #include <asio/ssl.hpp>
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
+#include "db_pipeline_harness.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"

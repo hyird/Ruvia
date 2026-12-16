@@ -39,6 +39,7 @@
 #include <windows.h>
 #endif
 
+#include "openssl_raii.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -564,43 +565,13 @@ bool tls_served_certificate::check(const http_target_origin& origin) const noexc
 
 namespace {
 
-struct ssl_context_deleter final {
-    void operator()(SSL_CTX* context_value) const noexcept {
-        SSL_CTX_free(context_value);
-    }
-};
-
-struct x509_store_deleter final {
-    void operator()(X509_STORE* store) const noexcept {
-        X509_STORE_free(store);
-    }
-};
-
-struct bio_deleter final {
-    void operator()(BIO* bio) const noexcept {
-        BIO_free(bio);
-    }
-};
-
-struct x509_deleter final {
-    void operator()(X509* certificate) const noexcept {
-        X509_free(certificate);
-    }
-};
-
-struct private_key_deleter final {
-    void operator()(EVP_PKEY* private_key) const noexcept {
-        EVP_PKEY_free(private_key);
-    }
-};
-
 // A read-only BIO over caller-owned PEM text, which it never copies.
-[[nodiscard]] std::unique_ptr<BIO, bio_deleter> open_pem_text(std::string_view text) {
+[[nodiscard]] openssl_bio_ptr open_pem_text(std::string_view text) {
     if (!std::in_range<int>(text.size())) {
         throw std::invalid_argument("TLS PEM text is too large");
     }
     ::ERR_clear_error();
-    std::unique_ptr<BIO, bio_deleter> input(BIO_new_mem_buf(text.data(), static_cast<int>(text.size())));
+    auto input = try_open_readonly_bio(text);
     if (input == nullptr) {
         throw_tls_credential_error("BIO_new_mem_buf");
     }
@@ -614,12 +585,12 @@ void use_certificate_chain_pem(SSL_CTX& context, std::string_view text) {
     const auto input = open_pem_text(text);
     auto* const password_callback = SSL_CTX_get_default_passwd_cb(&context);
     auto* const password_userdata = SSL_CTX_get_default_passwd_cb_userdata(&context);
-    const std::unique_ptr<X509, x509_deleter> leaf(PEM_read_bio_X509_AUX(input.get(), nullptr, password_callback, password_userdata));
+    const openssl_x509_ptr leaf(PEM_read_bio_X509_AUX(input.get(), nullptr, password_callback, password_userdata));
     if (leaf == nullptr || SSL_CTX_use_certificate(&context, leaf.get()) != 1) {
         throw_tls_credential_error("use_certificate_chain_pem");
     }
     for (;;) {
-        std::unique_ptr<X509, x509_deleter> issuer(PEM_read_bio_X509(input.get(), nullptr, password_callback, password_userdata));
+        openssl_x509_ptr issuer(PEM_read_bio_X509(input.get(), nullptr, password_callback, password_userdata));
         if (issuer == nullptr) {
             break;
         }
@@ -638,7 +609,7 @@ void use_certificate_chain_pem(SSL_CTX& context, std::string_view text) {
 
 void use_private_key_pem(SSL_CTX& context, std::string_view text) {
     const auto input = open_pem_text(text);
-    const std::unique_ptr<EVP_PKEY, private_key_deleter> private_key(PEM_read_bio_PrivateKey(input.get(), nullptr, SSL_CTX_get_default_passwd_cb(&context), SSL_CTX_get_default_passwd_cb_userdata(&context)));
+    const openssl_pkey_ptr private_key(PEM_read_bio_PrivateKey(input.get(), nullptr, SSL_CTX_get_default_passwd_cb(&context), SSL_CTX_get_default_passwd_cb_userdata(&context)));
     if (private_key == nullptr || SSL_CTX_use_PrivateKey(&context, private_key.get()) != 1) {
         throw_tls_credential_error("use_private_key_pem");
     }
@@ -694,9 +665,9 @@ private:
 
 // OpenSSL's PEM loaders resolve the full chain and the (possibly encrypted)
 // key into a scratch context, which keeps that one authoritative parser.
-[[nodiscard]] std::unique_ptr<SSL_CTX, ssl_context_deleter> make_scratch_context() {
+[[nodiscard]] openssl_ssl_ctx_ptr make_scratch_context() {
     ::ERR_clear_error();
-    std::unique_ptr<SSL_CTX, ssl_context_deleter> scratch(SSL_CTX_new(TLS_method()));
+    openssl_ssl_ctx_ptr scratch(SSL_CTX_new(TLS_method()));
     if (scratch == nullptr) {
         throw_tls_credential_error("SSL_CTX_new");
     }
@@ -852,7 +823,7 @@ bool tls_certificate::present(SSL& connection) const noexcept {
 tls_trust_store tls_trust_store::load_file(const char* file) {
     using namespace detail;
     ::ERR_clear_error();
-    std::unique_ptr<X509_STORE, x509_store_deleter> store(X509_STORE_new());
+    openssl_x509_store_ptr store(X509_STORE_new());
     if (store == nullptr) {
         throw_tls_credential_error("X509_STORE_new");
     }
@@ -871,7 +842,7 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
     };
     const auto input = open_pem_text(pem);
     ::ERR_clear_error();
-    std::unique_ptr<X509_STORE, x509_store_deleter> store(X509_STORE_new());
+    openssl_x509_store_ptr store(X509_STORE_new());
     if (store == nullptr) {
         throw_tls_credential_error("X509_STORE_new");
     }
@@ -903,7 +874,7 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
 tls_trust_store tls_trust_store::load_default() {
     using namespace detail;
     ::ERR_clear_error();
-    std::unique_ptr<X509_STORE, x509_store_deleter> store(X509_STORE_new());
+    openssl_x509_store_ptr store(X509_STORE_new());
     if (store == nullptr) {
         throw_tls_credential_error("X509_STORE_new");
     }
@@ -1015,7 +986,7 @@ tls_trust_store tls_trust_store::load_default() {
                     continue;
                 }
                 const auto file = make_tls_file_name(entry_path);
-                std::unique_ptr<X509_STORE, x509_store_deleter> candidate(X509_STORE_new());
+                openssl_x509_store_ptr candidate(X509_STORE_new());
                 if (candidate == nullptr || X509_STORE_load_file(candidate.get(), tls_file_name_c_str(file)) != 1) {
                     throw_tls_credential_error("load system TLS trust entry");
                 }
@@ -1052,7 +1023,7 @@ tls_trust_store tls_trust_store::load_default() {
             }
         }
     }
-    std::unique_ptr<X509_STORE, x509_store_deleter> snapshot(X509_STORE_new());
+    openssl_x509_store_ptr snapshot(X509_STORE_new());
     if (snapshot == nullptr) {
         throw_tls_credential_error("X509_STORE_new");
     }

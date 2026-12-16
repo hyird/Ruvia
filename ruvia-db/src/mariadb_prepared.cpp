@@ -24,6 +24,7 @@
 #include <mysql.h>
 #include <mysqld_error.h>
 
+#include "db_sql_lexer.h"
 #include "mariadb_driver.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
@@ -42,62 +43,6 @@ static_assert(sizeof(MYSQL_TIME) <= sizeof(mariadb_param_value::buffer_));
 static_assert(alignof(MYSQL_TIME) <= alignof(mariadb_param_value));
 static_assert(sizeof(MYSQL_TIME) <= mariadb_column::inline_capacity);
 static_assert(alignof(MYSQL_TIME) <= alignof(mariadb_column));
-
-struct sql_token final {
-    enum class kind : std::uint8_t {
-        end,
-        word,
-        open,
-        hidden,
-        other,
-    };
-
-    kind kind_{kind::end};
-    std::string_view text_{};
-};
-
-[[nodiscard]] constexpr bool sql_word_byte(char character) noexcept {
-    const auto byte = static_cast<unsigned char>(character);
-    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '$' || byte >= 0x80;
-}
-
-[[nodiscard]] bool sql_keyword(std::string_view word, std::string_view keyword) noexcept {
-    return http_ascii_equals_ignore_case(word, keyword);
-}
-
-[[nodiscard]] sql_token leading_sql_token(std::string_view sql) noexcept {
-    using kind = sql_token::kind;
-    std::size_t index = 0;
-    while (index < sql.size()) {
-        const auto start = index;
-        const char character = sql[index];
-        if (is_sql_whitespace(character) || character == '(') {
-            ++index;
-            continue;
-        }
-        const bool block_comment = character == '/' && sql.substr(index, 2) == "/*";
-        if (block_comment || character == '#' || is_mariadb_double_dash_comment(sql, index)) {
-            index = skip_mariadb_sql_atom(sql, index, true);
-            if (block_comment && (sql.substr(start, 3) == "/*!" || sql.substr(start, 4) == "/*M!")) {
-                return {kind::hidden, sql.substr(start, index - start)};
-            }
-            continue;
-        }
-        if (character == '\'' || character == '"' || character == '`') {
-            index = skip_mariadb_sql_atom(sql, index, true);
-            return {kind::other, sql.substr(start, index - start)};
-        }
-        if (sql_word_byte(character)) {
-            while (index < sql.size() && sql_word_byte(sql[index])) {
-                ++index;
-            }
-            const bool number = character >= '0' && character <= '9';
-            return {number ? kind::other : kind::word, sql.substr(start, index - start)};
-        }
-        return {kind::other, sql.substr(start, 1)};
-    }
-    return {};
-}
 
 void append_temporal_text(db_rows_storage& storage, const MYSQL_TIME& value, enum_field_types type, unsigned int decimals) {
     if (decimals > 6) {
@@ -353,17 +298,33 @@ void validate_mariadb_parameters(std::span<const db_value> params) {
 
 mariadb_statement_classification classify_mariadb_statement(std::string_view sql) noexcept {
     mariadb_statement_classification result{};
-    const auto leading = leading_sql_token(sql);
-    if (leading.kind_ == sql_token::kind::hidden) {
-        result.exclusive_ = true;
-        result.calls_routine_ = true;
-        result.preparable_ = false;
-    } else if (leading.kind_ == sql_token::kind::word) {
-        result.exclusive_ = sql_keyword(leading.text_, "load");
-        result.calls_routine_ = sql_keyword(leading.text_, "call");
-        if (result.exclusive_ || result.calls_routine_ || sql_keyword(leading.text_, "set") || sql_keyword(leading.text_, "use")) {
+    std::size_t pos = 0;
+    for (;;) {
+        const auto trivia = skip_sql_trivia(sql, pos, db_driver::mariadb, true);
+        pos = trivia.pos_;
+        if (trivia.executable_comment_) {
+            result.exclusive_ = true;
+            result.calls_routine_ = true;
             result.preparable_ = false;
+            break;
         }
+        if (pos < sql.size() && sql[pos] == '(') {
+            ++pos;
+            continue;
+        }
+        if (pos < sql.size() && is_sql_ident_start(sql[pos])) {
+            const auto start = pos;
+            while (pos < sql.size() && is_sql_ident_char(sql[pos])) {
+                ++pos;
+            }
+            const auto word = sql.substr(start, pos - start);
+            result.exclusive_ = sql_ascii_iequals(word, "load");
+            result.calls_routine_ = sql_ascii_iequals(word, "call");
+            if (result.exclusive_ || result.calls_routine_ || sql_ascii_iequals(word, "set") || sql_ascii_iequals(word, "use")) {
+                result.preparable_ = false;
+            }
+        }
+        break;
     }
     constexpr std::string_view tracking_name = "session_track";
     for (std::size_t i = 0; i < sql.size(); ++i) {

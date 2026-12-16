@@ -17,7 +17,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
+#include "backend_harness_common.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
@@ -27,6 +27,7 @@
 #include "ruvia/session.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_timer.h"
+#include "web/db/redis_session_peer.h"
 #include "worker_task_fixture.h"
 
 #ifdef RUVIA_ENABLE_REDIS

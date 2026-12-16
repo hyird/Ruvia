@@ -1,12 +1,10 @@
-#pragma once
+#include "db_mock_peer.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <future>
@@ -22,12 +20,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
-
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/ip/tcp.hpp>
@@ -40,309 +32,18 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "ruvia/asio_bridge.h"
-#ifdef RUVIA_ENABLE_DATABASE
-#include "ruvia/db_executor.h"
-#endif
-#include "ruvia/event_loop_ref.h"
-#ifdef RUVIA_ENABLE_REDIS
-#include "ruvia/redis_orm.h"
-#endif
-#include "ruvia/task.h"
-#include "worker_task_fixture.h"
-
 namespace ruvia::test {
 
-// Connection startup, scripted PostgreSQL results and an
-// optional transport failure are enough to exercise public backend operations
-// without injecting a backend object or private storage.
-class backend_startup_peer final {
-public:
-    enum class protocol : std::uint8_t { postgresql,
-        mariadb,
-        redis };
-    // What a database peer does once the client is authenticated.
-    enum class after_startup : std::uint8_t {
-        // Reads and discards everything the client sends.
-        idle,
-        // Answers the first statement with the start of a one-column row set
-        // and one row, then drops the connection before the result ends.
-        drop_mid_result,
-        // Like idle, but when the client closes the connection, accepts one
-        // more and serves the remaining scripted replies on it.
-        reaccept,
-    };
+struct backend_startup_peer::impl final {
+    using protocol = backend_startup_peer::protocol;
+    using after_startup = backend_startup_peer::after_startup;
+    using postgres_copy_direction = backend_startup_peer::postgres_copy_direction;
+    using postgres_reply = backend_startup_peer::postgres_reply;
+    using postgres_parse = backend_startup_peer::postgres_parse;
+    using maria_column = backend_startup_peer::maria_column;
+    using maria_reply = backend_startup_peer::maria_reply;
 
-    enum class postgres_copy_direction : std::uint8_t { none,
-        input,
-        output };
-
-    struct postgres_reply final {
-        std::string column_{"v"};
-        std::uint32_t type_{25};
-        std::vector<std::string> rows_{};
-        // Marks NULL fields in the single-column rows_ representation.
-        std::vector<bool> null_rows_{};
-        std::string command_{"SELECT 1"};
-        char status_{'I'};
-        bool deferred_{false};
-        // Non-empty: ErrorResponse with this message, sql_state_ and routine_,
-        // at Bind by default or at the phase selected below.
-        std::string error_{};
-        std::string sql_state_{"42601"};
-        std::string routine_{};
-        // COPY keeps the connection in transfer state; no ReadyForQuery follows.
-        postgres_copy_direction copy_{postgres_copy_direction::none};
-        // Flights read before anything is written: this reply answers the
-        // first and the replies after it answer the others, in one write, so a
-        // pipelining client must have sent them all before its first reply.
-        std::size_t batch_{1};
-        // After reading the batch, close the connection instead of answering.
-        bool drop_{false};
-        // After answering, close the connection while the client holds it
-        // idle, as a server ending an idle session does.
-        bool close_after_{false};
-        // The flight's Parse fails with error_ and keeps no statement, instead
-        // of its Bind failing.
-        bool parse_fails_{false};
-        // Nonzero: held, like deferred_, until release_hold() names it.
-        std::size_t hold_{0};
-        // Non-empty: multi-column text metadata and row values replace column_/rows_.
-        std::vector<std::string> columns_{};
-        std::vector<std::vector<std::string>> values_{};
-        // Sends the first row before deferred_/hold_ gates the remaining rows.
-        bool first_row_before_hold_{false};
-        // The statement completes, but implicit commit fails at Sync.
-        bool sync_fails_{false};
-        // Lose the socket after sending the result but before ReadyForQuery.
-        bool disconnect_before_ready_{false};
-        // Send ReadyForQuery only after the deferred_/hold_ gate opens.
-        bool ready_after_hold_{false};
-    };
-
-    // One extended-protocol Parse message: the statement text, the parameter
-    // type OIDs the client declared (0 leaves a type unknown), and the values
-    // of every Bind that named this statement.
-    struct postgres_parse final {
-        std::string sql_;
-        std::vector<std::uint32_t> parameter_types_;
-        std::vector<std::optional<std::string>> parameter_values_;
-    };
-
-    // One column of a MariaDB result set: its name, type code, flags,
-    // decimals and display length, as a column definition carries them.
-    struct maria_column final {
-        std::string name_{"v"};
-        std::uint8_t type_{0xfd};
-        std::uint16_t flags_{0};
-        std::uint8_t decimals_{0};
-        std::uint32_t length_{1024};
-    };
-
-    // How a MariaDB peer answers one COM_QUERY or COM_STMT_EXECUTE: a row set,
-    // an OK packet when column_ is empty and no columns_ are given, or an ERR
-    // packet when error_ is set. A COM_QUERY gets a one-column text row set of
-    // rows_ (null_rows_ marks NULL values); a COM_STMT_EXECUTE gets a binary
-    // row set of columns_ and binary_rows_ (encoded values, nullopt for NULL),
-    // or of one VAR_STRING column of rows_ when columns_ is empty. status_ is
-    // the server status the answer reports (2: autocommit; | 1 inside a
-    // transaction). A COM_STMT_PREPARE is answered without a reply, from the
-    // columns of the reply its execution will take, unless that reply sets
-    // prepare_fails_: then it takes the reply and is refused with error_.
-    struct maria_reply final {
-        std::string column_{"v"};
-        std::vector<std::string> rows_{};
-        std::vector<bool> null_rows_{};
-        std::uint64_t affected_rows_{0};
-        std::uint64_t insert_id_{0};
-        std::uint16_t status_{2};
-        std::string error_{};
-        std::uint16_t code_{1064};
-        std::string sql_state_{"42000"};
-        // A procedure call: the row set ends flagged with more results, and a
-        // final OK packet follows.
-        bool procedure_{false};
-        bool deferred_{false};
-        // Commands read before anything is written: this reply answers the
-        // first and the replies after it answer the others, in one write.
-        std::size_t batch_{1};
-        // After reading the batch, close the connection instead of answering.
-        bool drop_{false};
-        // After answering, close the connection while the client holds it
-        // idle, as a server ending an idle session does.
-        bool close_after_{false};
-        // Nonzero: held, like deferred_, until release_hold() names it.
-        std::size_t hold_{0};
-        std::vector<maria_column> columns_{};
-        std::vector<std::vector<std::optional<std::string>>> binary_rows_{};
-        bool prepare_fails_{false};
-        // Nonzero: the commands this reply answers are not read until
-        // release_hold() names it, so the client's writes back up.
-        std::size_t read_hold_{0};
-        // Non-empty: the query is a LOAD DATA LOCAL INFILE. The peer asks
-        // for this file, reads its content and answers OK; a packet out of
-        // sequence, as a command sent behind the LOAD would be, is logged as
-        // "desync" and closes the connection, as the server does.
-        std::string local_infile_{};
-        // The row set ends with the ERR packet of error_ instead of its EOF,
-        // as a statement failing while it produces rows (a DOUBLE out of
-        // range) does.
-        bool error_after_rows_{false};
-        // System variables its OK packet reports as changed, as session
-        // tracking does.
-        std::vector<std::pair<std::string, std::string>> tracked_{};
-        // Non-empty: the columns the COM_STMT_PREPARE answer describes in
-        // place of columns_, as when a table was altered between the prepare
-        // and the execution, or as a UNION of YEAR columns is described.
-        std::vector<maria_column> prepare_columns_{};
-        // Nonzero: send metadata and rows first, then hold the row-set EOF
-        // until release_hold() names it. Packet sequence numbers stay intact.
-        std::size_t row_end_hold_{0};
-        // Like row_end_hold_, but holds only a procedure's trailing OK.
-        std::size_t procedure_status_hold_{0};
-    };
-
-    explicit backend_startup_peer(protocol selected = protocol::postgresql, bool defer_authentication = true, after_startup behavior = after_startup::idle, std::vector<postgres_reply> replies = {}, std::size_t connections = 1) :
-        backend_startup_peer(selected, defer_authentication, behavior, std::move(replies), {}, {}, connections) {}
-
-    // A PostgreSQL peer whose connections, in accept order, each answer their
-    // own scripted replies.
-    explicit backend_startup_peer(std::vector<std::vector<postgres_reply>> connection_replies) :
-        backend_startup_peer(protocol::postgresql, false, after_startup::idle, {}, std::move(connection_replies), {}, 0) {}
-
-    // A MariaDB peer that answers its connections' COM_QUERY commands from
-    // one script, in order. Unless `session_tracking` is false, it announces
-    // session tracking and answers the client's setup of it on each new
-    // connection itself, outside the script.
-    backend_startup_peer(std::vector<maria_reply> replies, after_startup behavior, std::size_t connections = 1, bool session_tracking = true) :
-        backend_startup_peer(protocol::mariadb, false, behavior, {}, {}, std::move(replies), connections, session_tracking) {}
-
-    ~backend_startup_peer() noexcept {
-        const int unwinding = std::uncaught_exceptions();
-        try {
-            asio::post(io_, [this] {
-                closing_ = true;
-                std::error_code ignored;
-                acceptor_.close(ignored);
-                for (auto& socket : sockets_) {
-                    socket.close(ignored);
-                }
-                gate_.cancel();
-                work_.reset();
-            });
-            thread_.join();
-            done_.get();
-            for (auto& session : sessions_) {
-                session.get();
-            }
-        } catch (const std::exception& error) {
-            if (unwinding == 0) {
-                ADD_FAILURE() << "backend_startup_peer failed: " << error.what();
-            }
-        } catch (...) {
-            if (unwinding == 0) {
-                ADD_FAILURE() << "backend_startup_peer failed with unknown exception";
-            }
-        }
-    }
-
-    [[nodiscard]] std::uint16_t port() const {
-        return acceptor_.local_endpoint().port();
-    }
-
-    void wait_for_startup() {
-        if (startup_ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            throw std::runtime_error("PostgreSQL test peer did not receive startup");
-        }
-        startup_ready_.get();
-    }
-
-    // Blocks until a close_after_ reply has closed its connection.
-    void wait_for_idle_close() {
-        if (idle_close_ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            throw std::runtime_error("backend test peer did not close its idle connection");
-        }
-        idle_close_ready_.get();
-    }
-
-    void authenticate() {
-        asio::post(io_, [this] {
-            gate_.cancel();
-        });
-    }
-
-    void release_replies() {
-        asio::post(io_, [this] {
-            replies_released_ = true;
-            gate_.cancel();
-        });
-    }
-
-    void release_hold(std::size_t hold) {
-        asio::post(io_, [this, hold] {
-            released_holds_.push_back(hold);
-            gate_.cancel();
-        });
-    }
-
-    // Every Parse message received so far, read on the peer's own thread.
-    [[nodiscard]] std::vector<postgres_parse> postgres_parses() {
-        return asio::post(io_, asio::use_future([this] {
-            return postgres_parses_;
-        })).get();
-    }
-
-    // Every COM_QUERY text received so far, read on the peer's own thread.
-    [[nodiscard]] std::vector<std::string> maria_queries() {
-        return asio::post(io_, asio::use_future([this] {
-            return maria_queries_;
-        })).get();
-    }
-
-    // Every MariaDB command received so far: "query:<sql>", "prepare:<sql>",
-    // "execute:<id>:<params>", "reset:<id>", "close:<id>" and, for a LOAD
-    // DATA LOCAL INFILE, "infile:<content>", where each parameter reads
-    // "i:<n>", "u:<n>", "d:<n>", "t:<n>", "s:<text>" or "null".
-    [[nodiscard]] std::vector<std::string> maria_commands() {
-        return asio::post(io_, asio::use_future([this] {
-            return maria_commands_;
-        })).get();
-    }
-
-    // Startups received so far, read on the peer's own thread.
-    [[nodiscard]] std::size_t startups() {
-        return asio::post(io_, asio::use_future([this] {
-            return startup_count_;
-        })).get();
-    }
-
-    // MariaDB connections that turned on session tracking, read on the
-    // peer's own thread.
-    [[nodiscard]] std::size_t maria_session_setups() {
-        return asio::post(io_, asio::use_future([this] {
-            return maria_session_setups_;
-        })).get();
-    }
-
-    void wait_for_disconnects() {
-        if (done_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            throw std::runtime_error("backend test peer did not start its sessions");
-        }
-        for (const auto& session : sessions_) {
-            if (session.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-                throw std::runtime_error("backend test connection was not closed");
-            }
-        }
-    }
-
-#ifdef RUVIA_ENABLE_DATABASE
-    [[nodiscard]] db_config config(db_driver driver = db_driver::postgresql) const {
-        return {.driver_ = driver, .port_ = port(), .username_ = driver == db_driver::mariadb ? "test" : "", .tls_ = {.mode_ = client_tls_mode::disabled}};
-    }
-#endif
-
-private:
-    backend_startup_peer(protocol selected, bool defer_authentication, after_startup behavior, std::vector<postgres_reply> replies, std::vector<std::vector<postgres_reply>> connection_replies, std::vector<maria_reply> maria_replies, std::size_t connections, bool maria_session_tracking = true) :
+    impl(protocol selected, bool defer_authentication, after_startup behavior, std::vector<postgres_reply> replies, std::vector<std::vector<postgres_reply>> connection_replies, std::vector<maria_reply> maria_replies, std::size_t connections, bool maria_session_tracking = true) :
         gate_(io_, asio::steady_timer::time_point::max()),
         defer_authentication_(defer_authentication),
         maria_session_tracking_(maria_session_tracking),
@@ -1503,228 +1204,131 @@ private:
     std::vector<std::future<void>> sessions_;
     std::future<void> done_;
     std::thread thread_;
+
+    ~impl() noexcept {
+        const int unwinding = std::uncaught_exceptions();
+        try {
+            asio::post(io_, [this] {
+                closing_ = true;
+                std::error_code ignored;
+                acceptor_.close(ignored);
+                for (auto& socket : sockets_) {
+                    socket.close(ignored);
+                }
+                gate_.cancel();
+                work_.reset();
+            });
+            thread_.join();
+            done_.get();
+            for (auto& session : sessions_) {
+                session.get();
+            }
+        } catch (const std::exception& error) {
+            if (unwinding == 0) {
+                ADD_FAILURE() << "backend_startup_peer failed: " << error.what();
+            }
+        } catch (...) {
+            if (unwinding == 0) {
+                ADD_FAILURE() << "backend_startup_peer failed with unknown exception";
+            }
+        }
+    }
 };
 
-// Live backend tests share one server between concurrent test processes. A
-// permanent object (table, lock, Redis key) named through this helper belongs
-// to the calling process only: the suffix is stable for the process lifetime
-// and differs between processes running at the same time. Short ASCII bases
-// stay valid unquoted SQL identifiers within PostgreSQL's 63-byte limit.
-[[nodiscard]] inline std::string isolated_name(std::string_view base) {
-#ifdef _WIN32
-    static const auto suffix = "_" + std::to_string(_getpid());
-#else
-    static const auto suffix = "_" + std::to_string(getpid());
-#endif
-    std::string name;
-    name.reserve(base.size() + suffix.size());
-    name.append(base);
-    name.append(suffix);
-    return name;
+backend_startup_peer::backend_startup_peer(protocol selected, bool defer_authentication, after_startup behavior, std::vector<postgres_reply> replies, std::size_t connections) :
+    impl_(std::make_unique<impl>(selected, defer_authentication, behavior, std::move(replies), std::vector<std::vector<postgres_reply>>{}, std::vector<maria_reply>{}, connections)) {}
+
+backend_startup_peer::backend_startup_peer(std::vector<std::vector<postgres_reply>> connection_replies) :
+    impl_(std::make_unique<impl>(protocol::postgresql, false, after_startup::idle, std::vector<postgres_reply>{}, std::move(connection_replies), std::vector<maria_reply>{}, 0)) {}
+
+backend_startup_peer::backend_startup_peer(std::vector<maria_reply> replies, after_startup behavior, std::size_t connections, bool session_tracking) :
+    impl_(std::make_unique<impl>(protocol::mariadb, false, behavior, std::vector<postgres_reply>{}, std::vector<std::vector<postgres_reply>>{}, std::move(replies), connections, session_tracking)) {}
+
+backend_startup_peer::~backend_startup_peer() noexcept = default;
+
+std::uint16_t backend_startup_peer::port() const {
+    return impl_->acceptor_.local_endpoint().port();
 }
 
-[[nodiscard]] inline std::optional<std::uint16_t> backend_port(const char* variable) {
-    const auto* text = std::getenv(variable);
-    if (text == nullptr) {
-        return std::nullopt;
+void backend_startup_peer::wait_for_startup() {
+    if (impl_->startup_ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        throw std::runtime_error("PostgreSQL test peer did not receive startup");
     }
-    const auto* last = text + std::strlen(text);
-    std::uint16_t port{};
-    const auto [end, error] = std::from_chars(text, last, port);
-    if (error != std::errc{} || end != last || port == 0) {
-        throw std::invalid_argument(std::string(variable) + " must be a nonzero TCP port");
-    }
-    return port;
+    impl_->startup_ready_.get();
 }
 
-inline void drive_backend_task(event_loop_attachment& attachment, task<void> operation) {
-    const auto loop = attachment.loop();
-    auto completed = loop.submit(std::move(operation)).take_value();
-    auto& io = ruvia::asio_context(loop);
-    io.restart();
-    // Keep the owner running until the root publishes completion.
-    std::jthread runner([&attachment] {
-        attachment.run();
+void backend_startup_peer::wait_for_idle_close() {
+    if (impl_->idle_close_ready_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        throw std::runtime_error("backend test peer did not close its idle connection");
+    }
+    impl_->idle_close_ready_.get();
+}
+
+void backend_startup_peer::authenticate() {
+    asio::post(impl_->io_, [this] {
+        impl_->gate_.cancel();
     });
-    completed.wait();
-    io.stop();
-    runner.join();
-    std::move(completed).take_value();
 }
 
-inline void retire_backend_attachment(event_loop_attachment& attachment) {
-    auto loop = attachment.loop();
-    if (!loop.worker().valid()) {
-        return;
-    }
-    auto& io = ruvia::asio_context(loop);
-    attachment.request_stop();
-    io.restart();
-    attachment.run();
+void backend_startup_peer::release_replies() {
+    asio::post(impl_->io_, [this] {
+        impl_->replies_released_ = true;
+        impl_->gate_.cancel();
+    });
 }
 
-// Startup and public client operations share the attached owner. Shutdown is
-// awaited before propagating a callback failure.
-template <typename client_type, typename callback_type>
-inline task<void> exercise_backend_client(client_type& client, callback_type& callback) {
-    std::exception_ptr failure;
-    try {
-        co_await client.connect();
-        co_await callback(client);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    co_await client.shutdown();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
+void backend_startup_peer::release_hold(std::size_t hold) {
+    asio::post(impl_->io_, [this, hold] {
+        impl_->released_holds_.push_back(hold);
+        impl_->gate_.cancel();
+    });
 }
 
-template <typename client_type, typename callback_type>
-inline void drive_backend_client(event_loop_attachment& attachment, client_type& client, callback_type&& callback) {
-    try {
-        drive_backend_task(attachment, exercise_backend_client(client, callback));
-    } catch (...) {
-        retire_backend_attachment(attachment);
-        throw;
+std::vector<backend_startup_peer::postgres_parse> backend_startup_peer::postgres_parses() {
+    return asio::post(impl_->io_, asio::use_future([this] {
+        return impl_->postgres_parses_;
+    })).get();
+}
+
+std::vector<std::string> backend_startup_peer::maria_queries() {
+    return asio::post(impl_->io_, asio::use_future([this] {
+        return impl_->maria_queries_;
+    })).get();
+}
+
+std::vector<std::string> backend_startup_peer::maria_commands() {
+    return asio::post(impl_->io_, asio::use_future([this] {
+        return impl_->maria_commands_;
+    })).get();
+}
+
+std::size_t backend_startup_peer::startups() {
+    return asio::post(impl_->io_, asio::use_future([this] {
+        return impl_->startup_count_;
+    })).get();
+}
+
+std::size_t backend_startup_peer::maria_session_setups() {
+    return asio::post(impl_->io_, asio::use_future([this] {
+        return impl_->maria_session_setups_;
+    })).get();
+}
+
+void backend_startup_peer::wait_for_disconnects() {
+    if (impl_->done_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        throw std::runtime_error("backend test peer did not start its sessions");
     }
-    retire_backend_attachment(attachment);
+    for (const auto& session : impl_->sessions_) {
+        if (session.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            throw std::runtime_error("backend test connection was not closed");
+        }
+    }
 }
 
 #ifdef RUVIA_ENABLE_DATABASE
-[[nodiscard]] inline std::optional<db_config> live_db_config(const char* variable, db_driver driver, std::size_t pool_size = 1) {
-    const auto port = backend_port(variable);
-    if (!port) {
-        return std::nullopt;
-    }
-    return db_config{.driver_ = driver, .port_ = port_number(*port), .username_ = "ruvia", .password_ = "ruvia", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "ruvia", .pool_size_per_worker_ = pool_size};
-}
-
-template <typename callback_type>
-inline void run_db_client(const db_config& config, event_loop_attachment_options options, callback_type&& callback) {
-    decltype(auto) io = new_test_io_context();
-    event_loop_attachment attachment(io, std::move(options));
-    db_client client(attachment.loop(), config);
-    drive_backend_client(attachment, client, std::forward<callback_type>(callback));
-}
-
-inline constexpr std::array database_drivers{
-#ifdef RUVIA_ENABLE_POSTGRESQL
-    db_driver::postgresql,
-#endif
-#ifdef RUVIA_ENABLE_MARIADB
-    db_driver::mariadb,
-#endif
-};
-
-template <typename callback_type>
-inline void with_connected_db_client(db_driver driver, callback_type&& callback, backend_startup_peer::after_startup behavior = backend_startup_peer::after_startup::idle) {
-    backend_startup_peer peer(driver == db_driver::postgresql ? backend_startup_peer::protocol::postgresql : backend_startup_peer::protocol::mariadb, false, behavior);
-    run_db_client({.driver_ = driver, .port_ = peer.port(), .username_ = "test", .tls_ = {.mode_ = client_tls_mode::disabled}}, {.queue_capacity_ = 8}, std::forward<callback_type>(callback));
-}
-#endif
-
-#ifdef RUVIA_ENABLE_REDIS
-template <typename callback_type>
-inline void with_connected_redis_client(event_loop_attachment& attachment, redis_config config, callback_type&& callback) {
-    backend_startup_peer peer(backend_startup_peer::protocol::redis, false);
-    config.host_ = "127.0.0.1";
-    config.port_ = peer.port();
-    config.pool_size_per_worker_ = 1;
-    config.tls_ = {.mode_ = client_tls_mode::disabled};
-    redis_client client(attachment.loop(), config);
-    drive_backend_client(attachment, client, std::forward<callback_type>(callback));
+db_config backend_startup_peer::config(db_driver driver) const {
+    return {.driver_ = driver, .port_ = port(), .username_ = driver == db_driver::mariadb ? "test" : "", .tls_ = {.mode_ = client_tls_mode::disabled}};
 }
 #endif
 
 }  // namespace ruvia::test
-
-#ifdef RUVIA_ENABLE_DATABASE
-// Callers shared by the pipelining tests of every driver.
-namespace pipeline_test {
-
-using peer_type = ruvia::test::backend_startup_peer;
-
-template <typename callback_type>
-inline void run_prepared(ruvia::db_driver driver, ruvia::event_loop_attachment_options options, callback_type&& callback) {
-    const auto* variable = driver == ruvia::db_driver::postgresql ? "RUVIA_PG_PREPARED_PORT" : "RUVIA_MARIA_PREPARED_PORT";
-    const auto config = ruvia::test::live_db_config(variable, driver);
-    if (!config) {
-        GTEST_SKIP() << "Set " << variable << " to an isolated instance (database, user and password: ruvia)";
-    }
-    ruvia::test::run_db_client(*config, std::move(options), [&callback](ruvia::db_client& connected) {
-        return callback(connected.executor().with_options({.timeout_ = std::chrono::seconds(5)}));
-    });
-}
-
-// What one concurrent caller observed. Failures are recorded rather than
-// thrown so every caller in a scope finishes on its own.
-struct outcome final {
-    std::string value_{};
-    std::uint64_t affected_rows_{0};
-    std::optional<std::uint64_t> insert_id_;
-    std::optional<std::error_code> error_;
-    std::string sql_state_{};
-    // The statement was refused for its shape (rows where none were wanted,
-    // or none where rows were).
-    bool refused_{false};
-};
-
-inline void record_failure(const ruvia::db_error& error, outcome& result) {
-    result.error_ = error.code();
-    result.sql_state_ = std::string(error.sqlstate().value_or(""));
-}
-
-inline ruvia::task<void> query(ruvia::db_executor executor, std::string_view sql, outcome& result) {
-    try {
-        const ruvia::db_rows rows = co_await executor.query(sql);
-        const auto field = rows.front().find("v");
-        if (field.status_ == ruvia::unique_lookup_status::found) {
-            result.value_ = std::string(field.value_.as<std::string_view>().value_or(""));
-        }
-    } catch (const ruvia::db_error& error) {
-        record_failure(error, result);
-    } catch (const std::invalid_argument&) {
-        result.refused_ = true;
-    }
-}
-
-inline ruvia::task<void> query_id(ruvia::db_executor executor, std::string_view sql, std::int64_t id, outcome& result) {
-    try {
-        const ruvia::db_rows rows = co_await executor.query(sql, id);
-        const auto field = rows.front().find("v");
-        if (field.status_ == ruvia::unique_lookup_status::found) {
-            result.value_ = std::string(field.value_.as<std::string_view>().value_or(""));
-        }
-    } catch (const ruvia::db_error& error) {
-        record_failure(error, result);
-    }
-}
-
-inline ruvia::task<void> execute(ruvia::db_executor executor, std::string_view sql, outcome& result) {
-    try {
-        const auto executed = co_await executor.execute(sql);
-        result.affected_rows_ = executed.affected_rows();
-        result.insert_id_ = executed.last_insert_id();
-    } catch (const ruvia::db_error& error) {
-        record_failure(error, result);
-    } catch (const std::invalid_argument&) {
-        result.refused_ = true;
-    }
-}
-
-inline ruvia::task<void> commit_empty_transaction(ruvia::db_transaction& transaction) {
-    co_await transaction.commit();
-}
-
-inline ruvia::task<void> begin_and_commit(ruvia::db_executor executor, outcome& result) {
-    try {
-        co_await executor.in_transaction(commit_empty_transaction);
-        result.value_ = "committed";
-    } catch (const ruvia::db_error& error) {
-        record_failure(error, result);
-    }
-}
-
-}  // namespace pipeline_test
-#endif

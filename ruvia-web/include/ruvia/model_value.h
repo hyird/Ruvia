@@ -98,6 +98,7 @@ template <typename target_type, std::floating_point input_type>
 struct model_value_factory;
 
 [[nodiscard]] std::uint64_t hash_map_key(std::string_view key) noexcept;
+[[nodiscard]] std::size_t model_map_bucket_size(std::size_t needed_entries);
 
 // Specialized by the dynamic JSON codec for aggregate types with borrowable leaves.
 template <typename value_type>
@@ -451,81 +452,12 @@ public:
         return *result;
     }
 
-    [[nodiscard]] static constexpr std::optional<decimal> try_parse(std::string_view text) noexcept {
-        return parse(text, nullptr);
-    }
+    [[nodiscard]] static std::optional<decimal> try_parse(std::string_view text) noexcept;
 
 private:
     friend struct detail::decimal_parse_access;
 
-    [[nodiscard]] static constexpr std::optional<decimal> parse(std::string_view text, bool* out_of_range) noexcept {
-        if (text.empty()) {
-            return std::nullopt;
-        }
-        std::size_t index = 0;
-        bool negative = false;
-        if (text[index] == '-') {
-            negative = true;
-            ++index;
-        } else if (text[index] == '+') {
-            return std::nullopt;
-        }
-        if (index >= text.size()) {
-            return std::nullopt;
-        }
-        std::uint64_t hi = 0;
-        std::uint64_t lo = 0;
-        std::size_t int_digits = 0;
-        std::size_t frac_digits = 0;
-        std::size_t significant_digits = 0;
-        bool in_fraction = false;
-
-        for (; index < text.size(); ++index) {
-            const char ch = text[index];
-            if (ch == '.') {
-                if (in_fraction || int_digits == 0) {
-                    return std::nullopt;
-                }
-                in_fraction = true;
-                continue;
-            }
-            if (ch < '0' || ch > '9') {
-                return std::nullopt;
-            }
-            const auto digit = static_cast<std::uint32_t>(ch - '0');
-            if (in_fraction) {
-                ++frac_digits;
-            } else {
-                ++int_digits;
-            }
-            if (hi != 0 || lo != 0 || digit != 0 || in_fraction) {
-                // Leading fractional zeros after 0. still consume scale.
-                ++significant_digits;
-            }
-            if (frac_digits > max_digits || significant_digits > max_digits) {
-                if (out_of_range == nullptr) {
-                    return std::nullopt;
-                }
-                // Finish checking the syntax before reporting a range error.
-                continue;
-            }
-            multiply_add_10(hi, lo, digit);
-        }
-        if (int_digits == 0 || (in_fraction && frac_digits == 0)) {
-            return std::nullopt;
-        }
-        if (frac_digits > max_digits || significant_digits > max_digits) {
-            *out_of_range = true;
-            return std::nullopt;
-        }
-        decimal result;
-        result.hi_ = hi;
-        result.lo_ = lo;
-        result.scale_ = static_cast<std::uint8_t>(frac_digits);
-        result.negative_ = negative;
-        result.normalize_zero();
-        return result;
-    }
+    [[nodiscard]] static std::optional<decimal> parse(std::string_view text, bool* out_of_range) noexcept;
 
 public:
     [[nodiscard]] constexpr bool is_zero() const noexcept {
@@ -540,75 +472,22 @@ public:
         return scale_;
     }
 
-    [[nodiscard]] constexpr std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept {
-        std::array<char, max_text_size> scratch{};
-        std::size_t pos = max_text_size;
-        auto hi = hi_;
-        auto lo = lo_;
-        if (scale_ != 0) {
-            auto remaining = scale_;
-            while (remaining != 0 && (hi != 0 || lo != 0)) {
-                scratch[--pos] = static_cast<char>('0' + divide_10(hi, lo));
-                --remaining;
-            }
-            while (remaining != 0) {
-                scratch[--pos] = '0';
-                --remaining;
-            }
-            scratch[--pos] = '.';
-        }
-        do {
-            scratch[--pos] = static_cast<char>('0' + divide_10(hi, lo));
-        } while (hi != 0 || lo != 0);
-        if (negative_) {
-            scratch[--pos] = '-';
-        }
-        const std::size_t count = max_text_size - pos;
-        for (std::size_t i = 0; i < count; ++i) {
-            output[i] = scratch[pos + i];
-        }
-        return std::string_view(output.data(), count);
-    }
+    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
 
     void append_to(std::string& output) const;
     [[nodiscard]] std::string to_string() const;
 
-    [[nodiscard]] friend constexpr std::strong_ordering operator<=>(const decimal& left, const decimal& right) noexcept {
-        if (left.negative_ != right.negative_) {
-            return left.negative_ ? std::strong_ordering::less : std::strong_ordering::greater;
-        }
-        auto l_hi = left.hi_;
-        auto l_lo = left.lo_;
-        auto l_scale = left.scale_;
-        auto r_hi = right.hi_;
-        auto r_lo = right.lo_;
-        auto r_scale = right.scale_;
-        strip_trailing_zeros(l_hi, l_lo, l_scale);
-        strip_trailing_zeros(r_hi, r_lo, r_scale);
-        while (l_scale < r_scale) {
-            if (!try_multiply_10(l_hi, l_lo)) {
-                return left.negative_ ? std::strong_ordering::less : std::strong_ordering::greater;
-            }
-            ++l_scale;
-        }
-        while (r_scale < l_scale) {
-            if (!try_multiply_10(r_hi, r_lo)) {
-                return left.negative_ ? std::strong_ordering::greater : std::strong_ordering::less;
-            }
-            ++r_scale;
-        }
-        const auto mag = l_hi != r_hi ? (l_hi <=> r_hi) : (l_lo <=> r_lo);
-        if (mag == std::strong_ordering::equal) {
-            return std::strong_ordering::equal;
-        }
-        return left.negative_ ? (0 <=> mag) : mag;
+    [[nodiscard]] friend std::strong_ordering operator<=>(const decimal& left, const decimal& right) noexcept {
+        return left.compare(right);
     }
 
-    [[nodiscard]] friend constexpr bool operator==(const decimal& left, const decimal& right) noexcept {
-        return (left <=> right) == std::strong_ordering::equal;
+    [[nodiscard]] friend bool operator==(const decimal& left, const decimal& right) noexcept {
+        return left.compare(right) == std::strong_ordering::equal;
     }
 
 private:
+    [[nodiscard]] std::strong_ordering compare(const decimal& other) const noexcept;
+
     constexpr void normalize_zero() noexcept {
         if (hi_ == 0 && lo_ == 0) {
             negative_ = false;
@@ -620,49 +499,6 @@ private:
         const std::uint64_t lo_high = (lo >> 32) * 10ULL + (lo_low >> 32);
         lo = (lo_high << 32) | (lo_low & 0xFFFFFFFFULL);
         hi = hi * 10ULL + (lo_high >> 32);
-    }
-
-    [[nodiscard]] static constexpr bool try_multiply_10(std::uint64_t& hi, std::uint64_t& lo) noexcept {
-        constexpr std::uint64_t max_u64 = (std::numeric_limits<std::uint64_t>::max)();
-        const std::uint64_t lo_low = (lo & 0xFFFFFFFFULL) * 10ULL;
-        const std::uint64_t lo_high = (lo >> 32) * 10ULL + (lo_low >> 32);
-        const std::uint64_t carry = lo_high >> 32;
-        if (hi > (max_u64 - carry) / 10ULL) {
-            return false;
-        }
-        lo = (lo_high << 32) | (lo_low & 0xFFFFFFFFULL);
-        hi = hi * 10ULL + carry;
-        return true;
-    }
-
-    [[nodiscard]] static constexpr std::uint32_t divide_10(std::uint64_t& hi, std::uint64_t& lo) noexcept {
-        const std::uint64_t rem_hi = hi % 10ULL;
-        hi /= 10ULL;
-        const std::uint64_t mid = (rem_hi << 32) | (lo >> 32);
-        const std::uint64_t q_mid = mid / 10ULL;
-        const std::uint64_t rem_mid = mid % 10ULL;
-        const std::uint64_t low = (rem_mid << 32) | (lo & 0xFFFFFFFFULL);
-        const std::uint64_t q_low = low / 10ULL;
-        const auto rem = static_cast<std::uint32_t>(low % 10ULL);
-        lo = (q_mid << 32) | q_low;
-        return rem;
-    }
-
-    static constexpr void strip_trailing_zeros(std::uint64_t& hi, std::uint64_t& lo, std::uint8_t& scale) noexcept {
-        if (hi == 0 && lo == 0) {
-            scale = 0;
-            return;
-        }
-        while (scale > 0) {
-            auto candidate_hi = hi;
-            auto candidate_lo = lo;
-            if (divide_10(candidate_hi, candidate_lo) != 0) {
-                break;
-            }
-            hi = candidate_hi;
-            lo = candidate_lo;
-            --scale;
-        }
     }
 
     std::uint64_t hi_{0};
@@ -678,7 +514,7 @@ struct decimal_parse_access final {
         std::uint64_t lo_;
     };
 
-    [[nodiscard]] static constexpr std::optional<decimal> parse(std::string_view text, bool& out_of_range) noexcept {
+    [[nodiscard]] static std::optional<decimal> parse(std::string_view text, bool& out_of_range) noexcept {
         out_of_range = false;
         return decimal::parse(text, &out_of_range);
     }
@@ -799,6 +635,8 @@ template <typename enum_type>
     return *formatted;
 }
 
+[[nodiscard]] std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding);
+void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept;
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
 [[nodiscard]] std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
 
@@ -1200,38 +1038,18 @@ public:
 
     template <std::same_as<std::vector<bool>> vector_type>
     explicit model_array(vector_type&& items) {
-        assign(std::move(items));
+        assign_vector(items);
     }
 
     model_array(const model_array&) = delete;
     model_array& operator=(const model_array&) = delete;
 
-    model_array(model_array&& other) noexcept :
-        data_(std::move(other.data_)),
-        size_(std::exchange(other.size_, 0)),
-        capacity_(std::exchange(other.capacity_, 0)) {}
-
-    model_array& operator=(model_array&& other) noexcept {
-        if (this != &other) {
-            data_ = std::move(other.data_);
-            size_ = std::exchange(other.size_, 0);
-            capacity_ = std::exchange(other.capacity_, 0);
-        }
-        return *this;
-    }
+    model_array(model_array&& other) noexcept;
+    model_array& operator=(model_array&& other) noexcept;
 
     ~model_array() = default;
 
-    [[nodiscard]] model_array clone() const {
-        model_array copy;
-        if (size_ != 0) {
-            copy.data_ = std::make_unique<bool[]>(size_);
-            std::copy_n(data_.get(), size_, copy.data_.get());
-            copy.size_ = size_;
-            copy.capacity_ = size_;
-        }
-        return copy;
-    }
+    [[nodiscard]] model_array clone() const;
 
     [[nodiscard]] bool empty() const noexcept {
         return size_ == 0;
@@ -1285,17 +1103,7 @@ public:
     }
     iterator end() const&& = delete;
 
-    void reserve(size_type count) & {
-        if (count <= capacity_) {
-            return;
-        }
-        auto next = std::make_unique<bool[]>(count);
-        if (size_ != 0) {
-            std::copy_n(data_.get(), size_, next.get());
-        }
-        data_ = std::move(next);
-        capacity_ = count;
-    }
+    void reserve(size_type count) &;
     void reserve(size_type) && = delete;
 
     void clear() & noexcept {
@@ -1303,20 +1111,10 @@ public:
     }
     void clear() && = delete;
 
-    void resize(size_type count) & {
-        resize(count, false);
-    }
+    void resize(size_type count) &;
     void resize(size_type) && = delete;
 
-    void resize(size_type count, bool value) & {
-        if (count <= size_) {
-            size_ = count;
-            return;
-        }
-        reserve(count);
-        std::fill_n(data_.get() + size_, count - size_, value);
-        size_ = count;
-    }
+    void resize(size_type count, bool value) &;
     void resize(size_type, bool) && = delete;
 
     [[nodiscard]] std::span<const bool> items() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -1326,39 +1124,12 @@ public:
 
     template <std::same_as<std::vector<bool>> vector_type>
     void assign(vector_type&& value) & {
-        const auto count = value.size();
-        if (count == 0) {
-            value.clear();
-            data_.reset();
-            size_ = 0;
-            capacity_ = 0;
-            return;
-        }
-        auto next = std::make_unique<bool[]>(count);
-        for (size_type i = 0; i < count; ++i) {
-            next[i] = static_cast<bool>(value[i]);
-        }
-        value.clear();
-        data_ = std::move(next);
-        size_ = count;
-        capacity_ = count;
+        assign_vector(value);
     }
     template <std::same_as<std::vector<bool>> vector_type>
     void assign(vector_type&&) && = delete;
 
-    [[nodiscard]] std::vector<bool> take_items() && {
-        std::vector<bool> result;
-        if (size_ != 0) {
-            result.reserve(size_);
-            for (size_type i = 0; i < size_; ++i) {
-                result.push_back(data_[i]);
-            }
-        }
-        data_.reset();
-        size_ = 0;
-        capacity_ = 0;
-        return result;
-    }
+    [[nodiscard]] std::vector<bool> take_items() &&;
     std::vector<bool> take_items() & = delete;
 
     template <typename... args_type>
@@ -1379,28 +1150,16 @@ public:
     void push_back(bool_type) && = delete;
 
     friend bool operator==(const model_array& left, const model_array& right) noexcept {
-        return left.size_ == right.size_ && std::equal(left.begin(), left.end(), right.begin());
+        return left.equals(right);
     }
 
 private:
     friend struct detail::model_value_factory;
 
-    void grow_for_append() {
-        if (size_ < capacity_) {
-            return;
-        }
-        constexpr size_type max_count = (std::numeric_limits<size_type>::max)() / 2;
-        if (capacity_ > max_count) {
-            throw std::length_error("model bool array is too large");
-        }
-        const size_type next_capacity = capacity_ == 0 ? size_type{4} : capacity_ * 2;
-        reserve(next_capacity);
-    }
-
-    void emplace_parsed(bool value) {
-        grow_for_append();
-        data_[size_++] = value;
-    }
+    void assign_vector(std::vector<bool>& value);
+    [[nodiscard]] bool equals(const model_array& other) const noexcept;
+    void grow_for_append();
+    void emplace_parsed(bool value);
 
     std::unique_ptr<bool[]> data_{};
     size_type size_{0};
@@ -1635,60 +1394,63 @@ private:
     std::vector<std::unique_ptr<t_type>> items_;
 };
 
+class model_map_key final {
+    template <typename>
+    friend class model_map;
+
+    model_string text_;
+
+    explicit model_map_key(std::string_view key) :
+        text_(key) {}
+    explicit model_map_key(model_string&& key) noexcept :
+        text_(std::move(key)) {}
+    model_map_key(model_map_key&&) = default;
+    model_map_key& operator=(model_map_key&&) = default;
+
+public:
+    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return text_.view();
+    }
+    std::string_view view() const&& = delete;
+    [[nodiscard]] const char* data() const& noexcept RUVIA_LIFETIMEBOUND {
+        return text_.data();
+    }
+    const char* data() const&& = delete;
+    [[nodiscard]] std::size_t size() const noexcept {
+        return text_.size();
+    }
+    [[nodiscard]] bool empty() const noexcept {
+        return text_.empty();
+    }
+    [[nodiscard]] model_string clone() const {
+        return text_.clone();
+    }
+    operator const model_string&() const& noexcept RUVIA_LIFETIMEBOUND {
+        return text_;
+    }
+    operator const model_string&() const&& = delete;
+    operator std::string_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return text_.view();
+    }
+    operator std::string_view() const&& = delete;
+
+    friend bool operator==(const model_map_key&, const model_map_key&) = default;
+    friend bool operator==(const model_map_key& left, std::string_view right) noexcept {
+        return left.text_ == right;
+    }
+    template <std::same_as<model_string> text_type>
+    friend bool operator==(const model_map_key& left, const text_type& right) noexcept {
+        return left.text_ == right;
+    }
+};
+
 // Move-only insertion-ordered string-keyed map for dynamic JSON dictionaries
 // (`map<string>`, `map<int64_t>`, `map<MyModel>`, etc.).
 template <typename v_type>
 class model_map final {
 public:
     class entry_type;
-
-    class entry_key final {
-        friend class model_map;
-        friend class entry_type;
-        model_string text_;
-        explicit entry_key(std::string_view key) :
-            text_(key) {}
-        explicit entry_key(model_string&& key) noexcept :
-            text_(std::move(key)) {}
-        entry_key(entry_key&&) = default;
-        entry_key& operator=(entry_key&&) = default;
-
-    public:
-        [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-            return text_.view();
-        }
-        std::string_view view() const&& = delete;
-        [[nodiscard]] const char* data() const& noexcept RUVIA_LIFETIMEBOUND {
-            return text_.data();
-        }
-        const char* data() const&& = delete;
-        [[nodiscard]] std::size_t size() const noexcept {
-            return text_.size();
-        }
-        [[nodiscard]] bool empty() const noexcept {
-            return text_.empty();
-        }
-        [[nodiscard]] model_string clone() const {
-            return text_.clone();
-        }
-        operator const model_string&() const& noexcept RUVIA_LIFETIMEBOUND {
-            return text_;
-        }
-        operator const model_string&() const&& = delete;
-        operator std::string_view() const& noexcept RUVIA_LIFETIMEBOUND {
-            return text_.view();
-        }
-        operator std::string_view() const&& = delete;
-
-        friend bool operator==(const entry_key&, const entry_key&) = default;
-        friend bool operator==(const entry_key& left, std::string_view right) noexcept {
-            return left.text_ == right;
-        }
-        template <std::same_as<model_string> text_type>
-        friend bool operator==(const entry_key& left, const text_type& right) noexcept {
-            return left.text_ == right;
-        }
-    };
+    using entry_key = model_map_key;
 
     class entry_type {
         friend class model_map;
@@ -1834,7 +1596,7 @@ public:
         }
         if (size() > small_map_limit) {
             // Entry order is identical. Rehash only to shed an oversized index.
-            const auto count = bucket_size_for(size());
+            const auto count = detail::model_map_bucket_size(size());
             if (count == buckets_.size()) {
                 copy.buckets_ = buckets_;
             } else {
@@ -2032,17 +1794,6 @@ private:
         size_type slot_{};
     };
 
-    [[nodiscard]] static size_type bucket_size_for(size_type needed_entries) {
-        size_type capacity = 32;
-        while ((capacity / 4) * 3 < needed_entries) {
-            if (capacity > (std::numeric_limits<size_type>::max)() / 2) {
-                throw std::length_error("ruvia::model_map is too large");
-            }
-            capacity *= 2;
-        }
-        return capacity;
-    }
-
     [[nodiscard]] size_type home_slot(std::string_view key) const noexcept {
         return static_cast<size_type>(detail::hash_map_key(key)) & (buckets_.size() - 1);
     }
@@ -2092,7 +1843,7 @@ private:
             throw std::length_error("ruvia::model_map is too large");
         }
         if (next_entry_count > small_map_limit && next_entry_count > (buckets_.size() / 4) * 3) {
-            rehash_to(bucket_size_for(next_entry_count));
+            rehash_to(detail::model_map_bucket_size(next_entry_count));
         }
     }
 

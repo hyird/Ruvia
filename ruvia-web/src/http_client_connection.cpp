@@ -11,6 +11,8 @@
 #include <utility>
 
 #include "http2_client_session.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
 #include "ruvia/asio_ip_endpoint.h"

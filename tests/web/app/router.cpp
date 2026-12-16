@@ -43,6 +43,7 @@
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_orm.h"
 #include "ruvia/redis_session.h"
+#include "web/db/redis_session_peer.h"
 #endif
 
 namespace public_router_test {

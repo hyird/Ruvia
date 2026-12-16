@@ -1,9 +1,6 @@
 #pragma once
 
-#include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -12,7 +9,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,49 +19,32 @@
 
 #include <tl/expected.hpp>
 
-#include "connection_lifecycle.h"
-#include "http_client_request_storage.h"
-#include "ruvia/byte_view.h"
+#include "http_client_deadlines.h"
 #include "ruvia/capability_scope.h"
-#ifdef RUVIA_ENABLE_HTTP2
-#include "ruvia/http2_push.h"
-#endif
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_content_coding.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
-#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
-#include "ruvia/http_request.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
-#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_group.h"
-#include "ruvia/timeout_duration.h"
-#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
-#include "ruvia/worker_timer.h"
-
-#ifdef RUVIA_ENABLE_HTTP2
-#include "ruvia/http2_connection.h"
-#endif
-#ifdef RUVIA_ENABLE_HTTP3
-#include "http3_datagram_queue.h"
-#include "ruvia/http3_connection.h"
-#endif
 
 namespace ruvia {
+#ifdef RUVIA_ENABLE_HTTP2
+struct http2_push_request;
+#endif
 class operation_deadline;
 class response_stream_writer;
 }  // namespace ruvia
@@ -79,6 +58,25 @@ class http_client_response_state;
 struct http2_client_stream;
 struct http_client_route;
 struct http_client_websocket_handshake;
+
+#ifdef RUVIA_ENABLE_HTTP2
+struct http_client_push_state;
+
+struct http_client_push_state_deleter final {
+    void operator()(http_client_push_state* state) const noexcept;
+};
+#endif
+
+#ifdef RUVIA_ENABLE_HTTP3
+template <typename context_type>
+class http3_datagram_queue;
+
+class http_client_in_flight_reservation;
+
+struct http3_datagram_queue_deleter final {
+    void operator()(http3_datagram_queue<http_client_in_flight_reservation>* queue) const noexcept;
+};
+#endif
 
 class http_client_result_budget_domain final {
 public:
@@ -198,71 +196,20 @@ private:
 
 class http_client_in_flight_reservation final {
 public:
-    constexpr http_client_in_flight_reservation() noexcept = default;
-    explicit constexpr http_client_in_flight_reservation(http_client_response_memory_domain* domain) noexcept :
+    http_client_in_flight_reservation() noexcept = default;
+    explicit http_client_in_flight_reservation(http_client_response_memory_domain* domain) noexcept :
         domain_(domain) {}
-    ~http_client_in_flight_reservation() {
-        clear();
-    }
+    ~http_client_in_flight_reservation();
     http_client_in_flight_reservation(const http_client_in_flight_reservation&) = delete;
     http_client_in_flight_reservation& operator=(const http_client_in_flight_reservation&) = delete;
-    http_client_in_flight_reservation(http_client_in_flight_reservation&& other) noexcept :
-        domain_(std::exchange(other.domain_, nullptr)),
-        bytes_(std::exchange(other.bytes_, 0)) {}
-    http_client_in_flight_reservation& operator=(http_client_in_flight_reservation&& other) noexcept {
-        if (this != &other) {
-            clear();
-            domain_ = std::exchange(other.domain_, nullptr);
-            bytes_ = std::exchange(other.bytes_, 0);
-        }
-        return *this;
-    }
+    http_client_in_flight_reservation(http_client_in_flight_reservation&& other) noexcept;
+    http_client_in_flight_reservation& operator=(http_client_in_flight_reservation&& other) noexcept;
 
-    [[nodiscard]] bool try_resize_to(std::size_t target_bytes) noexcept {
-        if (domain_ == nullptr || target_bytes == bytes_) {
-            return true;
-        }
-        if (target_bytes > bytes_) {
-            if (!domain_->try_charge_in_flight(target_bytes - bytes_)) {
-                return false;
-            }
-        } else {
-            domain_->release_in_flight(bytes_ - target_bytes);
-        }
-        bytes_ = target_bytes;
-        return true;
-    }
-
-    void resize_to(std::size_t target_bytes) {
-        if (domain_ == nullptr || target_bytes == bytes_) {
-            return;
-        }
-        if (target_bytes > bytes_) {
-            domain_->charge_in_flight(target_bytes - bytes_);
-        } else {
-            domain_->release_in_flight(bytes_ - target_bytes);
-        }
-        bytes_ = target_bytes;
-    }
-
-    void shrink_to(std::size_t target_bytes) noexcept {
-        if (domain_ != nullptr && target_bytes < bytes_) {
-            domain_->release_in_flight(bytes_ - target_bytes);
-            bytes_ = target_bytes;
-        }
-    }
-
-    void clear() noexcept {
-        if (domain_ != nullptr && bytes_ != 0) {
-            domain_->release_in_flight(bytes_);
-            bytes_ = 0;
-        }
-    }
-
-    void swap(http_client_in_flight_reservation& other) noexcept {
-        std::swap(domain_, other.domain_);
-        std::swap(bytes_, other.bytes_);
-    }
+    [[nodiscard]] bool try_resize_to(std::size_t target_bytes) noexcept;
+    void resize_to(std::size_t target_bytes);
+    void shrink_to(std::size_t target_bytes) noexcept;
+    void clear() noexcept;
+    void swap(http_client_in_flight_reservation& other) noexcept;
 
 private:
     http_client_response_memory_domain* domain_{nullptr};
@@ -270,15 +217,15 @@ private:
 };
 
 // Heap-allocated optional mode or transient state charged to the response memory domain.
-template <typename mode_type>
+template <typename mode_type, typename deleter_type = std::default_delete<mode_type>>
 class http_client_charged_box final {
 public:
-    constexpr http_client_charged_box() noexcept = default;
+    http_client_charged_box() noexcept = default;
     template <typename... args_type>
     explicit http_client_charged_box(http_client_response_memory_domain& domain, args_type&&... args) :
         reservation_(&domain) {
         reservation_.resize_to(sizeof(mode_type));
-        value_ = std::make_unique<mode_type>(std::forward<args_type>(args)...);
+        value_.reset(new mode_type(std::forward<args_type>(args)...));
     }
     http_client_charged_box(const http_client_charged_box&) = delete;
     http_client_charged_box& operator=(const http_client_charged_box&) = delete;
@@ -307,7 +254,7 @@ public:
 private:
     // Declared before value_ so value_ is destroyed before its charge is released.
     http_client_in_flight_reservation reservation_{};
-    std::unique_ptr<mode_type> value_{};
+    std::unique_ptr<mode_type, deleter_type> value_{};
 };
 
 inline std::uint64_t next_nonzero_id(std::uint64_t& value) noexcept {
@@ -317,328 +264,28 @@ inline std::uint64_t next_nonzero_id(std::uint64_t& value) noexcept {
     return value;
 }
 
-// Unified value-semantic deadline state machine shared by HTTP/1, HTTP/2 and HTTP/3
-// client exchanges: admission/acquisition, connect, total request_timeout_,
-// read/write inactivity, consumer backpressure suspension, ordinary tunnel
-// preservation of request_timeout_ with tunnel idle_timeout_, and WebSocket exemption.
-enum class client_exchange_deadline_phase : std::uint8_t {
-    acquiring,
-    connecting,
-    exchanging,
-    reading_body,
-    ordinary_tunnel,
-    websocket_tunnel,
-};
-
-struct client_exchange_timeouts final {
-    std::optional<timeout_duration> connect_{};
-    std::optional<timeout_duration> read_{};
-    std::optional<timeout_duration> write_{};
-    std::optional<timeout_duration> acquire_{};
-    std::optional<timeout_duration> tunnel_idle_{};
-    bool websocket_{false};
-};
-
-class client_exchange_deadline_tracker final {
-public:
-    using time_point = std::chrono::steady_clock::time_point;
-
-    client_exchange_deadline_tracker() noexcept = default;
-    client_exchange_deadline_tracker(operation_deadline total_deadline, client_exchange_timeouts timeouts) noexcept :
-        total_deadline_(total_deadline),
-        acquire_deadline_(total_deadline.constrained_by(timeouts.acquire_)),
-        connect_deadline_(total_deadline.constrained_by(timeouts.connect_)),
-        timeouts_(timeouts) {}
-
-    [[nodiscard]] client_exchange_deadline_phase phase() const noexcept {
-        return phase_;
-    }
-    [[nodiscard]] const client_exchange_timeouts& timeouts() const noexcept {
-        return timeouts_;
-    }
-    [[nodiscard]] const operation_deadline& total_deadline() const noexcept {
-        return total_deadline_;
-    }
-    [[nodiscard]] const operation_deadline& acquire_deadline() const noexcept {
-        return acquire_deadline_;
-    }
-    [[nodiscard]] const operation_deadline& connect_deadline() const noexcept {
-        return connect_deadline_;
-    }
-    [[nodiscard]] const operation_deadline& active_deadline() const noexcept {
-        switch (phase_) {
-            case client_exchange_deadline_phase::acquiring:
-                return acquire_deadline_;
-            case client_exchange_deadline_phase::connecting:
-                return connect_deadline_;
-            case client_exchange_deadline_phase::exchanging:
-            case client_exchange_deadline_phase::reading_body:
-            case client_exchange_deadline_phase::ordinary_tunnel:
-            case client_exchange_deadline_phase::websocket_tunnel:
-                break;
-        }
-        return total_deadline_;
-    }
-
-    [[nodiscard]] operation_deadline single_write_deadline() const noexcept {
-        return active_deadline().constrained_by(timeouts_.write_);
-    }
-    [[nodiscard]] operation_deadline single_read_deadline(bool apply_inactivity = true) const noexcept {
-        return apply_inactivity ? active_deadline().constrained_by(active_inactivity_duration()) : active_deadline();
-    }
-
-    [[nodiscard]] std::optional<timeout_duration> active_inactivity_duration() const noexcept {
-        if (receive_complete_) {
-            return std::nullopt;
-        }
-        switch (phase_) {
-            case client_exchange_deadline_phase::exchanging:
-            case client_exchange_deadline_phase::reading_body:
-                return timeouts_.read_;
-            case client_exchange_deadline_phase::ordinary_tunnel:
-                return timeouts_.tunnel_idle_;
-            case client_exchange_deadline_phase::acquiring:
-            case client_exchange_deadline_phase::connecting:
-            case client_exchange_deadline_phase::websocket_tunnel:
-                break;
-        }
-        return std::nullopt;
-    }
-
-    const operation_deadline& begin_acquire() noexcept {
-        phase_ = client_exchange_deadline_phase::acquiring;
-        receive_complete_ = false;
-        read_deadline_.reset();
-        write_deadline_.reset();
-        acquire_deadline_ = total_deadline_.constrained_by(timeouts_.acquire_);
-        return acquire_deadline_;
-    }
-
-    const operation_deadline& begin_acquire(operation_deadline existing_acquire) noexcept {
-        phase_ = client_exchange_deadline_phase::acquiring;
-        receive_complete_ = false;
-        read_deadline_.reset();
-        write_deadline_.reset();
-        acquire_deadline_ = existing_acquire;
-        return acquire_deadline_;
-    }
-
-    const operation_deadline& begin_connect() noexcept {
-        phase_ = client_exchange_deadline_phase::connecting;
-        read_deadline_.reset();
-        write_deadline_.reset();
-        connect_deadline_ = total_deadline_.constrained_by(timeouts_.connect_);
-        return connect_deadline_;
-    }
-
-    void begin_exchange(bool arm_read_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
-        phase_ = client_exchange_deadline_phase::exchanging;
-        receive_complete_ = false;
-        write_deadline_.reset();
-        if (arm_read_inactivity) {
-            arm_inactivity(now);
-        } else {
-            read_deadline_.reset();
-        }
-    }
-
-    void on_final_head(bool accepted_tunnel, bool suppress_read_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
-        if (timeouts_.websocket_ && accepted_tunnel) {
-            phase_ = client_exchange_deadline_phase::websocket_tunnel;
-            total_deadline_ = operation_deadline{};
-            read_deadline_.reset();
-            return;
-        }
-        phase_ = accepted_tunnel ? client_exchange_deadline_phase::ordinary_tunnel : client_exchange_deadline_phase::reading_body;
-        if (suppress_read_inactivity) {
-            read_deadline_.reset();
-        } else {
-            arm_inactivity(now);
-        }
-    }
-
-    void on_receive_complete() noexcept {
-        receive_complete_ = true;
-        read_deadline_.reset();
-    }
-
-    void on_read_progress(bool suppress_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
-        if (suppress_inactivity || receive_complete_) {
-            read_deadline_.reset();
-            return;
-        }
-        arm_inactivity(now);
-    }
-
-    void on_send_progress(bool suppress_inactivity = false, time_point now = std::chrono::steady_clock::now()) noexcept {
-        if (suppress_inactivity || receive_complete_) {
-            return;
-        }
-        if ((phase_ == client_exchange_deadline_phase::exchanging || phase_ == client_exchange_deadline_phase::ordinary_tunnel) && read_deadline_.has_value()) {
-            arm_inactivity(now);
-        }
-    }
-
-    void suspend_read_inactivity() noexcept {
-        read_deadline_.reset();
-    }
-
-    void begin_write(time_point now = std::chrono::steady_clock::now()) noexcept {
-        write_deadline_ = timeouts_.write_ ? std::optional(deadline_after(now, timeouts_.write_->value())) : std::nullopt;
-    }
-
-    void on_write_progress(time_point now = std::chrono::steady_clock::now()) noexcept {
-        begin_write(now);
-    }
-
-    void end_write() noexcept {
-        write_deadline_.reset();
-    }
-
-    [[nodiscard]] std::optional<time_point> read_deadline() const noexcept {
-        return read_deadline_;
-    }
-    [[nodiscard]] std::optional<time_point> write_deadline() const noexcept {
-        return write_deadline_;
-    }
-
-    [[nodiscard]] std::optional<time_point> earliest_deadline() const noexcept {
-        auto deadline = active_deadline().deadline();
-        for (const auto bound : {read_deadline_, write_deadline_}) {
-            if (bound && (!deadline || *bound < *deadline)) {
-                deadline = bound;
-            }
-        }
-        return deadline;
-    }
-
-    [[nodiscard]] bool expired(time_point now = std::chrono::steady_clock::now()) const noexcept {
-        const auto outer = active_deadline().deadline();
-        return (outer && *outer <= now) || (read_deadline_ && *read_deadline_ <= now) || (write_deadline_ && *write_deadline_ <= now);
-    }
-
-private:
-    void arm_inactivity(time_point now) noexcept {
-        if (const auto duration = active_inactivity_duration()) {
-            read_deadline_ = deadline_after(now, duration->value());
-        } else {
-            read_deadline_.reset();
-        }
-    }
-
-    operation_deadline total_deadline_{};
-    operation_deadline acquire_deadline_{};
-    operation_deadline connect_deadline_{};
-    client_exchange_timeouts timeouts_{};
-    std::optional<time_point> read_deadline_{};
-    std::optional<time_point> write_deadline_{};
-    client_exchange_deadline_phase phase_{client_exchange_deadline_phase::acquiring};
-    bool receive_complete_{false};
-};
-
-// Composite per-stream timer armed from client_exchange_deadline_tracker;
-// reschedules lazily when a deadline only moves later and cancels immediately
-// once no deadline remains (e.g. an accepted WebSocket session).
-struct http_client_stream_timer final {
-    using time_point = std::chrono::steady_clock::time_point;
-
-    std::optional<time_point> timer_at_;
-    worker_timer_registration timer_;
-
-    void cancel() noexcept {
-        timer_.cancel();
-        timer_at_.reset();
-    }
-
-    template <typename callback_type>
-    void schedule(const worker_ref& worker, const client_exchange_deadline_tracker& deadlines, callback_type&& on_expired) {
-        const auto deadline = deadlines.earliest_deadline();
-        if (!deadline) {
-            cancel();
-            return;
-        }
-        if (timer_at_ && *timer_at_ <= *deadline) {
-            return;
-        }
-        timer_.cancel();
-        timer_at_.reset();
-        if (timer_.schedule(worker, *deadline, [on_expired = std::forward<callback_type>(on_expired)](worker_timer_status outcome) mutable noexcept {
-            if (outcome == worker_timer_status::expired) {
-                on_expired();
-            }
-        })) {
-            timer_at_ = deadline;
-        }
-    }
-    template <typename callback_type>
-    void schedule(worker_ref&&, const client_exchange_deadline_tracker&, callback_type&&) = delete;
-    template <typename callback_type>
-    void schedule(const worker_ref&&, const client_exchange_deadline_tracker&, callback_type&&) = delete;
-
-    template <typename expired_type, typename error_type>
-    void schedule_with_retry(const worker_ref& worker, const client_exchange_deadline_tracker& deadlines, expired_type on_expired, error_type on_error) {
-        schedule(worker, deadlines, [this, &worker, &deadlines, on_expired, on_error]() noexcept {
-            timer_at_.reset();
-            if (deadlines.expired()) {
-                on_expired();
-                return;
-            }
-            try {
-                schedule_with_retry(worker, deadlines, on_expired, on_error);
-            } catch (...) {
-                on_error(std::current_exception());
-            }
-        });
-    }
-    template <typename expired_type, typename error_type>
-    void schedule_with_retry(worker_ref&&, const client_exchange_deadline_tracker&, expired_type, error_type) = delete;
-    template <typename expired_type, typename error_type>
-    void schedule_with_retry(const worker_ref&&, const client_exchange_deadline_tracker&, expired_type, error_type) = delete;
-};
-
 // Owned by the response memory domain, not by a connection/session arena.
 // At most one application chunk is queued; wire drivers borrow it until their
 // protocol cursor commits it. Terminal wakeups never free a pending SSL span.
 class http_client_output_queue final {
 public:
-    explicit http_client_output_queue(const worker_ref& worker_value) :
-        chunk_signal_(worker_value),
-        space_(worker_value),
-        output_scope_(worker_value) {}
-    void notify_chunk() noexcept {
-        chunk_signal_.notify();
-        if (wake_ != nullptr) {
-            wake_(wake_target_);
-        }
-    }
+    explicit http_client_output_queue(const worker_ref& worker_value);
+    void notify_chunk() noexcept;
 
     [[nodiscard]] bool chunk_ready() const noexcept {
         return !std::holds_alternative<std::monostate>(chunk_);
     }
-    void publish_chunk(outbound_bytes&& bytes) {
-        require_space();
-        chunk_.emplace<outbound_bytes>(std::move(bytes));
-        notify_chunk();
-    }
+    void publish_chunk(outbound_bytes&& bytes);
 
     // A relay or WebSocket writer must keep its source alive even after stop()
     // until the wire driver releases its last borrow.
     class borrowed_chunk final {
     public:
-        borrowed_chunk(http_client_output_queue& output, std::string_view bytes) :
-            output_(output) {
-            output_.require_space();
-            output_.chunk_.emplace<std::string_view>(bytes);
-            output_.notify_chunk();
-        }
+        borrowed_chunk(http_client_output_queue& output, std::string_view bytes);
         borrowed_chunk(const borrowed_chunk&) = delete;
         borrowed_chunk& operator=(const borrowed_chunk&) = delete;
-        ~borrowed_chunk() {
-            output_.chunk_.emplace<std::monostate>();
-        }
-        [[nodiscard]] bool pending() const noexcept {
-            return output_.chunk_ready() && (!output_.stopped_ || output_.chunk_in_flight_);
-        }
+        ~borrowed_chunk();
+        [[nodiscard]] bool pending() const noexcept;
 
     private:
         http_client_output_queue& output_;
@@ -648,48 +295,20 @@ public:
     // wait. Stopping the queue does not release that borrow.
     class chunk_lease final {
     public:
-        explicit chunk_lease(http_client_output_queue& output) noexcept :
-            output_(output) {
-            output_.chunk_in_flight_ = true;
-        }
+        explicit chunk_lease(http_client_output_queue& output) noexcept;
         chunk_lease(const chunk_lease&) = delete;
         chunk_lease& operator=(const chunk_lease&) = delete;
-        ~chunk_lease() {
-            output_.chunk_in_flight_ = false;
-            if (output_.stopped_ && std::holds_alternative<std::string_view>(output_.chunk_)) {
-                output_.space_.notify();
-            }
-        }
-        [[nodiscard]] std::string_view view() const noexcept {
-            if (const auto* owned = std::get_if<outbound_bytes>(&output_.chunk_)) {
-                return owned->text();
-            }
-            return std::get<std::string_view>(output_.chunk_);
-        }
+        ~chunk_lease();
+        [[nodiscard]] std::string_view view() const noexcept;
 
     private:
         http_client_output_queue& output_;
     };
 
-    void acknowledge_chunk() noexcept {
-        chunk_.emplace<std::monostate>();
-        space_.notify();
-    }
-    void finish() noexcept {
-        ended_ = true;
-        space_.notify();
-    }
-    void stop() noexcept {
-        if (stopped_) {
-            return;
-        }
-        stopped_ = true;
-        notify_chunk();
-        space_.notify();
-        if (auto* stop_relay = relay_stop_) {
-            stop_relay->request_stop();
-        }
-    }
+    void acknowledge_chunk() noexcept;
+    void finish() noexcept;
+    void stop() noexcept;
+
     void* wake_target_{};
     void (*wake_)(void*) noexcept {};
     worker_signal chunk_signal_;
@@ -702,11 +321,7 @@ public:
     bool operation_active_{};
 
 private:
-    void require_space() const {
-        if (chunk_ready()) {
-            throw std::logic_error("HTTP client output queue still owns a chunk");
-        }
-    }
+    void require_space() const;
 
     std::variant<std::monostate, outbound_bytes, std::string_view> chunk_;
     bool chunk_in_flight_{};
@@ -749,13 +364,15 @@ class http_client_tunnel_state final {
 public:
     http_client_tunnel_state(http_client_response_state& response, http_client_tunnel_config config, bool udp);
 #ifdef RUVIA_ENABLE_HTTP3
+    using http3_datagram_box = http_client_charged_box<http3_datagram_queue<http_client_in_flight_reservation>, http3_datagram_queue_deleter>;
     void bind_native_datagrams() noexcept;
+    [[nodiscard]] std::optional<std::string> take_http3_datagram() noexcept;
 #endif
     std::vector<http_header> request_headers_;
     http_client_output_queue output_;
     http_client_tunnel_config config_;
 #ifdef RUVIA_ENABLE_HTTP3
-    http_client_charged_box<http3_datagram_queue<http_client_in_flight_reservation>> http3_datagrams_{};
+    http3_datagram_box http3_datagrams_{};
     bool http3_native_datagrams_{false};
 #endif
     bool udp_;
@@ -778,11 +395,7 @@ private:
 // Optional heavy mode for streaming request-body uploads.
 class http_client_upload_state final {
 public:
-    http_client_upload_state(const worker_ref& worker_value, http_client_upload_config config) :
-        output_(worker_value),
-        config_(config),
-        content_released_(config.expectation_ == http_client_request_expectation::none),
-        response_(worker_value) {}
+    http_client_upload_state(const worker_ref& worker_value, http_client_upload_config config);
     http_client_upload_state(worker_ref&&, http_client_upload_config) = delete;
     http_client_upload_state(const worker_ref&&, http_client_upload_config) = delete;
 
@@ -797,20 +410,6 @@ public:
     operation_deadline redirect_deadline_;
     std::unique_ptr<http_client_request> redirect_request_;
 };
-
-#ifdef RUVIA_ENABLE_HTTP2
-// Optional heavy mode for accepted HTTP/2 server pushes.
-struct http_client_push_state final {
-    http_client_push_state(const worker_ref& worker_value, http2_push_request&& request) noexcept :
-        promised_request_(std::move(request)),
-        response_(worker_value) {}
-    http_client_push_state(worker_ref&&, http2_push_request&&) = delete;
-    http_client_push_state(const worker_ref&&, http2_push_request&&) = delete;
-
-    http2_push_request promised_request_;
-    http_client_response_handoff response_;
-};
-#endif
 
 enum class http_client_response_transport : std::uint8_t {
     unassigned,
@@ -860,111 +459,23 @@ class http_client_body_buffer final {
     using byte_storage = std::vector<std::byte>;
 
 public:
-    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (const auto* text = std::get_if<std::string>(&storage_)) {
-            return *text;
-        }
-        return as_chars(std::get<byte_storage>(storage_));
-    }
+    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view view() const&& = delete;
+    [[nodiscard]] std::size_t size() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
+    [[nodiscard]] std::size_t capacity() const noexcept;
+    [[nodiscard]] std::size_t heap_bytes() const noexcept;
 
-    [[nodiscard]] std::size_t size() const noexcept {
-        return view().size();
-    }
-
-    [[nodiscard]] bool empty() const noexcept {
-        return size() == 0;
-    }
-
-    [[nodiscard]] std::size_t capacity() const noexcept {
-        if (const auto* text = std::get_if<std::string>(&storage_)) {
-            return text->capacity();
-        }
-        return std::get<byte_storage>(storage_).capacity();
-    }
-
-    [[nodiscard]] std::size_t heap_bytes() const noexcept {
-        const auto* bytes = std::get_if<byte_storage>(&storage_);
-        return bytes ? bytes->capacity() : 0;
-    }
-
-    void adopt(byte_storage&& bytes) noexcept {
-        storage_.emplace<byte_storage>(std::move(bytes));
-    }
-
-    void reserve(std::size_t target) {
-        if (auto* bytes = std::get_if<byte_storage>(&storage_)) {
-            bytes->reserve(target);
-            return;
-        }
-        const auto prefix = as_bytes(view());
-        byte_storage bytes;
-        bytes.reserve(target);
-        bytes.insert(bytes.end(), prefix.begin(), prefix.end());
-        adopt(std::move(bytes));
-    }
-
+    void adopt(byte_storage&& bytes) noexcept;
+    void reserve(std::size_t target);
     // The response has already reserved room and charged its capacity.
-    void append(std::string_view chunk) {
-        if (auto* text = std::get_if<std::string>(&storage_)) {
-            text->append(chunk);
-            return;
-        }
-        auto& bytes = std::get<byte_storage>(storage_);
-        const auto raw = as_bytes(chunk);
-        bytes.insert(bytes.end(), raw.begin(), raw.end());
-    }
-
-    void erase_prefix(std::size_t count) noexcept {
-        if (auto* text = std::get_if<std::string>(&storage_)) {
-            text->erase(0, count);
-            return;
-        }
-        auto& bytes = std::get<byte_storage>(storage_);
-        bytes.erase(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(count));
-    }
-
-    void clear_retaining_small(std::size_t retained_bytes) noexcept {
-        if (auto* bytes = std::get_if<byte_storage>(&storage_); bytes && bytes->capacity() <= retained_bytes) {
-            bytes->clear();
-        } else {
-            discard();
-        }
-    }
-
-    void discard() noexcept {
-        storage_.emplace<std::string>();
-    }
-
-    [[nodiscard]] std::string take_string_from(std::size_t offset) {
-        std::string result(view().substr(offset));
-        discard();
-        return result;
-    }
-
-    [[nodiscard]] byte_storage collect(std::string_view prefix, std::size_t offset) && {
-        const auto tail = as_bytes(view().substr(offset));
-        // The retained lease covers only unread bytes, never a consumed
-        // prefix or unused growth capacity from the in-flight reservation.
-        if (prefix.empty()) {
-            if (auto* bytes = std::get_if<byte_storage>(&storage_); bytes && bytes->capacity() == tail.size()) {
-                return std::move(*bytes);
-            }
-            return {tail.begin(), tail.end()};
-        }
-        const auto first = as_bytes(prefix);
-        byte_storage result;
-        result.reserve(first.size() + tail.size());
-        result.insert(result.end(), first.begin(), first.end());
-        if (!tail.empty()) {
-            result.insert(result.end(), tail.begin(), tail.end());
-        }
-        return result;
-    }
-
-    void swap(http_client_body_buffer& other) noexcept {
-        storage_.swap(other.storage_);
-    }
+    void append(std::string_view chunk);
+    void erase_prefix(std::size_t count) noexcept;
+    void clear_retaining_small(std::size_t retained_bytes) noexcept;
+    void discard() noexcept;
+    [[nodiscard]] std::string take_string_from(std::size_t offset);
+    [[nodiscard]] byte_storage collect(std::string_view prefix, std::size_t offset) &&;
+    void swap(http_client_body_buffer& other) noexcept;
 
 private:
     std::variant<std::string, byte_storage> storage_;
@@ -994,7 +505,7 @@ class http_client_response_state final {
         http_client_charged_box<http_client_upload_state>
 #ifdef RUVIA_ENABLE_HTTP2
         ,
-        http_client_charged_box<http_client_push_state>
+        http_client_charged_box<http_client_push_state, http_client_push_state_deleter>
 #endif
         >;
     mode_variant mode_;
@@ -1022,9 +533,7 @@ public:
     [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
         return connection_info_.id_ != 0 ? &connection_info_ : nullptr;
     }
-    [[nodiscard]] http_client_error make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const {
-        return http_client_error(code, message, status, bound_connection_info(), request_written_);
-    }
+    [[nodiscard]] http_client_error make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const;
     [[nodiscard]] bool read_interrupted() const noexcept {
         return read_operation_ != nullptr && read_operation_->interrupted();
     }
@@ -1036,122 +545,37 @@ public:
     void discard_failed_encoded_response() noexcept;
     [[nodiscard]] task<void> dispatch_informational(const operation_deadline& timeout);
 
-    [[nodiscard]] http_client_exchange_control_state& ensure_exchange_control() {
-        if (!exchange_) {
-            exchange_ = http_client_charged_box<http_client_exchange_control_state>(memory_domain_);
-        }
-        return *exchange_;
-    }
+    [[nodiscard]] http_client_exchange_control_state& ensure_exchange_control();
     [[nodiscard]] http_client_exchange_control_state* exchange_control() noexcept {
         return exchange_.get();
     }
     [[nodiscard]] const http_client_exchange_control_state* exchange_control() const noexcept {
         return exchange_.get();
     }
-    void finish_exchange_control() noexcept {
-        exchange_.reset();
-    }
+    void finish_exchange_control() noexcept;
 
-    [[nodiscard]] http_client_tunnel_state& emplace_tunnel_mode(http_client_tunnel_config config, bool udp) {
-        auto& box = mode_.emplace<http_client_charged_box<http_client_tunnel_state>>(memory_domain_, *this, config, udp);
-        return *box;
-    }
-    [[nodiscard]] http_client_upload_state& emplace_upload_mode(http_client_upload_config config) {
-        auto& box = mode_.emplace<http_client_charged_box<http_client_upload_state>>(memory_domain_, memory_domain_.worker(), config);
-        return *box;
-    }
+    [[nodiscard]] http_client_tunnel_state& emplace_tunnel_mode(http_client_tunnel_config config, bool udp);
+    [[nodiscard]] http_client_upload_state& emplace_upload_mode(http_client_upload_config config);
 #ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] http_client_push_state& emplace_push_mode(http2_push_request&& request) {
-        auto& box = mode_.emplace<http_client_charged_box<http_client_push_state>>(memory_domain_, memory_domain_.worker(), std::move(request));
-        return *box;
-    }
+    [[nodiscard]] http_client_push_state& emplace_push_mode(http2_push_request&& request);
+    [[nodiscard]] http_client_push_state* push() noexcept;
+    [[nodiscard]] const http_client_push_state* push() const noexcept;
 #endif
 
-    [[nodiscard]] bool has_informational_callback() const noexcept {
-        const auto* ex = exchange_control();
-        return ex != nullptr && static_cast<bool>(ex->informational_callback_);
-    }
-    [[nodiscard]] bool informational_active() const noexcept {
-        const auto* ex = exchange_control();
-        return ex != nullptr && ex->informational_phase_ == http_client_informational_delivery_phase::active;
-    }
-    [[nodiscard]] bool read_inactivity_suppressed() const noexcept {
-        return informational_active() || (data_credit_.has_value() && accepted_tunnel() == nullptr);
-    }
-    void request_informational_stop() noexcept {
-        if (auto* ex = exchange_control()) {
-            ex->informational_stop_requested_ = ex->informational_stop_requested_ || informational_active();
-            if (ex->informational_abort_) {
-                ex->informational_abort_->request_stop();
-            }
-        }
-    }
+    [[nodiscard]] bool has_informational_callback() const noexcept;
+    [[nodiscard]] bool informational_active() const noexcept;
+    [[nodiscard]] bool read_inactivity_suppressed() const noexcept;
+    void request_informational_stop() noexcept;
 
     [[nodiscard]] static constexpr std::size_t saturating_mul(std::size_t left, std::size_t right) noexcept {
         return right != 0 && left > (std::numeric_limits<std::size_t>::max)() / right ? (std::numeric_limits<std::size_t>::max)() : left * right;
     }
 
-    void shrink_body_in_flight() noexcept {
-        body_reservation_.shrink_to(saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
-    }
-
-    void append_in_flight_body(std::string_view chunk) {
-        if (chunk.empty()) {
-            return;
-        }
-        if (pending_offset_ != 0 && chunk.size() > pending_.capacity() - pending_.size()) {
-            pending_.erase_prefix(std::exchange(pending_offset_, 0));
-        }
-        const auto capacity = pending_.capacity();
-        const auto size = pending_.size();
-        if (chunk.size() > capacity - size) {
-            constexpr auto max_size = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-            if (chunk.size() > max_size - size) {
-                throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
-            }
-            const auto needed = size + chunk.size();
-            auto target = (std::max)(needed, (std::min)(max_size, saturating_mul(pending_.heap_bytes(), 2)));
-            // A declared length may cap geometric growth, never trigger it.
-            if (!content_decoder_ && content_length_ && *content_length_ >= needed && *content_length_ < target) {
-                target = static_cast<std::size_t>(*content_length_);
-            }
-            const auto buffered_heap = buffered_.heap_bytes();
-            body_reservation_.resize_to(saturating_add(buffered_heap, target));
-            try {
-                pending_.reserve(target);
-            } catch (...) {
-                shrink_body_in_flight();
-                throw;
-            }
-            if (pending_.heap_bytes() != target) {
-                body_reservation_.resize_to(saturating_add(buffered_heap, pending_.heap_bytes()));
-            }
-        }
-        pending_.append(chunk);
-    }
-
-    void set_headers(http_header_block&& fields) {
-        headers_reservation_.resize_to(fields.heap_bytes());
-        headers_ = std::move(fields);
-    }
-    void set_trailers(http_header_block&& fields) {
-        trailers_reservation_.resize_to(fields.heap_bytes());
-        trailers_ = std::move(fields);
-    }
-    void reset_for_retry() noexcept {
-        headers_ = {};
-        headers_reservation_.clear();
-        trailers_ = {};
-        trailers_reservation_.clear();
-        informational_.clear();
-        if (auto* ex = exchange_control()) {
-            ex->informational_budget_ = {};
-            ex->informational_heap_ = 0;
-            ex->informational_delivered_ = 0;
-        }
-        informational_failed_ = false;
-        informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
-    }
+    void shrink_body_in_flight() noexcept;
+    void append_in_flight_body(std::string_view chunk);
+    void set_headers(http_header_block&& fields);
+    void set_trailers(http_header_block&& fields);
+    void reset_for_retry() noexcept;
 #ifdef RUVIA_ENABLE_HTTP3
     void note_alt_svc_request_start() noexcept;
 #endif
@@ -1164,162 +588,36 @@ public:
     [[nodiscard]] std::size_t unread_pending_bytes() const noexcept {
         return pending_.size() - pending_offset_;
     }
-    [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept {
-        if (content_decoder_ != nullptr) {
-            return buffered_body().size() - offset_ > limit;
-        }
-        const auto unread_pending = unread_pending_bytes();
-        return unread_pending > limit || buffered_.size() - offset_ > limit - unread_pending;
-    }
-    [[nodiscard]] bool collecting_body() const noexcept {
-        return collection_limit_ && !exceeds_body_limit(*collection_limit_);
-    }
-    [[nodiscard]] bool collecting_wire_body() const noexcept {
-        return !content_decoder_ && collecting_body();
-    }
-    [[nodiscard]] bool awaiting_body_space() const noexcept {
-        if (collecting_body()) {
-            return content_decoder_ && !pending_.empty();
-        }
-        return !pending_.empty() || !buffered_body().empty();
-    }
-    [[nodiscard]] bool awaiting_body_delivery() const noexcept {
-        return !receive_complete() && buffered_body().size() == offset_ && pending_offset_ == pending_.size() && !has_pending_decoder_work();
-    }
-    [[nodiscard]] bool admit_body_bytes(std::size_t count, std::size_t max_response_bytes) {
-        if (collecting_wire_body()) {
-            const auto retained = buffered_.size() - offset_ + unread_pending_bytes();
-            if (count > max_response_bytes - (std::min)(retained, max_response_bytes)) {
-                discard_response_body();
-                return false;
-            }
-        }
-        return true;
-    }
-    [[nodiscard]] bool append_received_body(std::string_view chunk, std::size_t max_response_bytes) {
-        if (!admit_body_bytes(chunk.size(), max_response_bytes)) {
-            return false;
-        }
-        append_in_flight_body(chunk);
-        body_signal_.notify();
-        return true;
-    }
-    [[nodiscard]] bool append_received_data_event(http_stream_data_event& event, std::size_t max_response_bytes) {
-        const auto incoming = event.bytes();
-        if (incoming.empty()) {
-            return true;
-        }
-        if (!event.owns_bytes() || !pending_.empty()) {
-            return append_received_body(as_chars(incoming), max_response_bytes);
-        }
-        if (!admit_body_bytes(incoming.size(), max_response_bytes)) {
-            return false;
-        }
-        auto owned = std::move(event).take_bytes();
-        body_reservation_.resize_to(saturating_add(buffered_.heap_bytes(), owned.capacity()));
-        pending_.adopt(std::move(owned));
-        body_signal_.notify();
-        return true;
-    }
-    [[nodiscard]] bool retain_data_credit(::ruvia::http_received_data_credit&& credit) {
-        if (collecting_wire_body() || !credit.valid()) {
-            return false;
-        }
-        if (data_credit_) {
-            data_credit_->merge(std::move(credit));
-        } else {
-            data_credit_.emplace(std::move(credit));
-        }
-        return true;
-    }
-    bool release_data_credit() noexcept {
-        if (!data_credit_) {
-            return false;
-        }
-        data_credit_.reset();
-        return true;
-    }
+    [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept;
+    [[nodiscard]] bool collecting_body() const noexcept;
+    [[nodiscard]] bool collecting_wire_body() const noexcept;
+    [[nodiscard]] bool awaiting_body_space() const noexcept;
+    [[nodiscard]] bool awaiting_body_delivery() const noexcept;
+    [[nodiscard]] bool admit_body_bytes(std::size_t count, std::size_t max_response_bytes);
+    [[nodiscard]] bool append_received_body(std::string_view chunk, std::size_t max_response_bytes);
+    [[nodiscard]] bool append_received_data_event(http_stream_data_event& event, std::size_t max_response_bytes);
+    [[nodiscard]] bool retain_data_credit(::ruvia::http_received_data_credit&& credit);
+    bool release_data_credit() noexcept;
 
     void retain_informational(http_client_response_head&& received, std::optional<http_client_request_content_signal> request_content_signal);
 
     // Only outgoing requests have fields. Retries borrow them until the final
     // head; a redirect can then take the whole table while a write is pending.
-    [[nodiscard]] std::span<const http_header> request_headers() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (const auto* fields = std::get_if<std::vector<http_header>>(&mode_)) {
-            return *fields;
-        }
-        if (const auto* sending = upload()) {
-            return sending->request_headers_;
-        }
-        return tunnel()->request_headers_;
-    }
+    [[nodiscard]] std::span<const http_header> request_headers() const& noexcept RUVIA_LIFETIMEBOUND;
     std::span<const http_header> request_headers() const&& = delete;
+    [[nodiscard]] std::vector<http_header> take_redirect_headers() noexcept;
 
-    [[nodiscard]] std::vector<http_header> take_redirect_headers() noexcept {
-        if (auto* sending = upload()) {
-            return std::move(sending->request_headers_);
-        }
-        return std::move(std::get<std::vector<http_header>>(mode_));
-    }
-
-    [[nodiscard]] http_client_upload_state* upload() noexcept {
-        auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);
-        return box != nullptr ? box->get() : nullptr;
-    }
-    [[nodiscard]] const http_client_upload_state* upload() const noexcept {
-        const auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);
-        return box != nullptr ? box->get() : nullptr;
-    }
-    [[nodiscard]] http_client_tunnel_state* tunnel() noexcept {
-        auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
-        return box != nullptr ? box->get() : nullptr;
-    }
-    [[nodiscard]] const http_client_tunnel_state* tunnel() const noexcept {
-        const auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
-        return box != nullptr ? box->get() : nullptr;
-    }
-#ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] http_client_push_state* push() noexcept {
-        auto* box = std::get_if<http_client_charged_box<http_client_push_state>>(&mode_);
-        return box != nullptr ? box->get() : nullptr;
-    }
-    [[nodiscard]] const http_client_push_state* push() const noexcept {
-        const auto* box = std::get_if<http_client_charged_box<http_client_push_state>>(&mode_);
-        return box != nullptr ? box->get() : nullptr;
-    }
-#endif
-    [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept {
-        auto* value = tunnel();
-        return value && value->accepted_ ? value : nullptr;
-    }
-    [[nodiscard]] const http_client_tunnel_state* accepted_tunnel() const noexcept {
-        const auto* value = tunnel();
-        return value && value->accepted_ ? value : nullptr;
-    }
-    [[nodiscard]] bool has_output() const noexcept {
-        return tunnel() != nullptr || upload() != nullptr;
-    }
-    [[nodiscard]] http_client_output_queue* output() noexcept {
-        if (auto* value = tunnel()) {
-            return &value->output_;
-        }
-        auto* value = upload();
-        return value ? &value->output_ : nullptr;
-    }
-    [[nodiscard]] const http_client_output_queue* output() const noexcept {
-        if (const auto* value = tunnel()) {
-            return &value->output_;
-        }
-        const auto* value = upload();
-        return value ? &value->output_ : nullptr;
-    }
-    [[nodiscard]] bool tunnel_receive_ended() const noexcept {
-        const auto* value = tunnel();
-        return value && value->accepted_ && value->receive_ended_;
-    }
-    [[nodiscard]] bool receive_complete() const noexcept {
-        return complete_ || tunnel_receive_ended();
-    }
+    [[nodiscard]] http_client_upload_state* upload() noexcept;
+    [[nodiscard]] const http_client_upload_state* upload() const noexcept;
+    [[nodiscard]] http_client_tunnel_state* tunnel() noexcept;
+    [[nodiscard]] const http_client_tunnel_state* tunnel() const noexcept;
+    [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept;
+    [[nodiscard]] const http_client_tunnel_state* accepted_tunnel() const noexcept;
+    [[nodiscard]] bool has_output() const noexcept;
+    [[nodiscard]] http_client_output_queue* output() noexcept;
+    [[nodiscard]] const http_client_output_queue* output() const noexcept;
+    [[nodiscard]] bool tunnel_receive_ended() const noexcept;
+    [[nodiscard]] bool receive_complete() const noexcept;
 
     worker_signal head_signal_;
     worker_signal body_signal_;
@@ -1378,149 +676,6 @@ private:
     friend class http_client_response_memory_domain;
 };
 
-template <typename wake_fn_type, typename stop_predicate_type, typename release_fn_type, typename send_chunk_fn_type, typename finish_fn_type>
-[[nodiscard]] task<void> run_multiplexed_client_upload(http_client_response_state& response, worker_signal& stream_signal, wake_fn_type wake_fn, stop_predicate_type stop_predicate, release_fn_type release_content, send_chunk_fn_type send_chunk, finish_fn_type finish_upload) {
-    auto& output = *response.output();
-    output.wake_target_ = &wake_fn;
-    output.wake_ = [](void* target) noexcept {
-        (*static_cast<wake_fn_type*>(target))();
-    };
-    struct upload_wake_guard final {
-        http_client_output_queue& output_;
-        ~upload_wake_guard() {
-            output_.wake_ = nullptr;
-            output_.wake_target_ = nullptr;
-        }
-    } wake_guard{output};
-    auto* const upload = response.upload();
-    const bool& ready = upload ? upload->content_released_ : response.tunnel()->accepted_;
-    const auto stopped = [&output, &stop_predicate] {
-        return output.ended_ || output.stopped_ || stop_predicate();
-    };
-    if (!ready) {
-        worker_timer_registration continue_timer;
-        if (upload) {
-            (void)continue_timer.schedule(response.memory_domain().worker(), deadline_after(upload->config_.continue_timeout_.value()), [upload](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired && !upload->output_.stopped_) {
-                    upload->content_released_ = true;
-                    upload->output_.notify_chunk();
-                }
-            });
-        }
-        while (!ready && !stopped()) {
-            co_await stream_signal.wait();
-        }
-    }
-    if (stopped() || (upload && !release_content())) {
-        co_return;
-    }
-    do {
-        if (output.chunk_ready()) {
-            const http_client_output_queue::chunk_lease chunk(output);
-            if (!(co_await send_chunk(chunk.view()))) {
-                co_return;
-            }
-            output.acknowledge_chunk();
-        } else if (output.end_requested_) {
-            if (co_await finish_upload() && !stopped()) {
-                output.finish();
-            }
-            co_return;
-        } else {
-            co_await stream_signal.wait();
-        }
-    } while (!stopped());
-}
-
-struct http_client_informational_dispatch_turn final {
-    const worker_ref& worker_;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
-        worker_.defer_resume(continuation);
-    }
-    void await_resume() const noexcept {}
-};
-
-template <typename settle_type>
-void settle_multiplexed_client_informational(http_client_response_state& response, std::exception_ptr failure, const settle_type& settle_stream) noexcept {
-    if (auto* ex = response.exchange_control()) {
-        ex->informational_phase_ = http_client_informational_delivery_phase::idle;
-    }
-    settle_stream(response, failure);
-    if (failure) {
-        if (auto* ex = response.exchange_control()) {
-            ex->informational_phase_ = http_client_informational_delivery_phase::failed;
-        }
-        response.informational_failed_ = true;
-        response.failure_ = std::move(failure);
-    }
-    response.head_signal_.notify();
-    response.body_signal_.notify();
-}
-
-template <typename release_type, typename settle_type>
-[[nodiscard]] task<void> deliver_multiplexed_client_informational(std::unique_ptr<http_client_response_state, release_type> borrow, operation_deadline timeout, settle_type settle_stream) {
-    auto response = std::move(borrow);
-    co_await http_client_informational_dispatch_turn{response->memory_domain().worker()};
-    std::exception_ptr failure;
-    try {
-        co_await response->dispatch_informational(timeout);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    settle_multiplexed_client_informational(*response, std::move(failure), settle_stream);
-}
-
-template <typename release_type, typename settle_type>
-void queue_multiplexed_client_informational(task_group& tasks, http_client_response_state& response, client_exchange_deadline_tracker& deadlines, const operation_deadline& timeout, std::size_t& borrowed_operations, release_type release, settle_type settle_stream) {
-    if (!response.has_informational_callback() || response.informational_active()) {
-        return;
-    }
-    response.exchange_control()->informational_phase_ = http_client_informational_delivery_phase::active;
-    deadlines.suspend_read_inactivity();
-    response.retain_reference();
-    ++borrowed_operations;
-    auto release_borrow = [release](http_client_response_state* value) noexcept {
-        value->release_reference();
-        release();
-    };
-    try {
-        tasks.spawn(deliver_multiplexed_client_informational(std::unique_ptr<http_client_response_state, decltype(release_borrow)>(&response, release_borrow), timeout, settle_stream));
-    } catch (...) {
-        settle_multiplexed_client_informational(response, std::current_exception(), settle_stream);
-    }
-}
-
-enum class http_client_data_receive_status : std::uint8_t {
-    progress,
-    waiting_for_credit,
-    too_large,
-};
-
-[[nodiscard]] inline http_client_data_receive_status receive_multiplexed_client_data(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_data_event& event, http_received_data_credit&& credit, std::size_t max_bytes) {
-    if (!response.append_received_data_event(event, max_bytes)) {
-        return http_client_data_receive_status::too_large;
-    }
-    if (!response.retain_data_credit(std::move(credit))) {
-        return http_client_data_receive_status::progress;
-    }
-    if (deadlines.phase() != client_exchange_deadline_phase::ordinary_tunnel) {
-        // A consumer must return credit before the peer can make more progress.
-        deadlines.suspend_read_inactivity();
-    }
-    return http_client_data_receive_status::waiting_for_credit;
-}
-
-inline void finish_multiplexed_client_body(http_client_response_state& response, client_exchange_deadline_tracker& deadlines, http_stream_message_end_event& end) {
-    response.set_trailers(std::move(end).take_trailers());
-    check_response_decode_deadline(response, deadlines.active_deadline());
-    deadlines.on_receive_complete();
-    response.complete_ = true;
-}
-
 enum class http_client_operation_lane : std::uint8_t {
     read,
     output,
@@ -1540,149 +695,6 @@ private:
     http_client_response_state& state_;
     http_client_operation_lane lane_;
     operation_abort_guard interrupt_;
-};
-
-enum class http_client_idle_kind : std::uint8_t {
-    http1 = 0,
-    multiplexed = 1,
-};
-
-struct http_client_idle_node;
-
-struct http_client_idle_link final {
-    http_client_idle_node* prev_{nullptr};
-    http_client_idle_node* next_{nullptr};
-};
-
-// Embedded by value in http_client_connection and http3_client_connection for
-// synchronous O(1) per-pool and per-worker LRU tracking without eviction scans.
-struct http_client_idle_node final {
-    http_client_pool* pool_{nullptr};
-    void* owner_{nullptr};
-    void (*evict_)(void*) noexcept {nullptr};
-    std::uint64_t order_{0};
-    http_client_idle_kind kind_{http_client_idle_kind::http1};
-    bool linked_{false};
-    http_client_idle_link pool_link_{};
-    http_client_idle_link worker_link_{};
-};
-
-template <http_client_idle_link http_client_idle_node::* link_member>
-class http_client_idle_lru_list final {
-public:
-    constexpr http_client_idle_lru_list() noexcept = default;
-    http_client_idle_lru_list(const http_client_idle_lru_list&) = delete;
-    http_client_idle_lru_list& operator=(const http_client_idle_lru_list&) = delete;
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return size_;
-    }
-    [[nodiscard]] bool empty() const noexcept {
-        return head_ == nullptr;
-    }
-    [[nodiscard]] http_client_idle_node* oldest() const noexcept {
-        return head_;
-    }
-    [[nodiscard]] http_client_idle_node* newest() const noexcept {
-        return tail_;
-    }
-
-    void push_back(http_client_idle_node& node) noexcept {
-        auto& link = node.*link_member;
-        link.prev_ = tail_;
-        link.next_ = nullptr;
-        if (tail_ != nullptr) {
-            (tail_->*link_member).next_ = &node;
-        } else {
-            head_ = &node;
-        }
-        tail_ = &node;
-        ++size_;
-    }
-
-    void erase(http_client_idle_node& node) noexcept {
-        auto& link = node.*link_member;
-        if (link.prev_ != nullptr) {
-            (link.prev_->*link_member).next_ = link.next_;
-        } else {
-            head_ = link.next_;
-        }
-        if (link.next_ != nullptr) {
-            (link.next_->*link_member).prev_ = link.prev_;
-        } else {
-            tail_ = link.prev_;
-        }
-        link.prev_ = nullptr;
-        link.next_ = nullptr;
-        --size_;
-    }
-
-private:
-    http_client_idle_node* head_{nullptr};
-    http_client_idle_node* tail_{nullptr};
-    std::size_t size_{0};
-};
-
-// O(1) indexed cancellation directory entry embedded on the waiting stack frame.
-struct http_client_cancel_entry final {
-    void* context_{nullptr};
-    void (*cancel_)(void*) noexcept {nullptr};
-
-    void cancel() const noexcept {
-        if (cancel_ != nullptr) {
-            cancel_(context_);
-        }
-    }
-};
-
-class http_client_cancellation_guard final {
-public:
-    http_client_cancellation_guard(http_client_pool& pool, void* context, void (*on_cancel)(void*) noexcept);
-    http_client_cancellation_guard(const http_client_cancellation_guard&) = delete;
-    http_client_cancellation_guard& operator=(const http_client_cancellation_guard&) = delete;
-    http_client_cancellation_guard(http_client_cancellation_guard&&) = delete;
-    http_client_cancellation_guard& operator=(http_client_cancellation_guard&&) = delete;
-    ~http_client_cancellation_guard();
-
-    [[nodiscard]] std::uint64_t ticket() const noexcept {
-        return directory_lease_.ticket_;
-    }
-    void arm(const stop_token& stop);
-
-private:
-    struct directory_lease final {
-        http_client_pool& pool_;
-        std::uint64_t ticket_{0};
-        directory_lease(http_client_pool& pool, http_client_cancel_entry& entry);
-        ~directory_lease();
-    };
-
-    http_client_cancel_entry entry_;
-    directory_lease directory_lease_;
-    std::uint64_t registered_ticket_{0};
-    // Declared last so stop_registration joins before the directory slot is released.
-    worker_cancellation_registration<worker_cancellation_target<http_client_pool>> registration_;
-};
-
-class http_client_response_cancellation final {
-public:
-    http_client_response_cancellation(http_client_pool& pool, http_client_response_state& response, void* context, void (*on_cancel)(void*) noexcept);
-    http_client_response_cancellation(const http_client_response_cancellation&) = delete;
-    http_client_response_cancellation& operator=(const http_client_response_cancellation&) = delete;
-    http_client_response_cancellation(http_client_response_cancellation&&) = delete;
-    http_client_response_cancellation& operator=(http_client_response_cancellation&&) = delete;
-    ~http_client_response_cancellation();
-
-    [[nodiscard]] std::uint64_t ticket() const noexcept {
-        return guard_.ticket();
-    }
-    void arm(const stop_token& stop) {
-        guard_.arm(stop);
-    }
-
-private:
-    http_client_response_state& response_;
-    http_client_cancellation_guard guard_;
 };
 
 }  // namespace ruvia::detail

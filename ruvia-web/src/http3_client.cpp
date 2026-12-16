@@ -25,6 +25,9 @@
 #include "http3_client_connection.h"
 #include "http3_datagram_queue.h"
 #include "http3_quic_driver.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
+#include "http_client_multiplexed.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
@@ -576,18 +579,21 @@ public:
         item.timer_.schedule_with_retry(
             pool_.worker(),
             item.deadlines_,
-            [&item]() noexcept {
+            &item,
+            +[](void* target) noexcept {
+            auto& target_item = *static_cast<stream*>(target);
             // A stream timeout during which the QUIC connection received no
             // packets indicates a blackholed/dead peer; retire the connection
             // rather than returning it to the idle pool.
-            if (item.owner_.input_packets_ == item.input_mark_) {
-                item.owner_.close(std::make_error_code(std::errc::timed_out));
+            if (target_item.owner_.input_packets_ == target_item.input_mark_) {
+                target_item.owner_.close(std::make_error_code(std::errc::timed_out));
             } else {
-                item.owner_.cancel(item, std::make_error_code(std::errc::timed_out));
+                target_item.owner_.cancel(target_item, std::make_error_code(std::errc::timed_out));
             }
         },
-            [&item](std::exception_ptr failure) noexcept {
-            item.owner_.fail_stream(item, std::move(failure), http3_error_code::request_cancelled);
+            +[](void* target, std::exception_ptr failure) noexcept {
+            auto& target_item = *static_cast<stream*>(target);
+            target_item.owner_.fail_stream(target_item, std::move(failure), http3_error_code::request_cancelled);
         });
     }
 
@@ -709,11 +715,16 @@ public:
             item.deadlines_,
             item.deadlines_.active_deadline(),
             borrowed_operations_,
-            [this]() noexcept {
-            release_work(borrowed_operations_);
+            multiplexed_client_informational_callbacks{
+                .owner_ = this,
+                .stream_id_ = *item.id_,
+                .release_ = +[](void* owner) noexcept {
+            auto& self = *static_cast<session*>(owner);
+            self.release_work(self.borrowed_operations_);
         },
-            [this, id = *item.id_](http_client_response_state& response, std::exception_ptr& failure) noexcept {
-            auto* current = active_streams_.find(id);
+                .settle_ = +[](void* owner, http_stream_id stream_id, http_client_response_state& response, std::exception_ptr& failure) noexcept {
+            auto& self = *static_cast<session*>(owner);
+            auto* current = self.active_streams_.find(stream_id);
             if (current == nullptr || &current->response_ != &response) {
                 failure = {};
                 return;
@@ -722,20 +733,21 @@ public:
                 failure = {};
             } else if (!failure && !current->retry_) {
                 try {
-                    read_progress(*current);
+                    self.read_progress(*current);
                 } catch (...) {
                     failure = std::current_exception();
                 }
             }
             if (failure) {
-                fail_stream(*current, failure, http3_error_code::request_cancelled);
+                self.fail_stream(*current, failure, http3_error_code::request_cancelled);
                 if (auto* output = response.output()) {
                     output->stop();
                 }
             } else {
                 current->signal_.notify();
             }
-        });
+        },
+            });
         if (!item.failure_) {
             read_progress(item);
         }
@@ -2077,7 +2089,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
     self.capture_connection_info(response, self.requests_ != 0);
     if (request.udp_tunnel()) {
         if (auto* const tunnel = response.tunnel(); tunnel && !tunnel->http3_datagrams_) {
-            tunnel->http3_datagrams_ = http_client_charged_box<http3_datagram_queue<http_client_in_flight_reservation>>(response.memory_domain());
+            tunnel->http3_datagrams_ = http_client_tunnel_state::http3_datagram_box(response.memory_domain());
         }
     }
     for (unsigned attempt = 0; attempt != 2; ++attempt) {
@@ -2152,22 +2164,29 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                     co_await run_multiplexed_client_upload(
                         response,
                         item.signal_,
-                        [&item]() noexcept {
-                        item.signal_.notify();
+                        multiplexed_client_upload_ops{
+                            .context_ = &item,
+                            .wake_ = +[](void* target) noexcept {
+                        static_cast<session::stream*>(target)->signal_.notify();
                     },
-                        [&self, &item] {
-                        self.check(item);
+                            .stopped_ = +[](void* target) {
+                        auto& target_item = *static_cast<session::stream*>(target);
+                        target_item.owner_.check(target_item);
                         return false;
                     },
-                        [&self, &item]() noexcept {
-                        return self.quic_->http3().release_request_content(*item.id_) != http_request_content_release_status::closed;
+                            .release_content_ = +[](void* target) noexcept {
+                        auto& target_item = *static_cast<session::stream*>(target);
+                        return target_item.owner_.quic_->http3().release_request_content(*target_item.id_) != http_request_content_release_status::closed;
                     },
-                        [&self, &item](std::string_view chunk) {
-                        return self.send_body(item, chunk);
+                            .send_chunk_ = +[](void* target, std::string_view chunk) {
+                        auto& target_item = *static_cast<session::stream*>(target);
+                        return target_item.owner_.send_body(target_item, chunk);
                     },
-                        [&self, &item] {
-                        return self.finish_upload(item);
-                    });
+                            .finish_upload_ = +[](void* target) {
+                        auto& target_item = *static_cast<session::stream*>(target);
+                        return target_item.owner_.finish_upload(target_item);
+                    },
+                        });
                     if (const auto* upload = response.upload(); upload && upload->abandoned_ && !output->ended_ && item.id_.has_value()) {
                         self.quic_->reset_send_stream(*item.id_, http3_error_code::no_error);
                         self.writer_.notify();
@@ -2440,6 +2459,14 @@ void http3_client_connection::reprioritize(http_client_response_state& response,
     }
     require_accepted(self.quic_->http3().submit_priority_update(*item->id_, {.urgency_ = priority.urgency_, .incremental_ = priority.incremental_}));
     self.writer_.notify();
+}
+
+void http3_datagram_queue_deleter::operator()(http3_datagram_queue<http_client_in_flight_reservation>* queue) const noexcept {
+    delete queue;
+}
+
+std::optional<std::string> http_client_tunnel_state::take_http3_datagram() noexcept {
+    return http3_datagrams_ ? http3_datagrams_->take_payload() : std::nullopt;
 }
 
 }  // namespace ruvia::detail

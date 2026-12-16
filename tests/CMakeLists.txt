@@ -1,9 +1,115 @@
+add_library(ruvia_test_main OBJECT test_main.cpp)
+target_compile_features(ruvia_test_main PRIVATE cxx_std_20)
+target_link_libraries(ruvia_test_main PRIVATE GTest::gtest)
+ruvia_configure_development_target(ruvia_test_main)
+
+if(RUVIA_BUILD_HTTP)
+    add_library(ruvia_test_support_http STATIC
+        support/content_decoding_fixture.cpp
+    )
+    target_link_libraries(ruvia_test_support_http
+        PUBLIC
+            ruvia::http
+        PRIVATE
+            ${RUVIA_HTTP_DEPENDENCIES}
+    )
+    target_include_directories(ruvia_test_support_http PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    ruvia_configure_development_target(ruvia_test_support_http)
+endif()
+
+if(RUVIA_BUILD_WEB)
+    set(_ruvia_test_support_web_sources
+        support/http_server_fixture.cpp
+    )
+    if(RUVIA_ENABLE_HTTP3)
+        list(APPEND _ruvia_test_support_web_sources
+            support/http3_test_client.cpp
+        )
+    endif()
+    add_library(ruvia_test_support_web STATIC ${_ruvia_test_support_web_sources})
+    target_link_libraries(ruvia_test_support_web
+        PUBLIC
+            ruvia::web
+            ruvia_test_support_http
+        PRIVATE
+            ${RUVIA_WEB_DEPENDENCIES}
+            ${RUVIA_HTTP_DEPENDENCIES}
+    )
+    target_include_directories(ruvia_test_support_web PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(ruvia_test_support_web PRIVATE
+        ${RUVIA_OPENSSL_DEFINITIONS}
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+    ruvia_configure_development_target(ruvia_test_support_web)
+
+    add_library(ruvia_test_pch_web STATIC support/test_pch_anchor.cpp)
+    target_link_libraries(ruvia_test_pch_web PRIVATE
+        ruvia::web
+        ruvia_test_support_web
+        GTest::gtest
+        ${RUVIA_WEB_DEPENDENCIES}
+        ${RUVIA_HTTP_DEPENDENCIES})
+    target_include_directories(ruvia_test_pch_web PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(ruvia_test_pch_web PRIVATE
+        ${RUVIA_OPENSSL_DEFINITIONS}
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+    ruvia_configure_development_target(ruvia_test_pch_web)
+    target_precompile_headers(ruvia_test_pch_web PRIVATE support/test_pch.h)
+endif()
+
+if(RUVIA_BUILD_DB)
+    set(_ruvia_test_support_db_sources
+        support/backend_harness_common.cpp
+        support/db_mock_peer.cpp
+    )
+    if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
+        list(APPEND _ruvia_test_support_db_sources
+            support/db_pipeline_harness.cpp
+        )
+    endif()
+    if(RUVIA_ENABLE_REDIS)
+        list(APPEND _ruvia_test_support_db_sources
+            support/redis_session_peer.cpp
+        )
+    endif()
+    add_library(ruvia_test_support_db STATIC ${_ruvia_test_support_db_sources})
+    target_link_libraries(ruvia_test_support_db
+        PUBLIC
+            ruvia::db
+            ruvia_test_support_web
+            GTest::gtest
+        PRIVATE
+            ${RUVIA_DB_DEPENDENCIES}
+            ${RUVIA_WEB_DEPENDENCIES}
+            ${RUVIA_HTTP_DEPENDENCIES}
+    )
+    target_include_directories(ruvia_test_support_db PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(ruvia_test_support_db PRIVATE
+        ${RUVIA_OPENSSL_DEFINITIONS}
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+    ruvia_configure_development_target(ruvia_test_support_db)
+
+    add_library(ruvia_test_pch_db STATIC support/test_pch_anchor.cpp)
+    target_link_libraries(ruvia_test_pch_db PRIVATE
+        ruvia::db
+        ruvia_test_support_db
+        GTest::gtest
+        ${RUVIA_DB_DEPENDENCIES}
+        ${RUVIA_WEB_DEPENDENCIES}
+        ${RUVIA_HTTP_DEPENDENCIES})
+    target_include_directories(ruvia_test_pch_db PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(ruvia_test_pch_db PRIVATE
+        ${RUVIA_OPENSSL_DEFINITIONS}
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+    ruvia_configure_development_target(ruvia_test_pch_db)
+    target_precompile_headers(ruvia_test_pch_db PRIVATE support/test_pch.h)
+endif()
+
 function(ruvia_add_test name lib)
     cmake_parse_arguments(test "" "TIMEOUT" "SOURCES" ${ARGN})
     if(NOT test_SOURCES)
         message(FATAL_ERROR "test executable ${name} requires SOURCES")
     endif()
-    add_executable(${name} ${test_SOURCES} test_main.cpp)
+    add_executable(${name} ${test_SOURCES} $<TARGET_OBJECTS:ruvia_test_main>)
     target_link_libraries(${name} PRIVATE ${lib} GTest::gtest)
     target_include_directories(${name} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
@@ -21,14 +127,16 @@ endfunction()
 # options through the installed Web target.
 function(ruvia_add_web_test name timeout)
     ruvia_add_test(${name} ruvia::web TIMEOUT ${timeout} SOURCES ${ARGN})
-    target_link_libraries(${name} PRIVATE ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
+    target_link_libraries(${name} PRIVATE ruvia_test_support_web ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
     target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
+    target_precompile_headers(${name} REUSE_FROM ruvia_test_pch_web)
 endfunction()
 
 function(ruvia_add_db_test name timeout)
     ruvia_add_test(${name} ruvia::db TIMEOUT ${timeout} SOURCES ${ARGN})
-    target_link_libraries(${name} PRIVATE ${RUVIA_DB_DEPENDENCIES} ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
+    target_link_libraries(${name} PRIVATE ruvia_test_support_db ${RUVIA_DB_DEPENDENCIES} ${RUVIA_WEB_DEPENDENCIES} ${RUVIA_HTTP_DEPENDENCIES})
     target_compile_definitions(${name} PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
+    target_precompile_headers(${name} REUSE_FROM ruvia_test_pch_db)
 endfunction()
 
 if((RUVIA_BUILD_CORE OR RUVIA_BUILD_HTTP) AND
@@ -76,10 +184,12 @@ if(RUVIA_BUILD_CORE)
     )
     ruvia_add_test(ruvia_core_unit_tests ruvia::core TIMEOUT 180 SOURCES
         ${_ruvia_core_unit_sources})
+    target_precompile_headers(ruvia_core_unit_tests PRIVATE support/test_pch.h)
     # 作用域任务的所有权转移必须在关闭可选拷贝消除时同样有效。仅对 Clang 启用：
     # GCC 16 在该选项下把协程返回对象按位拷贝到返回槽后再析构原对象，冷帧随之被提前销毁。
     set_property(SOURCE core/scoped_operation.cpp APPEND PROPERTY COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-elide-constructors>")
+    set_source_files_properties(core/scoped_operation.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         ruvia_add_test(ruvia_core_scoped_spawn_allocation_tests ruvia::core TIMEOUT 30 SOURCES
@@ -133,10 +243,11 @@ if(RUVIA_BUILD_HTTP)
 
     ruvia_add_test(ruvia_http_unit_tests ruvia::http TIMEOUT 180 SOURCES
         ${_ruvia_http_unit_sources})
-    target_link_libraries(ruvia_http_unit_tests PRIVATE ${RUVIA_HTTP_DEPENDENCIES})
+    target_link_libraries(ruvia_http_unit_tests PRIVATE ruvia_test_support_http ${RUVIA_HTTP_DEPENDENCIES})
+    target_precompile_headers(ruvia_http_unit_tests PRIVATE support/test_pch.h)
     ruvia_add_test(ruvia_allocation_failure_tests ruvia::http TIMEOUT 30 SOURCES
         http/allocation_failure.cpp)
-    target_link_libraries(ruvia_allocation_failure_tests PRIVATE ${RUVIA_HTTP_DEPENDENCIES})
+    target_link_libraries(ruvia_allocation_failure_tests PRIVATE ruvia_test_support_http ${RUVIA_HTTP_DEPENDENCIES})
 endif()
 
 if(RUVIA_BUILD_WEB)
@@ -167,11 +278,12 @@ if(RUVIA_BUILD_WEB)
     target_link_libraries(ruvia_test_connection_controller PRIVATE ruvia::web)
     ruvia_configure_development_target(ruvia_test_connection_controller)
     ruvia_link_controllers(ruvia_app_startup ruvia_test_connection_controller)
-    ruvia_add_web_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
     if(RUVIA_ENABLE_REDIS)
-        target_link_libraries(ruvia_app_lifecycle PRIVATE ruvia::db)
+        ruvia_add_db_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
         # Owns a Redis-backed session application and an isolated stateful peer.
         ruvia_add_db_test(ruvia_session_tests 30 web/db/redis_session.cpp)
+    else()
+        ruvia_add_web_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
     endif()
     ruvia_add_web_test(ruvia_app_accept_ownership 60 web/app/accept_ownership.cpp)
     if(RUVIA_ENABLE_HTTP2)
@@ -197,9 +309,10 @@ if(RUVIA_BUILD_WEB)
     # request_stream_ beside an ordinary routes listener with middleware.
     ruvia_add_web_test(ruvia_app_request_stream 120 web/app/request_stream.cpp)
     ruvia_add_web_test(ruvia_http_server 60 web/app/http_server.cpp)
-    ruvia_add_web_test(ruvia_router 60 web/app/router.cpp)
     if(RUVIA_ENABLE_REDIS)
-        target_link_libraries(ruvia_router PRIVATE ruvia::db)
+        ruvia_add_db_test(ruvia_router 60 web/app/router.cpp)
+    else()
+        ruvia_add_web_test(ruvia_router 60 web/app/router.cpp)
     endif()
     ruvia_add_web_test(ruvia_http_server_group 180 web/app/http_server_group.cpp)
     ruvia_add_web_test(ruvia_connection_lifecycle 180 web/app/connection_lifecycle.cpp)
@@ -277,14 +390,12 @@ if(RUVIA_BUILD_WEB)
     # Owns the process application whose routes stall each client operation.
     ruvia_add_web_test(ruvia_http_client_operation_tests 60
         web/client/operation_interruption.cpp)
-    target_compile_definitions(ruvia_http_client_operation_tests PRIVATE RUVIA_TEST_CLIENT_OPERATIONS)
     if(RUVIA_ENABLE_HTTP3)
         # Exercises QUIC TLS together with real application listeners.
         ruvia_add_web_test(ruvia_http3_quic_tests 60 web/http/http3_quic.cpp)
         # Owns a four-worker application serving HTTP/3 beside its HTTPS
         # listener, stopped gracefully at its end.
         ruvia_add_web_test(ruvia_app_http3 60 web/app/http3_serving.cpp)
-        target_compile_definitions(ruvia_app_http3 PRIVATE RUVIA_TEST_CLIENT_OPERATIONS)
         # Owns a one-worker application re-run per case with small inbound
         # budgets, windows and short stream and idle deadlines.
         ruvia_add_web_test(ruvia_app_http3_stream_limits 60 web/app/http3_stream_limits.cpp)

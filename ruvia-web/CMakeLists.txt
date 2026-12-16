@@ -25,9 +25,11 @@ set(ruvia_web_sources
     src/http_client_advertisement.cpp
     src/http_client_connection.cpp
     src/http_client_context_pipe.cpp
+    src/http_client_deadlines.cpp
     src/http_client_pool.cpp
     src/http_client_request.cpp
     src/http_client_response.cpp
+    src/http_client_response_state.cpp
     src/http_client_upload_tunnel.cpp
     src/http_client_websocket.cpp
     src/http_error.cpp
@@ -36,15 +38,19 @@ set(ruvia_web_sources
     src/http_tunnel.cpp
     src/http_tunnel_session.cpp
     src/json_codec.cpp
+    src/json_document.cpp
     src/jwt.cpp
+    src/jwt_numeric_date.cpp
     src/middleware.cpp
-    src/model.cpp
+    src/model_binding.cpp
+    src/model_validation.cpp
     src/model_value.cpp
     src/rate_limiting.cpp
     src/request_stream.cpp
     src/response_coding_policy.cpp
     src/response_file.cpp
     src/route_plan.cpp
+    src/route_stream_dispatch.cpp
     src/route_table.cpp
     src/router.cpp
     src/security_middleware.cpp
@@ -81,6 +87,12 @@ if(RUVIA_ENABLE_HTTP3)
         src/http3_session.cpp
     )
 endif()
+if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)
+    list(APPEND ruvia_web_sources
+        src/http_client_multiplexed.cpp
+        src/multiplexed_session.cpp
+    )
+endif()
 
 add_library(ruvia-web STATIC ${ruvia_web_sources})
 
@@ -94,14 +106,21 @@ set_source_files_properties(
     src/context_request_lookups.cpp
     src/controller.cpp
     src/env.cpp
+    src/http_client_deadlines.cpp
+    src/http_client_response_state.cpp
     src/http_error.cpp
     src/json_codec.cpp
+    src/json_document.cpp
+    src/jwt.cpp
+    src/jwt_numeric_date.cpp
     src/middleware.cpp
-    src/model.cpp
+    src/model_binding.cpp
+    src/model_validation.cpp
     src/model_value.cpp
     src/rate_limiting.cpp
     src/response_coding_policy.cpp
     src/route_plan.cpp
+    src/route_stream_dispatch.cpp
     src/route_table.cpp
     src/security_middleware.cpp
     src/streaming.cpp

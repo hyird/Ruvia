@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -27,6 +28,7 @@
 #include "ruvia/db_result.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -731,7 +733,7 @@ struct prepared_db_statement final {
     std::vector<db_value> params_;
     std::optional<db_write_set> precomputed_writes_{};
 
-    void collect_writes(db_write_set& writes);
+    void collect_writes(db_write_set& writes, db_driver dialect = db_driver::unspecified);
 };
 
 struct db_pipeline_command final {
@@ -860,22 +862,6 @@ private:
         const savepoint_scope_options* active_savepoint_scope_{nullptr};
     };
 
-    struct savepoint_scope_guard final {
-        savepoint_scope_guard(state_type& state, std::optional<operation_timeout> timeout, stop_token stop) noexcept :
-            state_(state),
-            frame_{.parent_ = state.active_savepoint_scope_, .timeout_ = std::move(timeout), .stop_token_ = std::move(stop)} {
-            state_.active_savepoint_scope_ = &frame_;
-        }
-        savepoint_scope_guard(const savepoint_scope_guard&) = delete;
-        savepoint_scope_guard& operator=(const savepoint_scope_guard&) = delete;
-        ~savepoint_scope_guard() {
-            state_.active_savepoint_scope_ = frame_.parent_;
-        }
-
-        state_type& state_;
-        savepoint_scope_options frame_;
-    };
-
     using state_owner_type = std::shared_ptr<state_type>;
 
     enum class savepoint_op : std::uint8_t {
@@ -912,49 +898,47 @@ private:
     // A command naming one identifier: SAVEPOINT, RELEASE, CLOSE and the like.
     task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::attached);
     template <typename fn_type, typename result_type>
+    static task<void> invoke_savepoint_callback(fn_type& fn, std::optional<result_type>& out) {
+        out.emplace(co_await std::invoke(fn));
+    }
+
+    template <typename fn_type, typename result_type>
+    struct savepoint_callback_invoker final {
+        fn_type& fn_;
+        std::optional<result_type>& out_;
+
+        [[nodiscard]] task<void> operator()() const {
+            return invoke_savepoint_callback<fn_type, result_type>(fn_, out_);
+        }
+    };
+
+    template <typename fn_type>
+    struct void_savepoint_callback_invoker final {
+        fn_type& fn_;
+
+        [[nodiscard]] task<void> operator()() const {
+            return std::invoke(fn_);
+        }
+    };
+
+    static task<void> execute_in_savepoint(
+        state_type& state,
+        operation_guard_type pending,
+        std::string name,
+        function_ref<task<void>()> callback,
+        operation_options options);
+
+    template <typename fn_type, typename result_type>
     static task<result_type> run_in_savepoint(state_type& state, operation_guard_type pending, std::string name, fn_type fn, operation_options options) {
-        // Keep the state borrowed across the callback without taking its
-        // operation right: the callback can move the owner and run statements.
-        operation_guard_type borrow(std::move(pending));
-        const operation_deadline sp_deadline(options.timeout_);
-        const auto resolved_timeout = sp_deadline.timeout();
-        co_await state.owner_->savepoint_in_scope(name, operation_options{.timeout_ = resolved_timeout, .stop_token_ = options.stop_token_});
-        std::exception_ptr failure;
-        {
-            savepoint_scope_guard scope_guard(state, resolved_timeout, std::move(options.stop_token_));
-            try {
-                if constexpr (std::is_void_v<result_type>) {
-                    co_await std::invoke(fn);
-                    if (state.operation_.active()) {
-                        co_await state.owner_->release_savepoint_in_scope(name);
-                    }
-                    co_return;
-                } else {
-                    auto result = co_await std::invoke(fn);
-                    if (state.operation_.active()) {
-                        co_await state.owner_->release_savepoint_in_scope(name);
-                    }
-                    co_return result;
-                }
-            } catch (...) {
-                failure = std::current_exception();
-            }
+        if constexpr (std::is_void_v<result_type>) {
+            void_savepoint_callback_invoker<fn_type> invoker{.fn_ = fn};
+            co_await execute_in_savepoint(state, std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
+        } else {
+            std::optional<result_type> result;
+            savepoint_callback_invoker<fn_type, result_type> invoker{.fn_ = fn, .out_ = result};
+            co_await execute_in_savepoint(state, std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
+            co_return std::move(*result);
         }
-        if (state.operation_.active()) {
-            bool recovered = false;
-            try {
-                co_await recover_savepoint(state, name);
-                recovered = true;
-            } catch (...) {
-                // Preserve the callback or RELEASE failure, not the recovery error.
-            }
-            if (!recovered && state.operation_.active()) {
-                if (auto cleanup = retire_after_savepoint_failure(state, borrow, failure)) {
-                    co_await std::move(*cleanup);
-                }
-            }
-        }
-        std::rethrow_exception(failure);
     }
     void require_postgresql_transaction(std::string_view feature) const;
     template <typename result_type>
@@ -1150,119 +1134,50 @@ public:
     }
 
 private:
-    static void validate_transaction_options(const db_transaction_options& tx_options) {
-        if (tx_options.retry_base_delay_.value() <= timeout_duration::duration_type::zero() ||
-            tx_options.retry_max_delay_.value() < tx_options.retry_base_delay_.value()) {
-            throw std::invalid_argument("database transaction retry backoff delays must be positive and non-decreasing");
-        }
-    }
+    static void validate_transaction_options(const db_transaction_options& tx_options);
     [[nodiscard]] task<db_stream_result> query_stream_owned(std::string_view sql, db_statement_policy policy, std::span<db_value> params) const;
     [[nodiscard]] task<db_transaction> begin_transaction(db_transaction_options options = {}) const;
 
     template <typename fn_type, typename result_type>
-    static task<result_type> run_in_transaction(db_executor executor, fn_type fn, db_transaction_options tx_options) {
-        const auto driver = executor.query_driver();
-        const auto base_ticks = static_cast<std::uint64_t>(tx_options.retry_base_delay_.value().count());
-        const auto max_ticks = static_cast<std::uint64_t>(tx_options.retry_max_delay_.value().count());
-        std::optional<operation_deadline> overall_deadline;
-        if (executor.options_.timeout_) {
-            overall_deadline.emplace(executor.options_.timeout_->deadline_from(std::chrono::steady_clock::now()));
+    static task<void> invoke_transaction_callback(fn_type& fn, std::optional<result_type>& out, db_transaction& tx) {
+        out.reset();
+        out.emplace(co_await std::invoke(fn, tx));
+    }
+
+    template <typename fn_type, typename result_type>
+    struct transaction_callback_invoker final {
+        fn_type& fn_;
+        std::optional<result_type>& out_;
+
+        [[nodiscard]] task<void> operator()(db_transaction& tx) const {
+            return invoke_transaction_callback<fn_type, result_type>(fn_, out_, tx);
         }
+    };
 
-        for (std::uint32_t attempt = 0;; ++attempt) {
-            if (executor.options_.stop_token_.stop_requested() || executor.request_stop_.stop_requested()) {
-                throw db_error(backend_error_code::cancelled, driver, "database transaction cancelled");
-            }
-            if (overall_deadline && overall_deadline->expired()) {
-                throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
-            }
+    template <typename fn_type>
+    struct void_transaction_callback_invoker final {
+        fn_type& fn_;
 
-            auto attempt_executor = executor;
-            if (overall_deadline) {
-                attempt_executor.options_.timeout_ = overall_deadline->timeout();
-            }
+        [[nodiscard]] task<void> operator()(db_transaction& tx) const {
+            return std::invoke(fn_, tx);
+        }
+    };
 
-            auto tx = co_await attempt_executor.begin_transaction(tx_options);
-            std::exception_ptr failure;
-            bool retryable_failure = false;
-            if constexpr (std::is_void_v<result_type>) {
-                try {
-                    co_await std::invoke(fn, tx);
-                    if (tx.active()) {
-                        co_await tx.commit_in_scope();
-                    }
-                    co_return;
-                } catch (const db_error& error) {
-                    retryable_failure = is_retryable_db_error(error);
-                    failure = std::current_exception();
-                } catch (...) {
-                    failure = std::current_exception();
-                }
-            } else {
-                std::optional<result_type> result;
-                try {
-                    result.emplace(co_await std::invoke(fn, tx));
-                    if (tx.active()) {
-                        co_await tx.commit_in_scope();
-                    }
-                    co_return std::move(*result);
-                } catch (const db_error& error) {
-                    retryable_failure = is_retryable_db_error(error);
-                    failure = std::current_exception();
-                } catch (...) {
-                    failure = std::current_exception();
-                }
-            }
+    static task<void> execute_in_transaction(
+        const db_executor& executor,
+        function_ref<task<void>(db_transaction&)> callback,
+        db_transaction_options tx_options);
 
-            if (tx.active()) {
-                try {
-                    co_await tx.rollback_in_scope();
-                } catch (const std::bad_alloc&) {
-                    if (tx.active()) {
-                        tx.reset();
-                    }
-                    throw;
-                } catch (...) {
-                    if (tx.active()) {
-                        tx.reset();
-                    }
-                }
-            }
-
-            if (!retryable_failure || attempt >= tx_options.max_retries_) {
-                std::rethrow_exception(failure);
-            }
-
-            std::uint64_t cap_ticks = max_ticks;
-            if (attempt < 62U) {
-                const std::uint64_t factor = std::uint64_t{1} << attempt;
-                if (base_ticks <= max_ticks / factor) {
-                    cap_ticks = (std::min)(max_ticks, base_ticks * factor);
-                }
-            }
-            if (cap_ticks > 0) {
-                auto seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-                    (static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) ^
-                    reinterpret_cast<std::uintptr_t>(&executor);
-                seed += 0x9e3779b97f4a7c15ULL;
-                seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
-                seed ^= (seed >> 31);
-                const auto jitter = timeout_duration::duration_type(static_cast<timeout_duration::duration_type::rep>(seed % (cap_ticks + 1ULL)));
-                if (jitter > timeout_duration::duration_type::zero()) {
-                    if (overall_deadline) {
-                        const auto remaining = overall_deadline->remaining();
-                        if (!remaining || *remaining <= jitter) {
-                            throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
-                        }
-                    }
-                    linked_operation_options linked(executor.options_, executor.request_stop_);
-                    const auto sleep_res = co_await sleep_for(executor.worker(), jitter, linked.options().stop_token_);
-                    if (sleep_res != sleep_status::elapsed) {
-                        throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
-                    }
-                }
-            }
+    template <typename fn_type, typename result_type>
+    static task<result_type> run_in_transaction(db_executor executor, fn_type fn, db_transaction_options tx_options) {
+        if constexpr (std::is_void_v<result_type>) {
+            void_transaction_callback_invoker<fn_type> invoker{.fn_ = fn};
+            co_await execute_in_transaction(executor, function_ref<task<void>(db_transaction&)>(invoker), std::move(tx_options));
+        } else {
+            std::optional<result_type> result;
+            transaction_callback_invoker<fn_type, result_type> invoker{.fn_ = fn, .out_ = result};
+            co_await execute_in_transaction(executor, function_ref<task<void>(db_transaction&)>(invoker), std::move(tx_options));
+            co_return std::move(*result);
         }
     }
     friend struct detail::db_executor_access;

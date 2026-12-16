@@ -171,7 +171,7 @@ struct db_pipeline_batch final {
     [[nodiscard]] std::span<db_pipeline_command> affected() const noexcept {
         return commands_.first(possibly_applied_);
     }
-    void collect_write_tags(db_write_set& writes) const;
+    void collect_write_tags(db_write_set& writes, db_driver driver) const;
 };
 
 // The configured port as a NUL-terminated buffer, the form both asio's

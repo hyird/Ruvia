@@ -17,6 +17,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 
+#include "openssl_raii.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
@@ -28,7 +29,7 @@ namespace {
 class md5_hasher final {
 public:
     md5_hasher() :
-        ctx_(EVP_MD_CTX_new(), &EVP_MD_CTX_free) {
+        ctx_(EVP_MD_CTX_new()) {
         if (!ctx_) {
             ERR_clear_error();
             throw std::bad_alloc();
@@ -89,7 +90,7 @@ private:
         buffered_ = 0U;
     }
 
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx_;
+    detail::openssl_md_ctx_ptr ctx_;
     std::array<char, 64> buffer_{};
     std::size_t buffered_{0};
 };

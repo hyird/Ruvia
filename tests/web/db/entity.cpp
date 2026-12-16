@@ -20,10 +20,13 @@
 #include <utility>
 #include <vector>
 
+#include <asio/buffer.hpp>
 #include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
+#include "db_test_harness.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"

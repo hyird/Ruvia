@@ -26,6 +26,7 @@
 #include "db_pipeline.h"
 #include "db_pool.h"
 #include "db_slot_socket.h"
+#include "db_sql_lexer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/crypto.h"
@@ -1501,7 +1502,7 @@ struct postgresql_transaction_control final {
 
 [[nodiscard]] postgresql_transaction_control postgresql_control(std::string_view sql) noexcept {
     const auto next_word = [&sql] {
-        const auto word = leading_sql_keyword(sql);
+        const auto word = leading_sql_keyword(sql, db_driver::postgresql);
         sql.remove_prefix(static_cast<std::size_t>(word.data() - sql.data()) + word.size());
         return word;
     };
@@ -1510,28 +1511,28 @@ struct postgresql_transaction_control final {
         sql.remove_prefix(1);
         word = next_word();
     }
-    if (ascii_iequals_token(word, "PREPARE")) {
-        return {ascii_iequals_token(next_word(), "TRANSACTION") ? postgresql_boundary::prepare : postgresql_boundary::none};
+    if (sql_ascii_iequals(word, "PREPARE")) {
+        return {sql_ascii_iequals(next_word(), "TRANSACTION") ? postgresql_boundary::prepare : postgresql_boundary::none};
     }
-    const bool commits = ascii_iequals_token(word, "COMMIT") || ascii_iequals_token(word, "END");
-    const bool rolls_back = ascii_iequals_token(word, "ROLLBACK") || ascii_iequals_token(word, "ABORT");
+    const bool commits = sql_ascii_iequals(word, "COMMIT") || sql_ascii_iequals(word, "END");
+    const bool rolls_back = sql_ascii_iequals(word, "ROLLBACK") || sql_ascii_iequals(word, "ABORT");
     if (!commits && !rolls_back) {
         return {};
     }
 
     word = next_word();
-    if (ascii_iequals_token(word, "PREPARED")) {
+    if (sql_ascii_iequals(word, "PREPARED")) {
         return {commits ? postgresql_boundary::commit_prepared : postgresql_boundary::none};
     }
-    if (ascii_iequals_token(word, "WORK") || ascii_iequals_token(word, "TRANSACTION")) {
+    if (sql_ascii_iequals(word, "WORK") || sql_ascii_iequals(word, "TRANSACTION")) {
         word = next_word();
     }
-    if (rolls_back && ascii_iequals_token(word, "TO")) {
+    if (rolls_back && sql_ascii_iequals(word, "TO")) {
         return {};
     }
     return {
         commits ? postgresql_boundary::commit : postgresql_boundary::rollback,
-        ascii_iequals_token(word, "AND") && ascii_iequals_token(next_word(), "CHAIN"),
+        sql_ascii_iequals(word, "AND") && sql_ascii_iequals(next_word(), "CHAIN"),
     };
 }
 

@@ -49,6 +49,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
+#include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
 #include "server_options.h"
 #include "server_socket_stream.h"
@@ -58,6 +59,18 @@ namespace {
 
 // Deferred access-log entries retained across coalesced writes.
 constexpr std::size_t retained_deferred_access_entries = 64;
+
+[[nodiscard]] std::string_view prepare_upgrade_continue_head(const http_request_expectations& expectations, http_status_code status, std::span<char, 64> continue_bytes) {
+    if (status != http_status::switching_protocols || !expectations.continue_before_switching_protocols()) {
+        return {};
+    }
+    const auto prepared = prepare_http1_interim_response_head(http_interim_response_head(http_status::continue_), continue_bytes);
+    const auto* prepared_head = std::get_if<prepared_http1_interim_response>(&prepared);
+    if (prepared_head == nullptr) {
+        throw std::logic_error("cannot prepare HTTP/1 100 Continue head");
+    }
+    return prepared_head->head();
+}
 
 // Only for a final buffered response followed immediately by send shutdown.
 // Linux can carry the response tail and FIN together; other platforms keep
@@ -766,9 +779,11 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
             response_sink.retire_peer_monitor();
         }
         response_sink.arm_peer_monitor();
-        dispatched.emplace(co_await dispatch_response_stream_with(response_sink, d.routes_, d.parsed_.request(), resolved, d.base_route_services_, [&response_sink] {
+        auto response_stream = make_response_stream_writer(response_sink);
+        const auto peer_aborted = [&response_sink]() noexcept {
             return response_sink.peer_aborted();
-        }));
+        };
+        dispatched.emplace(co_await dispatch_response_stream_with(response_stream, response_sink.state(), d.routes_, d.parsed_.request(), resolved, d.base_route_services_, peer_aborted));
     } catch (...) {
         escaped_failure = std::current_exception();
     }
@@ -860,6 +875,44 @@ task<http1_session_request_completion> dispatch_http_response_stream_route(http1
         co_return http1_session_request_completion::make_committed_stream_pipeline_restore(connection_plan, *committed_status, std::move(*pipeline.owned_input_));
     }
     co_return http1_session_request_completion::make_committed_stream(connection_plan, *committed_status, pipeline.consumed_bytes_);
+}
+
+task<std::error_code> write_http1_upgrade_response_head(server_byte_stream& stream, const http_request_expectations& expectations, http_status_code status, std::string_view head, connection_scanner::entry& scanner_entry) {
+    std::array<char, 64> continue_bytes;
+    const auto continue_head = prepare_upgrade_continue_head(expectations, status, continue_bytes);
+    const std::array<asio::const_buffer, 2> buffers{asio::buffer(continue_head), asio::buffer(head)};
+    const connection_scanner::entry::write_scope write_stall_clock(scanner_entry);
+    const auto written = co_await stream.write_all(buffers);
+    co_return written.code();
+}
+
+task<std::error_code> write_http1_upgrade_response_head(server_byte_stream& stream, const http_request_expectations& expectations, http_status_code status, const http1_websocket_handshake_plan* head, connection_scanner::entry& scanner_entry) {
+    std::array<char, 64> continue_bytes;
+    const auto continue_head = prepare_upgrade_continue_head(expectations, status, continue_bytes);
+    // Keep ordinary handshakes inline; overflow stores descriptors, not bytes.
+    std::array<asio::const_buffer, 64> inline_buffers;
+    std::vector<asio::const_buffer> overflow;
+    std::size_t used = 0;
+    const auto append = [&](std::string_view part) {
+        if (part.empty()) {
+            return;
+        }
+        if (overflow.empty() && used < inline_buffers.size()) {
+            inline_buffers[used++] = asio::buffer(part);
+            return;
+        }
+        if (overflow.empty()) {
+            overflow.reserve(inline_buffers.size() * 2);
+            overflow.insert(overflow.end(), inline_buffers.begin(), inline_buffers.end());
+        }
+        overflow.push_back(asio::buffer(part));
+    };
+    append(continue_head);
+    head->for_each_response_part(append);
+    const auto buffers = overflow.empty() ? std::span<const asio::const_buffer>(inline_buffers.data(), used) : std::span<const asio::const_buffer>(overflow);
+    const connection_scanner::entry::write_scope write_stall_clock(scanner_entry);
+    const auto written = co_await stream.write_all(buffers);
+    co_return written.code();
 }
 
 }  // namespace ruvia::detail

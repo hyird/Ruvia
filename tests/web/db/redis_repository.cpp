@@ -38,9 +38,9 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 
-#include "backend_client_fixture.h"
 #include "http_server_fixture.h"
 #include "redis_peer.h"
+#include "redis_test_harness.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/model_json.h"

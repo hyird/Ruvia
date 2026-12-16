@@ -35,7 +35,8 @@
 #include "http_multiplexed_stream_access.h"
 #include "http_request_admission.h"
 #include "http_validated_trailers_access.h"
-#include "multiplexed_session.h"
+#include "multiplexed_session_dispatch.h"
+#include "multiplexed_stream_state.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "route_stream_dispatch.h"
@@ -691,24 +692,24 @@ void http3_session::on_data(http_stream_data_event& event) {
     }
     stream->note_request_body_progress(scanner_entry_.last_active_ms());
     const auto backlog_limit = services_.options_.server_.max_buffered_body_bytes_;
+    const auto cancel_stream = [this, stream_id]() noexcept {
+        reset_stream(stream_id, http3_error_code::request_cancelled);
+    };
     if (kind == http_stream_data_kind::tunnel) {
         // Tunnel bytes, as HTTP/2's on_tunnel_data. A CONNECT that no tunnel
         // or WebSocket route accepts has no reader: its bytes are dropped and
         // their credit returns, so its refusal is still answered.
         if (stream->allows_tunnel_data(endpoint_.session_config().request_stream_)) {
-            store_multiplexed_tunnel_bytes(*stream, event, backlog_limit, [this, stream_id]() noexcept {
-                reset_stream(stream_id, http3_error_code::request_cancelled);
-            });
+            store_multiplexed_tunnel_bytes(*stream, event, backlog_limit, cancel_stream);
         } else if (std::move(event).take_credit().valid()) {
             wake_writer();
         }
         return;
     }
-    store_multiplexed_request_body_chunk(*stream, event, backlog_limit, [this, stream_id]() noexcept {
-        reset_stream(stream_id, http3_error_code::request_cancelled);
-    }, [this]() noexcept {
+    const auto wake = [this]() noexcept {
         wake_writer();
-    });
+    };
+    store_multiplexed_request_body_chunk(*stream, event, backlog_limit, cancel_stream, wake);
 }
 
 void http3_session::on_message_end(http_stream_message_end_event& event) {
@@ -950,9 +951,10 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
         }, services_.worker_);
         http_connection_advertisement_output advertisements(this, [](void* raw, std::span<const std::string_view> origins) -> bool {
             auto& session = *static_cast<http3_session*>(raw);
-            return finish_multiplexed_advertisement_submit(session.codec().submit_origin_advertisement(origins), "HTTP/3 ORIGIN advertisement rejected", [&session]() noexcept {
+            const auto notify = [&session]() noexcept {
                 session.wake_writer();
-            });
+            };
+            return finish_multiplexed_advertisement_submit(session.codec().submit_origin_advertisement(origins), "HTTP/3 ORIGIN advertisement rejected", notify);
         }, nullptr);
         const auto expectation_plan = head.expectation_plan(http_unsupported_expectation_policy::reject);
         auto admission_services = *base_services_;
@@ -1298,15 +1300,17 @@ void http3_session::terminate(std::error_code error) noexcept {
 void http3_session::request_drain() noexcept {
     // The scanner asks for a drain only when a connection timeout fired; it
     // recorded the close request before invoking this callback.
-    drain_timer_.request_timeout_drain([this]() noexcept {
+    const auto begin = [this]() noexcept {
         try {
             begin_drain();
         } catch (...) {
             fail_connection(std::current_exception());
         }
-    }, [this]() noexcept {
+    };
+    const auto finish = [this]() noexcept {
         finish_drain_if_ready();
-    });
+    };
+    drain_timer_.request_timeout_drain(begin, finish);
 }
 
 void http3_session::begin_drain() {
@@ -1340,15 +1344,22 @@ void http3_session::arm_drain_timer() noexcept {
     // HTTP/2 waits its fixed bound alone: TCP gives it no probe timeout to cap the wait with.
     const auto round_trip = std::chrono::ceil<std::chrono::milliseconds>(connection_->close_period());
     const auto bound = (std::min)(multiplexed_drain_round_trip_bound, (std::max)(round_trip, std::chrono::milliseconds(1)));
-    drain_timer_.arm_if_needed(services_.worker_, termination_.terminated(), codec().drain_final(), bound, [this]() noexcept {
-        drain_timer_expired();
-    }, [this]() noexcept {
-        close_now();
+    drain_timer_.arm_if_needed(
+        services_.worker_,
+        termination_.terminated(),
+        codec().drain_final(),
+        bound,
+        this,
+        +[](void* raw) noexcept {
+        static_cast<http3_session*>(raw)->drain_timer_expired();
+    },
+        +[](void* raw) noexcept {
+        static_cast<http3_session*>(raw)->close_now();
     });
 }
 
 void http3_session::drain_timer_expired() noexcept {
-    drain_timer_.finish_expired_drain(lifecycle_ == lifecycle_type::open, termination_.terminated(), [this]() noexcept {
+    const auto finish_protocol = [this]() noexcept {
         try {
             if (codec().finish_drain() != http_submit_status::accepted) {
                 connection_->close(http3_error_code::internal_error);
@@ -1358,26 +1369,31 @@ void http3_session::drain_timer_expired() noexcept {
             return false;
         }
         return true;
-    }, [this]() noexcept {
+    };
+    const auto wake = [this]() noexcept {
         // The writer sends the final GOAWAY before the drain may close the
         // connection: its flush re-checks once nothing is left to write.
         wake_writer();
-    }, [this]() noexcept {
+    };
+    const auto finish = [this]() noexcept {
         finish_drain_if_ready();
-    });
+    };
+    drain_timer_.finish_expired_drain(lifecycle_ == lifecycle_type::open, termination_.terminated(), finish_protocol, wake, finish);
 }
 
 void http3_session::finish_drain_if_ready() noexcept {
     // A CONNECTION_CLOSE written ahead of the queued final GOAWAY would
     // replace it, so the close waits for the writer pass that sends it.
-    drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && codec().drain_final() && final_goaway_flushed_, streams_.empty() && active_handler_tasks_ == 0 && codec().drained(), [this]() noexcept {
+    const auto on_clean = [this]() noexcept {
         connection_->close(http3_error_code::no_error);
         wake_writer();
-    }, [this]() noexcept {
+    };
+    const auto on_timeout = [this]() noexcept {
         terminate(std::make_error_code(std::errc::timed_out));
         connection_->close(http3_error_code::no_error);
         wake_writer();
-    });
+    };
+    drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && codec().drain_final() && final_goaway_flushed_, streams_.empty() && active_handler_tasks_ == 0 && codec().drained(), on_clean, on_timeout);
 }
 
 namespace {

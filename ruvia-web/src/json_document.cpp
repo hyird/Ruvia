@@ -3,9 +3,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -19,328 +17,17 @@
 
 #include <tl/expected.hpp>
 
-#include "form_url_encoding.h"
-#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
-#include "ruvia/model_binding.h"
-#include "ruvia/model_form.h"
 #include "ruvia/model_json.h"
-#include "ruvia/model_schema.h"
-#include "ruvia/url_encoding.h"
+#include "ruvia/model_value.h"
 #include "ruvia/validation_issue.h"
 
 namespace ruvia {
-
-model_parse_error::model_parse_error(code_type code, std::string_view message, std::vector<validation_issue> issues) :
-    code_(code),
-    message_(message),
-    issues_(std::move(issues)) {}
-
-std::string model_parse_error::take_message() && noexcept {
-    return std::exchange(message_, {});
-}
-
-std::vector<validation_issue> model_parse_error::take_issues() && noexcept {
-    auto issues = std::move(issues_);
-    issues_.clear();
-    return issues;
-}
-
-namespace {
-
-[[nodiscard]] bool content_type_parameters_allow_utf8(std::string_view content_type) noexcept {
-    const auto first_semi = content_type.find(';');
-    if (first_semi == std::string_view::npos) {
-        return true;
-    }
-    auto rest = content_type.substr(first_semi + 1);
-    while (!rest.empty()) {
-        std::size_t idx = 0;
-        bool in_quotes = false;
-        while (idx < rest.size()) {
-            const char ch = rest[idx];
-            if (in_quotes) {
-                if (ch == '\\' && idx + 1 < rest.size()) {
-                    idx += 2;
-                    continue;
-                }
-                if (ch == '"') {
-                    in_quotes = false;
-                }
-            } else if (ch == '"') {
-                in_quotes = true;
-            } else if (ch == ';') {
-                break;
-            }
-            ++idx;
-        }
-        const auto param = http_trim_ows(rest.substr(0, idx));
-        rest = idx < rest.size() ? rest.substr(idx + 1) : std::string_view{};
-        if (param.empty()) {
-            continue;
-        }
-        const auto eq = param.find('=');
-        if (eq == std::string_view::npos) {
-            return false;
-        }
-        const auto name = param.substr(0, eq);
-        auto value = param.substr(eq + 1);
-        if (!http_ascii_equals_ignore_case(name, "charset")) {
-            continue;
-        }
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-            value = value.substr(1, value.size() - 2);
-            constexpr std::string_view expected = "utf-8";
-            std::size_t matched = 0;
-            for (std::size_t pos = 0; pos < value.size(); ++pos) {
-                char ch = value[pos];
-                if (ch == '\\') {
-                    if (pos + 1 >= value.size()) {
-                        return false;
-                    }
-                    ch = value[++pos];
-                }
-                if (matched == expected.size() || http_ascii_to_lower(static_cast<unsigned char>(ch)) != static_cast<unsigned char>(expected[matched])) {
-                    return false;
-                }
-                ++matched;
-            }
-            if (matched != expected.size()) {
-                return false;
-            }
-        } else if (!http_ascii_equals_ignore_case(value, "utf-8")) {
-            return false;
-        }
-    }
-    return true;
-}
-
-}  // namespace
-
-bool is_json_media_type(std::string_view content_type) noexcept {
-    if (!is_valid_http_content_type_field_value(content_type) || !content_type_parameters_allow_utf8(content_type)) {
-        return false;
-    }
-    const auto media = http_media_type_only(content_type);
-    if (http_ascii_equals_ignore_case(media, "application/json")) {
-        return true;
-    }
-    constexpr std::string_view prefix = "application/";
-    constexpr std::string_view suffix = "+json";
-    return media.size() > prefix.size() + suffix.size() && http_ascii_equals_ignore_case(media.substr(0, prefix.size()), prefix) && http_ascii_equals_ignore_case(media.substr(media.size() - suffix.size()), suffix);
-}
-
-bool is_form_urlencoded_media_type(std::string_view content_type) noexcept {
-    if (!is_valid_http_content_type_field_value(content_type) || !content_type_parameters_allow_utf8(content_type)) {
-        return false;
-    }
-    return http_ascii_equals_ignore_case(http_media_type_only(content_type), "application/x-www-form-urlencoded");
-}
-
 namespace detail {
-
-request_bind_error make_request_bind_error(model_parse_error&& error, http_status_code validation_status, std::string_view invalid_format_message) {
-    if (error.code() == model_parse_error::code_type::validation_failed || !error.issues().empty()) {
-        return request_bind_error(validation_status, request_bind_error_code::validation_failed, "validation_failed", "request validation failed", {}, std::move(error).take_issues());
-    }
-    return request_bind_error(http_status::bad_request, request_bind_error_code::invalid_format, "invalid_request", invalid_format_message.empty() ? std::move(error).take_message() : std::string(invalid_format_message));
-}
-
-void validate_request_model_parse_options(const request_model_parse_options& options) {
-    validate_model_parse_options(options.parse_);
-    if (!options.validation_error_status_.is_error()) {
-        throw std::invalid_argument("request model validation error status must be a 4xx or 5xx HTTP status code");
-    }
-}
-
-}  // namespace detail
-
-namespace detail::model {
-
-namespace {
-
-[[nodiscard]] bool match_pattern_atoms_from(std::span<const pattern_atom> atoms, std::string_view value, std::size_t atom_index, std::size_t value_index, std::size_t& budget) noexcept {
-    if (budget == 0) {
-        return false;
-    }
-    --budget;
-    if (atom_index == atoms.size()) {
-        return value_index == value.size();
-    }
-
-    const auto& atom = atoms[atom_index];
-    const std::size_t min_count = atom.quantifier_ == pattern_quantifier::one || atom.quantifier_ == pattern_quantifier::one_or_more ? 1 : 0;
-    const std::size_t scan_limit = atom.quantifier_ == pattern_quantifier::one || atom.quantifier_ == pattern_quantifier::zero_or_one ? std::size_t{1} : value.size();
-    std::size_t max_count = 0;
-    while (max_count < scan_limit && value_index + max_count < value.size()) {
-        if (budget == 0) {
-            return false;
-        }
-        --budget;
-        if (!atom.bytes_.contains(value[value_index + max_count])) {
-            break;
-        }
-        ++max_count;
-    }
-
-    if (max_count < min_count) {
-        return false;
-    }
-
-    for (std::size_t count = max_count + 1; count-- > min_count;) {
-        if (match_pattern_atoms_from(atoms, value, atom_index + 1, value_index + count, budget)) {
-            return true;
-        }
-        if (count == 0) {
-            break;
-        }
-    }
-    return false;
-}
-
-}  // namespace
-
-bool match_pattern_atoms(std::span<const pattern_atom> atoms, std::string_view value) noexcept {
-    std::size_t budget = max_pattern_match_steps;
-    return match_pattern_atoms_from(atoms, value, 0, 0, budget);
-}
-
-std::string_view model_path::render_to(std::span<char> buffer) const noexcept {
-    std::size_t length = 0;
-    append_to_buffer(buffer, length);
-    return std::string_view(buffer.data(), length);
-}
-
-void model_path::render(std::string& output) const {
-    output.resize(size_hint());
-    output.resize(render_to(output).size());
-}
-
-validation_issue model_path::make_issue(std::string_view code, std::string_view message) const {
-    if (const auto field = single_field()) {
-        return validation_issue({.field_ = *field, .code_ = code, .message_ = message});
-    }
-    // validation_issue stores only a UTF-8 prefix, so do not materialize bytes
-    // beyond its limit. The constructor discards a partial final code point.
-    std::array<char, max_validation_text_bytes> buffer;
-    return validation_issue({.field_ = render_to(buffer), .code_ = code, .message_ = message});
-}
-
-void model_path::append_to_buffer(std::span<char> buffer, std::size_t& length) const noexcept {
-    if (parent_ == nullptr) {
-        return;
-    }
-    parent_->append_to_buffer(buffer, length);
-    if (length == buffer.size()) {
-        return;
-    }
-    const auto append = [&](std::string_view text) noexcept {
-        const auto count = (std::min)(text.size(), buffer.size() - length);
-        if (count != 0) {
-            std::memcpy(buffer.data() + length, text.data(), count);
-            length += count;
-        }
-    };
-    if (indexed_) {
-        append("[");
-        std::array<char, max_decimal_size> digits;
-        append(format_decimal(digits, index_));
-        append("]");
-    } else if (!field_.empty()) {
-        if (length != 0) {
-            append(".");
-        }
-        append(field_);
-    }
-}
-
-}  // namespace detail::model
-
-bool is_email_like(std::string_view value) noexcept {
-    const auto at = value.find('@');
-    if (at == std::string_view::npos || at == 0 || at + 1 >= value.size() || value.find('@', at + 1) != std::string_view::npos) {
-        return false;
-    }
-    const auto domain = value.substr(at + 1);
-    if (domain.front() == '.' || domain.back() == '.' || domain.find('.') == std::string_view::npos || domain.find("..") != std::string_view::npos) {
-        return false;
-    }
-    for (const char c : value) {
-        const auto byte = static_cast<unsigned char>(c);
-        if (byte <= 0x20 || byte == 0x7F) {
-            return false;
-        }
-    }
-    return true;
-}
-
-namespace detail {
-
-void throw_model_move_source_owns_destination() {
-    throw std::invalid_argument("model move source owns its destination");
-}
-
-std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
-    if (decoded == "true" || decoded == "1") {
-        return true;
-    }
-    if (decoded == "false" || decoded == "0") {
-        return false;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::string_view> form_parse_budget::decode(std::string_view input, form_decode_buffer& buffer) {
-    constexpr auto mode = url_decode_mode::form;
-    const auto first = form_literal_prefix(input, mode);
-    if (first == input.size()) {
-        return input;
-    }
-
-    auto prefix = input.substr(0, first);
-    input.remove_prefix(first);
-    auto& bytes = buffer.bytes_;
-    if (first < bytes.size()) {
-        // Form mode never rejects a malformed escape. Size scratch by the
-        // decoded bytes even when the wire representation is much larger.
-        const auto size = *decode_url_chunk(input, std::span(bytes).subspan(first), mode);
-        prefix.copy(bytes.data(), first);
-        prefix = std::string_view(bytes.data(), first + size);
-        if (input.empty()) {
-            if (!can_afford_bytes(prefix.size())) {
-                return std::nullopt;
-            }
-            return prefix;
-        }
-    }
-
-    // Count markers for sizing only. Malformed escapes stay literal, so
-    // enforce the actual quota on each append as well.
-    const auto percents = static_cast<std::size_t>(std::ranges::count(input, '%'));
-    const auto minimum = prefix.size() + input.size() - 2 * (std::min)(percents, input.size() / 3);
-    if (!can_afford_bytes(minimum)) {
-        return std::nullopt;
-    }
-    auto& text = buffer.overflow_;
-    text.clear();
-    text.reserve(minimum);
-    text.append(prefix);
-    while (!input.empty()) {
-        const auto size = *decode_url_chunk(input, bytes, mode);
-        if (size > bytes_ - text.size()) {
-            exhausted_ = true;
-            return std::nullopt;
-        }
-        text.append(bytes.data(), size);
-    }
-    return text;
-}
 
 json_parse_budget::json_parse_budget(model_parse_options options, std::vector<validation_issue>* issues) :
     json_parse_budget(remaining_budget_tag{}, (validate_model_parse_options(options), options), issues) {}
@@ -1541,68 +1228,27 @@ std::optional<decimal> parse_json_fixed_decimal(std::string_view number, bool no
     return decimal_parse_access::from_parts(hi, lo, scale, negative);
 }
 
-namespace {
-
-[[nodiscard]] std::span<char> extend_json_string(std::string& output, std::size_t count) {
-    const auto start = output.size();
-    if (count > output.max_size() - start) {
-        throw std::length_error("Model binary value exceeds JSON output capacity");
-    }
-    output.resize(start + count);
-    return {output.data() + start, count};
-}
-
-template <typename prepare_type>
-void append_binary_token(byte_view value, bytes_encoding encoding, const prepare_type& prepare) {
-    constexpr auto max_payload_size = (std::numeric_limits<std::size_t>::max)() - 2;
-    const auto prepare_payload = [&prepare](std::size_t size) {
-        if (size > max_payload_size) {
-            throw std::length_error("Model binary value exceeds JSON output capacity");
-        }
-        auto token = prepare(size + 2);
-        token.front() = '"';
-        token.back() = '"';
-        return token.subspan(1, size);
-    };
-    switch (encoding) {
-        case bytes_encoding::base64:
-        case bytes_encoding::base64url: {
-            const bool url_safe = encoding == bytes_encoding::base64url;
-            const auto padding = url_safe ? base64_padding::forbidden : base64_padding::required;
-            const auto charset = url_safe ? base64_charset::url_safe : base64_charset::standard;
-            (void)base64_encode(prepare_payload(base64_encoded_size(value.size(), padding)), value, charset, padding);
-            return;
-        }
-        case bytes_encoding::hex:
-            if (value.size() > max_payload_size / 2) {
-                throw std::length_error("Model binary value exceeds JSON output capacity");
-            }
-            (void)encode_lower_hex(prepare_payload(value.size() * 2), value);
-            return;
-    }
-    throw std::invalid_argument("invalid Model binary encoding");
-}
-
-}  // namespace
-
-void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
-    append_binary_token(value, encoding, [&output](std::size_t count) {
-        return extend_json_string(output, count);
-    });
-}
-
 void json_wire_sink::append_binary(byte_view value, bytes_encoding encoding) {
-    append_binary_token(value, encoding, [this](std::size_t count) -> std::span<char> {
-        if (!overflow_) {
-            if (count <= inline_capacity - inline_size_) {
-                char* const start = inline_.data() + inline_size_;
-                inline_size_ += count;
-                return {start, count};
-            }
+    const auto count = model_binary_token_size(value.size(), encoding);
+    std::span<char> token;
+    if (!overflow_) {
+        if (count <= inline_capacity - inline_size_) {
+            char* const start = inline_.data() + inline_size_;
+            inline_size_ += count;
+            token = {start, count};
+        } else {
             spill(count);
         }
-        return extend_json_string(*overflow_, count);
-    });
+    }
+    if (token.empty()) {
+        const auto start = overflow_->size();
+        if (count > overflow_->max_size() - start) {
+            throw std::length_error("Model binary value exceeds JSON output capacity");
+        }
+        overflow_->resize(start + count);
+        token = {overflow_->data() + start, count};
+    }
+    write_model_binary_token(token, value, encoding);
 }
 
 std::string json_wire_sink::finish() && {
@@ -1640,12 +1286,6 @@ void json_wire_sink::append_slow(const char* data, std::size_t count) {
     overflow_->append(data, count);
 }
 
-model_parse_error make_model_validation_error(bool structure_valid, std::vector<validation_issue>&& issues) {
-    const auto code = structure_valid ? model_parse_error::code_type::validation_failed : model_parse_error::code_type::invalid_format;
-    const std::string_view message = code == model_parse_error::code_type::validation_failed ? "model validation failed" : "invalid model structure";
-    return model_parse_error(code, message, std::move(issues));
-}
-
 }  // namespace detail
 
 tl::expected<json_value, model_parse_error> json_value::parse(borrowed_text body, model_parse_options options) {
@@ -1678,46 +1318,6 @@ std::string to_json(const json_value& value) {
 
 std::string to_json(const json_object& value) {
     return std::string(value.view());
-}
-
-validator& validator::operator=(const validator& other) {
-    if (this != &other) {
-        auto copied = other.issues_;
-        issues_.swap(copied);
-    }
-    return *this;
-}
-
-validator::validator(validator&& other) noexcept :
-    issues_(std::move(other.issues_)) {
-    other.issues_.clear();
-}
-
-validator& validator::operator=(validator&& other) noexcept {
-    if (this != &other) {
-        issues_ = std::move(other.issues_);
-        other.issues_.clear();
-    }
-    return *this;
-}
-
-validator& validator::add(std::string_view field, std::string_view code, std::string_view message) & {
-    issues_.push_back(validation_issue({.field_ = field, .code_ = code, .message_ = message}));
-    return *this;
-}
-
-validator::issue_list_type validator::take_issues() && noexcept {
-    auto issues = std::move(issues_);
-    issues_.clear();
-    return issues;
-}
-
-void validator::prepend_issues(std::vector<validation_issue>&& earlier) {
-    if (earlier.empty()) {
-        return;
-    }
-    earlier.insert(earlier.end(), std::make_move_iterator(issues_.begin()), std::make_move_iterator(issues_.end()));
-    issues_ = std::move(earlier);
 }
 
 }  // namespace ruvia

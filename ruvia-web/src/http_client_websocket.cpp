@@ -26,6 +26,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/checked_integer.h"
 #include "ruvia/crypto.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client.h"

@@ -302,7 +302,7 @@ void detail::db_registry::attach_cache(std::size_t index, const worker_ref& work
         throw std::invalid_argument("database query cache Redis capability must belong to the same worker");
     }
     auto prefix = db_cache_prefix(policy.key_prefix_, alias, config);
-    entries_[index].cache_ = std::make_unique<db_query_cache_state>(worker_value, redis, policy, std::move(prefix));
+    entries_[index].cache_ = make_redis_query_cache_state(worker_value, redis, policy, std::move(prefix));
 }
 #endif
 
@@ -347,7 +347,7 @@ task<void> detail::db_registry::connect(operation_options options) {
             auto& pending = *entry.pending_cache_;
             pending.runtime_.general().retain_dns_during_shutdown();
             const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
-            entry.cache_ = std::make_unique<db_query_cache_state>(pending.runtime_.worker(),
+            entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(),
                 executor, pending.policy_, std::move(pending.prefix_));
             entry.pending_cache_.reset();
         }

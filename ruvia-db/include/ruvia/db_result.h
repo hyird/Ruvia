@@ -73,7 +73,7 @@ struct db_write_set final {
     [[nodiscard]] bool empty() const noexcept {
         return tables_.empty() && !wildcard_;
     }
-    void collect(std::string_view sql);
+    void collect(std::string_view sql, db_driver dialect = db_driver::unspecified);
     void merge_from(db_write_set&& other);
 };
 

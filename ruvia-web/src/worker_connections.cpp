@@ -71,7 +71,6 @@
 #include "worker_capabilities.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_endpoint.h"
-#include "http3_session.h"
 #endif
 #if defined(_WIN32)
 #include "windows_acceptor.h"

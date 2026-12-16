@@ -13,7 +13,7 @@
 
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
+#include "db_test_harness.h"
 #include "ruvia/db_executor.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
 #include "ruvia/db_pg.h"

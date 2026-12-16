@@ -11,13 +11,20 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         src/db_pool.cpp
         src/db_query.cpp
         src/db_query_cache.cpp
+        src/db_query_cache_codec.cpp
         src/db_query_compiler.cpp
         src/db_repository.cpp
         src/db_result.cpp
         src/db_schema.cpp
         src/db_slot_socket.cpp
+        src/db_sql_tag_scanner.cpp
         src/db_transaction.cpp
         src/worker_capabilities_db.cpp
+    )
+endif()
+if((RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL) AND RUVIA_ENABLE_REDIS)
+    list(APPEND ruvia_db_sources
+        src/redis_query_cache_store.cpp
     )
 endif()
 if(RUVIA_ENABLE_MARIADB)
@@ -49,6 +56,36 @@ add_library(ruvia-db STATIC ${ruvia_db_sources})
 
 ruvia_configure_library(ruvia-db db)
 target_include_directories(ruvia-db PRIVATE "${PROJECT_SOURCE_DIR}/internal")
+
+# Keep pure non-I/O data/codec/SQL translation units isolated from the
+# Asio precompiled header so they stay self-contained and build cleanly
+# without pulling in network headers.
+set(_ruvia_db_no_pch_sources
+    src/entity_storage.cpp
+)
+if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
+    list(APPEND _ruvia_db_no_pch_sources
+        src/db_query.cpp
+        src/db_query_cache_codec.cpp
+        src/db_query_compiler.cpp
+        src/db_repository.cpp
+        src/db_result.cpp
+        src/db_schema.cpp
+        src/db_sql_tag_scanner.cpp
+    )
+endif()
+if(RUVIA_ENABLE_POSTGRESQL)
+    list(APPEND _ruvia_db_no_pch_sources
+        src/db_schema_pg.cpp
+    )
+endif()
+if(RUVIA_ENABLE_REDIS)
+    list(APPEND _ruvia_db_no_pch_sources
+        src/redis_codec.cpp
+        src/redis_orm.cpp
+    )
+endif()
+set_source_files_properties(${_ruvia_db_no_pch_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 target_link_libraries(ruvia-db
     PUBLIC

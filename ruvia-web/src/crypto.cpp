@@ -22,6 +22,7 @@
 #include <openssl/rand.h>
 
 #include "inline_storage.h"
+#include "openssl_raii.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
@@ -259,55 +260,9 @@ std::string_view generate_secure_token(std::span<char, secure_token_size> buffer
 
 namespace {
 
-struct bio_deleter final {
-    void operator()(BIO* bio) const noexcept {
-        BIO_free(bio);
-    }
-};
-
-struct pkey_deleter final {
-    void operator()(EVP_PKEY* key) const noexcept {
-        EVP_PKEY_free(key);
-    }
-};
-
-struct md_ctx_deleter final {
-    void operator()(EVP_MD_CTX* ctx) const noexcept {
-        EVP_MD_CTX_free(ctx);
-    }
-};
-
-struct decoder_ctx_deleter final {
-    void operator()(OSSL_DECODER_CTX* ctx) const noexcept {
-        OSSL_DECODER_CTX_free(ctx);
-    }
-};
-
-struct ecdsa_sig_deleter final {
-    void operator()(ECDSA_SIG* sig) const noexcept {
-        ECDSA_SIG_free(sig);
-    }
-};
-
-struct bn_deleter final {
-    void operator()(BIGNUM* bn) const noexcept {
-        BN_free(bn);
-    }
-};
-
-struct openssl_free_deleter final {
-    void operator()(unsigned char* ptr) const noexcept {
-        OPENSSL_free(ptr);
-    }
-};
-
-using bio_ptr = std::unique_ptr<BIO, bio_deleter>;
-using pkey_ptr = std::unique_ptr<EVP_PKEY, pkey_deleter>;
-using md_ctx_ptr = std::unique_ptr<EVP_MD_CTX, md_ctx_deleter>;
-using decoder_ctx_ptr = std::unique_ptr<OSSL_DECODER_CTX, decoder_ctx_deleter>;
-using ecdsa_sig_ptr = std::unique_ptr<ECDSA_SIG, ecdsa_sig_deleter>;
-using bn_ptr = std::unique_ptr<BIGNUM, bn_deleter>;
-using openssl_bytes_ptr = std::unique_ptr<unsigned char, openssl_free_deleter>;
+using decoder_ctx_ptr = detail::openssl_ptr<OSSL_DECODER_CTX, &OSSL_DECODER_CTX_free>;
+using ecdsa_sig_ptr = detail::openssl_ptr<ECDSA_SIG, &ECDSA_SIG_free>;
+using bn_ptr = detail::openssl_ptr<BIGNUM, &BN_free>;
 
 int reject_pem_passphrase(char*, int, int, void*) noexcept {
     return -1;
@@ -339,16 +294,16 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     return false;
 }
 
-[[nodiscard]] tl::expected<pkey_ptr, asymmetric_crypto_error> load_private_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
-    if (pem.empty() || pem.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+[[nodiscard]] tl::expected<detail::openssl_pkey_ptr, asymmetric_crypto_error> load_private_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
+    if (pem.empty() || !std::in_range<int>(pem.size())) {
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
     }
-    const bio_ptr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    const auto bio = detail::try_open_readonly_bio(pem);
     if (!bio) {
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
     }
-    pkey_ptr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, &reject_pem_passphrase, nullptr));
+    detail::openssl_pkey_ptr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, &reject_pem_passphrase, nullptr));
     if (!key) {
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
@@ -359,11 +314,11 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     return key;
 }
 
-[[nodiscard]] tl::expected<pkey_ptr, asymmetric_crypto_error> load_public_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
-    if (pem.empty() || pem.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+[[nodiscard]] tl::expected<detail::openssl_pkey_ptr, asymmetric_crypto_error> load_public_key_pem(asymmetric_signature_algorithm algorithm, std::string_view pem) noexcept {
+    if (pem.empty() || !std::in_range<int>(pem.size())) {
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
     }
-    const bio_ptr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    const auto bio = detail::try_open_readonly_bio(pem);
     if (!bio) {
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
@@ -375,14 +330,12 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
     }
     static_cast<void>(OSSL_DECODER_CTX_set_pem_password_cb(dctx.get(), &reject_pem_passphrase, nullptr));
-    if (OSSL_DECODER_from_bio(dctx.get(), bio.get()) != 1 || raw_key == nullptr) {
+    const int decoded = OSSL_DECODER_from_bio(dctx.get(), bio.get());
+    detail::openssl_pkey_ptr key(raw_key);
+    if (decoded != 1 || !key) {
         ERR_clear_error();
-        if (raw_key != nullptr) {
-            EVP_PKEY_free(raw_key);
-        }
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
     }
-    pkey_ptr key(raw_key);
     if (!matches_asymmetric_key_type(key.get(), algorithm)) {
         return tl::unexpected(asymmetric_crypto_error::invalid_key);
     }
@@ -414,7 +367,7 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     return out;
 }
 
-[[nodiscard]] tl::expected<std::pair<openssl_bytes_ptr, int>, asymmetric_crypto_error> encode_ecdsa_der(byte_view p1363) noexcept {
+[[nodiscard]] tl::expected<std::pair<detail::openssl_bytes_ptr, int>, asymmetric_crypto_error> encode_ecdsa_der(byte_view p1363) noexcept {
     if (p1363.size() != 64) {
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
@@ -434,12 +387,12 @@ int reject_pem_passphrase(char*, int, int, void*) noexcept {
     (void)s.release();
     unsigned char* der = nullptr;
     const int der_len = i2d_ECDSA_SIG(sig.get(), &der);
-    if (der_len <= 0 || der == nullptr) {
+    detail::openssl_bytes_ptr owned_der(der);
+    if (der_len <= 0 || !owned_der) {
         ERR_clear_error();
-        OPENSSL_free(der);
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
-    return std::pair<openssl_bytes_ptr, int>{openssl_bytes_ptr(der), der_len};
+    return std::pair<detail::openssl_bytes_ptr, int>{std::move(owned_der), der_len};
 }
 
 }  // namespace
@@ -449,7 +402,7 @@ tl::expected<std::string, asymmetric_crypto_error> sign_asymmetric(asymmetric_si
     if (!key) {
         return tl::unexpected(key.error());
     }
-    const md_ctx_ptr ctx(EVP_MD_CTX_new());
+    const detail::openssl_md_ctx_ptr ctx(EVP_MD_CTX_new());
     if (!ctx) {
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);
@@ -488,7 +441,7 @@ tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signatu
     if (!key) {
         return tl::unexpected(key.error());
     }
-    openssl_bytes_ptr der_storage;
+    detail::openssl_bytes_ptr der_storage;
     const unsigned char* sig_ptr = reinterpret_cast<const unsigned char*>(signature.data());
     std::size_t sig_len = signature.size();
     if (algorithm == asymmetric_signature_algorithm::es256) {
@@ -503,7 +456,7 @@ tl::expected<void, asymmetric_crypto_error> verify_asymmetric(asymmetric_signatu
         return tl::unexpected(asymmetric_crypto_error::invalid_signature);
     }
 
-    const md_ctx_ptr ctx(EVP_MD_CTX_new());
+    const detail::openssl_md_ctx_ptr ctx(EVP_MD_CTX_new());
     if (!ctx) {
         ERR_clear_error();
         return tl::unexpected(asymmetric_crypto_error::crypto_failure);

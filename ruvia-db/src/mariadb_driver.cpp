@@ -31,6 +31,7 @@
 #include "db_pipeline.h"
 #include "db_pool.h"
 #include "db_slot_socket.h"
+#include "db_sql_lexer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
@@ -1782,11 +1783,11 @@ bool mariadb_connection_failure(unsigned int native_code) noexcept {
 // ERR packets carry no transaction status. Ordinary DML doesn't implicitly
 // commit, but DDL/control SQL and routines can commit before returning an ERR.
 bool possible_maria_commit_on_error(std::string_view sql) noexcept {
-    const auto keyword = leading_sql_keyword(sql);
+    const auto keyword = leading_sql_keyword(sql, db_driver::mariadb);
     return sql.find("/*!") != sql.npos || sql.find("/*M!") != sql.npos ||
-        !(ascii_iequals_token(keyword, "SELECT") || ascii_iequals_token(keyword, "INSERT") ||
-            ascii_iequals_token(keyword, "UPDATE") || ascii_iequals_token(keyword, "DELETE") ||
-            ascii_iequals_token(keyword, "REPLACE") || ascii_iequals_token(keyword, "WITH"));
+        !(sql_ascii_iequals(keyword, "SELECT") || sql_ascii_iequals(keyword, "INSERT") ||
+            sql_ascii_iequals(keyword, "UPDATE") || sql_ascii_iequals(keyword, "DELETE") ||
+            sql_ascii_iequals(keyword, "REPLACE") || sql_ascii_iequals(keyword, "WITH"));
 }
 
 void reject_mariadb_statement(db_statement_commit* commit, unsigned int native_code, bool may_have_committed) noexcept {

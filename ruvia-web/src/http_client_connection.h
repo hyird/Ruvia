@@ -10,8 +10,9 @@
 #include <vector>
 
 #include "http2_client_session.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
 #include "http_client_request_storage.h"
-#include "http_client_response_state.h"
 #include "indexed_stream_table.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
@@ -34,17 +35,25 @@
 
 namespace ruvia::detail {
 
+class http_client_connection;
+class http_client_output_queue;
+class http_client_pool;
+class http_client_response_state;
+struct http_client_websocket_handshake;
+
 #ifdef RUVIA_ENABLE_HTTP2
 // One registered HTTP/2 request or push stream; a stack or driver record
 // that unregisters before its response state can be released.
 struct http2_client_stream final {
-    http2_client_stream(const worker_ref& worker_value, http_client_response_state& state_value, client_exchange_deadline_tracker deadlines) :
+    http2_client_stream(http_client_connection& connection_value, const worker_ref& worker_value, http_client_response_state& state_value, client_exchange_deadline_tracker deadlines) :
+        connection_(connection_value),
         signal_(worker_value),
         state_(&state_value),
         deadlines_(deadlines) {}
-    http2_client_stream(worker_ref&&, http_client_response_state&, client_exchange_deadline_tracker) = delete;
-    http2_client_stream(const worker_ref&&, http_client_response_state&, client_exchange_deadline_tracker) = delete;
+    http2_client_stream(http_client_connection&, worker_ref&&, http_client_response_state&, client_exchange_deadline_tracker) = delete;
+    http2_client_stream(http_client_connection&, const worker_ref&&, http_client_response_state&, client_exchange_deadline_tracker) = delete;
 
+    http_client_connection& connection_;
     worker_signal signal_;
     http_client_response_state* state_;
     http_client_websocket_handshake* websocket_{};
@@ -208,7 +217,7 @@ private:
     void finish_http2_message(http_stream_id stream_id, http_stream_message_end_event& end);
     [[nodiscard]] task<bool> send_http2_request_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, const http_client_output_queue* upload = nullptr);
     [[nodiscard]] task<bool> finish_http2_upload(http2_client_stream& stream, const http_client_output_queue& output);
-    [[nodiscard]] task<void> stream_http2_upload(http2_client_stream& stream, http_client_output_queue& output);
+    [[nodiscard]] task<void> stream_http2_upload(http2_client_stream& stream);
     [[nodiscard]] task<void> wait_for_http2_session_stop(const operation_deadline& timeout, stop_token stop_token_value, http_client_response_state& response);
 #endif
 

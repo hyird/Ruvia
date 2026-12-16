@@ -25,6 +25,7 @@
 #include "connection_lifecycle.h"
 #include "connection_scanner.h"
 #include "inbound_buffer_ops.h"
+#include "openssl_raii.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
@@ -49,8 +50,8 @@ constexpr const char* tunnel_lane_in_progress = "HTTP tunnel operation already i
 }  // namespace
 
 BIO_METHOD* tls_tunnel_output::bio_method() {
-    static const std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> method = [] {
-        std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> value(BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "Ruvia TLS tunnel output"), &BIO_meth_free);
+    static const openssl_ptr<BIO_METHOD, &BIO_meth_free> method = [] {
+        openssl_ptr<BIO_METHOD, &BIO_meth_free> value(BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "Ruvia TLS tunnel output"));
         if (!value || BIO_meth_set_create(value.get(), &create_bio) != 1 || BIO_meth_set_destroy(value.get(), &destroy_bio) != 1 || BIO_meth_set_write_ex(value.get(), &write_bio) != 1 || BIO_meth_set_ctrl(value.get(), &control_bio) != 1) {
             throw std::bad_alloc();
         }
@@ -76,7 +77,7 @@ tls_tunnel_output::tls_tunnel_output(SSL& ssl, asio::ip::tcp::socket& socket, co
     // Application writes are flushed in 4 KiB pieces. Space also covers TLS
     // control output generated from one buffered input record while a write waits.
     bytes_.resize(64 * 1024);
-    auto bio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(bio_method()), &BIO_free);
+    openssl_bio_ptr bio(BIO_new(bio_method()));
     if (!bio) {
         throw std::bad_alloc();
     }

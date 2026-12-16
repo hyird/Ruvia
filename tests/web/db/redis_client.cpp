@@ -38,9 +38,9 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
 #include "http_server_fixture.h"
 #include "redis_peer.h"
+#include "redis_test_harness.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"

@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "redis_codec.h"
-#include "redis_pool.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
 

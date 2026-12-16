@@ -20,6 +20,8 @@
 #include "connection_lifecycle.h"
 #include "http1_client_output.h"
 #include "http_client_connection.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"

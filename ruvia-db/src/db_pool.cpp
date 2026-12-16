@@ -20,6 +20,7 @@
 
 #include "config_validation.h"
 #include "db_query_cache.h"
+#include "db_sql_lexer.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
@@ -34,8 +35,9 @@ namespace ruvia::detail {
 namespace {
 
 void observe_batch_ddl(auto& pool, const db_pipeline_batch& batch) noexcept {
-    if (std::ranges::any_of(batch.affected(), [](const auto& cmd) {
-        return is_ddl_sql(cmd.statement_.sql_);
+    const auto driver = pool.config().driver_;
+    if (std::ranges::any_of(batch.affected(), [driver](const auto& cmd) {
+        return is_ddl_sql(cmd.statement_.sql_, driver);
     })) {
         pool.increment_ddl_epoch();
     }
@@ -141,25 +143,25 @@ bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept 
 
 namespace {
 
-void collect_batch_writes(db_write_set& writes, std::span<db_pipeline_command> commands) {
+void collect_batch_writes(db_write_set& writes, std::span<db_pipeline_command> commands, db_driver driver) {
     for (auto& cmd : commands) {
-        cmd.statement_.collect_writes(writes);
+        cmd.statement_.collect_writes(writes, driver);
     }
 }
 
 }  // namespace
 
-void db_pipeline_batch::collect_write_tags(db_write_set& writes) const {
+void db_pipeline_batch::collect_write_tags(db_write_set& writes, db_driver driver) const {
     if (postgresql_) {
         for (const auto& range : postgresql_->committed_) {
-            collect_batch_writes(writes, commands_.subspan(range.begin_, range.end_ - range.begin_));
+            collect_batch_writes(writes, commands_.subspan(range.begin_, range.end_ - range.begin_), driver);
         }
         if (postgresql_->pending_commit_ != db_statement_commit::none) {
-            collect_batch_writes(writes, commands_.subspan(postgresql_->pending_begin_, postgresql_->pending_commit_end_ - postgresql_->pending_begin_));
+            collect_batch_writes(writes, commands_.subspan(postgresql_->pending_begin_, postgresql_->pending_commit_end_ - postgresql_->pending_begin_), driver);
         }
         return;
     }
-    collect_batch_writes(writes, affected());
+    collect_batch_writes(writes, affected(), driver);
 }
 
 void db_transaction_statement::discard_pending() noexcept {
@@ -197,10 +199,10 @@ void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_d
             discard_pending();
         }
         for (const auto& range : pg->committed_) {
-            collect_batch_writes(committed_, batch.commands_.subspan(range.begin_, range.end_ - range.begin_));
+            collect_batch_writes(committed_, batch.commands_.subspan(range.begin_, range.end_ - range.begin_), driver);
         }
         const auto collect_pending_range = [&](std::size_t begin, std::size_t end) {
-            collect_batch_writes(*pending_, batch.commands_.subspan(begin, end - begin));
+            collect_batch_writes(*pending_, batch.commands_.subspan(begin, end - begin), driver);
         };
         collect_pending_range(pg->pending_begin_, pg->pending_commit_end_);
         if (pg->pending_commit_ != db_statement_commit::none) {
@@ -210,14 +212,14 @@ void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_d
         return;
     }
     const auto affected = batch.affected();
-    collect_batch_writes(*pending_, affected.first(batch.committed_prefix_));
+    collect_batch_writes(*pending_, affected.first(batch.committed_prefix_), driver);
     if (batch.committed_prefix_ != 0) {
         record_boundary(true);
     }
     bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
     const auto remaining = affected.subspan(batch.committed_prefix_);
     for (auto& cmd : remaining) {
-        cmd.statement_.collect_writes(*pending_);
+        cmd.statement_.collect_writes(*pending_, driver);
 #ifdef RUVIA_ENABLE_MARIADB
         if (driver == db_driver::mariadb) {
             ambiguous |= failed && possible_maria_commit_on_error(cmd.statement_.sql_);
@@ -1117,7 +1119,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
             }
-            statement.collect_writes(*transaction.pending_);
+            statement.collect_writes(*transaction.pending_, driver_type::driver);
             if constexpr (driver_type::driver == db_driver::mariadb) {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
             }
@@ -1147,7 +1149,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
                 transaction.discard_pending();
             }
         }
-        if (is_ddl_sql(sql)) {
+        if (is_ddl_sql(sql, driver_type::driver)) {
             increment_ddl_epoch();
         }
         operation.deliver();

@@ -12,15 +12,20 @@
 #include <asio/ip/udp.hpp>
 #include <asio/ssl/context.hpp>
 
+#include "http_client_idle_lru.h"
 #include "http_client_request_storage.h"
-#include "http_client_response_state.h"
 #include "ruvia/http_priority.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 
 #ifdef RUVIA_ENABLE_HTTP3
 namespace ruvia::detail {
+
+class client_exchange_deadline_tracker;
+class http_client_pool;
+class http_client_response_state;
 
 // The QUIC endpoint and TLS identity of one HTTP/3 connection owner.
 struct http3_client_route final {

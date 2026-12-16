@@ -7,9 +7,9 @@
 #include <asio/buffer.hpp>
 
 #include "http_client_connection.h"
+#include "http_client_deadlines.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
-#include "http_client_response_state.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_io_buffer.h"
@@ -24,6 +24,8 @@ class http1_request_content_writer;
 namespace ruvia::detail {
 
 class client_tcp_tunnel;
+class http_client_output_queue;
+class http_client_response_state;
 
 // One serialized HTTP/1 exchange on a connected http_client_connection: the
 // request head and content, a full-duplex streaming upload, the response head,

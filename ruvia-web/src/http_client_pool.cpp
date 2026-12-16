@@ -34,6 +34,8 @@
 #include "http3_client_connection.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
+#include "http_client_deadlines.h"
+#include "http_client_idle_lru.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
 #include "ruvia/asio_ip_endpoint.h"
@@ -44,9 +46,6 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
-#ifdef RUVIA_ENABLE_HTTP2
-#include "ruvia/http2_push.h"
-#endif
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
@@ -1752,8 +1751,8 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
             release_response_data(state);
             co_return result;
         }
-        if (auto* const tunnel = state.tunnel(); tunnel && tunnel->http3_datagrams_) {
-            if (auto payload = tunnel->http3_datagrams_->take_payload()) {
+        if (auto* const tunnel = state.tunnel()) {
+            if (auto payload = tunnel->take_http3_datagram()) {
                 co_return http_tunnel_input{std::move(*payload), true};
             }
         }
@@ -1867,53 +1866,3 @@ http_client_worker_services make_http_client_worker_services(const http_client_w
     };
 }
 }  // namespace ruvia::detail
-
-#ifdef RUVIA_ENABLE_HTTP2
-namespace ruvia {
-http_client_push::http_client_push(http_client_response response) noexcept :
-    response_(std::move(response)) {}
-http_client_push::http_client_push(http_client_push&& other) noexcept :
-    response_(std::move(other.response_)) {}
-http_client_push& http_client_push::operator=(http_client_push&& other) noexcept {
-    if (this != &other) {
-        release();
-        response_ = std::move(other.response_);
-    }
-    return *this;
-}
-http_client_push::~http_client_push() {
-    release();
-}
-void http_client_push::release() noexcept {
-    if (auto* state_value = response_.state_; state_value != nullptr) {
-        if (!state_value->memory_domain().worker().is_current()) {
-            std::terminate();
-        }
-        if (auto* push_mode = state_value->push()) {
-            push_mode->response_.release(response_);
-        }
-    }
-    response_.release();
-}
-const http2_push_request& http_client_push::request() const& {
-    const auto* state_value = response_.state_;
-    const auto* push_mode = state_value != nullptr ? state_value->push() : nullptr;
-    if (push_mode == nullptr) {
-        throw std::logic_error("push owner has moved");
-    }
-    if (!state_value->memory_domain().worker().is_current()) {
-        throw std::logic_error("push requires its owner worker");
-    }
-    return push_mode->promised_request_;
-}
-task<tl::expected<http_client_response, http_client_failure>> http_client_push::response(operation_options operation) & {
-    auto* state_value = response_.state_;
-    (void)request();
-    auto& push_mode = *state_value->push();
-    if (push_mode.response_.taken() || push_mode.response_.has_pending_receive()) {
-        throw std::logic_error("push response has already been transferred or is active");
-    }
-    return push_mode.response_.receive(http_client_response(state_value), "HTTP push failed before its response head", std::move(operation));
-}
-}  // namespace ruvia
-#endif

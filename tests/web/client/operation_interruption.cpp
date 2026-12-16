@@ -19,6 +19,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
+#include "web/client/client_operations_fixture.h"
 #include "worker_task_fixture.h"
 
 namespace client_operation_interruption_test {

@@ -19,6 +19,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include "openssl_raii.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/http_client_types.h"
@@ -61,7 +62,7 @@ inline std::optional<std::string_view> extract_tls_client_certificate(SSL* ssl, 
     if (subject == nullptr) {
         throw std::runtime_error("TLS client certificate has no subject");
     }
-    const auto bio = std::unique_ptr<BIO, decltype(&BIO_free)>(BIO_new(BIO_s_mem()), &BIO_free);
+    const openssl_bio_ptr bio(BIO_new(BIO_s_mem()));
     if (bio == nullptr) {
         ERR_clear_error();
         throw std::runtime_error("TLS client certificate subject buffer could not be allocated");

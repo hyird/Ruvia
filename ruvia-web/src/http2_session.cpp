@@ -31,7 +31,8 @@
 #include "http_request_admission.h"
 #include "http_validated_trailers_access.h"
 #include "indexed_stream_table.h"
-#include "multiplexed_session.h"
+#include "multiplexed_session_dispatch.h"
+#include "multiplexed_stream_state.h"
 #include "response_coding_policy.h"
 #include "response_file.h"
 #include "route_stream_dispatch.h"
@@ -942,11 +943,13 @@ bool http2_sans_io_session_engine::drain_finished() const noexcept {
 void http2_sans_io_session_engine::request_drain() noexcept {
     // The scanner asks for a drain only when a connection timeout fired; it
     // recorded the close request before invoking this callback.
-    drain_timer_.request_timeout_drain([this]() noexcept {
+    const auto begin = [this]() noexcept {
         begin_drain();
-    }, [this]() noexcept {
+    };
+    const auto finish = [this]() noexcept {
         finish_drain_if_ready();
-    });
+    };
+    drain_timer_.request_timeout_drain(begin, finish);
 }
 
 void http2_sans_io_session_engine::begin_drain() noexcept {
@@ -969,15 +972,22 @@ void http2_sans_io_session_engine::begin_drain() noexcept {
 void http2_sans_io_session_engine::arm_drain_timer() noexcept {
     // RFC 9113 §6.8 asks only for "at least one round-trip time" before the
     // final GOAWAY; nothing requires waiting for the PING ACK.
-    drain_timer_.arm_if_needed(session_.services().worker(), termination_.terminated(), connection_.drain_final(), multiplexed_drain_round_trip_bound, [this]() noexcept {
-        drain_timer_expired();
-    }, [this]() noexcept {
-        terminate(std::make_error_code(std::errc::not_enough_memory));
+    drain_timer_.arm_if_needed(
+        session_.services().worker(),
+        termination_.terminated(),
+        connection_.drain_final(),
+        multiplexed_drain_round_trip_bound,
+        this,
+        +[](void* raw) noexcept {
+        static_cast<http2_sans_io_session_engine*>(raw)->drain_timer_expired();
+    },
+        +[](void* raw) noexcept {
+        static_cast<http2_sans_io_session_engine*>(raw)->terminate(std::make_error_code(std::errc::not_enough_memory));
     });
 }
 
 void http2_sans_io_session_engine::drain_timer_expired() noexcept {
-    drain_timer_.finish_expired_drain(true, termination_.terminated(), [this]() noexcept {
+    const auto finish_protocol = [this]() noexcept {
         try {
             // closed: the connection already failed and its termination path runs.
             (void)connection_.finish_drain();
@@ -991,28 +1001,33 @@ void http2_sans_io_session_engine::drain_timer_expired() noexcept {
             terminate(std::make_error_code(std::errc::io_error));
             return false;
         }
-    }, [this]() noexcept {
+    };
+    const auto wake = [this]() noexcept {
         wake_writer();
-    }, [this]() noexcept {
+    };
+    const auto finish = [this]() noexcept {
         finish_drain_if_ready();
-    });
+    };
+    drain_timer_.finish_expired_drain(true, termination_.terminated(), finish_protocol, wake, finish);
 }
 
 void http2_sans_io_session_engine::finish_drain_if_ready() noexcept {
     // The first GOAWAY of a server drain still admits in-flight streams; only the
     // final one (after the round trip or its time bound) lets the connection close.
     // A write in flight still owns the socket; its completion re-checks.
-    drain_timer_.finish_if_ready(!drain_finished_ && connection_.drain_final() && !output_write_in_flight_, stream_runtimes_.empty() && active_handler_tasks_ == 0 && !connection_.wants_write(), [this]() noexcept {
+    const auto on_clean = [this]() noexcept {
         drain_finished_ = true;
         std::error_code error;
         socket_.cancel(error);
-    }, [this]() noexcept {
+    };
+    const auto on_timeout = [this]() noexcept {
         // A connection timeout's drain reached its bound with the write side
         // idle: cancel the remaining streams and end the session now. The
         // writer still flushes the final GOAWAY before the close alert.
         drain_finished_ = true;
         terminate(std::make_error_code(std::errc::timed_out));
-    });
+    };
+    drain_timer_.finish_if_ready(!drain_finished_ && connection_.drain_final() && !output_write_in_flight_, stream_runtimes_.empty() && active_handler_tasks_ == 0 && !connection_.wants_write(), on_clean, on_timeout);
 }
 
 void http2_sans_io_session_engine::peer_input_ended() noexcept {
@@ -1234,14 +1249,16 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
         }, base_services_.worker());
         http_connection_advertisement_output advertisements(&output_target, [](void* raw, std::span<const std::string_view> origins) -> bool {
             auto& target = *static_cast<response_output_target*>(raw);
-            return finish_multiplexed_advertisement_submit(target.connection_.submit_origin_advertisement(origins), "HTTP/2 ORIGIN advertisement rejected", [&target]() noexcept {
+            const auto notify = [&target]() noexcept {
                 target.writer_.notify();
-            });
+            };
+            return finish_multiplexed_advertisement_submit(target.connection_.submit_origin_advertisement(origins), "HTTP/2 ORIGIN advertisement rejected", notify);
         }, [](void* raw, std::string_view value) -> bool {
             auto& target = *static_cast<response_output_target*>(raw);
-            return finish_multiplexed_advertisement_submit(target.connection_.submit_alternative_service_advertisement(target.stream_id_, {}, value), "HTTP/2 ALTSVC advertisement rejected", [&target]() noexcept {
+            const auto notify = [&target]() noexcept {
                 target.writer_.notify();
-            });
+            };
+            return finish_multiplexed_advertisement_submit(target.connection_.submit_alternative_service_advertisement(target.stream_id_, {}, value), "HTTP/2 ALTSVC advertisement rejected", notify);
         });
         push_target push_target_value{*this, stream_id};
         http_push_output push_output(&push_target_value, [](void* raw, http_request_head_view promised_request) -> bool {
@@ -1471,11 +1488,13 @@ void http2_sans_io_session_engine::on_body_chunk(http_stream_data_event& body_ch
         reset_event_stream(stream_id, http2_error_code::internal_error);
         return;
     }
-    store_multiplexed_request_body_chunk(*stream_runtime, body_chunk, options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
+    const auto cancel_stream = [this, stream_id]() noexcept {
         reset_event_stream(stream_id, http2_error_code::cancel);
-    }, [this]() noexcept {
+    };
+    const auto wake = [this]() noexcept {
         wake_writer();
-    });
+    };
+    store_multiplexed_request_body_chunk(*stream_runtime, body_chunk, options.server_.max_buffered_body_bytes_, cancel_stream, wake);
 }
 
 void http2_sans_io_session_engine::on_tunnel_data(http_stream_data_event& tunnel_data) {
@@ -1495,9 +1514,10 @@ void http2_sans_io_session_engine::on_tunnel_data(http_stream_data_event& tunnel
         wake_writer();
         return;
     }
-    store_multiplexed_tunnel_bytes(*stream_runtime, tunnel_data, options.server_.max_buffered_body_bytes_, [this, stream_id]() noexcept {
+    const auto cancel_stream = [this, stream_id]() noexcept {
         reset_event_stream(stream_id, http2_error_code::cancel);
-    });
+    };
+    store_multiplexed_tunnel_bytes(*stream_runtime, tunnel_data, options.server_.max_buffered_body_bytes_, cancel_stream);
 }
 
 void http2_sans_io_session_engine::on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end) noexcept {

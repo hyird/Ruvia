@@ -31,8 +31,6 @@ class redis_executor;
 
 namespace ruvia::detail {
 
-class redis_query_cache_store;
-
 // Every result shape, so cache-id removal can name each entry of one id.
 inline constexpr std::array db_cache_shapes{db_cache_shape::rows, db_cache_shape::one, db_cache_shape::exists, db_cache_shape::count};
 
@@ -50,7 +48,7 @@ inline constexpr std::array<std::string_view, db_cache_shapes.size()> db_cache_s
 [[nodiscard]] std::string db_cache_generation_key(std::string_view prefix, std::string_view normalized_tag);
 
 // Normalized table tags modified by a DDL or DML statement.
-void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_tags, bool& out_wildcard);
+void extract_sql_write_tags(std::string_view sql, std::vector<std::string>& out_tags, bool& out_wildcard, db_driver dialect = db_driver::unspecified);
 
 // Key functions take the immutable prefix already built for this cache owner.
 void append_db_cache_id_keys(std::vector<std::string>& keys, std::string_view prefix, std::string_view id);
@@ -59,11 +57,17 @@ void append_db_cache_id_keys(std::vector<std::string>& keys, std::string_view pr
 // The deferred database statement behind a cached step.
 class db_cache_query final {
 public:
-    db_cache_query(const db_query_backend& backend, std::string sql, std::vector<db_value> params, std::optional<db_statement_policy> policy = std::nullopt) noexcept :
+    db_cache_query(
+        const db_query_backend& backend,
+        std::string sql,
+        std::vector<db_value> params,
+        std::optional<db_statement_policy> policy = std::nullopt,
+        db_driver driver = db_driver::unspecified) noexcept :
         backend_(backend),
         sql_(std::move(sql)),
         params_(std::move(params)),
-        policy_(policy) {}
+        policy_(policy),
+        driver_(driver) {}
 
     db_cache_query(const db_cache_query&) = delete;
     db_cache_query& operator=(const db_cache_query&) = delete;
@@ -74,6 +78,10 @@ public:
         return sql_;
     }
 
+    [[nodiscard]] db_driver driver() const noexcept {
+        return driver_;
+    }
+
     // The returned task owns the statement and the options it runs under.
     [[nodiscard]] task<db_rows> operator()(operation_options options) &&;
 
@@ -82,16 +90,26 @@ private:
     std::string sql_;
     std::vector<db_value> params_;
     std::optional<db_statement_policy> policy_{std::nullopt};
+    db_driver driver_{db_driver::unspecified};
 };
 
 // One database alias's query-result cache backed by a db_query_cache_store.
 // Worker-local single-flight read-through with table/tag generation checks and CAS write-back.
 class db_query_cache_state final {
 public:
-    db_query_cache_state(const worker_ref& worker_value, std::shared_ptr<db_query_cache_store> store, const db_cache_config_storage& config, std::string prefix, bool tracks_redis_io_metrics = false);
-#ifdef RUVIA_ENABLE_REDIS
-    db_query_cache_state(const worker_ref& worker_value, const redis_executor& redis, const db_cache_config_storage& config, std::string prefix);
-#endif
+    using remove_batch_fn_type = task<void> (*)(
+        db_query_cache_store&,
+        std::span<const std::string>,
+        const operation_options&,
+        const operation_deadline&);
+
+    db_query_cache_state(
+        const worker_ref& worker_value,
+        std::shared_ptr<db_query_cache_store> store,
+        const db_cache_config_storage& config,
+        std::string prefix,
+        bool tracks_redis_io_metrics = false,
+        remove_batch_fn_type remove_batch = nullptr);
     ~db_query_cache_state();
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
@@ -157,12 +175,18 @@ private:
     bool tracks_redis_io_metrics_;
     std::string prefix_;
     std::shared_ptr<db_query_cache_store> store_;
-#ifdef RUVIA_ENABLE_REDIS
-    redis_query_cache_store* builtin_redis_store_{nullptr};
-#endif
+    remove_batch_fn_type remove_batch_{nullptr};
     std::unordered_map<std::string_view, fill_pointer> fills_;
     std::unordered_map<std::string, std::vector<fill*>, transparent_string_hash, std::equal_to<>> fills_by_tag_;
     task_group maintenance_scope_;
 };
+
+#ifdef RUVIA_ENABLE_REDIS
+[[nodiscard]] std::unique_ptr<db_query_cache_state> make_redis_query_cache_state(
+    const worker_ref& worker_value,
+    const redis_executor& redis,
+    const db_cache_config_storage& config,
+    std::string prefix);
+#endif
 
 }  // namespace ruvia::detail

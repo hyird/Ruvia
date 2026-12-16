@@ -20,7 +20,7 @@
 
 #include <gtest/gtest.h>
 
-#include "backend_client_fixture.h"
+#include "db_pipeline_harness.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_schema.h"

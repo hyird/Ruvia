@@ -34,6 +34,7 @@
 #include <openssl/ssl.h>
 
 #include "http_tunnel_session.h"
+#include "openssl_raii.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/client_tls.h"
@@ -827,23 +828,14 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
         tls_close_ready_ = false;
         co_return client_transport_result{};
     }
-    struct bio_deleter final {
-        void operator()(BIO* bio) const noexcept {
-            if (bio != nullptr) {
-                ::BIO_free(bio);
-            }
-        }
-    };
-    using bio_ptr = std::unique_ptr<BIO, bio_deleter>;
-
     BIO* const previous_wbio = SSL_get_wbio(native);
     if (previous_wbio == nullptr || BIO_up_ref(previous_wbio) != 1) {
         ::ERR_clear_error();
         tls_close_ready_ = false;
         throw std::bad_alloc();
     }
-    bio_ptr owned_previous(previous_wbio);
-    bio_ptr capture(BIO_new(BIO_s_mem()));
+    detail::openssl_bio_ptr owned_previous(previous_wbio);
+    detail::openssl_bio_ptr capture(BIO_new(BIO_s_mem()));
     if (!capture) {
         ::ERR_clear_error();
         tls_close_ready_ = false;
@@ -857,7 +849,7 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     {
         struct restore_wbio_guard final {
             SSL* native_;
-            bio_ptr previous_;
+            detail::openssl_bio_ptr previous_;
             bool& tls_close_ready_;
             ~restore_wbio_guard() noexcept {
                 SSL_set0_wbio(native_, previous_.release());

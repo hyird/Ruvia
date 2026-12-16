@@ -18,6 +18,7 @@
 #include "db_config_storage.h"
 #include "db_shared_admission.h"
 #include "db_slot_socket.h"
+#include "db_sql_lexer.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -429,90 +430,6 @@ namespace ruvia::detail {
 // that direction; waiting while output is pending waits to write.
 [[nodiscard]] inline std::optional<timeout_duration> db_io_timeout(const db_config_storage& config, db_socket_readiness wanted) noexcept {
     return has_db_socket_readiness(wanted, db_socket_readiness::write) ? config.write_timeout_ : config.read_timeout_;
-}
-
-[[nodiscard]] constexpr unsigned char ascii_lower_byte(unsigned char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch - 'A' + 'a') : ch;
-}
-
-[[nodiscard]] constexpr bool is_ascii_sql_space(unsigned char ch) noexcept {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
-}
-
-[[nodiscard]] constexpr bool is_ascii_sql_alnum(unsigned char ch) noexcept {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
-}
-
-[[nodiscard]] inline bool ascii_iequals_token(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < lhs.size(); ++i) {
-        const auto a = static_cast<unsigned char>(lhs[i]);
-        const auto b = static_cast<unsigned char>(rhs[i]);
-        if (ascii_lower_byte(a) != ascii_lower_byte(b)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] inline std::string_view leading_sql_keyword(std::string_view sql) noexcept {
-    std::size_t pos = 0;
-    while (pos < sql.size()) {
-        while (pos < sql.size() && is_ascii_sql_space(static_cast<unsigned char>(sql[pos]))) {
-            ++pos;
-        }
-        if (pos == sql.size()) {
-            break;
-        }
-        if (pos + 1 < sql.size() && sql[pos] == '-' && sql[pos + 1] == '-') {
-            pos += 2;
-            while (pos < sql.size() && sql[pos] != '\n') {
-                ++pos;
-            }
-            continue;
-        }
-        if (sql[pos] == '#') {
-            ++pos;
-            while (pos < sql.size() && sql[pos] != '\n') {
-                ++pos;
-            }
-            continue;
-        }
-        if (pos + 1 < sql.size() && sql[pos] == '/' && sql[pos + 1] == '*') {
-            std::size_t depth = 1;
-            pos += 2;
-            while (pos + 1 < sql.size() && depth > 0) {
-                if (sql[pos] == '/' && sql[pos + 1] == '*') {
-                    ++depth;
-                    pos += 2;
-                } else if (sql[pos] == '*' && sql[pos + 1] == '/') {
-                    --depth;
-                    pos += 2;
-                } else {
-                    ++pos;
-                }
-            }
-            if (depth != 0) {
-                pos = sql.size();
-            }
-            continue;
-        }
-        break;
-    }
-    const std::size_t start = pos;
-    while (pos < sql.size() && (is_ascii_sql_alnum(static_cast<unsigned char>(sql[pos])) || sql[pos] == '_')) {
-        ++pos;
-    }
-    return sql.substr(start, pos - start);
-}
-
-// Identifies statements likely to alter server catalog / prepared statement
-// result shapes so cached prepared statements re-verify metadata via Describe.
-[[nodiscard]] inline bool is_ddl_sql(std::string_view sql) noexcept {
-    const std::string_view keyword = leading_sql_keyword(sql);
-    return ascii_iequals_token(keyword, "CREATE") || ascii_iequals_token(keyword, "ALTER") || ascii_iequals_token(keyword, "DROP") || ascii_iequals_token(keyword, "TRUNCATE") || ascii_iequals_token(keyword, "RENAME") || ascii_iequals_token(keyword, "COMMENT") || ascii_iequals_token(keyword, "GRANT") || ascii_iequals_token(keyword, "REVOKE");
 }
 
 template <typename io_type>
@@ -1311,7 +1228,7 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     }
 
     member.deadline_ = timeout.constrained_by(pool.config().command_timeout_).deadline();
-    const bool statement_is_ddl = is_ddl_sql(sql);
+    const bool statement_is_ddl = is_ddl_sql(sql, io_type::driver_type::driver);
     bool sent_to_server = false;
     struct ddl_epoch_guard final {
         decltype(pool) pool_;
