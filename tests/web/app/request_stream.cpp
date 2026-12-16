@@ -34,6 +34,8 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"

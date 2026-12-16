@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"

@@ -39,14 +39,16 @@
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/db_pg.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
+#include "ruvia/db_pg_query.h"
+#endif
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_pool.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "ruvia/redis_orm.h"
+#include "ruvia/redis_executor.h"
 #endif
 #include "ruvia/router.h"
 #include "ruvia/task.h"

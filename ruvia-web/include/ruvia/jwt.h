@@ -431,6 +431,7 @@ private:
 };
 
 namespace detail {
+[[nodiscard]] bool jwt_is_reserved_claim(std::string_view name) noexcept;
 [[nodiscard]] tl::expected<std::string, jwt_error> sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options);
 [[nodiscard]] tl::expected<std::pair<jwt_payload, std::string>, jwt_error> verify_jwt_with_raw_payload(const jwt_verify_options& options);
 }  // namespace detail

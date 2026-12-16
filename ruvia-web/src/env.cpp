@@ -31,8 +31,8 @@
 #endif
 #endif
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http_header.h"
 #include "ruvia/utf8.h"
 
 #if !defined(_WIN32) && !defined(__APPLE__)

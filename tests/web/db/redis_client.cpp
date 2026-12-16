@@ -45,6 +45,7 @@
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_subscription.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"

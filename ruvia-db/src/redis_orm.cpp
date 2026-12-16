@@ -1,5 +1,3 @@
-#include "ruvia/redis_orm.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,6 +15,7 @@
 #include "redis_codec.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/redis_repository.h"
 
 namespace ruvia::detail {
 
@@ -150,6 +149,68 @@ std::uint64_t redis_orm_count_result(redis_value&& reply) {
 
 bool redis_orm_exists_result(redis_value&& reply) {
     return redis_orm_count_result(std::move(reply)) != 0;
+}
+
+std::uint64_t walk_redis_search_reply(redis_value& reply, redis_search_document_visitor on_document) {
+    if (reply.is_map()) {
+        std::optional<std::uint64_t> total;
+        redis_value* results_node = nullptr;
+        auto entries = std::move(reply).take_map();
+        for (auto& entry : entries) {
+            const auto key = redis_value_string(entry.key_);
+            if (key == "total_results") {
+                total = redis_orm_count(entry.value_);
+            } else if (key == "results") {
+                results_node = &entry.value_;
+            }
+        }
+        if (!total.has_value() || results_node == nullptr) {
+            throw redis_error(backend_error_code::protocol_error, "invalid RESP3 entity search reply");
+        }
+        const auto doc_values = redis_value_array(*results_node);
+        for (auto& doc_node : doc_values) {
+            if (!doc_node.is_map()) {
+                throw redis_error(backend_error_code::protocol_error, "invalid RESP3 search document entry");
+            }
+            std::optional<std::string_view> doc_key;
+            redis_value* extra_attrs = nullptr;
+            auto doc_entries = std::move(doc_node).take_map();
+            for (auto& kv : doc_entries) {
+                const auto attr_name = redis_value_string(kv.key_);
+                if (attr_name == "id") {
+                    doc_key = redis_value_string(kv.value_);
+                } else if (attr_name == "extra_attributes") {
+                    extra_attrs = &kv.value_;
+                }
+            }
+            if (!doc_key.has_value()) {
+                throw redis_error(backend_error_code::protocol_error, "missing document key in RESP3 search reply");
+            }
+            if (extra_attrs != nullptr && extra_attrs->is_null()) {
+                continue;
+            }
+            on_document(*doc_key, extra_attrs, doc_values.size());
+        }
+        return *total;
+    }
+    auto values = take_redis_value_array(std::move(reply));
+    if (values.empty() || values.size() % 2 != 1) {
+        throw redis_error(backend_error_code::protocol_error, "invalid entity search reply");
+    }
+    const auto count = redis_orm_count(values.front());
+    const auto documents = (values.size() - 1) / 2;
+    if (count < documents) {
+        throw redis_error(backend_error_code::protocol_error, "invalid entity search count");
+    }
+    for (std::size_t i = 1; i < values.size(); i += 2) {
+        const auto key = redis_value_string(values[i]);
+        // A document may expire between index matching and field loading.
+        if (values[i + 1].is_null()) {
+            continue;
+        }
+        on_document(key, &values[i + 1], documents);
+    }
+    return count;
 }
 
 }  // namespace ruvia::detail

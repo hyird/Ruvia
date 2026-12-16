@@ -47,6 +47,7 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http3_quic_connection.h"

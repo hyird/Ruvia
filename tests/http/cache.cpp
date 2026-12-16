@@ -13,9 +13,11 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 
 TEST(RuviaHttpPublicApi, cache_age_uses_only_the_first_received_member) {

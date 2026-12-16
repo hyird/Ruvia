@@ -18,7 +18,6 @@
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_push.h"
 #include "ruvia/http_client_response_head.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_status.h"

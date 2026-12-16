@@ -4,13 +4,14 @@
 #include <cstring>
 #include <iterator>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "ruvia/decimal_text.h"
-#include "ruvia/json_value.h"
+#include "ruvia/model_rules.h"
 #include "ruvia/model_schema.h"
 #include "ruvia/validation_issue.h"
 
@@ -32,6 +33,12 @@ std::vector<validation_issue> model_parse_error::take_issues() && noexcept {
 }
 
 namespace detail {
+
+void validate_model_parse_options(const model_parse_options& options) {
+    if (options.max_array_elements_ == 0 || options.max_representation_bytes_ == 0 || options.max_scanned_tokens_ == 0) {
+        throw std::invalid_argument("model_parse_options quotas must be positive");
+    }
+}
 
 model_parse_error make_model_validation_error(bool structure_valid, std::vector<validation_issue>&& issues) {
     const auto code = structure_valid ? model_parse_error::code_type::validation_failed : model_parse_error::code_type::invalid_format;

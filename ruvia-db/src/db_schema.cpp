@@ -16,7 +16,6 @@
 #include "db_sql_dialect.h"
 #include "fnv1a.h"
 #include "ruvia/db_entity.h"
-#include "ruvia/db_executor.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_query.h"
 #include "ruvia/decimal_text.h"

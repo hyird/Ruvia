@@ -13,8 +13,9 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/db_config.h"
 #include "ruvia/db_entity.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_expr.h"
 #include "ruvia/db_migration.h"
 #include "ruvia/db_query.h"
 #include "ruvia/entity_storage.h"
@@ -22,6 +23,9 @@
 namespace ruvia {
 
 class db_schema;
+class pg_schema;
+class pg_timescale;
+class pg_procedure;
 template <typename derived_type>
 class db_schema_clauses;
 
@@ -318,7 +322,7 @@ private:
 
 // Portable, versioned schema changes shared by PostgreSQL and MariaDB.
 // PostgreSQL-exclusive DDL, PL/pgSQL procedures, and TimescaleDB extensions
-// live in db_pg.h. Each operation consumes its expressions synchronously and
+// live in db_pg_schema.h. Each operation consumes its expressions synchronously and
 // stores only generated, owning SQL.
 class db_schema final : public db_schema_clauses<db_schema> {
     using base_type = db_schema_clauses<db_schema>;
@@ -347,7 +351,9 @@ public:
 private:
     template <typename>
     friend class db_schema_clauses;
-    friend struct detail::db_dialect_access;
+    friend class pg_schema;
+    friend class pg_timescale;
+    friend class pg_procedure;
 
     [[nodiscard]] db_schema& target_schema() noexcept {
         return *this;

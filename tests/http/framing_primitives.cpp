@@ -21,10 +21,13 @@
 #include "ruvia/fixed_string.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http_alt_svc.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_content_length.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_range.h"
@@ -1536,5 +1539,68 @@ TEST(RuviaHttpPrimitives, connect_and_connect_udp_reject_invalid_protocol_multip
         const auto h1_connect = ruvia::prepare_http1_connect_response_head(trailer_resp, ruvia::http_protocol_version::http11);
         ASSERT_FALSE(h1_connect.has_value());
         EXPECT_EQ(h1_connect.error(), ruvia::http_response_head_error::invalid_message);
+    }
+}
+
+TEST(RuviaHttpPrimitives, alt_svc_parses_rfc7838_entries_parameters_and_clear) {
+    {
+        const std::array headers{ruvia::http_header_view{"Content-Type", "text/plain"}};
+        const auto absent = ruvia::parse_http_alt_svc(headers);
+        EXPECT_FALSE(absent.present_);
+        EXPECT_FALSE(absent.clear_);
+        EXPECT_TRUE(absent.entries_.empty());
+    }
+    {
+        const auto parsed = ruvia::parse_http_alt_svc(
+            R"(w%3Dx%3Ay#z="alt.example:443", h3="\:8443"; ma="3\600"; persist=1, h3="[::1]:443"; ext="a,b;c"; persist=2, h2=":0", bad%ZZ=":443", h3=":443"; ma=10; ma=20, h3=":9443"; ma=0)");
+        EXPECT_TRUE(parsed.present_);
+        EXPECT_FALSE(parsed.clear_);
+        ASSERT_EQ(parsed.entries_.size(), std::size_t{4});
+
+        EXPECT_EQ(parsed.entries_[0].protocol_id_, "w%3Dx%3Ay#z");
+        EXPECT_EQ(parsed.entries_[0].host_, "alt.example");
+        EXPECT_EQ(parsed.entries_[0].port_.value(), 443U);
+        EXPECT_EQ(parsed.entries_[0].max_age_, ruvia::http_alt_svc_default_max_age);
+        EXPECT_FALSE(parsed.entries_[0].persist_);
+
+        EXPECT_EQ(parsed.entries_[1].protocol_id_, "h3");
+        EXPECT_TRUE(parsed.entries_[1].host_.empty());
+        EXPECT_EQ(parsed.entries_[1].port_.value(), 8443U);
+        EXPECT_EQ(parsed.entries_[1].max_age_, 3600U);
+        EXPECT_TRUE(parsed.entries_[1].persist_);
+
+        EXPECT_EQ(parsed.entries_[2].protocol_id_, "h3");
+        EXPECT_EQ(parsed.entries_[2].host_, "[::1]");
+        EXPECT_EQ(parsed.entries_[2].port_.value(), 443U);
+        EXPECT_EQ(parsed.entries_[2].max_age_, ruvia::http_alt_svc_default_max_age);
+        EXPECT_FALSE(parsed.entries_[2].persist_);
+
+        EXPECT_EQ(parsed.entries_[3].protocol_id_, "h3");
+        EXPECT_TRUE(parsed.entries_[3].host_.empty());
+        EXPECT_EQ(parsed.entries_[3].port_.value(), 9443U);
+        EXPECT_EQ(parsed.entries_[3].max_age_, 0U);
+        EXPECT_FALSE(parsed.entries_[3].persist_);
+    }
+    {
+        const auto cleared = ruvia::parse_http_alt_svc(R"(h3=":443", clear)");
+        EXPECT_TRUE(cleared.present_);
+        EXPECT_TRUE(cleared.clear_);
+        EXPECT_TRUE(cleared.entries_.empty());
+    }
+    {
+        const auto wrong_case = ruvia::parse_http_alt_svc("CLEAR");
+        EXPECT_TRUE(wrong_case.present_);
+        EXPECT_FALSE(wrong_case.clear_);
+        EXPECT_TRUE(wrong_case.entries_.empty());
+    }
+    {
+        const std::array headers{
+            ruvia::http_header_view{"Alt-Svc", R"(h3=":443"; ma=3600)"},
+            ruvia::http_header_view{"alt-svc", "clear"},
+        };
+        const auto cleared = ruvia::parse_http_alt_svc(headers);
+        EXPECT_TRUE(cleared.present_);
+        EXPECT_TRUE(cleared.clear_);
+        EXPECT_TRUE(cleared.entries_.empty());
     }
 }

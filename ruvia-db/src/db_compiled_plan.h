@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "ruvia/db_executor.h"
+#include "ruvia/db_config.h"
 #include "ruvia/db_query.h"
 
 namespace ruvia::detail {

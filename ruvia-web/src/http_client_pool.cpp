@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -46,11 +45,12 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/http_authority.h"
+#include "ruvia/http_alt_svc.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
@@ -138,37 +138,6 @@ template <typename owner_type>
 }
 
 constexpr std::chrono::minutes alternative_service_retry_delay{5};
-
-[[nodiscard]] std::string_view alt_svc_authority_text(std::string_view field, std::string& decoded) {
-    if (field.find('\\') == std::string_view::npos) {
-        return is_http_quoted_string(field) ? field.substr(1, field.size() - 2) : std::string_view{};
-    }
-    http_quoted_string_cursor cursor(field);
-    unsigned char byte = 0;
-    while (cursor.next(byte)) {
-        decoded.push_back(static_cast<char>(byte));
-    }
-    return cursor.closed() && cursor.consumed() == field.size() ? std::string_view(decoded) : std::string_view{};
-}
-
-[[nodiscard]] std::optional<std::uint64_t> parse_alt_svc_max_age(std::string_view field) noexcept {
-    if (!field.starts_with('"')) {
-        return parse_saturating_decimal(field);
-    }
-    http_quoted_string_cursor cursor(field);
-    unsigned char byte = 0;
-    if (!cursor.next(byte)) {
-        return std::nullopt;
-    }
-    std::uint64_t age = 0;
-    do {
-        if (byte < '0' || byte > '9') {
-            return std::nullopt;
-        }
-        age = accumulate_decimal_digit(age, static_cast<unsigned>(byte - '0'));
-    } while (cursor.next(byte));
-    return cursor.closed() && cursor.consumed() == field.size() ? std::optional(age) : std::nullopt;
-}
 
 [[nodiscard]] std::string_view alt_svc_dial_host(std::string_view advertised_host, std::string_view origin_dial_host) noexcept {
     if (advertised_host.empty()) {
@@ -1468,145 +1437,78 @@ void http_client_pool::observe_alt_svc(const http_client_route& route, const htt
     if (!can_observe_alt_svc(route)) {
         return;
     }
+    const auto parsed = parse_http_alt_svc(fields);
+    if (!parsed.present_) {
+        return;
+    }
     const auto names_route = [&route](const alternative_service& service) noexcept {
         return service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_);
     };
+    if (parsed.clear_) {
+        std::erase_if(alternative_services_, names_route);
+        return;
+    }
     std::vector<alternative_service> previous;
-    std::size_t unrelated = 0;
-    bool first = true;
+    previous.reserve(static_cast<std::size_t>(std::ranges::count_if(alternative_services_, names_route)));
+    auto retained = alternative_services_.begin();
+    for (auto position = alternative_services_.begin(); position != alternative_services_.end(); ++position) {
+        if (names_route(*position)) {
+            previous.push_back(std::move(*position));
+        } else {
+            if (retained != position) {
+                *retained = std::move(*position);
+            }
+            ++retained;
+        }
+    }
+    alternative_services_.erase(retained, alternative_services_.end());
+    std::size_t unrelated = alternative_services_.size();
     std::optional<std::uint64_t> response_age;
     std::chrono::steady_clock::time_point observed_at;
-    for (const auto& field : fields) {
-        if (!http_ascii_equals_ignore_case(field.name(), "alt-svc")) {
+    for (const auto& candidate : parsed.entries_) {
+        if (unrelated == 0 && alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
+            break;
+        }
+        if (candidate.protocol_id_ != "h3" || candidate.max_age_ == 0) {
             continue;
         }
-        if (first) {
-            previous.reserve(static_cast<std::size_t>(std::ranges::count_if(alternative_services_, names_route)));
-            auto retained = alternative_services_.begin();
-            for (auto position = alternative_services_.begin(); position != alternative_services_.end(); ++position) {
-                if (names_route(*position)) {
-                    previous.push_back(std::move(*position));
-                } else {
-                    if (retained != position) {
-                        *retained = std::move(*position);
-                    }
-                    ++retained;
-                }
-            }
-            alternative_services_.erase(retained, alternative_services_.end());
-            unrelated = alternative_services_.size();
-            first = false;
+        const auto dial_host = alt_svc_dial_host(candidate.host_, route.dial_host_);
+        if (dial_host.size() > 253) {
+            continue;
         }
-        auto value = http_trim_ows(field.value());
-        if (value == "clear") {
-            std::erase_if(alternative_services_, names_route);
-            return;
+        if (!response_age) {
+            observed_at = std::chrono::steady_clock::now();
+            response_age = 0;
+            if (request_time) {
+                const auto received = std::time(nullptr);
+                response_age = compute_http_cache_age(fields, *request_time, received, received);
+            }
         }
-        http_visit_comma_separated_quoted_field_items(value, [&](std::string_view member) {
-            if (unrelated == 0 && alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
-                return false;
+        if (candidate.max_age_ <= *response_age) {
+            continue;
+        }
+        const auto expires = deadline_after(observed_at, std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(candidate.max_age_ - *response_age));
+        if (alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
+            const auto unrelated_end = alternative_services_.begin() + static_cast<std::ptrdiff_t>(unrelated);
+            alternative_services_.erase(std::ranges::min_element(alternative_services_.begin(), unrelated_end, {}, &alternative_service::used_));
+            --unrelated;
+        }
+        const auto port = candidate.port_.value();
+        alternative_service entry{
+            .route_host_ = std::string(route.dial_host_),
+            .route_port_ = route.dial_port_,
+            .server_name_ = std::string(route.server_name_),
+            .host_ = candidate.host_,
+            .port_ = port,
+            .expires_ = expires,
+            .used_ = ++alternative_clock_,
+        };
+        for (const auto& failed : previous) {
+            if (failed.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(failed.host_, route.dial_host_), dial_host)) {
+                entry.broken_until_ = failed.broken_until_;
             }
-            if (member.empty()) {
-                return true;
-            }
-            const auto first_semi = http_find_unquoted_delimiter(member, 0, ';');
-            auto authority = http_trim_ows(member.substr(0, first_semi));
-            auto params_tail = first_semi < member.size() ? member.substr(first_semi + 1) : std::string_view{};
-            const auto equals = authority.find('=');
-            if (equals == std::string_view::npos || http_trim_ows(authority.substr(0, equals)) != "h3") {
-                return true;
-            }
-            std::string decoded;
-            authority = alt_svc_authority_text(http_trim_ows(authority.substr(equals + 1)), decoded);
-            if (authority.empty()) {
-                return true;
-            }
-            std::string_view advertised_host;
-            std::uint16_t port = 0;
-            if (authority.front() == ':') {
-                const auto port_text = authority.substr(1);
-                unsigned parsed_port = 0;
-                const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), parsed_port);
-                if (parsed.ec != std::errc{} || parsed.ptr != port_text.data() + port_text.size() || parsed_port == 0 || parsed_port > 65535) {
-                    return true;
-                }
-                port = static_cast<std::uint16_t>(parsed_port);
-            } else {
-                const auto parsed_authority = parse_http_authority(authority);
-                if (!parsed_authority || parsed_authority->port_kind() != http_authority_port_kind::value || parsed_authority->port()->value() == 0) {
-                    return true;
-                }
-                port = parsed_authority->port()->value();
-                advertised_host = parsed_authority->host();
-            }
-            const auto dial_host = alt_svc_dial_host(advertised_host, route.dial_host_);
-            if (dial_host.size() > 253) {
-                return true;
-            }
-            std::uint64_t age = 86400;
-            bool valid = true;
-            bool age_seen = false;
-            std::size_t param_start = 0;
-            while (param_start < params_tail.size()) {
-                const auto param_end = param_start + http_find_unquoted_delimiter(params_tail.substr(param_start), 0, ';');
-                const auto parameter = http_trim_ows(params_tail.substr(param_start, param_end - param_start));
-                param_start = param_end + 1;
-                const auto separator = parameter.find('=');
-                if (separator == std::string_view::npos) {
-                    continue;
-                }
-                if (!http_ascii_equals_ignore_case(http_trim_ows(parameter.substr(0, separator)), "ma")) {
-                    continue;
-                }
-                if (age_seen) {
-                    valid = false;
-                    break;
-                }
-                age_seen = true;
-                const auto seconds = parse_alt_svc_max_age(http_trim_ows(parameter.substr(separator + 1)));
-                if (!seconds) {
-                    valid = false;
-                    break;
-                }
-                age = *seconds;
-            }
-            if (!valid || age == 0) {
-                return true;
-            }
-            if (!response_age) {
-                observed_at = std::chrono::steady_clock::now();
-                response_age = 0;
-                if (request_time) {
-                    const auto received = std::time(nullptr);
-                    response_age = compute_http_cache_age(fields, *request_time, received, received);
-                }
-            }
-            if (age <= *response_age) {
-                return true;
-            }
-            const auto expires = deadline_after(observed_at, std::chrono::duration<std::uint64_t, std::chrono::seconds::period>(age - *response_age));
-            if (alternative_services_.size() == config_.http3_.max_alt_svc_entries_) {
-                const auto unrelated_end = alternative_services_.begin() + static_cast<std::ptrdiff_t>(unrelated);
-                alternative_services_.erase(std::ranges::min_element(alternative_services_.begin(), unrelated_end, {}, &alternative_service::used_));
-                --unrelated;
-            }
-            alternative_service entry{
-                .route_host_ = std::string(route.dial_host_),
-                .route_port_ = route.dial_port_,
-                .server_name_ = std::string(route.server_name_),
-                .host_ = std::string(advertised_host),
-                .port_ = port,
-                .expires_ = expires,
-                .used_ = ++alternative_clock_,
-            };
-            for (const auto& failed : previous) {
-                if (failed.port_ == port && http_ascii_equals_ignore_case(alt_svc_dial_host(failed.host_, route.dial_host_), dial_host)) {
-                    entry.broken_until_ = failed.broken_until_;
-                }
-            }
-            alternative_services_.push_back(std::move(entry));
-            return true;
-        });
+        }
+        alternative_services_.push_back(std::move(entry));
     }
 #else
     (void)route;

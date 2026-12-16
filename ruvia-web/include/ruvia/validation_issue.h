@@ -3,6 +3,8 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -141,5 +143,74 @@ template <typename t_type>
 concept json_parsable = std::same_as<t_type, std::remove_cvref_t<t_type>> && requires(std::string_view text) {
     { json_model_codec<t_type>::parse(text) } -> std::same_as<tl::expected<t_type, model_parse_error>>;
 };
+
+namespace detail {
+
+void validate_model_parse_options(const model_parse_options& options);
+
+namespace model {
+
+class model_path final {
+public:
+    constexpr model_path() noexcept = default;
+
+    constexpr model_path(const model_path& parent, std::string_view field) noexcept :
+        parent_(&parent),
+        field_(field) {}
+
+    constexpr model_path(const model_path& parent, std::size_t index) noexcept :
+        parent_(&parent),
+        index_(index),
+        indexed_(true) {}
+
+    model_path(const model_path&) = delete;
+    model_path& operator=(const model_path&) = delete;
+
+    [[nodiscard]] constexpr std::optional<std::string_view> single_field() const noexcept {
+        if (parent_ != nullptr && parent_->parent_ == nullptr && !indexed_) {
+            return field_;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] constexpr std::size_t size_hint() const noexcept {
+        if (parent_ == nullptr) {
+            return 0;
+        }
+        const auto parent_size = parent_->size_hint();
+        if (indexed_) {
+            return parent_size + 2U + index_decimal_size(index_);
+        }
+        if (field_.empty()) {
+            return parent_size;
+        }
+        return parent_size + (parent_size == 0 ? 0U : 1U) + field_.size();
+    }
+
+    // Renders at most buffer.size() bytes; the last code point may be partial.
+    [[nodiscard]] std::string_view render_to(std::span<char> buffer RUVIA_LIFETIMEBOUND) const noexcept;
+    void render(std::string& output) const;
+    [[nodiscard]] validation_issue make_issue(std::string_view code, std::string_view message) const;
+
+private:
+    [[nodiscard]] static constexpr std::size_t index_decimal_size(std::size_t value) noexcept {
+        std::size_t digits = 1;
+        while (value >= 10) {
+            value /= 10;
+            ++digits;
+        }
+        return digits;
+    }
+
+    void append_to_buffer(std::span<char> buffer, std::size_t& length) const noexcept;
+
+    const model_path* parent_{nullptr};
+    std::string_view field_{};
+    std::size_t index_{0};
+    bool indexed_{false};
+};
+
+}  // namespace model
+}  // namespace detail
 
 }  // namespace ruvia

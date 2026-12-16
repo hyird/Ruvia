@@ -14,7 +14,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 
 namespace ruvia {

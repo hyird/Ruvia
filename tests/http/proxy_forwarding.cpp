@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
@@ -21,6 +22,7 @@
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"

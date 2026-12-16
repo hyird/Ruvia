@@ -14,6 +14,7 @@
 
 #include "http_field_kind.h"
 #include "http_field_text.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -120,6 +121,14 @@ struct http_request_access final {
 
     static void set_protocol_version(http_request& request, http_protocol_version protocol_version) noexcept {
         request.protocol_version_ = protocol_version;
+    }
+
+    static void apply_target_view(http_request& request, const http_request_target_view& target_view) noexcept {
+        request.path_ = target_view.path_;
+        request.query_string_ = target_view.query_;
+        request.scheme_ = target_view.scheme_;
+        request.authority_ = target_view.authority_;
+        request.target_form_ = target_view.form_;
     }
 
     // Only the allocation needs to outlive replacement of the request.

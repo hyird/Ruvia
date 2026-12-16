@@ -21,6 +21,7 @@
 #include "rate_limit.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"

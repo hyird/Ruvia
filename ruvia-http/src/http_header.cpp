@@ -18,7 +18,10 @@
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_message_access.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 
 namespace ruvia::detail {

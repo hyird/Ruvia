@@ -20,10 +20,10 @@
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/db_entity.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_result.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/model_value.h"
+#include "ruvia/model_scalars.h"
 
 namespace ruvia::detail {
 

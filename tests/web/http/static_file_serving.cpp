@@ -29,11 +29,13 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"

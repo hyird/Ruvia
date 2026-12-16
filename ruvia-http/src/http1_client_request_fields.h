@@ -7,6 +7,7 @@
 #include "http_field_kind.h"
 #include "http_field_validation.h"
 #include "ruvia/http1_client_request.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"

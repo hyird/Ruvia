@@ -26,6 +26,7 @@
 
 #include "content_decoding_fixture.h"
 #include "quic_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_response_head.h"

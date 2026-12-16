@@ -15,12 +15,14 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_headers.h"

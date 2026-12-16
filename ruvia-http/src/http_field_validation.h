@@ -7,7 +7,7 @@
 #include "http_field_kind.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"

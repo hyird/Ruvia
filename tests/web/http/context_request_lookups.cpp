@@ -23,6 +23,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"

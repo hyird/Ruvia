@@ -49,11 +49,13 @@
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"

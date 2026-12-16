@@ -15,6 +15,7 @@
 
 #include "backend_config.h"
 #include "ruvia/app.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/middleware.h"

@@ -35,6 +35,7 @@ if(RUVIA_ENABLE_MARIADB)
 endif()
 if(RUVIA_ENABLE_POSTGRESQL)
     list(APPEND ruvia_db_sources
+        src/db_pg.cpp
         src/db_schema_pg.cpp
         src/postgresql_driver.cpp
     )
@@ -76,6 +77,7 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
 endif()
 if(RUVIA_ENABLE_POSTGRESQL)
     list(APPEND _ruvia_db_no_pch_sources
+        src/db_pg.cpp
         src/db_schema_pg.cpp
     )
 endif()
@@ -112,6 +114,7 @@ endif()
 ruvia_install_component(ruvia-db db)
 
 set(ruvia_db_headers
+    include/ruvia/entity_interop.h
     include/ruvia/entity_storage.h
 )
 if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
@@ -120,25 +123,34 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         include/ruvia/db_entity.h
         include/ruvia/db_entity_codec.h
         include/ruvia/db_executor.h
+        include/ruvia/db_expr.h
         include/ruvia/db_migration.h
         include/ruvia/db_query.h
         include/ruvia/db_query_cache_store.h
+        include/ruvia/db_relations.h
         include/ruvia/db_repository.h
         include/ruvia/db_result.h
         include/ruvia/db_schema.h
+        include/ruvia/db_sql_literal.h
     )
 endif()
 if(RUVIA_ENABLE_POSTGRESQL)
     list(APPEND ruvia_db_headers
-        include/ruvia/db_pg.h
+        include/ruvia/db_pg_query.h
+        include/ruvia/db_pg_repository.h
+        include/ruvia/db_pg_schema.h
+        include/ruvia/db_pg_types.h
     )
 endif()
 if(RUVIA_ENABLE_REDIS)
     list(APPEND ruvia_db_headers
         include/ruvia/redis_config.h
+        include/ruvia/redis_entity.h
         include/ruvia/redis_executor.h
-        include/ruvia/redis_orm.h
+        include/ruvia/redis_repository.h
         include/ruvia/redis_session.h
+        include/ruvia/redis_subscription.h
+        include/ruvia/redis_value.h
     )
 endif()
 ruvia_install_public_headers(db ${ruvia_db_headers})

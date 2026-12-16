@@ -9,7 +9,10 @@
 #include <exception>
 #include <iostream>
 
-#include "ruvia/db_pg.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
+#include "ruvia/db_pg_query.h"
+#include "ruvia/db_pg_schema.h"
+#endif
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/db_schema.h"
@@ -23,10 +26,12 @@ void print_query(const ruvia::db_query& query, ruvia::db_driver driver) {
     std::cout << statement.sql() << "\nparameters=" << statement.params().size() << "\n\n";
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 void print_pg_query(const ruvia::pg_query& query) {
     const auto statement = query.compile();
     std::cout << statement.sql() << "\nparameters=" << statement.params().size() << "\n\n";
 }
+#endif
 
 void portable_queries() {
     ruvia::db_query query;
@@ -49,6 +54,7 @@ void portable_queries() {
     print_query(remove, ruvia::db_driver::postgresql);
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
 void postgres_queries() {
     ruvia::pg_query candidates;
     candidates.select(db_expr::column("id")).from("jobs").where(db_expr::column("state") == "ready").order_by(db_expr::column("id")).limit(5).lock({.mode_ = ruvia::pg_row_lock::update, .skip_locked_ = true});
@@ -103,14 +109,17 @@ void migrations() {
                   << migration.sql() << '\n';
     }
 }
+#endif
 
 }  // namespace
 
 int main() {
     try {
         portable_queries();
+#ifdef RUVIA_ENABLE_POSTGRESQL
         postgres_queries();
         migrations();
+#endif
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

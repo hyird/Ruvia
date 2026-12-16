@@ -18,7 +18,7 @@
 
 #include "fnv1a.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_status.h"
 
 namespace ruvia::detail {
@@ -318,7 +318,7 @@ private:
     return bytes;
 }
 
-// invalid_http_field_value_mask is shared with <ruvia/http_header.h>.
+// invalid_http_field_value_mask is shared with <ruvia/http_field_syntax.h>.
 [[nodiscard]] inline std::size_t http_field_value_prefix_size(std::string_view value) noexcept {
     std::size_t index = 0;
     while (value.size() - index >= sizeof(std::uint64_t)) {

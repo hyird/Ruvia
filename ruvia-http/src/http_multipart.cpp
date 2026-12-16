@@ -17,7 +17,7 @@
 // a media type needs.
 #include "http_field_text.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_io_buffer.h"
 
 namespace ruvia::detail {

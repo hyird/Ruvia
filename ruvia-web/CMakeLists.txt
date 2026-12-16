@@ -148,6 +148,7 @@ set(ruvia_web_headers
     include/ruvia/client_tcp_transport.h
     include/ruvia/client_tls.h
     include/ruvia/client_transport_config.h
+    include/ruvia/connection_info.h
     include/ruvia/connection_transport.h
     include/ruvia/context.h
     include/ruvia/controller.h
@@ -167,10 +168,13 @@ set(ruvia_web_headers
     include/ruvia/jwt_model.h
     include/ruvia/middleware.h
     include/ruvia/model_binding.h
+    include/ruvia/model_containers.h
     include/ruvia/model_form.h
     include/ruvia/model_json.h
+    include/ruvia/model_rules.h
+    include/ruvia/model_scalars.h
     include/ruvia/model_schema.h
-    include/ruvia/model_value.h
+    include/ruvia/model_wire_dispatch.h
     include/ruvia/rate_limiting.h
     include/ruvia/request_stream.h
     include/ruvia/router.h

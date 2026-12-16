@@ -19,7 +19,6 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_request.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_response.h"

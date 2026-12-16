@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -22,8 +23,13 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 #include "worker_capacity.h"
+#include "worker_io_timer.h"
 
 namespace ruvia {
 
@@ -434,5 +440,400 @@ void blocking_pool::join() {
     const auto owner = impl_;
     owner->join();
 }
+
+namespace detail {
+
+static_assert(!std::is_polymorphic_v<blocking_offload_state_base>);
+static_assert(!std::is_polymorphic_v<blocking_offload_wait_base>);
+
+blocking_offload_state_base::blocking_offload_state_base(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode) noexcept :
+    worker_(std::move(worker_value)),
+    deadline_(deadline),
+    stop_token_(std::move(stop_token_value)),
+    mode_(mode) {}
+
+blocking_offload_state_base::~blocking_offload_state_base() noexcept = default;
+
+operation_options blocking_offload_state_base::wait_options() const noexcept {
+    return {.timeout_ = deadline_.timeout(), .stop_token_ = stop_token_};
+}
+
+void blocking_offload_state_base::worker_stopping() noexcept {
+    blocking_offload_wait_base* wake = nullptr;
+    {
+        const std::lock_guard lock(mutex_);
+        if (phase_ != blocking_offload_phase::pending &&
+            !(phase_ == blocking_offload_phase::running && mode_ != blocking_wait_mode::join)) {
+            return;
+        }
+        wake = finish_without_payload_locked(blocking_offload_phase::worker_stopping, blocking_status::worker_stopping);
+    }
+    if (wake != nullptr) {
+        wake->wake();
+    }
+}
+
+bool blocking_offload_state_base::try_start() noexcept {
+    blocking_offload_wait_base* wake = nullptr;
+    {
+        const std::lock_guard lock(mutex_);
+        if (phase_ != blocking_offload_phase::pending) {
+            return false;
+        }
+        if (!worker_accepts_locked()) {
+            wake = finish_without_payload_locked(blocking_offload_phase::worker_stopping, blocking_status::worker_stopping);
+        } else if (stop_token_.stop_requested()) {
+            wake = finish_without_payload_locked(blocking_offload_phase::cancelled, blocking_status::cancelled);
+        } else if (deadline_.expired()) {
+            wake = finish_without_payload_locked(blocking_offload_phase::timed_out, blocking_status::timed_out);
+        } else {
+            phase_ = blocking_offload_phase::running;
+            return true;
+        }
+    }
+    if (wake != nullptr) {
+        wake->wake();
+    }
+    return false;
+}
+
+bool blocking_offload_state_base::register_shutdown(const std::shared_ptr<blocking_offload_state_base>& state) {
+    return state->worker_.register_shutdown(state, &blocking_offload_state_base::shutdown_registration_);
+}
+
+bool blocking_offload_state_base::begin_publish() noexcept {
+    blocking_offload_wait_base* wake = nullptr;
+    bool can_publish = false;
+    {
+        const std::lock_guard lock(mutex_);
+        can_publish = can_publish_locked(wake);
+    }
+    if (wake != nullptr) {
+        wake->wake();
+    }
+    return can_publish;
+}
+
+bool blocking_offload_state_base::commit_publish() noexcept {
+    blocking_offload_wait_base* wake = nullptr;
+    bool committed = false;
+    {
+        const std::lock_guard lock(mutex_);
+        if (can_publish_locked(wake)) {
+            committed = true;
+            if (waiter_ != nullptr) {
+                phase_ = blocking_offload_phase::consumed;
+                auto* const waiter = std::exchange(waiter_, nullptr);
+                wake = waiter->complete_result(blocking_status::completed) ? waiter : nullptr;
+            } else {
+                phase_ = blocking_offload_phase::ready;
+            }
+        }
+    }
+    if (wake != nullptr) {
+        wake->wake();
+    }
+    return committed;
+}
+
+bool blocking_offload_state_base::worker_accepts_locked() const noexcept {
+    return mode_ == blocking_wait_mode::retained_io || worker_.accepting();
+}
+
+bool blocking_offload_state_base::mandatory_drain_locked() const noexcept {
+    return mode_ == blocking_wait_mode::join && phase_ == blocking_offload_phase::running;
+}
+
+blocking_offload_wait_base* blocking_offload_state_base::finish_without_payload_locked(blocking_offload_phase next_phase, blocking_status outcome) noexcept {
+    phase_ = next_phase;
+    if (auto* const waiter = std::exchange(waiter_, nullptr)) {
+        return waiter->complete_result(outcome) ? waiter : nullptr;
+    }
+    return nullptr;
+}
+
+bool blocking_offload_state_base::can_publish_locked(blocking_offload_wait_base*& wake) noexcept {
+    if (phase_ != blocking_offload_phase::running && phase_ != blocking_offload_phase::pending) {
+        return false;
+    }
+    if (mode_ == blocking_wait_mode::join && phase_ == blocking_offload_phase::running) {
+        return true;
+    }
+    if (!worker_accepts_locked()) {
+        wake = finish_without_payload_locked(blocking_offload_phase::worker_stopping, blocking_status::worker_stopping);
+        return false;
+    }
+    if (stop_token_.stop_requested()) {
+        wake = finish_without_payload_locked(blocking_offload_phase::cancelled, blocking_status::cancelled);
+        return false;
+    }
+    if (deadline_.expired()) {
+        wake = finish_without_payload_locked(blocking_offload_phase::timed_out, blocking_status::timed_out);
+        return false;
+    }
+    return true;
+}
+
+blocking_offload_wait_base::blocking_offload_wait_base(std::shared_ptr<blocking_offload_state_base> state_value) noexcept :
+    worker_completion_node{nullptr, &run_completion},
+    state_(std::move(state_value)),
+    bounds_(state_->wait_options()) {}
+
+blocking_offload_wait_base::~blocking_offload_wait_base() noexcept = default;
+
+bool blocking_offload_wait_base::teardown_unsettled() noexcept {
+    if (settled_) {
+        return false;
+    }
+    stop_registration_.reset();
+    if (!state_) {
+        return false;
+    }
+    bool discard_payload = false;
+    {
+        const std::lock_guard lock(state_->mutex_);
+        if (completion_.unconsumed_after_suspend()) {
+            std::terminate();
+        }
+        if (state_->waiter_ == this) {
+            state_->waiter_ = nullptr;
+            if (state_->phase_ == blocking_offload_phase::pending) {
+                state_->phase_ = blocking_offload_phase::abandoned;
+            }
+        }
+        if (const auto ready = completion_.take_ready_before_suspend(); ready && *ready == blocking_status::completed) {
+            discard_payload = true;
+        }
+    }
+    bounds_.cancel_deadline();
+    settled_ = true;
+    return discard_payload;
+}
+
+bool blocking_offload_wait_base::await_ready() {
+    bounds_.start(state_->worker(), "blocking work must be awaited on its bound worker");
+    const std::lock_guard lock(state_->mutex_);
+    switch (state_->phase_) {
+        case blocking_offload_phase::ready:
+            state_->phase_ = blocking_offload_phase::consumed;
+            (void)complete_result(blocking_status::completed);
+            return true;
+        case blocking_offload_phase::cancelled:
+            (void)complete_result(blocking_status::cancelled);
+            return true;
+        case blocking_offload_phase::timed_out:
+            (void)complete_result(blocking_status::timed_out);
+            return true;
+        case blocking_offload_phase::worker_stopping:
+            (void)complete_result(blocking_status::worker_stopping);
+            return true;
+        case blocking_offload_phase::consumed:
+        case blocking_offload_phase::abandoned:
+            std::terminate();
+        case blocking_offload_phase::pending:
+        case blocking_offload_phase::running:
+            break;
+    }
+    const bool mandatory_drain = state_->mandatory_drain_locked();
+    if (!mandatory_drain) {
+        if (const auto ended = bounds_.ended()) {
+            const auto status = *ended == wait_status::cancelled ? blocking_status::cancelled : blocking_status::timed_out;
+            const auto phase = *ended == wait_status::cancelled ? blocking_offload_phase::cancelled : blocking_offload_phase::timed_out;
+            state_->phase_ = phase;
+            (void)complete_result(status);
+            return true;
+        }
+    }
+    arm_bounds_ = !mandatory_drain;
+    state_->waiter_ = this;
+    return false;
+}
+
+bool blocking_offload_wait_base::await_suspend(std::coroutine_handle<> continuation) {
+    bool armed = true;
+    if (arm_bounds_) {
+        try {
+            if (state_->mode_ == blocking_wait_mode::retained_io) {
+                armed = wait_bounds_access::arm_io_deadline<blocking_offload_wait_base, &blocking_offload_wait_base::on_end>(bounds_, *this);
+            } else {
+                armed = bounds_.arm_deadline<blocking_offload_wait_base, &blocking_offload_wait_base::on_end>(*this);
+            }
+        } catch (...) {
+            auto failure = std::current_exception();
+            const std::lock_guard lock(state_->mutex_);
+            if (state_->mode_ == blocking_wait_mode::join && state_->phase_ != blocking_offload_phase::pending) {
+                // Already claimed by a pool thread: transition this waiter
+                // into mandatory-drain mode and rethrow after drain finishes.
+                infra_failure_ = std::move(failure);
+                return completion_.suspend(continuation);
+            }
+            if (state_->waiter_ == this) {
+                state_->waiter_ = nullptr;
+                state_->phase_ = blocking_offload_phase::abandoned;
+                throw;
+            }
+            return completion_.suspend(continuation);
+        }
+    }
+
+    bool cancel_timer = false;
+    bool register_stop = false;
+    bool suspended = false;
+    {
+        const std::lock_guard lock(state_->mutex_);
+        if (!armed) {
+            if (state_->waiter_ == this && !state_->mandatory_drain_locked()) {
+                state_->waiter_ = nullptr;
+                state_->phase_ = blocking_offload_phase::worker_stopping;
+                (void)complete_result(blocking_status::worker_stopping);
+            }
+        } else if (arm_bounds_ && (state_->waiter_ != this || state_->mandatory_drain_locked())) {
+            cancel_timer = true;
+        }
+        suspended = completion_.suspend(continuation);
+        if (!suspended) {
+            cancel_timer = arm_bounds_;
+        } else if (arm_bounds_ && armed && state_->waiter_ == this && !state_->mandatory_drain_locked()) {
+            register_stop = bounds_.token().stoppable();
+        }
+    }
+    if (cancel_timer) {
+        bounds_.cancel_deadline();
+    }
+    if (register_stop) {
+        bounds_.token().register_callback(stop_registration_, [this]() noexcept {
+            on_end(wait_status::cancelled);
+        });
+    }
+    return suspended;
+}
+
+blocking_status blocking_offload_wait_base::prepare_resume() {
+    stop_registration_.reset();
+    const auto outcome = completion_.take_value();
+    if (outcome != blocking_status::completed) {
+        settled_ = true;
+        if (infra_failure_) {
+            std::rethrow_exception(infra_failure_);
+        }
+    }
+    return outcome;
+}
+
+void blocking_offload_wait_base::rethrow_infra_failure() {
+    settled_ = true;
+    std::rethrow_exception(infra_failure_);
+}
+
+void blocking_offload_wait_base::run_completion(worker_completion_node* node) {
+    auto* const waiter = static_cast<blocking_offload_wait_base*>(node);
+    waiter->bounds_.cancel_deadline();
+    waiter->completion_.continuation().resume();
+}
+
+bool blocking_offload_wait_base::complete_result(blocking_status status) noexcept {
+    return completion_.complete(std::move(status));
+}
+
+void blocking_offload_wait_base::wake() noexcept {
+    const auto worker = state_->worker();
+    this->next_ = nullptr;
+    worker.enqueue_completion_or_terminate(*this);
+}
+
+void blocking_offload_wait_base::on_end(wait_status status) noexcept {
+    blocking_offload_wait_base* wake_target = nullptr;
+    {
+        const std::lock_guard lock(state_->mutex_);
+        if (state_->waiter_ != this || state_->mandatory_drain_locked()) {
+            return;
+        }
+        const auto outcome = status == wait_status::cancelled
+            ? blocking_status::cancelled
+            : (status == wait_status::timed_out ? blocking_status::timed_out : blocking_status::worker_stopping);
+        const auto next_phase = status == wait_status::cancelled
+            ? blocking_offload_phase::cancelled
+            : (status == wait_status::timed_out ? blocking_offload_phase::timed_out : blocking_offload_phase::worker_stopping);
+        wake_target = state_->finish_without_payload_locked(next_phase, outcome);
+    }
+    if (wake_target != nullptr) {
+        wake_target->wake();
+    }
+}
+
+blocking_admission_result prepare_blocking_admission(
+    const worker_ref& worker_value,
+    operation_options& options,
+    blocking_wait_mode mode,
+    const std::optional<std::weak_ptr<blocking_pool_access::state_type>>& explicit_pool,
+    const retained_io_token* retained_io,
+    blocking_state_factory make_state,
+    function_ref<move_only_function<void()>(const std::shared_ptr<blocking_offload_state_base>&)> make_job) {
+    const auto reject = [](blocking_status status) noexcept -> blocking_admission_result {
+        return {.state_ = {}, .status_ = status};
+    };
+    const operation_deadline deadline(options.timeout_);
+
+    // Every outcome the wait would decide without the callable is decided
+    // first, so a misplaced, cancelled, or expired call never occupies a pool
+    // thread or queue slot for a result nobody receives.
+    if (!worker_value.is_current()) {
+        throw std::logic_error("blocking work must be awaited on its bound worker");
+    }
+    // Only an omitted pool selects the worker's pool. Expiry is a stopped
+    // explicit destination, not permission to post elsewhere.
+    auto* const bound_pool = explicit_pool ? nullptr : worker_value.blocking_pool();
+    if (!explicit_pool && bound_pool == nullptr) {
+        return reject(blocking_status::unavailable);
+    }
+    if (options.stop_token_.stop_requested()) {
+        return reject(blocking_status::cancelled);
+    }
+    if (deadline.expired()) {
+        return reject(blocking_status::timed_out);
+    }
+    const bool retain_io = mode == blocking_wait_mode::retained_io;
+    if (retained_io != nullptr) {
+        if (!retained_io_available(*retained_io) || retained_io_worker(*retained_io).id() != worker_value.id() || !deadline.deadline()) {
+            return reject(blocking_status::worker_stopping);
+        }
+    } else if (retain_io) {
+        if (!deadline.deadline() || !retained_io_available(worker_value)) {
+            return reject(blocking_status::worker_stopping);
+        }
+    } else if (!worker_value.accepting()) {
+        return reject(blocking_status::worker_stopping);
+    }
+
+    auto pool = explicit_pool ? explicit_pool->lock() : blocking_pool_access::state(*bound_pool);
+    if (!pool) {
+        return reject(blocking_status::pool_stopped);
+    }
+
+    // Reserve pool capacity before allocating exchange/shutdown state so a
+    // saturated or stopped pool pays zero heap allocations or hook locks.
+    std::shared_ptr<blocking_offload_state_base> state;
+    bool worker_stopped_during_admission = false;
+    auto prepare = [&worker_value, deadline, &options, mode, retain_io, make_state, make_job, &state, &worker_stopped_during_admission]() -> move_only_function<void()> {
+        auto candidate = make_state(worker_value, deadline, std::move(options.stop_token_), mode);
+        if (!retain_io && !blocking_offload_state_base::register_shutdown(candidate)) {
+            worker_stopped_during_admission = true;
+            return {};
+        }
+        auto job = make_job(candidate);
+        state = std::move(candidate);
+        return job;
+    };
+    const auto posted = blocking_pool_access::post_factory(std::move(pool), prepare);
+    if (worker_stopped_during_admission) {
+        return reject(blocking_status::worker_stopping);
+    }
+    if (posted != post_status::accepted) {
+        return reject(posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped);
+    }
+    return {.state_ = std::move(state), .status_ = blocking_status::completed};
+}
+
+}  // namespace detail
 
 }  // namespace ruvia

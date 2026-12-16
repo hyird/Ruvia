@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"

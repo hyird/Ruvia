@@ -1,3 +1,5 @@
+#include "ruvia/redis_subscription.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <exception>

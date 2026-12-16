@@ -5,7 +5,7 @@
 #include <string_view>
 
 #include "ruvia/db_config.h"
-#include "ruvia/db_executor.h"
+#include "ruvia/db_sql_literal.h"
 
 namespace ruvia::detail {
 

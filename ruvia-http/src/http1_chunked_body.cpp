@@ -16,6 +16,7 @@
 #include "http_message_access.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/http1_message_body.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"

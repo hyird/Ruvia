@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -24,10 +25,49 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/operation_abort.h"
+#include "ruvia/redis_subscription.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 
 namespace ruvia::detail {
+
+redis_owned_command::redis_owned_command(const redis_owned_command& other) :
+    wire_(other.wire_),
+    inline_size_(other.inline_size_) {
+    if (inline_size_ != 0) {
+        std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+    }
+}
+
+redis_owned_command& redis_owned_command::operator=(const redis_owned_command& other) {
+    if (this != &other) {
+        wire_ = other.wire_;
+        inline_size_ = other.inline_size_;
+        if (inline_size_ != 0) {
+            std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+        }
+    }
+    return *this;
+}
+
+redis_owned_command::redis_owned_command(redis_owned_command&& other) noexcept :
+    wire_(std::move(other.wire_)),
+    inline_size_(std::exchange(other.inline_size_, 0)) {
+    if (inline_size_ != 0) {
+        std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+    }
+}
+
+redis_owned_command& redis_owned_command::operator=(redis_owned_command&& other) noexcept {
+    if (this != &other) {
+        wire_ = std::move(other.wire_);
+        inline_size_ = std::exchange(other.inline_size_, 0);
+        if (inline_size_ != 0) {
+            std::memcpy(inline_.data(), other.inline_.data(), inline_size_);
+        }
+    }
+    return *this;
+}
 
 redis_encoded_script_call make_redis_encoded_script_call(std::string_view sha1, std::span<const std::string_view> keys, std::span<const std::string_view> args) {
     std::size_t arg_count = 3;
@@ -462,6 +502,29 @@ void require_positive_redis_ttl(timeout_duration ttl, const char* message) {
     return detail::decode_redis_ttl(std::move(reply), false);
 }
 
+template <redis_set_previous_value_policy previous_policy, bool has_condition = false, redis_set_condition condition = redis_set_condition::if_absent>
+[[nodiscard]] redis_set_result decode_redis_set_mode(redis_value&& reply_value) {
+    return detail::decode_redis_set_reply(
+        std::move(reply_value),
+        redis_set_options{
+            .condition_ = has_condition ? std::optional<redis_set_condition>(condition) : std::nullopt,
+            .previous_value_ = previous_policy,
+        });
+}
+
+[[nodiscard]] auto select_redis_set_decoder(const redis_set_options& options) -> redis_set_result (*)(redis_value&&) {
+    if (!detail::redis_set_returns_previous(options.previous_value_)) {
+        return &decode_redis_set_mode<redis_set_previous_value_policy::discard>;
+    }
+    if (!options.condition_.has_value()) {
+        return &decode_redis_set_mode<redis_set_previous_value_policy::return_>;
+    }
+    if (*options.condition_ == redis_set_condition::if_absent) {
+        return &decode_redis_set_mode<redis_set_previous_value_policy::return_, true, redis_set_condition::if_absent>;
+    }
+    return &decode_redis_set_mode<redis_set_previous_value_policy::return_, true, redis_set_condition::if_present>;
+}
+
 }  // namespace
 
 redis_executor::redis_executor(detail::redis_client_runtime& runtime, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics) noexcept :
@@ -744,24 +807,7 @@ auto redis_command_set<surface_type>::mget_command(command_surface& self, std::s
 template <typename surface_type>
 auto redis_command_set<surface_type>::set_command(command_surface& self, std::string_view key, std::string_view value, redis_set_options options) -> reply<redis_set_result> {
     auto command = detail::redis_set_args(key, value, options);
-    if (!detail::redis_set_returns_previous(options.previous_value_)) {
-        return typed<redis_set_result>(self, std::move(command), +[](redis_value&& reply_value) {
-            return detail::decode_redis_set_reply(std::move(reply_value), redis_set_options{});
-        });
-    }
-    if (!options.condition_.has_value()) {
-        return typed<redis_set_result>(self, std::move(command), +[](redis_value&& reply_value) {
-            return detail::decode_redis_set_reply(std::move(reply_value), redis_set_options{.previous_value_ = redis_set_previous_value_policy::return_});
-        });
-    }
-    if (*options.condition_ == redis_set_condition::if_absent) {
-        return typed<redis_set_result>(self, std::move(command), +[](redis_value&& reply_value) {
-            return detail::decode_redis_set_reply(std::move(reply_value), redis_set_options{.condition_ = redis_set_condition::if_absent, .previous_value_ = redis_set_previous_value_policy::return_});
-        });
-    }
-    return typed<redis_set_result>(self, std::move(command), +[](redis_value&& reply_value) {
-        return detail::decode_redis_set_reply(std::move(reply_value), redis_set_options{.condition_ = redis_set_condition::if_present, .previous_value_ = redis_set_previous_value_policy::return_});
-    });
+    return typed<redis_set_result>(self, std::move(command), select_redis_set_decoder(options));
 }
 
 template <typename surface_type>

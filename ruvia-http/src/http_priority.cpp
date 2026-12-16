@@ -11,7 +11,7 @@
 #include <variant>
 
 #include "ruvia/http2_frame.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_structured_field.h"
 
 namespace ruvia {

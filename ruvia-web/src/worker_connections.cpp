@@ -48,7 +48,6 @@
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_server_response.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"

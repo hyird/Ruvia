@@ -5,8 +5,6 @@
 // Run on port 8091. POST {"id":"1","name":"Ada","age":30} as JSON to
 // /users, then GET /users/1. GET /users performs the indexed adult search.
 // backend_config.h backend_tls() reads RUVIA_REDIS_TLS/CA/CERT/KEY for Redis transport.
-#include "ruvia/redis_orm.h"
-
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -22,6 +20,9 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/redis_entity.h"
+#include "ruvia/redis_executor.h"
+#include "ruvia/redis_repository.h"
 
 namespace ruvia::examples::redis_orm_example {
 

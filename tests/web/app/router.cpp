@@ -41,7 +41,7 @@
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 #ifdef RUVIA_ENABLE_REDIS
-#include "ruvia/redis_orm.h"
+#include "ruvia/redis_executor.h"
 #include "ruvia/redis_session.h"
 #include "web/db/redis_session_peer.h"
 #endif

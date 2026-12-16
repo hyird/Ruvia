@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/model_containers.h"
+
 TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extraction) {
     const auto obj = ruvia::json_object::parse(R"({"id":42,"name":"ruvia","tags":["http","db"],"nested":{"ok":true}})").value();
     EXPECT_EQ(obj.get<std::int64_t>("id").take_value(), 42);

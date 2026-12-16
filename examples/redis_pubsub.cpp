@@ -22,6 +22,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/middleware.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_subscription.h"
 #include "ruvia/streaming.h"
 
 namespace ruvia::examples::redis_pubsub_example {

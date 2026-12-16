@@ -12,7 +12,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decode_step.h"
 #include "ruvia/http_content_coding.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 
 namespace ruvia {

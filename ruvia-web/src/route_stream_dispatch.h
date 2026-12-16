@@ -22,7 +22,6 @@
 #include "route_table.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"

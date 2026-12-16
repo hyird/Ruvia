@@ -20,11 +20,11 @@
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/db_executor.h"
-#include "ruvia/db_query.h"
+#include "ruvia/db_expr.h"
+#include "ruvia/db_result.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/fixed_string.h"
-#include "ruvia/model_value.h"
+#include "ruvia/model_scalars.h"
 
 namespace ruvia {
 
@@ -424,13 +424,6 @@ consteval bool unique_entity_tuple_members() {
     }(std::make_index_sequence<std::tuple_size_v<tuple_type>>{});
 }
 
-template <typename tuple_type, template <typename> class predicate_type>
-consteval bool all_tuple_members() {
-    return []<std::size_t... i>(std::index_sequence<i...>) consteval {
-        return (predicate_type<std::tuple_element_t<i, tuple_type>>::value && ...);
-    }(std::make_index_sequence<std::tuple_size_v<tuple_type>>{});
-}
-
 template <std::size_t pos, std::size_t len, std::size_t n>
 consteval fixed_string<len + 1> slice_fixed_string(const fixed_string<n>& source) noexcept {
     fixed_string<len + 1> result{};
@@ -483,14 +476,7 @@ struct db_column final {
     static constexpr auto name = field_name;
     using value_type = t_type;
     static constexpr db_data_type data_type = options_type.data_type_ == db_data_type::inferred ? detail::db_entity_type_traits<t_type>::data_type : options_type.data_type_;
-    static_assert(!(options_type.identity_ && options_type.generated_type_ != db_generated_type::none), "db_column cannot combine identity_ with generated_type_");
-    static_assert(!(options_type.read_only_ && (options_type.identity_ || options_type.generated_type_ != db_generated_type::none)), "db_column read_only_ cannot be combined with identity_ or generated_type_");
-    static_assert(options_type.enum_name_.view().empty() || options_type.data_type_ == db_data_type::inferred || options_type.data_type_ == db_data_type::array, "db_column enum_name_ cannot override an explicit non-array data_type_");
-    static_assert(!options_type.identity_ || (!detail::is_std_vector<t_type>::value && detail::is_integer_db_data_type(data_type) && !options_type.nullable_), "db_column identity_ requires a non-null integer column");
-    static_assert(!options_type.version_ || (!detail::is_std_vector<t_type>::value && detail::is_integer_db_data_type(data_type) && !options_type.nullable_), "db_column version_ requires a non-null integer column");
-    static_assert(!options_type.primary_key_ || (!options_type.nullable_ && !options_type.delete_date_), "db_column primary_key_ cannot be nullable_ or delete_date_");
-    static_assert((int{options_type.create_date_} + int{options_type.update_date_} + int{options_type.delete_date_} + int{options_type.version_}) <= 1, "db_column may declare at most one lifecycle role (create_date_, update_date_, delete_date_, or version_)");
-    static_assert(!(options_type.update_date_ || options_type.delete_date_ || options_type.version_) || (options_type.generated_type_ == db_generated_type::none && !options_type.read_only_), "db_column update_date_, delete_date_, and version_ require a writable column");
+    static_assert(detail::valid_db_column_options<t_type>(options_type), "invalid db_column options");
     static consteval auto normalize_options(auto opts) noexcept {
         if (opts.delete_date_) {
             opts.nullable_ = true;
@@ -797,9 +783,7 @@ private:
 namespace detail {
 
 template <typename columns>
-inline constexpr bool sql_columns = []<std::size_t... indices>(std::index_sequence<indices...>) {
-    return (is_db_column<std::tuple_element_t<indices, columns>>::value && ...);
-}(std::make_index_sequence<std::tuple_size_v<columns>>{});
+inline constexpr bool sql_columns = all_tuple_members<columns, ::ruvia::is_db_column>();
 
 }  // namespace detail
 
@@ -833,10 +817,7 @@ class db_field_reference final {
 
 public:
     using entity_type = e_type;
-    using in_value_type = std::conditional_t<
-        std::same_as<raw_value_type, std::string> || std::same_as<raw_value_type, model_string>,
-        std::string_view,
-        std::conditional_t<std::same_as<raw_value_type, model_bytes>, byte_view, raw_value_type>>;
+    using in_value_type = detail::entity_in_value_type<raw_value_type>;
 
     constexpr db_field_reference() noexcept = default;
     explicit constexpr db_field_reference(borrowed_text alias) noexcept :
@@ -1067,119 +1048,6 @@ namespace detail {
 template <typename e_type, fixed_string field_name>
 inline constexpr bool is_db_field_reference_v<db_field_reference<e_type, field_name>> = true;
 }  // namespace detail
-
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator+(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() + std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator+(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) + rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator-(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() - std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator-(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) - rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator*(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() * std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator*(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) * rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator/(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() / std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator/(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) / rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator%(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() % std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator%(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) % rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator&(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() & std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator&(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) & rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator|(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() | std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator|(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) | rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator^(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() ^ std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator^(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) ^ rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator==(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() == std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator==(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) == rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator!=(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() != std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator!=(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) != rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator<(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() < std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator<(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) < rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator<=(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() <= std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator<=(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) <= rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator>(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() > std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator>(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) > rhs.to_expr();
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator>=(const db_field_reference<e_type, field_name>& lhs, v_type&& rhs) {
-    return lhs.to_expr() >= std::forward<v_type>(rhs);
-}
-template <typename e_type, fixed_string field_name, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator>=(v_type&& lhs, const db_field_reference<e_type, field_name>& rhs) {
-    return std::forward<v_type>(lhs) >= rhs.to_expr();
-}
 
 #define RUVIA_DB_COLUMN(name, value_type, ...) ::ruvia::db_column<::ruvia::fixed_string{#name}, value_type __VA_OPT__(, ) __VA_ARGS__>
 #define RUVIA_DB_JOIN_COLUMN(local, referenced) ::ruvia::db_join_column<::ruvia::fixed_string{#local}, ::ruvia::fixed_string{#referenced}>
@@ -1443,6 +1311,91 @@ consteval auto db_primary_key_columns() {
     });
     return result_value;
 }
+
+template <typename entity_type>
+consteval std::string_view delete_date_column() noexcept {
+    std::string_view result{};
+    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+        if constexpr (c_type::options.delete_date_) {
+            result = c_type::name.view();
+        }
+    });
+    return result;
+}
+
+template <typename entity_type>
+consteval std::string_view update_date_column() noexcept {
+    std::string_view result{};
+    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+        if constexpr (c_type::options.update_date_) {
+            result = c_type::name.view();
+        }
+    });
+    return result;
+}
+
+template <typename entity_type>
+consteval std::string_view version_column() noexcept {
+    std::string_view result{};
+    for_each_descriptor<typename entity_type::columns_type>([&]<typename c_type, std::size_t> {
+        if constexpr (c_type::options.version_) {
+            result = c_type::name.view();
+        }
+    });
+    return result;
+}
+
+// Runtime column names resolve against one descriptor table per entity.
+struct db_column_info final {
+    std::string_view name_;
+    bool writable_{false};
+    bool nullable_{false};
+    bool numeric_{false};
+    bool primary_key_{false};
+    bool conflict_updatable_{false};
+};
+
+template <typename e_type>
+inline constexpr auto db_entity_columns = []<typename... columns_type>(std::tuple<columns_type...>*) {
+    return std::array<db_column_info, sizeof...(columns_type)>{
+        db_column_info{
+            columns_type::name.view(),
+            is_writable_db_column<columns_type>(),
+            columns_type::options.nullable_,
+            is_numeric_db_column<columns_type>(),
+            columns_type::options.primary_key_,
+            is_conflict_updatable_db_column<columns_type>(),
+        }...
+    };
+}(static_cast<typename e_type::columns_type*>(nullptr));
+
+template <typename e_type>
+inline constexpr auto db_entity_primary_keys = db_primary_key_columns<e_type>();
+
+struct db_entity_runtime_meta final {
+    std::string_view table_name_{};
+    std::string_view unqualified_table_name_{};
+    std::span<const db_column_info> columns_{};
+    std::span<const std::string_view> primary_keys_{};
+    std::string_view delete_date_column_{};
+    std::string_view update_date_column_{};
+    std::string_view version_column_{};
+};
+
+template <typename e_type>
+inline constexpr db_entity_runtime_meta db_entity_meta{
+    .table_name_ = e_type::table_name(),
+    .unqualified_table_name_ = unqualified_db_name(e_type::table_name()),
+    .columns_ = std::tuple_size_v<typename e_type::columns_type> == 0
+        ? std::span<const db_column_info>{}
+        : std::span<const db_column_info>(db_entity_columns<e_type>),
+    .primary_keys_ = db_primary_key_count<e_type>() == 0
+        ? std::span<const std::string_view>{}
+        : std::span<const std::string_view>(db_entity_primary_keys<e_type>),
+    .delete_date_column_ = delete_date_column<e_type>(),
+    .update_date_column_ = update_date_column<e_type>(),
+    .version_column_ = version_column<e_type>(),
+};
 
 }  // namespace ruvia::detail
 

@@ -26,9 +26,9 @@
 
 #include "db_sql_lexer.h"
 #include "mariadb_driver.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 
 namespace ruvia::detail {

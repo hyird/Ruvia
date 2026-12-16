@@ -20,7 +20,7 @@
 #include "ruvia/db_entity.h"
 #include "ruvia/db_executor.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
-#include "ruvia/db_pg.h"
+#include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
 #include "worker_task_fixture.h"

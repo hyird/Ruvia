@@ -24,7 +24,7 @@
 #include "http_message_framing_fields.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_field_section_budget.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response_body.h"

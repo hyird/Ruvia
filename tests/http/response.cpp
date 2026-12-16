@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_representation.h"

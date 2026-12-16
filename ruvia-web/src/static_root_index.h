@@ -21,7 +21,6 @@
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/static_root.h"
 

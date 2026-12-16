@@ -445,4 +445,768 @@ std::string format_truncate_table(std::string_view table, db_driver driver) {
     return sql;
 }
 
+void select_entity_columns(db_query& query, const db_entity_runtime_meta& meta, std::string_view alias) {
+    const auto qualifier = alias.empty() ? meta.table_name_ : alias;
+    const auto count = meta.columns_.size();
+    std::array<db_selection, 32> inline_columns{};
+    std::vector<db_selection> heap_columns;
+    std::span<db_selection> columns;
+    if (count <= inline_columns.size()) {
+        columns = std::span(inline_columns).first(count);
+    } else {
+        heap_columns.resize(count);
+        columns = heap_columns;
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+        columns[index] = db_expr(db_owned_expression::make_static_column(meta.columns_[index].name_, qualifier, {}));
+    }
+    query.select(std::span<const db_selection>(columns.data(), columns.size()));
+    query.from(meta.table_name_, alias);
+}
+
+void stamp_lifecycle_columns(db_query& query, const db_entity_runtime_meta& meta, std::string_view qualifier) {
+    append_lifecycle_assignments(qualifier, meta.update_date_column_, meta.version_column_, [](std::string_view) noexcept {
+        return false;
+    }, [&query](std::string_view column, const db_expr& value) {
+        query.set(column, value);
+    });
+}
+
+db_expression import_join_predicate(db_query& query, const db_predicate& on, std::string_view root_table, std::string_view alias, std::string_view joined_table, std::string_view join_alias) {
+    if (on.empty()) {
+        return {};
+    }
+    auto imported = on.expression(query, root_table, alias);
+    if (!join_alias.empty() && joined_table != root_table) {
+        imported = db_expr(imported).expression(query, joined_table, join_alias);
+    }
+    return imported;
+}
+
+bool db_map_exists::operator()(db_rows&& rows) const {
+    if (rows.size() != 1) {
+        throw conversion_error(conversion_error::code_type::unexpected_row_count, "database exists did not return exactly one row");
+    }
+    const auto value = rows[0].at("exists").as<bool>();
+    if (!value) {
+        throw conversion_error(conversion_error::code_type::unexpected_null, "database exists column is NULL");
+    }
+    return *value;
+}
+
+task<db_exec_result> completed_db_exec_result(std::uint64_t affected_rows) {
+    co_return db_result_access::make_exec_result(affected_rows);
+}
+
+void db_relation_decoder::resolve_columns(const db_row& row, std::span<const db_column_info> root_columns) {
+    columns_.resize(plan_.column_count());
+    const auto names = row.column_names();
+    const auto resolve = [&](std::string_view name) {
+        constexpr auto absent = (std::numeric_limits<std::size_t>::max)();
+        std::size_t match_index = absent;
+        for (std::size_t idx = 0; idx < names.size(); ++idx) {
+            if (names[idx] == name) {
+                if (match_index != absent) {
+                    throw conversion_error(conversion_error::code_type::invalid_format, "duplicate entity projection name in a relation query");
+                }
+                match_index = idx;
+            }
+        }
+        if (match_index == absent) {
+            throw conversion_error(conversion_error::code_type::missing_column, "relation query must select every mapped entity column");
+        }
+        return match_index;
+    };
+    for (std::size_t i = 0; i < root_columns.size(); ++i) {
+        columns_[i] = resolve(root_columns[i].name_);
+    }
+    for (const auto& node : plan_.nodes()) {
+        for (std::size_t i = 0; i < node.columns_.size(); ++i) {
+            columns_[node.offset_ + i] = resolve(node.columns_[i]);
+        }
+    }
+}
+
+std::optional<std::string_view> db_relation_decoder::field_key_text(const db_field& field, std::string& scratch, bool& used_scratch) {
+    used_scratch = false;
+    if (field.is_null()) {
+        return std::nullopt;
+    }
+    if (const auto text = field.raw_text()) {
+        return text;
+    }
+    if (auto owned = field.as<std::string>()) {
+        scratch = std::move(*owned);
+        used_scratch = true;
+        return std::string_view(scratch);
+    }
+    return std::nullopt;
+}
+
+void db_relation_decoder::store_identity(lookup_key lookup, db_graph_identity identity) {
+    if (lookup.ephemeral_) {
+        lookup.key_.pk_ = owned_keys_.emplace_front(lookup.key_.pk_);
+    }
+    identities_.emplace(lookup.key_, identity);
+}
+
+namespace {
+
+void join_table_impl(db_query& query, const db_entity_runtime_meta& meta, std::string_view alias, db_join_type type, std::string_view joined_table, std::string_view join_alias, const db_predicate& on) {
+    query.join(type, joined_table, join_alias, import_join_predicate(query, on, meta.table_name_, alias, joined_table, join_alias));
+}
+
+void join_builder_impl(db_query& query, const db_entity_runtime_meta& meta, std::string_view alias, db_join_type type, const db_query_builder_core& source, std::string_view join_alias, const db_predicate& on, const db_source_options& options) {
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    query.join(type, source.target(scratch), join_alias, import_join_predicate(query, on, meta.table_name_, alias, source.meta().table_name_, join_alias), options);
+}
+
+void join_query_impl(db_query& query, const db_entity_runtime_meta& meta, std::string_view alias, db_join_type type, const db_query& source, std::string_view join_alias, const db_predicate& on, const db_source_options& options) {
+    query.join(type, source, join_alias, on.expression(query, meta.table_name_, alias), options);
+}
+
+void join_cte_impl(db_query& query, const db_entity_runtime_meta& meta, std::string_view alias, db_join_type type, std::string_view name, std::string_view join_alias, const db_predicate& on) {
+    query.join(type, name, join_alias, on.expression(query, meta.table_name_, alias));
+}
+
+}  // namespace
+
+db_query_builder_core::db_query_builder_core(const db_entity_runtime_meta& meta, const db_statement_runner& runner, std::string_view alias) :
+    meta_(&meta),
+    runner_(runner),
+    alias_(alias.empty() ? meta.unqualified_table_name_ : alias) {
+    select_entity_columns(query_, *meta_, alias_);
+}
+
+void db_query_builder_core::select(std::span<const db_selection> fields) {
+    require_no_join_hydration();
+    for (const auto& field : fields) {
+        if (!field.has_expression() && !field.is_wildcard()) {
+            require_db_column(meta_->columns_, field.column_);
+        }
+    }
+    selected_ = apply_projection(query_, fields, alias_, false, meta_->table_name_);
+}
+
+void db_query_builder_core::add_select(std::span<const db_selection> fields) {
+    require_no_join_hydration();
+    if (fields.empty()) {
+        throw std::invalid_argument("add_select requires at least one field");
+    }
+    for (const auto& field : fields) {
+        if (!field.has_expression() && !field.is_wildcard()) {
+            require_db_column(meta_->columns_, field.column_);
+        }
+    }
+    db_selected_projection implicit;
+    const auto* previous = &selected_;
+    if (selected_.empty()) {
+        implicit.columns_.reserve(meta_->columns_.size());
+        for (const auto& column : meta_->columns_) {
+            implicit.columns_.emplace_back(column.name_);
+        }
+        previous = &implicit;
+    }
+    selected_ = apply_projection(query_, fields, alias_, false, meta_->table_name_, previous);
+}
+
+void db_query_builder_core::from_nothing() {
+    require_plain_projection();
+    query_.clear_source();
+}
+
+void db_query_builder_core::join_table(db_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on) {
+    join_table_impl(query_, *meta_, alias_, type, joined_table, alias, on);
+}
+
+void db_query_builder_core::join_using_table(db_join_type type, std::string_view joined_table, std::string_view alias, std::span<const std::string_view> using_columns) {
+    query_.join_using(type, joined_table, alias, using_columns);
+}
+
+void db_query_builder_core::join_builder(db_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const db_source_options& options) {
+    join_builder_impl(query_, *meta_, alias_, type, source, alias, on, options);
+}
+
+void db_query_builder_core::join_query(db_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const db_source_options& options) {
+    join_query_impl(query_, *meta_, alias_, type, source, alias, on, options);
+}
+
+void db_query_builder_core::join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on) {
+    join_cte_impl(query_, *meta_, alias_, type, name, alias, on);
+}
+
+void db_query_builder_core::join_cte_using(db_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns) {
+    query_.join_using(type, name, alias, using_columns);
+}
+
+void db_query_builder_core::with_query(std::string_view name, const db_query& source, const db_cte_options& options) {
+    if (source.has_writes()) {
+        require_plain_projection();
+    }
+    query_.with(name, source, options);
+}
+
+void db_query_builder_core::with_values(std::string_view name, const db_values_builder& values) {
+    query_.with_columns(name, values.query(), db_cte_materialization::default_, values.columns());
+}
+
+void db_query_builder_core::from_cte(std::string_view name) {
+    require_plain_projection();
+    query_.from(name, alias_);
+}
+
+const db_query& db_query_builder_core::query() const& {
+    require_plain_projection();
+    return query_;
+}
+
+db_expr db_query_builder_core::subquery() const {
+    require_plain_projection();
+    std::optional<db_query> scratch;
+    return db_expr::subquery(target(scratch));
+}
+
+db_predicate db_query_builder_core::exists() const {
+    require_plain_projection();
+    std::optional<db_query> scratch;
+    return db_predicate::exists(target(scratch));
+}
+
+db_predicate db_query_builder_core::not_exists() const {
+    require_plain_projection();
+    std::optional<db_query> scratch;
+    return db_predicate::not_exists(target(scratch));
+}
+
+void db_query_builder_core::combine(db_set_operation operation, const db_query_builder_core& source) {
+    require_plain_projection();
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    query_.combine(operation, source.target(scratch));
+}
+
+void db_query_builder_core::group_by(std::span<const db_expr> expressions) {
+    import_db_expressions(expressions, [this](const db_expr& expression) {
+        return db_expr(import_entity_expression(expression));
+    }, [this](std::span<const db_expr> imported) {
+        query_.group_by(imported);
+    });
+}
+
+void db_query_builder_core::add_group_by(std::span<const db_expr> expressions) {
+    for (const auto& expression : expressions) {
+        query_.add_group_by(import_entity_expression(expression));
+    }
+}
+
+void db_query_builder_core::having(const db_predicate& predicate) {
+    query_.having(import_predicate(predicate));
+}
+
+void db_query_builder_core::and_having(const db_predicate& predicate) {
+    query_.and_having(import_predicate(predicate));
+}
+
+void db_query_builder_core::or_having(const db_predicate& predicate) {
+    query_.or_having(import_predicate(predicate));
+}
+
+void db_query_builder_core::order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
+    query_.order_by(import_entity_expression(expression), direction, nulls);
+}
+
+void db_query_builder_core::add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) {
+    query_.add_order_by(import_entity_expression(expression), direction, nulls);
+}
+
+void db_query_builder_core::order_by_terms(std::span<const db_order_term> terms) {
+    for (const auto& term : terms) {
+        if (term.expression_.empty()) {
+            throw std::invalid_argument("cannot evaluate an empty database expression");
+        }
+    }
+    query_.clear_order();
+    for (const auto& term : terms) {
+        add_order_by(term.expression_, term.direction_, term.nulls_);
+    }
+}
+
+void db_query_builder_core::add_order_by_terms(std::span<const db_order_term> terms) {
+    for (const auto& term : terms) {
+        add_order_by(term.expression_, term.direction_, term.nulls_);
+    }
+}
+
+void db_query_builder_core::distinct(db_set_quantifier quantifier) {
+    query_.distinct(quantifier);
+}
+
+void db_query_builder_core::where(const db_predicate& predicate) {
+    query_.where(import_predicate(predicate));
+}
+
+void db_query_builder_core::and_where(const db_predicate& predicate) {
+    query_.and_where(import_predicate(predicate));
+}
+
+void db_query_builder_core::or_where(const db_predicate& predicate) {
+    query_.or_where(import_predicate(predicate));
+}
+
+void db_query_builder_core::clear_where() {
+    query_.clear_where();
+}
+
+void db_query_builder_core::clear_order() {
+    query_.clear_order();
+}
+
+void db_query_builder_core::offset(std::optional<query_row_count> count) {
+    query_.offset(count);
+}
+
+void db_query_builder_core::limit(std::optional<query_row_count> count) {
+    query_.limit(count);
+}
+
+void db_query_builder_core::with_deleted(db_soft_delete_filter filter) noexcept {
+    with_deleted_ = filter == db_soft_delete_filter::include_deleted;
+}
+
+void db_query_builder_core::cache(const db_cache_options& options) {
+    query_.cache(options);
+}
+
+void db_query_builder_core::lock(const db_lock_options& options) {
+    query_.lock(options);
+}
+
+void db_query_builder_core::clear_lock() {
+    query_.clear_lock();
+}
+
+void db_query_builder_core::apply_find_options(const db_find_options& options) {
+    with_deleted(options.with_deleted_ ? db_soft_delete_filter::include_deleted : db_soft_delete_filter::active_only);
+    if (!options.select_.empty()) {
+        select(options.select_.view());
+    }
+    if (options.cache_) {
+        query_.cache(*options.cache_);
+    }
+    if (!options.where_.empty()) {
+        query_.where(options.where_.expression(query_, meta_->table_name_, alias_));
+    }
+    for (const auto& term : options.order_) {
+        query_.add_order_by(term.expression_.expression(query_, meta_->table_name_, alias_), term.direction_, term.nulls_);
+    }
+    query_.offset(options.offset_).limit(options.limit_);
+    if (options.lock_) {
+        query_.lock(*options.lock_);
+    }
+}
+
+task<db_rows> db_query_builder_core::get_raw_many() const {
+    std::optional<db_query> active_query;
+    const auto& target_query = target(active_query);
+    return runner_.query(target_query);
+}
+
+task<db_stream_result> db_query_builder_core::stream() const {
+    runner_.require_streamable();
+    auto statement = compile();
+    auto sql = std::move(statement).take_sql();
+    auto params = std::move(statement).take_params();
+    return runner_.query_stream_prepared(std::move(sql), std::move(params));
+}
+
+task<std::uint64_t> db_query_builder_core::get_count() const {
+    const auto count = count_query();
+    return runner_.template query_mapped<std::uint64_t>(count, db_map_count{});
+}
+
+task<bool> db_query_builder_core::get_exists() const {
+    auto source_value = unpaged_source();
+    db_query query;
+    query.select(db_expr(query.alias(query.exists(std::move(source_value)), "exists")));
+    query.copy_cache(query_, db_cache_shape::exists);
+    return runner_.template query_mapped<bool>(query, db_map_exists{});
+}
+
+db_statement db_query_builder_core::compile() const {
+    std::optional<db_query> active_query;
+    const auto& target_query = target(active_query);
+    auto prepared = prepare_relation_query(target_query);
+    return (prepared ? *prepared : target_query).compile(runner_.query_driver());
+}
+
+void db_query_builder_core::require_plain_projection() const {
+    if (hydrates()) {
+        throw std::invalid_argument("explicit projections and subqueries require joins without relation hydration");
+    }
+}
+
+void db_query_builder_core::require_no_join_hydration() const {
+    if (hydrates_joins()) {
+        throw std::invalid_argument("explicit projections and subqueries require joins without relation hydration");
+    }
+}
+
+void db_query_builder_core::require_join_hydration_allowed(std::string_view alias) const {
+    if (query_.has_writes()) {
+        throw std::invalid_argument("write CTEs require flat result mapping");
+    }
+    if (!selected_.empty()) {
+        throw std::invalid_argument("relation hydration requires a full entity projection");
+    }
+    if (alias.empty()) {
+        throw std::invalid_argument("relation joins require an alias");
+    }
+}
+
+void db_query_builder_core::require_no_writes_for_relations() const {
+    if (query_.has_writes()) {
+        throw std::invalid_argument("write CTEs require flat result mapping");
+    }
+}
+
+void db_query_builder_core::require_countable_query() const {
+    if (query_.has_writes()) {
+        throw std::invalid_argument("get_many_and_count cannot execute a write CTE twice");
+    }
+}
+
+void db_query_builder_core::require_dto_projection() const {
+    require_plain_projection();
+    if (selected_.empty()) {
+        throw std::invalid_argument("DTO mapping requires an explicit projection");
+    }
+}
+
+db_expression db_query_builder_core::import_entity_expression(const db_expr& expression) {
+    return expression.expression(query_, meta_->table_name_, alias_);
+}
+
+db_expression db_query_builder_core::import_predicate(const db_predicate& predicate) {
+    return predicate.expression(query_, meta_->table_name_, alias_);
+}
+
+const db_query& db_query_builder_core::target(std::optional<db_query>& scratch) const {
+    scratch = effective_query();
+    return scratch ? *scratch : query_;
+}
+
+db_query db_query_builder_core::owned_target() const {
+    auto filtered = effective_query();
+    return filtered ? std::move(*filtered) : query_.clone();
+}
+
+db_query db_query_builder_core::single_row_query() const {
+    auto query = owned_target();
+    query.limit_to_at_most_one();
+    // An id-keyed cache includes the derived result shape.
+    query.copy_cache(query_, db_cache_shape::one);
+    return query;
+}
+
+db_query db_query_builder_core::unpaged_source() const {
+    auto query = owned_target();
+    query.clear_order().clear_lock().limit(std::nullopt).offset(std::nullopt);
+    return query;
+}
+
+std::optional<db_query> db_query_builder_core::effective_query() const {
+    if (!meta_->delete_date_column_.empty() && !with_deleted_) {
+        auto filtered = query_.clone();
+        const auto qualifier = alias_.empty() ? meta_->table_name_ : std::string_view(alias_);
+        filtered.and_where(filtered.unary(db_unary_operator::is_null, filtered.column(meta_->delete_date_column_, qualifier)));
+        return filtered;
+    }
+    return std::nullopt;
+}
+
+std::optional<db_query> db_query_builder_core::prepare_relation_query(const db_query& target_query) const {
+    if (hydrates_joins()) {
+        return db_relation_plan::prepare_entity_read(target_query, meta_->primary_keys_, alias_, runner_.query_driver());
+    }
+    return std::nullopt;
+}
+
+db_query db_query_builder_core::count_query() const {
+    auto source_value = unpaged_source();
+    if (hydrates_joins()) {
+        db_query roots;
+        for (const auto key : meta_->primary_keys_) {
+            roots.add_select(db_expr(roots.column(key, "__ruvia_count_roots")));
+        }
+        roots.from(std::move(source_value), "__ruvia_count_roots").distinct();
+        source_value = std::move(roots);
+    }
+    db_query count;
+    const std::array args{count.star()};
+    count.select(db_expr(count.alias(count.aggregate("count", args), "count"))).from(std::move(source_value), "count_source");
+    count.copy_cache(query_, db_cache_shape::count);
+    return count;
+}
+
+db_write_builder_core::db_write_builder_core(const db_entity_runtime_meta& meta, const db_statement_runner& runner, db_query query, bool inserting, std::string_view alias, std::span<const std::string_view> inserted_columns) :
+    meta_(&meta),
+    runner_(runner),
+    query_(std::move(query)),
+    inserting_(inserting),
+    alias_(alias) {
+    record_inserted_columns(inserted_columns);
+}
+
+db_write_builder_core db_write_builder_core::make_update(const db_entity_runtime_meta& meta, const db_statement_runner& runner, std::string_view alias) {
+    db_query query;
+    query.update(meta.table_name_, alias);
+    stamp_lifecycle_columns(query, meta, alias.empty() ? meta.table_name_ : alias);
+    return db_write_builder_core(meta, runner, std::move(query), false, alias);
+}
+
+db_write_builder_core db_write_builder_core::make_delete(const db_entity_runtime_meta& meta, const db_statement_runner& runner, std::string_view alias) {
+    db_query query;
+    query.delete_from(meta.table_name_, alias);
+    return db_write_builder_core(meta, runner, std::move(query), false, alias);
+}
+
+db_write_builder_core db_write_builder_core::make_insert(const db_entity_runtime_meta& meta, const db_statement_runner& runner, std::string_view alias) {
+    db_query query;
+    query.insert_into(meta.table_name_, {}, alias);
+    return db_write_builder_core(meta, runner, std::move(query), true, alias);
+}
+
+void db_write_builder_core::where(const db_predicate& predicate) {
+    require_condition(predicate);
+    query_.where(predicate.expression(query_, meta_->table_name_, alias_));
+}
+
+void db_write_builder_core::and_where(const db_predicate& predicate) {
+    require_condition(predicate);
+    query_.and_where(predicate.expression(query_, meta_->table_name_, alias_));
+}
+
+void db_write_builder_core::or_where(const db_predicate& predicate) {
+    require_condition(predicate);
+    query_.or_where(predicate.expression(query_, meta_->table_name_, alias_));
+}
+
+void db_write_builder_core::set_assignment(const db_assignment& assignment) {
+    query_.set(prepare_assignment(assignment));
+}
+
+void db_write_builder_core::set_assignments(std::span<const db_assignment> assignments) {
+    if (assignments.empty()) {
+        throw std::invalid_argument("SET requires at least one writable column");
+    }
+    std::array<db_assignment, 32> inline_staged{};
+    std::vector<db_assignment> heap_staged;
+    std::span<db_assignment> staged;
+    if (assignments.size() <= inline_staged.size()) {
+        staged = std::span(inline_staged).first(assignments.size());
+    } else {
+        heap_staged.resize(assignments.size());
+        staged = heap_staged;
+    }
+    for (std::size_t index = 0; index < assignments.size(); ++index) {
+        staged[index] = prepare_assignment(assignments[index]);
+    }
+    query_.set(std::span<const db_assignment>(staged.data(), staged.size()));
+}
+
+void db_write_builder_core::apply_dirty_assignments(std::span<const db_assignment> staged) {
+    if (staged.empty() && meta_->update_date_column_.empty() && meta_->version_column_.empty()) {
+        throw std::invalid_argument("SET requires at least one writable column");
+    }
+    query_.set(staged);
+}
+
+void db_write_builder_core::join_table(db_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on) {
+    join_table_impl(query_, *meta_, alias_, type, joined_table, alias, on);
+}
+
+void db_write_builder_core::join_builder(db_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const db_source_options& options) {
+    join_builder_impl(query_, *meta_, alias_, type, source, alias, on, options);
+}
+
+void db_write_builder_core::join_query(db_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const db_source_options& options) {
+    join_query_impl(query_, *meta_, alias_, type, source, alias, on, options);
+}
+
+void db_write_builder_core::join_cte(db_join_type type, std::string_view name, std::string_view alias, const db_predicate& on) {
+    join_cte_impl(query_, *meta_, alias_, type, name, alias, on);
+}
+
+void db_write_builder_core::insert_from_builder(std::span<const std::string_view> columns, const db_query_builder_core& source) {
+    require_inserting("insert_from requires an insert builder");
+    source.require_plain_projection();
+    source.raw_query().require_select_query();
+    validate_insert_columns(meta_->columns_, columns);
+    const auto count = source.selected().empty() ? source.meta().columns_.size() : source.selected().columns_.size();
+    if (!source.selected().wildcard_ && count != columns.size()) {
+        throw std::invalid_argument("insert_from projection and target column counts differ");
+    }
+    std::optional<db_query> scratch;
+    query_.insert_into(meta_->table_name_, columns, alias_).insert_from(source.target(scratch));
+    inserted_mask_ = 0;
+    inserted_overflow_.clear();
+    record_inserted_columns(columns);
+}
+
+void db_write_builder_core::insert_from_query(std::span<const std::string_view> columns, const db_query& source) {
+    require_inserting("insert_from requires an insert builder");
+    source.require_select_query();
+    validate_insert_columns(meta_->columns_, columns);
+    query_.insert_into(meta_->table_name_, columns, alias_).insert_from(source);
+    inserted_mask_ = 0;
+    inserted_overflow_.clear();
+    record_inserted_columns(columns);
+}
+
+void db_write_builder_core::on_conflict(const db_conflict_options& options) {
+    require_inserting("on_conflict requires an insert builder");
+    std::array<std::string_view, 64> inline_inserted{};
+    std::vector<std::string_view> heap_inserted;
+    std::span<const std::string_view> inserted;
+    const auto mask_limit = (std::min)(meta_->columns_.size(), std::size_t{64});
+    if (inserted_overflow_.empty()) {
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < mask_limit; ++i) {
+            if ((inserted_mask_ & (std::uint64_t{1} << i)) != 0) {
+                inline_inserted[count++] = meta_->columns_[i].name_;
+            }
+        }
+        inserted = std::span<const std::string_view>(inline_inserted.data(), count);
+    } else {
+        heap_inserted.reserve(meta_->columns_.size());
+        for (std::size_t i = 0; i < mask_limit; ++i) {
+            if ((inserted_mask_ & (std::uint64_t{1} << i)) != 0) {
+                heap_inserted.push_back(meta_->columns_[i].name_);
+            }
+        }
+        heap_inserted.insert(heap_inserted.end(), inserted_overflow_.begin(), inserted_overflow_.end());
+        inserted = heap_inserted;
+    }
+    std::array<db_assignment, 64> inline_updates{};
+    std::vector<db_assignment> heap_updates;
+    std::span<db_assignment> updates;
+    if (meta_->columns_.size() <= inline_updates.size()) {
+        updates = std::span<db_assignment>(inline_updates.data(), meta_->columns_.size());
+    } else {
+        heap_updates.resize(meta_->columns_.size());
+        updates = heap_updates;
+    }
+    apply_entity_upsert(query_, meta_->columns_, updates, inserted, options, runner_.query_driver(), meta_->table_name_, qualifier(), meta_->update_date_column_, meta_->version_column_);
+}
+
+void db_write_builder_core::with_query(std::string_view name, const db_query& source, const db_cte_options& options) {
+    query_.with(name, source, options);
+}
+
+void db_write_builder_core::with_values(std::string_view name, const db_values_builder& values) {
+    query_.with_columns(name, values.query(), db_cte_materialization::default_, values.columns());
+}
+
+void db_write_builder_core::returning(std::span<const db_selection> fields) {
+    if (fields.empty()) {
+        const auto count = meta_->columns_.size();
+        std::array<db_selection, 32> inline_expressions{};
+        std::vector<db_selection> heap_expressions;
+        std::span<db_selection> expressions;
+        if (count <= inline_expressions.size()) {
+            expressions = std::span(inline_expressions).first(count);
+        } else {
+            heap_expressions.resize(count);
+            expressions = heap_expressions;
+        }
+        for (std::size_t index = 0; index < count; ++index) {
+            expressions[index] = db_expr(query_.column(meta_->columns_[index].name_, qualifier()));
+        }
+        query_.returning(std::span<const db_selection>(expressions.data(), expressions.size()));
+        selected_.columns_.clear();
+        selected_.wildcard_ = false;
+    } else {
+        for (const auto& field : fields) {
+            if (!field.has_expression() && !field.is_wildcard()) {
+                require_db_column(meta_->columns_, field.column_);
+            }
+        }
+        selected_ = apply_projection(query_, fields, qualifier(), true, meta_->table_name_);
+    }
+}
+
+task<db_exec_result> db_write_builder_core::execute() const {
+    validate();
+    return runner_.execute(query_);
+}
+
+task<db_rows> db_write_builder_core::get_raw_many() const {
+    require_returning("get_raw_many requires RETURNING", false);
+    return runner_.query(query_);
+}
+
+db_statement db_write_builder_core::compile() const {
+    validate();
+    return query_.compile(runner_.query_driver());
+}
+
+const db_query& db_write_builder_core::query() const& {
+    validate();
+    return query_;
+}
+
+void db_write_builder_core::require_inserting(const char* message) const {
+    if (!inserting_) {
+        throw std::invalid_argument(message);
+    }
+}
+
+void db_write_builder_core::record_inserted_columns(std::span<const std::string_view> columns) {
+    for (std::size_t i = 0; i < meta_->columns_.size(); ++i) {
+        const auto& column = meta_->columns_[i];
+        if (!column.writable_ || std::ranges::find(columns, column.name_) == columns.end()) {
+            continue;
+        }
+        if (i < 64) {
+            inserted_mask_ |= (std::uint64_t{1} << i);
+        } else if (std::ranges::find(inserted_overflow_, column.name_) == inserted_overflow_.end()) {
+            inserted_overflow_.push_back(column.name_);
+        }
+    }
+}
+
+void db_write_builder_core::validate() const {
+    if (!inserting_ && !query_.has_where()) {
+        throw std::invalid_argument("repository update/delete requires a condition");
+    }
+}
+
+void db_write_builder_core::require_returning(const char* message, bool require_explicit_projection) const {
+    validate();
+    if (!query_.returns_rows()) {
+        throw std::invalid_argument(message);
+    }
+    if (require_explicit_projection && selected_.empty()) {
+        throw std::invalid_argument("DTO returning requires an explicit projection");
+    }
+}
+
+std::string_view db_write_builder_core::qualifier() const& noexcept {
+    return alias_.empty() ? meta_->table_name_ : std::string_view(alias_);
+}
+
+db_assignment db_write_builder_core::prepare_assignment(const db_assignment& assignment) {
+    if (!require_db_column(meta_->columns_, assignment.column_).writable_ || assignment.empty()) {
+        throw std::invalid_argument("SET requires a writable entity column and expression");
+    }
+    return {assignment.column_, db_expr(assignment.expression(query_, meta_->table_name_, alias_), {}, db_qualifier_binding::explicit_alias)};
+}
+
+void db_write_builder_core::require_condition(const db_predicate& condition) const {
+    if (inserting_ || condition.empty()) {
+        throw std::invalid_argument("write WHERE requires an update/delete builder and a nonempty condition");
+    }
+}
+
 }  // namespace ruvia::detail

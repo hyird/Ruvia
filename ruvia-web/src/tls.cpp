@@ -40,8 +40,8 @@
 #endif
 
 #include "openssl_raii.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/dns_resolver.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 
 namespace ruvia::detail {

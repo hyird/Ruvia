@@ -17,7 +17,7 @@
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"

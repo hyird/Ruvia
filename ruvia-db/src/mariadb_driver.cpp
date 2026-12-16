@@ -37,7 +37,6 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/event_loop_ref.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 
 namespace ruvia::detail {

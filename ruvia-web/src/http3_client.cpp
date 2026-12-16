@@ -45,7 +45,6 @@
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"

@@ -108,6 +108,40 @@ namespace ruvia {
     return true;
 }
 
+[[nodiscard]] constexpr bool http_ascii_starts_with_ignore_case(std::string_view text, std::string_view prefix) noexcept {
+    return text.size() >= prefix.size() && http_ascii_equals_ignore_case(text.substr(0, prefix.size()), prefix);
+}
+
+[[nodiscard]] constexpr bool http_ascii_ends_with_ignore_case(std::string_view text, std::string_view suffix) noexcept {
+    return text.size() >= suffix.size() && http_ascii_equals_ignore_case(text.substr(text.size() - suffix.size()), suffix);
+}
+
+namespace detail {
+inline void http_ascii_lowercase_in_place(char* out, std::size_t size) noexcept {
+    std::size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, out + i, 8);
+        const std::uint64_t clean = w & 0x7f7f7f7f7f7f7f7fULL;
+        const std::uint64_t upper_high = ~w & (clean + 0x3f3f3f3f3f3f3f3fULL) & ~(clean + 0x2525252525252525ULL) & 0x8080808080808080ULL;
+        if (upper_high != 0) {
+            w |= (upper_high >> 2);
+            std::memcpy(out + i, &w, 8);
+        }
+    }
+    for (; i < size; ++i) {
+        out[i] = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(out[i])));
+    }
+}
+}  // namespace detail
+
+// Owning copy of `text` with ASCII letters lowercased; other bytes are kept.
+[[nodiscard]] inline std::string http_ascii_lowercase(std::string_view text) {
+    std::string result(text);
+    detail::http_ascii_lowercase_in_place(result.data(), result.size());
+    return result;
+}
+
 // Text in static storage, checked at compile time.
 class static_text final {
 public:

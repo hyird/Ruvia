@@ -575,13 +575,60 @@ struct http_server_callbacks final {
     connection_close_callback connection_close_{};
 };
 
+// Pre-start listener/trusted-proxy configuration and stop-request surface
+// shared by http_server and http_server_group. Members are defined in the
+// library and instantiated there for both standalone hosts.
+template <typename derived_type>
+class standalone_host_configuration {
+public:
+    // Before start only: stages owned listener configuration without loading
+    // credentials; start() loads and checks it, dispatch_ included.
+    // append_listener(config) appends one staged listener; set_listeners()
+    // replaces staged listeners; clear_listeners() clears staged listeners.
+    // Runtime additions use add_listener().
+    derived_type& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
+    derived_type& append_listener(listen_config) && = delete;
+    derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
+    derived_type& set_listeners(argument_list<listen_config>) && = delete;
+    derived_type& clear_listeners() & RUVIA_LIFETIMEBOUND;
+    derived_type& clear_listeners() && = delete;
+
+    // Before start only. Replaces the complete trusted set atomically on every
+    // worker; invalid CIDRs leave it unchanged. An empty config or
+    // clear_trusted_proxies() trusts no forwarded headers.
+    derived_type& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
+    derived_type& set_trusted_proxies(trusted_proxy_config) && = delete;
+    derived_type& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
+    derived_type& clear_trusted_proxies() && = delete;
+
+    // Any thread; requests the stop of this host only, not of unrelated work
+    // on the loop(s). Destruction requests the same stop. Caller loops must
+    // keep running until shutdown() completes, or their own retirement has
+    // joined the stop callback. shutdown() also requests it, then waits for
+    // retirement.
+    void request_stop() & noexcept;
+    void request_stop() && = delete;
+
+private:
+    friend derived_type;
+
+    standalone_host_configuration() = default;
+    ~standalone_host_configuration() = default;
+    standalone_host_configuration(const standalone_host_configuration&) = delete;
+    standalone_host_configuration& operator=(const standalone_host_configuration&) = delete;
+    standalone_host_configuration(standalone_host_configuration&&) = delete;
+    standalone_host_configuration& operator=(standalone_host_configuration&&) = delete;
+};
+
 // One inbound service host on a caller-owned event loop. No application,
 // controller registry, business thread or process signal handler is involved.
 // Windows listeners reuse the dedicated native acceptor. Runtime scheduling
 // fields in server_config belong to the caller's loop; limits apply here to
 // this one worker. The host owns callbacks until every session has retired;
 // they are released on the loop once shutdown has joined every session.
-class http_server final {
+// Pre-start listener/trusted-proxy configuration (owner loop, before start)
+// and request_stop() come from standalone_host_configuration<http_server>.
+class http_server final : public standalone_host_configuration<http_server> {
 public:
     http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config = {});
     ~http_server();
@@ -590,17 +637,6 @@ public:
     http_server(http_server&&) = delete;
     http_server& operator=(http_server&&) = delete;
 
-    // Owner loop, before start only: stages owned configuration without
-    // loading credentials; start() loads and checks it, dispatch_ included.
-    // append_listener(config) appends one staged listener; set_listeners()
-    // replaces staged listeners; clear_listeners() clears staged listeners.
-    // Runtime additions use add_listener().
-    http_server& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
-    http_server& append_listener(listen_config) && = delete;
-    http_server& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
-    http_server& set_listeners(argument_list<listen_config>) && = delete;
-    http_server& clear_listeners() & RUVIA_LIFETIMEBOUND;
-    http_server& clear_listeners() && = delete;
     // 整批准备并共享一次提交/回滚；所有配置均就绪后才返回。单个配置用单元素列表。
     // 地址/TLS 配置在调用时复制，继承 socket 的所有权同时转入，包括冷任务。
     [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
@@ -609,7 +645,7 @@ public:
     task<void> add_listener(listen_config) && = delete;
     // Stages or adds a TCP/TLS service without binding a listening socket.
     // http_/https_ identify it for adopt(); HTTP/3, inherited listeners and
-    // automatic redirects require listen() instead.
+    // automatic redirects require append_listener() / set_listeners() instead.
     [[nodiscard]] task<void> add_connection_service(listen_config config) &;
     task<void> add_connection_service(listen_config) && = delete;
     // Takes ownership even on failure. The socket must be connected and not
@@ -621,12 +657,6 @@ public:
     void adopt(const listener_endpoint& service, native_socket socket, adopt_options options = {}) &;
     void adopt(const listener_endpoint&, native_socket, adopt_options = {}) && = delete;
 
-    // Before start only. Replaces the complete trusted set atomically; invalid
-    // CIDRs leave it unchanged. An empty config or clear_trusted_proxies() trusts no forwarded headers.
-    http_server& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    http_server& set_trusted_proxies(trusted_proxy_config) && = delete;
-    http_server& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    http_server& clear_trusted_proxies() && = delete;
     // Owner loop only. Starts every staged service once; a failure closes and
     // joins all prepared resources before propagating. An empty host may start
     // and have services added later.
@@ -661,12 +691,6 @@ public:
     [[nodiscard]] task<bool> close_connection(std::uint64_t connection_id) &;
     task<bool> close_connection(std::uint64_t) && = delete;
 
-    // Any thread; requests the stop of this host only, not of unrelated work
-    // on the loop. Destruction requests the same stop. The loop must keep
-    // running until shutdown() completes, or its own retirement has joined the
-    // stop callback. shutdown() also requests it, then waits for retirement.
-    void request_stop() & noexcept;
-    void request_stop() && = delete;
     [[nodiscard]] task<void> shutdown() &;
     task<void> shutdown() && = delete;
     // Any thread.
@@ -675,6 +699,8 @@ public:
     const worker_ref& worker() const&& = delete;
 
 private:
+    friend class standalone_host_configuration<http_server>;
+
     // A one-member http_server_group_state: one implementation serves both hosts.
     std::shared_ptr<detail::http_server_group_state> state_;
 };
@@ -686,6 +712,8 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // loops and resume on the explicit caller worker (which may itself be a
 // member). Drive live loops until shutdown completes. request_stop() never stops
 // caller loops; member retirement stops the group.
+// Pre-start listener/trusted-proxy configuration (any thread, before start)
+// and request_stop() come from standalone_host_configuration<http_server_group>.
 //
 // Each member serves its connections with its own callbacks, which the
 // factory builds -- for example a per-worker router that the request_stream_
@@ -697,7 +725,7 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // throws std::invalid_argument. Shared thread-safe targets remain supported.
 // A throwing factory fails that operation and closes every member; callbacks
 // already built retire on their own loops after their sessions, as at shutdown.
-class http_server_group final : public listener_controls {
+class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group> {
 public:
     http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config = {});
     ~http_server_group();
@@ -706,23 +734,8 @@ public:
     http_server_group(http_server_group&&) = delete;
     http_server_group& operator=(http_server_group&&) = delete;
 
-    // Any thread, before start only. start() loads and checks the staged
-    // configuration, dispatch_ included.
-    http_server_group& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
-    http_server_group& append_listener(listen_config) && = delete;
-    http_server_group& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
-    http_server_group& set_listeners(argument_list<listen_config>) && = delete;
-    http_server_group& clear_listeners() & RUVIA_LIFETIMEBOUND;
-    http_server_group& clear_listeners() && = delete;
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
     task<void> add_connection_service(worker_ref, listen_config) && = delete;
-    // Before start only; replaces the complete set on every worker. Parsing
-    // and allocation finish before publication; invalid input changes nothing.
-    // An empty config or clear_trusted_proxies() trusts no forwarded headers.
-    http_server_group& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    http_server_group& set_trusted_proxies(trusted_proxy_config) && = delete;
-    http_server_group& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    http_server_group& clear_trusted_proxies() && = delete;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without
     // cancelling unrelated caller work.
@@ -732,9 +745,6 @@ public:
     // As http_server::adopt() otherwise.
     [[nodiscard]] task<void> adopt(worker_ref caller, std::size_t worker_index, const listener_endpoint& service, native_socket socket, adopt_options options = {}) &;
     task<void> adopt(worker_ref, std::size_t, const listener_endpoint&, native_socket, adopt_options = {}) && = delete;
-    // Any thread; as http_server::request_stop().
-    void request_stop() & noexcept;
-    void request_stop() && = delete;
     [[nodiscard]] task<void> shutdown(worker_ref caller) &;
     task<void> shutdown(worker_ref) && = delete;
     [[nodiscard]] std::size_t worker_count() const noexcept;
@@ -742,6 +752,8 @@ public:
     const worker_ref& worker(std::size_t) const&& = delete;
 
 private:
+    friend class standalone_host_configuration<http_server_group>;
+
     explicit http_server_group(std::shared_ptr<detail::http_server_group_state> state);
     std::shared_ptr<detail::http_server_group_state> state_;
 };

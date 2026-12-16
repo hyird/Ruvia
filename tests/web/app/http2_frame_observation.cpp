@@ -20,6 +20,7 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/controller.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"

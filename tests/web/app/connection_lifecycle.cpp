@@ -27,6 +27,7 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_server.h"

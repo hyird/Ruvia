@@ -15,7 +15,7 @@
 #include "http_date_parts.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 
 namespace ruvia::detail {
 

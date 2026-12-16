@@ -70,7 +70,7 @@ public:
     // one of several lines (Location, Content-Type): repeated when two or more
     // lines carry `name`. The found value borrows this head.
     [[nodiscard]] http_unique_field_lookup unique_header(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND {
-        return find_unique_http_header(headers_, name);
+        return headers_.find_unique(name);
     }
     http_unique_field_lookup unique_header(std::string_view name) const&& = delete;
 
@@ -94,7 +94,7 @@ private:
 };
 
 inline std::optional<std::string_view> http_client_response_head::header(std::string_view name) const& noexcept {
-    return find_first_http_header(headers_, name);
+    return headers_.find(name);
 }
 
 }  // namespace ruvia

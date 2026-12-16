@@ -19,13 +19,16 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"

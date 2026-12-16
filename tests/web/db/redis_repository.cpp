@@ -1,3 +1,5 @@
+#include "ruvia/redis_repository.h"
+
 #include <algorithm>
 #include <array>
 #include <barrier>
@@ -42,9 +44,10 @@
 #include "redis_peer.h"
 #include "redis_test_harness.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/entity_interop.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/model_json.h"
-#include "ruvia/redis_orm.h"
+#include "ruvia/redis_entity.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_pool.h"

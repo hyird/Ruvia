@@ -14,7 +14,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_transfer_coding.h"
 
 namespace ruvia::detail {

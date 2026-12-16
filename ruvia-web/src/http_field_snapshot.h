@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ruvia/http_field_section_budget.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 

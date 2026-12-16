@@ -10,8 +10,10 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 

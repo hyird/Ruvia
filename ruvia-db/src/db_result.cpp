@@ -1,3 +1,5 @@
+#include "ruvia/db_result.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -20,7 +22,6 @@
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/db_executor.h"
 #include "ruvia/function_ref.h"
 
 namespace ruvia {

@@ -8,7 +8,9 @@
 
 #include "http_compression_codec.h"
 #include "http_field_text.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_codec.h"
+#include "ruvia/http_field_syntax.h"
 
 namespace ruvia {
 

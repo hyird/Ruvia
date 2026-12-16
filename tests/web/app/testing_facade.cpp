@@ -26,7 +26,9 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_content_coding.h"

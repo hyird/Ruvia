@@ -44,7 +44,6 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"

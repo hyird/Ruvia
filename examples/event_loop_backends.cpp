@@ -18,7 +18,9 @@
 #include "ruvia/db_executor.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/middleware.h"
-#include "ruvia/redis_orm.h"
+#include "ruvia/redis_entity.h"
+#include "ruvia/redis_executor.h"
+#include "ruvia/redis_repository.h"
 #include "ruvia/worker_pool.h"
 
 namespace ruvia::examples::event_loop_backends_example {

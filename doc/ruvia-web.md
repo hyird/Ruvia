@@ -10,12 +10,12 @@
 - [4. 应用与 Worker 运行时](#web-runtime)：`"ruvia/app.h"`、`"ruvia/env.h"`、`"ruvia/web_worker.h"`、`"ruvia/worker_services.h"`、`"ruvia/worker_capability.h"`
 - [5. 服务器、监听、TLS、端点桥接与入站预算](#web-server)：`"ruvia/http_server.h"`、`"ruvia/connection_transport.h"`、`"ruvia/server_connection.h"`、`"ruvia/server_observation.h"`、`"ruvia/tls_config.h"`、`"ruvia/tls_certificate_store.h"`、`"ruvia/asio_ip_endpoint.h"`、`"ruvia/inbound_buffer.h"`、`"ruvia/tls_client_hello.h"`、`"ruvia/http3_quic_tls.h"`、`"ruvia/quic_connection_id.h"`
 - [6. 路由与控制器](#web-routing)：`"ruvia/controller.h"`、`"ruvia/router.h"`
-- [7. 请求上下文、响应与 HTTP 错误](#web-context)：`"ruvia/context.h"`、`"ruvia/http_error.h"`
+- [7. 请求上下文、响应与 HTTP 错误](#web-context)：`"ruvia/context.h"`、`"ruvia/connection_info.h"`、`"ruvia/http_error.h"`
 - [8. 中间件、安全、限流与会话](#web-middleware)：`"ruvia/middleware.h"`、`"ruvia/security_middleware.h"`、`"ruvia/rate_limiting.h"`、`"ruvia/session.h"`
 - [9. 请求流、流式响应、WebSocket 与隧道](#web-streaming)：`"ruvia/request_stream.h"`、`"ruvia/streaming.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/duplex_byte_transport.h"`、`"ruvia/websocket_runtime.h"`
 - [10. 静态文件](#web-static)：`"ruvia/static_root.h"`
 - [11. 出站客户端与异步拨号](#web-client)：`"ruvia/client_transport_config.h"`、`"ruvia/http_client_types.h"`、`"ruvia/http_client.h"`、`"ruvia/tcp_client.h"`、`"ruvia/dns_resolver.h"`、`"ruvia/client_tls.h"`、`"ruvia/client_tcp_transport.h"`
-- [12. 声明式模型、JSON/Form 编解码、校验与请求绑定](#web-model)：`"ruvia/model_value.h"`、`"ruvia/json_codec.h"`、`"ruvia/json_value.h"`、`"ruvia/model_schema.h"`、`"ruvia/model_json.h"`、`"ruvia/model_form.h"`、`"ruvia/validation_issue.h"`、`"ruvia/model_binding.h"`
+- [12. 声明式模型、JSON/Form 编解码、校验与请求绑定](#web-model)：`"ruvia/model_scalars.h"`、`"ruvia/model_containers.h"`、`"ruvia/json_codec.h"`、`"ruvia/json_value.h"`、`"ruvia/model_rules.h"`、`"ruvia/model_schema.h"`、`"ruvia/model_wire_dispatch.h"`、`"ruvia/model_json.h"`、`"ruvia/model_form.h"`、`"ruvia/validation_issue.h"`、`"ruvia/model_binding.h"`
 - [13. JWT](#web-jwt)：`"ruvia/jwt.h"`、`"ruvia/jwt_model.h"`
 - [14. 内存测试门面](#web-testing)：`"ruvia/test_app.h"`
 - [15. 密码学字节原语](#web-crypto)：`"ruvia/crypto.h"`
@@ -29,7 +29,7 @@
 ## 1. 定位、Target 与公开头
 
 - **定位**：`ruvia::web` 是 Ruvia 的纯 Web 应用框架与异步 I/O 驱动层：服务器与监听、路由与控制器、中间件、声明式请求绑定、静态文件、限流、会话抽象、TLS / QUIC、出站 HTTP / TCP 客户端、JWT 与密码学原语；**零数据库 / Redis 依赖与零 DB / Redis 条件宏**（数据访问层独立位于可选 target [`ruvia::db`](ruvia-db.md)）。
-- **依赖方向**：公开链接 [`ruvia::core`](ruvia-core.md)（协程、事件循环、阻塞池、停止令牌）与 [`ruvia::http`](ruvia-http.md)（Sans-I/O 协议引擎）；本手册只描述 `ruvia-web/include/ruvia/` 安装头（50 个，含声明式模型 / JSON / Form / 校验原语）中的非 `detail` 公开 API，来自其他 target 的类型只链接到其所有者文档。
+- **依赖方向**：公开链接 [`ruvia::core`](ruvia-core.md)（协程、事件循环、阻塞池、停止令牌）与 [`ruvia::http`](ruvia-http.md)（Sans-I/O 协议引擎）；本手册只描述 `ruvia-web/include/ruvia/` 安装头（51 个，含声明式模型 / JSON / Form / 校验原语）中的非 `detail` 公开 API，来自其他 target 的类型只链接到其所有者文档。
 - **命名空间**：全部公开符号位于 `namespace ruvia`；`detail` 命名空间与 `RUVIA_DETAIL_*` 宏不是公开契约。
 
 <a id="web-cmake"></a>
@@ -43,7 +43,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 
 | CMake 选项 | 默认值 | `ruvia::web` 新增内容 | Web 追加的依赖 |
 | --- | --- | --- | --- |
-| `RUVIA_BUILD_WEB` | `ON` | 48 个无条件公开安装头；要求 `RUVIA_BUILD_CORE` 与 `RUVIA_BUILD_HTTP` | `OpenSSL 3.0+`（`SSL`、`Crypto`） |
+| `RUVIA_BUILD_WEB` | `ON` | 49 个无条件公开安装头；要求 `RUVIA_BUILD_CORE` 与 `RUVIA_BUILD_HTTP` | `OpenSSL 3.0+`（`SSL`、`Crypto`） |
 | `RUVIA_ENABLE_HTTP2` | `ON` | 头内 `RUVIA_ENABLE_HTTP2` 段（HTTP/2 服务端会话、客户端、观测类型） | — |
 | `RUVIA_ENABLE_HTTP3` | `ON` | 头内 `RUVIA_ENABLE_HTTP3` 段（HTTP/3 / QUIC 监听、客户端、观测类型）与 2 个 QUIC 公开头（`"ruvia/http3_quic_tls.h"`、`"ruvia/quic_connection_id.h"`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 | `ngtcp2` OpenSSL QUIC crypto |
 
@@ -54,7 +54,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 
 <a id="web-headers"></a>
 
-### 1.2 公开头索引（50 个）
+### 1.2 公开头索引（51 个）
 
 | 公开头（`ruvia-web/include/ruvia/`） | 章节 | 门槛 | 主题 |
 | --- | --- | --- | --- |
@@ -63,7 +63,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/web_worker.h"` | [4.3](#api-web-worker-h) | — | Worker 句柄与跨 Worker 投递 |
 | `"ruvia/worker_services.h"` | [4.4](#api-worker-services-h) | — | `type_key<T>()`、Worker 资源视图（`const_worker_services`、`worker_services`、`worker_client_registry_view`）与 CRTP `worker_services_access` |
 | `"ruvia/worker_capability.h"` | [4.5](#api-worker-capability-h) | — | Worker 命名能力索引、配置定义与可插拔 `worker_capability_extension` 生命周期契约 |
-| `"ruvia/http_server.h"` | [5.1](#api-http-server-h) | — | 服务器 / 监听配置、独立入站宿主、统计 |
+| `"ruvia/http_server.h"` | [5.1](#api-http-server-h) | — | 服务器 / 监听配置、独立入站宿主（`standalone_host_configuration` / `http_server` / `http_server_group`）、统计 |
 | `"ruvia/connection_transport.h"` | [5.2](#api-connection-transport-h) | — | 连接端点与传输事实 |
 | `"ruvia/server_connection.h"` | [5.3](#api-server-connection-h) | — | 原始连接分发 |
 | `"ruvia/server_observation.h"` | [5.4](#api-server-observation-h) | — | 连接与协议观测钩子、请求出站 I/O 分类指标（`request_io_metrics`） |
@@ -76,8 +76,9 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/quic_connection_id.h"` | [5.11](#api-quic-connection-id-h) | `RUVIA_ENABLE_HTTP3` | 按 worker 自路由的 QUIC 连接 ID 与无状态重置令牌 |
 | `"ruvia/controller.h"` | [6.1](#api-controller-h) | — | 控制器与路由宏、分发配置（含链式 `.install(...)`） |
 | `"ruvia/router.h"` | [6.2](#api-router-h) | — | 显式路由组合与控制器挂载 |
-| `"ruvia/context.h"` | [7.1](#api-context-h) | — | 请求上下文、请求 / 响应门面（零模型编解码头传染） |
-| `"ruvia/http_error.h"` | [7.2](#api-http-error-h) | — | 应用错误视图与值（`http_error_view` / `http_error_value`、`request_param_error`、`request_bind_error`）与错误处理器 |
+| `"ruvia/context.h"` | [7.1](#api-context-h) | — | 请求上下文、请求 / 响应门面（零模型编解码与 `<filesystem>` 头传染） |
+| `"ruvia/connection_info.h"` | [7.2](#api-connection-info-h) | — | 请求级连接元数据 `connection_info`（端点快照、可信代理 `client()` / `scheme()` 与本跳传输事实） |
+| `"ruvia/http_error.h"` | [7.3](#api-http-error-h) | — | 应用错误视图与值（`http_error_view` / `http_error_value`、`request_param_error`、`request_bind_error`）与错误处理器 |
 | `"ruvia/middleware.h"` | [8.1](#api-middleware-h) | — | 中间件与 `next` |
 | `"ruvia/security_middleware.h"` | [8.2](#api-security-middleware-h) | — | 安全响应头与 CSRF |
 | `"ruvia/rate_limiting.h"` | [8.3](#api-rate-limiting-h) | — | 限流 |
@@ -96,14 +97,17 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/dns_resolver.h"` | [11.5](#api-dns-resolver-h) | — | 异步 DNS 解析器与 RFC 8305 Happy Eyeballs v2 拨号器 |
 | `"ruvia/client_tls.h"` | [11.6](#api-client-tls-h) | — | 出站客户端 TLS 策略、信任库/身份预解析与原生驱动 `SSL_CTX` 守卫 |
 | `"ruvia/client_tcp_transport.h"` | [11.7](#api-client-tcp-transport-h) | — | 出站客户端单 Worker TCP/TLS 双通道有界截止期传输 |
-| `"ruvia/model_value.h"` | [12.1](#api-model-value-h) | — | 模型与 ORM 富值类型（`string`、`bytes`、`uuid`、`decimal`、时间、枚举、`array`、`model_boxed_array`、`map`） |
-| `"ruvia/json_codec.h"` | [12.2](#api-json-codec-h) | — | RFC 8259 JSON 词法扫描、转义与单遍对象/数组遍历 |
-| `"ruvia/json_value.h"` | [12.3](#api-json-value-h) | — | 动态 JSON token（`json_value`、`json_object`、`visit_pointer`、`json_field_lookup`、`tagged_case`）与轻量 JSON 序列化入口 |
-| `"ruvia/model_schema.h"` | [12.4](#api-model-schema-h) | — | 声明式模型 schema 构件（`model_base`、`required_field` / `optional_field`、`visit_model_fields`）、校验规则、`RUVIA_*` 宏、`validator` 与 `validate_model` |
-| `"ruvia/model_json.h"` | [12.5](#api-model-json-h) | — | `tagged_variant` 与声明式模型 JSON 编解码（`to_json`、`append_json`、`parse_json`、`from_json` 及 `json_value`/`json_object::get<T>`） |
-| `"ruvia/model_form.h"` | [12.6](#api-model-form-h) | — | 声明式模型 URL 表单解析（`parse_form`） |
-| `"ruvia/validation_issue.h"` | [12.7](#api-validation-issue-h) | — | 纯值领域校验诊断与模型解析配额/概念叶子头（`validation_issue`、`model_parse_options` / `model_parse_error`、`json_serializable` / `json_parsable`） |
-| `"ruvia/model_binding.h"` | [12.8](#api-model-binding-h) | — | 请求来源绑定、校验中间件与 `context::read_json` / `read_form` / `read_json_if` / `read_form_if` 定义 |
+| `"ruvia/model_scalars.h"` | [12.1](#api-model-scalars-h) | — | 模型与 ORM 标量/富值叶子头（`model_string`、`model_bytes`、`uuid`、`decimal`、时间、`RUVIA_ENUM` / `enum_model`、`ruvia_model` / `model_field_type`） |
+| `"ruvia/model_containers.h"` | [12.2](#api-model-containers-h) | — | 模型仅移动容器（`model_array`、`model_boxed_array`、`model_map`） |
+| `"ruvia/json_codec.h"` | [12.3](#api-json-codec-h) | — | RFC 8259 JSON 词法扫描、转义与单遍对象/数组遍历 |
+| `"ruvia/json_value.h"` | [12.4](#api-json-value-h) | — | 动态 JSON token（`json_value`、`json_object`、`visit_pointer`、`json_field_lookup`、`tagged_case`）与轻量 JSON 序列化入口（零容器与 schema 依赖） |
+| `"ruvia/model_rules.h"` | [12.5](#api-model-rules-h) | — | 声明式与命令式校验规则原语（`validation_rule`、15 种 `*_rule`、`rules<...>`、`RUVIA_MIN..RUVIA_EACH`、`is_email_like`、`matches_pattern`、`model_issue_sink`、`validator`） |
+| `"ruvia/model_schema.h"` | [12.6](#api-model-schema-h) | — | 声明式模型 schema 构件（`model_base`、`field_descriptor`、`required_field` / `optional_field`、`visit_model_fields`、`validate_model`；零 JSON/Form 依赖） |
+| `"ruvia/model_wire_dispatch.h"` | [12.7](#api-model-wire-dispatch-h) | — | 模型线面字段名哈希表与槽位分发原语（供 JSON/Form 编解码复用） |
+| `"ruvia/model_json.h"` | [12.8](#api-model-json-h) | — | `tagged_variant` 与声明式模型 JSON 编解码（`to_json`、`append_json`、`parse_json`、`from_json` 及 `json_value`/`json_object::get<T>`） |
+| `"ruvia/model_form.h"` | [12.9](#api-model-form-h) | — | 声明式模型 URL 表单解析（`parse_form`） |
+| `"ruvia/validation_issue.h"` | [12.10](#api-validation-issue-h) | — | 纯值领域校验诊断与模型解析配额/概念叶子头（`validation_issue`、`model_parse_options` / `model_parse_error`、`json_serializable` / `json_parsable`） |
+| `"ruvia/model_binding.h"` | [12.11](#api-model-binding-h) | — | 请求来源绑定、校验中间件与 `context::read_json` / `read_form` / `read_json_if` / `read_form_if` 定义 |
 | `"ruvia/jwt.h"` | [13.1](#api-jwt-h) | — | 轻量 HMAC 与非对称（RS256/ES256/EdDSA）JWT 签发与多密钥 `kid` 验证（零模型 schema 依赖） |
 | `"ruvia/jwt_model.h"` | [13.2](#api-jwt-model-h) | — | 面向 `RUVIA_MODEL` 的声明载荷签发与验证（`jwt_claims_value`、`sign_jwt_claims`、`verify_jwt_claims`） |
 | `"ruvia/test_app.h"` | [14.1](#api-test-app-h) | — | 内存测试门面（含私有或复用外部循环与能力扩展接入） |
@@ -220,12 +224,12 @@ flowchart LR
 | 不可信输入的数据错误 | `tl::expected`、领域结果、`std::optional` 或状态值 | `parse_json<T>` / `parse_form<T>` 的 `tl::expected<T, model_parse_error>`、`verify_jwt` 的 `tl::expected<jwt_payload, jwt_error>`、`query<T>` / `param<T>` 的 `tl::expected<std::optional<T>, request_param_error>`、`read_json<T>` / `read_form<T>` 的 `tl::expected<T, request_bind_error>`、流读取 EOF 的 `std::nullopt`（客户端 WebSocket 未经 Close 的 EOF 例外，见 [9.3.2](#api-websocket-h)） |
 | 本地配置 / 编程契约违约 | 同步抛出异常（`std::invalid_argument`、`std::logic_error`、`std::out_of_range`） | 非法 CIDR、`0` 配额、空密钥、非正超时、运行中改配置、未注册的 `worker_state<T>`、已失效/移后空壳句柄、跨 Worker 亲和违约、同车道并发重入 |
 | 后端与客户端失败 | `tl::expected<T, http_client_failure>` 或类型化异常 | `http_client` 交换/读取/转发/迁移/DNS 解析返回 `http_client_failure`；`db_error`、`redis_error` 继承 `std::system_error`（见 [ruvia-db `"ruvia/entity_storage.h"`](ruvia-db.md#api-entity-storage-h)）；文本转换失败为 `conversion_error` |
-| 请求处理失败 | 调用 `c.error(...)` / `co_await c.respond_error(...)`（[7.2](#api-http-error-h)）、`c.file()` / `c.static_file()` 结算错误 `http_response`，或抛由框架映射的异常 | 见下表 |
+| 请求处理失败 | 调用 `c.error(...)` / `co_await c.respond_error(...)`（[7.3](#api-http-error-h)）、`c.file()` / `c.static_file()` 结算错误 `http_response`，或抛由框架映射的异常 | 见下表 |
 | 生命周期违约 | `std::terminate()` | 析构已启动未完成的 `task`、在途 I/O 期销毁独占宿主、违反 LIFO 顺序解绑 `request_state_binding` |
 
 - **同步前置异常 vs 值错误 / 错误响应分界铁律**：即使在返回 `tl::expected`、`std::optional` 或 `task<http_response>` 的 API（如 `http_executor`、`resolve_dns`、`parse_json`、`parse_form`、`json_value::parse`、`from_json`、`c.read_json*`、`c.read_form*`、`sign_jwt*`、`verify_jwt*`、`decode_jwt_unverified`、`verify_signed_cookie_value`、`c.request().signed_cookie`、`c.file`、`c.static_file`）上，**本地程序前置条件违约**（如 `0` 配额、非正 `timeout_duration`、空或超长本地密钥、非 4xx/5xx `validation_error_status_`、未映射枚举序列化、句柄过期或移后空壳、跨 Worker 亲和违约、单车道并发重入）**一律在调用点同步抛 `std::invalid_argument` 或 `std::logic_error`**（分配失败原样传播 `std::bad_alloc`）；**仅不可信外部输入、线面协议畸形、对端拒绝或远端运行时故障**以 `tl::expected`、`std::nullopt` 返回，或由 `c.file()` / `c.static_file()` 结算为错误 `http_response`（经 `on_error` 渲染）。
 
-`c.respond_error(...)` 或中间件/处理器抛出的异常按下表转换为响应，再交给匹配前缀最长的 `on_error` 处理器（无处理器时直接写默认 `application/problem+json` 错误体，格式见 [7.2](#api-http-error-h)）：
+`c.respond_error(...)` 或中间件/处理器抛出的异常按下表转换为响应，再交给匹配前缀最长的 `on_error` 处理器（无处理器时直接写默认 `application/problem+json` 错误体，格式见 [7.3](#api-http-error-h)）：
 
 | 失败来源 | 响应状态 | `code` | 附加行为 |
 | --- | --- | --- | --- |
@@ -239,7 +243,7 @@ flowchart LR
 
 - **处理器自身失败**：`on_error` 处理器再抛上表中的已知异常时，按同一规则写默认错误体与相应协议首部（包括 `415` 的 `Accept-Encoding` 和 `429` 的限流首部），不上报未处理故障；入站请求取消直接传播。其他异常上报并写 `500 error_handler_failed`，不递归调用处理器。
 - **已提交输出**：流式响应或协议升级一经提交，后续异常不再改写响应，连接被关闭。
-- **启动失败**：`application::run()` 把首个失败重抛给调用方（规则见 [4.1](#api-app-h)），调用方用 `exception_text()`（[7.2](#api-http-error-h)）打印。
+- **启动失败**：`application::run()` 把首个失败重抛给调用方（规则见 [4.1](#api-app-h)），调用方用 `exception_text()`（[7.3](#api-http-error-h)）打印。
 - **后台故障**：脱离请求的未捕获异常经 core 的 `report_unhandled_failure`（[ruvia-core.md](ruvia-core.md#api-failure-report-h)）带限流上报。
 
 ---
@@ -870,9 +874,22 @@ co_await std::move(prepared).activate();
 | `connection_open_` | `connection_open_callback` | 空 | 打开，可返回连接附加状态 |
 | `connection_close_` | `connection_close_callback` | 空 | 关闭，退役后在所属 worker 运行 |
 
-#### 5.1.10 `class http_server final` —— 单循环独立宿主
+#### 5.1.10 `template <typename derived_type> class standalone_host_configuration` —— 独立宿主共享启动前配置与停止面
 
-运行在调用方拥有的一个事件循环上；不涉及 `application`、控制器注册表、业务线程或进程信号处理；Windows 监听复用专用原生 acceptor。`server_config` 的限额作用于这一个 worker。宿主拥有回调直到所有会话退役，在 shutdown join 全部会话后于该循环上释放。宿主地址被会话与冷任务引用，因此不可复制、不可移动；删除的右值重载禁止对右值宿主表达式配置或发起控制。
+`http_server` 与 `http_server_group` 共用的 CRTP 基类（构造与析构私有，仅派生的独立宿主可用；成员函数在库内实现并针对两种宿主显式实例化）。提供全部启动前监听/可信代理配置链式接口与任意线程可调用的 `request_stop()`；每个入口均为 `&` 限定并删除 `&&` 右值重载。
+
+| 声明 | 说明 |
+| --- | --- |
+| `derived_type& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前（`http_server` 于所属循环，`http_server_group` 任意线程）：追加单个暂存监听配置，不加载凭据；重复端点抛 `std::invalid_argument`，不改变已暂存配置；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`）；运行期新增用 `add_listener()`（`&& = delete`） |
+| `derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换整组已暂存监听配置；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `clear_listeners()`；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
+| `derived_type& clear_listeners() & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空全部已暂存监听配置；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
+| `derived_type& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换每个 worker 的可信代理集合，非法 CIDR 同步抛 `std::invalid_argument` 且不改变原值，`start()` 后调用同步抛 `std::logic_error`；空配置不信任转发头（`&& = delete`） |
+| `derived_type& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空可信代理集合，`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
+| `void request_stop() & noexcept` | 任意线程：只停止本宿主，不影响循环上无关工作；析构请求相同停止；`shutdown()` 也会先请求停止再等待退役（`&& = delete`） |
+
+#### 5.1.11 `class http_server final : public standalone_host_configuration<http_server>` —— 单循环独立宿主
+
+运行在调用方拥有的一个事件循环上；不涉及 `application`、控制器注册表、业务线程或进程信号处理；Windows 监听复用专用原生 acceptor。`server_config` 的限额作用于这一个 worker。宿主拥有回调直到所有会话退役，在 shutdown join 全部会话后于该循环上释放。宿主地址被会话与冷任务引用，因此不可复制、不可移动；启动前监听/可信代理配置（`append_listener`、`set_listeners`、`clear_listeners`、`set_trusted_proxies`、`clear_trusted_proxies`）与 `request_stop()` 继承自 `standalone_host_configuration<http_server>`（[5.1.10](#api-http-server-h)）；删除的右值重载禁止对右值宿主表达式配置或发起控制。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -882,20 +899,14 @@ co_await std::move(prepared).activate();
 | `http_server& operator=(const http_server&) = delete` | 禁止复制赋值 |
 | `http_server(http_server&&) = delete` | 禁止移动：会话与冷任务引用宿主地址 |
 | `http_server& operator=(http_server&&) = delete` | 禁止移动赋值 |
-| `http_server& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 所属循环、仅 `start()` 前：追加单个暂存监听配置，不加载凭据；重复端点抛 `std::invalid_argument`，不改变已暂存配置；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`）；运行期新增用 `add_listener()` |
-| `http_server& listen(listen_config) && = delete` | 禁止对右值宿主配置 |
-| `http_server& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换整组已暂存监听配置；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `clear_listeners()`；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
-| `template <std::same_as<std::nullptr_t> null_type> http_server& listen(null_type) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空全部已暂存监听配置（拒绝整数字面量 `0`；`start()` 后调用同步抛 `std::logic_error`；`&& = delete`） |
 | `task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &` | 整批准备、共享一次提交/回滚，全部就绪后返回；地址/TLS 配置在调用时复制，继承 socket 所有权同时转入（含冷任务） |
 | `task<prepared_listener> prepare_listeners(argument_list<listen_config>) && = delete` | 禁止对右值宿主发起 |
 | `task<void> add_listener(listen_config config) &` | 运行期新增 |
 | `task<void> add_listener(listen_config) && = delete` | 禁止对右值宿主发起 |
-| `task<void> add_connection_service(listen_config config) &` | 暂存或新增不绑定监听 socket 的 TCP/TLS 服务，由 `http_`/`https_` 标识供 `adopt()` 使用；HTTP/3、继承监听与自动重定向须用 `listen()` |
+| `task<void> add_connection_service(listen_config config) &` | 暂存或新增不绑定监听 socket 的 TCP/TLS 服务，由 `http_`/`https_` 标识供 `adopt()` 使用；HTTP/3、继承监听与自动重定向须用 `append_listener()` / `set_listeners()` |
 | `task<void> add_connection_service(listen_config) && = delete` | 禁止对右值宿主发起 |
 | `void adopt(const listener_endpoint& service, native_socket socket, adopt_options options = {}) &` | 所属循环、`start()` 后：接管已连接 socket（失败也接管并关闭）；socket 不得已关联其他 Windows IOCP，先绑定到本循环；以与自身接受连接相同的准入、PROXY、TLS、预算、超时与会话驱动服务 `service` 命名的任何运行中 TCP 服务 |
 | `void adopt(const listener_endpoint&, native_socket, adopt_options = {}) && = delete` | 禁止对右值宿主接管 |
-| `http_server& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：原子替换可信集合，非法 CIDR 同步抛 `std::invalid_argument` 且不改变原值，`start()` 后调用同步抛 `std::logic_error`；空配置不信任转发头（`&& = delete`） |
-| `http_server& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND` | 仅 `start()` 前：清空可信代理集合，`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
 | `task<void> start() &` | 所属循环：一次启动所有暂存服务；失败先关闭并 join 已准备资源再传播；空宿主可启动后再添加服务 |
 | `task<void> start() && = delete` | 禁止对右值宿主启动 |
 | `task<void> remove_listener(const listener_endpoint& endpoint, listener_remove_options options = {}) &` | 所属循环、运行中：同 `listener_controls` |
@@ -908,8 +919,6 @@ co_await std::move(prepared).activate();
 | `task<listener_sockets> duplicate_listener_sockets(const listener_endpoint&) const&& = delete` | 仅非 `_WIN32`；禁止对右值宿主发起 |
 | `task<bool> close_connection(std::uint64_t connection_id) &` | 所属循环、运行中：请求整连接终止而非仅流重置；`false` 表示无此连接 |
 | `task<bool> close_connection(std::uint64_t) && = delete` | 禁止对右值宿主发起 |
-| `void request_stop() & noexcept` | 任意线程：只停止本宿主，不影响循环上无关工作 |
-| `void request_stop() && = delete` | 禁止对右值宿主请求停止 |
 | `task<void> shutdown() &` | 请求停止并等待退役（全部会话与后台操作），不停止循环 |
 | `task<void> shutdown() && = delete` | 禁止对右值宿主关闭 |
 | `http_server_stats stats() const` | 任意线程 |
@@ -919,7 +928,7 @@ co_await std::move(prepared).activate();
 ```cpp
 ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
     ruvia::http_server server(loop, {.request_stream_ = &answer});
-    server.listen({.address_ = "127.0.0.1", .http_ = 8080,
+    server.append_listener({.address_ = "127.0.0.1", .http_ = 8080,
         .dispatch_ = ruvia::listener_dispatch::request_stream});
     co_await server.start();
     (void)co_await ruvia::sleep_until(server.worker(),
@@ -931,7 +940,7 @@ ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
 - **TLS 准备**：TLS 凭据、CA 与上下文准备需要所属循环借用 `blocking_pool`；缺池或拒绝时传播失败，不退回 worker 同步执行；纯明文服务不需要池。
 - **借用出站与状态**：同循环的 `http_client`、`db_client`、`redis_client` 与每 worker 状态由调用方拥有，经 [`router`](#api-router-h) 的 `bind_*` 入口借给路由请求。
 
-#### 5.1.11 `class http_server_group final : public listener_controls` —— 多循环共享服务
+#### 5.1.12 `class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group>` —— 多循环共享服务
 
 | 声明 | 说明 |
 | --- | --- |
@@ -939,7 +948,7 @@ ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
 
 同一服务部署在调用方拥有的多个循环上。启动前配置无需驱动循环；控制挂起时不阻塞成员循环并在显式 caller worker（可为成员）恢复；须驱动存活循环直到 shutdown 完成。`request_stop()` 从不停止调用方循环；任一成员退役停止整组。首次 `start()` 或 `add_connection_service()` 按成员顺序、在各成员自己的循环线程上（不并发）各构造一次回调，在准备任何监听前；该首个操作完成或失败前销毁工厂。每个成员须设置相同的回调成员（比较有无，不比较目标），否则抛 `std::invalid_argument`；共享的线程安全目标仍受支持。工厂抛出时该操作失败并关闭全部成员，已构造的回调像 shutdown 时一样在会话后于各自循环退役。同一监听的 TLS 票据密钥、QUIC secret 与 CID 目录在组内共享；Windows 共用一个原生 acceptor。
 
-宿主地址被成员会话与冷任务引用，因此不可复制、不可移动；继承 `listener_controls` 全部成员。删除的右值重载禁止对右值宿主表达式配置或发起控制。
+宿主地址被成员会话与冷任务引用，因此不可复制、不可移动；继承 `listener_controls` 与 `standalone_host_configuration<http_server_group>` 全部成员。删除的右值重载禁止对右值宿主表达式配置或发起控制。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -949,19 +958,12 @@ ruvia::task<void> serve(ruvia::event_loop_ref loop, ruvia::stop_token stop) {
 | `http_server_group& operator=(const http_server_group&) = delete` | 禁止复制赋值 |
 | `http_server_group(http_server_group&&) = delete` | 禁止移动：会话与冷任务引用宿主地址 |
 | `http_server_group& operator=(http_server_group&&) = delete` | 禁止移动赋值 |
-| `http_server_group& listen(listen_config config) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：追加单个暂存监听配置；重复端点抛 `std::invalid_argument`，不改变已暂存配置；`start()` 后调用同步抛 `std::logic_error`；`start()` 加载并检查（含 `dispatch_`；`&& = delete`） |
-| `http_server_group& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：原子替换整组已暂存监听配置；空列表或验证失败抛 `std::invalid_argument`，不改变已暂存配置；清空用 `clear_listeners()`；`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
-| `template <std::same_as<std::nullptr_t> null_type> http_server_group& listen(null_type) & RUVIA_LIFETIMEBOUND` | 任意线程、仅启动前：清空全部已暂存监听配置（拒绝整数字面量 `0`；`start()` 后调用同步抛 `std::logic_error`；`&& = delete`） |
 | `task<void> add_connection_service(worker_ref caller, listen_config config) &` | 启动前或运行期准备供 `adopt` 的服务；失败整组回滚 |
 | `task<void> add_connection_service(worker_ref, listen_config) && = delete` | 禁止对右值宿主发起 |
-| `http_server_group& trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND` | 仅启动前：原子替换每个 worker 的完整集合，非法 CIDR 同步抛 `std::invalid_argument` 且不改变原状态，`start()` 后调用同步抛 `std::logic_error`；空配置不信任转发头（`&& = delete`） |
-| `http_server_group& trusted_proxies(std::nullptr_t) & RUVIA_LIFETIMEBOUND` | 仅启动前：清空可信代理集合，`start()` 后调用同步抛 `std::logic_error`（`&& = delete`） |
 | `task<void> start(worker_ref caller) &` | 确保回调已构造，准备每个 worker 后才开放任何监听；失败回滚整个宿主，不取消调用方的无关工作 |
 | `task<void> start(worker_ref) && = delete` | 禁止对右值宿主启动 |
 | `task<void> adopt(worker_ref caller, std::size_t worker_index, const listener_endpoint& service, native_socket socket, adopt_options options = {}) &` | 显式目标 worker；即使被拒也接管 socket；其余同 `http_server::adopt()` |
 | `task<void> adopt(worker_ref, std::size_t, const listener_endpoint&, native_socket, adopt_options = {}) && = delete` | 禁止对右值宿主接管 |
-| `void request_stop() & noexcept` | 任意线程；同 `http_server::request_stop()` |
-| `void request_stop() && = delete` | 禁止对右值宿主请求停止 |
 | `task<void> shutdown(worker_ref caller) &` | 请求停止并等待全部成员退役 |
 | `task<void> shutdown(worker_ref) && = delete` | 禁止对右值宿主关闭 |
 | `[[nodiscard]] std::size_t worker_count() const noexcept` | 成员数 |
@@ -974,7 +976,7 @@ const std::array loops{runtime.loop(0), runtime.loop(1)};
 ruvia::http_server_group server(loops, [](const ruvia::worker_ref&) {
     return ruvia::http_server_callbacks{.request_stream_ = &answer};
 });
-server.listen({.address_ = "127.0.0.1", .http_ = 8080,
+server.append_listener({.address_ = "127.0.0.1", .http_ = 8080,
     .dispatch_ = ruvia::listener_dispatch::request_stream});
 runtime.start();
 const auto startup = [&]() -> ruvia::task<void> { co_await server.start(loops[0].worker()); };
@@ -1011,7 +1013,7 @@ loops[0].submit(startup()).take_value().take_value();  // 仅外部控制线程�
 | `constexpr connection_endpoints(std::uint64_t id, ip_endpoint local, ip_endpoint remote) noexcept` | 构造 |
 | `constexpr std::uint64_t connection_id() const noexcept` | 连接 ID，见上 |
 | `constexpr ip_endpoint local() const noexcept` | 连接到达的服务器端点；HTTP/3 为首个数据报的目的端点，通配监听时也不是通配地址 |
-| `constexpr ip_endpoint remote() const noexcept` | 接入时的对端，或显式覆盖的源端点（例如 PROXY 协议）；HTTP 转发头不改变它，查询请求来源用 `connection_info::client()`（[`"ruvia/context.h"`](#api-context-h)） |
+| `constexpr ip_endpoint remote() const noexcept` | 接入时的对端，或显式覆盖的源端点（例如 PROXY 协议）；HTTP 转发头不改变它，查询请求来源用 `connection_info::client()`（[`"ruvia/connection_info.h"`](#api-connection-info-h)） |
 | `friend constexpr bool operator==(const connection_endpoints&, const connection_endpoints&) noexcept = default` | 逐字段相等 |
 
 `ip_endpoint` 见 [`"ruvia/ip_address.h"`](ruvia-http.md#api-ip-address-h)。
@@ -1774,7 +1776,7 @@ ruvia::http_server server(loop,
 - **router 内**：在 [`router::dispatch`](#api-router-h) 中，worker 资源优先使用该 router 对应的状态类型或客户端别名绑定，未命中时回退到宿主；执行器与客户端绑定本请求的操作寿命与 `stop_token()`。
 - **不可复制/移动**：`context` 的拷贝/移动构造与赋值均 `= delete`，由框架按引用传给处理器；构造函数私有。
 - **借用**：`request()`、`state()`、`connection()`、`worker()` 等返回值借用 context，`const&&` 重载 `= delete` 以拒绝从临时对象取借用视图。
-- **按需包含能力头**：`"ruvia/context.h"` 仅引入轻量 `validation_issue.h`，不传递包含模型 schema 模板；调用 `c.read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 须按需包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，调用 `c.json(value)` 须使目标类型满足 `json_serializable`（`json_model_codec<T>` 或 `to_json(value)` 可见，按需包含 [`"ruvia/model_json.h"`](#api-model-json-h) 或 [`"ruvia/json_value.h"`](#api-json-value-h)）。经 context 访问的其他能力按需包含其定义头：`"ruvia/http_client.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/streaming.h"`、`"ruvia/session.h"`（`ruvia::session(c)` / `ruvia::try_session(c)`）。
+- **按需包含能力头**：`"ruvia/context.h"` 仅引入轻量 `validation_issue.h`，不传递包含 `<filesystem>`、`<charconv>`、`<system_error>`、`decimal_text.h`、`http_request.h`、`http_request_head_view.h`、`connection_info.h` 或模型 schema 模板；调用 `c.read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()` 须按需包含 [`"ruvia/model_binding.h"`](#api-model-binding-h)，调用 `c.json(value)` 须使目标类型满足 `json_serializable`（`json_model_codec<T>` 或 `to_json(value)` 可见，按需包含 [`"ruvia/model_json.h"`](#api-model-json-h) 或 [`"ruvia/json_value.h"`](#api-json-value-h)）。经 context 访问的其他能力按需包含其定义头：[`"ruvia/connection_info.h"`](#api-connection-info-h)（访问 `c.connection()` 成员）、[`"ruvia/http_request_head_view.h"`](ruvia-http.md#api-http-request-head-view-h)（调用 `c.push(...)`）、`"ruvia/http_client.h"`、`"ruvia/websocket.h"`、`"ruvia/http_tunnel.h"`、`"ruvia/streaming.h"`、`"ruvia/session.h"`（`ruvia::session(c)` / `ruvia::try_session(c)`）。
 
 #### 7.1.2 使用指引
 
@@ -1853,21 +1855,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 - **子请求**：`dispatch()` 在当前 worker 重入不可变路由表，鉴权、校验与中间件在新 context 中运行；只接受 origin-form 目标与缓冲请求/响应正文；输入在返回冷操作前复制；取消合并 `stop_token_` 与调用方 context 的 token；子请求处理器无总执行超时。
 - **子请求的 `406` 回退**：`dispatch()` 等待应用错误处理器完成；若它返回文件正文，抛 `std::logic_error`，不将文件当作缓冲正文交付。
 
-#### 7.1.3 `ruvia::connection_info`
-
-`class connection_info final`：来自服务器适配器的连接元数据（不在 HTTP 消息字节中）。可直接读取 `remote()`、`local()`、`connection_id()`，或用 `endpoint_snapshot()` 取得独立的 [`connection_endpoints`](#api-connection-transport-h) 值；该快照不包含转发后的 `client()` 或借用的 TLS 信息。`connection_info` 可 `noexcept` 拷贝/移动，构造私有。
-
-| 声明 | 说明 |
-| --- | --- |
-| `constexpr ip_endpoint client() const noexcept` | 请求来源：默认等于 `remote()`；仅当对端是已配置的可信代理且发送了转发头时取该头所指（端口为 0）；从不采信不可信对端的头。限流键与访问日志应使用它 |
-| `constexpr bool via_trusted_proxy() const noexcept` | `client()` / `scheme()` 是否来自转发头 |
-| `constexpr http_scheme scheme() const noexcept` | 客户端到达所用 scheme：经 TLS（含代理终止并以 `X-Forwarded-Proto` 报告）为 `https`，否则 `http`；Secure Cookie、HSTS 据此决定 |
-| `constexpr const plain_connection_transport* plain() const& noexcept` | 本跳为明文时非空（[`connection_transport.h`](#api-connection-transport-h)） |
-| `const plain_connection_transport* plain() const&& = delete` | 拒绝从临时 `connection_info` 取指针（指向其内部存储，会悬空） |
-| `constexpr const tls_connection_transport* tls() const& noexcept` | 本跳为 TLS 时非空；只描述本跳 |
-| `const tls_connection_transport* tls() const&& = delete` | 拒绝从临时 `connection_info` 取指针（会悬空） |
-
-#### 7.1.4 选项与小型值类型
+#### 7.1.3 选项与小型值类型
 
 `dispatch_options`（子请求输入；均在 `dispatch()` 返回冷任务前复制/拥有化）：
 
@@ -1984,15 +1972,15 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `content_type_` | `borrowed_text` | `{}` | 覆盖 Content-Type |
 | `negotiate_precompressed_` | `std::optional<bool>` | `{}` | 覆盖是否按 `Accept-Encoding` 协商预压缩变体（`.br`/`.zst`/`.gz`），默认跟随服务器压缩策略 |
 
-`borrowed_file_path`：`file()` 的路径，UTF-8 文本或 `std::filesystem::path` 左值（原生字符串原样使用）；`file()` 在返回任务前复制原生形式一次（文本加 NUL 终止，Windows 上转为 UTF-16）；像 `borrowed_text` 一样拒绝拥有型临时对象，按请求拼接的路径须由调用方具名持有。
+`borrowed_file_path`：`file()` 的路径，接受 UTF-8 文本或任意满足类 `std::filesystem::path` 概念（`detail::filesystem_path_like`）的左值路径对象（无需在 `context.h` 中传递包含 `<filesystem>`；`std::filesystem::path` 左值原生字符串原样使用）；`file()` 在返回任务前复制原生形式一次（文本加 NUL 终止，Windows 上转为 UTF-16）；像 `borrowed_text` 一样拒绝拥有型临时对象，按请求拼接的路径须由调用方具名持有。
 
 | 声明 | 说明 |
 | --- | --- |
 | `constexpr borrowed_file_path() noexcept = default` | 空路径 |
 | `template <typename text_type> requires std::constructible_from<borrowed_text, text_type&&> constexpr borrowed_file_path(text_type&& utf8) noexcept(std::is_nothrow_constructible_v<borrowed_text, text_type&&>)` | UTF-8 文本形式 |
-| `borrowed_file_path(const std::filesystem::path& path) noexcept` | 借用 path 的原生字符串 |
-| `borrowed_file_path(std::filesystem::path&&) = delete` | 拒绝临时 `std::filesystem::path`：其原生字符串会在 `file()` 读取前销毁 |
-| `borrowed_file_path(const std::filesystem::path&&) = delete` | 拒绝 const 右值 path，同样会悬空 |
+| `template <detail::filesystem_path_like path_type> borrowed_file_path(const path_type& path) noexcept` | 借用 `std::filesystem::path` 等类路径左值的原生字符串 |
+| `template <detail::filesystem_path_like path_type> borrowed_file_path(path_type&&) = delete` | 拒绝临时 `std::filesystem::path`：其原生字符串会在 `file()` 读取前销毁 |
+| `template <detail::filesystem_path_like path_type> borrowed_file_path(const path_type&&) = delete` | 拒绝 const 右值 path，同样会悬空 |
 | `constexpr std::string_view text() const noexcept` | 文本形式；借用 path 时为空 |
 | `constexpr http_native_path_view native() const noexcept` | 借用 path 的 NUL 终止原生字符串；文本形式时为空（[`http_response_body.h`](ruvia-http.md#api-http-response-body-h)） |
 
@@ -2003,9 +1991,9 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `path_` | `borrowed_file_path` | `{}` | 两种路径均拒绝内嵌 NUL；文本形式还拒绝非法 UTF-8。无效路径返回 `404`。 |
 | `content_type_` | `borrowed_text` | `{}` | 覆盖 Content-Type |
 
-#### 7.1.5 `ruvia::context_request`
+#### 7.1.4 `ruvia::context_request`
 
-`c.request()` 返回的纯粹只读请求头与元数据门面；返回的字段视图属于 `context`，而非此按值门面。请求体消费操作位于可变 `context&` 上（见 7.1.7）。构造私有。本头同时公开整数参数概念 `template <typename t_type> concept request_integer`（排除 `bool` 与字符类型的标准整数类型，等价于 `standard_integer<t_type>`）。
+`c.request()` 返回的纯粹只读请求头与元数据门面；返回的字段视图属于 `context`，而非此按值门面。请求体消费操作位于可变 `context&` 上（见 7.1.6）。构造私有。本头同时公开整数参数概念 `template <typename t_type> concept request_integer`（排除 `bool` 与字符类型的标准整数类型，等价于 `standard_integer<t_type>`）。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -2016,7 +2004,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `std::string_view authority() const noexcept` | 请求 authority |
 | `std::string_view target() const noexcept` | 原始请求目标 |
 | `http_protocol_version protocol_version() const noexcept` | 协议版本 |
-| `http_request_target_form target_form() const noexcept` | 目标形式（[`http_request.h`](ruvia-http.md#api-http-request-h)） |
+| `http_request_target_form target_form() const noexcept` | 目标形式（[`http_message.h`](ruvia-http.md#api-http-message-h)） |
 | `std::string_view route_path() const noexcept` | 命中的注册路由模式 |
 | `http_priority priority() const noexcept` | 初始 RFC 9218 Priority 字段 |
 | `enum class negotiable_field : std::uint8_t { media_type, language, encoding, charset }` | 协商字段：`media_type` 按媒体范围；`language` 按 RFC 4647 基本过滤；`charset` 按 [IANA 字符集别名](ruvia-http.md#api-http-content-negotiation-h)匹配；`encoding` 处理编码别名与 identity 默认可接受性 |
@@ -2041,7 +2029,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `const request_name_value_list& param_fields() const` | 按路径顺序列出全部已解码参数，保留同名项 |
 | `std::optional<std::string_view> signed_cookie(signed_cookie_lookup_options options) const` | 按 `unique_cookie` 查找并常量时间验证 HMAC，返回原值视图：当本地传入 `options.secret_` 为空/超过 `hmac_max_input_size`，或 `options.name_` 非合法 HTTP header token（或超过 64 KiB）时**同步抛 `std::invalid_argument`**；仅当请求缺失该 Cookie、出现同名重复 Cookie、Cookie 值超过 64 KiB、格式非 `<value>.<sig>` 或 HMAC 不匹配时返回 `std::nullopt` |
 
-#### 7.1.6 `ruvia::request_exchange<host_type>`
+#### 7.1.5 `ruvia::request_exchange<host_type>`
 
 `context` 与 [`request_stream`](#api-request-stream-h) 共享的交换门面：连接与 worker 句柄、临时与连接级输出、请求 trailer、流式 multipart、跨替换策略、流式响应与响应 builder。各宿主自己补充 `respond()` 与 `body_stream()`。构造函数私有，仅宿主可用。
 
@@ -2053,7 +2041,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `[[nodiscard]] bool advertise_origins(argument_list<std::string_view> origins)` | 连接级 ORIGIN 帧（HTTP/2、HTTP/3，需 TLS）；连接/对端无法接纳时返回 `false`，格式非法抛异常 |
 | `[[nodiscard]] bool advertise_alternative_service(std::string_view value)` | 连接级 ALTSVC 帧（HTTP/2）；连接无法接纳时返回 `false`，格式非法抛异常 |
 | `bool early_data() const noexcept` | 请求是否携带 0-RTT 早期数据 |
-| `const connection_info& connection() const& noexcept` | 连接元数据，借用本请求传输状态 |
+| `const connection_info& connection() const& noexcept` | 连接元数据，借用本请求传输状态；访问成员需包含 [`"ruvia/connection_info.h"`](#api-connection-info-h) |
 | `const connection_info& connection() const&& = delete` | 拒绝从右值宿主借用连接元数据 |
 | `std::shared_ptr<void> connection_state() const noexcept` | 复制 `connection_open_` 返回状态的共享所有权（见 [`http_server.h`](#api-http-server-h)） |
 | `void abort_connection() noexcept` | 立即关闭整个传输（含 HTTP/2/3 全部流，取消其上其他在途请求）；`request_stream` 回调中是终态选择；虚拟测试连接无传输可关 |
@@ -2082,7 +2070,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `http_response body(static_text body, response_options options = {}) const` | 零拷贝静态正文 |
 | `http_response text(outbound_bytes body, response_options options = {}) const` | `text/plain; charset=UTF-8` + `nosniff`，options 中已有则保留 |
 | `http_response text(static_text body, response_options options = {}) const` | 同上，零拷贝 |
-| `template <json_serializable t_type> http_response json(const t_type& value, response_options options = {}) const` | 序列化 `RUVIA_MODEL`、模型数组/JSON 值、实体/实体行集（[`entity_storage.h`](ruvia-db.md#api-entity-storage-h)）或任意满足 `json_model_codec<t_type>::serialize(value)` / `to_json(value)` 的类型为 `application/json` |
+| `template <json_serializable t_type> http_response json(const t_type& value, response_options options = {}) const` | 序列化 `RUVIA_MODEL`、模型数组/JSON 值、实体/实体行集（[`entity_interop.h`](ruvia-db.md#api-entity-interop-h)）或任意满足 `json_model_codec<t_type>::serialize(value)` / `to_json(value)` 的类型为 `application/json` |
 | `http_response json_raw(outbound_bytes body, response_options options = {}) const` | 以已构造 JSON 字节生成 `application/json` 响应，按 `outbound_bytes` 契约复制视图或接管右值缓冲 |
 | `http_response json_raw(static_text body, response_options options = {}) const` | 零拷贝静态 `application/json` 响应 |
 | `http_response html(outbound_bytes body, response_options options = {}) const` | HTML 响应 |
@@ -2099,7 +2087,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 - **文件条件请求**：`file()` 与 `static_file()` 按实际发布的 `ETag` / `Last-Modified` 处理预条件（RFC 9110 §13）。`Last-Modified`（包括 `head.headers_` 提供的值）不得晚于响应的 `Date`；未指定 `Date` 时以生成响应的当前时间为上限（§8.8.2.1）。
 - **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
 
-#### 7.1.7 `ruvia::context`
+#### 7.1.6 `ruvia::context`
 
 | 声明 | 说明 |
 | --- | --- |
@@ -2132,7 +2120,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 > 会话访问通过自由函数 [`ruvia::session(c)` / `ruvia::try_session(c)`](#api-session-h) 统一作用于 `context` 与 `upgraded_context`。
 
-#### 7.1.8 `class upgraded_context final : public worker_services_access<upgraded_context>`
+#### 7.1.7 `class upgraded_context final : public worker_services_access<upgraded_context>`
 
 已协商 WebSocket 与 CONNECT / 扩展 CONNECT 隧道路由统一接收正交上下文 `upgraded_context&`（配合 `websocket&` 或 `http_tunnel&`），仅保留升级后真实有效的只读请求元数据、状态绑定与连接/Worker 服务，不暴露升级后已失效的缓冲响应构造、流式写入器或错误响应接口。继承 `worker_services_access<upgraded_context>`（`worker_state<T>()`、`run_blocking()`、`run_blocking_joined()`、`env()`、`http_client()`、`worker_services()`，以及 `ruvia::db(c)` / `ruvia::redis(c)` / `ruvia::session(c)` / `ruvia::try_session(c)`）。
 
@@ -2144,13 +2132,13 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` | 所属 Worker 句柄（`const&& = delete`） |
 | `[[nodiscard]] ::ruvia::stop_token stop_token() const noexcept` | 观察 Worker 停止与请求取消 |
 | `[[nodiscard]] ::ruvia::stop_token worker_stop_token() const noexcept` | 仅观察 Worker 停止 |
-| `[[nodiscard]] const connection_info& connection() const& noexcept RUVIA_LIFETIMEBOUND` | 连接元数据（`const&& = delete`） |
+| `[[nodiscard]] const connection_info& connection() const& noexcept RUVIA_LIFETIMEBOUND` | 连接元数据（`const&& = delete`）；访问成员需包含 [`"ruvia/connection_info.h"`](#api-connection-info-h) |
 | `[[nodiscard]] std::shared_ptr<void> connection_state() const noexcept` | 复制 `connection_open_` 返回状态的共享所有权 |
 | `void abort_connection() noexcept` | 立即关闭底层传输连接 |
 | `[[nodiscard]] bool early_data() const noexcept` | 升级请求是否携带 0-RTT 早期数据 |
 | `[[nodiscard]] std::string url_for(std::string_view pattern, argument_list<std::string_view> values = {}) const` | 按已注册路由模式反向生成路径（契约同 `context::url_for`） |
 
-#### 7.1.9 健康与就绪探针
+#### 7.1.8 健康与就绪探针
 
 | 符号 | 说明 |
 | --- | --- |
@@ -2164,13 +2152,35 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `state_` | `readiness_state` | `readiness_state::ready` | 探针状态 |
 | `unavailable_reason_` | `borrowed_text` | `"service is not ready"` | 不可用原因 |
 
+<a id="api-connection-info-h"></a>
+
+### 7.2 `"ruvia/connection_info.h"` —— 请求连接元数据
+
+源码：[../ruvia-web/include/ruvia/connection_info.h](../ruvia-web/include/ruvia/connection_info.h)
+
+`class connection_info final`：来自服务器适配器的请求级连接元数据（不在 HTTP 消息字节中），由 `context::connection()`、`request_stream::connection()` 与 `upgraded_context::connection()` 返回只读引用；`context.h` 仅前置声明 `connection_info`，需要读取其成员的调用方按需包含本头。可直接读取 `connection_id()`、`local()`、`remote()`，或用 `endpoint_snapshot()` 取得独立的 [`connection_endpoints`](#api-connection-transport-h) 值；该快照不包含转发后的 `client()` 或借用的 TLS 信息。`connection_info` 满足 `noexcept` 拷贝/移动构造与赋值，构造私有。
+
+| 声明 | 说明 |
+| --- | --- |
+| `[[nodiscard]] constexpr std::uint64_t connection_id() const noexcept` | 进程内唯一连接 ID（委托 `connection_endpoints`） |
+| `[[nodiscard]] constexpr ip_endpoint local() const noexcept` | 本端到达端点 |
+| `[[nodiscard]] constexpr ip_endpoint remote() const noexcept` | 接入对端端点（含 PROXY 协议源覆盖） |
+| `[[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept` | 独立的值语义端点快照（[`connection_transport.h`](#api-connection-transport-h)） |
+| `[[nodiscard]] constexpr ip_endpoint client() const noexcept` | 请求来源：默认等于 `remote()`；仅当对端是已配置的可信代理且发送了转发头时取该头所指（端口为 0）；从不采信不可信对端的头。限流键与访问日志应使用它 |
+| `[[nodiscard]] constexpr bool via_trusted_proxy() const noexcept` | `client()` / `scheme()` 是否来自转发头 |
+| `[[nodiscard]] constexpr http_scheme scheme() const noexcept` | 客户端到达所用 scheme：经 TLS（含代理终止并以 `X-Forwarded-Proto` 报告）为 `https`，否则 `http`；Secure Cookie、HSTS 据此决定 |
+| `[[nodiscard]] constexpr const plain_connection_transport* plain() const& noexcept RUVIA_LIFETIMEBOUND` | 本跳为明文时非空（[`connection_transport.h`](#api-connection-transport-h)） |
+| `const plain_connection_transport* plain() const&& = delete` | 拒绝从临时 `connection_info` 取指针（指向其内部存储，会悬空） |
+| `[[nodiscard]] constexpr const tls_connection_transport* tls() const& noexcept RUVIA_LIFETIMEBOUND` | 本跳为 TLS 时非空；只描述本跳 |
+| `const tls_connection_transport* tls() const&& = delete` | 拒绝从临时 `connection_info` 取指针（会悬空） |
+
 <a id="api-http-error-h"></a>
 
-### 7.2 `"ruvia/http_error.h"` —— 应用错误值与错误处理器
+### 7.3 `"ruvia/http_error.h"` —— 应用错误值与错误处理器
 
 源码：[../ruvia-web/include/ruvia/http_error.h](../ruvia-web/include/ruvia/http_error.h)
 
-#### 7.2.1 定位要点
+#### 7.3.1 定位要点
 
 - **值类型取代异常抛出**：应用层通过纯值类型表达失败（不定义也不抛出 `http_error` 异常）：`http_error_view` 为支持指定初始化的非拥有错误视图聚合（直接传入 `context::error_response()`、`respond_error()` 与 `http_error_handler`）；`http_error_value` 为可跨异步边界传递的拥有型错误值（经 `http_error_view::to_owned()` 显式拥有化，左值可隐式转回 `http_error_view`）；另提供 `request_param_error`（`query<T>()` / `param<T>()`）与 `request_bind_error`（`read_json<T>()` / `read_form<T>()` / `read_json_if<T>()` / `read_form_if<T>()`），均可隐式转为 `http_error_view`（或调 `.view()` / `.to_owned()`）交给 `c.error(...)` 或 `co_await c.respond_error(...)`。
 - **异常到响应的分类**：底层未捕获异常或 `respond_error` 如何映射、`on_error` 自身抛错的回退等见 [错误模型](#web-lifecycle)；本节只定义类型契约与默认正文。
@@ -2199,7 +2209,7 @@ app.on_error([](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<
 app.on_error({.prefix_ = "/api", .handler_ = &api_error});
 ```
 
-#### 7.2.2 API 目录
+#### 7.3.2 API 目录
 
 | 符号 | 说明 |
 | --- | --- |
@@ -2208,7 +2218,7 @@ app.on_error({.prefix_ = "/api", .handler_ = &api_error});
 | `using http_error_handler = move_only_function<task<http_response>(context&, http_error_view)>` | 失败请求的应答处理器；接受函数指针（`on_error(&handler)`）或任意可调用（含捕获 logger/配置的 lambda），自包含可调用由处理器值拥有，捕获的引用须长于注册；空函数指针构造空处理器，未配置时不得调用；所有权与退休语义同 [`move_only_function`](ruvia-core.md#api-move-only-function-h) |
 | `using http_not_found_handler = move_only_function<task<http_response>(context&)>` | 未命中路由的应答处理器；空函数指针与析构重入契约同上 |
 
-`validation_issue` 与 `validation_issue_options` 定义于 [`"ruvia/validation_issue.h"`](#api-validation-issue-h) 并被本头引入：每段文本仅保留不超过 `max_validation_text_bytes` 的最长合法 UTF-8 前缀，公开收集入口为 [`validator`](#api-model-schema-h)。
+`validation_issue` 与 `validation_issue_options` 定义于 [`"ruvia/validation_issue.h"`](#api-validation-issue-h) 并被本头引入：每段文本仅保留不超过 `max_validation_text_bytes` 的最长合法 UTF-8 前缀，公开收集入口为 [`validator`](#api-model-rules-h)。
 
 `struct http_error_view final`：支持指定初始化的非拥有错误元数据视图（`borrowed_text` 与 `borrowed_validation_issues` 自动拒绝临时拥有型字符串/容器）；提供 `status()`、`status_text()`、`code()`、`message()`、`details()`、`validation_issues()`、`accepted_codings()` 访问器及显式拥有化 `http_error_value to_owned() const`。
 
@@ -4434,16 +4444,16 @@ co_await client.shutdown();
 
 ## 12. 声明式模型、JSON/Form 编解码、校验与请求绑定
 
-本章覆盖声明式模型 `RUVIA_MODEL`（编译期字段名 NTTP [`fixed_string.h`](ruvia-http.md#api-fixed-string-h) 位于 `ruvia::http`）、富字段值类型、RFC 8259 JSON 词法编解码、动态 JSON 视图、表单编解码、校验诊断与按 HTTP 请求来源（JSON 正文、表单正文、查询串、路径参数、请求头、Cookie）自动解析、校验并绑定至 `context` 的路由中间件（ORM 实体互操作见 [ruvia-db `"ruvia/entity_storage.h"`](ruvia-db.md#api-entity-storage-h)）。
+本章覆盖声明式模型 `RUVIA_MODEL`（编译期字段名 NTTP [`fixed_string.h`](ruvia-http.md#api-fixed-string-h) 位于 `ruvia::http`）、富字段值类型、RFC 8259 JSON 词法编解码、动态 JSON 视图、表单编解码、校验诊断与按 HTTP 请求来源（JSON 正文、表单正文、查询串、路径参数、请求头、Cookie）自动解析、校验并绑定至 `context` 的路由中间件（ORM 实体互操作见 [ruvia-db `"ruvia/entity_interop.h"`](ruvia-db.md#api-entity-interop-h)）。
 可运行示例：[../examples/models_validation.cpp](../examples/models_validation.cpp)、[../examples/model_values.cpp](../examples/model_values.cpp)。
 
-<a id="api-model-value-h"></a>
+<a id="api-model-scalars-h"></a>
 
-### 12.1 `"ruvia/model_value.h"`
+### 12.1 `"ruvia/model_scalars.h"`
 
-`RUVIA_MODEL`、SQL ORM 与 Redis ORM 共用的值类型集合（原生 C++ 标量直接作为字段类型，无需包装类）。源码：[`ruvia-web/include/ruvia/model_value.h`](../ruvia-web/include/ruvia/model_value.h)
+`RUVIA_MODEL`、SQL ORM 与 Redis ORM 共用的标量、富值类型与模型字段核心概念叶子头（原生 C++ 标量直接作为字段类型，无需包装类；不引入 `model_array`/`model_map` 等容器模板）。源码：[`ruvia-web/include/ruvia/model_scalars.h`](../ruvia-web/include/ruvia/model_scalars.h)
 
-| 值类型 / 宏 | JSON / Form 表示与核心契约 |
+| 值类型 / 宏 / 概念 | JSON / Form 表示与核心契约 |
 | --- | --- |
 | 原生 C++ 标量：`bool`、`std::int8_t..std::int64_t`、`std::uint8_t..std::uint64_t`、`float`、`double` | JSON 布尔/数字（范围与有限值校验，NaN/±Inf 序列化为 `null`）；Form 支持 `true`/`1`/`false`/`0` 与十进制数值；`std::int64_t` / `std::uint64_t` 另可配 `RUVIA_STRINGIFY_INT64` 以十进制字符串或数字双输入序列化为字符串（防 JS `Number.MAX_SAFE_INTEGER` 精度丢失） |
 | `ruvia::model_string` | 仅移动拥有型文本（显式 `.clone()` 深拷贝）：从 `std::string_view` / `const char*` 构造或精确 `std::string&&` 零拷贝接管，提供 `assign`、`take_string() &&`、`view() const&` / `data() const&`（`const&& = delete`） |
@@ -4452,16 +4462,26 @@ co_await client.shutdown();
 | `ruvia::decimal` | 128 位定点十进制值类型（`max_digits = 28`、`max_text_size = 31`，标度 `0..28`）：`explicit decimal(std::string_view)`（语法非法或有效位数/小数位超过 28 时抛 `std::invalid_argument`）/ `decimal::try_parse(text) noexcept`、`template <standard_integer integer_type> explicit constexpr decimal(integer_type) noexcept`、`from_scaled(unscaled, scale)` / `decimal::try_from_scaled(unscaled, scale) noexcept`（`!std::in_range<std::int64_t>(unscaled)`、有符号负标度 **`scale < 0`** 或 `scale > 28` 时 `from_scaled` 抛 `std::out_of_range`、`try_from_scaled` 返回 `std::nullopt`）、`is_zero()`、`is_negative()`、`scale()`、`format_to(span<char>)`、`append_to(std::string&) const`、`to_string()`、`<=>` / `==`（比较时正规化尾随零，`-0.00 == 0`、`1.20 == 1.2`）；JSON 输出规范十进制字符串（可选 `RUVIA_DECIMAL_NUMBER` 输出数字）并同时接受 JSON 字符串或无精度损失的 JSON 数字字面量，Form 接受十进制字符串 |
 | `civil_date`（`std::chrono::year_month_day`）、`utc_seconds`、`utc_milliseconds`、`utc_microseconds`（`std::chrono::sys_time<...>`） | RFC 3339 / ISO-8601 日期（`YYYY-MM-DD`）与 UTC 时间戳。Model 的日期及按偏移换算后的 UTC 年份须在 `0000..9999` 内：超界输入在 JSON/Form 解析时拒绝；**序列化（`to_json` / `append_json`）时若 `civil_date` 不满足 `ymd.ok()` 或年份不在 `0000..9999`、或 `utc_*` 时间戳 UTC 年份不在 `0000..9999`，同步抛 `std::invalid_argument`**。时间戳序列化固定以 `Z` 结尾；小数秒位数不限，解析时向下截断至目标精度 |
 | `template <typename E> struct enum_entry final { E value_; std::string_view name_; };`<br>`RUVIA_ENUM(EnumType, RUVIA_ENUM_VALUE(EnumType::kVal, "wire"), ...);` | 非侵入式 ADL 枚举字符串映射（调用点加末尾 `;`，与 `RUVIA_MODEL` 一致；编译期 `consteval` 强制**至少包含 1 个 `RUVIA_ENUM_VALUE`**、映射名非空、`is_valid_utf8(name_)` 且枚举值与映射名均互不重复）：满足公开概念 `enum_model<E>`，提供 `try_parse_enum<E>(text) noexcept`、`try_format_enum(val) noexcept`（未映射值返回 `std::nullopt`）；JSON、Form、SQL ORM 与 Redis ORM 统一按映射名读写，**序列化未在 `RUVIA_ENUM` 中映射的枚举值时同步抛 `std::invalid_argument("unmapped RUVIA_ENUM value")`** |
-| `ruvia::model_array<T>`、`ruvia::model_boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测到源树拥有目标节点自包含移动时**同步抛 `std::invalid_argument("model move source owns its destination")`** 防 UB）：非 `bool` `array<T>` 支持 `std::vector<T>&&` O(1) 零拷贝接管与 `take_items() &&`；`array<bool>` 显式全特化为 `std::unique_ptr<bool[]>` 真实连续存储（提供真实 `bool&` / `const bool&` 与 `std::span<const bool>`，无位代理引用泄露；从 `std::vector<bool>&&` 构造/`assign` 逐元素复制并清空源向量，`take_items() &&` 重新打包返回 `std::vector<bool>`）。`model_boxed_array<T>` 支持未完成类型的自引用递归模型并提供随机访问 `iterator` / `const_iterator`；Form / Query / Header / Cookie 中标量 `array<T>` 自动按出现顺序聚合同名重复键 |
-| `ruvia::model_map<V>` | 保留插入顺序的唯一键映射，仅移动，提供 `.clone()`（自包含移动同样抛 `std::invalid_argument`）。公开嵌套只读键包装 `entry_key` 与元素 `entry_type`（`entry_key key_`、`V value_`）及按插入顺序遍历的随机访问 `iterator` / `const_iterator`；增删键用 `insert_or_assign(key, args...) &`、`erase(key) &`，查找用 `find(key)`、`at(key)`（未命中抛 `std::out_of_range`）、`contains(key)`，支持 `reserve()`、`clear()`（修改器与借用访问器的右值宿主重载均 `= delete`）；**`operator==` 按键值集合相等比较（与插入顺序无关）** |
+| `concept ruvia_model`、`concept model_field_type` | 声明式模型与合法模型字段值类型的开放概念（容器与动态 JSON 类型分别在 `model_containers.h` 与 `json_value.h` 中扩展对应 trait） |
 
-`array` 和 `model_boxed_array` 缩短时，先复制保留元素所借用的动态 JSON，再销毁尾部。`array` 或 `map` 扩容、`map` 替换或删除条目、把元素移回同一容器时，也会在搬移可能使借用失效前保留相关令牌。保留失败时不截短数组或删除键。连续存储扩容后须重新获取迭代器、引用和视图；`map` 删除后须重新获取删除位置及其后的借用。
+<a id="api-model-containers-h"></a>
 
-把已有元素移到数组末尾或 `map` 的新键时，容器先为新元素和索引分配空间，再移走源值。分配失败时不追加元素，原值仍可用于重试。
+### 12.2 `"ruvia/model_containers.h"`
+
+声明式模型仅移动容器（公开包含 `"ruvia/model_scalars.h"`）。源码：[`ruvia-web/include/ruvia/model_containers.h`](../ruvia-web/include/ruvia/model_containers.h)
+
+| 容器类型 | 契约说明 |
+| --- | --- |
+| `ruvia::model_array<T>`、`ruvia::model_boxed_array<T>` | 仅移动（提供 `.clone()` 与事务性移动赋值，检测到源树拥有目标节点自包含移动时**同步抛 `std::invalid_argument("model move source owns its destination")`** 防 UB）：非 `bool` `model_array<T>` 支持 `std::vector<T>&&` O(1) 零拷贝接管与 `take_items() &&`；`model_array<bool>` 显式全特化为 `std::unique_ptr<bool[]>` 真实连续存储（提供真实 `bool&` / `const bool&` 与 `std::span<const bool>`，无位代理引用泄露；从 `std::vector<bool>&&` 构造/`assign` 逐元素复制并清空源向量，`take_items() &&` 重新打包返回 `std::vector<bool>`）。`model_boxed_array<T>` 支持未完成类型的自引用递归模型并提供随机访问 `iterator` / `const_iterator`；Form / Query / Header / Cookie 中标量 `model_array<T>` 自动按出现顺序聚合同名重复键 |
+| `ruvia::model_map<V>` | 保留插入顺序的唯一键映射，仅移动，提供 `.clone()`（自包含移动同样抛 `std::invalid_argument`）。公开嵌套只读键包装 `entry_key`（`model_map_key`）与元素 `entry_type`（`entry_key key_`、`V value_`）及按插入顺序遍历的随机访问 `iterator` / `const_iterator`；增删键用 `insert_or_assign(key, args...) &`、`erase(key) &`，查找用 `find(key)`、`at(key)`（未命中抛 `std::out_of_range`）、`contains(key)`，支持 `reserve()`、`clear()`（修改器与借用访问器的右值宿主重载均 `= delete`）；**`operator==` 按键值集合相等比较（与插入顺序无关）** |
+
+`model_array` 和 `model_boxed_array` 缩短时，先复制保留元素所借用的动态 JSON，再销毁尾部。`model_array` 或 `model_map` 扩容、`model_map` 替换或删除条目、把元素移回同一容器时，也会在搬移可能使借用失效前保留相关令牌。保留失败时不截短数组或删除键。连续存储扩容后须重新获取迭代器、引用和视图；`model_map` 删除后须重新获取删除位置及其后的借用。
+
+把已有元素移到数组末尾或 `model_map` 的新键时，容器先为新元素和索引分配空间，再移走源值。分配失败时不追加元素，原值仍可用于重试。
 
 <a id="api-json-codec-h"></a>
 
-### 12.2 `"ruvia/json_codec.h"`
+### 12.3 `"ruvia/json_codec.h"`
 
 RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape 转义解码与容器流式遍历原语。源码：[`ruvia-web/include/ruvia/json_codec.h`](../ruvia-web/include/ruvia/json_codec.h)
 
@@ -4480,29 +4500,37 @@ RFC 8259 单遍词法扫描、SSE2/NEON 字符串快速跳读、Copy-on-Unescape
 
 <a id="api-json-value-h"></a>
 
-### 12.3 `"ruvia/json_value.h"`
+### 12.4 `"ruvia/json_value.h"`
 
-动态 JSON token、模型字段核心概念与轻量解析结果叶子头：无需包含重型声明式 schema 模板（`model_schema.h` / `model_json.h`），即可在 `context.h`、`http_client.h`、`jwt.h` 等 Web 入口头中直接序列化、解析与类型化提取 `json_value` 与 `json_object`。源码：[`ruvia-web/include/ruvia/json_value.h`](../ruvia-web/include/ruvia/json_value.h)
+动态 JSON token 与轻量解析结果叶子头：仅依赖 `"ruvia/model_scalars.h"`，无需包含容器头（`model_containers.h`）或声明式 schema 模板（`model_schema.h` / `model_json.h`），即可在 `context.h`、`http_client.h`、`entity_interop.h` 等入口头中直接序列化、解析与类型化提取 `json_value` 与 `json_object`。源码：[`ruvia-web/include/ruvia/json_value.h`](../ruvia-web/include/ruvia/json_value.h)
 
 | 声明 | 契约 |
 | --- | --- |
 | `enum class json_node_kind : std::uint8_t { object, array, string, number, boolean, null }` | 动态 JSON 节点类别枚举（注意空值枚举名为 `null`） |
 | `template <fixed_string tag_name, typename model_type> struct tagged_case final` | `tagged_variant` 的编译期分支描述符（`tag`、`type`；定义于本头，配合 `model_json.h` 中的 `tagged_variant` 使用） |
-| `concept ruvia_model`、`concept ruvia_tagged_variant`、`concept model_field_type`、`concept json_object_model` | 声明式模型、可辨识联合体、全部合法模型字段值类型（标量、`string`、`bytes`、`uuid`、`decimal`、时间、`enum_model`、`json_value`、`json_object`、`ruvia_model`、`tagged_variant` 及递归 `array`/`model_boxed_array`/`map`）与 JSON 对象模型概念（均定义于本头） |
+| `concept ruvia_tagged_variant`、`concept json_object_model` | 可辨识联合体与 JSON 对象模型概念（`ruvia_model` 与 `model_field_type` 定义于 [`"ruvia/model_scalars.h"`](#api-model-scalars-h)） |
 | `template <typename T> class json_field_lookup final` | 三态字段查找结果（`status()` 返回 `unique_lookup_status`，`value() const&` / `take_value() &&` 返回 `std::optional<T>`） |
-| `template <typename derived_type, fixed_string default_token> class json_token_base`<br>`class json_value final`、`class json_object final` | 共享基类 `json_token_base` 提供仅移动语义（跨借用文档自包含移动自动克隆子树防悬垂）、`view() const& noexcept RUVIA_LIFETIMEBOUND`（`const&& = delete`）、`clone() const`、`take_owned() &&`（`& = delete`）、`take_string() &&`（`& = delete`）。`json_value`（默认 `"null"`）与 `json_object`（默认 `"{}"`）的 `parse(borrowed_text \| std::string&&, model_parse_options = {})` 返回 `tl::expected<..., model_parse_error>`（`model_parse_options` 任一数值配额为 `0` **同步抛 `std::invalid_argument`**）；支持从满足 `json_object_model` 的 `RUVIA_MODEL` / `tagged_variant` 构造、`for_each_field(visitor)`；`json_value` 另提供 `kind()` / `is_*()`、`for_each_element(visitor)` 与 RFC 6901 `visit_pointer(pointer, visitor)`（`const&& = delete`） |
-| `template <model_field_type T> std::optional<T> json_value::get() const&`<br>`template <model_field_type T> json_field_lookup<T> json_value::get(std::string_view field) const&`<br>`template <model_field_type T> json_field_lookup<T> json_object::get(std::string_view field) const&` | **内联模板定义直接位于本头**（`const&& = delete`）：仅包含 `"ruvia/json_value.h"` 即可提取标量、`ruvia::model_string`、`bytes`、`uuid`、`decimal`、时间、`array`、`model_boxed_array`、`map`、`json_value`、`json_object`；仅当 `T` 含声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）时需同时包含 [`"ruvia/model_json.h"`](#api-model-json-h) |
+| `class json_value final`、`class json_object final` | 均提供仅移动语义（跨借用文档自包含移动自动克隆子树防悬垂）、`view() const& noexcept RUVIA_LIFETIMEBOUND`（`const&& = delete`）、`clone() const`、`take_owned() &&`（`& = delete`）、`take_string() &&`（`& = delete`）。`json_value`（默认 `"null"`）与 `json_object`（默认 `"{}"`）的 `parse(borrowed_text \| std::string&&, model_parse_options = {})` 返回 `tl::expected<..., model_parse_error>`（`model_parse_options` 任一数值配额为 `0` **同步抛 `std::invalid_argument`**）；支持从满足 `json_object_model` 的 `RUVIA_MODEL` / `tagged_variant` 构造、`for_each_field(visitor)`；`json_value` 另提供 `kind()` / `is_*()`、`for_each_element(visitor)` 与 RFC 6901 `visit_pointer(pointer, visitor)`（`const&& = delete`） |
+| `template <model_field_type T> std::optional<T> json_value::get() const&`<br>`template <model_field_type T> json_field_lookup<T> json_value::get(std::string_view field) const&`<br>`template <model_field_type T> json_field_lookup<T> json_object::get(std::string_view field) const&` | **内联模板定义直接位于本头**（`const&& = delete`）：仅包含 `"ruvia/json_value.h"` 即可提取标量、`ruvia::model_string`、`model_bytes`、`uuid`、`decimal`、时间、`json_value`、`json_object`；提取 `model_array` / `model_boxed_array` / `model_map` 时按需包含 [`"ruvia/model_containers.h"`](#api-model-containers-h)；当 `T` 含声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）时需同时包含 [`"ruvia/model_json.h"`](#api-model-json-h) |
 | `append_json(output, json_value \| json_object)`、`to_json(json_value \| json_object)`、`parse_json<json_value \| json_object>(std::string&&, model_parse_options = {})`<br>`struct json_model_codec<json_value>`、`struct json_model_codec<json_object>` | 动态 JSON token 的序列化、拥有型解析入口与公开 `json_model_codec` 特化（使其直接满足 `json_serializable` / `json_parsable`） |
 
 `parse_json<json_value>` 和 `parse_json<json_object>` 从文本视图复制或从右值字符串接管时，按同一份 `max_representation_bytes_` 预算判断是否接受。两者均只保留根令牌，不含首尾空白。若接管原缓冲会因多余容量超出预算，则只复制令牌。直接调用 `json_value::parse` 或 `json_object::parse` 的借用重载时，`view()` 保留原输入的首尾空白；输入须在借用期间保持有效且不变。
 
 从 Model 构造动态 JSON 时，若序列化结果超出索引的嵌套深度或偏移范围，构造函数抛出 `std::length_error`，不会返回部分可读的文档。
 
+<a id="api-model-rules-h"></a>
+
+### 12.5 `"ruvia/model_rules.h"`
+
+独立的声明式与命令式校验规则原语头：仅依赖 `"ruvia/validation_issue.h"`、`"ruvia/model_scalars.h"`、`"ruvia/fixed_string.h"` 与 `"ruvia/utf8.h"`，零 `json_value.h` / `json_codec.h` / `model_base` 依赖，可独立用于命令式 `validator` 校验或组合进 `model_schema.h`。源码：[`ruvia-web/include/ruvia/model_rules.h`](../ruvia-web/include/ruvia/model_rules.h)
+
+- **校验规则与命令式校验**：`validation_rule` 概念与 `min_rule` / `max_rule`（`RUVIA_MIN` / `RUVIA_MAX`，**编译期拒绝 `ruvia::model_string`**，仅限非 `bool` 数值、`decimal`、`model_bytes`、`model_array`、`model_boxed_array`、`model_map`）、`gt_rule` / `lt_rule`（`RUVIA_GT` / `RUVIA_LT`）、`min_bytes_rule` / `max_bytes_rule`（`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES`，同时支持文本与 `ruvia::model_bytes`）、`min_chars_rule` / `max_chars_rule`（`RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS`，按 UTF-8 码点计数）、`not_empty_rule`（`RUVIA_NOT_EMPTY`）、`uuid_rule`（`RUVIA_UUID`）、`one_of_rule`（`RUVIA_ONE_OF`）、`email_rule`（`RUVIA_EMAIL`、`is_email_like`）、`pattern_rule`（`RUVIA_PATTERN`、`matches_pattern`）、`custom_rule`（`RUVIA_CUSTOM`）、`each_rule`（`RUVIA_EACH`，限 `model_array` / `model_boxed_array` / `model_map`）、`rules<...>` 与 `model_issue_sink`；`class validator final` 提供 `add(field, code, message)`、`required(opt, field, msg = ...)`、`range(value_or_opt, field, min, max, msg = ...)`、`one_of(value_or_opt, field, allowed, msg = ...)`、**`template <typename value_or_optional_type, validation_rule... rule_types> validator& check(const value_or_optional_type& value, std::string_view field, rule_types... rules_value) & RUVIA_LIFETIMEBOUND`**（注意实参顺序为 **`(value, field, rules...)`**，规则按值传入如 `v.check(name, "name", ruvia::min_chars_rule<2, "too short">{})`，`model_issue_sink::check` 签名一致，右值宿主重载 `&& = delete`）、`ok()`、`issues() const&`（`const&& = delete`）、`take_issues() &&`。
+
 <a id="api-model-schema-h"></a>
 
-### 12.4 `"ruvia/model_schema.h"`
+### 12.6 `"ruvia/model_schema.h"`
 
-声明式模型的公开 schema 构件：命名策略枚举 `naming_convention`、CRTP 宿主 `model_base`、字段描述符、字段与模型级选项、校验规则类型、`validator` 与 `validate_model`（公开包含 `"ruvia/json_value.h"` 以引入 `ruvia_model` 等概念，不依赖 JSON/Form 解析器）。全部 `RUVIA_*` 宏都只展开为这些公开构件，下游可不经宏直接组合同等能力。源码：[`ruvia-web/include/ruvia/model_schema.h`](../ruvia-web/include/ruvia/model_schema.h)
+声明式模型的公开 schema 构件：命名策略枚举 `naming_convention`、CRTP 宿主 `model_base`、字段描述符、字段与模型级选项与 `validate_model`（公开包含 `"ruvia/model_rules.h"` 与 `"ruvia/model_scalars.h"`，**零 `json_value.h` / `json_codec.h` / `model_containers.h` / Form 依赖**）。全部 `RUVIA_*` 宏都只展开为这些公开构件，下游可不经宏直接组合同等能力。源码：[`ruvia-web/include/ruvia/model_schema.h`](../ruvia-web/include/ruvia/model_schema.h)
 
 ```cpp
 struct signup final : ruvia::model_base<signup,
@@ -4514,15 +4542,20 @@ struct signup final : ruvia::model_base<signup,
 ```
 
 - **线面字段名**：`RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...)` 与 `RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...)` 分别声明必填、可选字段，并显式指定线面名（`field_wire_name`）。
-- **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`model_issue_sink`、`visit_model_fields(model, visitor)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空 `json_value` 字段运行期 `set` 一个 `is_null()` 的 `json_value` 同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value` 字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
+- **模型宿主、描述符与取值/抛错契约**：`model_base<Derived, Items...>`（`RUVIA_MODEL(...);`，调用点末尾加 `;`）、`field_descriptor`（`required_field` / `optional_field`）、`field_value_view<T>`、`model_field_slot`、`visit_model_fields(model, visitor)` 与 `validate_model(model, out)`。`model_base` 提供 `.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`optional<"f">() const&`（对 `required && !nullable` 返回 `field_value_view<T>`，其余返回 `const std::optional<T>&`）、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；对非可空 `json_value` 字段运行期 `set` 一个 `is_null()` 的 `json_value` 同步抛 `std::invalid_argument`）、`ensure<"f">()`（编译期禁止用于 `json_value` 字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）、`get<"f">() const&` 与 `take<"f">() &&`。
   - **`RUVIA_DEFAULT` vs `RUVIA_INITIAL` 与 `get<"f">()` / `take<"f">()` 契约**：当字段满足 `(required || has_default) && !nullable` 时，`get<"f">() const&` 返回 `const T&`、`take<"f">() &&` 返回 `T`——**但 `RUVIA_DEFAULT` 仅在解析缺失线面字段时回填，默认构造时不填充**！因此对**默认构造但尚未赋值的 `RUVIA_REQUIRED_FIELD`（无 `RUVIA_INITIAL`）、默认构造的带 `RUVIA_DEFAULT` 的 `RUVIA_OPTIONAL_FIELD`、或 `std::move(m).take<"f">()` 移走之后的字段**调用 `get<"f">()` 或 `take<"f">()`，**一律同步抛 `std::logic_error("model field has no value")`**（序列化未赋值的必填非空字段同样抛 `std::logic_error`）。反之，`RUVIA_REQUIRED_FIELD` + `RUVIA_INITIAL` 在默认构造时即填入初值且 `get<"f">()` 返回 `const T&`；`RUVIA_OPTIONAL_FIELD` + `RUVIA_INITIAL` 在默认构造时填入初值（`has_value() == true`），但因解析缺失线面字段时不触发 `RUVIA_INITIAL`，其 `get<"f">()` 返回 `const std::optional<T>&`。
   - **取出字段的所有权**：`std::move(m).take<"f">()` 分离字段前，会保留取出值和其余字段中可能失效的动态 JSON 借用，包括嵌套容器中的令牌和借用其他字段解码键的令牌。已拥有的 JSON 不复制。保留失败时不移走字段；调用后应重新获取借用令牌的视图。
-- **命名枚举、字段与模型级选项及编译期互斥约束**：`enum class naming_convention : std::uint8_t { identity, camel_case }`；`field_default`（`RUVIA_DEFAULT`）、`field_initial`（`RUVIA_INITIAL`）、`field_nullable`（`RUVIA_NULLABLE`）、`field_omit_empty`（`RUVIA_OMIT_EMPTY`）、`field_emit_null`（`RUVIA_EMIT_NULL`）、`field_stringify_int64`（`RUVIA_STRINGIFY_INT64`）、`field_decimal_number`（`RUVIA_DECIMAL_NUMBER`）、`field_bytes_encoding`（`RUVIA_BYTES_BASE64` / `_BASE64URL` / `_HEX`）、`field_aliases`（`RUVIA_ALIAS`）、`field_wire_name`、`model_naming_option`（`RUVIA_MODEL_NAMING`）、`model_validate_option`（`RUVIA_MODEL_VALIDATE`，回调接收 `(const Model&, validator&)` 或 `(const Model&, model_issue_sink&)`）。**编译期 `static_assert` 约束**：`RUVIA_DEFAULT` 禁止用于 `RUVIA_REQUIRED_FIELD` 且禁止与 `RUVIA_INITIAL` 同设；`RUVIA_EMIT_NULL` 禁止与 `RUVIA_OMIT_EMPTY` 同设；同一字段上任一选项宏最多出现一次；同一模型最多一个 `RUVIA_MODEL_NAMING`（允许多个 `RUVIA_MODEL_VALIDATE`）；`RUVIA_STRINGIFY_INT64` 仅限 `int64_t`/`uint64_t`；`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`；`RUVIA_BYTES_*` 仅限 `bytes` 或 `array<bytes>`；`json_value`/`json_object` 字段禁止附加字段级校验规则；全部有效线面字段名与 `RUVIA_ALIAS` 别名须非空、良构 UTF-8 且全模型互不重复。
-- **校验规则与命令式校验**：`validation_rule` 概念与 `min_rule` / `max_rule`（`RUVIA_MIN` / `RUVIA_MAX`，**编译期拒绝 `ruvia::model_string`**，仅限非 `bool` 数值、`decimal`、`bytes`、`array`、`model_boxed_array`、`map`）、`gt_rule` / `lt_rule`（`RUVIA_GT` / `RUVIA_LT`）、`min_bytes_rule` / `max_bytes_rule`（`RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES`，同时支持文本与 `ruvia::model_bytes`）、`min_chars_rule` / `max_chars_rule`（`RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS`，按 UTF-8 码点计数）、`not_empty_rule`（`RUVIA_NOT_EMPTY`）、`uuid_rule`（`RUVIA_UUID`）、`one_of_rule`（`RUVIA_ONE_OF`）、`email_rule`（`RUVIA_EMAIL`、`is_email_like`）、`pattern_rule`（`RUVIA_PATTERN`、`matches_pattern`）、`custom_rule`（`RUVIA_CUSTOM`）、`each_rule`（`RUVIA_EACH`，限 `array` / `model_boxed_array` / `map`）；`class validator final` 提供 `add(field, code, message)`、`required(opt, field, msg = ...)`、`range(value_or_opt, field, min, max, msg = ...)`、`one_of(value_or_opt, field, allowed, msg = ...)`、**`template <typename value_or_optional_type, validation_rule... rule_types> validator& check(const value_or_optional_type& value, std::string_view field, rule_types... rules_value) & RUVIA_LIFETIMEBOUND`**（注意实参顺序为 **`(value, field, rules...)`**，规则按值传入如 `v.check(name, "name", ruvia::min_chars_rule<2, "too short">{})`，`model_issue_sink::check` 签名一致，右值宿主重载 `&& = delete`）、`ok()`、`issues() const&`（`const&& = delete`）、`take_issues() &&`；以及 `validate_model(model, out)`。
+- **命名枚举、字段与模型级选项及编译期互斥约束**：`enum class naming_convention : std::uint8_t { identity, camel_case }`；`field_default`（`RUVIA_DEFAULT`）、`field_initial`（`RUVIA_INITIAL`）、`field_nullable`（`RUVIA_NULLABLE`）、`field_omit_empty`（`RUVIA_OMIT_EMPTY`）、`field_emit_null`（`RUVIA_EMIT_NULL`）、`field_stringify_int64`（`RUVIA_STRINGIFY_INT64`）、`field_decimal_number`（`RUVIA_DECIMAL_NUMBER`）、`field_bytes_encoding`（`RUVIA_BYTES_BASE64` / `_BASE64URL` / `_HEX`）、`field_aliases`（`RUVIA_ALIAS`）、`field_wire_name`、`model_naming_option`（`RUVIA_MODEL_NAMING`）、`model_validate_option`（`RUVIA_MODEL_VALIDATE`，回调接收 `(const Model&, validator&)` 或 `(const Model&, model_issue_sink&)`）。**编译期 `static_assert` 约束**：`RUVIA_DEFAULT` 禁止用于 `RUVIA_REQUIRED_FIELD` 且禁止与 `RUVIA_INITIAL` 同设；`RUVIA_EMIT_NULL` 禁止与 `RUVIA_OMIT_EMPTY` 同设；同一字段上任一选项宏最多出现一次；同一模型最多一个 `RUVIA_MODEL_NAMING`（允许多个 `RUVIA_MODEL_VALIDATE`）；`RUVIA_STRINGIFY_INT64` 仅限 `int64_t`/`uint64_t`；`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`；`RUVIA_BYTES_*` 仅限 `model_bytes` 或 `model_array<model_bytes>`；`json_value`/`json_object` 字段禁止附加字段级校验规则；全部有效线面字段名与 `RUVIA_ALIAS` 别名须非空、良构 UTF-8 且全模型互不重复。
+
+<a id="api-model-wire-dispatch-h"></a>
+
+### 12.7 `"ruvia/model_wire_dispatch.h"`
+
+声明式模型的编译期线面字段名哈希表与 O(1) 槽位分发支撑头：仅由 `"ruvia/model_json.h"` 与 `"ruvia/model_form.h"` 引入，不在 `"ruvia/model_schema.h"` 中暴露，所有符号均位于 `ruvia::detail::model`。源码：[`ruvia-web/include/ruvia/model_wire_dispatch.h`](../ruvia-web/include/ruvia/model_wire_dispatch.h)
 
 <a id="api-model-json-h"></a>
 
-### 12.5 `"ruvia/model_json.h"`
+### 12.8 `"ruvia/model_json.h"`
 
 `tagged_variant` 定义，以及声明式模型与富值类型的 JSON 序列化、解析及声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）的 `json_value::get<T>` / `json_object::get<T>` 编解码实例化（不含 `http_header.h` 与 `url_encoding.h` 依赖）。源码：[`ruvia-web/include/ruvia/model_json.h`](../ruvia-web/include/ruvia/model_json.h)
 
@@ -4536,7 +4569,7 @@ struct signup final : ruvia::model_base<signup,
 
 <a id="api-model-form-h"></a>
 
-### 12.6 `"ruvia/model_form.h"`
+### 12.9 `"ruvia/model_form.h"`
 
 声明式模型 `RUVIA_MODEL` 的 `application/x-www-form-urlencoded` 表单解码与校验入口。源码：[`ruvia-web/include/ruvia/model_form.h`](../ruvia-web/include/ruvia/model_form.h)
 
@@ -4546,7 +4579,7 @@ struct signup final : ruvia::model_base<signup,
 
 <a id="api-validation-issue-h"></a>
 
-### 12.7 `"ruvia/validation_issue.h"`
+### 12.10 `"ruvia/validation_issue.h"`
 
 纯值领域校验诊断、模型解析选项/错误与 JSON 编解码概念叶子头，无条件安装；`http_error.h`、`context.h`、`http_client.h`、`jwt.h` 等可直接包含本头而不引入完整模型编解码模板。源码：[`ruvia-web/include/ruvia/validation_issue.h`](../ruvia-web/include/ruvia/validation_issue.h)
 
@@ -4562,7 +4595,7 @@ struct signup final : ruvia::model_base<signup,
 
 <a id="api-model-binding-h"></a>
 
-### 12.8 `"ruvia/model_binding.h"` —— 请求媒体类型判定与模型绑定中间件
+### 12.11 `"ruvia/model_binding.h"` —— 请求媒体类型判定与模型绑定中间件
 
 源码：[../ruvia-web/include/ruvia/model_binding.h](../ruvia-web/include/ruvia/model_binding.h)
 

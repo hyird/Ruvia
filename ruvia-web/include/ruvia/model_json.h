@@ -20,12 +20,65 @@
 #include "ruvia/fixed_string.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/model_schema.h"
-#include "ruvia/model_value.h"
+#include "ruvia/model_wire_dispatch.h"
 #include "ruvia/utf8.h"
 #include "ruvia/validation_issue.h"
 
 namespace ruvia::detail {
+
+namespace model {
+
+struct json_member_key_size_sink final {
+    std::size_t size_{0};
+
+    constexpr void push_back(char) noexcept {
+        ++size_;
+    }
+    constexpr void append(std::string_view text) noexcept {
+        size_ += text.size();
+    }
+};
+
+template <std::size_t capacity>
+struct json_member_key_buffer final {
+    std::array<char, capacity> bytes_{};
+    std::size_t size_{0};
+
+    constexpr void push_back(char value) noexcept {
+        bytes_[size_++] = value;
+    }
+    constexpr void append(std::string_view text) noexcept {
+        for (const char value : text) {
+            push_back(value);
+        }
+    }
+};
+
+template <fixed_string wire_name>
+[[nodiscard]] consteval std::size_t json_member_key_size() {
+    json_member_key_size_sink sink;
+    return append_quoted_json_string<json_string_role::member_key>(sink, wire_name.view()) ? sink.size_ : 0;
+}
+
+template <fixed_string wire_name>
+[[nodiscard]] consteval std::array<char, json_member_key_size<wire_name>()> make_json_member_key() {
+    json_member_key_buffer<json_member_key_size<wire_name>()> key;
+    (void)append_quoted_json_string<json_string_role::member_key>(key, wire_name.view());
+    return key.bytes_;
+}
+
+template <fixed_string wire_name>
+inline constexpr auto json_member_key_bytes = make_json_member_key<wire_name>();
+
+template <fixed_string wire_name>
+[[nodiscard]] constexpr std::string_view json_member_key(bool leading_comma) noexcept {
+    const std::string_view key(json_member_key_bytes<wire_name>.data(), json_member_key_bytes<wire_name>.size());
+    return leading_comma ? key : key.substr(1);
+}
+
+}  // namespace model
 
 template <typename variant_type>
 struct variant_discriminator;
@@ -265,7 +318,7 @@ void append_json_value(output_type& output, const value_type& value) {
         value.append_json(output);
     } else if constexpr (is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type>) {
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-            output.append_indexed_token(value.view(), json_token_options_access::document(value).get(), json_token_options_access::node_index(value), is_ruvia_json_object<t_type> ? json_node_kind::object : json_node_kind::null);
+            output.append_indexed_token(json_token_options_access::storage(value), is_ruvia_json_object<t_type> ? json_node_kind::object : json_node_kind::null);
         } else {
             output.append(value.view());
         }
@@ -331,14 +384,14 @@ void model_json_access::append_members_only(output_type& output, const model_typ
             throw std::invalid_argument("model discriminator field does not match the tagged variant");
         }
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-            output.append_compiled_member_key(slot.json_member_key(comma), slot.wire_name());
+            output.append_compiled_member_key(model::json_member_key<slot_type::wire_name_literal>(comma), slot.wire_name());
             if (kind == model::serialized_field_kind::value) {
                 append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
             } else {
                 output.append_null();
             }
         } else {
-            output.append(slot.json_member_key(comma));
+            output.append(model::json_member_key<slot_type::wire_name_literal>(comma));
             if (kind == model::serialized_field_kind::value) {
                 append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
             } else {
@@ -498,11 +551,9 @@ private:
         });
     }
 
-    static constexpr auto discriminator_key_ = detail::model::make_json_member_key<discriminator_field>();
-
     template <typename output_type>
     void append_json(output_type& output) const {
-        const std::string_view disc_key(discriminator_key_.data() + 1, discriminator_key_.size() - 1);
+        const std::string_view disc_key = detail::model::json_member_key<discriminator_field>(false);
         const auto active_tag = tag();
         if constexpr (std::same_as<output_type, detail::json_indexing_wire_sink>) {
             output.begin_object();
@@ -596,34 +647,35 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
         if (cursor.kind() != json_node_kind::object) {
             return std::nullopt;
         }
-        if (!cursor.doc_ || cursor.node().child_count() == 0) {
+        const auto member_count = cursor.child_count();
+        if (!cursor.has_document() || member_count == 0) {
             return reject(budget, element_had_issue, "required", "is required");
         }
-        const auto& doc = *cursor.doc_;
-        const auto& node = cursor.node();
-        if (!budget.consume_scanned_tokens(node.child_count())) {
+        if (!budget.consume_scanned_tokens(member_count)) {
             return std::nullopt;
         }
         const auto reject_after_values = [&](std::string_view code, std::string_view message) -> std::optional<tagged_type> {
-            for (const auto& member : doc.object_members(node)) {
-                if (!budget.skip_value(cursor.child(member.value_node_), depth + 1)) {
-                    return std::nullopt;
-                }
+            auto skip_member = [&](std::string_view, indexed_json_cursor child) {
+                return budget.skip_value(child, depth + 1);
+            };
+            const bool skipped = cursor.visit_members(skip_member);
+            if (!skipped) {
+                return std::nullopt;
             }
             return reject(budget, element_had_issue, code, message);
         };
-        const auto match = find_json_document_member(doc, cursor.node_index_, name);
+        const auto match = cursor.find_member(name);
         if (match.status_ == unique_lookup_status::absent) {
             return reject_after_values("required", "is required");
         }
         if (match.status_ == unique_lookup_status::repeated) {
             return reject_after_values("duplicate", "is duplicated");
         }
-        if (doc.nodes_[match.value_].kind() != json_node_kind::string) {
+        if (match.value_.kind() != json_node_kind::string) {
             return reject_after_values("invalid_type", "must be a string");
         }
         bool matched = false;
-        auto parsed = parse_json_string_as(cursor.child(match.value_), budget, json_text_charge::once, [&](std::string_view tag) {
+        auto parsed = parse_json_string_as(match.value_, budget, json_text_charge::once, [&](std::string_view tag) {
             return parse_case(tag, depth, budget, matched, [&](const auto& visit) {
                 return visit_json_members(cursor, depth, budget, visit);
             });
@@ -781,23 +833,25 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
     }
 };
 
-enum class json_input_kind : std::uint8_t { value,
-    jwt_claims };
+struct json_parse_policy final {
+    json_parse_budget::unknown_field_filter_type ignore_top_level_unknown_{nullptr};
+    bool expect_object_{false};
+};
 
 // The caller validated the initial quotas. A nested token's remaining
 // allowance can legitimately be zero and must not be reset or revalidated.
 template <model_field_type t_type, typename input_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(const input_type& body, model_parse_options options, json_input_kind kind = json_input_kind::value) {
+[[nodiscard]] tl::expected<t_type, model_parse_error> parse_json_with_budget(const input_type& body, model_parse_options options, json_parse_policy policy = {}) {
     std::vector<validation_issue> issues;
     bool had_recorded_issues = false;
     json_parse_budget budget(json_parse_budget::remaining_budget_tag{}, options, &issues);
-    budget.set_exempt_top_level_jwt_claims(kind == json_input_kind::jwt_claims);
+    budget.set_ignore_top_level_unknown(policy.ignore_top_level_unknown_);
     auto parsed_value = parse_complete_json_value<t_type>(body, budget, had_recorded_issues);
     if (!parsed_value) {
         if (had_recorded_issues) {
             return tl::unexpected(make_model_validation_error(false, std::move(issues)));
         }
-        const bool object = is_ruvia_json_object<t_type> || kind == json_input_kind::jwt_claims;
+        const bool object = is_ruvia_json_object<t_type> || policy.expect_object_;
         return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, object ? "invalid JSON object" : "invalid JSON value"));
     }
     return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);

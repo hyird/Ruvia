@@ -9,10 +9,11 @@
 #include <string_view>
 
 #include "ruvia/binary_text_encoding.h"
-#include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_result.h"
+#include "ruvia/db_sql_literal.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/model_value.h"
+#include "ruvia/model_scalars.h"
 #include "ruvia/utf8.h"
 
 namespace ruvia::detail {

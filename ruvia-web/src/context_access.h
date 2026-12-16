@@ -20,6 +20,7 @@
 
 #include "context_services.h"
 #include "inbound_buffer_ops.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/http_codec_memory.h"
 #include "ruvia/http_content_codec.h"

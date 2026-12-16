@@ -12,6 +12,7 @@
 
 #include "http_client_pool.h"
 #include "http_client_response_state.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/http_capsule.h"

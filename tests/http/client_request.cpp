@@ -26,6 +26,7 @@
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_header.h"

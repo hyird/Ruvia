@@ -1,41 +1,27 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
-#include <chrono>
-#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <span>
 #include <stdexcept>
-#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/byte_view.h"
-#include "ruvia/checked_integer.h"
-#include "ruvia/http_date.h"
-#include "ruvia/utf8.h"
+#include "ruvia/model_scalars.h"
 
-// Model value types shared by RUVIA_MODEL, SQL entities and Redis entities.
-// Pure Sans-I/O owning values: native C++ scalars (bool, int8_t..int64_t,
-// uint8_t..uint64_t, float, double), ruvia::model_string, ruvia::model_bytes (std::byte),
-// ruvia::uuid (RFC 9562), ruvia::decimal, std::chrono time/date aliases,
-// RUVIA_ENUM, ruvia::model_array, ruvia::model_boxed_array, and ruvia::model_map.
+// Owning move-only model containers: ruvia::model_array, ruvia::model_boxed_array,
+// ruvia::model_map_key, and ruvia::model_map.
 
 namespace ruvia {
 
-class model_bytes;
-class model_string;
 template <typename t_type>
 class model_array;
 template <typename t_type>
@@ -43,656 +29,12 @@ class model_boxed_array;
 template <typename v_type>
 class model_map;
 
-enum class bytes_encoding : std::uint8_t {
-    base64,
-    base64url,
-    hex,
-};
-
-using utc_seconds = std::chrono::sys_seconds;
-using utc_milliseconds = std::chrono::sys_time<std::chrono::milliseconds>;
-using utc_microseconds = std::chrono::sys_time<std::chrono::microseconds>;
-using civil_date = std::chrono::year_month_day;
-
-}  // namespace ruvia
-
-namespace ruvia::detail {
-
-template <typename t_type>
-inline constexpr bool is_model_integer = standard_integer<std::remove_cvref_t<t_type>>;
-
-template <typename t_type>
-inline constexpr bool is_model_floating = std::is_same_v<std::remove_cvref_t<t_type>, float> || std::is_same_v<std::remove_cvref_t<t_type>, double>;
-
-template <typename t_type>
-inline constexpr bool is_model_scalar = std::is_same_v<std::remove_cvref_t<t_type>, bool> || is_model_integer<t_type> || is_model_floating<t_type>;
-
-template <typename target_type, typename input_type>
-[[nodiscard]] constexpr target_type checked_model_integer(input_type input) {
-    if (!std::in_range<target_type>(input)) {
-        throw std::out_of_range("model integer value is out of range");
-    }
-    return static_cast<target_type>(input);
-}
-
-template <typename target_type, std::floating_point input_type>
-[[nodiscard]] target_type checked_model_float(input_type input) noexcept((std::numeric_limits<input_type>::max)() <= (std::numeric_limits<target_type>::max)()) {
-    constexpr auto source_max = (std::numeric_limits<input_type>::max)();
-    constexpr auto target_max = (std::numeric_limits<target_type>::max)();
-    if constexpr (source_max > target_max) {
-        if ((input > target_max || input < -target_max) && input <= source_max && input >= -source_max) {
-            throw std::out_of_range("model floating value is out of range");
-        }
-#if defined(_MSC_VER) && !defined(__clang__)
-        // Prevent MSVC from folding the narrowing cast for rejected constants (C4756).
-        const volatile input_type checked_input = input;
-        return static_cast<target_type>(checked_input);
-#else
-        return static_cast<target_type>(input);
-#endif
-    } else {
-        return static_cast<target_type>(input);
-    }
-}
+namespace detail {
 
 struct model_value_factory;
 
 [[nodiscard]] std::uint64_t hash_map_key(std::string_view key) noexcept;
 [[nodiscard]] std::size_t model_map_bucket_size(std::size_t needed_entries);
-
-// Specialized by the dynamic JSON codec for aggregate types with borrowable leaves.
-template <typename value_type>
-struct model_text_retention {};
-
-template <typename value_type>
-void retain_model_text(value_type& value) {
-    if constexpr (requires { model_text_retention<value_type>::own(value); }) {
-        model_text_retention<value_type>::own(value);
-    }
-}
-
-template <typename t_type>
-[[nodiscard]] std::remove_cvref_t<t_type> clone_model_value(t_type&& value) {
-    using value_type = std::remove_cvref_t<t_type>;
-    if constexpr (std::is_lvalue_reference_v<t_type&&> || std::is_const_v<std::remove_reference_t<t_type>>) {
-        if constexpr (requires(const value_type& source) { source.clone(); }) {
-            return value.clone();
-        } else {
-            return value;
-        }
-    } else if constexpr (requires(value_type&& source) { std::move(source).take_owned(); }) {
-        return std::move(value).take_owned();
-    } else {
-        retain_model_text(value);
-        return std::move(value);
-    }
-}
-
-template <typename value_type, typename... argument_types>
-[[nodiscard]] value_type make_model_value(argument_types&&... arguments) {
-    if constexpr (sizeof...(argument_types) == 1 && (std::same_as<std::remove_cvref_t<argument_types>, value_type> && ...)) {
-        return clone_model_value(std::forward<argument_types>(arguments)...);
-    } else if constexpr (sizeof...(argument_types) == 0 && std::default_initializable<value_type>) {
-        return value_type();
-    } else if constexpr (sizeof...(argument_types) == 1 && is_model_integer<value_type>) {
-        static_assert((is_model_integer<argument_types> && ...), "integer model elements require a standard integer value");
-        return checked_model_integer<value_type>(std::forward<argument_types>(arguments)...);
-    } else if constexpr (sizeof...(argument_types) == 1 && is_model_floating<value_type>) {
-        if constexpr ((std::floating_point<std::remove_cvref_t<argument_types>> && ...)) {
-            return checked_model_float<value_type>(std::forward<argument_types>(arguments)...);
-        } else if constexpr ((is_model_integer<argument_types> && ...)) {
-            return (static_cast<value_type>(std::forward<argument_types>(arguments)), ...);
-        } else {
-            static_assert((is_model_integer<argument_types> && ...), "floating-point model elements require a floating-point or standard integer value");
-        }
-    } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool>) {
-        static_assert(((std::same_as<std::remove_cvref_t<argument_types>, bool> ||
-                           std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
-                           std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
-                          ...),
-            "bool model elements require a bool value");
-        return value_type(std::forward<argument_types>(arguments)...);
-    } else {
-        return value_type(std::forward<argument_types>(arguments)...);
-    }
-}
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
-class model_string final {
-public:
-    model_string() noexcept = default;
-
-    model_string(std::string_view value);
-    model_string(const char* value);
-
-    template <std::same_as<std::string> string_type>
-    model_string(string_type&& value) noexcept :
-        value_(std::move(value)) {}
-
-    model_string(const model_string&) = delete;
-    model_string& operator=(const model_string&) = delete;
-
-    model_string(model_string&& other) noexcept;
-    model_string& operator=(model_string&& other) noexcept;
-
-    [[nodiscard]] model_string clone() const;
-
-    [[nodiscard]] std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return value_;
-    }
-    [[nodiscard]] std::string_view view() const&& = delete;
-
-    [[nodiscard]] const char* data() const& noexcept RUVIA_LIFETIMEBOUND {
-        return value_.data();
-    }
-    [[nodiscard]] const char* data() const&& = delete;
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return value_.size();
-    }
-
-    [[nodiscard]] bool empty() const noexcept {
-        return value_.empty();
-    }
-
-    operator std::string_view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return view();
-    }
-    operator std::string_view() const&& = delete;
-
-    friend bool operator==(const model_string& left, const model_string& right) noexcept {
-        return left.value_ == right.value_;
-    }
-
-    friend bool operator==(const model_string& left, std::string_view right) noexcept {
-        return left.value_ == right;
-    }
-
-    void assign(std::string_view value) &;
-    void assign(std::string_view) && = delete;
-
-    template <std::same_as<std::string> string_type>
-    void assign(string_type&& value) & noexcept {
-        value_ = std::move(value);
-    }
-    template <std::same_as<std::string> string_type>
-    void assign(string_type&&) && = delete;
-
-    [[nodiscard]] std::string take_string() && noexcept;
-    std::string take_string() & = delete;
-
-private:
-    std::string value_;
-};
-
-class model_bytes final {
-public:
-    model_bytes() noexcept = default;
-
-    model_bytes(byte_view value);
-
-    template <std::same_as<std::vector<std::byte>> vector_type>
-    model_bytes(vector_type&& value) noexcept :
-        items_(std::move(value)) {}
-
-    model_bytes(const model_bytes&) = delete;
-    model_bytes& operator=(const model_bytes&) = delete;
-
-    model_bytes(model_bytes&& other) noexcept;
-    model_bytes& operator=(model_bytes&& other) noexcept;
-
-    [[nodiscard]] model_bytes clone() const;
-
-    [[nodiscard]] byte_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return byte_view(items_);
-    }
-    byte_view view() const&& = delete;
-
-    [[nodiscard]] const std::byte* data() const& noexcept RUVIA_LIFETIMEBOUND {
-        return items_.data();
-    }
-    const std::byte* data() const&& = delete;
-
-    operator byte_view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return view();
-    }
-    operator byte_view() const&& = delete;
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return items_.size();
-    }
-    [[nodiscard]] bool empty() const noexcept {
-        return items_.empty();
-    }
-    [[nodiscard]] std::byte operator[](std::size_t index) const noexcept {
-        return items_[index];
-    }
-
-    void assign(byte_view value) &;
-    void assign(byte_view) && = delete;
-
-    template <std::same_as<std::vector<std::byte>> vector_type>
-    void assign(vector_type&& value) & noexcept {
-        items_ = std::move(value);
-    }
-    template <std::same_as<std::vector<std::byte>> vector_type>
-    void assign(vector_type&&) && = delete;
-
-    [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept;
-    std::vector<std::byte> take_bytes() & = delete;
-
-    friend bool operator==(const model_bytes& left, const model_bytes& right) noexcept {
-        return left.equals(right.view());
-    }
-
-    friend bool operator==(const model_bytes& left, byte_view right) noexcept {
-        return left.equals(right);
-    }
-
-private:
-    [[nodiscard]] bool equals(byte_view other) const noexcept;
-
-    std::vector<std::byte> items_;
-};
-
-// RFC 9562 128-bit UUID value type. Canonical text representation is 36-byte
-// lowercase 8-4-4-4-12 hexadecimal; input parsing accepts ASCII hex case-insensitively.
-class uuid final {
-public:
-    static constexpr std::size_t byte_size = 16;
-    static constexpr std::size_t text_size = 36;
-
-    constexpr uuid() noexcept = default;
-
-    explicit constexpr uuid(std::span<const std::byte, byte_size> octets) noexcept {
-        std::ranges::copy(octets, bytes_.begin());
-    }
-
-    template <std::convertible_to<byte_view> bytes_type>
-        requires(!std::convertible_to<bytes_type&&, std::span<const std::byte, byte_size>>)
-    explicit constexpr uuid(bytes_type&& octets) {
-        const byte_view view(std::forward<bytes_type>(octets));
-        const auto parsed = try_from_value(view);
-        if (!parsed) {
-            throw std::invalid_argument("uuid requires 16 octets");
-        }
-        *this = *parsed;
-    }
-
-    explicit constexpr uuid(std::string_view text) {
-        const auto parsed = try_parse(text);
-        if (!parsed) {
-            throw std::invalid_argument("invalid RFC 9562 UUID text");
-        }
-        *this = *parsed;
-    }
-
-    [[nodiscard]] static constexpr std::optional<uuid> try_from_value(byte_view octets) noexcept {
-        if (octets.size() != byte_size) {
-            return std::nullopt;
-        }
-        uuid result;
-        std::ranges::copy(octets, result.bytes_.begin());
-        return result;
-    }
-
-    [[nodiscard]] static constexpr std::optional<uuid> try_parse(std::string_view text) noexcept {
-        if (text.size() != text_size || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-') {
-            return std::nullopt;
-        }
-        uuid result;
-        std::size_t out = 0;
-        for (std::size_t i = 0; i < text_size;) {
-            if (i == 8 || i == 13 || i == 18 || i == 23) {
-                ++i;
-                continue;
-            }
-            const int hi = decode_hex_nibble(text[i]);
-            const int lo = decode_hex_nibble(text[i + 1]);
-            if ((hi | lo) < 0) {
-                return std::nullopt;
-            }
-            result.bytes_[out++] = static_cast<std::byte>((hi << 4) | lo);
-            i += 2;
-        }
-        return result;
-    }
-
-    [[nodiscard]] constexpr std::span<const std::byte, byte_size> bytes() const& noexcept RUVIA_LIFETIMEBOUND {
-        return bytes_;
-    }
-    std::span<const std::byte, byte_size> bytes() const&& = delete;
-
-    [[nodiscard]] constexpr bool is_nil() const noexcept {
-        for (const auto b : bytes_) {
-            if (b != std::byte{0}) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    [[nodiscard]] constexpr std::uint8_t version() const noexcept {
-        return static_cast<std::uint8_t>(bytes_[6]) >> 4;
-    }
-
-    [[nodiscard]] constexpr std::string_view format_to(std::span<char, text_size> buffer RUVIA_LIFETIMEBOUND) const noexcept {
-        std::size_t out = 0;
-        for (std::size_t i = 0; i < byte_size; ++i) {
-            if (i == 4 || i == 6 || i == 8 || i == 10) {
-                buffer[out++] = '-';
-            }
-            const auto b = static_cast<unsigned char>(bytes_[i]);
-            buffer[out++] = lower_hex_digit(b >> 4);
-            buffer[out++] = lower_hex_digit(b);
-        }
-        return std::string_view(buffer.data(), text_size);
-    }
-
-    void append_to(std::string& output) const;
-    [[nodiscard]] std::string to_string() const;
-
-    [[nodiscard]] friend constexpr auto operator<=>(const uuid& left, const uuid& right) noexcept = default;
-    [[nodiscard]] friend constexpr bool operator==(const uuid& left, const uuid& right) noexcept = default;
-
-private:
-    std::array<std::byte, byte_size> bytes_{};
-};
-
-namespace detail {
-struct decimal_parse_access;
-}  // namespace detail
-
-// Exact base-10 fixed-point decimal (up to 28 significant digits, scale 0..28).
-// Normalized on construction: canonical value comparison normalizes trailing
-// fractional zeros (-0.00 == 0, 1.20 == 1.2) while preserving exact fractional
-// digits up to 28 total digits.
-class decimal final {
-public:
-    static constexpr std::uint8_t max_digits = 28;
-    static constexpr std::size_t max_text_size = max_digits + 3U;
-
-    constexpr decimal() noexcept = default;
-
-    template <standard_integer integer_type>
-    explicit constexpr decimal(integer_type integer) noexcept {
-        if constexpr (std::is_signed_v<integer_type>) {
-            if (integer < 0) {
-                negative_ = true;
-                const auto signed_value = static_cast<std::int64_t>(integer);
-                lo_ = static_cast<std::uint64_t>(-(signed_value + 1)) + 1ULL;
-                return;
-            }
-        }
-        lo_ = static_cast<std::uint64_t>(integer);
-    }
-
-    explicit decimal(std::string_view text);
-
-    template <standard_integer integer_type, standard_integer scale_type = int>
-    [[nodiscard]] static constexpr std::optional<decimal> try_from_scaled(integer_type unscaled, scale_type scale = 0) noexcept {
-        if (!std::in_range<std::int64_t>(unscaled) || std::cmp_less(scale, 0) || std::cmp_greater(scale, max_digits)) {
-            return std::nullopt;
-        }
-        decimal result(unscaled);
-        result.scale_ = static_cast<std::uint8_t>(scale);
-        result.normalize_zero();
-        return result;
-    }
-
-    template <standard_integer integer_type, standard_integer scale_type = int>
-    [[nodiscard]] static constexpr decimal from_scaled(integer_type unscaled, scale_type scale = 0) {
-        const auto result = try_from_scaled(unscaled, scale);
-        if (!result) {
-            throw std::out_of_range("decimal unscaled value or scale out of range");
-        }
-        return *result;
-    }
-
-    [[nodiscard]] static std::optional<decimal> try_parse(std::string_view text) noexcept;
-
-private:
-    friend struct detail::decimal_parse_access;
-
-    [[nodiscard]] static std::optional<decimal> parse(std::string_view text, bool* out_of_range) noexcept;
-
-public:
-    [[nodiscard]] constexpr bool is_zero() const noexcept {
-        return hi_ == 0 && lo_ == 0;
-    }
-
-    [[nodiscard]] constexpr bool is_negative() const noexcept {
-        return negative_;
-    }
-
-    [[nodiscard]] constexpr std::uint8_t scale() const noexcept {
-        return scale_;
-    }
-
-    [[nodiscard]] std::string_view format_to(std::span<char, max_text_size> output RUVIA_LIFETIMEBOUND) const noexcept;
-
-    void append_to(std::string& output) const;
-    [[nodiscard]] std::string to_string() const;
-
-    [[nodiscard]] friend std::strong_ordering operator<=>(const decimal& left, const decimal& right) noexcept {
-        return left.compare(right);
-    }
-
-    [[nodiscard]] friend bool operator==(const decimal& left, const decimal& right) noexcept {
-        return left.compare(right) == std::strong_ordering::equal;
-    }
-
-private:
-    [[nodiscard]] std::strong_ordering compare(const decimal& other) const noexcept;
-
-    constexpr void normalize_zero() noexcept {
-        if (hi_ == 0 && lo_ == 0) {
-            negative_ = false;
-        }
-    }
-
-    static constexpr void multiply_add_10(std::uint64_t& hi, std::uint64_t& lo, std::uint32_t add) noexcept {
-        const std::uint64_t lo_low = (lo & 0xFFFFFFFFULL) * 10ULL + add;
-        const std::uint64_t lo_high = (lo >> 32) * 10ULL + (lo_low >> 32);
-        lo = (lo_high << 32) | (lo_low & 0xFFFFFFFFULL);
-        hi = hi * 10ULL + (lo_high >> 32);
-    }
-
-    std::uint64_t hi_{0};
-    std::uint64_t lo_{0};
-    std::uint8_t scale_{0};
-    bool negative_{false};
-};
-
-namespace detail {
-struct decimal_parse_access final {
-    struct limbs_type final {
-        std::uint64_t hi_;
-        std::uint64_t lo_;
-    };
-
-    [[nodiscard]] static std::optional<decimal> parse(std::string_view text, bool& out_of_range) noexcept {
-        out_of_range = false;
-        return decimal::parse(text, &out_of_range);
-    }
-
-    static constexpr void multiply_add_10(std::uint64_t& hi, std::uint64_t& lo, std::uint32_t add) noexcept {
-        decimal::multiply_add_10(hi, lo, add);
-    }
-
-    [[nodiscard]] static constexpr limbs_type limbs(const decimal& value) noexcept {
-        return {value.hi_, value.lo_};
-    }
-
-    [[nodiscard]] static constexpr decimal from_parts(std::uint64_t hi, std::uint64_t lo, std::uint8_t scale, bool negative) noexcept {
-        decimal result;
-        result.hi_ = hi;
-        result.lo_ = lo;
-        result.scale_ = scale;
-        result.negative_ = negative;
-        result.normalize_zero();
-        return result;
-    }
-};
-}  // namespace detail
-
-// Enum string reflection (ADL-discovered, works inside any namespace).
-template <typename enum_type>
-struct enum_entry final {
-    enum_type value_;
-    std::string_view name_;
-};
-
-namespace detail {
-
-template <typename enum_type, typename... entry_types>
-[[nodiscard]] constexpr auto make_enum_entries(entry_types... entries) noexcept {
-    static_assert(sizeof...(entry_types) > 0, "RUVIA_ENUM requires at least one RUVIA_ENUM_VALUE");
-    return ::std::array<::ruvia::enum_entry<enum_type>, sizeof...(entry_types)>{entries...};
-}
-
-template <typename enum_type, std::size_t count>
-[[nodiscard]] consteval bool validate_enum_entries(const ::std::array<::ruvia::enum_entry<enum_type>, count>& entries) noexcept {
-    if (count == 0) {
-        return false;
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-        if (entries[i].name_.empty() || !::ruvia::is_valid_utf8(entries[i].name_)) {
-            return false;
-        }
-        for (std::size_t j = i + 1; j < count; ++j) {
-            if (entries[i].name_ == entries[j].name_ || entries[i].value_ == entries[j].value_) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-}  // namespace detail
-
-#define RUVIA_ENUM_VALUE(enumerator, wire_name)                        \
-    ::ruvia::enum_entry<::std::remove_cvref_t<decltype(enumerator)>> { \
-        enumerator, wire_name                                          \
-    }
-
-#define RUVIA_ENUM(enum_type, ...)                                                              \
-    [[nodiscard]] constexpr auto ruvia_enum_entries(::std::type_identity<enum_type>) noexcept { \
-        return ::ruvia::detail::make_enum_entries<enum_type>(__VA_ARGS__);                      \
-    }                                                                                           \
-    static_assert(::ruvia::detail::validate_enum_entries<enum_type>(                            \
-                      ruvia_enum_entries(::std::type_identity<enum_type>{})),                   \
-        "RUVIA_ENUM wire names and enumerators must be non-empty, valid UTF-8, and unique")
-
-template <typename t_type>
-concept enum_model = std::is_enum_v<std::remove_cvref_t<t_type>> && requires {
-    ruvia_enum_entries(std::type_identity<std::remove_cvref_t<t_type>>{});
-};
-
-namespace detail {
-
-template <typename t_type>
-inline constexpr bool is_ruvia_enum = enum_model<t_type>;
-
-}  // namespace detail
-
-template <enum_model enum_type>
-[[nodiscard]] constexpr std::optional<std::remove_cvref_t<enum_type>> try_parse_enum(std::string_view text) noexcept {
-    using clean_type = std::remove_cvref_t<enum_type>;
-    constexpr auto entries = ruvia_enum_entries(std::type_identity<clean_type>{});
-    for (const auto& entry : entries) {
-        if (entry.name_ == text) {
-            return entry.value_;
-        }
-    }
-    return std::nullopt;
-}
-
-template <enum_model enum_type>
-[[nodiscard]] constexpr std::optional<std::string_view> try_format_enum(enum_type value) noexcept {
-    constexpr auto entries = ruvia_enum_entries(std::type_identity<std::remove_cvref_t<enum_type>>{});
-    for (const auto& entry : entries) {
-        if (entry.value_ == value) {
-            return entry.name_;
-        }
-    }
-    return std::nullopt;
-}
-
-namespace detail {
-
-// Serializers treat an unmapped enumerator as a local program error.
-template <typename enum_type>
-    requires is_ruvia_enum<enum_type>
-[[nodiscard]] constexpr std::string_view require_enum_name(enum_type value) {
-    const auto formatted = try_format_enum(value);
-    if (!formatted) {
-        throw std::invalid_argument("unmapped RUVIA_ENUM value");
-    }
-    return *formatted;
-}
-
-[[nodiscard]] std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding);
-void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept;
-void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding = bytes_encoding::base64);
-[[nodiscard]] std::optional<model_bytes> decode_model_binary(std::string_view encoded, bytes_encoding encoding = bytes_encoding::base64);
-
-void format_model_civil_date(civil_date date, std::span<char, civil_date_wire_size> output);
-void append_civil_date(std::string& out, civil_date ymd);
-
-template <typename duration_type>
-[[nodiscard]] std::optional<std::chrono::sys_time<duration_type>> try_parse_rfc3339(std::string_view text) noexcept {
-    const auto parsed = parse_rfc3339_utc(text);
-    // Model timestamps must be representable after conversion to UTC.
-    if (!parsed || !try_rfc3339_microseconds(*parsed)) {
-        return std::nullopt;
-    }
-    return std::chrono::floor<duration_type>(*parsed);
-}
-
-template <typename duration_type>
-[[nodiscard]] inline std::string_view format_model_timestamp(std::chrono::sys_time<duration_type> tp, std::span<char, rfc3339_utc_max_size> buffer RUVIA_LIFETIMEBOUND) {
-    using enum rfc3339_subsecond_precision;
-    constexpr auto precision = std::same_as<duration_type, std::chrono::microseconds> ? microseconds : (std::same_as<duration_type, std::chrono::milliseconds> ? milliseconds : seconds);
-    const auto formatted = format_rfc3339_utc_to(tp, buffer, precision);
-    if (!formatted.has_value()) {
-        throw std::invalid_argument("RFC 3339 timestamp must be in years 0000..9999");
-    }
-    return *formatted;
-}
-
-template <typename duration_type>
-inline void append_rfc3339(std::string& out, std::chrono::sys_time<duration_type> tp) {
-    std::array<char, rfc3339_utc_max_size> buffer;
-    out.append(format_model_timestamp(tp, buffer));
-}
-
-template <typename t_type>
-inline constexpr bool is_chrono_timestamp = std::is_same_v<std::remove_cvref_t<t_type>, utc_seconds> ||
-    std::is_same_v<std::remove_cvref_t<t_type>, utc_milliseconds> ||
-    std::is_same_v<std::remove_cvref_t<t_type>, utc_microseconds>;
-
-template <typename t_type>
-inline constexpr bool is_civil_date = std::is_same_v<std::remove_cvref_t<t_type>, civil_date>;
-
-// Leaf types whose move-assignment cannot throw (excludes dynamic JSON types
-// that may retain borrowed text on replacement).
-template <typename t_type>
-inline constexpr bool nothrow_model_move_leaf = std::is_scalar_v<t_type> || std::same_as<t_type, model_string> || std::same_as<t_type, model_bytes> ||
-    std::same_as<t_type, uuid> || std::same_as<t_type, decimal> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
-
-// Moving a leaf cannot move a containing model. Its address can still be
-// the source of an insertion back into its own container.
-template <typename t_type>
-inline constexpr bool model_move_leaf = nothrow_model_move_leaf<t_type>;
-
-// Specialized by json_value.h and model_schema.h for types that can hold
-// borrowed dynamic JSON tokens.
-template <typename value_type, typename... ancestors>
-inline constexpr bool contains_borrowable_json = false;
 
 template <typename value_type, typename... ancestors>
 inline constexpr bool contains_borrowable_json<model_array<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
@@ -701,104 +43,27 @@ inline constexpr bool contains_borrowable_json<model_boxed_array<value_type>, an
 template <typename value_type, typename... ancestors>
 inline constexpr bool contains_borrowable_json<model_map<value_type>, ancestors...> = contains_borrowable_json<value_type, ancestors...>;
 
-template <typename value_type, typename arg_type>
-inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
+template <typename value_type>
+inline constexpr bool model_field_value<model_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
+template <typename value_type>
+inline constexpr bool model_field_value<model_boxed_array<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
+template <typename value_type>
+inline constexpr bool model_field_value<model_map<value_type>> = model_field_value<std::remove_cvref_t<value_type>>;
 
-[[noreturn]] void throw_model_move_source_owns_destination();
-
-struct model_move_guard final {
-    template <typename t_type>
-    static constexpr bool can_own = requires(const t_type& value, const void* address) { value.owns_model_address(address); };
-
-    template <typename t_type>
-    [[nodiscard]] static bool owns(const t_type& value, const void* address) noexcept {
-        if constexpr (can_own<t_type>) {
-            return value.owns_model_address(address);
-        } else {
-            return false;
-        }
-    }
-
-    template <typename t_type>
-    [[nodiscard]] static bool owns(const std::vector<t_type>& items, const void* address) noexcept {
-        if constexpr (!nothrow_model_move_leaf<t_type>) {
-            if (address_within_range(address, items.data(), items.size() * sizeof(t_type))) {
-                return true;
-            }
-            if constexpr (can_own<t_type>) {
-                for (const auto& item : items) {
-                    if (owns(item, address)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    template <typename t_type>
-    static void reject_owned(const t_type& source, const void* destination) {
-        if (owns(source, destination)) {
-            throw_model_move_source_owns_destination();
-        }
-    }
-
-    template <typename source_type, typename container_type>
-    static void prepare_replacement(source_type& source, const container_type& destination) {
-        reject_owned(source, std::addressof(destination));
-        if constexpr (requires { model_text_retention<source_type>::own(source); }) {
-            if (!destination.empty()) {
-                retain_model_text(source);
-            }
-        }
-    }
+template <typename element_type>
+struct ruvia_array_traits<model_array<element_type>> final : std::true_type {
+    using value_type = element_type;
 };
 
-// Pass the borrow through emplace_back/make_unique, not the aliased element
-// as an rvalue. Only construction in the allocated slot consumes the source.
-template <typename value_type, typename source_type>
-struct pending_element_move final {
-    source_type& source_;
-
-    operator value_type() && noexcept(std::is_nothrow_constructible_v<value_type, source_type&&>) {
-        return value_type(std::move(source_));
-    }
+template <typename element_type>
+struct ruvia_boxed_array_traits<model_boxed_array<element_type>> final : std::true_type {
+    using value_type = element_type;
 };
 
-template <typename value_type, typename container_type, typename source_type>
-    requires(!std::is_lvalue_reference_v<source_type> && !std::is_const_v<source_type> && !std::is_scalar_v<source_type> &&
-        (adopts_model_argument<value_type, source_type> ||
-            (std::same_as<value_type, model_string> && std::same_as<source_type, std::string>) ||
-            (std::same_as<value_type, model_bytes> && std::same_as<source_type, std::vector<std::byte>>)))
-[[nodiscard]] pending_element_move<value_type, source_type> prepare_model_element(container_type& container, source_type&& source) {
-    if constexpr (!model_move_leaf<value_type> && !model_move_leaf<source_type>) {
-        const auto* destination = std::addressof(container);
-        if (address_within_range(destination, std::addressof(source), sizeof(source_type)) || model_move_guard::owns(source, destination)) {
-            throw_model_move_source_owns_destination();
-        }
-    }
-    if constexpr (contains_borrowable_json<value_type>) {
-        // A sibling may borrow inline text or a decoded key released by the move.
-        if (model_move_guard::owns(container, std::addressof(source))) {
-            retain_model_text(container);
-        } else {
-            retain_model_text(source);
-        }
-    }
-    return {source};
-}
-
-template <typename value_type, typename container_type, typename... args_type>
-[[nodiscard]] value_type prepare_model_element(container_type&, args_type&&... args) {
-    return make_model_value<value_type>(std::forward<args_type>(args)...);
-}
-
-template <typename sequence_type>
-void retain_model_prefix(sequence_type& values, std::size_t count) {
-    if constexpr (contains_borrowable_json<sequence_type>) {
-        model_text_retention<sequence_type>::own_prefix(values, count);
-    }
-}
+template <typename mapped_type>
+struct ruvia_map_traits<model_map<mapped_type>> final : std::true_type {
+    using value_type = mapped_type;
+};
 
 }  // namespace detail
 
@@ -1884,50 +1149,31 @@ struct model_value_factory final {
     }
 };
 
-template <typename>
-inline constexpr bool always_false = false;
-
 template <typename t_type>
-inline constexpr bool is_ruvia_string = std::is_same_v<std::remove_cvref_t<t_type>, model_string>;
-
-template <typename t_type>
-inline constexpr bool is_ruvia_bytes = std::is_same_v<std::remove_cvref_t<t_type>, model_bytes>;
-
-template <typename t_type>
-inline constexpr bool is_ruvia_uuid = std::is_same_v<std::remove_cvref_t<t_type>, uuid>;
-
-template <typename t_type>
-inline constexpr bool is_ruvia_decimal = std::is_same_v<std::remove_cvref_t<t_type>, decimal>;
-
-template <typename t_type>
-struct ruvia_array_traits final : std::false_type {};
-
-template <typename element_type>
-struct ruvia_array_traits<model_array<element_type>> final : std::true_type {
-    using value_type = element_type;
+struct model_collection_parse_access<model_array<t_type>> final {
+    static void emplace_parsed(model_array<t_type>& target, t_type&& value) {
+        model_value_factory::emplace_parsed(target, std::move(value));
+    }
 };
-template <typename t_type>
-inline constexpr bool is_ruvia_array = ruvia_array_traits<std::remove_cvref_t<t_type>>::value;
 
 template <typename t_type>
-struct ruvia_boxed_array_traits final : std::false_type {};
-
-template <typename element_type>
-struct ruvia_boxed_array_traits<model_boxed_array<element_type>> final : std::true_type {
-    using value_type = element_type;
+struct model_collection_parse_access<model_boxed_array<t_type>> final {
+    static void emplace_parsed(model_boxed_array<t_type>& target, t_type&& value) {
+        model_value_factory::emplace_parsed(target, std::move(value));
+    }
 };
-template <typename t_type>
-inline constexpr bool is_ruvia_boxed_array = ruvia_boxed_array_traits<std::remove_cvref_t<t_type>>::value;
 
-template <typename t_type>
-struct ruvia_map_traits final : std::false_type {};
+template <typename v_type>
+struct model_collection_parse_access<model_map<v_type>> final {
+    [[nodiscard]] static auto prepare_map_key(const model_map<v_type>& target, std::string_view key) noexcept {
+        return model_value_factory::prepare_map_key(target, key);
+    }
 
-template <typename mapped_type>
-struct ruvia_map_traits<model_map<mapped_type>> final : std::true_type {
-    using value_type = mapped_type;
+    template <typename position_type>
+    static void emplace_parsed_map_new(model_map<v_type>& target, std::string_view key, v_type&& value, position_type position) {
+        model_value_factory::emplace_parsed_map_new(target, key, std::move(value), position);
+    }
 };
-template <typename t_type>
-inline constexpr bool is_ruvia_map = ruvia_map_traits<std::remove_cvref_t<t_type>>::value;
 
 }  // namespace detail
 }  // namespace ruvia

@@ -36,11 +36,11 @@
 #include "runtime_control.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
 #include "ruvia/crypto.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http_header.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
@@ -1676,27 +1676,50 @@ http_server_callbacks_factory single_callbacks(http_server_callbacks callbacks) 
 }
 }  // namespace
 
+template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::append_listener(listen_config config) & {
+    auto& self = static_cast<derived_type&>(*this);
+    const auto state = self.state_;
+    state->stage(std::ref(config), detail::listener_stage::append);
+    return self;
+}
+template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::set_listeners(argument_list<listen_config> configs) & {
+    auto& self = static_cast<derived_type&>(*this);
+    const auto state = self.state_;
+    state->stage(configs.span(), detail::listener_stage::replace);
+    return self;
+}
+template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::clear_listeners() & {
+    auto& self = static_cast<derived_type&>(*this);
+    const auto state = self.state_;
+    state->clear_staged();
+    return self;
+}
+template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::set_trusted_proxies(trusted_proxy_config config) & {
+    auto& self = static_cast<derived_type&>(*this);
+    self.state_->trusted_proxies(std::move(config));
+    return self;
+}
+template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::clear_trusted_proxies() & {
+    auto& self = static_cast<derived_type&>(*this);
+    self.state_->clear_trusted_proxies();
+    return self;
+}
+template <typename derived_type>
+void standalone_host_configuration<derived_type>::request_stop() & noexcept {
+    static_cast<derived_type&>(*this).state_->close();
+}
+
 http_server::http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config) :
     state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop_ref>(&loop, 1), single_callbacks(std::move(callbacks)), config)) {
     state_->bind_stop();
 }
 http_server::~http_server() {
     state_->close();
-}
-http_server& http_server::append_listener(listen_config config) & {
-    const auto state = state_;
-    state->stage(std::ref(config), detail::listener_stage::append);
-    return *this;
-}
-http_server& http_server::set_listeners(argument_list<listen_config> configs) & {
-    const auto state = state_;
-    state->stage(configs.span(), detail::listener_stage::replace);
-    return *this;
-}
-http_server& http_server::clear_listeners() & {
-    const auto state = state_;
-    state->clear_staged();
-    return *this;
 }
 task<prepared_listener> http_server::prepare_listeners(argument_list<listen_config> configs) & {
     auto input = state_->own_listener_configs(configs.span());
@@ -1717,14 +1740,6 @@ void http_server::adopt(const listener_endpoint& service, native_socket socket, 
 task<bool> http_server::close_connection(std::uint64_t id) & {
     return state_->close_connection(worker(), id);
 }
-http_server& http_server::set_trusted_proxies(trusted_proxy_config config) & {
-    state_->trusted_proxies(std::move(config));
-    return *this;
-}
-http_server& http_server::clear_trusted_proxies() & {
-    state_->clear_trusted_proxies();
-    return *this;
-}
 task<void> http_server::start() & {
     const auto state = state_;
     return state->start(worker());
@@ -1744,9 +1759,6 @@ task<listener_sockets> http_server::duplicate_listener_sockets(const listener_en
     return state_->duplicate(worker(), detail::listener_target(endpoint));
 }
 #endif
-void http_server::request_stop() & noexcept {
-    state_->close();
-}
 task<void> http_server::shutdown() & {
     const auto state = state_;
     return state->shutdown(worker());
@@ -1801,33 +1813,10 @@ http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_s
 http_server_group::~http_server_group() {
     state_->close();
 }
-http_server_group& http_server_group::append_listener(listen_config config) & {
-    const auto state = state_;
-    state->stage(std::ref(config), detail::listener_stage::append);
-    return *this;
-}
-http_server_group& http_server_group::set_listeners(argument_list<listen_config> configs) & {
-    const auto state = state_;
-    state->stage(configs.span(), detail::listener_stage::replace);
-    return *this;
-}
-http_server_group& http_server_group::clear_listeners() & {
-    const auto state = state_;
-    state->clear_staged();
-    return *this;
-}
 task<void> http_server_group::add_connection_service(worker_ref caller, listen_config config) & {
     const auto state = state_;
     auto input = state->own_listener_configs(std::ref(config));
     return state->add_connection_service(std::move(caller), std::move(input));
-}
-http_server_group& http_server_group::set_trusted_proxies(trusted_proxy_config config) & {
-    state_->trusted_proxies(std::move(config));
-    return *this;
-}
-http_server_group& http_server_group::clear_trusted_proxies() & {
-    state_->clear_trusted_proxies();
-    return *this;
 }
 task<void> http_server_group::start(worker_ref caller) & {
     const auto state = state_;
@@ -1837,9 +1826,6 @@ task<void> http_server_group::adopt(worker_ref caller, std::size_t index, const 
     const auto state = state_;
     detail::socket_owner owner(socket);
     return state->adopt(std::move(caller), index, detail::owned_endpoint(endpoint), std::move(owner), detail::owned_adopt_options(options));
-}
-void http_server_group::request_stop() & noexcept {
-    state_->close();
 }
 task<void> http_server_group::shutdown(worker_ref caller) & {
     const auto state = state_;
@@ -1851,5 +1837,8 @@ std::size_t http_server_group::worker_count() const noexcept {
 const worker_ref& http_server_group::worker(std::size_t index) const& {
     return state_->worker(index);
 }
+
+template class standalone_host_configuration<http_server>;
+template class standalone_host_configuration<http_server_group>;
 
 }  // namespace ruvia

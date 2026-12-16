@@ -30,6 +30,17 @@ enum class http_known_method : std::uint8_t { get,
     connect,
     unknown };
 
+enum class http_request_target_form : std::uint8_t {
+    origin,
+    absolute,
+    authority,
+    asterisk,
+    // HTTP/2 and HTTP/3 carry target components as pseudo-fields rather
+    // than one HTTP/1 request-target token.
+    http2,
+    http3,
+};
+
 [[nodiscard]] constexpr std::uint32_t http_known_method_bit(http_known_method method) noexcept {
     const auto index = static_cast<std::uint8_t>(method);
     return index < static_cast<std::uint8_t>(http_known_method::unknown) ? (std::uint32_t{1} << index) : 0U;

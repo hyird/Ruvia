@@ -23,7 +23,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/crypto.h"
-#include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/utf8.h"
 
@@ -71,10 +70,6 @@ namespace {
         return 1U << 6;
     }
     return 0;
-}
-
-[[nodiscard]] constexpr bool jwt_is_reserved_claim(std::string_view name) noexcept {
-    return jwt_reserved_claim_bit(name) != 0;
 }
 
 // Duplicate names are detected once the object is complete; any duplicate
@@ -519,6 +514,10 @@ constexpr std::size_t max_jwt_encoded_header_bytes = base64_encoded_size(max_jwt
 }
 
 }  // namespace
+
+bool jwt_is_reserved_claim(std::string_view name) noexcept {
+    return jwt_reserved_claim_bit(name) != 0;
+}
 
 bool jwt_payload_access::decode_jwt_payload_claim(jwt_payload& payload_value, std::string_view key, std::string_view& value, std::uint8_t& seen_reserved_mask) {
     if (const auto bit = detail::jwt_reserved_claim_bit(key); bit != 0) {

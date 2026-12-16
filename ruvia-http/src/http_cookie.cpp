@@ -20,8 +20,9 @@
 #include "http_field_text.h"
 #include "http_uri_syntax.h"
 #include "http_wire_writer.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 
 namespace ruvia::detail {

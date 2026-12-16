@@ -20,13 +20,25 @@
 #include "ruvia/http_header.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/json_value.h"
+#include "ruvia/model_containers.h"
 #include "ruvia/model_schema.h"
-#include "ruvia/model_value.h"
+#include "ruvia/model_wire_dispatch.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
 #include "ruvia/validation_issue.h"
 
 namespace ruvia::detail {
+
+template <typename t_type>
+inline constexpr bool is_form_scalar_or_text = is_ruvia_string<t_type> || is_model_scalar<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
+
+template <typename t_type>
+inline constexpr bool is_form_field = is_form_scalar_or_text<t_type> || (is_ruvia_array<t_type> && [] {
+    if constexpr (is_ruvia_array<t_type>) {
+        return is_form_scalar_or_text<typename std::remove_cvref_t<t_type>::value_type>;
+    }
+    return false;
+}());
 
 struct request_fields_input final {
     std::span<const http_header_view> fields_;

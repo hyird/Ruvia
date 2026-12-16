@@ -19,7 +19,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http_field_section_budget.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"

@@ -27,7 +27,7 @@
 #include "db_registry.h"
 #include "db_sql_lexer.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
-#include "ruvia/db_pg.h"
+#include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
 #include "ruvia/failure_report.h"

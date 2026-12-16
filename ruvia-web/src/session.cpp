@@ -14,13 +14,15 @@
 #include <vector>
 
 #include "context_access.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"

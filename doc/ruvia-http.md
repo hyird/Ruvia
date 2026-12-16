@@ -34,13 +34,15 @@
   - [4.16 `"ruvia/byte_view.h"`](#api-byte-view-h)
   - [4.17 `"ruvia/outbound_bytes.h"`](#api-outbound-bytes-h)
 - [5. 首部与请求模型](#5-首部与请求模型)
-  - [5.1 `"ruvia/http_header.h"`](#api-http-header-h)
-  - [5.2 `"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)
-  - [5.3 `"ruvia/http_request.h"`](#api-http-request-h)
-  - [5.4 `"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)
-  - [5.5 `"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)
-  - [5.6 `"ruvia/http_request_body_failure.h"`](#api-http-request-body-failure-h)
-  - [5.7 `"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)
+  - [5.1 `"ruvia/http_field_syntax.h"`](#api-http-field-syntax-h)
+  - [5.2 `"ruvia/http_header.h"`](#api-http-header-h)
+  - [5.3 `"ruvia/http_header_views.h"`](#api-http-header-views-h)
+  - [5.4 `"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)
+  - [5.5 `"ruvia/http_request.h"`](#api-http-request-h)
+  - [5.6 `"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)
+  - [5.7 `"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)
+  - [5.8 `"ruvia/http_request_body_failure.h"`](#api-http-request-body-failure-h)
+  - [5.9 `"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)
 - [6. 响应模型](#6-响应模型)
   - [6.1 `"ruvia/http_response.h"`](#api-http-response-h)
   - [6.2 `"ruvia/http_response_headers.h"`](#api-http-response-headers-h)
@@ -63,6 +65,7 @@
   - [8.7 `"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)
   - [8.8 `"ruvia/http_priority.h"`](#api-http-priority-h)
   - [8.9 `"ruvia/http_uri.h"`](#api-http-uri-h)
+  - [8.10 `"ruvia/http_alt_svc.h"`](#api-http-alt-svc-h)
 - [9. 缓存、条件请求、范围、Cookie、CORS 与内容协商](#9-缓存条件请求范围cookiecors-与内容协商)
   - [9.1 `"ruvia/http_cache.h"`](#api-http-cache-h)
   - [9.2 `"ruvia/http_representation.h"`](#api-http-representation-h)
@@ -102,7 +105,7 @@
 - [14. 编译期字符串原语](#14-编译期字符串原语)
   - [14.1 `"ruvia/fixed_string.h"`](#api-fixed-string-h)
 
-> 声明式模型与 JSON/Form/校验（`"ruvia/model_value.h"`、`"ruvia/json_codec.h"`、`"ruvia/json_value.h"`、`"ruvia/model_schema.h"`、`"ruvia/model_json.h"`、`"ruvia/model_form.h"`、`"ruvia/validation_issue.h"`）已上移至 [`ruvia-web`](ruvia-web.md#web-model)。
+> 声明式模型与 JSON/Form/校验（`"ruvia/model_scalars.h"`、`"ruvia/model_containers.h"`、`"ruvia/json_codec.h"`、`"ruvia/json_value.h"`、`"ruvia/model_rules.h"`、`"ruvia/model_schema.h"`、`"ruvia/model_wire_dispatch.h"`、`"ruvia/model_json.h"`、`"ruvia/model_form.h"`、`"ruvia/validation_issue.h"`）已上移至 [`ruvia-web`](ruvia-web.md#web-model)。
 
 ## 1. 定位与接入
 
@@ -115,7 +118,7 @@
 | 私有依赖 | zlib（gzip / deflate）、Brotli 编码与解码库、Zstandard；启用 HTTP/2 时另有 nghttp2，启用 HTTP/3 时另有 nghttp3 1.18.0+ 与 ngtcp2 core。第三方 C 库在实现层链接；`http3_quic_connection.h` 只前置声明不透明 `ngtcp2_conn` 与 `ngtcp2_callbacks`。 |
 | `RUVIA_ENABLE_HTTP2`（默认 `ON`） | 编译 nghttp2 会话实现，安装 [`"ruvia/http2_connection.h"`](#api-http2-connection-h)、[`"ruvia/http2_hpack.h"`](#api-http2-hpack-h) 与 [`"ruvia/http2_observation.h"`](#api-http2-observation-h) |
 | `RUVIA_ENABLE_HTTP3`（默认 `ON`） | 编译 nghttp3 / ngtcp2 实现，安装 [`"ruvia/http3_connection.h"`](#api-http3-connection-h)、[`"ruvia/http3_observation.h"`](#api-http3-observation-h)、[`"ruvia/http3_quic_connection.h"`](#api-http3-quic-connection-h)（下游无需安装或包含 `<ngtcp2/ngtcp2.h>`）；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
-| 无条件安装 | 其余 69 个公开头，包括 [`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/quic_varint.h"`](#api-quic-varint-h) 与 [`"ruvia/fixed_string.h"`](#api-fixed-string-h)（声明式模型、JSON/Form 与校验头已迁至 [`ruvia-web`](ruvia-web.md#web-headers)） |
+| 无条件安装 | 其余 72 个公开头，包括 [`"ruvia/http2_frame.h"`](#api-http2-frame-h)、[`"ruvia/http2_push.h"`](#api-http2-push-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/quic_varint.h"`](#api-quic-varint-h) 与 [`"ruvia/fixed_string.h"`](#api-fixed-string-h)（声明式模型、JSON/Form 与校验头已迁至 [`ruvia-web`](ruvia-web.md#web-headers)） |
 
 关闭某个协议开关时，其源码不参与编译、其连接头不安装、对应第三方库不进入依赖闭包。下游代码可用 `#if defined(RUVIA_ENABLE_HTTP2)` / `#if defined(RUVIA_ENABLE_HTTP3)` 判断安装内容；`ruviaConfig.cmake` 同时导出同名 CMake 变量。完整安装与 vcpkg 特性选择见 [README](README.md)。
 
@@ -161,7 +164,7 @@ if (step.holds<ruvia::decode_need_input>()) {
   - **当前调用同步消费序列**：仅在当前完整调用表达式内同步读取完毕的只读列表形参使用按值传递、不可拷贝/不可移动的 [`argument_list<T>`](#api-borrowed-text-h)，同时接受 `{...}` 花括号列表、具名/临时连续容器与 `std::span`；但若元素本身携带借用视图（如 [`http_header_view`](#api-http-header-h)），其指向的底层字符存储是仅在调用期内消费还是被返回值继续借用，由具体 API 契约规定。
   - **空 C 字符串指针规整**：`borrowed_text(const char*)`、`http_header_view(const char*, const char*)`、`http_forwarded_header_spec(const char*, ...)` 对带类型的空 `const char*` 均安全规整为空视图（不调用 `strlen(nullptr)`）；拥有型出站负载 [`outbound_bytes`](#api-outbound-bytes-h) 显式 `outbound_bytes(std::nullptr_t) = delete` 拒绝无类型 `nullptr` 字面量，并在运行期将带类型的空 `const char*` / `char*` 安全规整为空文本。
   - **左值借用与右值 `take_*() &&` 提取后状态**：借用宿主内部存储的访问器及 HTTP/1 正文解码入口限定为左值（`&` / `const&`），对应右值重载为 `= delete`。右值 `take_*() &&` 提取按宿主职责分为两类：① **单次提取解析器状态机**（[`http1_server_request_parser::take_parsed_request() &&`](#api-http1-server-request-h)）一次性移出 `request_`、`body_plan_` 与 `connection_plan_` 并在原处留下默认值，解析器仍保持 `finished` 终态（再次 `parse()` 抛 `std::logic_error`），此后只应 `reset()` 或析构；② **值对象、事件载体与聚合计划对象**（`outbound_bytes::take_text()/take_bytes()`、`http_response::take_headers()/take_body()`、`multipart_part::take_name()/take_filename()/take_content_type()`、`prepared_http1_client_request::take_exchange_state()`、`http_client_resolved_redirect::take_target()/take_host()`、`http1_websocket_handshake_plan::take_subprotocol()`、`http_stream_data_event::take_bytes()/take_text()/take_credit()` 等）仅移出并腾空对应子字段，其余状态仍有效可观察，但须遵守依赖该子字段的前置条件或调用顺序（如 [`http_client_resolved_redirect::take_host()`](#api-http-client-redirect-h) 后调用 `origin()` 抛 `std::invalid_argument`，[`http1_websocket_handshake_plan::take_subprotocol()`](#api-websocket-handshake-h) 后 `for_each_response_part()` 不再输出 `Sec-WebSocket-Protocol`）。
-- **借用范围不拥有存储**：`std::span`、`borrowed_span<T>` 与 `http_header_range_view` 满足 `std::ranges::borrowed_range`，其迭代器不依赖视图对象本身存活，但底层字段、文本与容器仍须存活且不发生使视图失效的修改。返回借用的首部查找接受拥有型容器 / 消息左值、临时借用范围，以及 [`http_borrowed_header_source`](#api-http-header-h) 允许的借用型临时消息；拒绝临时拥有型容器 / 消息。同步只读参数 `const http_header_range_view&` 可以在一次调用内读取临时 owner，不代表从该调用返回的视图可继续借用它。
+- **借用范围不拥有存储**：`std::span`、`borrowed_span<T>` 与 `http_header_range_view` 满足 `std::ranges::borrowed_range`，其迭代器不依赖视图对象本身存活，但底层字段、文本与容器仍须存活且不发生使视图失效的修改。返回借用的首部查找接受拥有型容器 / 消息左值、临时借用范围，以及 [`http_borrowed_header_source`](#api-http-header-views-h) 允许的借用型临时消息；拒绝临时拥有型容器 / 消息。同步只读参数 `const http_header_range_view&` 可以在一次调用内读取临时 owner，不代表从该调用返回的视图可继续借用它。
 - **线性凭证**：流控信用（[`http_received_data_credit`](#api-http-multiplexed-stream-h)）只可移动；析构时把精确字节数归还签发连接。
 - **回调三要素与异常置毒**：① **持有者与生存期**：连接状态机长期持有的函数指针 + `void* context`（`context` 借用至连接销毁或解绑；[`http3_received_data_credit_sink`](#api-http3-connection-h) 由内部引用计数账本持有并在连接析构时自动解绑）vs 仅单次同步调用期借用的模板 visitor、[`hpack_field_callback`](#api-http2-hpack-h) 或函数指针（不跨调用留存）；② **执行上下文与调用次数**：全部在调用方当前线程的触发入口（`feed()` / `read_stream()` / `drain_output_batch()` / `next_event()` / `decode()` / `receive_datagram()` / `next_datagram()` / `expire_timers()` 或信用凭证析构）内同步内联执行，无后台异步投递，按具体入口区分每帧/每字段持续观察与单次事务/构造期回调；③ **重入禁令与异常后果**：标 `noexcept` 的观察器、信用回调与 QUIC 宿主回调严禁抛异常，且除明确声明的例外（[`http2_data_output_observer`](#api-http2-connection-h) 允许在游标提交后继续 `submit_*` 或 `drain_output_batch`）外，回调返回前严禁修改、重入、移动或销毁宿主；允许抛异常的 [`hpack_decoder::decode`](#api-http2-hpack-h) 回调与 [`http_capsule_decoder::feed`](#api-http-capsule-h) 回调一旦抛错，解码器分别进入中毒态或 `codec_state::failed`（`truncated`），直至显式 `reset()`。
 
@@ -198,7 +201,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 
 ## 3. 公开头索引
 
-共 75 个安装头：无条件 69 个，`RUVIA_ENABLE_HTTP2` 3 个，`RUVIA_ENABLE_HTTP3` 3 个。所有头文件均以 `"ruvia/<文件名>"` 包含。
+共 78 个安装头：无条件 72 个，`RUVIA_ENABLE_HTTP2` 3 个，`RUVIA_ENABLE_HTTP3` 3 个。所有头文件均以 `"ruvia/<文件名>"` 包含。
 
 | 章节 | 头文件 | 安装条件 | 领域 |
 | --- | --- | --- | --- |
@@ -213,19 +216,21 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [4.9](#api-http-io-buffer-h) | `ruvia/http_io_buffer.h` | 无条件 | 流式读写缓冲 |
 | [4.10](#api-http-protocol-h) | `ruvia/http_protocol.h` | 无条件 | 字节预算、协议错误与解析错误枚举 |
 | [4.11](#api-http-status-h) | `ruvia/http_status.h` | 无条件 | 状态码强类型、标准状态码常量与原因短语 |
-| [4.12](#api-http-message-h) | `ruvia/http_message.h` | 无条件 | 协议版本、scheme 与方法分类 |
+| [4.12](#api-http-message-h) | `ruvia/http_message.h` | 无条件 | 协议版本、scheme、请求目标形式与方法分类 |
 | [4.13](#api-http-content-length-h) | `ruvia/http_content_length.h` | 无条件 | 出站长度受检类型 |
 | [4.14](#api-http-field-section-budget-h) | `ruvia/http_field_section_budget.h` | 无条件 | 字段区段字节与行数预算 |
 | [4.15](#api-http-date-h) | `ruvia/http_date.h` | 无条件 | IMF-fixdate 与 RFC 3339 UTC 格式化与解析 |
 | [4.16](#api-byte-view-h) | `ruvia/byte_view.h` | 无条件 | `std::byte` 只读/可写字节视图与防悬垂转换 |
 | [4.17](#api-outbound-bytes-h) | `ruvia/outbound_bytes.h` | 无条件 | 出站字节立即拥有化与右值零拷贝接管 |
-| [5.1](#api-http-header-h) | `ruvia/http_header.h` | 无条件 | 首部值类型、视图、查找与字段校验 |
-| [5.2](#api-http-request-head-view-h) | `ruvia/http_request_head_view.h` | 无条件 | 跨协议出站请求头借用视图 |
-| [5.3](#api-http-request-h) | `ruvia/http_request.h` | 无条件 | 服务端请求描述符与请求 Trailer |
-| [5.4](#api-http-request-expectation-h) | `ruvia/http_request_expectation.h` | 无条件 | `Expect` / `100-continue` 状态 |
-| [5.5](#api-http-request-content-plan-h) | `ruvia/http_request_content_plan.h` | 无条件 | 客户端请求内容计划 |
-| [5.6](#api-http-request-body-failure-h) | `ruvia/http_request_body_failure.h` | 无条件 | 请求体失败分类与错误映射 |
-| [5.7](#api-http-client-response-head-h) | `ruvia/http_client_response_head.h` | 无条件 | 客户端收到的响应头 |
+| [5.1](#api-http-field-syntax-h) | `ruvia/http_field_syntax.h` | 无条件 | RFC 9110 字段行词法、引号字符串、列表/参数扫描与 `Upgrade` |
+| [5.2](#api-http-header-h) | `ruvia/http_header.h` | 无条件 | 核心首部值类型与连续单块容器 |
+| [5.3](#api-http-header-views-h) | `ruvia/http_header_views.h` | 无条件 | 首部集合概念、类型擦除视图、查找与可变首部参数 |
+| [5.4](#api-http-request-head-view-h) | `ruvia/http_request_head_view.h` | 无条件 | 跨协议出站请求头借用视图 |
+| [5.5](#api-http-request-h) | `ruvia/http_request.h` | 无条件 | 服务端请求描述符与请求 Trailer |
+| [5.6](#api-http-request-expectation-h) | `ruvia/http_request_expectation.h` | 无条件 | `Expect` / `100-continue` 状态 |
+| [5.7](#api-http-request-content-plan-h) | `ruvia/http_request_content_plan.h` | 无条件 | 客户端请求内容计划 |
+| [5.8](#api-http-request-body-failure-h) | `ruvia/http_request_body_failure.h` | 无条件 | 请求体失败分类与错误映射 |
+| [5.9](#api-http-client-response-head-h) | `ruvia/http_client_response_head.h` | 无条件 | 客户端收到的响应头 |
 | [6.1](#api-http-response-h) | `ruvia/http_response.h` | 无条件 | 最终响应模型 |
 | [6.2](#api-http-response-headers-h) | `ruvia/http_response_headers.h` | 无条件 | 响应首部集合与临时响应头 |
 | [6.3](#api-http-response-body-h) | `ruvia/http_response_body.h` | 无条件 | 响应正文表示与写出计划 |
@@ -245,6 +250,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 | [8.7](#api-http-connection-advertisement-h) | `ruvia/http_connection_advertisement.h` | 无条件 | `ORIGIN` / `ALTSVC` 通告值 |
 | [8.8](#api-http-priority-h) | `ruvia/http_priority.h` | 无条件 | RFC 9218 优先级 |
 | [8.9](#api-http-uri-h) | `ruvia/http_uri.h` | 无条件 | DNS 原语与零拷贝 HTTP(S)/WS(S) URL 拆解 |
+| [8.10](#api-http-alt-svc-h) | `ruvia/http_alt_svc.h` | 无条件 | RFC 7838 `Alt-Svc` 字段纯协议解析 |
 | [9.1](#api-http-cache-h) | `ruvia/http_cache.h` | 无条件 | Cache-Control、Vary 与 304 首部 |
 | [9.2](#api-http-representation-h) | `ruvia/http_representation.h` | 无条件 | 条件请求、ETag 与表示响应计划 |
 | [9.3](#api-http-range-h) | `ruvia/http_range.h` | 无条件 | Range / Content-Range 与字节范围切片 |
@@ -285,7 +291,7 @@ if (step.holds<ruvia::decode_need_input>()) {
 ### 4.1 `"ruvia/borrowed_text.h"`
 <a id="api-borrowed-text-h"></a>
 
-零拷贝借用视图与基础原语的公共基础：公开包含 [`"ruvia/byte_view.h"`](#api-byte-view-h)（含 [`RUVIA_LIFETIMEBOUND`](#api-byte-view-h)），定义 ASCII 大小写辅助（`http_ascii_to_lower`、`http_ascii_equals_ignore_case`）、`borrowed_text`、`borrowed_span<T>`、`borrowed_bytes`、`argument_list<T>`、`static_text`、`static_bytes` 与 `unique_lookup_status` / `unique_lookup<T>`。保存调用方文本或元素序列的 API 使用这些类型，在编译期拒绝借用即将销毁的临时拥有型容器。源码：[`ruvia-http/include/ruvia/borrowed_text.h`](../ruvia-http/include/ruvia/borrowed_text.h)
+零拷贝借用视图与基础原语的公共基础：公开包含 [`"ruvia/byte_view.h"`](#api-byte-view-h)（含 [`RUVIA_LIFETIMEBOUND`](#api-byte-view-h)），定义 ASCII 大小写辅助（`http_ascii_to_lower`、`http_ascii_equals_ignore_case`、`http_ascii_starts_with_ignore_case`、`http_ascii_ends_with_ignore_case`、`http_ascii_lowercase`）、`borrowed_text`、`borrowed_span<T>`、`borrowed_bytes`、`argument_list<T>`、`static_text`、`static_bytes` 与 `unique_lookup_status` / `unique_lookup<T>`。保存调用方文本或元素序列的 API 使用这些类型，在编译期拒绝借用即将销毁的临时拥有型容器。源码：[`ruvia-http/include/ruvia/borrowed_text.h`](../ruvia-http/include/ruvia/borrowed_text.h)
 
 #### 4.1.1 `class borrowed_text`
 
@@ -483,6 +489,9 @@ using borrowed_bytes = borrowed_span<std::byte>;
 namespace ruvia {
 [[nodiscard]] constexpr unsigned char http_ascii_to_lower(unsigned char c) noexcept;
 [[nodiscard]] constexpr bool http_ascii_equals_ignore_case(std::string_view left, std::string_view right) noexcept;
+[[nodiscard]] constexpr bool http_ascii_starts_with_ignore_case(std::string_view text, std::string_view prefix) noexcept;
+[[nodiscard]] constexpr bool http_ascii_ends_with_ignore_case(std::string_view text, std::string_view suffix) noexcept;
+[[nodiscard]] inline std::string http_ascii_lowercase(std::string_view text);
 
 enum class unique_lookup_status : unsigned char { absent, found, repeated };
 
@@ -499,6 +508,8 @@ struct unique_lookup final {
 | --- | --- |
 | `http_ascii_to_lower(c)` | 仅把 `A`–`Z` 转为小写，其余字节原样返回。 |
 | `http_ascii_equals_ignore_case(left, right)` | 长度相同且逐字节 ASCII 不区分大小写相等时为 `true`；非 ASCII 字节按原值比较。字段名匹配统一使用此函数。 |
+| `http_ascii_starts_with_ignore_case` / `http_ascii_ends_with_ignore_case` | 按上述 ASCII 不区分大小写规则判断前缀 / 后缀；`prefix` / `suffix` 长于 `text` 时为 `false`。 |
+| `http_ascii_lowercase(text)` | 返回 ASCII 字母小写化后的拥有型副本，其他字节保留；可能抛 `std::bad_alloc`。 |
 | `unique_lookup<T>` | 在允许重名的集合中查找单个名称的结果（接收字段、JSON 对象成员、SQL 结果列共用此模板）。`value_` 仅在 `status_ == found` 时有意义；视图或指针类型的 `value_` 借用被搜索的存储。 |
 | `add_occurrence(value)` | 状态迁移 `absent → found(value) → repeated`（清空 `value_`）；`repeated` 为终态。 |
 
@@ -1576,7 +1587,7 @@ namespace ruvia {
 ### 4.12 `"ruvia/http_message.h"`
 <a id="api-http-message-h"></a>
 
-HTTP 消息控制数据的枚举：协议版本、scheme 与方法分类，以及按精确线上令牌判断的方法属性。源码：[`ruvia-http/include/ruvia/http_message.h`](../ruvia-http/include/ruvia/http_message.h)
+HTTP 消息控制数据的枚举：协议版本、scheme、请求目标形式与方法分类，以及按精确线上令牌判断的方法属性。源码：[`ruvia-http/include/ruvia/http_message.h`](../ruvia-http/include/ruvia/http_message.h)
 
 #### 4.12.1 枚举
 
@@ -1603,6 +1614,15 @@ enum class http_known_method : std::uint8_t { get,
     options,
     connect,
     unknown };
+
+enum class http_request_target_form : std::uint8_t {
+    origin,
+    absolute,
+    authority,
+    asterisk,
+    http2,
+    http3,
+};
 }
 ```
 
@@ -1625,6 +1645,12 @@ enum class http_known_method : std::uint8_t { get,
 | `http_known_method::options` | 6 | `OPTIONS` |
 | `http_known_method::connect` | 7 | `CONNECT` |
 | `http_known_method::unknown` | 8 | 其他任何方法（含 `TRACE` 与扩展方法）。 |
+| `http_request_target_form::origin` | 0 | HTTP/1 origin-form（`/path?query`）。 |
+| `http_request_target_form::absolute` | 1 | HTTP/1 absolute-form（`http://host/path`）。 |
+| `http_request_target_form::authority` | 2 | HTTP/1 authority-form（CONNECT `host:port`）。 |
+| `http_request_target_form::asterisk` | 3 | HTTP/1 asterisk-form（`OPTIONS *`）。 |
+| `http_request_target_form::http2` | 4 | HTTP/2 请求：目标组成部分由伪首部携带，而非单个 HTTP/1 request-target token。 |
+| `http_request_target_form::http3` | 5 | HTTP/3 请求，同上。 |
 
 HTTP 方法是可扩展、大小写敏感的令牌空间；`http_known_method` 只是框架固定的语义分类，从不作为线上值。
 
@@ -1911,22 +1937,15 @@ public:
 
 ## 5. 首部与请求模型
 
-### 5.1 `"ruvia/http_header.h"`
-<a id="api-http-header-h"></a>
+### 5.1 `"ruvia/http_field_syntax.h"`
+<a id="api-http-field-syntax-h"></a>
 
-HTTP 字段行语法（RFC 9110 §5）的唯一所有者：ASCII 大小写工具、token / field-content 字节类、规范化名称与值谓词、引号感知的列表与参数遍历、拥有型字段 `http_header`、借用型字段视图、连续单块拥有型字段容器 `http_header_block`、统一的只读首部参数 `http_header_range_view`、可编辑首部参数 `editable_http_headers`，以及“首行”与“三态唯一”两种接收字段查找。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（提供 `borrowed_text`、`borrowed_span`、`unique_lookup` 与 `RUVIA_LIFETIMEBOUND`）。源码：[`ruvia-http/include/ruvia/http_header.h`](../ruvia-http/include/ruvia/http_header.h)
+HTTP 字段行语法（RFC 9110 §5）的唯一所有者：token / field-content 字节类、规范化名称与值谓词、引号感知的列表与参数遍历、RFC 9110 §5.6.4 quoted-string 游标与 RFC 9110 §7.8 `Upgrade` 协议词法解析（不含 `<vector>`、`<variant>`、`<memory>`、`<ranges>` 依赖）。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/http_field_syntax.h`](../ruvia-http/include/ruvia/http_field_syntax.h)
 
-#### 5.1.1 ASCII 工具与字段字节类
+#### 5.1.1 字段字节类与名称 / 值谓词
 
 ```cpp
 namespace ruvia {
-
-class http_response;
-class http_response_headers;
-
-[[nodiscard]] constexpr bool http_ascii_starts_with_ignore_case(std::string_view text, std::string_view prefix) noexcept;
-[[nodiscard]] constexpr bool http_ascii_ends_with_ignore_case(std::string_view text, std::string_view suffix) noexcept;
-[[nodiscard]] inline std::string http_ascii_lowercase(std::string_view text);
 
 [[nodiscard]] constexpr bool is_http_ows_char(char c) noexcept;
 [[nodiscard]] constexpr std::string_view http_trim_ows(borrowed_text text RUVIA_LIFETIMEBOUND) noexcept;
@@ -1945,12 +1964,8 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = /* ... */;
 }  // namespace ruvia
 ```
 
-`http_response`、`http_response_headers` 仅为前置声明，定义见 [`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)。
-
 | 符号 | 语义 |
 | --- | --- |
-| `http_ascii_starts_with_ignore_case` / `http_ascii_ends_with_ignore_case` | 以 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 的 ASCII 不区分大小写规则判断前缀 / 后缀；`prefix` / `suffix` 长于 `text` 时为 `false`。 |
-| `http_ascii_lowercase(text)` | 返回 ASCII 字母小写化后的拥有型副本，其他字节保留；可能抛 `std::bad_alloc`。 |
 | `is_http_ows_char(c)` | OWS / BWS 字节：仅 SP 与 HTAB（RFC 9110 §5.6.3）。 |
 | `http_trim_ows(text)` | 只去除两端 SP / HTAB；结果借用调用方输入（`borrowed_text` 拒绝临时拥有型字符串，见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)）。 |
 | `http_token_char_table` | 256 项 token 字节表：`0-9`、`A-Z`、`a-z` 与 ``!#$%&'*+-.^_`\|~``。 |
@@ -2056,7 +2071,12 @@ public:
 
 - **内部借用**：从列表选出的成员及参数前的 token 均借用原字段文本，返回视图通过 `RUVIA_LIFETIMEBOUND` 标注这一依赖。
 
-#### 5.1.3 `class http_header` 与 `class http_header_view`
+### 5.2 `"ruvia/http_header.h"`
+<a id="api-http-header-h"></a>
+
+核心 HTTP 首部值类型与单块字段容器：拥有型字段 `http_header`、借用型字段视图 `http_header_view`、`borrowed_http_headers`、`http_unique_field_lookup` 与连续单块拥有型字段容器 `http_header_block`（不含 `<variant>`、`<ranges>` 依赖，也不聚合包含 `http_field_syntax.h` 或 `http_header_views.h`）。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/http_header.h`](../ruvia-http/include/ruvia/http_header.h)
+
+#### 5.2.1 `class http_header`、`class http_header_view` 与别名
 
 ```cpp
 namespace ruvia {
@@ -2087,6 +2107,9 @@ public:
     [[nodiscard]] constexpr std::string_view value() const noexcept;
 };
 
+using borrowed_http_headers = borrowed_span<http_header_view>;
+using http_unique_field_lookup = unique_lookup<std::string_view>;
+
 }  // namespace ruvia
 ```
 
@@ -2102,224 +2125,12 @@ public:
 
 `http_header_view` 是非拥有型字段视图，按值保存两个 `std::string_view`。构造函数通过 [`borrowed_text`](#api-borrowed-text-h) 接收 `name` 与 `value`：在编译期拒绝任何临时拥有型字符串（如 `std::string` 右值），并把带类型的空 `const char*` 安全归一化为空视图（无未定义行为）；字符串字面量、`std::string_view` 与拥有型字符串左值可正常构造。视图不校验内容。
 
-#### 5.1.4 字段集合概念、`borrowed_http_headers` 与 `http_unique_field_lookup`
-
-```cpp
-namespace ruvia {
-
-using borrowed_http_headers = borrowed_span<http_header_view>;
-
-template <typename field_type>
-concept http_header_field = requires(const std::remove_reference_t<field_type>& field) {
-    { field.name() } -> std::convertible_to<std::string_view>;
-    { field.value() } -> std::convertible_to<std::string_view>;
-};
-
-template <typename range_type>
-concept http_header_field_range = std::ranges::forward_range<const std::remove_cvref_t<range_type>>
-    && std::ranges::sized_range<const std::remove_cvref_t<range_type>>
-    && http_header_field<std::ranges::range_reference_t<const std::remove_cvref_t<range_type>>>
-    && requires(std::ranges::iterator_t<const std::remove_cvref_t<range_type>> cursor) {
-           requires std::is_reference_v<decltype(*cursor)> || requires {
-               { (*cursor).name() } -> std::convertible_to<std::string_view>;
-               { (*cursor).value() } -> std::convertible_to<std::string_view>;
-           };
-       };
-
-using http_unique_field_lookup = unique_lookup<std::string_view>;
-
-class http_header_range_view;
-
-template <typename message_type>
-concept http_header_field_message = !http_header_field_range<message_type>
-    && requires(const std::remove_cvref_t<message_type>& message) {
-           { message.headers() } -> http_header_field_range;
-           requires std::ranges::borrowed_range<decltype(message.headers())>;
-       };
-
-template <typename source_type>
-concept http_header_field_source = std::same_as<std::remove_cvref_t<source_type>, http_header_range_view>
-    || http_header_field_range<source_type> || http_header_field_message<source_type>;
-
-template <typename source_type>
-concept http_borrowed_header_source = http_header_field_source<source_type> &&
-    (std::is_lvalue_reference_v<source_type&&> ||
-        (http_header_field_range<source_type> && std::ranges::borrowed_range<source_type>) ||
-        (http_header_field_message<source_type> && requires(source_type&& source) {
-            { std::forward<source_type>(source).headers() } -> http_header_field_range;
-            requires std::ranges::borrowed_range<decltype(std::forward<source_type>(source).headers())>;
-        }));
-
-}  // namespace ruvia
-```
-
-| 符号 | 语义 |
+| 别名 | 语义 |
 | --- | --- |
 | `borrowed_http_headers` | 零拷贝首部视图 span，供请求头描述、响应、握手与客户端选项结构体持有。与 `borrowed_text` 相同，接受借用 span 和连续拥有型容器左值，拒绝临时拥有型容器（`std::vector`、`std::array`）与 `std::initializer_list`，因为其底层存储会在结构体被消费前到期。大小与 `std::span<const http_header_view>` 相同。借用规则见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。 |
-| `http_header_field` | `name()` 与 `value()` 均可转换为 `std::string_view`，且字段文本必须在访问器返回后仍有效；编译期拒绝返回临时 `std::basic_string`。 |
-| `http_header_field_range` | 元素满足 `http_header_field` 的有大小前向范围。迭代器按值产出字段时，`name()` 和 `value()` 必须能在右值上调用，且返回不依赖临时字段对象寿命的文本。 |
-| `http_header_field_message` | 本身不是字段范围、但通过 `headers()` 返回字段范围左值引用或借用范围的消息（如 `http_request`、`http_response`、`http_client_response_head`）。拒绝按值返回拥有型容器的消息，即使消息本身是左值。 |
-| `http_header_field_source` | 可读取字段的一切来源：字段范围、上述消息，或已绑定的 `http_header_range_view`。 |
-| `http_borrowed_header_source` | 允许返回借用字段视图逃逸出当前调用的首部来源概念：要求满足 `http_header_field_source`，且为左值（拥有型容器或消息）、本身满足 `std::ranges::borrowed_range` 的字段范围（含临时 `std::span`、`borrowed_http_headers`、`http_header_range_view`），或按原值类别调用 `headers()` 返回 `borrowed_range` 的消息；编译期拒绝临时拥有型字段容器与消息（供 `find_unique_http_header`、`find_first_http_header`、[`parse_http_connection_nominated_fields`](#api-http-proxy-forwarding-h)、[`select_http_representation_headers`](#api-http-representation-h) 共用）。 |
 | `http_unique_field_lookup` | HTTP 字段查找所用实例 `unique_lookup<std::string_view>`；模板与 `unique_lookup_status` 定义见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。 |
 
-自定义字段适配器用于 `http_header_range_view` 时，其范围访问、迭代和字段文本访问不得抛异常；视图不会捕获用户回调的异常。
-
-#### 5.1.5 `class http_header_range_view`
-
-```cpp
-namespace ruvia {
-
-class http_header_range_view final {
-public:
-    using accessor_type = http_header_view (*)(const void*, std::size_t) noexcept;
-
-    constexpr http_header_range_view() noexcept = default;
-    template <http_header_field_range range_type>
-    constexpr http_header_range_view(const range_type& fields RUVIA_LIFETIMEBOUND) noexcept;
-    template <http_header_field_range range_type>
-        requires std::ranges::contiguous_range<const range_type> && std::ranges::borrowed_range<range_type>
-    constexpr http_header_range_view(const range_type& fields) noexcept;
-    template <http_header_field_message message_type>
-    constexpr http_header_range_view(const message_type& message RUVIA_LIFETIMEBOUND) noexcept;
-
-    http_header_range_view(const http_header_range_view&) = delete;
-    http_header_range_view& operator=(const http_header_range_view&) = delete;
-
-    [[nodiscard]] constexpr std::size_t size() const noexcept;
-    [[nodiscard]] constexpr bool empty() const noexcept;
-    [[nodiscard]] constexpr http_header_view operator[](std::size_t index) const noexcept;
-
-    class iterator final {
-    public:
-        using iterator_concept = std::forward_iterator_tag;
-        using iterator_category = std::input_iterator_tag;
-        using value_type = http_header_view;
-        using difference_type = std::ptrdiff_t;
-
-        constexpr iterator() noexcept = default;
-        constexpr iterator(const void* data, accessor_type at, std::size_t index) noexcept;
-        iterator(const void* data, accessor_type at, std::size_t index,
-            void (*begin_cursor)(const void*, std::byte*) noexcept,
-            http_header_view (*read_cursor)(const std::byte*) noexcept,
-            void (*next_cursor)(std::byte*) noexcept) noexcept;
-        [[nodiscard]] constexpr http_header_view operator*() const noexcept;
-        constexpr iterator& operator++() noexcept;
-        constexpr iterator operator++(int) noexcept;
-        [[nodiscard]] friend constexpr bool operator==(const iterator& left, const iterator& right) noexcept;
-    };
-
-    [[nodiscard]] constexpr iterator begin() const noexcept;
-    [[nodiscard]] constexpr iterator end() const noexcept;
-};
-
-}  // namespace ruvia
-
-namespace std::ranges {
-template <>
-inline constexpr bool enable_borrowed_range<ruvia::http_header_range_view> = true;
-}
-```
-
-读取首部的函数可用 `const http_header_range_view&` 接受字段范围或消息。临时拥有型容器只可在同一完整表达式内消费。视图不可复制或移动，但返回时的直接构造仍可能产生悬垂借用；构造参数以 `RUVIA_LIFETIMEBOUND` 标注对消息或源容器的依赖。连续借用范围（如 `std::span`）只提供底层数据指针，包装对象可先销毁。视图满足 `std::ranges::borrowed_range`：迭代器不依赖包装对象，但不延长底层字段存储的寿命。
-
-| 成员 | 语义 |
-| --- | --- |
-| 默认构造 | 空视图（`size() == 0`）。 |
-| 范围构造 / 消息构造 | 连续范围直接借用数据；非连续范围借用容器并内联保存迭代游标（迭代器须可平凡复制且不超过四个指针大小）。消息返回非连续范围时必须返回左值引用。不复制字段或文本。 |
-| `size()` / `empty()` | 字段行数 / 是否为空。 |
-| `operator[](index)` | 返回第 `index` 行，前置条件 `index < size()`；连续范围常数时间，前向范围从起点推进。 |
-| `iterator` | 按值产出借用 `http_header_view`，副本独立推进；全范围遍历始终线性且零分配。 |
-| `accessor_type` | 元素访问函数指针类型，仅为迭代器构造签名所需。 |
-
-#### 5.1.6 接收字段查找
-
-```cpp
-namespace ruvia {
-
-template <http_borrowed_header_source source_type>
-[[nodiscard]] constexpr http_unique_field_lookup find_unique_http_header(source_type&& fields, std::string_view name) noexcept;
-
-template <http_borrowed_header_source source_type>
-[[nodiscard]] constexpr std::optional<std::string_view> find_first_http_header(source_type&& fields, std::string_view name) noexcept;
-
-}  // namespace ruvia
-```
-
-两者都以公开概念 [`http_borrowed_header_source`](#api-http-header-h) 约束首部来源，按 `http_ascii_equals_ignore_case` 匹配字段名（消息自动经 `headers()` 转发），不复制值；返回的视图借用来源的字段存储，而非 `fields` 包装对象。
-
-- `find_unique_http_header`：三态查找，在第二次出现处停止扫描并返回 `repeated`。
-- `find_first_http_header`：返回第一条匹配字段行的值，无匹配时为 `std::nullopt`。
-
-| 来源 | 接受性与寿命 |
-| --- | --- |
-| 拥有型字段容器 / 消息左值（含 `const` 左值） | 接受；字段存储必须覆盖返回视图的使用期。 |
-| 临时 `std::span`、`borrowed_http_headers`、`http_header_range_view` | 接受；均为借用范围，包装对象销毁不影响迭代器或返回视图，底层 owner 仍须存活。 |
-| 临时消息或 `editable_http_headers`，其按原值类别调用的 `headers()` 返回 `std::ranges::borrowed_range` | 接受；返回字段仍借用 `headers()` 所指存储，该存储必须覆盖结果使用期。 |
-| 临时拥有型字段容器 / 消息（含 `std::move(owner)`，且不满足上述借用条件） | 约束不满足，编译期拒绝；没有可退回 `const source_type&` 的宽松重载。 |
-
-```cpp
-std::vector<ruvia::http_header> fields;  // owner 必须覆盖查找结果的使用期
-auto unique = ruvia::find_unique_http_header(fields, "Content-Type");
-auto first = ruvia::find_first_http_header(std::span<const ruvia::http_header>(fields), "Content-Type");
-auto via_view = ruvia::find_first_http_header(ruvia::http_header_range_view(fields), "Content-Type");
-
-struct borrowed_message final {
-    std::span<const ruvia::http_header> fields_;
-    auto headers() const noexcept { return fields_; }
-};
-auto via_message = ruvia::find_unique_http_header(borrowed_message{fields}, "Content-Type");
-// ruvia::find_first_http_header(std::move(fields), "Content-Type");  // 编译期拒绝
-// ruvia::find_unique_http_header(std::vector<ruvia::http_header>{}, "Content-Type");  // 编译期拒绝
-```
-
-这些调用均保留零拷贝：需要在底层字段失效后保存结果时，由调用方显式复制文本；不要通过构造 span 或类型擦除视图绕过 owner 寿命。
-
-接收字段单值查找统一规则：
-
-- 接收侧单值 getter 遇重复字段一律取第一行（与 `http::HeaderMap::get`、Pingora `get_header`、Go `Header.Get` 一致）：`find_first_http_header`、[`http_request::header` / `cookie`](#api-http-request-h)、[`http_request_trailers::field`](#api-http-request-h)、[`http_client_response_head::header`](#api-http-client-response-head-h)。
-- 不得择一的字段（`Location`、`Content-Type`、会话 ID 等）改用三态查找：`find_unique_http_header`、[`http_request::unique_header`](#api-http-request-h)、[`http_client_response_head::unique_header`](#api-http-client-response-head-h)。三者均返回 `http_unique_field_lookup`，仅 `found` 时 `value_` 有意义。
-- [`http_request::last_raw_query_value`](#api-http-request-h) 取最后一个同名查询参数，不属此规则。
-- `ruvia-web` 中遵循同一规则的访问器见 [ruvia-web](ruvia-web.md)。
-
-#### 5.1.7 `class editable_http_headers`
-
-```cpp
-namespace ruvia {
-
-class editable_http_headers final {
-public:
-    editable_http_headers(std::vector<http_header>& fields) noexcept;
-    editable_http_headers(http_response_headers& block) noexcept;
-    editable_http_headers(http_response& response) noexcept;
-
-    [[nodiscard]] http_header_range_view headers() const noexcept;
-    void remove(std::string_view name) noexcept;
-    template <typename predicate_type>
-        requires std::is_nothrow_invocable_r_v<bool, predicate_type&, std::string_view>
-    void remove_if(predicate_type&& matches) noexcept;
-    void set(std::string_view name, std::string_view value);
-    void append(std::string_view name, std::string_view value);
-
-    template <std::invocable<editable_http_headers> edit_type>
-    void transact(edit_type edit, std::size_t additional_fields = 0);
-};
-
-}  // namespace ruvia
-```
-
-唯一的可变首部参数：改写字段的函数只需声明一次 `editable_http_headers` 形参，即可接受 `std::vector<http_header>`、`http_response_headers` 或 `http_response` 左值（隐式转换，不接受右值；不绑定无法保证原子回滚的任意自定义容器）。容器借用至接收该参数的调用返回。目标为响应首部块或响应时沿用其字段规则：名称与值经校验，被拒绝时抛 `std::invalid_argument`（规则见 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)）；`std::vector<http_header>` 目标不校验。下列每项操作（包括 `transact` 多步写入）均具备强异常安全保证：要么完整生效、要么容器保持原状；删除操作不会失败。
-
-| 成员 | 语义 |
-| --- | --- |
-| `headers()` | 当前字段行的只读视图；之后任何修改都会使其失效。 |
-| `remove(name)` | 删除所有名称（不区分大小写）为 `name` 的行；对响应目标，任何字段都不可能携带的名称（非 token 等）不删除任何内容。`name` 可借用本容器自身某一行。 |
-| `remove_if(matches)` | 删除名称满足不抛异常谓词 `matches(field_name)`（支持有状态闭包、`function_ref` 与函数指针）的所有行。 |
-| `set(name, value)` | 保证 `name` 恰好剩一行：替换第一条既有行并删除其后的同名行，无既有行时追加。`name` / `value` 可借用被替换的行（新字段先构造）。 |
-| `append(name, value)` | 再追加一行，保留既有同名行。 |
-| `transact(edit, additional_fields = 0)` | 以一个原子首部事务执行多次写入：`std::vector<http_header>`、`http_response_headers` 与 `http_response` 三类目标全部在预留了 `additional_fields` 行余量的暂存候选副本上执行 `edit`，仅在 `edit` 正常返回后通过 `noexcept` 交换或 `commit_headers` 发布；中途抛出任何异常均保持原目标不变并原样传播异常。 |
-
-#### 5.1.8 `class http_header_block`
+#### 5.2.2 `class http_header_block`
 
 ```cpp
 namespace ruvia {
@@ -2411,14 +2222,235 @@ public:
 }  // namespace ruvia
 ```
 
-已解码字段行的连续单块 arena 拥有者（用于响应头、`http_request_trailers`、流消息结束 trailer 与推送请求，避免逐行堆分配），满足 `http_header_field_range`：`const_iterator` 满足随机访问迭代器概念，解引用按值返回借用内部 arena 的 `http_header_view`（`operator->()` 返回内联 `arrow_proxy`），所有借用访问器与迭代器均删除右值重载。前置条件：`operator[](index)` 要求 `index < size()`，`front()` 与 `back()` 要求 `!empty()`（越界为未定义行为）。`heap_bytes()` 计量索引与非内联字节存储的已分配容量；`erase_if` 原地紧凑保留未删除的行，顺序不变，既有视图失效，容量不变。`append` / `append_lowercase` 在单块存储内紧凑追加字段（先增长索引和存储再提交偏移，累计文本或容量超出可寻址上限抛 `std::length_error`，分配失败抛 `std::bad_alloc` 且保持原块不变），`find` / `find_unique` 复用 5.1.6 首行/三态唯一查找语义。
+已解码字段行的连续单块 arena 拥有者（用于响应头、`http_request_trailers`、流消息结束 trailer 与推送请求，避免逐行堆分配），满足 [`http_header_field_range`](#api-http-header-views-h)：`const_iterator` 满足随机访问迭代器概念，解引用按值返回借用内部 arena 的 `http_header_view`（`operator->()` 返回内联 `arrow_proxy`），所有借用访问器与迭代器均删除右值重载。前置条件：`operator[](index)` 要求 `index < size()`，`front()` 与 `back()` 要求 `!empty()`（越界为未定义行为）。`heap_bytes()` 计量索引与非内联字节存储的已分配容量；`erase_if` 原地紧凑保留未删除的行，顺序不变，既有视图失效，容量不变。`append` / `append_lowercase` 在单块存储内紧凑追加字段（先增长索引和存储再提交偏移，累计文本或容量超出可寻址上限抛 `std::length_error`，分配失败抛 `std::bad_alloc` 且保持原块不变），`find` / `find_unique` 复用 [5.3.3](#api-http-header-views-h) 首行/三态唯一查找语义。
 
-### 5.2 `"ruvia/http_request_head_view.h"`
+### 5.3 `"ruvia/http_header_views.h"`
+<a id="api-http-header-views-h"></a>
+
+首部集合概念、类型擦除只读首部参数 `http_header_range_view`、接收字段“首行”与“三态唯一”查找（`find_first_http_header` / `find_unique_http_header`）与可变首部参数 `editable_http_headers`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h) 与 [`"ruvia/http_header.h"`](#api-http-header-h)。`http_response`、`http_response_headers` 仅为前置声明，定义见 [`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)。源码：[`ruvia-http/include/ruvia/http_header_views.h`](../ruvia-http/include/ruvia/http_header_views.h)
+
+#### 5.3.1 字段集合概念
+
+```cpp
+namespace ruvia {
+
+class http_response;
+class http_response_headers;
+
+template <typename field_type>
+concept http_header_field = requires(const std::remove_reference_t<field_type>& field) {
+    { field.name() } -> std::convertible_to<std::string_view>;
+    { field.value() } -> std::convertible_to<std::string_view>;
+    requires(!detail::http_temporary_owning_char_string<decltype(field.name())>);
+    requires(!detail::http_temporary_owning_char_string<decltype(field.value())>);
+};
+
+template <typename range_type>
+concept http_header_field_range = std::ranges::forward_range<const std::remove_cvref_t<range_type>>
+    && std::ranges::sized_range<const std::remove_cvref_t<range_type>>
+    && http_header_field<std::ranges::range_reference_t<const std::remove_cvref_t<range_type>>>
+    && requires(std::ranges::iterator_t<const std::remove_cvref_t<range_type>> cursor) {
+           requires std::is_reference_v<decltype(*cursor)> || requires {
+               { (*cursor).name() } -> std::convertible_to<std::string_view>;
+               { (*cursor).value() } -> std::convertible_to<std::string_view>;
+           };
+       };
+
+class http_header_range_view;
+
+template <typename message_type>
+concept http_header_field_message = !http_header_field_range<message_type>
+    && requires(const std::remove_cvref_t<message_type>& message) {
+           { message.headers() } -> http_header_field_range;
+           requires std::ranges::borrowed_range<decltype(message.headers())>;
+       };
+
+template <typename source_type>
+concept http_header_field_source = std::same_as<std::remove_cvref_t<source_type>, http_header_range_view>
+    || http_header_field_range<source_type> || http_header_field_message<source_type>;
+
+template <typename source_type>
+concept http_borrowed_header_source = http_header_field_source<source_type> &&
+    (std::is_lvalue_reference_v<source_type&&> ||
+        (http_header_field_range<source_type> && std::ranges::borrowed_range<source_type>) ||
+        (http_header_field_message<source_type> && requires(source_type&& source) {
+            { std::forward<source_type>(source).headers() } -> http_header_field_range;
+            requires std::ranges::borrowed_range<decltype(std::forward<source_type>(source).headers())>;
+        }));
+
+}  // namespace ruvia
+```
+
+| 符号 | 语义 |
+| --- | --- |
+| `http_header_field` | `name()` 与 `value()` 均可转换为 `std::string_view`，且字段文本必须在访问器返回后仍有效；编译期拒绝返回临时 `std::basic_string`。 |
+| `http_header_field_range` | 元素满足 `http_header_field` 的有大小前向范围。迭代器按值产出字段时，`name()` 和 `value()` 必须能在右值上调用，且返回不依赖临时字段对象寿命的文本。 |
+| `http_header_field_message` | 本身不是字段范围、但通过 `headers()` 返回字段范围左值引用或借用范围的消息（如 `http_request`、`http_response`、`http_client_response_head`）。拒绝按值返回拥有型容器的消息，即使消息本身是左值。 |
+| `http_header_field_source` | 可读取字段的一切来源：字段范围、上述消息，或已绑定的 `http_header_range_view`。 |
+| `http_borrowed_header_source` | 允许返回借用字段视图逃逸出当前调用的首部来源概念：要求满足 `http_header_field_source`，且为左值（拥有型容器或消息）、本身满足 `std::ranges::borrowed_range` 的字段范围（含临时 `std::span`、`borrowed_http_headers`、`http_header_range_view`），或按原值类别调用 `headers()` 返回 `borrowed_range` 的消息；编译期拒绝临时拥有型字段容器与消息（供 `find_unique_http_header`、`find_first_http_header`、[`parse_http_connection_nominated_fields`](#api-http-proxy-forwarding-h)、[`select_http_representation_headers`](#api-http-representation-h) 共用）。 |
+
+自定义字段适配器用于 `http_header_range_view` 时，其范围访问、迭代和字段文本访问不得抛异常；视图不会捕获用户回调的异常。
+
+#### 5.3.2 `class http_header_range_view`
+
+```cpp
+namespace ruvia {
+
+class http_header_range_view final {
+public:
+    using accessor_type = http_header_view (*)(const void*, std::size_t) noexcept;
+
+    constexpr http_header_range_view() noexcept = default;
+    template <http_header_field_range range_type>
+    constexpr http_header_range_view(const range_type& fields RUVIA_LIFETIMEBOUND) noexcept;
+    template <http_header_field_range range_type>
+        requires std::ranges::contiguous_range<const range_type> && std::ranges::borrowed_range<range_type>
+    constexpr http_header_range_view(const range_type& fields) noexcept;
+    template <http_header_field_message message_type>
+    constexpr http_header_range_view(const message_type& message RUVIA_LIFETIMEBOUND) noexcept;
+
+    http_header_range_view(const http_header_range_view&) = delete;
+    http_header_range_view& operator=(const http_header_range_view&) = delete;
+
+    [[nodiscard]] constexpr std::size_t size() const noexcept;
+    [[nodiscard]] constexpr bool empty() const noexcept;
+    [[nodiscard]] constexpr http_header_view operator[](std::size_t index) const noexcept;
+
+    class iterator final {
+    public:
+        using iterator_concept = std::forward_iterator_tag;
+        using iterator_category = std::input_iterator_tag;
+        using value_type = http_header_view;
+        using difference_type = std::ptrdiff_t;
+
+        constexpr iterator() noexcept = default;
+        constexpr iterator(const void* data, accessor_type at, std::size_t index) noexcept;
+        iterator(const void* data, accessor_type at, std::size_t index,
+            void (*begin_cursor)(const void*, std::byte*) noexcept,
+            http_header_view (*read_cursor)(const std::byte*) noexcept,
+            void (*next_cursor)(std::byte*) noexcept) noexcept;
+        [[nodiscard]] constexpr http_header_view operator*() const noexcept;
+        constexpr iterator& operator++() noexcept;
+        constexpr iterator operator++(int) noexcept;
+        [[nodiscard]] friend constexpr bool operator==(const iterator& left, const iterator& right) noexcept;
+    };
+
+    [[nodiscard]] constexpr iterator begin() const noexcept;
+    [[nodiscard]] constexpr iterator end() const noexcept;
+};
+
+}  // namespace ruvia
+
+namespace std::ranges {
+template <>
+inline constexpr bool enable_borrowed_range<ruvia::http_header_range_view> = true;
+}
+```
+
+读取首部的函数可用 `const http_header_range_view&` 接受字段范围或消息。临时拥有型容器只可在同一完整表达式内消费。视图不可复制或移动，但返回时的直接构造仍可能产生悬垂借用；构造参数以 `RUVIA_LIFETIMEBOUND` 标注对消息或源容器的依赖。连续借用范围（如 `std::span`）只提供底层数据指针，包装对象可先销毁。视图满足 `std::ranges::borrowed_range`：迭代器不依赖包装对象，但不延长底层字段存储的寿命。
+
+| 成员 | 语义 |
+| --- | --- |
+| 默认构造 | 空视图（`size() == 0`）。 |
+| 范围构造 / 消息构造 | 连续范围直接借用数据；非连续范围借用容器并内联保存迭代游标（迭代器须可平凡复制且不超过四个指针大小）。消息返回非连续范围时必须返回左值引用。不复制字段或文本。 |
+| `size()` / `empty()` | 字段行数 / 是否为空。 |
+| `operator[](index)` | 返回第 `index` 行，前置条件 `index < size()`；连续范围常数时间，前向范围从起点推进。 |
+| `iterator` | 按值产出借用 `http_header_view`，副本独立推进；全范围遍历始终线性且零分配。 |
+| `accessor_type` | 元素访问函数指针类型，仅为迭代器构造签名所需。 |
+
+#### 5.3.3 接收字段查找
+
+```cpp
+namespace ruvia {
+
+template <http_borrowed_header_source source_type>
+[[nodiscard]] constexpr http_unique_field_lookup find_unique_http_header(source_type&& fields, std::string_view name) noexcept;
+
+template <http_borrowed_header_source source_type>
+[[nodiscard]] constexpr std::optional<std::string_view> find_first_http_header(source_type&& fields, std::string_view name) noexcept;
+
+}  // namespace ruvia
+```
+
+两者都以公开概念 [`http_borrowed_header_source`](#api-http-header-views-h) 约束首部来源，按 `http_ascii_equals_ignore_case` 匹配字段名（消息自动经 `headers()` 转发），不复制值；返回的视图借用来源的字段存储，而非 `fields` 包装对象。
+
+- `find_unique_http_header`：三态查找，在第二次出现处停止扫描并返回 `repeated`。
+- `find_first_http_header`：返回第一条匹配字段行的值，无匹配时为 `std::nullopt`。
+
+| 来源 | 接受性与寿命 |
+| --- | --- |
+| 拥有型字段容器 / 消息左值（含 `const` 左值） | 接受；字段存储必须覆盖返回视图的使用期。 |
+| 临时 `std::span`、`borrowed_http_headers`、`http_header_range_view` | 接受；均为借用范围，包装对象销毁不影响迭代器或返回视图，底层 owner 仍须存活。 |
+| 临时消息或 `editable_http_headers`，其按原值类别调用的 `headers()` 返回 `std::ranges::borrowed_range` | 接受；返回字段仍借用 `headers()` 所指存储，该存储必须覆盖结果使用期。 |
+| 临时拥有型字段容器 / 消息（含 `std::move(owner)`，且不满足上述借用条件） | 约束不满足，编译期拒绝；没有可退回 `const source_type&` 的宽松重载。 |
+
+```cpp
+std::vector<ruvia::http_header> fields;  // owner 必须覆盖查找结果的使用期
+auto unique = ruvia::find_unique_http_header(fields, "Content-Type");
+auto first = ruvia::find_first_http_header(std::span<const ruvia::http_header>(fields), "Content-Type");
+auto via_view = ruvia::find_first_http_header(ruvia::http_header_range_view(fields), "Content-Type");
+
+struct borrowed_message final {
+    std::span<const ruvia::http_header> fields_;
+    auto headers() const noexcept { return fields_; }
+};
+auto via_message = ruvia::find_unique_http_header(borrowed_message{fields}, "Content-Type");
+// ruvia::find_first_http_header(std::move(fields), "Content-Type");  // 编译期拒绝
+// ruvia::find_unique_http_header(std::vector<ruvia::http_header>{}, "Content-Type");  // 编译期拒绝
+```
+
+这些调用均保留零拷贝：需要在底层字段失效后保存结果时，由调用方显式复制文本；不要通过构造 span 或类型擦除视图绕过 owner 寿命。
+
+接收字段单值查找统一规则：
+
+- 接收侧单值 getter 遇重复字段一律取第一行（与 `http::HeaderMap::get`、Pingora `get_header`、Go `Header.Get` 一致）：`find_first_http_header`、[`http_request::header` / `cookie`](#api-http-request-h)、[`http_request_trailers::field`](#api-http-request-h)、[`http_client_response_head::header`](#api-http-client-response-head-h)。
+- 不得择一的字段（`Location`、`Content-Type`、会话 ID 等）改用三态查找：`find_unique_http_header`、[`http_request::unique_header`](#api-http-request-h)、[`http_client_response_head::unique_header`](#api-http-client-response-head-h)。三者均返回 `http_unique_field_lookup`，仅 `found` 时 `value_` 有意义。
+- [`http_request::last_raw_query_value`](#api-http-request-h) 取最后一个同名查询参数，不属此规则。
+- `ruvia-web` 中遵循同一规则的访问器见 [ruvia-web](ruvia-web.md)。
+
+#### 5.3.4 `class editable_http_headers`
+
+```cpp
+namespace ruvia {
+
+class editable_http_headers final {
+public:
+    editable_http_headers(std::vector<http_header>& fields) noexcept;
+    editable_http_headers(http_response_headers& block) noexcept;
+    editable_http_headers(http_response& response) noexcept;
+
+    [[nodiscard]] http_header_range_view headers() const noexcept;
+    void remove(std::string_view name) noexcept;
+    template <typename predicate_type>
+        requires std::is_nothrow_invocable_r_v<bool, predicate_type&, std::string_view>
+    void remove_if(predicate_type&& matches) noexcept;
+    void set(std::string_view name, std::string_view value);
+    void append(std::string_view name, std::string_view value);
+
+    template <std::invocable<editable_http_headers> edit_type>
+    void transact(edit_type edit, std::size_t additional_fields = 0);
+};
+
+}  // namespace ruvia
+```
+
+唯一的可变首部参数：改写字段的函数只需声明一次 `editable_http_headers` 形参，即可接受 `std::vector<http_header>`、`http_response_headers` 或 `http_response` 左值（隐式转换，不接受右值；不绑定无法保证原子回滚的任意自定义容器）。容器借用至接收该参数的调用返回。目标为响应首部块或响应时沿用其字段规则：名称与值经校验，被拒绝时抛 `std::invalid_argument`（规则见 [`"ruvia/http_response_headers.h"`](#api-http-response-headers-h)）；`std::vector<http_header>` 目标不校验。下列每项操作（包括 `transact` 多步写入）均具备强异常安全保证：要么完整生效、要么容器保持原状；删除操作不会失败。
+
+| 成员 | 语义 |
+| --- | --- |
+| `headers()` | 当前字段行的只读视图；之后任何修改都会使其失效。 |
+| `remove(name)` | 删除所有名称（不区分大小写）为 `name` 的行；对响应目标，任何字段都不可能携带的名称（非 token 等）不删除任何内容。`name` 可借用本容器自身某一行。 |
+| `remove_if(matches)` | 删除名称满足不抛异常谓词 `matches(field_name)`（支持有状态闭包、`function_ref` 与函数指针）的所有行。 |
+| `set(name, value)` | 保证 `name` 恰好剩一行：替换第一条既有行并删除其后的同名行，无既有行时追加。`name` / `value` 可借用被替换的行（新字段先构造）。 |
+| `append(name, value)` | 再追加一行，保留既有同名行。 |
+| `transact(edit, additional_fields = 0)` | 以一个原子首部事务执行多次写入：`std::vector<http_header>`、`http_response_headers` 与 `http_response` 三类目标全部在预留了 `additional_fields` 行余量的暂存候选副本上执行 `edit`，仅在 `edit` 正常返回后通过 `noexcept` 交换或 `commit_headers` 发布；中途抛出任何异常均保持原目标不变并原样传播异常。 |
+
+### 5.4 `"ruvia/http_request_head_view.h"`
 <a id="api-http-request-head-view-h"></a>
 
 待发送请求头的唯一借用描述 `http_request_head_view`，以及字段来源与请求头种类枚举；HTTP/1、HTTP/2、HTTP/3 的请求写出 / 提交入口与 CONNECT-UDP 校验器都消费它。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)、[`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)。源码：[`ruvia-http/include/ruvia/http_request_head_view.h`](../ruvia-http/include/ruvia/http_request_head_view.h)
 
-#### 5.2.1 枚举
+#### 5.4.1 枚举
 
 ```cpp
 namespace ruvia {
@@ -2461,7 +2493,7 @@ enum class http_request_head_kind : std::uint8_t {
 | `extended_connect` (2) | 带 protocol 的 CONNECT：Extended CONNECT（RFC 8441、RFC 9220），仅 HTTP/2 与 HTTP/3 承载。 |
 | `protocol_upgrade` (3) | 带 protocol 的 GET：该协议的 HTTP/1.1 Upgrade 请求；HTTP/1 writer 用它生成 connect-udp 请求（RFC 9298 §3.2）。 |
 
-#### 5.2.2 `struct http_request_head_view`
+#### 5.4.2 `struct http_request_head_view`
 
 ```cpp
 namespace ruvia {
@@ -2502,12 +2534,12 @@ struct http_request_head_view final {
 
 HTTP/2 与 HTTP/3 的类型化 CONNECT（含 Extended CONNECT）可以发送 `TE: trailers`，表示愿意接收普通非 2xx 响应的尾部字段；该字段不允许 CONNECT 请求发送 `Trailer` 声明或消息内容，也不改变成功响应的隧道语义（RFC 9110 §§6.5、9.3.6，RFC 9113 §8.2.2，RFC 9114 §4.2）。
 
-### 5.3 `"ruvia/http_request.h"`
+### 5.5 `"ruvia/http_request.h"`
 <a id="api-http-request-h"></a>
 
 服务端接收请求的语义模型 `http_request`（零拷贝借用协议输入）、直接构造已解析请求的 `make_http_request`、请求 Trailer 收集器 `http_request_trailers`，以及请求托管字段与应用字段校验谓词。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_uri.h"`](#api-http-uri-h)。源码：[`ruvia-http/include/ruvia/http_request.h`](../ruvia-http/include/ruvia/http_request.h)
 
-#### 5.3.1 请求字段谓词与自由函数
+#### 5.5.1 请求字段谓词与自由函数
 
 ```cpp
 namespace ruvia {
@@ -2550,14 +2582,14 @@ struct http_request_target_view final {
 | 函数 | 语义 |
 | --- | --- |
 | `is_http_protocol_managed_request_field(name)` | HTTP 协议层在为请求分帧和传输时自行生成或解释的字段：`Host`（RFC 9110 §7.2）、消息分帧 `Content-Length`、`Transfer-Encoding`、`Trailer`（§6.5、§8.6）、`Expect`（§10.1.1）、连接管理 `Connection` 及连接专属 `Keep-Alive`、`Proxy-Connection`、`TE`、`Upgrade`（§7.6.1）。代替应用构造请求的组件拥有这些字段，不得从应用接受。名称不区分大小写。 |
-| `is_valid_http_request_application_field(name, value)` | 在应用配置或请求构造边界校验单个出站请求首部，`noexcept`、不分配。检查名称 token、规范化值（RFC 9110 §5.5，拒绝首尾 SP / HTAB 与非法控制字节），拒绝上述协议托管字段（不区分大小写），并复用请求 writer 对已知字段的发送方语义校验（如 `Content-Type`、`Content-Encoding`、`Origin` 与 CORS 请求字段）；合法未知扩展及其空值允许。HTTP/1 与 HTTP/2 的 `TE` 差异已被托管字段边界排除，因此无版本参数。不保留输入或跨调用状态；字段间重复与完整消息约束由调用方及最终 writer 负责；返回 `true` 不表示整个请求可发送。不得用于响应首部（用 [`is_valid_http_response_field`](#api-http-header-h)）或接收方校验。 |
+| `is_valid_http_request_application_field(name, value)` | 在应用配置或请求构造边界校验单个出站请求首部，`noexcept`、不分配。检查名称 token、规范化值（RFC 9110 §5.5，拒绝首尾 SP / HTAB 与非法控制字节），拒绝上述协议托管字段（不区分大小写），并复用请求 writer 对已知字段的发送方语义校验（如 `Content-Type`、`Content-Encoding`、`Origin` 与 CORS 请求字段）；合法未知扩展及其空值允许。HTTP/1 与 HTTP/2 的 `TE` 差异已被托管字段边界排除，因此无版本参数。不保留输入或跨调用状态；字段间重复与完整消息约束由调用方及最终 writer 负责；返回 `true` 不表示整个请求可发送。不得用于响应首部（用 [`is_valid_http_response_field`](#api-http-field-syntax-h)）或接收方校验。 |
 | `http_canonical_extended_connect_protocol(protocol)` | RFC 9110 §7.8 对协议名不区分大小写，而 RFC 8441 §4 与 RFC 9220 §3 注册的 `:protocol` token 为小写 `websocket`：任何大小写的 `websocket` 映射为 `"websocket"`（静态存储），其他协议原样返回并借用 `protocol`。 |
-| `http_request_options` / `make_http_request(...)` | 不经线格式解析直接构造语义请求（4 参数快捷重载与完整选项聚合重载），见 5.3.4。 |
+| `http_request_options` / `make_http_request(...)` | 不经线格式解析直接构造语义请求（4 参数快捷重载与完整选项聚合重载），见 5.5.4。 |
 | `is_valid_http_connect_authority(authority)` | RFC 9110 CONNECT authority-form：须有非空 host 与显式端口。 |
 | `is_valid_http_origin_form_target(target, policy = strict_rfc3986)` | 无分配校验 origin-form 请求目标（`strict_rfc3986` 仅允许 RFC 3986 ASCII 路径/查询字节，`proxy_preserve_utf8` 额外允许良构非 ASCII UTF-8 字节；非法枚举值返回 `false`）；服务端路由与出站 HTTP / WebSocket 客户端共用同一规则。 |
 | `parse_http_request_target(method, target, policy)` | 按给定目标策略拆解 RFC 9112 §3.2 请求目标，产出借用 `target` 的 `http_request_target_view`。 |
 
-#### 5.3.2 `class http_request_trailers`
+#### 5.5.2 `class http_request_trailers`
 
 ```cpp
 namespace ruvia {
@@ -2607,23 +2639,14 @@ public:
 | `append_received(http_header_block&&)` | 接管解码器发布的请求 Trailer 字段块（HTTP/1 的 `decoder.extract_trailers()`，或 HTTP/2 / HTTP/3 消息结束事件的 `take_trailers()`）。每行必须是名称小写的合法普通字段，否则整段返回 `invalid_field`。所有传入行均计入字节和行数预算，超限返回 `section_too_large`；禁用字段计入预算后丢弃（RFC 9110 §6.5.1、RFC 9112 §7.1.2），其余行保持顺序。成功才消耗源块并返回 `accepted`；目标没有已保存字段时直接移入过滤后的块。 |
 | `take_fields() &&` | 移出已保存字段并把预算重置为 `http_trailer_section_budget()`；仅限右值调用。 |
 | `fields() const&` | 借用已保存字段，有效至下一次追加、`take_fields()` 或对象销毁；右值重载删除。 |
-| `field(name) const&` | 不区分大小写，第一条匹配行优先（见 [接收字段单值查找统一规则](#api-http-header-h)）；右值重载删除。 |
+| `field(name) const&` | 不区分大小写，第一条匹配行优先（见 [接收字段单值查找统一规则](#api-http-header-views-h)）；右值重载删除。 |
 
 - 接收和生成均先校验整段；失败不会追加部分字段，也不消耗剩余预算。
 
-#### 5.3.3 `class http_request`
+#### 5.5.3 `class http_request`
 
 ```cpp
 namespace ruvia {
-
-enum class http_request_target_form : std::uint8_t {
-    origin,
-    absolute,
-    authority,
-    asterisk,
-    http2,
-    http3,
-};
 
 class http_request final {
 public:
@@ -2671,15 +2694,6 @@ public:
 }  // namespace ruvia
 ```
 
-| `http_request_target_form` 成员 | 含义 |
-| --- | --- |
-| `origin` (0) | HTTP/1 origin-form（`/path?query`）。 |
-| `absolute` (1) | HTTP/1 absolute-form（`http://host/path`）。 |
-| `authority` (2) | HTTP/1 authority-form（CONNECT `host:port`）。 |
-| `asterisk` (3) | HTTP/1 asterisk-form（`OPTIONS *`）。 |
-| `http2` (4) | HTTP/2 请求：目标组成部分由伪首部携带，而非单个 HTTP/1 request-target token。 |
-| `http3` (5) | HTTP/3 请求，同上。 |
-
 `http_request` 拥有紧凑的首部描述符块（至多 16 条字段内联零堆分配，超出时溢出至堆数组；协议字段数上限与对象布局无关），字段文本与正文仍借用协议输入；对象只由解析器或 `make_http_request` 产生（无公开默认构造）。不可拷贝；移动构造转移描述符块；移动赋值先整体接管新对象再释放旧存储，不分配。所有返回的视图借用协议输入缓冲（或 `make_http_request` 的调用方存储），并在 `headers()` / `body()` 等左值限定访问器上额外受本对象生存期约束。
 
 | 成员 | 语义 |
@@ -2689,7 +2703,7 @@ public:
 | `target()` | 请求目标原文。HTTP/2 / HTTP/3 中为 `:path`。 |
 | `scheme()` / `authority()` | 请求 scheme 与 authority（HTTP/2 / HTTP/3 来自伪首部）。 |
 | `protocol()` | HTTP/2 / HTTP/3 `:protocol` 伪首部（RFC 8441 / RFC 9220 Extended CONNECT）；HTTP/1 请求及未携带 `:protocol` 的请求为空。 |
-| `target_form()` | 见上表。 |
+| `target_form()` | [`http_request_target_form`](#api-http-message-h)。 |
 | `path()` / `query_string()` | 由请求目标拆分得到，均借用目标原文、保持百分号编码。origin-form：`path()` 为第一个 `?` 之前的部分，`query_string()` 为其后的部分（不含 `?`，无查询时为空）。absolute-form：`path()` 为 authority 之后的路径组成部分，路径为空时为 `"/"`；但 `OPTIONS` 且路径为空、无 `?` 时为 `"*"`（RFC 9112 §3.2.4），`query_string()` 同样为 `?` 之后的部分。asterisk-form：`path()` 为 `"*"`，`query_string()` 为空。authority-form（CONNECT）：`path()` 为整个目标（即 authority），`query_string()` 为空。 |
 | `protocol_version()` | [`http_protocol_version`](#api-http-message-h)。 |
 | `headers() const&` | 语义上的普通字段，不是线格式首部块的逐字节副本：HTTP/1 保留已接受的字段名拼写，但去除字段分帧 / OWS，并在 absolute-form 或 authority-form 目标下替换冲突的 `Host` 值；HTTP/2 字段名为小写，伪首部经 `method()` / `scheme()` / `authority()` / `protocol()` / `target()` 暴露，拆分的 `Cookie` 字段被合并，缺少 `Host` 时由合法 `:authority` 合成。重复普通字段保持线序。`Content-Type` 作为元数据保留、不解析媒体类型语法（解释或拒绝由应用负责）；`Content-Encoding` 在准入时同样只是元数据，内容编码解析器在选择解码器前校验完整栈；`Origin` 与 CORS 预检字段是元数据而非传输分帧，应用须先校验再推导任何跨源许可。右值重载删除。 |
@@ -2699,9 +2713,9 @@ public:
 | `last_raw_query_value(raw_name)` | 在编码后的查询串上精确原文查找：`raw_name` 与返回值都保持百分号编码字节，不做 `application/x-www-form-urlencoded` 的 `+` 转换；重复参数时后者优先。 |
 | `cookie(name)` | 区分大小写的 Cookie 查找；跨字段行按线序第一个匹配的 cookie-pair 优先。返回视图借用首部文本。 |
 
-查找方法的首行 / 三态选择遵循 [接收字段单值查找统一规则](#api-http-header-h)。
+查找方法的首行 / 三态选择遵循 [接收字段单值查找统一规则](#api-http-header-views-h)。
 
-#### 5.3.4 `make_http_request`
+#### 5.5.4 `make_http_request`
 
 `make_http_request(method, target, headers, body = {})` 与 `make_http_request(const http_request_options& options)` 不解析线格式请求头，直接构造语义请求（后者还可显式指定 `protocol_version_`、`scheme_`、`authority_`、`protocol_` 与 `request_target_policy_`）：
 
@@ -2719,12 +2733,12 @@ const auto request = ruvia::make_http_request("POST", "/items?id=1", headers);
 // request->header("Content-Type") == "text/plain"
 ```
 
-### 5.4 `"ruvia/http_request_expectation.h"`
+### 5.6 `"ruvia/http_request_expectation.h"`
 <a id="api-http-request-expectation-h"></a>
 
 `Expect` 字段（RFC 9110 §10.1.1）的发送方合法性检查与接收方增量状态，HTTP/1 与 HTTP/2 共用，保证两者对 `100-continue` 得出相同结论。无条件编译；公开 include [`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http_request_expectation.h`](../ruvia-http/include/ruvia/http_request_expectation.h)
 
-#### 5.4.1 类型与函数
+#### 5.6.1 类型与函数
 
 ```cpp
 namespace ruvia {
@@ -2811,12 +2825,12 @@ public:
 | `server_plan(content, unsupported_policy)` | 有 unsupported 且策略为 `reject` → `reject_unsupported`；否则有 continue 且 `content == will_follow` → `send_continue`；否则 `no_action`。 |
 | `continue_before_switching_protocols()` | RFC 9110 §7.8：服务端同时收到 `Upgrade` 与含 `100-continue` 的 `Expect` 时，必须在 `101 (Switching Protocols)` 之前发送 `100 (Continue)`，即使头之后没有内容。返回 `has_continue()`；unsupported 成员由 `server_plan()` 在接受升级前处理。 |
 
-### 5.5 `"ruvia/http_request_content_plan.h"`
+### 5.7 `"ruvia/http_request_content_plan.h"`
 <a id="api-http-request-content-plan-h"></a>
 
 HTTP/1、HTTP/2、HTTP/3 客户端共用的唯一出站请求内容契约 `http_request_content_plan`：无内容、已知长度（可选附带借用字节）或流式。它决定生成的 `Content-Length`（HTTP/1 无长度流式即 `chunked`）以及请求头是否结束请求流。另含按方法分类的发送方内容语义与项目共用的“无内容”备选项 `http_without_content`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)。源码：[`ruvia-http/include/ruvia/http_request_content_plan.h`](../ruvia-http/include/ruvia/http_request_content_plan.h)
 
-#### 5.5.1 内容语义分类
+#### 5.7.1 内容语义分类
 
 ```cpp
 namespace ruvia {
@@ -2840,7 +2854,7 @@ enum class http_request_content_semantics : std::uint8_t {
 | `forbidden` (1) | `CONNECT`、`TRACE`：不得携带内容。 |
 | `content_type_required` (2) | `OPTIONS`：生成的内容须带 `Content-Type`（§9.3.7）。 |
 
-#### 5.5.2 `http_request_content_plan` 及其备选项
+#### 5.7.2 `http_request_content_plan` 及其备选项
 
 ```cpp
 namespace ruvia {
@@ -2911,12 +2925,12 @@ ruvia::http_request_head_view head{
 };
 ```
 
-### 5.6 `"ruvia/http_request_body_failure.h"`
+### 5.8 `"ruvia/http_request_body_failure.h"`
 <a id="api-http-request-body-failure-h"></a>
 
 服务端驱动在执行 HTTP 拥有的请求内容契约时检测到的请求体失败，以及它们与请求解码错误到 `http_protocol_error` 的映射：驱动提供运行时字节上限与 I/O 完成事实，HTTP 拥有最终响应状态与诊断。无条件编译；公开 include [`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http_request_body_failure.h`](../ruvia-http/include/ruvia/http_request_body_failure.h)
 
-#### 5.6.1 类型与函数
+#### 5.8.1 类型与函数
 
 ```cpp
 namespace ruvia {
@@ -2973,12 +2987,12 @@ enum class http_coding_field : std::uint8_t {
 | `http_request_body_size_failure(size, limit)` | `limit.exceeds(size)` 时返回 `too_large`，否则 `std::nullopt`（`protocol_byte_limit` 见 [`"ruvia/http_protocol.h"`](#api-http-protocol-h)）。 |
 | `http_request_body_addition_failure(current_size, additional_size, limit)` | `limit.addition_exceeds(current_size, additional_size)` 时返回 `too_large`（不溢出地判断追加后是否超限），否则 `std::nullopt`。 |
 
-### 5.7 `"ruvia/http_client_response_head.h"`
+### 5.9 `"ruvia/http_client_response_head.h"`
 <a id="api-http-client-response-head-h"></a>
 
 客户端收到的最终响应头 `http_client_response_head`（拥有字段数据，原始输入可在解析完成后释放），以及提供给外部请求体写入器的响应侧信号。HTTP/1 响应计划与 HTTP/2、HTTP/3 响应事件产出同一类型与信号。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http_client_response_head.h`](../ruvia-http/include/ruvia/http_client_response_head.h)
 
-#### 5.7.1 类型
+#### 5.9.1 类型
 
 ```cpp
 namespace ruvia {
@@ -3625,7 +3639,7 @@ public:
 ### 7.1 `"ruvia/http_content_coding.h"`
 <a id="api-http-content-coding-h"></a>
 
-内容编码与传输编码共用的唯一 coding 模型、有界编码栈、接收方 `Content-Encoding` 解析，以及动态压缩/预压缩的媒体类型可压缩性判定。依赖 [`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。响应编码协商（`Accept-Encoding`）见 [`"ruvia/http_content_negotiation.h"`](#api-http-content-negotiation-h)。源码：[`ruvia-http/include/ruvia/http_content_coding.h`](../ruvia-http/include/ruvia/http_content_coding.h)
+内容编码与传输编码共用的唯一 coding 模型、有界编码栈、接收方 `Content-Encoding` 解析，以及动态压缩/预压缩的媒体类型可压缩性判定。依赖 [`"ruvia/http_header_views.h"`](#api-http-header-views-h)、[`"ruvia/http_status.h"`](#api-http-status-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。响应编码协商（`Accept-Encoding`）见 [`"ruvia/http_content_negotiation.h"`](#api-http-content-negotiation-h)。源码：[`ruvia-http/include/ruvia/http_content_coding.h`](../ruvia-http/include/ruvia/http_content_coding.h)
 
 #### 7.1.1 coding 与编码栈
 
@@ -3945,7 +3959,7 @@ public:
 ### 7.3 `"ruvia/http_transfer_coding.h"`
 <a id="api-http-transfer-coding-h"></a>
 
-`Transfer-Encoding` 语法解析、跨字段行接收方列表累积状态机，以及压缩传输编码（`gzip`、`deflate`）的唯一增量解码入口（结果采用 [`decode_step`](#api-decode-step-h) 三态契约）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`）；`http_codec_memory` 仅前置声明，传入非空预算时须包含 [`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)。HTTP/1 正文解码器如何组合它见 [`"ruvia/http1_message_body.h"`](#api-http1-message-body-h)。源码：[`ruvia-http/include/ruvia/http_transfer_coding.h`](../ruvia-http/include/ruvia/http_transfer_coding.h)
+`Transfer-Encoding` 语法解析、跨字段行接收方列表累积状态机，以及压缩传输编码（`gzip`、`deflate`）的唯一增量解码入口（结果采用 [`decode_step`](#api-decode-step-h) 三态契约）。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/decode_step.h"`](#api-decode-step-h)、[`"ruvia/http_content_coding.h"`](#api-http-content-coding-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)（`protocol_byte_limit`）；`http_codec_memory` 仅前置声明，传入非空预算时须包含 [`"ruvia/http_codec_memory.h"`](#api-http-codec-memory-h)。HTTP/1 正文解码器如何组合它见 [`"ruvia/http1_message_body.h"`](#api-http1-message-body-h)。源码：[`ruvia-http/include/ruvia/http_transfer_coding.h`](../ruvia-http/include/ruvia/http_transfer_coding.h)
 
 #### 7.3.1 `Transfer-Encoding` 语法解析与累积状态
 
@@ -4560,7 +4574,7 @@ http_target_origin plan_http_target_origin(const http_request&&, http_target_ori
 ### 8.3 `"ruvia/http_proxy_forwarding.h"`
 <a id="api-http-proxy-forwarding-h"></a>
 
-代理转发辅助：请求目标规范化、`Max-Forwards`（RFC 9110 §7.6.2）、`Connection` 提名字段与逐跳字段判定（RFC 9110 §7.6.1）、禁止出现在 trailer 中的字段名。字段视图类型与 `http_header_field_source` 来自 [`"ruvia/http_header.h"`](#api-http-header-h)，方法枚举来自 [`"ruvia/http_message.h"`](#api-http-message-h)，`borrowed_text` 来自 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/http_proxy_forwarding.h`](../ruvia-http/include/ruvia/http_proxy_forwarding.h)
+代理转发辅助：请求目标规范化、`Max-Forwards`（RFC 9110 §7.6.2）、`Connection` 提名字段与逐跳字段判定（RFC 9110 §7.6.1）、禁止出现在 trailer 中的字段名。字段视图类型来自 [`"ruvia/http_header.h"`](#api-http-header-h)，`http_header_field_source` / `http_header_range_view` 来自 [`"ruvia/http_header_views.h"`](#api-http-header-views-h)，方法枚举来自 [`"ruvia/http_message.h"`](#api-http-message-h)，`borrowed_text` 来自 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/http_proxy_forwarding.h`](../ruvia-http/include/ruvia/http_proxy_forwarding.h)
 
 #### 8.3.1 请求目标规范化
 
@@ -4747,7 +4761,7 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(std::ini
 ### 8.4 `"ruvia/http_client_ip.h"`
 <a id="api-http-client-ip-h"></a>
 
-无状态客户端 IP 提取器：当直连对端属于受信代理集合时，按优先级从 `Forwarded`（RFC 7239）、逗号列表型（`X-Forwarded-For`）或单 IP 型转发头解析真实客户端地址，并可选提取 `X-Forwarded-Proto` / `Forwarded` 的 `proto`。公开 include [`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)（`ip_address`、`ip_cidr`）。Web 层 `trusted_proxy_config` 如何构造该提取器见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_client_ip.h`](../ruvia-http/include/ruvia/http_client_ip.h)
+无状态客户端 IP 提取器：当直连对端属于受信代理集合时，按优先级从 `Forwarded`（RFC 7239）、逗号列表型（`X-Forwarded-For`）或单 IP 型转发头解析真实客户端地址，并可选提取 `X-Forwarded-Proto` / `Forwarded` 的 `proto`。公开 include [`"ruvia/http_header_views.h"`](#api-http-header-views-h)、[`"ruvia/http_message.h"`](#api-http-message-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)（`ip_address`、`ip_cidr`）。Web 层 `trusted_proxy_config` 如何构造该提取器见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_client_ip.h`](../ruvia-http/include/ruvia/http_client_ip.h)
 
 #### 8.4.1 选项与结果
 
@@ -5169,7 +5183,7 @@ enum class http_connection_advertisement_error : std::uint8_t {
 ### 8.8 `"ruvia/http_priority.h"`
 <a id="api-http-priority-h"></a>
 
-RFC 9218 可扩展优先级：`Priority` 字段（RFC 8941 Dictionary）解析与编码、HTTP/2 `PRIORITY_UPDATE` 帧编解码，以及受检的 `http_priority_urgency`。公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h) 与 [`"ruvia/http_header.h"`](#api-http-header-h)。源码：[`ruvia-http/include/ruvia/http_priority.h`](../ruvia-http/include/ruvia/http_priority.h)
+RFC 9218 可扩展优先级：`Priority` 字段（RFC 8941 Dictionary）解析与编码、HTTP/2 `PRIORITY_UPDATE` 帧编解码，以及受检的 `http_priority_urgency`。公开 include [`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/checked_integer.h"`](#api-checked-integer-h) 与 [`"ruvia/http_header_views.h"`](#api-http-header-views-h)。源码：[`ruvia-http/include/ruvia/http_priority.h`](../ruvia-http/include/ruvia/http_priority.h)
 
 #### 8.8.1 类型
 
@@ -5306,12 +5320,54 @@ struct http_url_parse_options final {
 
 - **寿命**：所有非缺省切片借用原始输入；`borrowed_text` 拒绝临时拥有型字符串。
 
+### 8.10 `"ruvia/http_alt_svc.h"`
+<a id="api-http-alt-svc-h"></a>
+
+RFC 7838 §3 `Alt-Svc` 响应字段的纯 Sans-I/O 协议解析（不含时钟、缓存淘汰或连接拨号策略）。无条件编译；公开 include [`"ruvia/http_header_views.h"`](#api-http-header-views-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)（`port_number`）。HTTP/2 `ALTSVC` 帧编解码见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。源码：[`ruvia-http/include/ruvia/http_alt_svc.h`](../ruvia-http/include/ruvia/http_alt_svc.h)
+
+```cpp
+namespace ruvia {
+
+inline constexpr std::uint64_t http_alt_svc_default_max_age = 86400;
+
+struct http_alt_svc_entry final {
+    std::string protocol_id_;
+    std::string host_;
+    port_number port_{};
+    std::uint64_t max_age_{http_alt_svc_default_max_age};
+    bool persist_{false};
+
+    friend bool operator==(const http_alt_svc_entry&, const http_alt_svc_entry&) noexcept = default;
+};
+
+struct http_alt_svc_list final {
+    std::vector<http_alt_svc_entry> entries_;
+    bool present_{false};
+    bool clear_{false};
+
+    friend bool operator==(const http_alt_svc_list&, const http_alt_svc_list&) noexcept = default;
+};
+
+[[nodiscard]] http_alt_svc_list parse_http_alt_svc(std::string_view field_value);
+[[nodiscard]] http_alt_svc_list parse_http_alt_svc(const http_header_range_view& headers);
+
+}  // namespace ruvia
+```
+
+| 符号 | 语义 |
+| --- | --- |
+| `http_alt_svc_default_max_age` | RFC 7838 §3.1 缺省新鲜期：86400 秒（24 小时）。 |
+| `http_alt_svc_entry` | 单条已解析替代服务：`protocol_id_` 为大小写敏感的线上 ALPN protocol-id token（校验 HTTP token 与合法百分号编码）；`host_` 为 RFC 3986 `uri-host`（保留 IPv6 方括号，空字符串表示沿用源站 host）；`port_` 为显式非零端口（`1..65535`）；`max_age_` 为 `ma` 参数秒数（缺省 86400，溢出饱和，允许 `0`）；`persist_` 仅在 `persist=1`（token 或 quoted-string `"1"`）时为 `true`，其余值按 RFC 7838 §3.1 忽略。 |
+| `http_alt_svc_list` | `present_` 标识是否出现至少一条 `Alt-Svc` 字段；`clear_` 标识是否出现大小写敏感的 `"clear"`（使所有替代服务失效并清空 `entries_`，含同一响应中的其他条目）；`entries_` 按服务端优先级（线序）保存全部合法条目，畸形单项或含非法/重复 `ma` 的条目跳过，未知参数忽略。 |
+| `parse_http_alt_svc(field_value)` | 解析单条 `Alt-Svc` 字段值（`present_` 恒为 `true`）；仅分配失败抛 `std::bad_alloc`。 |
+| `parse_http_alt_svc(headers)` | 按线序解析首部块中所有 `Alt-Svc` 字段行（无该字段时 `present_ == false` 且零分配）；遇到 `"clear"` 立即清空 `entries_` 并置 `clear_ = true`。 |
+
 ## 9. 缓存、条件请求、范围、Cookie、CORS 与内容协商
 
 ### 9.1 `"ruvia/http_cache.h"`
 <a id="api-http-cache-h"></a>
 
-RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control` 指令、定向缓存头（如 `CDN-Cache-Control`）、共享缓存的字段级 `private` / `no-cache` 剥离、客户端 `max-age` 重写、`Vary` 规格与缓存键、`Age` 计算以及 `304 Not Modified` 首部清洗与合并。本头只报告线路上的指令，新鲜度计算与复用策略由调用方负责。无条件编译；公开依赖 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_header_range_view`、`editable_http_headers`）、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/decimal_text.h"`](#api-decimal-text-h)（`saturating_add`）与 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（`RUVIA_LIFETIMEBOUND`）。源码：[`ruvia-http/include/ruvia/http_cache.h`](../ruvia-http/include/ruvia/http_cache.h)
+RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control` 指令、定向缓存头（如 `CDN-Cache-Control`）、共享缓存的字段级 `private` / `no-cache` 剥离、客户端 `max-age` 重写、`Vary` 规格与缓存键、`Age` 计算以及 `304 Not Modified` 首部清洗与合并。本头只报告线路上的指令，新鲜度计算与复用策略由调用方负责。无条件编译；公开依赖 [`"ruvia/http_header_views.h"`](#api-http-header-views-h)（`http_header_range_view`、`editable_http_headers`）、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/decimal_text.h"`](#api-decimal-text-h)（`saturating_add`）与 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)（`RUVIA_LIFETIMEBOUND`）。源码：[`ruvia-http/include/ruvia/http_cache.h`](../ruvia-http/include/ruvia/http_cache.h)
 
 #### 9.1.1 `enum class cache_control_directive`
 
@@ -5474,7 +5530,7 @@ struct targeted_cache_control_selection final {
 | `strip_http_cache_no_cache_headers` | RFC 9111 §5.2.2.4 的对应操作：`no-store` 或无限定 `no-cache` 时返回 `false`（未经验证不得复用）；否则删除 `no-cache="..."` 列出的字段并返回 `true` |
 | `has_http_cache_no_transform` | 等价于 `parse_cache_control(...).no_transform()`，供代理与压缩路径判断是否允许变换表示（RFC 9110 §7.7） |
 
-`editable_http_headers` 的绑定规则与单步原子性见 [`"ruvia/http_header.h"`](#api-http-header-h)；删除操作不会失败，因此两个剥离函数为 `noexcept`。
+`editable_http_headers` 的绑定规则与单步原子性见 [`"ruvia/http_header_views.h"`](#api-http-header-views-h)；删除操作不会失败，因此两个剥离函数为 `noexcept`。
 
 #### 9.1.6 客户端 `max-age` 重写
 
@@ -5574,7 +5630,7 @@ enum class http_cache_validator_match : std::uint8_t { none, unvalidated, weak, 
 ### 9.2 `"ruvia/http_representation.h"`
 <a id="api-http-representation-h"></a>
 
-源站对“已选中、已存在的表示”求值条件请求（RFC 9110 §13）与 `Range` 的原语：方法资格表、条件首部提取、实体标签校验与强/弱比较、日期前提条件、`If-Range` 判定，以及把这些结果合成为唯一响应选择的 `plan_http_representation_response()`。不负责缓存未命中或表示选择。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)（`http_known_method`）、[`"ruvia/http_range.h"`](#api-http-range-h)（`http_byte_range`、`http_byte_range_set`）与 [`"ruvia/http_status.h"`](#api-http-status-h)；以 `const http_request&` 为参数的函数需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_representation.h`](../ruvia-http/include/ruvia/http_representation.h)
+源站对“已选中、已存在的表示”求值条件请求（RFC 9110 §13）与 `Range` 的原语：方法资格表、条件首部提取、实体标签校验与强/弱比较、日期前提条件、`If-Range` 判定，以及把这些结果合成为唯一响应选择的 `plan_http_representation_response()`。不负责缓存未命中或表示选择。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_content_length.h"`](#api-http-content-length-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_header_views.h"`](#api-http-header-views-h)、[`"ruvia/http_message.h"`](#api-http-message-h)（`http_known_method`）、[`"ruvia/http_range.h"`](#api-http-range-h)（`http_byte_range`、`http_byte_range_set`）与 [`"ruvia/http_status.h"`](#api-http-status-h)；以 `const http_request&` 为参数的函数需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_representation.h`](../ruvia-http/include/ruvia/http_representation.h)
 
 #### 9.2.1 方法资格与条件首部
 
@@ -6035,7 +6091,7 @@ public:
 ### 9.4 `"ruvia/http_cookie.h"`
 <a id="api-http-cookie-h"></a>
 
-Cookie 协议规则（RFC 6265 / RFC 6265bis）：属性枚举与常量、`Cookie` 请求对写出、Cookie 值与名称前缀校验、`Cookie` 字段遍历、服务端 `Set-Cookie` 写出计划 `set_cookie_plan`，以及面向出站客户端的 `Set-Cookie` 借用解析 `parse_set_cookie()`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h) 与 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_trim_ows`）。Web 层如何在响应上设置或删除 Cookie 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_cookie.h`](../ruvia-http/include/ruvia/http_cookie.h)
+Cookie 协议规则（RFC 6265 / RFC 6265bis）：属性枚举与常量、`Cookie` 请求对写出、Cookie 值与名称前缀校验、`Cookie` 字段遍历、服务端 `Set-Cookie` 写出计划 `set_cookie_plan`，以及面向出站客户端的 `Set-Cookie` 借用解析 `parse_set_cookie()`。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_field_syntax.h"`](#api-http-field-syntax-h)（`http_trim_ows`）与 [`"ruvia/http_header.h"`](#api-http-header-h)（`http_header_view`）。Web 层如何在响应上设置或删除 Cookie 见 [ruvia-web](ruvia-web.md)。源码：[`ruvia-http/include/ruvia/http_cookie.h`](../ruvia-http/include/ruvia/http_cookie.h)
 
 #### 9.4.1 枚举与常量
 
@@ -6250,7 +6306,7 @@ std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 ### 9.5 `"ruvia/http_cookie_jar.h"`
 <a id="api-http-cookie-jar-h"></a>
 
-固定源站的 Sans-I/O RFC 6265 客户端 Cookie 容器：吸收响应 `Set-Cookie`、按请求目标生成出站 `Cookie` 首部，执行域、路径、`Secure`、`SameSite=None`、`Partitioned` 与 `__Secure-` / `__Host-` 前缀校验，`Max-Age` / `Expires` 400 天封顶、过期淘汰与数量/字节预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h) 与 [`"ruvia/http_message.h"`](#api-http-message-h)（`http_scheme`）；以源站构造需要 [`"ruvia/http_authority.h"`](#api-http-authority-h) 的 `http_origin_view`；解析规则来自 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)。源码：[`ruvia-http/include/ruvia/http_cookie_jar.h`](../ruvia-http/include/ruvia/http_cookie_jar.h)
+固定源站的 Sans-I/O RFC 6265 客户端 Cookie 容器：吸收响应 `Set-Cookie`、按请求目标生成出站 `Cookie` 首部，执行域、路径、`Secure`、`SameSite=None`、`Partitioned` 与 `__Secure-` / `__Host-` 前缀校验，`Max-Age` / `Expires` 400 天封顶、过期淘汰与数量/字节预算。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header_views.h"`](#api-http-header-views-h) 与 [`"ruvia/http_message.h"`](#api-http-message-h)（`http_scheme`）；以源站构造需要 [`"ruvia/http_authority.h"`](#api-http-authority-h) 的 `http_origin_view`；解析规则来自 [`"ruvia/http_cookie.h"`](#api-http-cookie-h)。源码：[`ruvia-http/include/ruvia/http_cookie_jar.h`](../ruvia-http/include/ruvia/http_cookie_jar.h)
 
 #### 9.5.1 `struct http_cookie_jar_options`
 
@@ -6345,7 +6401,7 @@ public:
 ### 9.6 `"ruvia/http_cors.h"`
 <a id="api-http-cors-h"></a>
 
-无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`、`editable_http_headers`）、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
+无状态、预先校验的 CORS 策略原语（Fetch 标准 CORS 协议）：按请求求值预检、改写代理响应的 `Access-Control-*` 首部、为服务端响应应用 CORS 首部，以及 `Vary` 令牌合并。`ruvia-web` 的宿主级 CORS 配置复用该策略，其配置入口见 [ruvia-web](ruvia-web.md)。无条件编译；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)、[`"ruvia/http_header.h"`](#api-http-header-h)（`http_header`）、[`"ruvia/http_header_views.h"`](#api-http-header-views-h)（`editable_http_headers`、`http_header_range_view`）、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_response.h"`](#api-http-response-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)；以 `const http_request&` 为参数的成员需要 [`"ruvia/http_request.h"`](#api-http-request-h)。源码：[`ruvia-http/include/ruvia/http_cors.h`](../ruvia-http/include/ruvia/http_cors.h)
 
 #### 9.6.1 `struct http_cors_policy_options`
 
@@ -6647,7 +6703,7 @@ enum class http_response_content_coding_status : std::uint8_t {
 ### 9.8 `"ruvia/http_structured_field.h"`
 <a id="api-http-structured-field-h"></a>
 
-RFC 9651 Structured Field Values 的项目（item）、参数与内部列表扫描器。调用方组合输入游标与带成员/参数预算的解析器，自行遍历顶层 List / Dictionary。公开 include [`"ruvia/binary_text_encoding.h"`](#api-binary-text-encoding-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/utf8.h"`](#api-utf8-h)。源码：[`ruvia-http/include/ruvia/http_structured_field.h`](../ruvia-http/include/ruvia/http_structured_field.h)
+RFC 9651 Structured Field Values 的项目（item）、参数与内部列表扫描器。调用方组合输入游标与带成员/参数预算的解析器，自行遍历顶层 List / Dictionary。公开 include [`"ruvia/binary_text_encoding.h"`](#api-binary-text-encoding-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http_field_syntax.h"`](#api-http-field-syntax-h)、[`"ruvia/utf8.h"`](#api-utf8-h)。源码：[`ruvia-http/include/ruvia/http_structured_field.h`](../ruvia-http/include/ruvia/http_structured_field.h)
 
 #### 9.8.1 输入游标
 
@@ -7402,7 +7458,7 @@ if (const auto* done = result.get_if<ruvia::http1_chunk_decode_complete>()) {
 ### 10.5 `"ruvia/http1_server_response.h"`
 <a id="api-http1-server-response-h"></a>
 
-服务端 HTTP/1 响应侧：响应头缓冲、最终/流式/临时/CONNECT/升级响应头规划与序列化、响应侧连接持久性提交。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_server_response.h`](../ruvia-http/include/ruvia/http1_server_response.h)
+服务端 HTTP/1 响应侧：响应头缓冲、最终/流式/临时/CONNECT/升级响应头规划与序列化、响应侧连接持久性提交。公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/byte_view.h"`](#api-byte-view-h)、[`"ruvia/http1_connection_plan.h"`](#api-http1-connection-plan-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)、[`"ruvia/http_status.h"`](#api-http-status-h)。源码：[`ruvia-http/include/ruvia/http1_server_response.h`](../ruvia-http/include/ruvia/http1_server_response.h)
 
 #### 10.5.1 响应头校验错误模型
 
@@ -10448,7 +10504,7 @@ using http3_field_observer = void (*)(void*, const http3_field_metadata&) noexce
 ### 13.1 `"ruvia/websocket_handshake.h"`
 <a id="api-websocket-handshake-h"></a>
 
-服务端 WebSocket 打开握手：校验 HTTP/1.1 Upgrade 请求、协商子协议与 `permessage-deflate`，并生成拥有型 101 响应计划；同时定义 HTTP/1.1 与 Extended CONNECT 共用的服务端握手选项、错误枚举与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/websocket_handshake.h`](../ruvia-http/include/ruvia/websocket_handshake.h)
+服务端 WebSocket 打开握手：校验 HTTP/1.1 Upgrade 请求、协商子协议与 `permessage-deflate`，并生成拥有型 101 响应计划；同时定义 HTTP/1.1 与 Extended CONNECT 共用的服务端握手选项、错误枚举与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)、[`"ruvia/http1_server_request.h"`](#api-http1-server-request-h)、[`"ruvia/http_field_syntax.h"`](#api-http-field-syntax-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)。源码：[`ruvia-http/include/ruvia/websocket_handshake.h`](../ruvia-http/include/ruvia/websocket_handshake.h)
 
 #### 13.1.1 常量、Accept 派生、`permessage-deflate` 参数与 `class websocket_subprotocol_set`
 
@@ -11411,7 +11467,7 @@ Web 层隧道（`http_tunnel`、`http_capsule_stream`）如何使用这些类型
 ### 13.5 `"ruvia/http_connect_udp.h"`
 <a id="api-http-connect-udp-h"></a>
 
-RFC 9298 CONNECT-UDP 的目标值类型、默认 URI 模板路径编解码、请求与响应头校验，以及服务端响应规划（HTTP/1.1 GET Upgrade 与 HTTP/2、HTTP/3 Extended CONNECT）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_uri.h"`](#api-http-uri-h)、[`"ruvia/ip_address.h"`](#api-ip-address-h)。Capsule 与 Datagram 帧见 [`"ruvia/http_capsule.h"`](#api-http-capsule-h)。源码：[`ruvia-http/include/ruvia/http_connect_udp.h`](../ruvia-http/include/ruvia/http_connect_udp.h)
+RFC 9298 CONNECT-UDP 的目标值类型、默认 URI 模板路径编解码、请求与响应头校验，以及服务端响应规划（HTTP/1.1 GET Upgrade 与 HTTP/2、HTTP/3 Extended CONNECT）。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header_views.h"`](#api-http-header-views-h)、[`"ruvia/http_message.h"`](#api-http-message-h)、[`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h)、[`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)、[`"ruvia/http_response.h"`](#api-http-response-h)、[`"ruvia/http_uri.h"`](#api-http-uri-h)、[`"ruvia/ip_address.h"`](#api-ip-address-h)。Capsule 与 Datagram 帧见 [`"ruvia/http_capsule.h"`](#api-http-capsule-h)。源码：[`ruvia-http/include/ruvia/http_connect_udp.h`](../ruvia-http/include/ruvia/http_connect_udp.h)
 
 #### 13.5.1 目标类型与错误
 
@@ -11646,7 +11702,7 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 
 ## 14. 编译期字符串原语
 
-本章覆盖 `ruvia::http` 提供的跨层编译期字符串字面量 NTTP 原语 `"ruvia/fixed_string.h"`。声明式模型 `RUVIA_MODEL`、富字段值类型（`model_value.h`）、JSON 编解码（`json_codec.h` / `json_value.h` / `model_json.h`）、表单解码（`model_form.h`）、Schema（`model_schema.h`）与校验诊断（`validation_issue.h`）已迁至 [`ruvia-web`](ruvia-web.md#web-model)，请求路由绑定中间件见 [ruvia-web `"ruvia/model_binding.h"`](ruvia-web.md#api-model-binding-h)，ORM 实体互操作见 [ruvia-db `"ruvia/entity_storage.h"`](ruvia-db.md#api-entity-storage-h)。示例：[../examples/models_validation.cpp](../examples/models_validation.cpp)、[../examples/model_values.cpp](../examples/model_values.cpp)。
+本章覆盖 `ruvia::http` 提供的跨层编译期字符串字面量 NTTP 原语 `"ruvia/fixed_string.h"`。声明式模型 `RUVIA_MODEL`、富字段标量与容器类型（`model_scalars.h` / `model_containers.h`）、JSON 编解码（`json_codec.h` / `json_value.h` / `model_json.h`）、表单解码（`model_form.h`）、校验规则与 Schema（`model_rules.h` / `model_schema.h` / `model_wire_dispatch.h`）与校验诊断（`validation_issue.h`）已迁至 [`ruvia-web`](ruvia-web.md#web-model)，请求路由绑定中间件见 [ruvia-web `"ruvia/model_binding.h"`](ruvia-web.md#api-model-binding-h)，ORM 实体互操作见 [ruvia-db `"ruvia/entity_interop.h"`](ruvia-db.md#api-entity-interop-h)。示例：[../examples/models_validation.cpp](../examples/models_validation.cpp)、[../examples/model_values.cpp](../examples/model_values.cpp)。
 
 ### 14.1 `"ruvia/fixed_string.h"`
 <a id="api-fixed-string-h"></a>

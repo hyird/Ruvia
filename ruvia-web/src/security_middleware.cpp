@@ -23,7 +23,7 @@
 #include "ruvia/http_authority.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"

@@ -13,6 +13,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
 #include "ruvia/ip_address.h"

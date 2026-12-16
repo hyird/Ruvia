@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <charconv>
+#include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -17,10 +21,12 @@
 #include "request_negotiation.h"
 #include "route_table.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
+#include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request.h"
@@ -599,6 +605,67 @@ struct route_param_view final {
 
 }  // namespace
 
+request_name_value_list::request_name_value_list(request_name_value_list&& other) noexcept :
+    owned_(std::move(other.owned_)),
+    case_insensitive_(other.case_insensitive_) {
+    items_ = owned_.empty() ? other.items_ : std::span<const http_header_view>(owned_);
+    other.items_ = {};
+}
+
+request_name_value_list::request_name_value_list(std::vector<http_header_view> fields) noexcept :
+    owned_(std::move(fields)),
+    items_(owned_) {}
+
+request_name_value_list::request_name_value_list(std::span<const http_header_view> headers) noexcept :
+    items_(headers),
+    case_insensitive_(true) {}
+
+bool request_name_value_list::names_equal(std::string_view left, std::string_view right) const noexcept {
+    return case_insensitive_ ? http_ascii_equals_ignore_case(left, right) : left == right;
+}
+
+std::optional<std::string_view> request_name_value_list::get(std::string_view name) const& noexcept {
+    for (const auto& item : items_) {
+        if (names_equal(item.name(), name)) {
+            return item.value();
+        }
+    }
+    return std::nullopt;
+}
+
+http_unique_field_lookup request_name_value_list::unique(std::string_view name) const& noexcept {
+    http_unique_field_lookup result;
+    for (const auto& item : items_) {
+        if (names_equal(item.name(), name)) {
+            result.add_occurrence(item.value());
+            if (result.status_ == unique_lookup_status::repeated) {
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+std::size_t request_name_value_list::count(std::string_view name) const noexcept {
+    std::size_t result_value = 0;
+    for (const auto& item : items_) {
+        if (names_equal(item.name(), name)) {
+            ++result_value;
+        }
+    }
+    return result_value;
+}
+
+void request_name_value_list::reserve(std::size_t count) {
+    owned_.reserve(count);
+    items_ = owned_;
+}
+
+void request_name_value_list::push_back(http_header_view value) {
+    owned_.push_back(value);
+    items_ = owned_;
+}
+
 std::string_view context_request::method() const noexcept {
     return context_->request_.method();
 }
@@ -766,13 +833,93 @@ std::optional<std::string_view> context_request::negotiate(negotiable_field fiel
 
 namespace detail {
 
+[[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
+
+namespace {
+
+[[nodiscard]] request_param_error make_request_param_error(request_param_error_code failure_code, std::string_view parameter_name, request_param_source source) {
+    const std::string_view error_code = source == request_param_source::query ? "invalid_query" : "invalid_param";
+    const std::string_view invalid_message = source == request_param_source::query ? "invalid query" : "invalid route parameter";
+    return request_param_error(failure_code, std::string(parameter_name), std::string(error_code), std::string(invalid_message));
+}
+
+template <std::floating_point number_type>
+[[nodiscard]] tl::expected<number_type, request_param_error> parse_request_floating_param_impl(std::string_view raw, std::string_view parameter_name, request_param_source source) {
+    if (raw.empty()) {
+        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
+    }
+    number_type value{};
+    const auto* last = raw.data() + raw.size();
+    const auto [end, error] = std::from_chars(raw.data(), last, value, std::chars_format::general);
+    if (error == std::errc{} && end == last && std::isfinite(value)) {
+        return value;
+    }
+    const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
+    return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+}
+
+}  // namespace
+
+tl::expected<bool, request_param_error> parse_request_bool_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
+    if (const auto parsed = parse_request_bool(raw)) {
+        return *parsed;
+    }
+    return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
+}
+
+tl::expected<std::int64_t, request_param_error> parse_request_signed_param(std::string_view raw, std::int64_t min_value, std::int64_t max_value, std::string_view parameter_name, request_param_source source) {
+    if (raw.empty()) {
+        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
+    }
+    std::int64_t value{};
+    const auto* last = raw.data() + raw.size();
+    const auto [end, error] = std::from_chars(raw.data(), last, value, 10);
+    if (error == std::errc{} && end == last) {
+        if (value >= min_value && value <= max_value) {
+            return value;
+        }
+        return tl::unexpected(make_request_param_error(request_param_error_code::out_of_range, parameter_name, source));
+    }
+    const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
+    return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+}
+
+tl::expected<std::uint64_t, request_param_error> parse_request_unsigned_param(std::string_view raw, std::uint64_t max_value, std::string_view parameter_name, request_param_source source) {
+    if (raw.empty()) {
+        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
+    }
+    std::uint64_t value{};
+    const auto* last = raw.data() + raw.size();
+    const auto [end, error] = std::from_chars(raw.data(), last, value, 10);
+    if (error == std::errc{} && end == last) {
+        if (value <= max_value) {
+            return value;
+        }
+        return tl::unexpected(make_request_param_error(request_param_error_code::out_of_range, parameter_name, source));
+    }
+    const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
+    return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+}
+
+tl::expected<float, request_param_error> parse_request_float_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
+    return parse_request_floating_param_impl<float>(raw, parameter_name, source);
+}
+
+tl::expected<double, request_param_error> parse_request_double_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
+    return parse_request_floating_param_impl<double>(raw, parameter_name, source);
+}
+
+tl::expected<long double, request_param_error> parse_request_long_double_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
+    return parse_request_floating_param_impl<long double>(raw, parameter_name, source);
+}
+
 tl::expected<std::optional<std::string_view>, request_param_error> try_request_param(const context& context_value, std::string_view name) {
     if (context_value.param_count_ == 0) {
         return std::optional<std::string_view>{};
     }
     const route_param_view params{{context_value.param_names_, context_value.param_count_}, {context_value.param_values_, context_value.param_count_}, context_value.request_storage()};
     if (!params.prepare()) {
-        return tl::unexpected(request_param_error(request_param_error_code::invalid_value, std::string(name), "invalid_param", "invalid route parameter"));
+        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, name, request_param_source::param));
     }
     return params.get(name);
 }

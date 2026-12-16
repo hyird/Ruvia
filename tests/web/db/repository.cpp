@@ -23,7 +23,10 @@
 
 #include "db_test_harness.h"
 #include "ruvia/db_executor.h"
-#include "ruvia/db_pg.h"
+#ifdef RUVIA_ENABLE_POSTGRESQL
+#include "ruvia/db_pg_query.h"
+#include "ruvia/db_pg_repository.h"
+#endif
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/stop_token.h"

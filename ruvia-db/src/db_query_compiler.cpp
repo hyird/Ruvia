@@ -19,8 +19,9 @@
 #include "db_query_storage.h"
 #include "db_sql_dialect.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_result.h"
+#include "ruvia/db_sql_literal.h"
 
 namespace ruvia::detail {
 namespace {

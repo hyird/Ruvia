@@ -20,6 +20,7 @@
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 

@@ -8,8 +8,8 @@
 #include "http_field_kind.h"
 #include "http_message_access.h"
 #include "http_uri_syntax.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/url_encoding.h"
 

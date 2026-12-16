@@ -32,7 +32,7 @@ struct redisReader;
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/redis_executor.h"
-#include "ruvia/redis_orm.h"
+#include "ruvia/redis_subscription.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"

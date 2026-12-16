@@ -33,9 +33,11 @@
 
 #include "http_client_result.h"
 #include "http_server_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/task_group.h"

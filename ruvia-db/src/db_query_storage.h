@@ -15,8 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "ruvia/db_executor.h"
 #include "ruvia/db_query.h"
+#include "ruvia/db_result.h"
 
 namespace ruvia::detail {
 

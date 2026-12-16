@@ -1,5 +1,3 @@
-#include "ruvia/model_value.h"
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -21,6 +19,8 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/crypto.h"
+#include "ruvia/model_containers.h"
+#include "ruvia/model_scalars.h"
 #include "siphash.h"
 
 namespace ruvia::detail {

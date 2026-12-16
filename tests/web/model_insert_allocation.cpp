@@ -8,7 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/json_codec.h"
-#include "ruvia/model_value.h"
+#include "ruvia/model_containers.h"
 
 namespace {
 thread_local std::optional<std::size_t> fail_after;

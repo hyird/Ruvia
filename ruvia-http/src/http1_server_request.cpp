@@ -19,7 +19,7 @@
 #include "http_uri_syntax.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_connection_plan.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -76,14 +76,6 @@ using ruvia::detail::parsed_request_header_block;
         return http_parse_error::header_too_large;
     }
     return http_parse_error::uri_too_long;
-}
-
-void apply_parsed_request_target(http_request& request, const http_request_target_view& target_view) noexcept {
-    http_request_access::set_path(request, target_view.path_);
-    http_request_access::set_query_string(request, target_view.query_);
-    http_request_access::set_scheme(request, target_view.scheme_);
-    http_request_access::set_authority(request, target_view.authority_);
-    http_request_access::set_target_form(request, target_view.form_);
 }
 
 // True if a whitespace-separated word of `line` looks like an HTTP-version:
@@ -242,7 +234,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     if (!parse_request_target(known_method, target, target_view, request_target_policy_)) {
         return fail(http_parse_error::invalid_request_target);
     }
-    apply_parsed_request_target(request_, target_view);
+    http_request_access::apply_target_view(request_, target_view);
     if (target_view.form_ == http_request_target_form::absolute || target_view.form_ == http_request_target_form::authority) {
         writer.bind_host(target_view.authority_);
     }
@@ -301,101 +293,6 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     }
     state_ = codec_state::finished;
     return http1_server_request_parse_result(header_bytes, decode_complete{});
-}
-
-namespace {
-
-[[nodiscard]] tl::expected<http_request, http_parse_error> make_http_request_impl(borrowed_text method, borrowed_text target, http_protocol_version protocol_version, borrowed_text explicit_scheme, borrowed_text explicit_authority, borrowed_text explicit_protocol, std::span<const http_header_view> headers, borrowed_span<std::byte> body, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) {
-    if (!detail::is_valid_http_protocol_version(protocol_version)) {
-        return tl::unexpected(http_parse_error::unsupported_http_version);
-    }
-    const auto method_view = method.view();
-    const auto target_text = target.view();
-    if (!is_valid_http_method_token(method_view)) {
-        return tl::unexpected(http_parse_error::invalid_request_line);
-    }
-    auto request = http_request_access::make();
-    http_request_access::set_method(request, method_view);
-    http_request_access::set_target(request, target_text);
-    http_request_access::set_protocol_version(request, protocol_version);
-
-    const bool binary_framing = protocol_version == http_protocol_version::http2 || protocol_version == http_protocol_version::http3;
-    if (!explicit_protocol.empty() && (!binary_framing || request.known_method() != http_known_method::connect || !is_valid_http_header_name(explicit_protocol.view()))) {
-        return tl::unexpected(http_parse_error::invalid_request_line);
-    }
-
-    http_request_target_view target_view;
-    if (!explicit_protocol.empty()) {
-        const auto parts = detail::parse_uri_path_query(target_text, detail::uri_path_kind::origin_form, target_policy);
-        if (!parts) {
-            return tl::unexpected(http_parse_error::invalid_request_target);
-        }
-        target_view.path_ = parts->path_;
-        target_view.query_ = parts->query().value_or(std::string_view{});
-    } else if (!parse_request_target(request.known_method(), target_text, target_view, target_policy)) {
-        return tl::unexpected(http_parse_error::invalid_request_target);
-    }
-    if (!explicit_scheme.empty()) {
-        if (!detail::is_valid_uri_scheme(explicit_scheme.view())) {
-            return tl::unexpected(http_parse_error::invalid_request_target);
-        }
-        target_view.scheme_ = explicit_scheme.view();
-    }
-    if (!explicit_authority.empty()) {
-        const bool http_or_default_scheme = target_view.scheme_.empty() || http_ascii_equals_ignore_case(target_view.scheme_, "http") || http_ascii_equals_ignore_case(target_view.scheme_, "https");
-        if (http_or_default_scheme ? !detail::is_valid_host_header(explicit_authority.view()) : !detail::is_valid_uri_authority(explicit_authority.view())) {
-            return tl::unexpected(http_parse_error::invalid_host);
-        }
-        target_view.authority_ = explicit_authority.view();
-    }
-    const bool rebind_host = target_view.form_ == http_request_target_form::absolute || target_view.form_ == http_request_target_form::authority || !explicit_authority.empty();
-    if (binary_framing) {
-        target_view.form_ = protocol_version == http_protocol_version::http3 ? http_request_target_form::http3 : http_request_target_form::http2;
-    }
-
-    // The same recipient field rules as the wire parsers: repeated singleton
-    // fields such as Range or If-Range make the request invalid instead of
-    // resolving to one of their lines.
-    http_field_section_budget budget;
-    detail::request_field_state fields(binary_framing ? detail::request_field_framing::binary : detail::request_field_framing::http1, http_field_list_role::recipient);
-    http_request_access::header_writer writer(request, (std::min)(headers.size(), max_http_header_fields));
-    for (const auto& header : headers) {
-        const auto& field = detail::classify_http_field_name(header.name());
-        if (!field.valid_name(header.name()) || !is_valid_http_header_value(header.value())) {
-            return tl::unexpected(http_parse_error::invalid_header);
-        }
-        if (!budget.add_field(header.name(), header.value())) {
-            return tl::unexpected(http_parse_error::header_too_large);
-        }
-        const auto kind = field.kind_;
-        if (fields.validate(kind, header.value()) != detail::request_field_status::ok) {
-            return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
-        }
-        if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, header.value(), detail::http_uri_scheme_default_port(target_view.scheme_))) {
-            return tl::unexpected(http_parse_error::invalid_host);
-        }
-        writer.append(header, kind);
-    }
-
-    apply_parsed_request_target(request, target_view);
-    if (!explicit_protocol.empty()) {
-        http_request_access::set_protocol(request, http_canonical_extended_connect_protocol(explicit_protocol));
-    }
-    if (rebind_host) {
-        writer.bind_host(target_view.authority_);
-    }
-    http_request_access::set_body(request, body.view());
-    return request;
-}
-
-}  // namespace
-
-tl::expected<http_request, http_parse_error> make_http_request(borrowed_text method, borrowed_text target, argument_list<http_header_view> headers, borrowed_span<std::byte> body) {
-    return make_http_request_impl(method, target, http_protocol_version::http11, {}, {}, {}, headers.span(), body);
-}
-
-tl::expected<http_request, http_parse_error> make_http_request(const http_request_options& options) {
-    return make_http_request_impl(options.method_, options.target_, options.protocol_version_, options.scheme_, options.authority_, options.protocol_, options.headers_.view(), options.body_, options.request_target_policy_);
 }
 
 bool should_drop_invalid_cleartext_http1_input(std::string_view buffer, http_parse_error error) noexcept {

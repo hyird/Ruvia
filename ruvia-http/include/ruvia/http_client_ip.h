@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/ip_address.h"
 

@@ -28,6 +28,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/connection_info.h"
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"

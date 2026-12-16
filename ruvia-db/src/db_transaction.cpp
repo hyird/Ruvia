@@ -22,7 +22,7 @@
 #include "db_sql_dialect.h"
 #include "ruvia/db_executor.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
-#include "ruvia/db_pg.h"
+#include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
 #include "ruvia/failure_report.h"
@@ -917,6 +917,14 @@ task<void> pg_transaction::declare_cursor(std::string_view name, std::string_vie
     command.append(sql);
     auto owned_params = detail::clone_db_values(params);
     return transaction_->run_statement<void, true>({std::move(command), std::move(owned_params)}, db_statement_policy::unnamed_one_shot, override_operation_options(options_, std::move(options)));
+}
+
+task<void> pg_transaction::declare_cursor(std::string_view name, const db_query& query, pg_cursor_scroll scroll, operation_options options) const {
+    const auto compiled = query.compile(db_driver::postgresql);
+    if (!compiled.returns_rows()) {
+        throw std::invalid_argument("PostgreSQL cursor requires a row-returning query");
+    }
+    return declare_cursor(name, compiled.sql(), compiled.params(), scroll, std::move(options));
 }
 
 task<db_rows> pg_transaction::fetch_cursor(std::string_view name, pg_cursor_count count, operation_options options) const {

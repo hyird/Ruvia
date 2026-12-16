@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
 #include "ruvia/http_header.h"
 

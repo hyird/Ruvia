@@ -38,7 +38,6 @@
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cors.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"

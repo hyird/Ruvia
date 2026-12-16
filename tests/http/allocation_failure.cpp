@@ -48,6 +48,7 @@
 #include "ruvia/http_cookie_jar.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_range.h"

@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http1_connection_plan.h"
@@ -29,6 +30,7 @@
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"

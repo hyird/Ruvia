@@ -39,7 +39,6 @@
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_field_section_budget.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"

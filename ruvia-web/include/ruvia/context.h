@@ -1,57 +1,54 @@
 #pragma once
 
-#include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
 
-#include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/connection_transport.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
-#include "ruvia/http_request.h"
-#include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
-#include "ruvia/ip_address.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
+
 namespace ruvia {
 
+class connection_info;
 class context;
 class upgraded_context;
 class request_state;
 template <typename host_type>
 class request_exchange;
 class env;
+class http_request;
+struct http_request_head_view;
 class static_root_snapshot;
 // Capabilities handlers reach through the orthogonal request contexts; include
-// the defining header where they are used: http_client.h, websocket.h
-// (upgraded_context, websocket), http_tunnel.h (upgraded_context, http_tunnel),
-// streaming.h (multipart_reader) and session.h (ruvia::session).
+// the defining header where they are used: connection_info.h (connection_info),
+// http_client.h, http_request_head_view.h (http_request_head_view),
+// websocket.h (upgraded_context, websocket), http_tunnel.h (upgraded_context,
+// http_tunnel), streaming.h (multipart_reader) and session.h (ruvia::session).
 class http_executor;
 class http_client_response;
 class websocket;
@@ -83,7 +80,30 @@ request_state_binding<std::remove_cvref_t<t_type>> bind_validated_model(context&
 template <typename t_type>
 [[nodiscard]] const t_type& validated_model(const context& context_value);
 
-[[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
+enum class request_param_source : std::uint8_t {
+    query,
+    param,
+};
+
+template <typename path_type>
+concept filesystem_path_like =
+    std::same_as<path_type, std::remove_cvref_t<path_type>> &&
+    !std::constructible_from<borrowed_text, const path_type&> &&
+    requires(const path_type& path) {
+        typename path_type::value_type;
+        typename path_type::string_type;
+        { path.native() } noexcept -> std::same_as<const typename path_type::string_type&>;
+        { path.root_name() };
+        { path.has_filename() } -> std::convertible_to<bool>;
+        requires std::constructible_from<http_native_path_view, const typename path_type::string_type&>;
+    };
+
+[[nodiscard]] tl::expected<bool, request_param_error> parse_request_bool_param(std::string_view raw, std::string_view parameter_name, request_param_source source);
+[[nodiscard]] tl::expected<std::int64_t, request_param_error> parse_request_signed_param(std::string_view raw, std::int64_t min_value, std::int64_t max_value, std::string_view parameter_name, request_param_source source);
+[[nodiscard]] tl::expected<std::uint64_t, request_param_error> parse_request_unsigned_param(std::string_view raw, std::uint64_t max_value, std::string_view parameter_name, request_param_source source);
+[[nodiscard]] tl::expected<float, request_param_error> parse_request_float_param(std::string_view raw, std::string_view parameter_name, request_param_source source);
+[[nodiscard]] tl::expected<double, request_param_error> parse_request_double_param(std::string_view raw, std::string_view parameter_name, request_param_source source);
+[[nodiscard]] tl::expected<long double, request_param_error> parse_request_long_double_param(std::string_view raw, std::string_view parameter_name, request_param_source source);
 [[nodiscard]] tl::expected<std::optional<std::string_view>, request_param_error> try_request_param(const context& context_value, std::string_view name);
 [[nodiscard]] upgraded_context& require_route_websocket_context(context& context_value);
 [[nodiscard]] websocket& require_route_websocket(context& context_value);
@@ -94,113 +114,6 @@ struct context_access;
 struct request_name_value_list_access;
 class context_services;
 }  // namespace detail
-
-// Runtime connection metadata associated with a Web request. This information
-// comes from the server adapter rather than from the HTTP message bytes, so it
-// intentionally lives outside http_request and context_request.
-class connection_info final {
-public:
-    [[nodiscard]] constexpr std::uint64_t connection_id() const noexcept {
-        return endpoints_.connection_id();
-    }
-    [[nodiscard]] constexpr ip_endpoint local() const noexcept {
-        return endpoints_.local();
-    }
-    [[nodiscard]] constexpr ip_endpoint remote() const noexcept {
-        return endpoints_.remote();
-    }
-    [[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept {
-        return endpoints_;
-    }
-
-    // Who the request is from. Equal to remote() unless the peer is a configured
-    // trusted proxy AND it sent a forwarding header, in which case it is what
-    // that header names. Never derived from an untrusted peer's headers: those
-    // are attacker-controlled, so with no trusted proxy configured this is
-    // always the direct peer.
-    //
-    // This, not remote(), is what rate limiting keys on and what an access log
-    // should record.
-    [[nodiscard]] constexpr ip_endpoint client() const noexcept {
-        return client_;
-    }
-
-    // Whether client()/scheme() came from a forwarding header rather than from
-    // the transport. False for every request whose peer is not trusted.
-    [[nodiscard]] constexpr bool via_trusted_proxy() const noexcept {
-        return via_trusted_proxy_;
-    }
-
-    // https when the request reached the client over TLS -- including TLS the
-    // proxy terminated and reported with X-Forwarded-Proto -- and http
-    // otherwise. tls() describes only THIS hop, so a Secure cookie or an HSTS
-    // header must be decided from this instead: behind a TLS-terminating proxy
-    // the server's own transport is plaintext while the client's is not.
-    [[nodiscard]] constexpr http_scheme scheme() const noexcept {
-        return scheme_;
-    }
-
-    [[nodiscard]] constexpr const plain_connection_transport* plain() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<plain_connection_transport>(&transport_);
-    }
-    const plain_connection_transport* plain() const&& = delete;
-
-    [[nodiscard]] constexpr const tls_connection_transport* tls() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<tls_connection_transport>(&transport_);
-    }
-    const tls_connection_transport* tls() const&& = delete;
-
-private:
-    friend class detail::context_services;
-
-    using transport_type = std::variant<plain_connection_transport, tls_connection_transport>;
-
-    connection_info(const connection_endpoints& endpoints, std::string_view remote_text, transport_type transport, http_scheme scheme) noexcept :
-        endpoints_(endpoints),
-        remote_text_(remote_text),
-        client_(endpoints.remote()),
-        transport_(transport),
-        scheme_(scheme) {}
-
-    [[nodiscard]] static connection_info plain(const connection_endpoints& endpoints, std::string_view remote_text) noexcept {
-        return connection_info(endpoints, remote_text, plain_connection_transport{}, http_scheme::http);
-    }
-
-    [[nodiscard]] static connection_info tls(const connection_endpoints& endpoints, std::string_view remote_text, const tls_connection_transport& transport) noexcept {
-        return connection_info(endpoints, remote_text, transport, http_scheme::https);
-    }
-
-    // Applied only after the peer has been matched against the configured
-    // trusted set. An empty scheme leaves the transport-derived value.
-    constexpr void apply_forwarded(const ip_address& client_address, std::optional<http_scheme> forwarded_scheme) noexcept {
-        client_ = ip_endpoint(client_address, 0);
-        via_trusted_proxy_ = true;
-        if (forwarded_scheme.has_value()) {
-            scheme_ = *forwarded_scheme;
-        }
-    }
-
-    // The transport's own facts replace the provisional ones; a forwarded
-    // client stays.
-    constexpr void assign_endpoints(const connection_endpoints& endpoints) noexcept {
-        endpoints_ = endpoints;
-        if (!via_trusted_proxy_) {
-            client_ = remote();
-        }
-    }
-
-    connection_endpoints endpoints_;
-    std::string_view remote_text_;
-    ip_endpoint client_;
-    transport_type transport_;
-    http_scheme scheme_;
-    bool via_trusted_proxy_{false};
-};
-
-static_assert(std::is_nothrow_copy_constructible_v<connection_info>);
-static_assert(std::is_nothrow_move_constructible_v<connection_info>);
-static_assert(std::is_nothrow_copy_assignable_v<connection_info>);
-static_assert(std::is_nothrow_move_assignable_v<connection_info>);
 
 // Inputs are copied before dispatch() returns its lazy scoped operation.
 // Only origin-form targets and buffered request/response bodies are accepted.
@@ -302,12 +215,7 @@ public:
 
     request_name_value_list(const request_name_value_list&) = delete;
     request_name_value_list& operator=(const request_name_value_list&) = delete;
-    request_name_value_list(request_name_value_list&& other) noexcept :
-        owned_(std::move(other.owned_)),
-        case_insensitive_(other.case_insensitive_) {
-        items_ = owned_.empty() ? other.items_ : std::span<const http_header_view>(owned_);
-        other.items_ = {};
-    }
+    request_name_value_list(request_name_value_list&& other) noexcept;
     request_name_value_list& operator=(request_name_value_list&&) = delete;
 
     [[nodiscard]] const_iterator begin() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -351,41 +259,15 @@ public:
     // Duplicate fields are preserved in materialization order; scalar lookup uses
     // the first occurrence. Header lists compare names case-insensitively;
     // other field sources compare exactly. Enumeration preserves name spelling.
-    [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND {
-        for (const auto& item : items_) {
-            if (names_equal(item.name(), name)) {
-                return item.value();
-            }
-        }
-        return std::nullopt;
-    }
+    [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     std::optional<std::string_view> get(std::string_view) const&& = delete;
 
     // Security-relevant single-valued fields must not pick one of several
     // occurrences: a repeated name reports repeated instead of a value.
-    [[nodiscard]] http_unique_field_lookup unique(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND {
-        http_unique_field_lookup result;
-        for (const auto& item : items_) {
-            if (names_equal(item.name(), name)) {
-                result.add_occurrence(item.value());
-                if (result.status_ == unique_lookup_status::repeated) {
-                    break;
-                }
-            }
-        }
-        return result;
-    }
+    [[nodiscard]] http_unique_field_lookup unique(std::string_view name) const& noexcept RUVIA_LIFETIMEBOUND;
     http_unique_field_lookup unique(std::string_view) const&& = delete;
 
-    [[nodiscard]] std::size_t count(std::string_view name) const noexcept {
-        std::size_t result_value = 0;
-        for (const auto& item : items_) {
-            if (names_equal(item.name(), name)) {
-                ++result_value;
-            }
-        }
-        return result_value;
-    }
+    [[nodiscard]] std::size_t count(std::string_view name) const noexcept;
 
     [[nodiscard]] std::span<const http_header_view> entries() const& noexcept RUVIA_LIFETIMEBOUND {
         return items_;
@@ -395,26 +277,12 @@ public:
 private:
     friend struct detail::request_name_value_list_access;
 
-    explicit request_name_value_list(std::vector<http_header_view> fields) noexcept :
-        owned_(std::move(fields)),
-        items_(owned_) {}
-    explicit request_name_value_list(std::span<const http_header_view> headers) noexcept :
-        items_(headers),
-        case_insensitive_(true) {}
+    explicit request_name_value_list(std::vector<http_header_view> fields) noexcept;
+    explicit request_name_value_list(std::span<const http_header_view> headers) noexcept;
 
-    [[nodiscard]] bool names_equal(std::string_view left, std::string_view right) const noexcept {
-        return case_insensitive_ ? http_ascii_equals_ignore_case(left, right) : left == right;
-    }
-
-    void reserve(std::size_t count) {
-        owned_.reserve(count);
-        items_ = owned_;
-    }
-
-    void push_back(http_header_view value) {
-        owned_.push_back(value);
-        items_ = owned_;
-    }
+    [[nodiscard]] bool names_equal(std::string_view left, std::string_view right) const noexcept;
+    void reserve(std::size_t count);
+    void push_back(http_header_view value);
 
     std::vector<http_header_view> owned_{};
     std::span<const http_header_view> items_{};
@@ -500,7 +368,7 @@ private:
         context_(&context_value) {}
 
     template <typename t_type>
-    [[nodiscard]] static tl::expected<std::optional<t_type>, request_param_error> parse_typed(std::string_view parameter_name, std::optional<std::string_view> raw, std::string_view error_code, std::string_view invalid_message);
+    [[nodiscard]] static tl::expected<std::optional<t_type>, request_param_error> parse_typed(std::string_view parameter_name, std::optional<std::string_view> raw, detail::request_param_source source);
 
     const context* context_{nullptr};
 };
@@ -583,11 +451,14 @@ public:
     constexpr borrowed_file_path(text_type&& utf8) noexcept(std::is_nothrow_constructible_v<borrowed_text, text_type&&>) :
         text_(std::forward<text_type>(utf8)) {}
 
-    borrowed_file_path(const std::filesystem::path& path) noexcept :
+    template <detail::filesystem_path_like path_type>
+    borrowed_file_path(const path_type& path) noexcept :
         native_(path.native()) {}
 
-    borrowed_file_path(std::filesystem::path&&) = delete;
-    borrowed_file_path(const std::filesystem::path&&) = delete;
+    template <detail::filesystem_path_like path_type>
+    borrowed_file_path(path_type&&) = delete;
+    template <detail::filesystem_path_like path_type>
+    borrowed_file_path(const path_type&&) = delete;
 
     // The UTF-8 text form; empty when a std::filesystem::path is borrowed.
     [[nodiscard]] constexpr std::string_view text() const noexcept {
@@ -1079,53 +950,48 @@ struct readiness_response_options final {
 [[nodiscard]] http_response make_readiness_response(readiness_response_options options = {}, response_options extra = {});
 
 template <typename t_type>
-inline tl::expected<std::optional<t_type>, request_param_error> context_request::parse_typed(std::string_view parameter_name, std::optional<std::string_view> raw, std::string_view error_code, std::string_view invalid_message) {
+inline tl::expected<std::optional<t_type>, request_param_error> context_request::parse_typed(std::string_view parameter_name, std::optional<std::string_view> raw, detail::request_param_source source) {
     if (!raw) {
         return std::optional<t_type>{};
     }
-    if constexpr (std::same_as<t_type, bool>) {
-        const auto parsed_value = detail::parse_request_bool(*raw);
-        if (!parsed_value) {
-            return tl::unexpected(request_param_error(request_param_error_code::invalid_value, std::string(parameter_name), std::string(error_code), std::string(invalid_message)));
+    using value_type = std::remove_cv_t<t_type>;
+    auto parsed = [&raw, parameter_name, source] {
+        if constexpr (std::same_as<value_type, bool>) {
+            return detail::parse_request_bool_param(*raw, parameter_name, source);
+        } else if constexpr (std::same_as<value_type, float>) {
+            return detail::parse_request_float_param(*raw, parameter_name, source);
+        } else if constexpr (std::same_as<value_type, double>) {
+            return detail::parse_request_double_param(*raw, parameter_name, source);
+        } else if constexpr (std::same_as<value_type, long double>) {
+            return detail::parse_request_long_double_param(*raw, parameter_name, source);
+        } else if constexpr (std::is_signed_v<value_type>) {
+            static_assert(sizeof(value_type) <= sizeof(std::int64_t), "unsupported signed integer width");
+            return detail::parse_request_signed_param(*raw, (std::numeric_limits<value_type>::min)(), (std::numeric_limits<value_type>::max)(), parameter_name, source);
+        } else {
+            static_assert(sizeof(value_type) <= sizeof(std::uint64_t), "unsupported unsigned integer width");
+            return detail::parse_request_unsigned_param(*raw, (std::numeric_limits<value_type>::max)(), parameter_name, source);
         }
-        return std::optional<t_type>{*parsed_value};
-    } else if constexpr (std::floating_point<t_type>) {
-        const auto parsed_value = parse_finite_float<t_type>(*raw);
-        if (!parsed_value) {
-            t_type dummy{};
-            const auto* last = raw->data() + raw->size();
-            const auto [end, error] = std::from_chars(raw->data(), last, dummy, std::chars_format::general);
-            const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
-            return tl::unexpected(request_param_error(failure_code, std::string(parameter_name), std::string(error_code), std::string(invalid_message)));
-        }
-        return std::optional<t_type>{*parsed_value};
-    } else {
-        const auto parsed_value = parse_integer<t_type>(*raw);
-        if (!parsed_value) {
-            t_type dummy{};
-            const auto* last = raw->data() + raw->size();
-            const auto [end, error] = std::from_chars(raw->data(), last, dummy, 10);
-            const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
-            return tl::unexpected(request_param_error(failure_code, std::string(parameter_name), std::string(error_code), std::string(invalid_message)));
-        }
-        return std::optional<t_type>{*parsed_value};
+    }();
+    if (!parsed) {
+        return tl::unexpected(std::move(parsed).error());
     }
+    return std::optional<t_type>{static_cast<value_type>(*parsed)};
 }
 
 template <request_integer t_type>
 inline tl::expected<std::optional<t_type>, request_param_error> context_request::query(std::string_view name) const {
-    return parse_typed<t_type>(name, query(name), "invalid_query", "invalid query");
+    return parse_typed<t_type>(name, query(name), detail::request_param_source::query);
 }
 
 template <std::same_as<bool> t_type>
 inline tl::expected<std::optional<bool>, request_param_error> context_request::query(std::string_view name) const {
-    return parse_typed<bool>(name, query(name), "invalid_query", "invalid query");
+    return parse_typed<bool>(name, query(name), detail::request_param_source::query);
 }
 
 template <std::floating_point t_type>
     requires std::same_as<t_type, std::remove_cv_t<t_type>>
 inline tl::expected<std::optional<t_type>, request_param_error> context_request::query(std::string_view name) const {
-    return parse_typed<t_type>(name, query(name), "invalid_query", "invalid query");
+    return parse_typed<t_type>(name, query(name), detail::request_param_source::query);
 }
 
 template <request_integer t_type>
@@ -1134,7 +1000,7 @@ inline tl::expected<std::optional<t_type>, request_param_error> context_request:
     if (!raw) {
         return tl::unexpected(std::move(raw).error());
     }
-    return parse_typed<t_type>(name, *raw, "invalid_param", "invalid route parameter");
+    return parse_typed<t_type>(name, *raw, detail::request_param_source::param);
 }
 
 template <std::same_as<bool> t_type>
@@ -1143,7 +1009,7 @@ inline tl::expected<std::optional<bool>, request_param_error> context_request::p
     if (!raw) {
         return tl::unexpected(std::move(raw).error());
     }
-    return parse_typed<bool>(name, *raw, "invalid_param", "invalid route parameter");
+    return parse_typed<bool>(name, *raw, detail::request_param_source::param);
 }
 
 template <std::floating_point t_type>
@@ -1153,7 +1019,7 @@ inline tl::expected<std::optional<t_type>, request_param_error> context_request:
     if (!raw) {
         return tl::unexpected(std::move(raw).error());
     }
-    return parse_typed<t_type>(name, *raw, "invalid_param", "invalid route parameter");
+    return parse_typed<t_type>(name, *raw, detail::request_param_source::param);
 }
 
 namespace detail {

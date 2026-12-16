@@ -2392,4 +2392,23 @@ db_statement& db_statement::operator=(db_statement&& other) noexcept {
     return *this;
 }
 
+db_values_builder::db_values_builder(argument_list<std::string_view> column_list) {
+    const auto columns = column_list.span();
+    if (columns.empty()) {
+        throw std::invalid_argument("db_values_builder requires at least one column");
+    }
+    columns_.reserve(columns.size());
+    for (const auto column : columns) {
+        columns_.emplace_back(column);
+    }
+}
+
+db_values_builder& db_values_builder::row(argument_list<db_expr> values) & {
+    if (values.span().size() != columns_.size()) {
+        throw std::invalid_argument("db_values_builder row width differs from column count");
+    }
+    query_.values(values.span());
+    return *this;
+}
+
 }  // namespace ruvia

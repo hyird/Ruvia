@@ -11,7 +11,7 @@
 | **公开范围** | 各组件 `CMakeLists.txt` 中通过 `ruvia_install_public_headers(...)` 安装的头文件定义公开入口；`detail` 声明、`RUVIA_DETAIL_*` 宏、`src/` 与 `internal/` 头不属于公开契约。安装头可用 `detail` 实现模板或表达约束；调用方不应显式命名或依赖这些实现符号。 |
 | **命名空间** | 公开 C++ 符号位于 `ruvia`，包括 `ruvia::http_status`、`ruvia::websocket_close_status` 等常量域。 |
 | **独立无 PCH 自包含** | 已安装头须能在独立 C++20 翻译单元中通过所属的 `ruvia::<component>` target 编译，不依赖 PCH 或调用方先包含其他头。Windows 的安装包检查另外在未定义 `NOMINMAX` 时先包含 `<winsock2.h>` 和 `<windows.h>`，检验 `min`/`max` 宏兼容。公开头不向下游引入协议、压缩、TLS 或数据库的第三方 C 头。 |
-| **四库严格单向分层** | `ruvia::http` 纯 Sans-I/O 协议与值计划（公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc）；`ruvia::core` 纯协程/事件循环/同步/阻塞卸载（零协议/Web 语义）；`ruvia::web` 驱动 `http` + `core` + OpenSSL（零 DB/Redis 依赖与宏）；`ruvia::db` 可选 SQL/ORM/Redis，仅经 `host.install(...)` 挂载至 `web`，其中可移植 SQL/ORM 头与 [`"ruvia/db_pg.h"`](ruvia-db.md#api-db-pg-h) 执行真编译期方言隔离。 |
+| **四库严格单向分层** | `ruvia::http` 纯 Sans-I/O 协议与值计划（公开仅依赖 `tl::expected`，零 `core`/Asio/时钟/OpenSSL/mimalloc）；`ruvia::core` 纯协程/事件循环/同步/阻塞卸载（零协议/Web 语义）；`ruvia::web` 驱动 `http` + `core` + OpenSSL（零 DB/Redis 依赖与宏）；`ruvia::db` 可选 SQL/ORM/Redis，仅经 `host.install(...)` 挂载至 `web`，其中可移植 SQL/ORM 头与 [`"ruvia/db_pg_*.h"`](ruvia-db.md#api-db-pg-h) 执行真编译期方言隔离。 |
 | **重编译与 ABI 边界** | 提供源码级契约，不承诺跨版本、跨编译器、跨构建类型或跨功能开关（`RUVIA_ENABLE_*`）的二进制 ABI 兼容；升级或更改构建开关后须重新编译全部下游目标。 |
 
 ---
@@ -24,7 +24,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 借用防悬垂、强类型选项、整数取值域约束、ORM 列可写性和类型匹配，在能静态判断时用类型、概念和删除重载表达。`RUVIA_LIFETIMEBOUND` 供编译器诊断，不保活对象，也不替代调用方对借用期限的管理。
    - **禁止**为编译期类型约束或 `= delete` 已排除的调用形态再编写运行时死分支校验。
 2. **第二阶段：信任边界与启动期单次原子校验**
-   - **受检值区分本地构造与外部解析**：[`checked_integer`](ruvia-http.md#api-checked-integer-h) 构造时拒绝非法值并抛 `std::invalid_argument`，`try_from_value(...)` 则返回 `std::nullopt` 且不抛。文本类型按其头文件提供 `try_parse(...)` 等入口；含多个输入表示的类型可以有各自的入口，例如 [`decimal`](ruvia-web.md#api-model-value-h) 的 `from_scaled(...)` / `try_from_scaled(...)`。受检数值不隐式退化为原始标量；显式取值方式见各类型。
+   - **受检值区分本地构造与外部解析**：[`checked_integer`](ruvia-http.md#api-checked-integer-h) 构造时拒绝非法值并抛 `std::invalid_argument`，`try_from_value(...)` 则返回 `std::nullopt` 且不抛。文本类型按其头文件提供 `try_parse(...)` 等入口；含多个输入表示的类型可以有各自的入口，例如 [`decimal`](ruvia-web.md#api-model-scalars-h) 的 `from_scaled(...)` / `try_from_scaled(...)`。受检数值不隐式退化为原始标量；显式取值方式见各类型。
    - **启动期配置封存**：宿主在配置入口或启动时校验并封存相应配置；修改已封存的启动期配置抛 `std::logic_error`。明确提供的运行期更新接口不受此限制。
    - **区分未配置与非法值**：用 `std::optional<T>` 表示确实允许缺省的选项。`0`、空列表等是否有效，由字段契约决定；不得将已判定为非法的输入静默解释为关闭、放行或回退默认值。
 3. **第三阶段：内部主链与热路径零重复校验（反过度校验红线）**

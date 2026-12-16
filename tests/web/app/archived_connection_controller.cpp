@@ -1,6 +1,7 @@
 #include <string>
 #include <string_view>
 
+#include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 

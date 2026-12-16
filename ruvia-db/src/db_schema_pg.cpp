@@ -1,4 +1,4 @@
-#include "ruvia/db_pg.h"
+#include "ruvia/db_pg_schema.h"
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
 
@@ -18,6 +18,7 @@
 #include "db_schema_internal.h"
 #include "db_sql_dialect.h"
 #include "ruvia/db_migration.h"
+#include "ruvia/db_pg_query.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_schema.h"
 #include "ruvia/decimal_text.h"
@@ -356,7 +357,7 @@ void pg_schema::append_pg_constraint(std::string& sql, const pg_schema_constrain
 void pg_schema::drop_schema(std::string_view name, const pg_drop_options& options) {
     auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::schema, name, options.if_exists_);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::create_table(const pg_table_definition& table) {
@@ -390,13 +391,13 @@ void pg_schema::create_table(const pg_table_definition& table) {
         append_pg_constraint(sql, constraint);
     }
     sql += ')';
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::drop_table(std::string_view table, const pg_drop_options& options) {
     auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::table, table, options.if_exists_);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::add_column(std::string_view table, const pg_schema_column& column, const db_create_options& options) {
@@ -406,7 +407,7 @@ void pg_schema::add_column(std::string_view table, const pg_schema_column& colum
         sql += "IF NOT EXISTS ";
     }
     append_pg_column(sql, column);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::drop_column(std::string_view table, std::string_view column, const pg_drop_options& options) {
@@ -417,7 +418,7 @@ void pg_schema::drop_column(std::string_view table, std::string_view column, con
     }
     append_db_identifier(sql, column, pg_driver);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::alter_column_type(std::string_view table, std::string_view column, const db_type_definition& type, const db_expr& using_value) {
@@ -428,7 +429,7 @@ void pg_schema::alter_column_type(std::string_view table, std::string_view colum
         sql += " USING ";
         append_schema_required_expression(sql, using_value, pg_driver);
     }
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::set_column_nullable(std::string_view table, std::string_view column, pg_column_nullability nullability) {
@@ -437,14 +438,14 @@ void pg_schema::set_column_nullable(std::string_view table, std::string_view col
     }
     auto sql = begin_schema_alter_column(pg_driver, table, column, " ALTER COLUMN ", 48U);
     sql += nullability == pg_column_nullability::nullable ? " DROP NOT NULL" : " SET NOT NULL";
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::add_constraint(std::string_view table, const pg_schema_constraint& constraint) {
     auto sql = begin_schema_alter_table(pg_driver, table, 64U + constraint.name_.size());
     sql += " ADD CONSTRAINT ";
     append_pg_constraint(sql, constraint);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::drop_constraint(std::string_view table, std::string_view name, const pg_drop_options& options) {
@@ -455,11 +456,11 @@ void pg_schema::drop_constraint(std::string_view table, std::string_view name, c
     }
     append_db_identifier(sql, name, pg_driver);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::validate_constraint(std::string_view table, std::string_view name) {
-    detail::db_dialect_access::append_schema_statement(schema_, begin_schema_alter_column(pg_driver, table, name, " VALIDATE CONSTRAINT ", 48U));
+    schema_.append(begin_schema_alter_column(pg_driver, table, name, " VALIDATE CONSTRAINT ", 48U));
 }
 
 void pg_schema::create_index(const pg_index_definition& index) {
@@ -529,7 +530,7 @@ void pg_schema::create_index(const pg_index_definition& index) {
         sql += " WHERE ";
         append_schema_required_expression(sql, index.where_, pg_driver);
     }
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql), index.concurrently_ ? db_migration_atomicity::unwrapped : db_migration_atomicity::transactional);
+    schema_.append(std::move(sql), index.concurrently_ ? db_migration_atomicity::unwrapped : db_migration_atomicity::transactional);
 }
 
 void pg_schema::drop_index(std::string_view name, const pg_drop_index_options& options) {
@@ -547,7 +548,7 @@ void pg_schema::drop_index(std::string_view name, const pg_drop_index_options& o
     }
     append_db_qualified_identifier(sql, name, pg_driver);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql), options.concurrently_ ? db_migration_atomicity::unwrapped : db_migration_atomicity::transactional);
+    schema_.append(std::move(sql), options.concurrently_ ? db_migration_atomicity::unwrapped : db_migration_atomicity::transactional);
 }
 
 void pg_schema::create_enum(std::string_view name, argument_list<std::string_view> value_list) {
@@ -567,7 +568,7 @@ void pg_schema::create_enum(std::string_view name, argument_list<std::string_vie
         append_db_string_literal(sql, values[i], postgresql_dialect_policy);
     }
     sql += ')';
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::add_enum_value(std::string_view name, std::string_view value, const db_create_options& options) {
@@ -580,13 +581,13 @@ void pg_schema::add_enum_value(std::string_view name, std::string_view value, co
         sql += "IF NOT EXISTS ";
     }
     append_db_string_literal(sql, value, postgresql_dialect_policy);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql), db_migration_atomicity::unwrapped);
+    schema_.append(std::move(sql), db_migration_atomicity::unwrapped);
 }
 
 void pg_schema::drop_enum(std::string_view name, const pg_drop_options& options) {
     auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::type, name, options.if_exists_);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::create_extension(std::string_view name, const db_create_options& options) {
@@ -597,37 +598,41 @@ void pg_schema::create_extension(std::string_view name, const db_create_options&
         sql += "IF NOT EXISTS ";
     }
     append_db_identifier(sql, name, pg_driver);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::drop_view(std::string_view name, const pg_drop_options& options) {
     auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::view, name, options.if_exists_);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::create_materialized_view(std::string_view name, const db_query& query) {
-    detail::db_dialect_access::require_select_query(query);
+    query.require_select_query();
     std::string sql;
     sql.reserve(32U + name.size());
     sql += "CREATE MATERIALIZED VIEW ";
     append_db_qualified_identifier(sql, name, pg_driver);
     sql += " AS ";
     detail::append_db_literal_query(sql, query, pg_driver);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
+}
+
+void pg_schema::create_materialized_view(std::string_view name, const pg_query& query) {
+    create_materialized_view(name, query.query());
 }
 
 void pg_schema::drop_materialized_view(std::string_view name, const pg_drop_options& options) {
     auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::materialized_view, name, options.if_exists_);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::perform(const db_expr& expression) {
     std::string sql;
     sql.reserve(64U);
     append_pg_perform_statement(sql, expression);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql), db_migration_atomicity::transactional, true);
+    schema_.append(std::move(sql), db_migration_atomicity::transactional, true);
 }
 
 void pg_schema::run(const pg_procedure& procedure) {
@@ -636,7 +641,7 @@ void pg_schema::run(const pg_procedure& procedure) {
     sql.reserve(3U + body.size() + 18U);
     sql += "DO ";
     append_pg_dollar_body(sql, body);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::create_trigger_function(std::string_view name, const pg_procedure& procedure, const db_replace_options& options) {
@@ -647,7 +652,7 @@ void pg_schema::create_trigger_function(std::string_view name, const pg_procedur
     append_db_qualified_identifier(sql, name, pg_driver);
     sql += "() RETURNS trigger LANGUAGE plpgsql AS ";
     append_pg_dollar_body(sql, body);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::drop_trigger_function(std::string_view name, const pg_drop_options& options) {
@@ -660,21 +665,25 @@ void pg_schema::drop_trigger_function(std::string_view name, const pg_drop_optio
     append_db_qualified_identifier(sql, name, pg_driver);
     sql += "()";
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::create_function(const pg_function_definition& function) {
-    detail::db_dialect_access::append_schema_statement(schema_, make_create_function_sql(function, function.language_, function.body_));
+    schema_.append(make_create_function_sql(function, function.language_, function.body_));
 }
 
 void pg_schema::create_function(const pg_function_definition& function, const pg_procedure& body) {
     const auto proc_body = body.body();
-    detail::db_dialect_access::append_schema_statement(schema_, make_create_function_sql(function, pg_function_language::plpgsql, proc_body));
+    schema_.append(make_create_function_sql(function, pg_function_language::plpgsql, proc_body));
 }
 
 void pg_schema::create_function(const pg_function_definition& function, const db_query& sql_body) {
     const auto compiled = sql_body.compile(pg_driver, db_parameter_mode::literal);
-    detail::db_dialect_access::append_schema_statement(schema_, make_create_function_sql(function, pg_function_language::sql, compiled.sql()));
+    schema_.append(make_create_function_sql(function, pg_function_language::sql, compiled.sql()));
+}
+
+void pg_schema::create_function(const pg_function_definition& function, const pg_query& sql_body) {
+    create_function(function, sql_body.query());
 }
 
 void pg_schema::drop_function(std::string_view name, argument_list<db_type_definition> parameter_type_list, const pg_drop_options& options) {
@@ -695,14 +704,14 @@ void pg_schema::drop_function(std::string_view name, argument_list<db_type_defin
     }
     sql += ')';
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::lock_table(std::string_view table_value, pg_table_lock_mode mode, pg_lock_wait wait) {
     std::string sql;
     sql.reserve(48U + table_value.size());
     append_pg_lock_table_statement(sql, table_value, mode, wait);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::create_trigger(const pg_trigger_definition& trigger) {
@@ -795,7 +804,7 @@ void pg_schema::create_trigger(const pg_trigger_definition& trigger) {
         append_db_string_literal(sql, trigger.arguments_[i], postgresql_dialect_policy);
     }
     sql += ')';
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::drop_trigger(std::string_view table_value, std::string_view name, const pg_drop_options& options) {
@@ -809,7 +818,7 @@ void pg_schema::drop_trigger(std::string_view table_value, std::string_view name
     sql += " ON ";
     append_db_qualified_identifier(sql, table_value, pg_driver);
     append_drop_behavior(sql, options.behavior_);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::set_table_options(std::string_view table_value, argument_list<pg_table_option> option_list) {
@@ -844,7 +853,7 @@ void pg_schema::set_table_options(std::string_view table_value, argument_list<pg
         }, options[i].value_);
     }
     sql += ')';
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 void pg_schema::set_database_option(std::string_view database_value, const pg_database_option& option) {
@@ -856,7 +865,7 @@ void pg_schema::set_database_option(std::string_view database_value, const pg_da
     append_db_qualified_identifier(sql, option.name_, pg_driver);
     sql += " TO ";
     append_db_string_literal(sql, option.value_, postgresql_dialect_policy);
-    detail::db_dialect_access::append_schema_statement(schema_, std::move(sql));
+    schema_.append(std::move(sql));
 }
 
 // TimescaleDB pg_timescale implementation.
@@ -877,7 +886,7 @@ void pg_timescale::create_hypertable(const pg_hypertable_options& options) {
     sql += ", \"migrate_data\" => ";
     sql += options.migrate_data_ ? "TRUE" : "FALSE";
     sql += ')';
-    detail::db_dialect_access::append_schema_statement(schema_->schema_, std::move(sql), db_migration_atomicity::transactional, true);
+    schema_->schema_.append(std::move(sql), db_migration_atomicity::transactional, true);
 }
 
 void pg_timescale::set_chunk_time_interval(std::string_view table_value, const db_expr& interval) {
@@ -885,7 +894,7 @@ void pg_timescale::set_chunk_time_interval(std::string_view table_value, const d
     sql += ", ";
     append_schema_required_expression(sql, interval, pg_driver);
     sql += ')';
-    detail::db_dialect_access::append_schema_statement(schema_->schema_, std::move(sql), db_migration_atomicity::transactional, true);
+    schema_->schema_.append(std::move(sql), db_migration_atomicity::transactional, true);
 }
 
 void pg_timescale::set_compression(std::string_view table_value, const pg_compression_options& options) {
@@ -927,19 +936,19 @@ void pg_timescale::set_compression(std::string_view table_value, const pg_compre
 }
 
 void pg_timescale::add_compression_policy(std::string_view table_value, const db_expr& after, const db_create_options& options) {
-    detail::db_dialect_access::append_schema_statement(schema_->schema_, make_add_timescale_policy_sql("add_compression_policy", table_value, "compress_after", after, options.if_not_exists_), db_migration_atomicity::transactional, true);
+    schema_->schema_.append(make_add_timescale_policy_sql("add_compression_policy", table_value, "compress_after", after, options.if_not_exists_), db_migration_atomicity::transactional, true);
 }
 
 void pg_timescale::remove_compression_policy(std::string_view table_value, const db_drop_options& options) {
-    detail::db_dialect_access::append_schema_statement(schema_->schema_, make_remove_timescale_policy_sql("remove_compression_policy", table_value, options.if_exists_), db_migration_atomicity::transactional, true);
+    schema_->schema_.append(make_remove_timescale_policy_sql("remove_compression_policy", table_value, options.if_exists_), db_migration_atomicity::transactional, true);
 }
 
 void pg_timescale::add_retention_policy(std::string_view table_value, const db_expr& after, const db_create_options& options) {
-    detail::db_dialect_access::append_schema_statement(schema_->schema_, make_add_timescale_policy_sql("add_retention_policy", table_value, "drop_after", after, options.if_not_exists_), db_migration_atomicity::transactional, true);
+    schema_->schema_.append(make_add_timescale_policy_sql("add_retention_policy", table_value, "drop_after", after, options.if_not_exists_), db_migration_atomicity::transactional, true);
 }
 
 void pg_timescale::remove_retention_policy(std::string_view table_value, const db_drop_options& options) {
-    detail::db_dialect_access::append_schema_statement(schema_->schema_, make_remove_timescale_policy_sql("remove_retention_policy", table_value, options.if_exists_), db_migration_atomicity::transactional, true);
+    schema_->schema_.append(make_remove_timescale_policy_sql("remove_retention_policy", table_value, options.if_exists_), db_migration_atomicity::transactional, true);
 }
 
 // PL/pgSQL pg_procedure implementation.
@@ -1025,6 +1034,10 @@ void pg_procedure::select_into(const db_query& query, argument_list<std::string_
     guard.commit();
 }
 
+void pg_procedure::select_into(const pg_query& query, argument_list<std::string_view> target_list, pg_select_into_mode mode) {
+    select_into(query.query(), target_list.span(), mode);
+}
+
 void pg_procedure::execute(const db_query& query) {
     if (query.returns_rows()) {
         throw std::invalid_argument("procedure execute requires a command; consume returned rows with select_into");
@@ -1035,6 +1048,10 @@ void pg_procedure::execute(const db_query& query) {
     guard.commit();
 }
 
+void pg_procedure::execute(const pg_query& query) {
+    execute(query.query());
+}
+
 void pg_procedure::perform(const db_expr& expression) {
     procedure_append_guard guard(statements_, 48U);
     append_pg_perform_statement(statements_, expression);
@@ -1043,7 +1060,7 @@ void pg_procedure::perform(const db_expr& expression) {
 }
 
 void pg_procedure::apply(const pg_schema& schema) {
-    const auto& statements = detail::db_dialect_access::schema_statements(schema.schema_);
+    const auto& statements = schema.schema_.statements_;
     for (const auto& statement : statements) {
         if (statement.atomicity_ != db_migration_atomicity::transactional) {
             throw std::invalid_argument("nontransactional schema operations cannot run in a procedure");
@@ -1134,6 +1151,10 @@ void pg_procedure::begin_for_query(std::string_view target, const db_query& quer
     statements_.append(" LOOP\n");
     blocks_.push_back(block_type::loop);
     guard.commit();
+}
+
+void pg_procedure::begin_for_query(std::string_view target, const pg_query& query) {
+    begin_for_query(target, query.query());
 }
 
 void pg_procedure::begin_foreach(std::string_view target, const db_expr& array, unsigned slice) {

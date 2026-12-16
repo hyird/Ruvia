@@ -8,8 +8,10 @@
 #include "http_field_kind.h"
 #include "http_message_access.h"
 #include "http_message_framing_fields.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header_views.h"
 
 namespace ruvia {
 

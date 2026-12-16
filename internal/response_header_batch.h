@@ -5,6 +5,8 @@
 #include <span>
 #include <string_view>
 
+#include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 
 namespace ruvia::detail {

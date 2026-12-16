@@ -11,13 +11,15 @@
 #include <variant>
 
 #include "config_validation.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/client_transport_config.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_cookie_jar.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/timeout_duration.h"

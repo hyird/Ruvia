@@ -51,7 +51,6 @@
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_header.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/tcp_client.h"

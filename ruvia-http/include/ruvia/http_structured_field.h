@@ -18,7 +18,7 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/utf8.h"
 
 // RFC 9651 Structured Field Values: item / parameter / inner-list scanner.

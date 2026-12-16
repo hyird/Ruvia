@@ -11,6 +11,9 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 #include "ruvia/ip_address.h"
 

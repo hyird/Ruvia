@@ -12,12 +12,12 @@
 #include <tl/expected.hpp>
 
 #include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"

@@ -7,7 +7,7 @@
 #include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request_head_view.h"

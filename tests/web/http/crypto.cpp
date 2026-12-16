@@ -19,7 +19,6 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 
-#include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/session.h"
 

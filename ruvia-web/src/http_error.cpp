@@ -17,7 +17,7 @@
 #include "ruvia/decimal_text.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_content_coding.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"

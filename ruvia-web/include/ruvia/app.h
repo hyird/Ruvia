@@ -18,7 +18,6 @@
 #include "ruvia/env.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/move_only_function.h"

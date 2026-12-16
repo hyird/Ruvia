@@ -55,7 +55,7 @@ template <ruvia_model claims_type>
     detail::model::visit_serialized_fields(custom_claims, [&](const auto& slot, auto kind, bool comma) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
         custom_names.push_back(slot.wire_name());
-        custom_members.append(slot.json_member_key(comma));
+        custom_members.append(detail::model::json_member_key<slot_type::wire_name_literal>(comma));
         if (kind == detail::model::serialized_field_kind::value) {
             detail::append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(custom_members, *slot.value());
         } else {
@@ -79,7 +79,7 @@ template <ruvia_model claims_type>
         return tl::unexpected(std::move(verified).error());
     }
     auto& [payload, raw_json] = *verified;
-    auto parsed = detail::parse_json_with_budget<claims_type>(raw_json, parse_options, detail::json_input_kind::jwt_claims);
+    auto parsed = detail::parse_json_with_budget<claims_type>(raw_json, parse_options, {.ignore_top_level_unknown_ = &detail::jwt_is_reserved_claim, .expect_object_ = true});
     if (!parsed.has_value()) {
         auto error = std::move(parsed).error();
         std::string required_field;

@@ -24,7 +24,8 @@
 #include "inline_storage.h"
 #include "openssl_raii.h"
 #include "ruvia/binary_text_encoding.h"
-#include "ruvia/http_header.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
 
 namespace ruvia {

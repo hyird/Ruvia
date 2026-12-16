@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "http_field_kind.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/websocket_handshake.h"

@@ -26,8 +26,10 @@
 #include "ruvia/db_config.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_result.h"
+#include "ruvia/db_sql_literal.h"
 #include "ruvia/entity_storage.h"
 #include "ruvia/event_loop_ref.h"
+#include "ruvia/fixed_string.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -39,6 +41,12 @@
 
 namespace ruvia {
 
+class application;
+class router;
+class test_app;
+class request_io_metrics;
+class pg_executor;
+class pg_transaction;
 class db_executor;
 class db_transaction;
 class db_transaction_operations;
@@ -57,10 +65,245 @@ class redis_executor;
 #endif
 
 namespace detail {
+struct mariadb_driver;
+struct postgresql_driver;
+template <typename driver_type>
+class db_pool;
+class db_registry;
+class db_migration_runner;
 class db_client_state;
 class db_query_cache_state;
 struct db_query_backend;
 struct db_query_plan;
+class db_query_builder_core;
+class db_write_builder_core;
+
+// Closed, allocation-free reference to one concrete database pool. Database
+// operations cross exactly one explicit branch; there is no virtual dispatch,
+// shared ownership, or request-path allocation.
+using db_pool_ref_type = std::variant<std::monostate, db_pool<mariadb_driver>*, db_pool<postgresql_driver>*>;
+
+// Table generations touched by SQL, independent of the statement's result shape.
+struct db_write_set final {
+    std::vector<std::string> tables_;
+    bool wildcard_{false};
+    [[nodiscard]] bool empty() const noexcept {
+        return tables_.empty() && !wildcard_;
+    }
+    void collect(std::string_view sql, db_driver dialect = db_driver::unspecified);
+    void merge_from(db_write_set&& other);
+};
+
+// A database stream or transaction owns one pool lease. Cold guards only
+// register lifetime obligations that forbid destroying their owner; they do
+// not reserve the operation right. Operating is the sole state that grants
+// that right. Closed and Failed are terminal states so a failed lease can
+// never be reused accidentally.
+template <typename payload>
+class db_operation_guard;
+
+template <typename payload>
+class db_operation_state final {
+public:
+    struct closed_type final {};
+    struct failed_type final {};
+
+    struct active_type final {
+        payload payload_;
+    };
+
+    struct operating_type final {
+        payload payload_;
+    };
+
+    db_operation_state() noexcept = default;
+
+    explicit db_operation_state(payload payload_value) noexcept :
+        state_(std::in_place_type<active_type>, std::move(payload_value)) {
+        static_assert(std::is_nothrow_move_constructible_v<payload>);
+    }
+
+    db_operation_state(const db_operation_state&) = delete;
+    db_operation_state& operator=(const db_operation_state&) = delete;
+    ~db_operation_state() {
+        reset();
+    }
+
+    db_operation_state(db_operation_state&&) = delete;
+    db_operation_state& operator=(db_operation_state&&) = delete;
+
+    [[nodiscard]] bool active() const noexcept {
+        return std::holds_alternative<active_type>(state_);
+    }
+
+    [[nodiscard]] bool finished() const noexcept {
+        return std::holds_alternative<closed_type>(state_) || std::holds_alternative<failed_type>(state_);
+    }
+    // Preparation only borrows immutable connection and resource metadata. It
+    // never grants the operation right, even while another task holds it.
+    [[nodiscard]] const payload& preparation_payload() const {
+        if (const auto* active = std::get_if<active_type>(&state_); active != nullptr) {
+            return active->payload_;
+        }
+        if (const auto* operating = std::get_if<operating_type>(&state_); operating != nullptr) {
+            return operating->payload_;
+        }
+        throw std::logic_error("database resource is not active");
+    }
+
+    void reset() noexcept {
+        if (cold_borrows_ != 0 || std::holds_alternative<operating_type>(state_)) {
+            // Destroying the database owner while any operation borrows it would
+            // leave that coroutine with a dangling owner, even before start().
+            std::terminate();
+        }
+        if (auto* active = std::get_if<active_type>(&state_); active != nullptr) {
+            active->payload_.abort();
+        }
+        state_.template emplace<closed_type>();
+    }
+
+    [[nodiscard]] std::optional<payload> release_active() noexcept {
+        if (cold_borrows_ != 0 || std::holds_alternative<operating_type>(state_)) {
+            std::terminate();
+        }
+        if (auto* active = std::get_if<active_type>(&state_); active != nullptr) {
+            std::optional<payload> extracted(std::move(active->payload_));
+            state_.template emplace<closed_type>();
+            return extracted;
+        }
+        state_.template emplace<closed_type>();
+        return std::nullopt;
+    }
+
+private:
+    friend class db_operation_guard<payload>;
+
+    void register_cold_borrow() noexcept {
+        ++cold_borrows_;
+    }
+
+    void start() {
+        auto* active = std::get_if<active_type>(&state_);
+        if (active == nullptr) {
+            throw std::logic_error(std::holds_alternative<operating_type>(state_) ? "database operation is already in progress" : "database resource is not active");
+        }
+        if (cold_borrows_ == 0) {
+            std::terminate();
+        }
+        --cold_borrows_;
+        payload payload_value(std::move(active->payload_));
+        state_.template emplace<operating_type>(std::move(payload_value));
+    }
+
+    void release_cold_borrow() noexcept {
+        if (cold_borrows_ == 0) {
+            std::terminate();
+        }
+        --cold_borrows_;
+    }
+
+    [[nodiscard]] payload& operation_payload() noexcept {
+        auto* operating = std::get_if<operating_type>(&state_);
+        if (operating == nullptr) {
+            std::terminate();
+        }
+        return operating->payload_;
+    }
+
+    void finish_active() noexcept {
+        if (!std::holds_alternative<operating_type>(state_)) {
+            std::terminate();
+        }
+        auto& operating = std::get<operating_type>(state_);
+        payload payload_value(std::move(operating.payload_));
+        state_.template emplace<active_type>(std::move(payload_value));
+    }
+
+    void finish_closed() noexcept {
+        if (!std::holds_alternative<operating_type>(state_)) {
+            std::terminate();
+        }
+        state_.template emplace<closed_type>();
+    }
+
+    void finish_failed() noexcept {
+        if (!std::holds_alternative<operating_type>(state_)) {
+            std::terminate();
+        }
+        state_.template emplace<failed_type>();
+    }
+
+    std::variant<closed_type, active_type, operating_type, failed_type> state_{};
+    std::size_t cold_borrows_{0};
+};
+
+// One operation on a db_operation_state. Construction only registers a cold
+// lifetime borrow. start() acquires the exclusive lease when the coroutine
+// actually begins. Dropping a cold guard unregisters only its own borrow;
+// destroying a started guard without naming an ending fails the lease.
+template <typename payload>
+class db_operation_guard final {
+public:
+    using state_type = db_operation_state<payload>;
+
+    explicit db_operation_guard(state_type& state_value) noexcept :
+        state_(&state_value) {
+        state_->register_cold_borrow();
+    }
+
+    db_operation_guard(const db_operation_guard&) = delete;
+    db_operation_guard& operator=(const db_operation_guard&) = delete;
+    db_operation_guard(db_operation_guard&& other) noexcept :
+        state_(std::exchange(other.state_, nullptr)),
+        started_(std::exchange(other.started_, false)) {}
+    db_operation_guard& operator=(db_operation_guard&&) = delete;
+
+    ~db_operation_guard() {
+        if (state_ != nullptr) {
+            if (started_) {
+                state_->finish_failed();
+            } else {
+                state_->release_cold_borrow();
+            }
+        }
+    }
+
+    void start() {
+        state_->start();
+        started_ = true;
+    }
+
+    [[nodiscard]] bool finished() const noexcept {
+        return state_ != nullptr && state_->finished();
+    }
+    [[nodiscard]] payload& lease() noexcept {
+        if (state_ == nullptr || !started_) {
+            std::terminate();
+        }
+        return state_->operation_payload();
+    }
+
+    void finish_active() noexcept {
+        state_->finish_active();
+        state_ = nullptr;
+    }
+
+    void finish_closed() noexcept {
+        state_->finish_closed();
+        state_ = nullptr;
+    }
+
+    void finish_failed() noexcept {
+        state_->finish_failed();
+        state_ = nullptr;
+    }
+
+private:
+    state_type* state_;
+    bool started_{false};
+};
+
 [[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services);
 [[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services, std::string_view alias);
 
@@ -94,344 +337,6 @@ task<std::pair<result_type, std::uint64_t>> map_db_query_and_count(task<std::pai
     co_return std::pair{mapper(std::move(rows.first)), rows.second};
 }
 
-// Walking SQL text well enough to tell code from data.
-//
-// Two callers need the same distinction and got it wrong in the same way when
-// each scanned for a single byte: the MariaDB parameter binder looked for '?'
-// and the migration validator looks for a statement separator. A quoted
-// literal, a quoted identifier and a comment can all contain either byte, and
-// treating those occurrences as syntax silently shifts every parameter after
-// them onto the wrong slot.
-//
-// This is deliberately not a SQL parser. It knows exactly the constructs that
-// can hide a byte from the scanner -- '...' and "..." literals, `...`
-// identifiers, "--"/"#" line comments and block comments -- and steps over each
-// one atomically. Anything else advances a single byte.
-//
-// MariaDB honours backslash escapes inside '...' and "..." runs unless the
-// session runs with NO_BACKSLASH_ESCAPES, where a backslash is data and only a
-// doubled quote escapes. The two modes disagree on where a literal ending in a
-// backslash closes, and scanning with the wrong one can bind a parameter into
-// the middle of a later literal, so the parameter binder passes the mode its
-// connection reports. Checks without a connection assume the default mode.
-
-[[nodiscard]] inline constexpr bool is_sql_whitespace(char character) noexcept {
-    return character == ' ' || character == '\t' || character == '\r' || character == '\n';
-}
-
-// MariaDB's lexer peeks at the byte after "--" and sees its terminating NUL at
-// the end of the statement, so a final "--" is a comment as well.
-[[nodiscard]] inline constexpr bool is_mariadb_double_dash_comment(std::string_view sql, std::size_t index) noexcept {
-    if (index + 2 > sql.size() || sql[index] != '-' || sql[index + 1] != '-') {
-        return false;
-    }
-    if (index + 2 == sql.size()) {
-        return true;
-    }
-    const auto byte = static_cast<unsigned char>(sql[index + 2]);
-    return byte <= 0x20 || byte == 0x7f;
-}
-
-[[nodiscard]] constexpr std::size_t skip_sql_quoted_run(std::string_view sql, std::size_t index, char terminator, bool backslash_escapes) noexcept {
-    const auto size = sql.size();
-    if (index >= size) {
-        return size;
-    }
-
-    auto cursor_value = index + 1;
-    while (cursor_value < size) {
-        const auto character = sql[cursor_value];
-        if (backslash_escapes && character == '\\') {
-            cursor_value += 2;
-            continue;
-        }
-        if (character == terminator) {
-            // A doubled terminator is one escaped terminator byte, not the end
-            // of the run: 'a''b', "a""b" and `a``b` are single tokens.
-            if (cursor_value + 1 < size && sql[cursor_value + 1] == terminator) {
-                cursor_value += 2;
-                continue;
-            }
-            return cursor_value + 1;
-        }
-        ++cursor_value;
-    }
-    return size;
-}
-
-[[nodiscard]] constexpr std::size_t skip_sql_line_comment(std::string_view sql, std::size_t start, bool carriage_return_ends_comment) noexcept {
-    auto cursor_value = start;
-    while (cursor_value < sql.size() && sql[cursor_value] != '\n' && (!carriage_return_ends_comment || sql[cursor_value] != '\r')) {
-        ++cursor_value;
-    }
-    return cursor_value < sql.size() ? cursor_value + 1 : sql.size();
-}
-
-[[nodiscard]] constexpr std::size_t skip_sql_block_comment(std::string_view sql, std::size_t index) noexcept {
-    auto cursor_value = index + 2;
-    while (cursor_value + 1 < sql.size()) {
-        if (sql[cursor_value] == '*' && sql[cursor_value + 1] == '/') {
-            return cursor_value + 2;
-        }
-        ++cursor_value;
-    }
-    return sql.size();
-}
-
-[[nodiscard]] constexpr std::size_t skip_postgresql_block_comment(std::string_view sql, std::size_t index) noexcept {
-    std::size_t depth = 1;
-    auto cursor_value = index + 2;
-    while (cursor_value + 1 < sql.size()) {
-        if (sql[cursor_value] == '/' && sql[cursor_value + 1] == '*') {
-            ++depth;
-            cursor_value += 2;
-        } else if (sql[cursor_value] == '*' && sql[cursor_value + 1] == '/') {
-            cursor_value += 2;
-            if (--depth == 0) {
-                return cursor_value;
-            }
-        } else {
-            ++cursor_value;
-        }
-    }
-    return sql.size();
-}
-
-// The index just past the construct starting at `index`. For an ordinary byte
-// that is `index + 1`; for a literal, identifier or comment it is the first
-// index after its terminator, or `sql.size()` when the construct is unclosed.
-[[nodiscard]] constexpr std::size_t skip_mariadb_sql_atom(std::string_view sql, std::size_t index, bool backslash_escapes) noexcept {
-    const auto size = sql.size();
-    if (index >= size) {
-        return size;
-    }
-
-    switch (sql[index]) {
-        case '\'':
-        case '"':
-            return skip_sql_quoted_run(sql, index, sql[index], backslash_escapes);
-        case '`':
-            return skip_sql_quoted_run(sql, index, '`', false);
-        case '#':
-            // MariaDB's second line-comment introducer. PostgreSQL has no '#'
-            // comment and uses skip_postgresql_sql_atom() instead.
-            return skip_sql_line_comment(sql, index + 1, false);
-        case '-':
-            // MySQL/MariaDB accept "--" as a line-comment introducer only when
-            // the second dash is followed by whitespace or a control byte.
-            // Otherwise expressions such as "balance--1" and placeholders such
-            // as "--?" stay statement-level SQL.
-            if (is_mariadb_double_dash_comment(sql, index)) {
-                return skip_sql_line_comment(sql, index + 2, false);
-            }
-            return index + 1;
-        case '/':
-            if (index + 1 < size && sql[index + 1] == '*') {
-                return skip_sql_block_comment(sql, index);
-            }
-            return index + 1;
-        default:
-            return index + 1;
-    }
-}
-
-[[nodiscard]] constexpr bool is_postgresql_dollar_tag_start(char character) noexcept {
-    const auto byte = static_cast<unsigned char>(character);
-    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_' || byte >= 0x80;
-}
-
-[[nodiscard]] constexpr bool is_postgresql_dollar_tag_continue(char character) noexcept {
-    const auto byte = static_cast<unsigned char>(character);
-    return is_postgresql_dollar_tag_start(character) || (byte >= '0' && byte <= '9');
-}
-
-// PostgreSQL dollar-quoted strings are opaque SQL data just like ordinary
-// string literals, but their delimiter is either $$ or $tag$. Keep this scan
-// separate from skip_mariadb_sql_atom(): MariaDB's '?' binder shares that generic helper
-// and must not treat its ordinary '$' identifiers as quoted strings.
-[[nodiscard]] constexpr std::size_t skip_postgresql_dollar_quoted_atom(std::string_view sql, std::size_t index) noexcept {
-    const auto size = sql.size();
-    if (index >= size || sql[index] != '$') {
-        return index < size ? index + 1 : size;
-    }
-
-    auto delimiter_end = index + 1;
-    if (delimiter_end >= size) {
-        return size;
-    }
-    if (sql[delimiter_end] != '$') {
-        if (!is_postgresql_dollar_tag_start(sql[delimiter_end])) {
-            return index + 1;
-        }
-        ++delimiter_end;
-        while (delimiter_end < size && is_postgresql_dollar_tag_continue(sql[delimiter_end])) {
-            ++delimiter_end;
-        }
-        if (delimiter_end >= size || sql[delimiter_end] != '$') {
-            return index + 1;
-        }
-    }
-
-    const auto delimiter = sql.substr(index, delimiter_end - index + 1);
-    const auto closing = sql.find(delimiter, delimiter_end + 1);
-    return closing == std::string_view::npos ? size : closing + delimiter.size();
-}
-
-[[nodiscard]] constexpr bool is_postgresql_identifier_continue(char character) noexcept {
-    const auto byte = static_cast<unsigned char>(character);
-    return is_postgresql_dollar_tag_continue(character) || byte == '$';
-}
-
-[[nodiscard]] constexpr bool has_postgresql_escape_string_prefix(std::string_view sql, std::size_t index) noexcept {
-    if (index + 1 >= sql.size() || (sql[index] != 'E' && sql[index] != 'e') || sql[index + 1] != '\'') {
-        return false;
-    }
-    return index == 0 || !is_postgresql_identifier_continue(sql[index - 1]);
-}
-
-// PostgreSQL differs from MariaDB in the constructs that can hide a statement
-// separator: ordinary strings and quoted identifiers use doubled delimiters,
-// not backslash escapes, and '#' is an operator byte rather than a comment
-// opener. Escape strings keep the explicit E'...' backslash rule.
-[[nodiscard]] constexpr std::size_t skip_postgresql_sql_atom(std::string_view sql, std::size_t index) noexcept {
-    const auto size = sql.size();
-    if (index >= size) {
-        return size;
-    }
-
-    if (has_postgresql_escape_string_prefix(sql, index)) {
-        return skip_sql_quoted_run(sql, index + 1, '\'', true);
-    }
-    // In PostgreSQL an unquoted identifier may contain '$'. A would-be
-    // delimiter immediately after an identifier byte is part of that name,
-    // not the start of a dollar-quoted string.
-    if (sql[index] == '$' && (index == 0 || !is_postgresql_identifier_continue(sql[index - 1]))) {
-        const auto next_value = skip_postgresql_dollar_quoted_atom(sql, index);
-        if (next_value != index + 1) {
-            return next_value;
-        }
-    }
-
-    switch (sql[index]) {
-        case '\'':
-        case '"':
-            return skip_sql_quoted_run(sql, index, sql[index], false);
-        case '`':
-            // PostgreSQL does not use backtick identifiers, but stepping over a
-            // MariaDB-style quoted identifier keeps backend-specific migrations
-            // from being rejected just because an otherwise opaque identifier
-            // contains the wanted byte.
-            return skip_sql_quoted_run(sql, index, '`', false);
-        case '-':
-            if (index + 1 < size && sql[index + 1] == '-') {
-                return skip_sql_line_comment(sql, index + 2, true);
-            }
-            return index + 1;
-        case '/':
-            if (index + 1 < size && sql[index + 1] == '*') {
-                return skip_postgresql_block_comment(sql, index);
-            }
-            return index + 1;
-        default:
-            return index + 1;
-    }
-}
-
-struct db_sql_parameter_count final {
-    std::size_t count_{0};
-    bool valid_{true};
-};
-
-// Count MariaDB slots, or PostgreSQL's highest numbered parameter. Repeated
-// PostgreSQL references bind the same value; '?' remains a PostgreSQL operator.
-// This checks the binding contract, not SQL grammar or schema correctness.
-[[nodiscard]] constexpr db_sql_parameter_count count_db_sql_parameters(std::string_view sql, db_driver driver) noexcept {
-    db_sql_parameter_count result;
-    if (driver != db_driver::mariadb && driver != db_driver::postgresql) {
-        return {0, false};
-    }
-    for (std::size_t index = 0; index < sql.size();) {
-        if (sql[index] == '\0') {
-            return {0, false};
-        }
-        const auto next_value = driver == db_driver::mariadb ? skip_mariadb_sql_atom(sql, index, true) : skip_postgresql_sql_atom(sql, index);
-        if (next_value != index + 1) {
-            index = next_value;
-            continue;
-        }
-        if (driver == db_driver::mariadb) {
-            result.count_ += sql[index] == '?';
-            ++index;
-            continue;
-        }
-        if (sql[index] == '$' && index + 1 < sql.size() && sql[index + 1] >= '0' && sql[index + 1] <= '9') {
-            std::size_t number = 0;
-            ++index;
-            while (index < sql.size() && sql[index] >= '0' && sql[index] <= '9') {
-                const auto digit = static_cast<unsigned>(sql[index++] - '0');
-                if (number > ((std::numeric_limits<std::size_t>::max)() - digit) / 10) {
-                    return {0, false};
-                }
-                number = number * 10 + digit;
-            }
-            if (number == 0) {
-                return {0, false};
-            }
-            if (number > result.count_) {
-                result.count_ = number;
-            }
-            continue;
-        }
-        // Unquoted identifiers can contain '$'; account$1 is not a parameter.
-        if (is_postgresql_dollar_tag_start(sql[index]) || static_cast<unsigned char>(sql[index]) >= 0x80) {
-            do {
-                ++index;
-            } while (index < sql.size() && (is_postgresql_identifier_continue(sql[index]) || static_cast<unsigned char>(sql[index]) >= 0x80));
-        } else {
-            ++index;
-        }
-    }
-    return result;
-}
-
-template <fixed_string sql, db_driver driver, std::size_t parameter_count>
-void validate_db_sql_literal(db_driver actual_driver) {
-    static_assert(driver == db_driver::unspecified || driver == db_driver::mariadb || driver == db_driver::postgresql, "SQL literal requires a valid database driver");
-    static_assert(sql.view().find('\0') == std::string_view::npos, "SQL literal must not contain NUL bytes");
-    if constexpr (driver == db_driver::unspecified) {
-        constexpr auto mariadb_result = count_db_sql_parameters(sql.view(), db_driver::mariadb);
-        constexpr auto postgresql_result = count_db_sql_parameters(sql.view(), db_driver::postgresql);
-        constexpr bool has_mariadb = mariadb_result.count_ > 0;
-        constexpr bool has_postgresql = postgresql_result.count_ > 0 || !postgresql_result.valid_;
-        static_assert(!(has_mariadb && has_postgresql), "SQL literal with both '?' and '$n' requires an explicit database driver");
-        if constexpr (has_postgresql) {
-            static_assert(postgresql_result.valid_, "SQL literal contains an invalid parameter index");
-            static_assert(postgresql_result.count_ == parameter_count, "SQL placeholder count does not match the number of arguments");
-            if (actual_driver != db_driver::postgresql) {
-                throw std::invalid_argument("SQL literal dialect does not match the database driver");
-            }
-        } else if constexpr (has_mariadb) {
-            static_assert(mariadb_result.valid_, "SQL literal contains an invalid parameter index");
-            static_assert(mariadb_result.count_ == parameter_count, "SQL placeholder count does not match the number of arguments");
-            if (actual_driver != db_driver::mariadb) {
-                throw std::invalid_argument("SQL literal dialect does not match the database driver");
-            }
-        } else {
-            static_assert(parameter_count == 0, "SQL placeholder count does not match the number of arguments");
-            if (actual_driver != db_driver::mariadb && actual_driver != db_driver::postgresql) {
-                throw std::invalid_argument("SQL literal dialect does not match the database driver");
-            }
-        }
-    } else {
-        constexpr auto result_value = count_db_sql_parameters(sql.view(), driver);
-        static_assert(result_value.valid_, "SQL literal contains an invalid parameter index");
-        static_assert(result_value.count_ == parameter_count, "SQL placeholder count does not match the number of arguments");
-        if (actual_driver != driver) {
-            throw std::invalid_argument("SQL literal dialect does not match the database driver");
-        }
-    }
-}
-
 template <typename t_type>
 struct db_task_result_traits {
     static constexpr bool is_task = false;
@@ -444,6 +349,70 @@ struct db_task_result_traits<task<result_type>> {
 };
 
 }  // namespace detail
+
+class db_stream_result final {
+public:
+    db_stream_result(const db_stream_result&) = delete;
+    db_stream_result& operator=(const db_stream_result&) = delete;
+    // Operations borrow the address-stable state owned by this object, so a
+    // move transfers the state without invalidating a cold or running frame.
+    db_stream_result(db_stream_result&& other) noexcept;
+    db_stream_result& operator=(db_stream_result&&) = delete;
+    ~db_stream_result();
+
+    [[nodiscard]] bool active() const noexcept;
+    // Available when query_stream() completes, including empty row sets.
+    // Names remain valid through reads, EOF and close, until this state dies.
+    [[nodiscard]] std::span<const std::string> column_names() const& RUVIA_LIFETIMEBOUND;
+    std::span<const std::string> column_names() const&& = delete;
+    // Each read returns a lightweight view valid until the next read() or close().
+    [[nodiscard]] task<std::optional<db_row>> read(operation_options operation = {}) & RUVIA_LIFETIMEBOUND;
+    task<std::optional<db_row>> read(operation_options = {}) && = delete;
+    [[nodiscard]] task<void> close(operation_options operation = {}) & RUVIA_LIFETIMEBOUND;
+    task<void> close(operation_options = {}) && = delete;
+
+private:
+    friend class db_executor;
+    template <typename driver_type>
+    friend class detail::db_pool;
+
+    // The driver's result handle lives in the pool slot, so the pool alone
+    // frees it, including when the stream's deadline expires between reads.
+    struct lease_type final {
+        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options) noexcept;
+        void abort() noexcept;
+
+        detail::db_pool_ref_type client_;
+        std::size_t slot_;
+        operation_options options_;
+    };
+
+    using operation_state_type = detail::db_operation_state<lease_type>;
+    using operation_guard_type = detail::db_operation_guard<lease_type>;
+
+    struct state_type final {
+        state_type(lease_type lease, std::vector<std::string> column_names);
+        std::vector<std::string> column_names_;
+        detail::db_rows_storage row_storage_;
+        operation_state_type operation_;
+    };
+    using state_owner_type = std::unique_ptr<state_type>;
+
+    db_stream_result() noexcept = default;
+    db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options);
+    void reset() noexcept;
+    void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
+    void expire_capability() noexcept;
+    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
+    static task<void> close_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
+
+    // Declared before state_: the lease token links through it until state_ dies.
+    std::unique_ptr<const linked_operation_options> request_link_;
+    stop_token request_stop_{};
+    state_owner_type state_;
+    request_io_metrics* io_metrics_{nullptr};
+    ::ruvia::capability_registration<&db_stream_result::expire_capability> registration_;
+};
 
 // Pooled executors and option views are copyable command capabilities. A
 // transaction itself owns the lease and only admits mutable lvalue calls.
@@ -1445,6 +1414,8 @@ private:
     friend class db_query_builder;
     template <typename>
     friend class db_write_query_builder;
+    friend class detail::db_query_builder_core;
+    friend class detail::db_write_builder_core;
 
     [[nodiscard]] task<db_exec_result> execute_prepared(std::string sql) const;
     void require_streamable() const;

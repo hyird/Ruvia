@@ -95,17 +95,6 @@ private:
     http_field_section_budget budget_{http_trailer_section_budget()};
 };
 
-enum class http_request_target_form : std::uint8_t {
-    origin,
-    absolute,
-    authority,
-    asterisk,
-    // HTTP/2 and HTTP/3 carry target components as pseudo-fields rather
-    // than one HTTP/1 request-target token.
-    http2,
-    http3,
-};
-
 // Borrowed decomposition of one RFC 9112 §3.2 request-target token (origin,
 // absolute, authority or asterisk form). Views point into the parsed target.
 struct http_request_target_view final {

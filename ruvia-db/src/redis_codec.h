@@ -22,6 +22,8 @@
 
 #include "ruvia/decimal_text.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_subscription.h"
+#include "ruvia/redis_value.h"
 
 namespace ruvia::detail {
 

@@ -5,6 +5,7 @@ set(ruvia_http_sources
     src/http1_message_body.cpp
     src/http1_server_request.cpp
     src/http1_server_response.cpp
+    src/http_alt_svc.cpp
     src/http_authority.cpp
     src/http_brotli_codec.cpp
     src/http_binary_request_head.cpp
@@ -115,6 +116,7 @@ set(ruvia_http_headers
     include/ruvia/http1_server_request.h
     include/ruvia/http1_server_response.h
     include/ruvia/http2_frame.h
+    include/ruvia/http_alt_svc.h
     include/ruvia/http_authority.h
     include/ruvia/http_codec_memory.h
     include/ruvia/http_cache.h
@@ -134,7 +136,9 @@ set(ruvia_http_headers
     include/ruvia/http_cors.h
     include/ruvia/http_date.h
     include/ruvia/http_field_section_budget.h
+    include/ruvia/http_field_syntax.h
     include/ruvia/http_header.h
+    include/ruvia/http_header_views.h
     include/ruvia/http_io_buffer.h
     include/ruvia/http_message.h
     include/ruvia/http_multipart.h

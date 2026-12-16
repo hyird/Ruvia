@@ -17,6 +17,7 @@
 #include "http_binary_fields.h"
 #include "http_binary_message.h"
 #include "http_response_framing.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"

@@ -14,7 +14,7 @@
 
 #include "ruvia/byte_view.h"
 #include "ruvia/checked_integer.h"
-#include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 
 namespace ruvia {
 

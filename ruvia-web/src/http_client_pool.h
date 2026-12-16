@@ -40,6 +40,7 @@
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_tunnel.h"

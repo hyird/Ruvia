@@ -22,7 +22,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/json_codec.h"
-#include "ruvia/redis_orm.h"
+#include "ruvia/redis_entity.h"
 
 namespace ruvia::detail {
 
@@ -992,32 +992,14 @@ namespace ruvia {
 redis_error::redis_error(backend_error_code code, std::string_view message) :
     std::system_error(make_error_code(code), std::string(message)) {}
 
-redis_value::array_node::array_node(std::size_t capacity) {
+redis_value::vector_node_storage::vector_node_storage(std::size_t capacity) {
     items_.reserve(capacity);
 }
-redis_value::array_node::array_node(const array_node&) = default;
-redis_value::array_node::array_node(array_node&&) noexcept = default;
-redis_value::array_node& redis_value::array_node::operator=(const array_node&) = default;
-redis_value::array_node& redis_value::array_node::operator=(array_node&&) noexcept = default;
-redis_value::array_node::~array_node() = default;
-
-redis_value::set_node::set_node(std::size_t capacity) {
-    items_.reserve(capacity);
-}
-redis_value::set_node::set_node(const set_node&) = default;
-redis_value::set_node::set_node(set_node&&) noexcept = default;
-redis_value::set_node& redis_value::set_node::operator=(const set_node&) = default;
-redis_value::set_node& redis_value::set_node::operator=(set_node&&) noexcept = default;
-redis_value::set_node::~set_node() = default;
-
-redis_value::pushed_node::pushed_node(std::size_t capacity) {
-    items_.reserve(capacity);
-}
-redis_value::pushed_node::pushed_node(const pushed_node&) = default;
-redis_value::pushed_node::pushed_node(pushed_node&&) noexcept = default;
-redis_value::pushed_node& redis_value::pushed_node::operator=(const pushed_node&) = default;
-redis_value::pushed_node& redis_value::pushed_node::operator=(pushed_node&&) noexcept = default;
-redis_value::pushed_node::~pushed_node() = default;
+redis_value::vector_node_storage::vector_node_storage(const vector_node_storage&) = default;
+redis_value::vector_node_storage::vector_node_storage(vector_node_storage&&) noexcept = default;
+redis_value::vector_node_storage& redis_value::vector_node_storage::operator=(const vector_node_storage&) = default;
+redis_value::vector_node_storage& redis_value::vector_node_storage::operator=(vector_node_storage&&) noexcept = default;
+redis_value::vector_node_storage::~vector_node_storage() = default;
 
 redis_value::map_node::map_node(std::size_t capacity) {
     entries_.reserve(capacity);
