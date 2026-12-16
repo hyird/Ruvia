@@ -367,11 +367,11 @@ jobs:
             -DRUVIA_BUILD_CORE=OFF -DRUVIA_BUILD_WEB=OFF -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=ON
           verify_trimmed web-no-h2h3 ruvia_web_unit_tests 'Ruvia.http1_client_streaming_continue_preserves_final_trailers_and_reuses_connection:Ruvia.http_client_first_decode_failure_retains_connection_info:Ruvia.dns_disabled_cache_leaves_shared_entries_intact' \
             -DRUVIA_ENABLE_HTTP2=OFF -DRUVIA_ENABLE_HTTP3=OFF -DRUVIA_BUILD_EXAMPLES=ON
-          verify_trimmed only-mariadb ruvia_db_unit_tests 'Ruvia.db_mariadb_live_explicit_pipeline_reuses_only_prepared_no_parameter_statements:Ruvia.db_query_result_cache_mariadb_single_write_respects_server_commit:Ruvia.db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write' \
+          verify_trimmed only-mariadb ruvia_db_sql_tests 'Ruvia.db_mariadb_live_explicit_pipeline_reuses_only_prepared_no_parameter_statements:Ruvia.db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write' \
             -DRUVIA_ENABLE_MARIADB=ON -DRUVIA_BUILD_EXAMPLES=ON
-          verify_trimmed only-postgresql ruvia_db_unit_tests 'Ruvia.db_query_result_cache_postgresql_*' \
+          verify_trimmed only-postgresql ruvia_db_sql_tests 'Ruvia.db_query_result_cache_postgresql_*' \
             -DRUVIA_ENABLE_POSTGRESQL=ON -DRUVIA_BUILD_EXAMPLES=ON
-          verify_trimmed only-redis ruvia_db_unit_tests 'Ruvia.redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied' \
+          verify_trimmed only-redis ruvia_redis_tests 'Ruvia.redis_watched_empty_transaction_retires_connection_when_unwatch_is_denied' \
             -DRUVIA_ENABLE_REDIS=ON -DRUVIA_BUILD_EXAMPLES=ON
           rm -rf build/ci-trim
 
