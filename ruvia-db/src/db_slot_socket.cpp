@@ -143,7 +143,7 @@ bool db_slot_socket::same_underlying_socket(native_socket_type driver_socket) no
     }
     return compare_handles(
                reinterpret_cast<HANDLE>(static_cast<SOCKET>(driver_socket)),
-               reinterpret_cast<HANDLE>(socket_.native_handle())) != FALSE;
+               reinterpret_cast<HANDLE>(static_cast<SOCKET>(socket_.native_handle()))) != FALSE;
 #else
     if (!descriptor_.is_open()) {
         return false;
