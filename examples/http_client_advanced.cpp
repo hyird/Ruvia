@@ -179,8 +179,8 @@ int main(int argc, char** argv) {
         auto body = std::move(done).take_value();
         loops.request_stop();
         loops.join();
-        const auto bytes_value = body.bytes();
-        std::cout.write(reinterpret_cast<const char*>(bytes_value.data()), static_cast<std::streamsize>(bytes_value.size()));
+        const auto text = body.text();
+        std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

@@ -6,12 +6,11 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <optional>
-#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -20,37 +19,15 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
+#include "ruvia/http_tunnel.h"
+#include "ruvia/router.h"
 #include "ruvia/streaming.h"
+#include "ruvia/websocket.h"
 namespace http2_request_limit_test {
 using namespace std::chrono_literals;
-
-std::binary_semaphore& started() {
-    static std::binary_semaphore value{0};
-    return value;
-}
-
-class limit_routes final {
-public:
-    RUVIA_ROUTES_BEGIN(limit_routes)
-    RUVIA_CONNECT("target.test:443", tunnel);
-    RUVIA_GET_WS("/socket", socket);
-    RUVIA_ROUTES_END
-
-    // Both long-lived handlers run until the client closes the connection.
-    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
-        while (co_await tunnel_value.read()) {
-        }
-    }
-    ruvia::task<void> socket(ruvia::upgraded_context&, ruvia::websocket& socket_value) {
-        while (co_await socket_value.read()) {
-        }
-    }
-};
 
 using ruvia::test::append_frame;
 using ruvia::test::read_frame;
@@ -136,21 +113,20 @@ stream_outcome open_upgrade(const asio::ip::tcp::endpoint& endpoint, upgrade_kin
 TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_served) {
     using namespace http2_request_limit_test;
     using namespace std::chrono_literals;
-    auto& app = ruvia::app();
-    app.add_start_hook([] {
-        started().release();
-    });
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-    ruvia::test::app_run thread(app);
-    if (!started().try_acquire_for(3s)) {
-        app.request_stop();
-        thread.join();
-        throw std::runtime_error("HTTP/2 request limit app did not start");
-    }
+    ruvia::test::standalone_server_runner server(
+        [](ruvia::router& routes) {
+        // Both long-lived handlers run until the client closes the connection.
+        routes.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) -> ruvia::task<void> {
+            while (co_await tunnel_value.read()) {
+            }
+        });
+        routes.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& socket_value) -> ruvia::task<void> {
+            while (co_await socket_value.read()) {
+            }
+        });
+    },
+        {.server_ = {.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1}});
+    const auto endpoint = server.endpoint();
     std::optional<stream_outcome> tunnel;
     std::optional<stream_outcome> websocket;
     std::exception_ptr client_failure;
@@ -160,8 +136,7 @@ TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_se
     } catch (...) {
         client_failure = std::current_exception();
     }
-    app.request_stop();
-    thread.join();
+    server.shutdown();
     if (client_failure) {
         std::rethrow_exception(client_failure);
     }

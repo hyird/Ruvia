@@ -128,6 +128,11 @@ TEST(Ruvia, app_server_rejects_non_positive_header_completion_timeout) {
     }));
 }
 
+TEST(Ruvia, app_server_rejects_non_positive_write_completion_timeout) {
+    using namespace std::chrono_literals;
+    EXPECT_THROW(ruvia::app().set_server_config({.write_completion_timeout_ = 0ms}), std::invalid_argument);
+}
+
 namespace config_validation_retained_tests {
 
 class testing_memory_controller final {

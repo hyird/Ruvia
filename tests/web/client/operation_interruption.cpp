@@ -12,14 +12,14 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
+#include "ruvia/router.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
-#include "web/client/client_operations_fixture.h"
+#include "web/client/client_operations_common.h"
 #include "worker_task_fixture.h"
 
 namespace client_operation_interruption_test {
@@ -51,7 +51,9 @@ void exercise(const std::string& url, ruvia::http_client_versions versions) {
 }  // namespace client_operation_interruption_test
 
 TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1_and_http2) {
-    ruvia::test::http_server_fixture server;
+    ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
+        ruvia::test::client_operations::register_routes(routes);
+    });
     const std::string url("http://127.0.0.1:" + std::string(std::to_string(server.endpoint().port())));
     std::vector<ruvia::http_client_versions> protocols({ruvia::http_client_versions{.http2_ = false}});
 #ifdef RUVIA_ENABLE_HTTP2
@@ -62,4 +64,5 @@ TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1
         client_operation_interruption_test::exercise(url, versions);
         server.finish();
     }
+    server.shutdown();
 }

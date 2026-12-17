@@ -24,7 +24,6 @@
 #include <openssl/ssl.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
@@ -42,8 +41,8 @@
 // it and the interim head are out, the handler is timed as a handler again
 // (idle_timeout), not as a write. A response-stream handler likewise: only
 // its writes are timed as writes, and the wait between them is governed by
-// idle_timeout. This executable owns its application, so its short write
-// timeout cannot leak into other suites. A reader that keeps draining one
+// idle_timeout. Each test runs on an isolated standalone server, so its short
+// write timeout cannot leak into other suites. A reader that keeps draining one
 // buffered response slowly is still bounded by write_completion_timeout.
 
 namespace interim_phase_timeout_test {
@@ -246,8 +245,6 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
 // one buffered response write open: write_completion_timeout runs from the
 // start of the write and progress does not renew it.
 TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout) {
-    EXPECT_THROW(ruvia::app().set_server_config({.write_completion_timeout_ = 0ms}), std::invalid_argument);
-
     const ruvia::test::tls_identity identity("localhost");
     const auto private_key = identity.private_key_file();
     asio::io_context io;

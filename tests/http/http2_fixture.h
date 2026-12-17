@@ -9,6 +9,7 @@
 #include <string_view>
 #include <utility>
 
+#include <gtest/gtest.h>
 #include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
@@ -16,6 +17,7 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_hpack.h"
+#include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 
@@ -211,6 +213,54 @@ inline void append_header_section(std::string& wire, http_stream_id stream_id, s
         }
     }
     return http_submit_status::accepted;
+}
+
+inline void append_response(std::string& wire, std::uint32_t stream_id, std::string_view status, std::string_view body = {}, std::string_view trailer_name = {}, std::string_view trailer_value = {}) {
+    std::string block;
+    hpack_encoder::encode_header(block, ":status", status);
+    const auto head_flags = static_cast<std::uint8_t>(0x4 | (body.empty() && trailer_name.empty() ? 0x1 : 0));
+    append_frame(wire, http2_frame_type::headers, head_flags, stream_id, block);
+    if (!body.empty()) {
+        append_frame(wire, http2_frame_type::data, static_cast<std::uint8_t>(trailer_name.empty() ? 0x1 : 0), stream_id, body);
+    }
+    if (!trailer_name.empty()) {
+        block.clear();
+        hpack_encoder::encode_header(block, trailer_name, trailer_value);
+        append_frame(wire, http2_frame_type::headers, 0x5, stream_id, block);
+    }
+}
+
+[[nodiscard]] inline http2_connection prepared_client(std::string_view method = "GET") {
+    auto client = client_without_preface();
+    const auto submitted = client.submit_request_head(http_request_head_view{.method_ = method, .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
+    if (!submitted) {
+        throw std::logic_error("test request was not submitted");
+    }
+    (void)drain_output(client);
+    return client;
+}
+
+inline void take_upload_data(http2_connection& server, http_stream_id id, std::string_view bytes, http_stream_end fin, std::optional<http_received_data_credit>& credit) {
+    while (!bytes.empty()) {
+        auto event = server.next_event();
+        ASSERT_TRUE(event && event->data());
+        auto* chunk = event->data();
+        EXPECT_EQ(chunk->stream_id(), id);
+        ASSERT_FALSE(chunk->text().empty());
+        ASSERT_TRUE(bytes.starts_with(chunk->text()));
+        bytes.remove_prefix(chunk->text().size());
+        auto chunk_credit = std::move(*chunk).take_credit();
+        if (credit) {
+            credit->merge(std::move(chunk_credit));
+        } else {
+            credit.emplace(std::move(chunk_credit));
+        }
+    }
+    if (fin == http_stream_end::end_stream) {
+        const auto end = server.next_event();
+        ASSERT_TRUE(end && end->message_end());
+        EXPECT_EQ(end->message_end()->stream_id(), id);
+    }
 }
 
 }  // namespace ruvia::test::http2

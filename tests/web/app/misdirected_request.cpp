@@ -5,11 +5,9 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
-#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,9 +20,8 @@
 #include <openssl/ssl.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
+#include "ruvia/router.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
@@ -32,23 +29,12 @@
 // an "https" resource unless the connection is secured by a certificate valid
 // for the target's origin, and unless the peer is a trusted gateway. The
 // listener's certificate names localhost, *.wild.test and 127.0.0.1 in its
-// subjectAltName (and only localhost in its subject CN). This executable owns
-// its application because the second run trusts the loopback peer.
+// subjectAltName (and only localhost in its subject CN). Each pass runs on an
+// isolated standalone server so trusted-proxy settings never leak.
 
 namespace misdirected_request_test {
 
 using namespace std::chrono_literals;
-
-class origin_controller final {
-public:
-    RUVIA_ROUTES_BEGIN(origin_controller)
-    RUVIA_GET("/origin", origin);
-    RUVIA_ROUTES_END
-
-    ruvia::task<ruvia::http_response> origin(ruvia::context& context) {
-        co_return context.text(std::string_view("served"));
-    }
-};
 
 using ruvia::test::read_to_end;
 
@@ -170,26 +156,28 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
     const auto http_endpoint = http_reservation.endpoint();
     const auto https_endpoint = https_reservation.endpoint();
 
-    auto& app = ruvia::app();
-    static std::binary_semaphore started{0};
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms}).set_listeners({{
-                                                                                                                  .address_ = "127.0.0.1",
-                                                                                                                  .http_ = http_endpoint.port(),
-                                                                                                                  .https_ = https_endpoint.port(),
-                                                                                                                  .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-                                                                                                              }})
-        .add_start_hook([] {
-        started.release();
-    });
     const auto ip_host = std::move(std::string("127.0.0.1:").append(std::to_string(https_endpoint.port())));
     for (const bool trusted : {false, true}) {
+        ruvia::test::standalone_server_options options{
+            .server_ = {.connection_scan_interval_ = 5ms},
+            .listener_ = ruvia::listen_config{
+                .address_ = "127.0.0.1",
+                .http_ = http_endpoint.port(),
+                .https_ = https_endpoint.port(),
+                .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
+            },
+        };
         if (trusted) {
-            app.set_trusted_proxies({.cidrs_ = {"127.0.0.1/32"}});
+            options.trusted_proxies_ = ruvia::trusted_proxy_config{.cidrs_ = {"127.0.0.1/32"}};
         }
-        ruvia::test::app_run runner(app);
-        const bool ready = started.try_acquire_for(10s);
-        EXPECT_TRUE(ready);
-        if (ready && !trusted) {
+        ruvia::test::standalone_server_runner server(
+            [](ruvia::router& routes) {
+            routes.get("/origin", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
+                co_return context.text(std::string_view("served"));
+            });
+        },
+            std::move(options));
+        if (!trusted) {
             // Names the certificate covers: case-insensitively, as an absolute
             // domain name, through a whole-label wildcard, or as an IP SAN.
             EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "localhost")), "HTTP/1.1 200 OK");
@@ -236,8 +224,7 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
                 EXPECT_EQ(h2c[1], 200U);
             }
 #endif
-        }
-        if (ready && trusted) {
+        } else {
             // A trusted gateway vouches for the target itself.
             EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "attacker.example")), "HTTP/1.1 200 OK");
             EXPECT_EQ(http_exchange(io, http_endpoint, get("https://a.example/origin", "x")), "HTTP/1.1 200 OK");
@@ -249,10 +236,8 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
             }
 #endif
         }
-        app.request_stop();
-        runner.join();
+        server.shutdown();
     }
-    app.set_trusted_proxies({});
 }
 
 }  // namespace misdirected_request_test

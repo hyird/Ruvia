@@ -2,6 +2,9 @@ add_library(ruvia_test_main OBJECT test_main.cpp)
 target_compile_features(ruvia_test_main PRIVATE cxx_std_20)
 target_link_libraries(ruvia_test_main PRIVATE GTest::gtest)
 ruvia_configure_development_target(ruvia_test_main)
+if(MSVC)
+    target_compile_options(ruvia_test_main PRIVATE /utf-8 /Zc:preprocessor /permissive-)
+endif()
 
 if(RUVIA_BUILD_HTTP)
     add_library(ruvia_test_support_http STATIC
@@ -38,7 +41,7 @@ if(RUVIA_BUILD_WEB)
     target_include_directories(ruvia_test_support_web PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(ruvia_test_support_web PRIVATE
         ${RUVIA_OPENSSL_DEFINITIONS}
-        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(ruvia_test_support_web)
 
     add_library(ruvia_test_pch_web STATIC support/test_pch_anchor.cpp)
@@ -51,7 +54,7 @@ if(RUVIA_BUILD_WEB)
     target_include_directories(ruvia_test_pch_web PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(ruvia_test_pch_web PRIVATE
         ${RUVIA_OPENSSL_DEFINITIONS}
-        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(ruvia_test_pch_web)
     target_precompile_headers(ruvia_test_pch_web PRIVATE support/test_pch.h)
 endif()
@@ -85,7 +88,7 @@ if(RUVIA_BUILD_DB)
     target_include_directories(ruvia_test_support_db PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(ruvia_test_support_db PRIVATE
         ${RUVIA_OPENSSL_DEFINITIONS}
-        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(ruvia_test_support_db)
 
     add_library(ruvia_test_pch_db STATIC support/test_pch_anchor.cpp)
@@ -99,7 +102,7 @@ if(RUVIA_BUILD_DB)
     target_include_directories(ruvia_test_pch_db PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(ruvia_test_pch_db PRIVATE
         ${RUVIA_OPENSSL_DEFINITIONS}
-        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(ruvia_test_pch_db)
     target_precompile_headers(ruvia_test_pch_db PRIVATE support/test_pch.h)
 endif()
@@ -114,7 +117,7 @@ function(ruvia_add_test name lib)
     target_include_directories(${name} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(${name} PRIVATE
-        RUVIA_TEST_TEMP_ROOT="${PROJECT_SOURCE_DIR}/build/test-tmp")
+        RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
     ruvia_configure_development_target(${name})
     add_test(NAME ${name} COMMAND ${name})
     if(DEFINED test_TIMEOUT)
@@ -174,6 +177,7 @@ if(RUVIA_BUILD_CORE)
         core/blocking_pool.cpp
         core/channel.cpp
         core/runtime_worker.cpp
+        core/runtime_worker_lifecycle.cpp
         core/scoped_operation.cpp
         core/stop_token.cpp
         core/task_group.cpp
@@ -202,6 +206,7 @@ if(RUVIA_BUILD_HTTP)
     set(_ruvia_http_unit_sources
         http/byte_range.cpp
         http/cache.cpp
+        http/capsule_and_sse.cpp
         http/chunked_body.cpp
         http/client_ip.cpp
         http/client_request.cpp
@@ -226,13 +231,16 @@ if(RUVIA_BUILD_HTTP)
         http/response_head.cpp
         http/transfer_coding.cpp
         http/websocket_handshake.cpp
+        http/websocket_protocol.cpp
     )
     if(RUVIA_ENABLE_HTTP2)
         list(APPEND _ruvia_http_unit_sources
             http/http2_connect_drain.cpp
             http/http2_connection.cpp
+            http/http2_connection_lifecycle.cpp
             http/http2_flow_control.cpp
             http/http2_push.cpp
+            http/http2_window_and_data.cpp
         )
     endif()
     if(RUVIA_ENABLE_HTTP3)
@@ -291,12 +299,9 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_app_accept_ownership 60 web/app/accept_ownership.cpp)
     if(RUVIA_ENABLE_HTTP2)
         ruvia_add_web_test(ruvia_app_http2_goaway 30 web/http2/goaway.cpp)
-        ruvia_add_web_test(ruvia_app_http2_request_limit 30 web/http2/request_limit.cpp)
         ruvia_add_web_test(ruvia_app_http2_frame_observation 60 web/app/http2_frame_observation.cpp)
     endif()
     ruvia_add_web_test(ruvia_app_tls_paths 30 web/app/tls_paths.cpp)
-    # Trusts the loopback peer in its second run.
-    ruvia_add_web_test(ruvia_app_misdirected_request 30 web/app/misdirected_request.cpp)
     # Owns an application with ClientHello and HTTP/2 input observers.
     ruvia_add_web_test(ruvia_app_server_observation 60 web/app/server_observation.cpp)
     # Owns an application whose HTTPS identities it selects and replaces at
@@ -310,16 +315,11 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_app_listener_sockets 120 web/app/listener_sockets.cpp)
     # Owns an application whose request-stream listeners hand every request to
     # request_stream_ beside an ordinary routes listener with middleware.
-    ruvia_add_web_test(ruvia_app_request_stream 120 web/app/request_stream.cpp)
+    ruvia_add_web_test(ruvia_app_request_stream 120
+        web/app/request_stream.cpp
+        web/app/request_stream_pipe.cpp)
     ruvia_add_web_test(ruvia_http_server 60 web/app/http_server.cpp)
-    if(RUVIA_ENABLE_REDIS)
-        ruvia_add_db_test(ruvia_router 60 web/app/router.cpp)
-    else()
-        ruvia_add_web_test(ruvia_router 60 web/app/router.cpp)
-    endif()
-    ruvia_add_web_test(ruvia_http_server_group 180 web/app/http_server_group.cpp)
     ruvia_add_web_test(ruvia_connection_lifecycle 180 web/app/connection_lifecycle.cpp)
-    ruvia_add_web_test(ruvia_websocket_standalone_server 180 web/app/websocket_server.cpp)
     ruvia_add_web_test(ruvia_app_listener_transactions 120 web/app/listener_transactions.cpp)
     ruvia_add_web_test(ruvia_route_dispatch_isolation 60 web/app/route_dispatch_isolation.cpp)
     # Invalid controllers still self-register for application, which would
@@ -337,21 +337,31 @@ if(RUVIA_BUILD_WEB)
     endif()
     ruvia_add_web_test(ruvia_tcp_client_tests 60
         ${_ruvia_tcp_client_test_sources})
-    # Isolated standalone http_server + router suites grouped to limit link-heavy executables.
-    ruvia_add_web_test(ruvia_http1_policy_tests 180
-        web/http/server_admission.cpp
-        web/http1/response_overrides.cpp
-        web/http1/response_compression.cpp)
-    ruvia_add_web_test(ruvia_http1_transport_tests 180
-        web/http1/inbound_memory.cpp
-        web/http1/known_length_budget.cpp
-        web/http1/streaming_bounds.cpp
-        web/http1/interim_phase_timeout.cpp
-        web/http1/peer_reset.cpp
-        web/http1/connection_close.cpp)
-    ruvia_add_web_test(ruvia_document_root_tests 90
+    # Zero-app() standalone http_server + router suites consolidated into one
+    # binary to minimize full-stack test link cost without relaxing isolation.
+    set(_ruvia_standalone_server_sources
+        web/app/http_server_group.cpp
+        web/app/misdirected_request.cpp
+        web/app/router.cpp
+        web/app/websocket_server.cpp
+        web/client/operation_interruption.cpp
         web/http/document_root.cpp
-        web/http/file_response_failure.cpp)
+        web/http/file_response_failure.cpp
+        web/http/server_admission.cpp
+        web/http1/connection_close.cpp
+        web/http1/inbound_memory.cpp
+        web/http1/interim_phase_timeout.cpp
+        web/http1/known_length_budget.cpp
+        web/http1/peer_reset.cpp
+        web/http1/response_compression.cpp
+        web/http1/response_overrides.cpp
+        web/http1/streaming_bounds.cpp)
+    if(RUVIA_ENABLE_HTTP2)
+        list(APPEND _ruvia_standalone_server_sources
+            web/http2/request_limit.cpp)
+    endif()
+    ruvia_add_web_test(ruvia_standalone_server_tests 300
+        ${_ruvia_standalone_server_sources})
     # Owns a TLS application whose cleartext listener only redirects to HTTPS
     # and routes pre-dispatch 406 rejections through application::on_error.
     ruvia_add_web_test(ruvia_auto_https_redirect_tests 30
@@ -368,9 +378,6 @@ if(RUVIA_BUILD_WEB)
     # Owns named fixed origins and redirect policies on the process application.
     ruvia_add_web_test(ruvia_http_client_api_tests 60
         web/client/client_ref_and_response.cpp)
-    # Owns the process application whose routes stall each client operation.
-    ruvia_add_web_test(ruvia_http_client_operation_tests 60
-        web/client/operation_interruption.cpp)
     if(RUVIA_ENABLE_HTTP3)
         # Exercises QUIC TLS together with real application listeners.
         ruvia_add_web_test(ruvia_http3_quic_tests 60 web/http/http3_quic.cpp)
@@ -393,6 +400,7 @@ if(RUVIA_BUILD_WEB)
         web/client/origin_routing.cpp
         web/client/request_controls.cpp
         web/client/response_body.cpp
+        web/client/response_body_lifecycle.cpp
         web/client/websocket.cpp
         web/http/context_request_lookups.cpp
         web/http/crypto.cpp
@@ -437,29 +445,35 @@ if(RUVIA_BUILD_DB)
             web/db/cache_invalidation_live.cpp
             web/db/entity.cpp
             web/db/pool.cpp
+            web/db/pool_migrator_and_tls.cpp
             web/db/query_live.cpp
             web/db/repository.cpp
+            web/db/repository_builders.cpp
             web/db/schema.cpp
         )
         if(RUVIA_ENABLE_MARIADB)
             list(APPEND _ruvia_db_sql_sources
                 web/db/mariadb_pipeline.cpp
                 web/db/mariadb_statements.cpp
+                web/db/mariadb_statements_live.cpp
             )
         endif()
         if(RUVIA_ENABLE_POSTGRESQL)
             list(APPEND _ruvia_db_sql_sources
                 web/db/pipeline.cpp
+                web/db/pipeline_live_types.cpp
             )
         endif()
         ruvia_add_db_test(ruvia_db_sql_tests 300 ${_ruvia_db_sql_sources})
     endif()
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_redis_tests 240
+            web/db/redis_client_runtime.cpp
             web/db/redis_commands_live.cpp
             web/db/redis_pool_and_lifecycle.cpp
             web/db/redis_protocol_and_batches.cpp
             web/db/redis_repository.cpp
+            web/db/redis_router.cpp
             web/db/redis_subscription.cpp
         )
     endif()

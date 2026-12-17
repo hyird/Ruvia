@@ -1282,7 +1282,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                      ruvia::http_client_versions{.http1_ = false},
 #endif
                  }) {
-                ruvia::http_client websocket_client(attachment.loop(), {.base_url_ = server.targets().source_, .request_timeout_ = std::chrono::seconds(1), .versions_ = protocol});
+                ruvia::http_client websocket_client(attachment.loop(), {.base_url_ = server.targets().source_, .request_timeout_ = std::chrono::milliseconds(60), .versions_ = protocol});
                 std::exception_ptr websocket_failure;
                 try {
                     auto connecting = [&] {
@@ -1297,7 +1297,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_and_registered_redirects) {
                     EXPECT_EQ(session.subprotocol(), "echo.v1");
                     // Accepted WebSockets are not ordinary finite HTTP responses.
                     // The HTTP exchange deadline must not become their lifetime.
-                    EXPECT_TRUE(co_await ruvia::sleep_for(session.worker(), std::chrono::milliseconds(1250)) == ruvia::sleep_status::elapsed);
+                    EXPECT_TRUE(co_await ruvia::sleep_for(session.worker(), std::chrono::milliseconds(150)) == ruvia::sleep_status::elapsed);
                     EXPECT_TRUE(session.connected());
                     const std::string payload(32768, 'w');
                     for (const bool compress : {false, true}) {
