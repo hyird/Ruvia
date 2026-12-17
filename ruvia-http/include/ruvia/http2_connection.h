@@ -52,12 +52,13 @@ enum class http2_stream_receive_status : std::uint8_t {
     closed,
 };
 
-// received_settings 事件：已应用的非 ACK SETTINGS 中 nghttp2 解码后的条目。
-// nghttp2 将重复出现的已知 ID 合并为一项（取最后的值，位置为首次出现处），
-// 未知 ID 按线上顺序保留；若同一帧先降低后升高 HEADER_TABLE_SIZE，末尾另附一项
-// 携带其中的最小值（RFC 7541 §4.2 要求编码器先确认该最小值）。超过
-// max_frame_entries 项的 SETTINGS 帧本身即以 GOAWAY(ENHANCE_YOUR_CALM) 结束连接，
-// 因此事件以定长数组内联保存，不分配内存，也不借用 feed() 输入。
+// Decoded entries of an applied non-ACK SETTINGS frame. nghttp2 coalesces
+// repeated known IDs to their last value (at first occurrence) and preserves
+// unknown IDs in wire order; if HEADER_TABLE_SIZE decreases then rises within
+// one frame, a trailing entry records the minimum (RFC 7541 §4.2). Frames
+// exceeding max_frame_entries terminate the connection with
+// GOAWAY(ENHANCE_YOUR_CALM), so entries fit in a fixed inline array without
+// borrowing feed() input; http2_event boxes this type to keep events compact.
 class http2_received_settings final {
 public:
     static constexpr std::size_t max_frame_entries = http2_max_frame_settings_entries;
@@ -67,7 +68,7 @@ public:
     [[nodiscard]] std::size_t size() const noexcept {
         return size_;
     }
-    // 越界抛 std::out_of_range。
+    // Throws std::out_of_range if index >= size().
     [[nodiscard]] http2_setting_entry at(std::size_t index) const;
 
 private:
@@ -76,7 +77,7 @@ private:
     std::size_t size_{0};
 };
 
-// received_window_update 事件：连接实际应用的 WINDOW_UPDATE（stream 0 或存活流）。
+// Applied WINDOW_UPDATE frame metadata (stream 0 or an active stream).
 struct http2_received_window_update final {
     http_stream_id stream_id_{0};
     std::uint32_t increment_{0};
@@ -231,7 +232,8 @@ public:
     //   ahead of every event that frame produces (such as its request head).
     //   A PRIORITY frame yields none.
     [[nodiscard]] const http2_received_settings* received_settings() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http2_received_settings>(&value_);
+        const auto* boxed = std::get_if<std::unique_ptr<http2_received_settings>>(&value_);
+        return boxed != nullptr ? boxed->get() : nullptr;
     }
     const http2_received_settings* received_settings() const&& = delete;
     [[nodiscard]] const http2_received_window_update* received_window_update() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -244,16 +246,18 @@ public:
     const http2_received_priority* received_priority() const&& = delete;
 
     [[nodiscard]] http2_push_promise_event* push_promise() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http2_push_promise_event>(&value_);
+        auto* boxed = std::get_if<std::unique_ptr<http2_push_promise_event>>(&value_);
+        return boxed != nullptr ? boxed->get() : nullptr;
     }
     [[nodiscard]] const http2_push_promise_event* push_promise() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http2_push_promise_event>(&value_);
+        const auto* boxed = std::get_if<std::unique_ptr<http2_push_promise_event>>(&value_);
+        return boxed != nullptr ? boxed->get() : nullptr;
     }
     const http2_push_promise_event* push_promise() const&& = delete;
 
 private:
     friend class detail::http2_engine;
-    using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, http2_push_promise_event, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, http2_received_settings, http2_received_window_update, http2_received_priority>;
+    using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, std::unique_ptr<http2_push_promise_event>, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, std::unique_ptr<http2_received_settings>, http2_received_window_update, http2_received_priority>;
     template <typename event_type>
         requires(!std::same_as<std::remove_cvref_t<event_type>, http2_event>)
     explicit http2_event(event_type&& event) noexcept(std::is_nothrow_constructible_v<value_type, event_type&&>) :
@@ -417,8 +421,6 @@ public:
     [[nodiscard]] std::optional<http2_event> next_event() &;
     std::optional<http2_event> next_event() && = delete;
     // Appends whole frame boundaries (the first frame may exceed max_bytes).
-    // A complete unconsumed batch swaps storage when output is empty;
-    // all other cases copy the selected bytes.
     // On copy failure the output cursor and observer are untouched. The cursor
     // always rests on a frame boundary; an unbounded max_bytes drains every pending frame.
     // The cursor is committed before DATA observations. An observer may

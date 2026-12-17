@@ -129,10 +129,12 @@ void http_response_tail::defer_access(const access_log_sink& access_log, http1_d
 void http_response_tail::bind_services(context_services& services) & noexcept {
     // Subrequests charge outbound work to their parent, but dispatch into
     // their own router scope so recovery cannot replace the parent's owner.
-    if (services.io_metrics() == nullptr) {
-        services.bind_io_metrics(&io_metrics_);
-    }
-    services.bind_router_scope(&router_scope_);
+    tail_state_.io_metrics_ = services.io_metrics() != nullptr ? services.io_metrics() : &io_metrics_;
+    tail_state_.router_scope_ = &router_scope_;
+    tail_state_.connection_info_ = services.resolved_connection_info();
+    tail_state_.response_coding_.reset();
+    tail_state_.pinned_arrival_ = services.pinned_arrival();
+    services.bind_request_tail(tail_state_);
     remote_address_ = services.get_connection_info().remote().address();
     client_address_ = remote_address_;
 }
@@ -157,13 +159,14 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     const auto* resolved = input.resolution_.resolved();
     http_request_admission admission(services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only);
     if (services.peer_trusted()) {
-        services.bind_connection_info(services.resolve_connection_info(request));
+        resolved_connection_info_.emplace(services.resolve_connection_info(request));
+        tail_state_.connection_info_ = &*resolved_connection_info_;
     }
     client_address_ = services.get_connection_info().client().address();
     alternative_service_ = services.alternative_service();
-    services.bind_response_coding(coding);
+    tail_state_.response_coding_ = coding;
     if (input.pinned_arrival_.has_value()) {
-        services.pin_arrival(*input.pinned_arrival_);
+        tail_state_.pinned_arrival_ = *input.pinned_arrival_;
     }
     if (resolved != nullptr) {
         services.bind_route_body_limit(resolved->route().max_request_body_bytes());

@@ -80,9 +80,11 @@ public:
     // True for file_body(), multipart_file_body() and file_representation_body() bodies:
     // the bytes are a file's representation, which a sender transmits as is.
     [[nodiscard]] bool has_file_representation() const noexcept;
-    // 将正文替换为仅描述 HEAD 所选表示的空正文，保留首部并释放原正文资源。
-    // 序列化 HEAD 时保留显式 Content-Length；未提供长度时不推断为零。
-    // 标记随移动转移；重新设置正文会清除它，不影响 GET 等方法的正文规则。
+    // Replaces the body with an empty head-metadata-only body describing a
+    // HEAD representation, preserving headers and releasing previous body
+    // resources. HEAD serialization keeps an explicit Content-Length and does
+    // not synthesize zero when absent. Transfers on move; setting a new body
+    // clears it, and GET/other methods are unaffected.
     void mark_head_metadata_only() noexcept;
     [[nodiscard]] bool has_head_metadata_only() const noexcept;
     // File segments retain their path and identity even when their length is

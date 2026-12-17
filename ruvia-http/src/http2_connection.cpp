@@ -1,28 +1,19 @@
-// HTTP/2 sans-I/O connection core.
+// HTTP/2 sans-I/O connection core: session lifecycle, nghttp2 callback
+// trampoline, wire ingress, session output flush, and event delivery.
 //
 // A pure protocol state machine: it never touches a socket, a coroutine, a timer,
-// or asio. The ingress tracks wire boundaries and the encoded header budget;
-// one nghttp2_session (nghttp2_session_mem_recv2) owns wire validation, HPACK,
-// stream states, flow control and SETTINGS/PING/GOAWAY handling. Its callbacks
-// feed Ruvia's message semantics (field validation, content accounting,
-// CONNECT/tunnel phases, leases) and publish typed events.
-// Every operation drains nghttp2_session_mem_send2 eagerly into the
-// frame-segmented output buffer, so drain_output_batch() delivers whole frames.
-// The I/O loop, concurrency model and timeouts live entirely in the caller.
-//
-// nghttp2 is a C library: exceptions never cross its frames. A callback that
-// throws records the exception and fails the nghttp2 call; the connection is
-// then failed and the exception rethrown once nghttp2 has returned. Allocation
-// failure inside nghttp2 is likewise fatal for the connection.
+// or asio. nghttp2 is a C library: exceptions never cross its frames. A callback
+// that throws records the exception and fails the nghttp2 call; the connection
+// is then failed and the exception rethrown once nghttp2 has returned.
 
 #include "ruvia/http2_connection.h"
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -33,60 +24,24 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include <nghttp2/nghttp2.h>
 
 #include "http2_engine.h"
 #include "http2_stream_state.h"
-#include "http_advertisement_payload.h"
 #include "http_c_library_memory.h"
-#include "http_field_text.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http2_frame.h"
-#include "ruvia/http_connection_advertisement.h"
-#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multiplexed_stream.h"
-#include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
 
 namespace ruvia::detail {
 
 namespace {
 
-constexpr std::string_view http2_drain_debug = "connection draining";
-// Opaque payloads of the locally originated PINGs (RFC 9113 §6.7 echoes them
-// unchanged); distinct values tell the graceful-drain round trip from liveness.
-constexpr std::string_view http2_drain_ping_payload = "ruviadrn";
-constexpr std::string_view http2_liveness_ping_payload = "ruvialiv";
-static_assert(http2_drain_ping_payload.size() == 8 && http2_liveness_ping_payload.size() == 8);
-
 [[nodiscard]] std::string_view bytes_view(const std::uint8_t* data, std::size_t size) noexcept {
     return size == 0 ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(data), size);
-}
-
-// Frame types that cannot advance a stream, judged from the header alone:
-// empty DATA without END_STREAM is charged here because nghttp2 completes a
-// zero-length frame only once later input arrives. Padding-only DATA is judged
-// once received, a PING ACK by whether it answers our PING, and RST_STREAM by
-// the Rapid-Reset budget. The first SETTINGS is the mandatory connection
-// preface (RFC 9113 section 3.4).
-[[nodiscard]] bool non_progress_frame_header(const nghttp2_frame_hd& header, bool received_peer_settings) noexcept {
-    switch (header.type) {
-        case NGHTTP2_DATA:
-            return header.length == 0 && (header.flags & NGHTTP2_FLAG_END_STREAM) == 0;
-        case NGHTTP2_HEADERS:
-        case NGHTTP2_PUSH_PROMISE:
-        case NGHTTP2_CONTINUATION:
-        case NGHTTP2_RST_STREAM:
-            return false;
-        case NGHTTP2_SETTINGS:
-            return (header.flags & NGHTTP2_FLAG_ACK) == 0 && received_peer_settings;
-        case NGHTTP2_PING:
-            return (header.flags & NGHTTP2_FLAG_ACK) == 0;
-        default:
-            return true;
-    }
 }
 
 }  // namespace
@@ -221,22 +176,15 @@ int http2_engine::append_data_frame(const nghttp2_frame& frame, std::string_view
 http2_engine::http2_engine(http_connection_role role, const http2_engine_options& options) :
     memory_(options.max_native_memory_bytes_, false, options.memory_),
     memory_table_(make_c_library_mem_table<nghttp2_mem>(memory_)),
-    streams_(options.max_concurrent_streams_),
-    local_settings_{
-        .header_table_size_ = options.header_table_size_,
-        .max_concurrent_streams_ = options.max_concurrent_streams_,
-        .initial_window_size_ = options.initial_window_size_,
-        .max_frame_size_ = options.max_frame_size_,
-        .max_header_list_size_ = options.max_header_list_size_,
-        .enable_connect_protocol_ = options.enable_connect_protocol_ ? 1U : 0U,
-    },
+    streams_(options.settings_.max_concurrent_streams_),
+    local_settings_(options.settings_),
     role_(role),
     request_target_policy_(options.request_target_policy_),
     enable_push_(options.enable_push_),
     receive_origin_advertisements_(options.receive_origin_advertisements_),
     receive_frame_metadata_(options.receive_frame_metadata_),
     inbound_preface_remaining_(role == http_connection_role::server ? http2_client_preface.size() : 0),
-    wire_observer_(options.frame_observer_, options.header_observer_, options.observer_context_),
+    wire_observer_(options.observers_.frame_observer_, options.observers_.header_observer_, options.observers_.observer_context_),
     abuse_budgets_(options.max_non_progress_frames_),
     credit_target_(http_received_data_target::create(return_credit, this)) {
     create_session();
@@ -245,17 +193,6 @@ http2_engine::http2_engine(http_connection_role role, const http2_engine_options
 http2_engine::~http2_engine() {
     // Escaped DATA credits must detach before engine state is destroyed.
     credit_target_.reset();
-}
-
-void http2_engine::return_credit(void* context, http_stream_id stream_id, std::size_t bytes) noexcept {
-    auto& engine = *static_cast<http2_engine*>(context);
-    // Only native stream IDs can issue credit, but a merge can exceed
-    // the width of a single window update.
-    while (bytes != 0) {
-        const auto chunk = static_cast<std::uint32_t>(bytes < UINT32_MAX ? bytes : UINT32_MAX);
-        engine.return_received_data(static_cast<std::uint32_t>(stream_id), chunk);
-        bytes -= chunk;
-    }
 }
 
 void http2_engine::create_session() {
@@ -426,8 +363,6 @@ void http2_engine::begin_connection() {
     flush_session();
 }
 
-// --- outbound byte buffer (batched writes) ------------------------------------
-
 http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
     const auto result_value = output_.drain_batch(max_bytes, into, observer, observer_context);
     if (result_value.status_ == http2_output_batch_status::drained && !output_.wants_write()) {
@@ -435,8 +370,6 @@ http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes
     }
     return result_value;
 }
-
-// --- event queue --------------------------------------------------------------
 
 std::optional<http2_event> http2_engine::next_event() & {
     auto& credit_target = *credit_target_;
@@ -458,10 +391,7 @@ std::optional<http2_event> http2_engine::next_event() & {
     return event;
 }
 
-// --- inbound -----------------------------------------------------------------
-
 http2_feed_status http2_engine::feed(std::string_view in) {
-    // The facade begins the connection before it offers any input.
     if (!started_) {
         std::terminate();
     }
@@ -580,778 +510,106 @@ bool http2_engine::account_inbound_header_fragment(const http2_frame_header& hea
     return true;
 }
 
-void http2_wire_observer::on_begin_frame(const nghttp2_frame_hd& header) noexcept {
-    if (frame_observer_ == nullptr && header_observer_ == nullptr) {
-        return;
-    }
-    frame_ = {};
-    frame_.observation_sequence_ = next_sequence_++;
-    frame_.payload_length_ = static_cast<std::uint32_t>(header.length);
-    frame_.stream_id_ = static_cast<std::uint32_t>(header.stream_id);
-    frame_.type_ = static_cast<http2_frame_type>(header.type);
-    frame_.flags_ = header.flags;
-    if (frame_observer_ != nullptr) {
-        payload_offset_ = 0;
-        scalar_size_ = 0;
-        headers_padding_ = header.type == NGHTTP2_HEADERS && (header.flags & NGHTTP2_FLAG_PADDED) != 0;
-        if (header.type == NGHTTP2_SETTINGS) {
-            frame_.settings_complete_ = header.length % 6 == 0 && header.length / 6 <= frame_.settings_.size();
-        }
-        observe_inbound_payload_ = header.length != 0;
-        if (!observe_inbound_payload_) {
-            frame_observer_(context_, frame_);
-        }
-    }
+http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_connection& connection) noexcept {
+    const auto& tracker = connection.impl_->progress();
+    return {.dirty_streams_ = tracker.dirty_streams(), .wake_all_ = tracker.wake_all()};
 }
 
-void http2_wire_observer::on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept {
-    if (!observe_inbound_payload_) {
-        return;
-    }
-    observe_frame_payload(chunk);
-    if (complete) {
-        frame_observer_(context_, frame_);
-        observe_inbound_payload_ = false;
-    }
+void http_multiplex_progress_access::clear(http2_connection& connection) noexcept {
+    connection.impl_->clear_progress();
 }
 
-void http2_wire_observer::observe_frame_payload(std::string_view input) noexcept {
-    const auto type = frame_.type_;
-    const bool settings = type == http2_frame_type::settings;
-    const bool window = type == http2_frame_type::window_update;
-    const bool priority = type == http2_frame_type::priority || (type == http2_frame_type::headers && (frame_.flags_ & NGHTTP2_FLAG_PRIORITY) != 0);
-    if (!settings && !window && !priority) {
-        return;
-    }
-    const auto scalar_bytes = settings ? std::size_t{6} : (window ? std::size_t{4} : std::size_t{5});
-    for (const unsigned char byte : input) {
-        const auto offset = payload_offset_++;
-        if (headers_padding_ && offset == 0) {
-            continue;
-        }
-        if (!settings && scalar_size_ == scalar_bytes) {
-            break;
-        }
-        scalar_[scalar_size_++] = byte;
-        if (scalar_size_ != scalar_bytes) {
-            continue;
-        }
-        const auto read_u32 = [this](std::size_t start) noexcept {
-            return (std::uint32_t{scalar_[start]} << 24) | (std::uint32_t{scalar_[start + 1]} << 16) | (std::uint32_t{scalar_[start + 2]} << 8) | std::uint32_t{scalar_[start + 3]};
-        };
-        if (settings) {
-            if (frame_.settings_count_ < frame_.settings_.size()) {
-                frame_.settings_[frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{scalar_[0]} << 8) | scalar_[1]), read_u32(2)};
-            }
-            scalar_size_ = 0;
-        } else if (window) {
-            frame_.window_increment_ = read_u32(0) & 0x7fffffffU;
-        } else {
-            const auto dependency = read_u32(0);
-            frame_.priority_ = http2_received_priority{.stream_id_ = frame_.stream_id_, .stream_dependency_ = dependency & 0x7fffffffU, .weight_ = static_cast<std::uint16_t>(scalar_[4] + 1), .exclusive_ = (dependency & 0x80000000U) != 0};
-        }
-    }
-}
-
-void http2_wire_observer::on_begin_headers(std::uint32_t stream_id) noexcept {
-    if (header_observer_ == nullptr) {
-        return;
-    }
-    header_sequence_ = frame_.observation_sequence_;
-    header_stream_ = stream_id;
-    field_index_ = 0;
-    emit_header(http2_header_observation_phase::begin);
-}
-
-void http2_wire_observer::on_header(std::string_view name, std::string_view value) noexcept {
-    emit_header(http2_header_observation_phase::field, name, value);
-}
-
-void http2_wire_observer::on_end_headers() noexcept {
-    emit_header(http2_header_observation_phase::end);
-}
-
-void http2_wire_observer::emit_header(http2_header_observation_phase phase, std::string_view name, std::string_view value) noexcept {
-    if (header_observer_ == nullptr) {
-        return;
-    }
-    const http2_header_metadata metadata{.first_frame_observation_sequence_ = header_sequence_, .frame_observation_sequence_ = frame_.observation_sequence_, .stream_id_ = header_stream_, .field_index_ = field_index_, .phase_ = phase, .name_ = name, .value_ = value};
-    header_observer_(context_, metadata);
-    if (phase == http2_header_observation_phase::field) {
-        ++field_index_;
-    }
-}
-
-int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
-    wire_observer_.on_begin_frame(header);
-    if (non_progress_frame_header(header, peer_settings_.has_value())) {
-        charge_non_progress_frame();
-    }
-    switch (header.type) {
-        case NGHTTP2_HEADERS:
-            if (role_ == http_connection_role::server && (header.stream_id & 1) != 0) {
-                highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, static_cast<std::uint32_t>(header.stream_id));
-            }
-            break;
-        case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
-        case static_cast<std::uint8_t>(http2_frame_type::origin):
-            extension_payload_.clear();
-            break;
-        default:
-            break;
-    }
-    return 0;
-}
-
-int http2_engine::on_extension_chunk(const nghttp2_frame_hd& header, std::string_view data) {
-    if (role_ == http_connection_role::client && (header.type == static_cast<std::uint8_t>(http2_frame_type::alternative_service) || (header.type == static_cast<std::uint8_t>(http2_frame_type::origin) && receive_origin_advertisements_))) {
-        extension_payload_.append(data.data(), data.size());
-    }
-    return 0;
-}
-
-int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return 0;
-    }
-    switch (frame.hd.type) {
-        case NGHTTP2_DATA: {
-            const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
-            const auto content_bytes = frame.hd.length - frame.data.padlen;
-            if (content_bytes == 0 && !end_stream) {
-                if (frame.hd.length != 0) {
-                    charge_non_progress_frame();
-                }
-                break;
-            }
-            abuse_budgets_.refund_non_progress_frames(content_bytes);
-            if (end_stream) {
-                ++received_stream_progress_;
-                if (auto* stream = streams_.find(frame.hd.stream_id); stream != nullptr && !stream->is_aborted()) {
-                    finish_data_frame(*stream);
-                }
-            }
-            break;
-        }
-        case NGHTTP2_HEADERS:
-        case NGHTTP2_PUSH_PROMISE:
-            finish_header_block();
-            break;
-        case NGHTTP2_RST_STREAM:
-            on_rst_stream_frame(frame);
-            break;
-        case NGHTTP2_SETTINGS:
-            if ((frame.hd.flags & NGHTTP2_FLAG_ACK) == 0) {
-                on_settings_frame(frame);
-            }
-            break;
-        case NGHTTP2_PING:
-            on_ping_frame(frame);
-            break;
-        case NGHTTP2_GOAWAY:
-            on_goaway_frame(frame);
-            break;
-        case NGHTTP2_WINDOW_UPDATE:
-            if (frame.hd.stream_id == 0) {
-                progress_.mark_wake_all();
-            } else {
-                progress_.mark_stream(static_cast<http_stream_id>(static_cast<std::uint32_t>(frame.hd.stream_id)));
-            }
-            if (receive_frame_metadata_) {
-                events_.push(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
-            }
-            break;
-        case NGHTTP2_PRIORITY_UPDATE:
-            on_priority_update_frame(frame);
-            break;
-        case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
-        case static_cast<std::uint8_t>(http2_frame_type::origin):
-            if (role_ == http_connection_role::client && (frame.hd.type == static_cast<std::uint8_t>(http2_frame_type::alternative_service) || receive_origin_advertisements_)) {
-                on_advertisement_frame(frame.hd);
-            }
-            break;
-        default:
-            break;
-    }
-    return 0;
-}
-
-void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
-    progress_.mark_wake_all();
-    // nghttp2 applied the frame before this callback; later reads cost nothing.
-    peer_settings_ = http2_peer_settings{
-        .enable_connect_protocol_ = peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1,
-        .enable_push_ = peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) != 0,
-        .no_rfc7540_priorities_ = peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) != 0,
-        .max_concurrent_streams_ = peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS),
-        .max_frame_size_ = peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE),
-    };
-    if (!receive_frame_metadata_) {
-        return;
-    }
-    http2_received_settings settings;
-    const auto count = (std::min)(frame.settings.niv, http2_received_settings::max_entries);
-    for (std::size_t index = 0; index < count; ++index) {
-        settings.entries_[index] = http2_setting_entry{.id_ = static_cast<http2_setting_id>(frame.settings.iv[index].settings_id), .value_ = frame.settings.iv[index].value};
-    }
-    settings.size_ = count;
-    events_.push(http2_event(std::move(settings)));
-}
-
-void http2_engine::on_ping_frame(const nghttp2_frame& frame) {
-    if ((frame.hd.flags & NGHTTP2_FLAG_ACK) == 0) {
-        return;
-    }
-    const auto payload = bytes_view(frame.ping.opaque_data, sizeof(frame.ping.opaque_data));
-    const auto* drain = local_connection_state_.graceful_drain();
-    // The drain PING's ACK completes the round trip that in-flight stream
-    // creation was given (RFC 9113 §6.8).
-    if (payload == http2_drain_ping_payload && drain != nullptr && drain->awaiting_round_trip()) {
-        finish_drain_round_trip();
-    } else if (payload == http2_liveness_ping_payload && liveness_ping_outstanding_) {
-        liveness_ping_outstanding_ = false;
-    } else {
-        // An ACK that answers no outstanding PING of ours.
-        charge_non_progress_frame();
-    }
-}
-
-void http2_engine::charge_non_progress_frame() {
-    if (!abuse_budgets_.charge_non_progress_frame()) {
-        fail_connection(http2_error_code::enhance_your_calm);
-    }
-}
-
-void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
-    const http2_goaway_event goaway(static_cast<std::uint32_t>(frame.goaway.last_stream_id), static_cast<http2_error_code>(frame.goaway.error_code));
-    // A GOAWAY boundary can cover more live streams than the concurrency budget:
-    // reserved push promises hold no concurrency slot (RFC 9113 §5.1.2, §8.4.2)
-    // yet remain open and must be closed here.
-    http_header_descriptor_storage<std::uint32_t, 512> candidates;
-    if (role_ == http_connection_role::client) {
-        bool response_started_above_last = false;
-        streams_.for_each([&](http2_stream_state& stream) {
-            if ((stream.id() & 1U) == 0 || stream.id() <= goaway.last_stream_id() || stream.is_aborted()) {
-                return;
-            }
-            // A response head proves that the peer acted on this request; calling
-            // it unprocessed would make replay unsafe (RFC 9113 §8.7).
-            if (!stream.remote_head_pending() || stream.has_informational_response()) {
-                response_started_above_last = true;
-                return;
-            }
-            candidates.append(stream.id());
-        });
-        if (response_started_above_last) {
-            fail_connection(http2_error_code::protocol_error);
-            return;
-        }
-    } else {
-        streams_.for_each([&](http2_stream_state& stream) {
-            if ((stream.id() & 1U) == 0 && stream.id() > goaway.last_stream_id() && !stream.closed()) {
-                candidates.append(stream.id());
-            }
-        });
-    }
-    auto unprocessed_stream_ids = candidates.mutable_view();
-    std::ranges::sort(unprocessed_stream_ids);
-    events_.reserve_signals(1 + unprocessed_stream_ids.size());
-
-    // A valid peer GOAWAY is graceful shutdown, not a local connection error. Its
-    // sender opens no further streams (RFC 9113 §6.8), so our directional GOAWAY
-    // follows at once without a round trip.
-    if (local_connection_state_.open() != nullptr) {
-        begin_final_drain(false);
-    } else {
-        finish_drain_round_trip();
-    }
-    peer_goaway_ = goaway;
-    progress_.mark_wake_all();
-    events_.push(goaway);
-    for (const auto stream_id : unprocessed_stream_ids) {
-        auto* stream = streams_.find(stream_id);
-        if (role_ == http_connection_role::server) {
-            (void)close_stream(stream, http_stream_close_source::peer_goaway, goaway.error());
-            continue;
-        }
-        // Higher locally initiated streams were never processed and can be
-        // replayed on a new connection (RFC 9113 §8.7).
-        if (close_stream(stream, http_stream_close_source::peer_goaway, goaway.error(), close_notification_type::owner_already_knows)) {
-            events_.push(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
-        }
-    }
-}
-
-void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
-    struct payload_guard final {
-        std::string& payload_;
-        ~payload_guard() {
-            http_clear_string_retaining_small(payload_);
-        }
-    } guard{extension_payload_};
-    if (role_ != http_connection_role::client) {
-        return;
-    }
-    const auto payload = as_bytes(extension_payload_);
-    if (header.type == static_cast<std::uint8_t>(http2_frame_type::origin)) {
-        if (!receive_origin_advertisements_ || header.stream_id != 0 || (header.flags & 0xf) != 0) {
-            return;
-        }
-        auto advertisement = decode_http_origin_advertisement(payload);
-        if (advertisement) {
-            events_.push(http2_event(std::move(*advertisement)));
-        }
-        return;
-    }
-    const auto stream_id = static_cast<std::uint32_t>(header.stream_id);
-    if (stream_id != 0) {
-        // ALTSVC is ignored on a CONNECT tunnel or a still-reserved push stream (RFC 7838 §4).
-        const auto* stream = streams_.find(stream_id);
-        if (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none || stream->is_connect()) {
-            return;
-        }
-    }
-    auto advertisement = decode_http2_alternative_service(stream_id, payload);
-    if (advertisement) {
-        events_.push(http2_event(std::move(*advertisement)));
-    }
-}
-
-void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
-    // nghttp2 accepts PRIORITY_UPDATE only on a server and already enforced its
-    // push-stream and idle-stream rules; a Prioritized Stream ID of zero is left
-    // to this layer (RFC 9218 §7.1).
-    const auto& update = *static_cast<const nghttp2_ext_priority_update*>(frame.ext.payload);
-    const auto id = static_cast<std::uint32_t>(update.stream_id);
-    if (id == 0) {
-        fail_connection(http2_error_code::protocol_error);
-        return;
-    }
-    const auto parsed = parse_http_priority(bytes_view(update.field_value, update.field_value_len));
-    if (!parsed) {
-        return;  // A malformed Priority field does not prioritize a stream.
-    }
-    if ((id & 1U) != 0 && id > highest_peer_stream_id_) {
-        // Rejected HEADERS advance the high-water mark without publishing a head.
-        discard_idle_priorities_before(highest_peer_stream_id_ + 1U);
-        const auto entry = std::ranges::lower_bound(idle_priorities_, id, std::ranges::greater{}, &idle_priority_entry::stream_id_);
-        if (entry != idle_priorities_.end() && entry->stream_id_ == id) {
-            entry->fields_ = *parsed;
-        } else {
-            if (idle_priorities_.size() >= local_settings_.max_concurrent_streams_) {
-                return;
-            }
-            idle_priorities_.insert(entry, {id, *parsed});
-        }
-    } else {
-        // A PRIORITY_UPDATE cannot interrupt a field block (RFC 9113 §4.3).
-        // An open stream's snapshot is final; only the event changes priority.
-        const auto* stream = streams_.find(id);
-        if (stream == nullptr || stream->is_aborted() || stream->local_send() == http2_send_phase::ended) {
-            return;
-        }
-    }
-    progress_.mark_stream(id);
-    events_.push(http_priority_update{id, (id & 1U) == 0, *parsed});
-}
-
-void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
-    const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-    const auto error = static_cast<http2_error_code>(frame.rst_stream.error_code);
-    auto* stream = streams_.find(stream_id);
-    // RFC 9113 §8.7: REFUSED_STREAM on a stream this client opened means the
-    // server did no processing; the owner may replay the request. A refusal
-    // after a response head contradicts that and stays a reset.
-    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && stream->remote_head_pending() && !stream->has_informational_response();
-    if (stream != nullptr && !stream->closed()) {
-        if (refused_request) {
-            if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
-                events_.push(http_stream_event_access::make<http_stream_request_unprocessed_event>(stream_id));
-            }
-        } else {
-            (void)close_stream(stream, http_stream_close_source::peer, error);
-        }
-    }
-    // Rapid reset (CVE-2023-44487): track bounded reset debt clamped at zero
-    // so normal completed responses cannot bank unbounded burst reset credits.
-    if (!abuse_budgets_.charge_peer_reset()) {
-        fail_connection(http2_error_code::enhance_your_calm);
-    }
-}
-
-int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_code) {
-    if (const auto owner_reset = std::ranges::find(owner_resets_, stream_id); owner_reset != owner_resets_.end()) {
-        owner_resets_.erase(owner_reset);
-    }
-    auto* stream = streams_.find(stream_id);
-    // PUSH_PROMISE blocks are decoded without a bound stream.
-    if (stream != nullptr && header_block_.has_value() && header_block_->stream_ == stream) {
-        header_block_.reset();
-    }
-    // After a connection error the owner learns of every stream's end from
-    // connection_error(); nghttp2 closing streams while tearing down (for
-    // example on the GOAWAY that caused the error) is not a stream event.
-    if (stream == nullptr || stream->closed() || local_connection_state_.fatal_failure() != nullptr) {
-        return 0;
-    }
-    // nghttp2 ended a stream Ruvia still considers open: a stream error it
-    // detected itself (flow control, frame on a closed half, refused stream).
-    (void)close_stream(stream, http_stream_close_source::local, static_cast<http2_error_code>(error_code));
-    return 0;
-}
-
-int http2_engine::before_frame_send(const nghttp2_frame& frame) {
-    const bool ack = (frame.hd.flags & NGHTTP2_FLAG_ACK) != 0;
-    if ((frame.hd.type == NGHTTP2_PING || frame.hd.type == NGHTTP2_SETTINGS) && ack) {
-        if (!abuse_budgets_.charge_outbound_control_ack()) {
-            fail_connection(http2_error_code::enhance_your_calm);
-            return NGHTTP2_ERR_CANCEL;
-        }
-        return 0;
-    }
-    if (frame.hd.type != NGHTTP2_RST_STREAM) {
-        return 0;
-    }
-    const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-    if (const auto owner_reset = std::ranges::find(owner_resets_, stream_id); owner_reset != owner_resets_.end()) {
-        owner_resets_.erase(owner_reset);
-        return 0;
-    }
-    // Every other RST_STREAM answers a peer frame.
-    if (!abuse_budgets_.charge_peer_error_reset()) {
-        fail_connection(http2_error_code::enhance_your_calm);
-        return NGHTTP2_ERR_CANCEL;
-    }
-    return 0;
-}
-
-int http2_engine::on_frame_send(const nghttp2_frame& frame) {
-    if (frame.hd.type == NGHTTP2_DATA || frame.hd.type == NGHTTP2_HEADERS) {
-        abuse_budgets_.refund_non_progress_frames(frame.hd.type == NGHTTP2_DATA ? frame.hd.length : 0);
-    }
-    // A GOAWAY carrying an error is nghttp2's own connection error (or ours,
-    // already recorded); graceful drain GOAWAYs carry NO_ERROR.
-    if (frame.hd.type == NGHTTP2_GOAWAY && frame.goaway.error_code != NGHTTP2_NO_ERROR && local_connection_state_.fatal_failure() == nullptr) {
-        discard_inbound_header_block();
-        local_connection_state_.fail(static_cast<http2_error_code>(frame.goaway.error_code));
-        progress_.mark_wake_all();
-    } else if (frame.hd.type == NGHTTP2_DATA && frame.hd.length == 0 && (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
-        // Only a rejected client CONNECT can owe a deferred empty FIN.
-        const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-        if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->local_send() == http2_send_phase::connect_fin_pending) {
-            stream->commit_local_end_stream();
-            retire_stream_if_complete(*stream);
-        }
-    }
-    return 0;
-}
-
-// --- local control frames ---------------------------------------------------
-
-void http2_engine::submit_goaway(std::uint32_t last_stream_id) {
-    check_nghttp2(nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(last_stream_id), NGHTTP2_NO_ERROR, reinterpret_cast<const std::uint8_t*>(http2_drain_debug.data()), http2_drain_debug.size()));
-}
-
-http_submit_status http2_engine::begin_drain() {
-    // Graceful drain (RFC 9113 §6.8) without a connection error: established
-    // streams keep running. A server first advertises 2^31-1 and keeps admitting
-    // the streams the client may already have in flight; the final boundary
-    // follows the ACK of a PING queued right behind that GOAWAY.
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return http_submit_status::closed;
-    }
-    if (local_connection_state_.open() == nullptr) {
-        local_connection_state_.mark_local_drain_requested();
-        return http_submit_status::accepted;
-    }
-    if (role_ != http_connection_role::server) {
-        begin_final_drain(true);
-        flush_session();
-        return http_submit_status::accepted;
-    }
-    // A client that ignores the first GOAWAY and withholds the ACK still cannot
-    // extend the round trip indefinitely: one concurrency window of further
-    // streams is admitted, then the boundary becomes final.
-    const auto stream_budget = local_settings_.max_concurrent_streams_ > http2_max_stream_id / 2 ? http2_max_stream_id : std::uint32_t{2} * local_settings_.max_concurrent_streams_;
-    const auto round_trip_limit = last_peer_stream_id_ > http2_max_stream_id - stream_budget ? http2_max_stream_id : last_peer_stream_id_ + stream_budget;
-    // nghttp2's shutdown notice is the 2^31-1 GOAWAY that, unlike a final
-    // GOAWAY, leaves new peer streams admitted and input read while no stream
-    // is active.
-    check_nghttp2(nghttp2_submit_shutdown_notice(session_.get()));
-    (void)local_connection_state_.begin_round_trip_drain(http2_max_stream_id, round_trip_limit);
-    // The PING's ACK proves the peer read the GOAWAY only if the PING follows
-    // it on the wire. nghttp2 sends a queued PING ahead of a queued GOAWAY, so
-    // the GOAWAY is drained first.
-    flush_session();
-    check_nghttp2(nghttp2_submit_ping(session_.get(), NGHTTP2_FLAG_NONE, reinterpret_cast<const std::uint8_t*>(http2_drain_ping_payload.data())));
-    flush_session();
-    return http_submit_status::accepted;
-}
-
-http_submit_status http2_engine::finish_drain() {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return http_submit_status::closed;
-    }
-    if (local_connection_state_.open() != nullptr) {
-        begin_final_drain(true);
-    } else {
-        local_connection_state_.mark_local_drain_requested();
-        finish_drain_round_trip();
-    }
-    flush_session();
-    return http_submit_status::accepted;
-}
-
-void http2_engine::begin_final_drain(bool locally_initiated) {
-    if (local_connection_state_.open() == nullptr) {
-        return;
-    }
-    submit_goaway(last_peer_stream_id_);
-    (void)local_connection_state_.begin_graceful_drain(last_peer_stream_id_, locally_initiated);
-}
-
-void http2_engine::finish_drain_round_trip() {
-    const auto* drain = local_connection_state_.graceful_drain();
-    if (drain == nullptr || !drain->awaiting_round_trip()) {
-        return;
-    }
-    submit_goaway(last_peer_stream_id_);
-    (void)local_connection_state_.finish_round_trip_drain(last_peer_stream_id_);
-}
-
-void http2_engine::terminate(http2_error_code error) {
-    // The same terminal path as a detected connection error: GOAWAY(error)
-    // names the last peer stream nghttp2 processed (RFC 9113 section 6.8).
-    fail_connection(error);
-    flush_session();
-}
-
-http_submit_status http2_engine::submit_ping() {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return http_submit_status::closed;
-    }
-    if (liveness_ping_outstanding_) {
-        return http_submit_status::accepted;
-    }
-    check_nghttp2(nghttp2_submit_ping(session_.get(), NGHTTP2_FLAG_NONE, reinterpret_cast<const std::uint8_t*>(http2_liveness_ping_payload.data())));
-    liveness_ping_outstanding_ = true;
-    flush_session();
-    return http_submit_status::accepted;
-}
-
-http_submit_status http2_engine::submit_max_concurrent_streams(std::uint32_t limit) {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return http_submit_status::closed;
-    }
-    if (limit > local_settings_.max_concurrent_streams_) {
-        return http_submit_status::invalid_message;
-    }
-    const nghttp2_settings_entry entry{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, limit};
-    check_nghttp2(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, &entry, 1));
-    flush_session();
-    return http_submit_status::accepted;
-}
-
-http_submit_status http2_engine::submit_priority_update(std::uint32_t stream_id, http_priority_fields fields_value) {
-    if (role_ != http_connection_role::client || local_connection_state_.open() == nullptr || stream_id == 0 || stream_id > http2_max_stream_id || ((stream_id & 1U) == 0 && stream_id > highest_peer_stream_id_)) {
-        return http_submit_status::invalid_state;
-    }
-    std::array<char, 32> encoded{};
-    const auto size = encode_http_priority(encoded, fields_value);
-    if (!size) {
-        return http_submit_status::invalid_message;
-    }
-    // nghttp2 sends PRIORITY_UPDATE only to a peer that advertised
-    // SETTINGS_NO_RFC7540_PRIORITIES=1 (RFC 9218 §2.1).
-    if (peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) == 0) {
-        return http_submit_status::peer_capability_unavailable;
-    }
-    check_nghttp2(nghttp2_submit_priority_update(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(stream_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), *size));
-    flush_session();
-    return http_submit_status::accepted;
-}
-
-std::uint32_t http2_engine::peer_setting(nghttp2_settings_id id) const noexcept {
-    return nghttp2_session_get_remote_settings(session_.get(), id);
-}
-
-// --- flow control & send window -----------------------------------------------
-
-void http2_engine::consume_received(std::uint32_t stream_id, std::size_t bytes) {
-    if (bytes == 0 || local_connection_state_.fatal_failure() != nullptr) {
-        return;
-    }
-    check_nghttp2(nghttp2_session_consume(session_.get(), static_cast<std::int32_t>(stream_id), bytes));
-}
-
-std::size_t http2_engine::pending_data_output_bytes(std::uint32_t stream_id) const noexcept {
-    return output_.pending_data_bytes(stream_id);
-}
-
-std::optional<http2_send_window_state> http2_engine::send_window_state(std::uint32_t stream_id) const noexcept {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return std::nullopt;
-    }
-    const auto* stream = streams_.find(stream_id);
-    if (stream == nullptr || stream->closed()) {
-        return std::nullopt;
-    }
-    const auto window = native_send_window(stream_id);
-    if (window.stream_window_ < 0 && nghttp2_session_find_stream(session_.get(), static_cast<std::int32_t>(stream_id)) == nullptr) {
-        return std::nullopt;
-    }
-    return window;
-}
-
-http2_send_window_state http2_engine::native_send_window(std::uint32_t stream_id) const noexcept {
-    const auto stream_window = nghttp2_session_get_stream_remote_window_size(session_.get(), static_cast<std::int32_t>(stream_id));
-    const auto connection_window = nghttp2_session_get_remote_window_size(session_.get());
-    return http2_send_window_state{
-        .connection_window_ = connection_window,
-        .stream_window_ = stream_window,
-        .available_ = static_cast<std::uint32_t>((std::max)(0, (std::min)(connection_window, stream_window))),
-    };
-}
-
-bool http2_engine::stream_aborted(std::uint32_t stream_id) const noexcept {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return true;
-    }
-    const auto* stream = streams_.find(stream_id);
-    return stream == nullptr || stream->is_aborted();
-}
-
-// --- receive credit & stream retirement ---------------------------------------
-
-void http2_engine::return_received_data(std::uint32_t stream_id, std::uint32_t bytes) noexcept {
-    auto* stream = streams_.find(stream_id);
-    if (stream == nullptr || !stream->take_window_debt(bytes)) {
-        return;
-    }
-    // The credit is consumed exactly once even if nghttp2 cannot queue the
-    // update. Closing already released the slot and counted the response.
-    if (stream->window_debt() == 0 && stream->closed()) {
-        streams_.remove(stream_id);
-    }
-    try {
-        consume_received(stream_id, bytes);
-    } catch (...) {
-        fail_connection(http2_error_code::internal_error);
-    }
-    flush_output();
-}
-
-void http2_engine::flush_output() noexcept {
-    try {
-        flush_session();
-        // NOLINTNEXTLINE(bugprone-empty-catch)
-    } catch (...) {
-    }
-}
-
-// --- stream records & lifecycle -----------------------------------------------
-
-void http2_engine::retire_stream_if_complete(http2_stream_state& stream) noexcept {
-    if (!stream.closed()) {
-        return;
-    }
-    if (stream.release_peer_concurrency_slot()) {
-        --active_local_request_streams_;
-    }
-    // A local FIN may cross a response HEADERS bearing END_STREAM. The
-    // CONTINUATION decoder still borrows this record until END_HEADERS.
-    if (stream.remote_head_pending()) {
-        return;
-    }
-    if (!stream.is_aborted()) {
-        abuse_budgets_.refund_completed_stream();
-    }
-    if (stream.window_debt() == 0) {
-        streams_.remove(stream.id());
-    }
-}
-
-bool http2_engine::close_stream(http2_stream_state* stream, http_stream_close_source source_value, http2_error_code error, close_notification_type notification) {
-    if (stream == nullptr || stream->is_aborted()) {
-        return false;
-    }
-    if (header_block_.has_value() && header_block_->stream_ == stream) {
-        header_block_.reset();
-    }
-    const auto stream_id = stream->id();
-    stream->abort();
-    progress_.mark_stream(stream_id);
-    // Release the concurrency slot now; outstanding DATA credit keeps the
-    // aborted record alive until its debt is returned.
-    retire_stream_if_complete(*stream);
-    if (notification == close_notification_type::emit_event) {
-        events_.push(http_stream_event_access::make<http_stream_closed_event>(stream_id, static_cast<std::uint64_t>(error), source_value));
-    }
-    return true;
-}
-
-void http2_engine::submit_owner_reset(std::uint32_t stream_id, http2_error_code error) {
-    if (nghttp2_session_find_stream(session_.get(), static_cast<std::int32_t>(stream_id)) == nullptr) {
-        return;
-    }
-    reserve_geometric(owner_resets_, owner_resets_.size() + 1);
-    owner_resets_.push_back(stream_id);
-    check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(stream_id), static_cast<std::uint32_t>(error)));
-}
-
-void http2_engine::reset_stream_for_peer_error(std::uint32_t stream_id, http2_error_code error) {
-    check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(stream_id), static_cast<std::uint32_t>(error)));
-    (void)close_stream(streams_.find(stream_id), http_stream_close_source::local, error);
-}
-
-http2_stream_state* http2_engine::find_outbound_stream(std::uint32_t stream_id) noexcept {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return nullptr;
-    }
-    auto* stream = streams_.find(stream_id);
-    return stream != nullptr && !stream->is_aborted() ? stream : nullptr;
-}
-
-std::optional<http_submit_status> http2_engine::local_request_admission_error() const noexcept {
-    if (role_ != http_connection_role::client) {
-        return http_submit_status::invalid_state;
-    }
-    if (!started_) {
-        std::terminate();
-    }
-    if (local_connection_state_.fatal_failure() != nullptr || draining() || nghttp2_session_get_next_stream_id(session_.get()) > http2_max_stream_id) {
-        return http_submit_status::closed;
-    }
-    if (active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
-        return http_submit_status::peer_stream_limit_reached;
-    }
-    return std::nullopt;
-}
-
-std::size_t http2_engine::available_local_request_streams(std::size_t local_limit) const noexcept {
-    if (local_request_admission_error().has_value()) {
-        return 0;
-    }
-    auto limit = (std::min)(local_limit, static_cast<std::size_t>(local_settings_.max_concurrent_streams_));
-    limit = (std::min)(limit, static_cast<std::size_t>(peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)));
-    const auto active_capacity = limit > active_local_request_streams_ ? limit - active_local_request_streams_ : 0;
-    // Closed streams with outstanding DATA credit still occupy stream records.
-    return (std::min)(active_capacity, streams_.max_streams() - streams_.size());
-}
-
-bool http2_engine::websocket_connect_ready(std::uint32_t stream_id) const noexcept {
-    const auto* stream = streams_.find(stream_id);
-    return stream != nullptr && stream->websocket_connect_ready();
-}
-
-http2_stream_receive_status http2_engine::stream_receive_status(std::uint32_t stream_id) const noexcept {
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        return http2_stream_receive_status::closed;
-    }
-    const auto* current = streams_.find(stream_id);
-    if (current == nullptr || current->is_aborted()) {
-        return http2_stream_receive_status::closed;
-    }
-    return current->peer_half_closed() ? http2_stream_receive_status::ended : http2_stream_receive_status::open;
-}
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+struct http2_connection::engine_options final {
+    template <typename options_type>
+    explicit engine_options(const options_type& options) noexcept :
+        value_{
+            .settings_ = {
+                .header_table_size_ = options.header_table_size_,
+                .max_concurrent_streams_ = options.max_concurrent_streams_,
+                .initial_window_size_ = options.initial_window_size_,
+                .max_frame_size_ = options.max_frame_size_,
+                .max_header_list_size_ = options.max_header_list_size_,
+            },
+            .observers_ = {
+                .frame_observer_ = options.frame_observer_,
+                .header_observer_ = options.header_observer_,
+                .observer_context_ = options.observer_context_,
+            },
+            .max_non_progress_frames_ = options.max_non_progress_frames_,
+            .request_target_policy_ = options.request_target_policy_,
+            .memory_ = options.memory_,
+            .max_native_memory_bytes_ = options.max_native_memory_bytes_,
+            .receive_frame_metadata_ = options.receive_frame_metadata_,
+        } {
+        if constexpr (std::same_as<options_type, http2_client_options>) {
+            value_.enable_push_ = options.enable_push_;
+            value_.receive_origin_advertisements_ = options.receive_origin_advertisements_;
+            value_.settings_.enable_connect_protocol_ = 0;
+        } else {
+            value_.settings_.enable_connect_protocol_ = options.enable_connect_protocol_ ? 1U : 0U;
+        }
+    }
+
+    detail::http2_engine_options value_;
+};
+
+http2_connection::http2_connection(http_connection_role role, const engine_options& wrapped_options) {
+    const auto& options = wrapped_options.value_;
+    detail::validate_http2_engine_options(options);
+    impl_ = std::make_unique<detail::http2_engine>(role, options);
+    impl_->begin_connection();
+}
+
+http2_connection http2_connection::server(http2_server_options options) {
+    return http2_connection(http_connection_role::server, engine_options(options));
+}
+
+http2_connection http2_connection::client(http2_client_options options) {
+    return http2_connection(http_connection_role::client, engine_options(options));
+}
+
+http2_connection::~http2_connection() = default;
+http2_connection::http2_connection(http2_connection&&) noexcept = default;
+http2_connection& http2_connection::operator=(http2_connection&&) noexcept = default;
+
+http_connection_role http2_connection::role() const noexcept {
+    return impl_->role();
+}
+
+bool http2_connection::header_block_in_progress() const noexcept {
+    return impl_->header_block_in_progress();
+}
+
+const std::optional<http2_peer_settings>& http2_connection::peer_settings() const& noexcept {
+    return impl_->peer_settings();
+}
+
+std::uint64_t http2_connection::received_stream_progress() const noexcept {
+    return impl_->received_stream_progress();
+}
+
+http2_feed_status http2_connection::feed(borrowed_text input) & {
+    return impl_->feed(input.view());
+}
+
+std::optional<http2_event> http2_connection::next_event() & {
+    return impl_->next_event();
+}
+
+http2_output_batch_result http2_connection::drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer, void* observer_context) {
+    return impl_->drain_output_batch(max_bytes, output, observer, observer_context);
+}
+
+bool http2_connection::wants_write() const noexcept {
+    return impl_->wants_write();
+}
+
+std::size_t http2_connection::live_native_memory_bytes() const noexcept {
+    return impl_->live_native_memory_bytes();
+}
+
+}  // namespace ruvia

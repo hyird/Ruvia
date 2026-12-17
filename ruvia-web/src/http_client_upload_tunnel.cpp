@@ -50,7 +50,7 @@ struct in_flight_output_guard final {
             return;
         }
         output_.stop();
-        if (state_.pool_ != nullptr && !state_.complete_ && !state_.abandoned_) {
+        if (state_.pool_ != nullptr && !state_.flags_.complete_ && !state_.flags_.abandoned_) {
             state_.pool_->abandon_response(state_);
         }
     }
@@ -316,7 +316,7 @@ void http_client_exchange::release() noexcept {
     const bool abandon_upload = !upload.output_.ended_ && !upload.output_.stopped_;
     upload.output_.output_scope_.close();
     upload.response_.release(response_);
-    if (abandon_upload && upload.response_.taken() && !state_value->complete_ && state_value->pool_ != nullptr) {
+    if (abandon_upload && upload.response_.taken() && !state_value->flags_.complete_ && state_value->pool_ != nullptr) {
         // Keep the retained consumer's read scope open to observe cancellation.
         state_value->pool_->abandon_response(*state_value);
     } else if (!upload.output_.ended_) {
@@ -388,8 +388,8 @@ enum class tunnel_operation { write,
     // or abandoned tunnels still reject terminal output operations.
     auto& tunnel = *state.tunnel();
     const auto& output = tunnel.output_;
-    const bool completed_finish = operation == tunnel_operation::finish && output.ended_ && state.complete_;
-    if (((!state.pool_ || output.stopped_) && !completed_finish) || !tunnel.accepted_ || state.abandoned_ || state.failure_ || state.pool_closed_) {
+    const bool completed_finish = operation == tunnel_operation::finish && output.ended_ && state.flags_.complete_;
+    if (((!state.pool_ || output.stopped_) && !completed_finish) || !tunnel.accepted_ || state.flags_.abandoned_ || state.failure_ || state.flags_.pool_closed_) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel is closed");
     }
     if (operation == tunnel_operation::write && (output.ended_ || output.end_requested_)) {
@@ -400,7 +400,7 @@ enum class tunnel_operation { write,
 struct tunnel_output_policy final {
     static void require_write(detail::http_client_response_state& state_value) {
         const auto& queue = state_value.tunnel()->output_;
-        if (queue.stopped_ || queue.end_requested_ || state_value.abandoned_) {
+        if (queue.stopped_ || queue.end_requested_ || state_value.flags_.abandoned_) {
             throw_stopped(state_value);
         }
     }
@@ -409,7 +409,7 @@ struct tunnel_output_policy final {
         if (queue.ended_) {
             return false;
         }
-        if (queue.stopped_ || state_value.abandoned_) {
+        if (queue.stopped_ || state_value.flags_.abandoned_) {
             throw_stopped(state_value);
         }
         return true;
@@ -418,7 +418,7 @@ struct tunnel_output_policy final {
         if (state_value.failure_) {
             std::rethrow_exception(state_value.failure_);
         }
-        if (state_value.pool_closed_) {
+        if (state_value.flags_.pool_closed_) {
             throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
         }
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
@@ -436,7 +436,7 @@ void abort_tunnel(detail::http_client_response_state* state, bool malformed) noe
         std::terminate();
     }
     output.stop();
-    if ((!state->complete_ || malformed) && !state->abandoned_) {
+    if ((!state->flags_.complete_ || malformed) && !state->flags_.abandoned_) {
         state->pool_->abandon_response(*state, malformed);
     }
 }

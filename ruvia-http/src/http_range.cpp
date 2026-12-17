@@ -602,7 +602,47 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
 
     const bool is_multipart = total_ranges > 1;
     const auto output_size = output.size();
+    std::size_t planned_bytes = 0;
+    {
+        const auto fixed_part_head = is_multipart
+            ? boundary_prefix.size() + boundary_.size() + (media_type_.empty() ? 0 : part_type_prefix.size() + media_type_.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length_) + part_head_end.size()
+            : std::size_t{0};
+        auto dry_index = range_index_;
+        auto dry_progress = range_progress_;
+        const auto add_planned = [&](std::size_t bytes) {
+            if (bytes > output.max_size() - output_size - planned_bytes) {
+                throw std::length_error("HTTP byte-range slicer output exceeds string size limit");
+            }
+            planned_bytes += bytes;
+        };
+        while (dry_index < total_ranges) {
+            const auto range = range_at(dry_index);
+            const std::uint64_t next_needed = range.offset_ + dry_progress;
+            if (chunk_end <= next_needed) {
+                break;
+            }
+            if (dry_progress == 0 && is_multipart) {
+                add_planned(fixed_part_head + detail::http_content_range_bounds_size(range));
+            }
+            const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
+            const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - dry_progress, chunk_size - slice_start));
+            add_planned(copy_bytes);
+            dry_progress += copy_bytes;
+            if (dry_progress != range.length_) {
+                break;
+            }
+            if (is_multipart) {
+                add_planned(part_end.size());
+            }
+            ++dry_index;
+            dry_progress = 0;
+        }
+        if (dry_index == total_ranges && is_multipart) {
+            add_planned(boundary_prefix.size() + boundary_.size() + multipart_end.size());
+        }
+    }
     const detail::http_append_text_source source(chunk, output);
+    output.reserve(output_size + planned_bytes);
     detail::http_string_wire_sink sink(output);
     auto index = range_index_;
     auto progress = range_progress_;

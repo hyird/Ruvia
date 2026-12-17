@@ -24,9 +24,10 @@ struct http2_setting_entry final {
     std::uint32_t value_{0};
 };
 
-// received_priority 事件：带 PRIORITY 标志的 HEADERS 帧中 RFC 9113 §5.3.2 的原始
-// dependency/weight（1..256）元数据，不代表调度策略。独立的 PRIORITY 帧
-// （RFC 9113 §6.3 已弃用）不产生事件。
+// Raw RFC 9113 §5.3.2 dependency/weight (1..256) metadata from a HEADERS frame
+// carrying the PRIORITY flag; informational only and does not imply a
+// scheduling policy. Standalone PRIORITY frames (deprecated in RFC 9113 §6.3)
+// do not produce this event.
 struct http2_received_priority final {
     http_stream_id stream_id_{0};
     http_stream_id stream_dependency_{0};

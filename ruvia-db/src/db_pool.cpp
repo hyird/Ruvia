@@ -459,14 +459,19 @@ task<void> db_pool<driver_type>::connect(operation_options options) {
         return open_slot(index, connect_deadline);
     },
         [this]() noexcept {
-        for (std::size_t index = 0; index < slots_.size(); ++index) {
-            close_slot(index);
-            leases_.reset_abort(index);
-        }
+        disconnect_all();
     },
         [this]() {
         throw timed_out();
     });
+}
+
+template <typename driver_type>
+void db_pool<driver_type>::disconnect_all() noexcept {
+    for (std::size_t index = 0; index < slots_.size(); ++index) {
+        close_slot(index);
+        leases_.reset_abort(index);
+    }
 }
 
 template <typename driver_type>
@@ -678,6 +683,12 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
         driver_type::close_connection(*slot_ref.connection_);
         slot_ref.connection_ = nullptr;
     }
+    slot_ref.session_.statements_.clear();
+    if constexpr (driver_type::driver == db_driver::mariadb) {
+        if (slot_ref.stream_result_ == nullptr) {
+            slot_ref.session_.stream_ = {};
+        }
+    }
     slot_ref.connected_ = false;
     slot_ref.close_requested_ = false;
     state_.sync_slot_connectivity(index);
@@ -786,7 +797,7 @@ bool db_pool<driver_type>::slot_wait::await_ready() {
     leases.throw_if_aborted(index_);
     auto& slot_ref = pool_.slots_[index_];
     if (kind_ == db_deadline_kind::socket) {
-        if (const auto error = slot_ref.wait_socket_.attach(native_); error) {
+        if (const auto error = slot_ref.wait_socket_.attach(native_, !slot_ref.connected_); error) {
             throw db_error(backend_error_code::io_error, driver_type::driver, std::string("registering ").append(driver_type::name).append(" connection socket: ").append(error_code_text(error)),
                 db_error_info{.kind_ = db_error_kind::connection_lost, .vendor_code_ = error.value()});
         }
@@ -840,9 +851,6 @@ db_socket_wait_result db_pool<driver_type>::slot_wait::await_resume() {
         slot_ref.deadline_continuation_ = {};
         result_value.expired_ = true;
     } else {
-        if (!slot_ref.connected_) {
-            slot_ref.wait_socket_.close();
-        }
         result_value.expired_ = timer_expired || (check_wait_deadline && *wait_deadline_ <= *now);
     }
     leases.throw_if_aborted(index_);
@@ -1307,11 +1315,10 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
     }
     std::string().swap(sql);
     std::vector<db_value>().swap(params);
-    if (!db_slot_reusable_after(failure)) {
-        driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
-        close_slot(index);
-    }
-    fail_stream(index, cancellation, db_slot_reusable_after(failure) ? stream_retirement::drained_server_error : stream_retirement::close_connection);
+    const auto retirement = db_slot_reusable_after(failure)
+        ? stream_retirement::drained_server_error
+        : stream_retirement::close_connection;
+    fail_stream(index, cancellation, retirement);
     std::rethrow_exception(failure);
 }
 
@@ -1338,10 +1345,6 @@ task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(std::size_t in
         failure = std::current_exception();
     }
     if (failure != nullptr) {
-        if (retirement == stream_retirement::close_connection) {
-            driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
-            close_slot(index);
-        }
         fail_stream(index, cancellation, retirement);
         std::rethrow_exception(failure);
     }
@@ -1373,8 +1376,6 @@ task<void> db_pool<driver_type>::close_stream(std::size_t index, const operation
         failure = std::current_exception();
     }
     if (failure != nullptr) {
-        driver_type::discard_stream(std::exchange(slot(index).stream_result_, nullptr));
-        close_slot(index);
         fail_stream(index, cancellation);
         std::rethrow_exception(failure);
     }

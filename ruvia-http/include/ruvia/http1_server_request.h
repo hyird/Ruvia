@@ -90,7 +90,9 @@ public:
     // with the same bytes followed by more input: bytes already classified are
     // not rescanned. A complete or rejected head ends the parse; a parser that
     // is not active throws std::logic_error until reset().
-    // 分配失败以 std::bad_alloc 传出且不发布完成状态；释放资源后可用同一 buffer 重试，但部分元数据可能残留。
+    // Allocation failures propagate as std::bad_alloc without publishing a
+    // completed state; after releasing resources, retry with the same buffer,
+    // though partial metadata may remain populated.
     [[nodiscard]] http1_server_request_parse_result parse(borrowed_text buffer) &;
     http1_server_request_parse_result parse(borrowed_text) && = delete;
 

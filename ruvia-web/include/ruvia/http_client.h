@@ -52,6 +52,9 @@ class operation_deadline;
 
 namespace detail {
 class http_client_pool;
+#ifdef RUVIA_ENABLE_HTTP2
+class http2_push_inbox;
+#endif
 class http_client_registry;
 class http_client_response_handoff;
 class http_client_response_state;
@@ -377,6 +380,7 @@ private:
     friend class detail::http_client_response_handoff;
 #ifdef RUVIA_ENABLE_HTTP2
     friend class http_client_push;
+    friend class detail::http2_push_inbox;
 #endif
     friend class http_client_request_body_writer;
     friend class http_client_request;
@@ -559,6 +563,7 @@ public:
 
 private:
     friend class detail::http_client_pool;
+    friend class detail::http2_push_inbox;
     explicit http_client_push(http_client_response response) noexcept;
     void release() noexcept;
     http_client_response response_;
@@ -862,7 +867,7 @@ public:
     // from a temporary would immediately run the client destructor and begin
     // shutdown, so only lvalue clients may create them. Like worker_services_access::http_client(),
     // a handle carries no operation options; derive them with with_options().
-    // ref() selects the sole configuration, or alias "default" in a set.
+    // executor() selects the sole configuration, or alias "default" in a set.
     // 默认重定向仅可到达已注册 origin；请求策略可显式扩充集合。
     [[nodiscard]] http_executor executor() const& RUVIA_LIFETIMEBOUND;
     http_executor executor() const&& = delete;

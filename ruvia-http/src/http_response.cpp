@@ -77,9 +77,9 @@ http_response_body_segment_view http_response::body_segment(std::size_t index) c
         throw std::out_of_range("response body segment index is out of range");
     }
     if (const auto file = body_.file()) {
-        return {.file_ = file};
+        return http_response_body_segment_view(*file);
     }
-    return {.bytes_ = body_.bytes()};
+    return http_response_body_segment_view(body_.bytes());
 }
 
 std::uint64_t http_response_body_plan::buffered_representation_length(const http_response& response) const noexcept {

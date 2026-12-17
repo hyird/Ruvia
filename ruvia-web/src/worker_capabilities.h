@@ -151,8 +151,8 @@ public:
     // join. Safe after a failed or skipped start().
     [[nodiscard]] task<void> stop();
 
-    [[nodiscard]] context_services make_context_services(const stop_token& stop_token);
-    context_services make_context_services(stop_token&&) = delete;
+    [[nodiscard]] connection_context_services make_connection_context_services(const stop_token& stop_token);
+    connection_context_services make_connection_context_services(stop_token&&) = delete;
     [[nodiscard]] worker_client_registry_view client_registries() noexcept;
     [[nodiscard]] std::span<const worker_capability_slot> extension_slots() const noexcept {
         return {extensions_.data(), extensions_.size()};

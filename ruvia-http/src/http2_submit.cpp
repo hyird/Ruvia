@@ -34,7 +34,9 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_status.h"
+#include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_handshake_common.h"
+#include "websocket_negotiation.h"
 
 namespace ruvia::detail {
 namespace {
@@ -376,20 +378,26 @@ http_submit_status http2_engine::submit_reset(std::uint32_t stream_id, http2_err
     if ((role_ == http_connection_role::server && stream->remote_head_pending()) || (stream->closed() && error != http2_error_code::protocol_error)) {
         return http_submit_status::invalid_state;
     }
-    // Pre-reserve both potential owner resets (stream + pending push promise)
-    // before mutating nghttp2 state; any failure once nghttp2 has queued a
-    // reset poisons the connection so engine and nghttp2 never diverge.
-    reserve_geometric(owner_resets_, owner_resets_.size() + 2);
+    // Any failure once nghttp2 has queued a reset poisons the connection so
+    // engine and nghttp2 never diverge.
     try {
         if (!stream->closed()) {
-            submit_owner_reset(stream_id, error);
+            submit_owner_reset(stream, stream_id, error);
         }
         cancel_push_promise_on(stream_id);
         (void)close_stream(stream, http_stream_close_source::local, error, close_notification_type::owner_already_knows);
         flush_session();
     } catch (...) {
+        owner_reset_promised_stream_id_ = 0;
+        if (auto* current = streams_.find(stream_id); current != nullptr && current->take_owner_reset_pending() && current->closed() && current->window_debt() == 0) {
+            streams_.remove(stream_id);
+        }
         fail_connection(http2_error_code::internal_error);
         throw;
+    }
+    owner_reset_promised_stream_id_ = 0;
+    if (auto* current = streams_.find(stream_id); current != nullptr && current->take_owner_reset_pending() && current->closed() && current->window_debt() == 0) {
+        streams_.remove(stream_id);
     }
     return http_submit_status::accepted;
 }
@@ -532,3 +540,133 @@ tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_engi
 }
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+websocket_handshake_validation_result http2_connection::validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options) const noexcept {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id || !impl_->websocket_connect_ready(*native_id)) {
+        return tl::unexpected(websocket_handshake_error::invalid_request);
+    }
+    // RFC 8441 section 5: :protocol supersedes the RFC 6455 key exchange, so
+    // Sec-WebSocket-Key and Sec-WebSocket-Accept are not processed here.
+    return detail::validate_extended_connect_websocket_headers(request, options);
+}
+
+tl::expected<websocket_extended_connect_negotiation, http_response_head_error> http2_connection::submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options, std::optional<std::time_t> generated_date) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return tl::unexpected(http_response_head_error::closed);
+    }
+    return impl_->submit_websocket_handshake(*native_id, request, validation, options, generated_date);
+}
+
+tl::expected<http_stream_id, http_submit_status> http2_connection::submit_request_head(const http_request_head_view& request) {
+    return impl_->submit_request_head(request);
+}
+
+tl::expected<http_stream_id, http_submit_status> http2_connection::submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
+    return impl_->submit_request_head(detail::make_websocket_connect_head_view(scheme, authority, target, headers, source), negotiation.request_fields());
+}
+
+http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, std::string_view bytes_value, http_stream_end end_stream, std::size_t max_payload_bytes) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return {0, http_data_submit_status::closed};
+    }
+    return impl_->submit_data(*native_id, bytes_value, end_stream, max_payload_bytes);
+}
+
+http_request_content_release_status http2_connection::release_request_content(http_stream_id stream_id) noexcept {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_request_content_release_status::closed;
+    }
+    return impl_->release_request_content(*native_id);
+}
+
+http_submit_status http2_connection::submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_submit_status::closed;
+    }
+    return impl_->submit_connect_response_head(*native_id, response, generated_date);
+}
+
+http_submit_status http2_connection::submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_submit_status::closed;
+    }
+    return impl_->submit_interim_response_head(*native_id, response);
+}
+
+tl::expected<http_buffered_response_write_plan, http_response_head_error> http2_connection::submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return tl::unexpected(http_response_head_error::closed);
+    }
+    return impl_->submit_response_head(*native_id, response, std::move(write_plan), generated_date);
+}
+
+tl::expected<http_response_stream_commit_plan, http_response_head_error> http2_connection::submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent, std::optional<std::time_t> generated_date) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return tl::unexpected(http_response_head_error::closed);
+    }
+    return impl_->submit_streaming_response_head(*native_id, std::move(response), trailer_intent, generated_date);
+}
+
+http_finish_status http2_connection::finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_finish_status::closed;
+    }
+    return impl_->finish_request(*native_id, trailers.span());
+}
+
+http_finish_status http2_connection::finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_finish_status::closed;
+    }
+    return impl_->finish_response(*native_id, trailers);
+}
+
+http_finish_status http2_connection::finish_stream(http_stream_id stream_id) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_finish_status::closed;
+    }
+    return impl_->finish_stream(*native_id);
+}
+
+tl::expected<http_stream_request_head_event, http2_push_submit_error> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
+    const auto native_id = detail::try_http2_stream_id(associated_stream_id);
+    if (!native_id) {
+        return tl::unexpected(http2_push_submit_error::invalid_state);
+    }
+    return impl_->submit_push_promise(*native_id, request);
+}
+
+http_submit_status http2_connection::submit_origin_advertisement(argument_list<std::string_view> origins) {
+    return impl_->submit_origin_advertisement(origins.span());
+}
+
+http_submit_status http2_connection::submit_alternative_service_advertisement(http_stream_id stream_id, std::string_view origin, std::string_view field_value) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_submit_status::invalid_state;
+    }
+    return impl_->submit_alternative_service_advertisement(*native_id, origin, field_value);
+}
+
+http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http2_error_code error) {
+    const auto native_id = detail::try_http2_stream_id(stream_id);
+    if (!native_id) {
+        return http_submit_status::closed;
+    }
+    return impl_->submit_reset(*native_id, error);
+}
+
+}  // namespace ruvia

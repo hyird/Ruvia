@@ -705,16 +705,21 @@ bool complete_multiplexed_response_stream_dispatch(response_stream_dispatch_resu
     return false;
 }
 
-void bind_multiplexed_request_services(context_services& services, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept {
-    services.bind_body_state({
+void bind_multiplexed_request_services(context_services& services, context_request_transport& transport, context_request_body_binding& body_binding, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept {
+    transport.channels_ = channels;
+    transport.stream_control_ = &stream_control;
+    transport.body_state_ = {
         .framing_ = snapshot.body_open_ ? request_body_framing::multiplexed : request_body_framing::none,
         .content_length_ = snapshot.declared_content_length_,
         .initial_end_stream_ = initial_end_stream,
-    });
-    services.bind_stream_control(stream_control);
+    };
+    body_binding = {
+        .trailers_ = &stream.trailers(),
+        .trailers_published_ = &stream.trailers_published(),
+    };
+    services.bind_request_transport(transport);
+    services.bind_request_body_binding(body_binding);
     services.bind_early_data(early_data);
-    services.bind_request_channels(channels);
-    services.bind_request_trailers(stream.trailers(), &stream.trailers_published());
 }
 
 void commit_multiplexed_upgrade_common(multiplexed_request_stream_state& stream, context& context_value, http_response_tail& tail, const access_log_sink& access_log, http_status_code status, function_ref<void() noexcept> set_inactivity_phase, function_ref<void() noexcept> wake_writer) {

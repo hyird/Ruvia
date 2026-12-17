@@ -14,7 +14,6 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <variant>
 
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
@@ -51,105 +50,11 @@ public:
     using std::system_error::system_error;
 };
 
-enum class websocket_pong_observation : std::uint8_t {
-    write_in_progress,
-    no_active_read,
-    observable,
-};
-
 [[nodiscard]] websocket_pong_observation websocket_pong_observation_for(const websocket_write_lane& write_lane, bool reading) noexcept {
     if (write_lane.write_in_progress()) {
         return websocket_pong_observation::write_in_progress;
     }
     return reading ? websocket_pong_observation::observable : websocket_pong_observation::no_active_read;
-}
-
-enum class websocket_liveness_decision : std::uint8_t {
-    idle,
-    send_ping,
-    abort_transport,
-};
-
-[[nodiscard]] std::array<char, 8> websocket_heartbeat_payload(std::uint64_t challenge) noexcept {
-    std::array<char, 8> payload_value{};
-    for (std::size_t i = 0; i < payload_value.size(); ++i) {
-        payload_value[i] = static_cast<char>(challenge >> ((payload_value.size() - 1 - i) * 8));
-    }
-    return payload_value;
-}
-
-[[nodiscard]] bool websocket_heartbeat_pong_matches(const websocket_liveness_state_type& state_value, std::string_view payload_value) noexcept {
-    std::uint64_t challenge = 0;
-    if (const auto* sending = std::get_if<websocket_sending_ping>(&state_value)) {
-        challenge = sending->challenge_;
-    } else if (const auto* awaiting = std::get_if<websocket_awaiting_pong>(&state_value)) {
-        challenge = awaiting->challenge_;
-    } else {
-        return false;
-    }
-    const auto expected = websocket_heartbeat_payload(challenge);
-    return payload_value == std::string_view(expected.data(), expected.size());
-}
-
-// The Pong wait is measured only while the reader can poll it. Restarting the
-// window when that becomes true (or at every tick while it is false) keeps a
-// Pong that was already buffered during a write from being timed out before
-// the reader's next poll gets to it.
-void restart_websocket_pong_window(websocket_liveness_state_type& state_value, std::int64_t now) noexcept {
-    if (const auto* pong = std::get_if<websocket_awaiting_pong>(&state_value)) {
-        state_value = websocket_awaiting_pong{now, pong->challenge_};
-    }
-}
-
-// A Pong buffered during a write or between application reads cannot be
-// observed yet. Count only the time the reader can poll for it (RFC 6455
-// section 5.5.3 asks the peer to answer promptly). A stalled write still has
-// its own budget.
-[[nodiscard]] websocket_liveness_decision evaluate_websocket_liveness(const websocket_lifecycle_options& options, websocket_liveness_mode liveness_mode, const websocket_liveness_state_type& state_value, websocket_pong_observation observation, std::int64_t last_active_ms, std::int64_t now) noexcept {
-    if (liveness_mode != websocket_liveness_mode::open) {
-        const auto* close = std::get_if<websocket_awaiting_peer_close>(&state_value);
-        return (liveness_mode == websocket_liveness_mode::awaiting_peer_close || liveness_mode == websocket_liveness_mode::awaiting_peer_eof) && close != nullptr && options.close_handshake_timeout_.has_value() && now - close->started_at_ms_ >= ceil_milliseconds(options.close_handshake_timeout_->value()).count() ? websocket_liveness_decision::abort_transport : websocket_liveness_decision::idle;
-    }
-
-    if (!options.heartbeat_.ping_interval_.has_value()) {
-        return websocket_liveness_decision::idle;
-    }
-
-    const auto ping_interval = ceil_milliseconds(options.heartbeat_.ping_interval_->value()).count();
-    const auto pong_timeout = ceil_milliseconds(options.heartbeat_.pong_timeout_->value()).count();
-    const auto* pong = std::get_if<websocket_awaiting_pong>(&state_value);
-    if (pong != nullptr && observation == websocket_pong_observation::observable) {
-        return now - pong->sent_at_ms_ >= pong_timeout ? websocket_liveness_decision::abort_transport : websocket_liveness_decision::idle;
-    }
-    // A write that holds the lane (including a heartbeat Ping) blocks the next
-    // Ping, so a peer that neither reads nor sends would never be probed. Give
-    // such a stall the same budget as an unanswered Ping. The two budgets are
-    // compared in stages: their sum can overflow for long configured values.
-    const auto idle_for = now - last_active_ms;
-    if (observation == websocket_pong_observation::write_in_progress) {
-        return idle_for >= ping_interval && idle_for - ping_interval >= pong_timeout ? websocket_liveness_decision::abort_transport : websocket_liveness_decision::idle;
-    }
-    return idle_for >= ping_interval && std::holds_alternative<websocket_liveness_idle>(state_value) ? websocket_liveness_decision::send_ping : websocket_liveness_decision::idle;
-}
-
-// Half of the shortest configured timeout, at most one second: a session
-// without a scanner ticks this often, and not at all without a timeout.
-[[nodiscard]] std::optional<std::chrono::milliseconds> websocket_liveness_interval(const websocket_lifecycle_options& lifecycle) noexcept {
-    bool any = false;
-    auto interval = std::chrono::milliseconds(1000);
-    const auto tighten = [&](const std::optional<timeout_duration>& timeout) {
-        if (timeout) {
-            any = true;
-            const auto half = std::chrono::ceil<std::chrono::milliseconds>(timeout->value() / 2);
-            interval = (std::min)(interval, (std::max)(std::chrono::milliseconds(1), half));
-        }
-    };
-    tighten(lifecycle.heartbeat_.ping_interval_);
-    tighten(lifecycle.heartbeat_.pong_timeout_);
-    tighten(lifecycle.close_handshake_timeout_);
-    tighten(lifecycle.idle_timeout_);
-    tighten(lifecycle.message_completion_timeout_);
-    return any ? std::optional(interval) : std::nullopt;
 }
 
 task<void> join_websocket_session(websocket_runtime_core& core) {
@@ -160,40 +65,6 @@ task<void> join_websocket_session(websocket_runtime_core& core) {
 }
 
 }  // namespace
-
-void validate_websocket_lifecycle_options(const websocket_lifecycle_options& options) {
-    const auto positive = [](const std::optional<timeout_duration>& timeout) {
-        return !timeout.has_value() || timeout->value().count() > 0;
-    };
-    if (!positive(options.close_handshake_timeout_)) {
-        throw std::invalid_argument("websocket close-handshake timeout must be greater than zero");
-    }
-    if (!positive(options.idle_timeout_)) {
-        throw std::invalid_argument("websocket idle timeout must be greater than zero");
-    }
-    if (!positive(options.message_completion_timeout_)) {
-        throw std::invalid_argument("websocket message completion timeout must be greater than zero");
-    }
-    const auto& heartbeat = options.heartbeat_;
-    if (!heartbeat.ping_interval_.has_value()) {
-        if (heartbeat.pong_timeout_.has_value()) {
-            throw std::invalid_argument("websocket pong timeout requires a ping interval");
-        }
-        return;
-    }
-    if (heartbeat.ping_interval_->value().count() <= 0 || (heartbeat.pong_timeout_.has_value() && heartbeat.pong_timeout_->value().count() <= 0)) {
-        throw std::invalid_argument("websocket heartbeat intervals must be greater than zero");
-    }
-}
-
-websocket_lifecycle_options normalize_websocket_lifecycle_options(websocket_lifecycle_options options) {
-    validate_websocket_lifecycle_options(options);
-    auto& heartbeat = options.heartbeat_;
-    if (heartbeat.ping_interval_.has_value() && !heartbeat.pong_timeout_.has_value()) {
-        heartbeat.pong_timeout_ = heartbeat.ping_interval_;
-    }
-    return options;
-}
 
 task<void> websocket_write_lane::wait_for_idle(bool for_reader, duplex_read_check check) {
     try {
@@ -393,7 +264,7 @@ private:
 websocket_runtime_core::websocket_runtime_core(duplex_byte_transport transport, const worker_ref& worker_value, websocket_runtime_options options) :
     transport_(transport),
     worker_(worker_value),
-    lifecycle_options_(normalize_websocket_lifecycle_options(options.lifecycle_)),
+    liveness_clock_(options.lifecycle_, steady_stamp_ms()),
     buffer_reservation_(options.inbound_),
     receive_storage_reservation_(options.inbound_),
     protocol_(buffer_,
@@ -412,8 +283,7 @@ websocket_runtime_core::websocket_runtime_core(duplex_byte_transport transport, 
     reader_done_signal_(worker_),
     background_tasks_(worker_),
     close_operations_(worker_),
-    join_operations_(worker_),
-    liveness_interval_(websocket_liveness_interval(lifecycle_options_)) {
+    join_operations_(worker_) {
     inbound_append(buffer_, buffer_reservation_, options.initial_bytes_.view());
 }
 
@@ -445,11 +315,12 @@ std::shared_ptr<websocket_state> websocket_runtime_core::open() {
 }
 
 void websocket_runtime_core::arm_liveness_timer() noexcept {
-    if (scanner_entry_ != nullptr || liveness_stopped_ || !liveness_interval_.has_value() || !liveness_active()) {
+    const auto interval = liveness_clock_.tick_interval();
+    if (scanner_entry_ != nullptr || liveness_stopped_ || !interval.has_value() || !liveness_active()) {
         return;
     }
     try {
-        (void)liveness_timer_.schedule(worker_, std::chrono::steady_clock::now() + *liveness_interval_, [this](worker_timer_status outcome) noexcept {
+        (void)liveness_timer_.schedule(worker_, std::chrono::steady_clock::now() + *interval, [this](worker_timer_status outcome) noexcept {
             if (outcome != worker_timer_status::expired || liveness_stopped_) {
                 return;
             }
@@ -533,17 +404,15 @@ bool websocket_runtime_core::liveness_active() const noexcept {
 
 void websocket_runtime_core::resume_pong_window_on_read_start() noexcept {
     const auto observation = websocket_pong_observation_for(write_lane_, reading_);
-    const auto* pong = std::get_if<websocket_awaiting_pong>(&liveness_state_);
-    const auto& timeout = lifecycle_options_.heartbeat_.pong_timeout_;
-    if (pong != nullptr && observation == websocket_pong_observation::observable && timeout.has_value() && steady_now_ms() - pong->sent_at_ms_ >= ceil_milliseconds(timeout->value()).count()) {
-        liveness_state_ = websocket_awaiting_pong{steady_stamp_ms(), pong->challenge_};
+    if (observation == websocket_pong_observation::observable && liveness_clock_.awaiting_pong()) {
+        liveness_clock_.resume_pong_window_on_read_start(observation, steady_now_ms(), steady_stamp_ms());
     }
 }
 
 void websocket_runtime_core::finish_write(pong_window_policy pong_window) noexcept {
     write_lane_.release();
-    if (pong_window == pong_window_policy::restart && std::holds_alternative<websocket_awaiting_pong>(liveness_state_)) {
-        restart_websocket_pong_window(liveness_state_, steady_stamp_ms());
+    if (pong_window == pong_window_policy::restart && liveness_clock_.awaiting_pong()) {
+        liveness_clock_.restart_pong_window(steady_stamp_ms());
     }
     write_lane_.notify();
 }
@@ -551,22 +420,12 @@ void websocket_runtime_core::finish_write(pong_window_policy pong_window) noexce
 void websocket_runtime_core::heartbeat_tick(std::int64_t now) noexcept {
     const auto observation = websocket_pong_observation_for(write_lane_, reading_);
     const auto mode = protocol_.liveness_mode();
-    if (mode == websocket_liveness_mode::open) {
-        const auto& idle = lifecycle_options_.idle_timeout_;
-        const bool idle_lapsed = idle.has_value() && observation != websocket_pong_observation::write_in_progress && now - last_transfer_ms_ >= ceil_milliseconds(idle->value()).count();
-        if (idle_lapsed || (message_deadline_ms_.has_value() && now >= *message_deadline_ms_)) {
-            abort_transport(websocket_termination::timeout, transport_abort_mode::force);
-            return;
-        }
-    }
-    if (observation != websocket_pong_observation::observable) {
-        restart_websocket_pong_window(liveness_state_, steady_stamp_ms());
-    }
-    switch (evaluate_websocket_liveness(lifecycle_options_, mode, liveness_state_, observation, last_active_ms(), now)) {
+    const auto stamp_ms = observation != websocket_pong_observation::observable && liveness_clock_.awaiting_pong() ? steady_stamp_ms() : now;
+    switch (liveness_clock_.evaluate_tick(mode, observation, last_active_ms(), now, stamp_ms)) {
         case websocket_liveness_decision::idle:
             return;
         case websocket_liveness_decision::abort_transport:
-            // A heartbeat or close timeout closes the connection.
+            // A heartbeat, idle, message, or close timeout closes the connection.
             abort_transport(mode == websocket_liveness_mode::awaiting_peer_eof ? protocol_.termination() : websocket_termination::timeout, transport_abort_mode::force);
             return;
         case websocket_liveness_decision::send_ping:
@@ -578,7 +437,7 @@ void websocket_runtime_core::heartbeat_tick(std::int64_t now) noexcept {
         return;
     }
 
-    liveness_state_ = websocket_sending_ping{++heartbeat_sequence_};
+    liveness_clock_.begin_ping_send();
     write_lane_.begin();
     try {
         background_tasks_.spawn(write_heartbeat_ping());
@@ -590,50 +449,36 @@ void websocket_runtime_core::heartbeat_tick(std::int64_t now) noexcept {
 }
 
 void websocket_runtime_core::track_message_completion() noexcept {
-    const auto& timeout = lifecycle_options_.message_completion_timeout_;
-    if (!timeout.has_value()) {
+    if (!liveness_clock_.options().message_completion_timeout_.has_value()) {
         return;
     }
-    if (!protocol_.message_pending()) {
-        message_deadline_ms_.reset();
-    } else if (!message_deadline_ms_.has_value()) {
-        message_deadline_ms_ = steady_deadline_ms(steady_stamp_ms(), timeout->value());
-    }
+    const bool pending = protocol_.message_pending();
+    liveness_clock_.track_message_completion(pending, pending ? steady_stamp_ms() : 0);
 }
 
 void websocket_runtime_core::resume_message_clock() noexcept {
-    if (message_remaining_ms_.has_value()) {
-        message_deadline_ms_ = steady_deadline_ms(steady_stamp_ms(), std::chrono::milliseconds(*message_remaining_ms_));
-        message_remaining_ms_.reset();
-    }
+    liveness_clock_.resume_message_clock(steady_stamp_ms());
 }
 
 void websocket_runtime_core::pause_message_clock() noexcept {
-    if (message_deadline_ms_.has_value()) {
-        message_remaining_ms_ = (std::max)(std::int64_t{0}, *message_deadline_ms_ - steady_now_ms());
-        message_deadline_ms_.reset();
-    }
+    liveness_clock_.pause_message_clock(steady_now_ms());
 }
 
 task<void> websocket_runtime_core::write_heartbeat_ping() {
     write_guard_type write_guard(*this, write_boundary::heartbeat_handoff);
     try {
-        const auto* sending = std::get_if<websocket_sending_ping>(&liveness_state_);
-        if (sending == nullptr) {
+        const auto challenge = liveness_clock_.pending_ping_challenge();
+        if (!challenge.has_value()) {
             co_return;
         }
-        const auto challenge = sending->challenge_;
-        const auto payload_value = websocket_heartbeat_payload(challenge);
+        const auto payload_value = websocket_liveness_clock::format_heartbeat_payload(*challenge);
         if (accept_submitted_frame(protocol_.submit_frame(websocket_opcode::ping, std::string_view(payload_value.data(), payload_value.size())))) {
             co_await flush_protocol_output_now();
         }
         // Ordinary I/O shares the activity timestamp and may update it while
         // this coroutine is suspended. The Pong deadline belongs to this
         // completed heartbeat write, so use its own timestamp.
-        const auto ping_sent_at_ms = steady_stamp_ms();
-        if (protocol_.liveness_mode() == websocket_liveness_mode::open && std::holds_alternative<websocket_sending_ping>(liveness_state_)) {
-            liveness_state_ = websocket_awaiting_pong{ping_sent_at_ms, challenge};
-        }
+        liveness_clock_.complete_ping_send(protocol_.liveness_mode(), *challenge, steady_stamp_ms());
     } catch (...) {
         fail_background(std::current_exception());
     }
@@ -725,9 +570,9 @@ task<std::optional<websocket_message>> websocket_runtime_core::read(operation_op
                         if (ending) {
                             if (close_event != nullptr) {
                                 record_peer_close(*close_event);
-                                liveness_state_ = websocket_awaiting_peer_close{steady_stamp_ms()};
+                                liveness_clock_.enter_awaiting_peer_close(steady_stamp_ms());
                             } else {
-                                liveness_state_ = websocket_liveness_idle{};
+                                liveness_clock_.reset();
                             }
                         }
                         if (ending || event->ping() != nullptr) {
@@ -755,7 +600,7 @@ task<std::optional<websocket_message>> websocket_runtime_core::read(operation_op
                         break;
                     }
                     touch_activity();
-                    last_transfer_ms_ = steady_stamp_ms();
+                    liveness_clock_.record_transfer(steady_stamp_ms());
                     continue;
                 }
 
@@ -766,8 +611,7 @@ task<std::optional<websocket_message>> websocket_runtime_core::read(operation_op
                     continue;
                 }
                 if (event->pong() != nullptr) {
-                    if (websocket_heartbeat_pong_matches(liveness_state_, event->pong()->text())) {
-                        liveness_state_ = websocket_liveness_idle{};
+                    if (liveness_clock_.on_pong_received(event->pong()->text())) {
                         touch_activity();
                     }
                     continue;
@@ -945,7 +789,7 @@ task<void> websocket_runtime_core::close(websocket_close_code code, std::string 
                     case websocket_close_submit_status::accepted:
                         // The deadline covers the Close write too: a peer that stops
                         // reading must not hold the flush below open past the timeout.
-                        liveness_state_ = websocket_awaiting_peer_close{steady_stamp_ms()};
+                        liveness_clock_.enter_awaiting_peer_close(steady_stamp_ms());
                         flush_output = true;
                         break;
                     case websocket_close_submit_status::already_closing:
@@ -1116,7 +960,7 @@ task<void> websocket_runtime_core::flush_protocol_output_now() {
             std::terminate();
         }
         touch_activity();
-        last_transfer_ms_ = steady_stamp_ms();
+        liveness_clock_.record_transfer(steady_stamp_ms());
         if (disposition == websocket_transport_disposition::end_transport) {
             protocol_.commit_transport_end();
             guard.connection_ = nullptr;
@@ -1126,7 +970,7 @@ task<void> websocket_runtime_core::flush_protocol_output_now() {
 }
 
 void websocket_runtime_core::abort_transport(websocket_termination cause, transport_abort_mode mode) noexcept {
-    liveness_state_ = websocket_liveness_idle{};
+    liveness_clock_.reset();
     const auto disposition = protocol_.abort(cause);
     if (mode == transport_abort_mode::force || disposition == websocket_abort_disposition::abort_transport) {
         close_stream();

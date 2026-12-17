@@ -220,6 +220,63 @@ task<void> static_root_runtime::refresh(stop_token stop) {
     }
 }
 
+enum class refresh_flight_outcome : std::uint8_t {
+    pending,
+    unchanged,
+    changed,
+    failed,
+    cancelled,
+};
+
+struct standalone_document_root_publisher_state::refresh_flight final {
+    std::mutex mutex_;
+    stop_source done_;
+    refresh_flight_outcome outcome_{refresh_flight_outcome::pending};
+
+    void finish(refresh_flight_outcome result) noexcept {
+        {
+            const std::lock_guard lock(mutex_);
+            outcome_ = result;
+        }
+        done_.request_stop();
+    }
+
+    [[nodiscard]] refresh_flight_outcome outcome() noexcept {
+        const std::lock_guard lock(mutex_);
+        return outcome_;
+    }
+};
+
+class standalone_document_root_publisher_state::flight_lead final {
+public:
+    flight_lead(standalone_document_root_publisher_state& owner, std::shared_ptr<refresh_flight> flight) noexcept :
+        owner_(owner),
+        flight_(std::move(flight)) {}
+
+    ~flight_lead() {
+        complete(refresh_flight_outcome::cancelled);
+    }
+
+    flight_lead(const flight_lead&) = delete;
+    flight_lead& operator=(const flight_lead&) = delete;
+
+    void complete(refresh_flight_outcome outcome) noexcept {
+        if (auto finished = std::move(flight_)) {
+            {
+                const std::lock_guard lock(owner_.flight_mutex_);
+                if (owner_.active_async_flight_ == finished) {
+                    owner_.active_async_flight_.reset();
+                }
+            }
+            finished->finish(outcome);
+        }
+    }
+
+private:
+    standalone_document_root_publisher_state& owner_;
+    std::shared_ptr<refresh_flight> flight_;
+};
+
 standalone_document_root_publisher_state::standalone_document_root_publisher_state(document_root_config_storage config) :
     root_(anchor_refresh_root(config.root_)),
     interval_(config.refresh_interval_),
@@ -227,9 +284,8 @@ standalone_document_root_publisher_state::standalone_document_root_publisher_sta
     resident_(config.resident_),
     current_(build_initial_snapshot(root_, std::move(config.static_options_), precompression_, resident_)) {}
 
-document_root_snapshot standalone_document_root_publisher_state::snapshot() const {
-    std::lock_guard lock(snapshot_mutex_);
-    return current_;
+document_root_snapshot standalone_document_root_publisher_state::snapshot() const noexcept {
+    return current_.load(std::memory_order_acquire);
 }
 
 void standalone_document_root_publisher_state::record_failure(std::exception_ptr failure) noexcept {
@@ -238,20 +294,40 @@ void standalone_document_root_publisher_state::record_failure(std::exception_ptr
 }
 
 bool standalone_document_root_publisher_state::try_publish(const document_root_snapshot& previous, document_root_snapshot next) noexcept {
-    std::lock_guard lock(snapshot_mutex_);
+    const std::lock_guard lock(publish_mutex_);
     // Sync and async callers can finish out of order. Neither a changed nor
     // an unchanged result computed against a superseded snapshot is current.
-    if (current_ != previous) {
+    if (current_.load(std::memory_order_relaxed) != previous) {
         return false;
     }
     if (next != nullptr) {
-        current_.swap(next);
+        current_.store(std::move(next), std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_release);
     }
     return true;
 }
 
+std::pair<std::shared_ptr<standalone_document_root_publisher_state::refresh_flight>, bool> standalone_document_root_publisher_state::claim_or_join_async_flight() {
+    {
+        const std::lock_guard lock(flight_mutex_);
+        if (active_async_flight_ != nullptr) {
+            return {active_async_flight_, false};
+        }
+    }
+    auto candidate = std::make_shared<refresh_flight>();
+    const std::lock_guard lock(flight_mutex_);
+    if (active_async_flight_ != nullptr) {
+        return {active_async_flight_, false};
+    }
+    active_async_flight_ = candidate;
+    return {std::move(candidate), true};
+}
+
 bool standalone_document_root_publisher_state::refresh_sync() {
+    // Never block on an in-flight async refresh: callers may invoke
+    // refresh_now() synchronously on the same worker thread that owns an
+    // active async refresh, and try_publish() prevents a superseded async
+    // scan from restoring an older snapshot.
     try {
         for (;;) {
             const auto previous = snapshot();
@@ -270,23 +346,55 @@ bool standalone_document_root_publisher_state::refresh_sync() {
 task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop) {
     try {
         while (!stop.stop_requested() && worker.accepting()) {
-            const auto previous = self->snapshot();
-            auto rebuilt = co_await ruvia::run_blocking(worker, [self, previous, stop] {
-                return rebuild_snapshot(self->root_, *previous, self->precompression_, self->resident_, stop);
-            }, {.stop_token_ = stop});
-            if (!rebuilt.completed()) {
-                if (rebuilt.failed()) {
-                    self->record_failure(rebuilt.error());
+            auto [flight, leading] = self->claim_or_join_async_flight();
+            if (!leading) {
+                const auto done_token = flight->done_.token();
+                if (!done_token.stop_requested()) {
+                    stop_group wake{stop, done_token};
+                    (void)co_await sleep_until(worker, (std::chrono::steady_clock::time_point::max)(), wake.token());
                 }
-                co_return false;
+                if (!done_token.stop_requested()) {
+                    co_return false;
+                }
+                const auto outcome = flight->outcome();
+                if (outcome == refresh_flight_outcome::cancelled) {
+                    continue;
+                }
+                co_return outcome == refresh_flight_outcome::changed;
             }
-            if (stop.stop_requested()) {
+            flight_lead lead(*self, std::move(flight));
+            try {
+                while (!stop.stop_requested() && worker.accepting()) {
+                    const auto previous = self->snapshot();
+                    auto rebuilt = co_await ruvia::run_blocking(worker, [self, previous, stop] {
+                        return rebuild_snapshot(self->root_, *previous, self->precompression_, self->resident_, stop);
+                    }, {.stop_token_ = stop});
+                    if (!rebuilt.completed()) {
+                        if (rebuilt.failed()) {
+                            self->record_failure(rebuilt.error());
+                            lead.complete(refresh_flight_outcome::failed);
+                        } else {
+                            lead.complete(refresh_flight_outcome::cancelled);
+                        }
+                        co_return false;
+                    }
+                    if (stop.stop_requested()) {
+                        lead.complete(refresh_flight_outcome::cancelled);
+                        co_return false;
+                    }
+                    auto next = std::move(rebuilt).take_value();
+                    const bool changed = next != nullptr;
+                    if (self->try_publish(previous, std::move(next))) {
+                        lead.complete(changed ? refresh_flight_outcome::changed : refresh_flight_outcome::unchanged);
+                        co_return changed;
+                    }
+                }
+                lead.complete(refresh_flight_outcome::cancelled);
                 co_return false;
-            }
-            auto next = std::move(rebuilt).take_value();
-            const bool changed = next != nullptr;
-            if (self->try_publish(previous, std::move(next))) {
-                co_return changed;
+            } catch (...) {
+                self->record_failure(std::current_exception());
+                lead.complete(refresh_flight_outcome::failed);
+                co_return false;
             }
         }
     } catch (...) {

@@ -219,6 +219,8 @@ private:
     std::string_view alternative_service_;
     request_io_metrics io_metrics_{};
     dispatched_router_scope router_scope_{};
+    std::optional<connection_info> resolved_connection_info_{};
+    context_request_tail_state tail_state_{};
 };
 
 enum class http_request_endpoint : std::uint8_t {

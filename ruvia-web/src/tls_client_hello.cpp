@@ -22,6 +22,7 @@
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/ip_address.h"
+#include "tls_client_hello_wire.h"
 
 namespace ruvia {
 namespace {
@@ -371,42 +372,117 @@ tls_client_hello_fingerprints tls_client_hello::fingerprints(connection_carrier 
     return result;
 }
 
-std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte> message) {
-    const auto* data = reinterpret_cast<const std::uint8_t*>(message.data());
-    std::size_t size = message.size();
+namespace {
 
+[[nodiscard]] std::optional<std::span<const std::byte>> unwrap_client_hello_body(std::span<const std::byte> message) noexcept {
     // Unwrap optional 5-byte TLS record header (ContentType::handshake = 0x16).
-    if (size >= 9 && data[0] == 0x16U && data[1] == 0x03U) {
-        const std::size_t record_len = (static_cast<std::size_t>(data[3]) << 8U) | static_cast<std::size_t>(data[4]);
-        if (record_len == size - 5U && data[5] == 0x01U) {
-            data += 5U;
-            size -= 5U;
+    if (message.size() >= 9U && std::to_integer<std::uint8_t>(message[0]) == 0x16U && std::to_integer<std::uint8_t>(message[1]) == 0x03U) {
+        const std::size_t record_len = detail::read_tls_be16(message.data() + 3U);
+        if (record_len == message.size() - 5U && std::to_integer<std::uint8_t>(message[5]) == 0x01U) {
+            message = message.subspan(5U);
         }
     }
-
     // Handshake message header: msg_type == 1 (ClientHello) + 3-byte length.
-    if (size < 4 || data[0] != 0x01U) {
+    if (message.size() < 4U || std::to_integer<std::uint8_t>(message[0]) != 0x01U) {
         return std::nullopt;
     }
-    const std::size_t body_len = (static_cast<std::size_t>(data[1]) << 16U) | (static_cast<std::size_t>(data[2]) << 8U) | static_cast<std::size_t>(data[3]);
-    if (body_len != size - 4U) {
+    const std::size_t body_len = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(message[1])) << 16U) | (static_cast<std::size_t>(std::to_integer<std::uint8_t>(message[2])) << 8U) | static_cast<std::size_t>(std::to_integer<std::uint8_t>(message[3]));
+    if (body_len != message.size() - 4U) {
         return std::nullopt;
     }
+    return message.subspan(4U, body_len);
+}
 
-    const std::uint8_t* const body = data + 4U;
+struct client_hello_extension_sink final {
+    std::string& server_name_;
+    std::vector<std::uint16_t>& supported_groups_;
+    std::vector<std::uint8_t>& ec_point_formats_;
+    std::vector<std::uint16_t>& signature_algorithms_;
+    std::vector<std::string>& alpn_;
+    std::vector<std::uint16_t>& supported_versions_;
+};
+
+[[nodiscard]] bool parse_client_hello_extension(std::uint16_t ext_type, std::span<const std::byte> ext_bytes, client_hello_extension_sink& info) {
+    switch (ext_type) {
+        case 0x0000U: {  // server_name
+            std::string_view host_name;
+            if (!detail::parse_tls_server_name_extension(ext_bytes, false, 0U, host_name)) {
+                return false;
+            }
+            if (!host_name.empty() && info.server_name_.empty()) {
+                info.server_name_.assign(host_name);
+            }
+            return true;
+        }
+        case 0x000aU: {  // supported_groups
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U);
+            return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t group) {
+                if (!is_tls_grease_value(group)) {
+                    info.supported_groups_.push_back(group);
+                }
+            });
+        }
+        case 0x000bU: {  // ec_point_formats
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 1U, 1U);
+            if (!list) {
+                return false;
+            }
+            for (const auto byte : *list) {
+                info.ec_point_formats_.push_back(std::to_integer<std::uint8_t>(byte));
+            }
+            return true;
+        }
+        case 0x000dU: {  // signature_algorithms
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U);
+            return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t scheme) {
+                if (!is_tls_grease_value(scheme)) {
+                    info.signature_algorithms_.push_back(scheme);
+                }
+            });
+        }
+        case 0x0010U: {  // application_layer_protocol_negotiation
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 1U);
+            return list && detail::for_each_tls_alpn(*list, [&info](std::string_view proto) {
+                const bool grease_alpn = proto.size() == 2U && is_tls_grease_value(static_cast<std::uint16_t>((static_cast<std::uint16_t>(static_cast<unsigned char>(proto[0])) << 8U) | static_cast<unsigned char>(proto[1])));
+                if (!grease_alpn) {
+                    info.alpn_.emplace_back(proto);
+                }
+            });
+        }
+        case 0x002bU: {  // supported_versions
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 1U, 2U);
+            return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t ver) {
+                if (!is_tls_grease_value(ver)) {
+                    info.supported_versions_.push_back(ver);
+                }
+            });
+        }
+        default:
+            return true;
+    }
+}
+
+}  // namespace
+
+std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte> message) {
+    const auto body_span = unwrap_client_hello_body(message);
+    if (!body_span) {
+        return std::nullopt;
+    }
+    const auto body = *body_span;
     std::size_t cursor = 0;
     const auto read_u8 = [&](std::uint8_t& out) noexcept {
-        if (cursor + 1U > body_len) {
+        if (cursor + 1U > body.size()) {
             return false;
         }
-        out = body[cursor++];
+        out = std::to_integer<std::uint8_t>(body[cursor++]);
         return true;
     };
     const auto read_u16 = [&](std::uint16_t& out) noexcept {
-        if (cursor + 2U > body_len) {
+        if (cursor + 2U > body.size()) {
             return false;
         }
-        out = static_cast<std::uint16_t>((static_cast<std::uint16_t>(body[cursor]) << 8U) | body[cursor + 1U]);
+        out = detail::read_tls_be16(body.data() + cursor);
         cursor += 2U;
         return true;
     };
@@ -416,175 +492,70 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
         return std::nullopt;
     }
     // 32-byte ClientHello random.
-    if (cursor + 32U > body_len) {
+    if (cursor + 32U > body.size()) {
         return std::nullopt;
     }
     cursor += 32U;
 
     // Session ID (0..32 bytes).
     std::uint8_t session_id_len = 0;
-    if (!read_u8(session_id_len) || session_id_len > 32U || cursor + session_id_len > body_len) {
+    if (!read_u8(session_id_len) || session_id_len > 32U || cursor + session_id_len > body.size()) {
         return std::nullopt;
     }
     cursor += session_id_len;
 
     // Cipher suites (2-byte byte length, non-empty, even).
     std::uint16_t cipher_bytes = 0;
-    if (!read_u16(cipher_bytes) || cipher_bytes < 2U || (cipher_bytes % 2U) != 0 || cursor + cipher_bytes > body_len) {
+    if (!read_u16(cipher_bytes) || cipher_bytes < 2U || (cipher_bytes % 2U) != 0U || cursor + cipher_bytes > body.size()) {
         return std::nullopt;
     }
-    const std::size_t cipher_count = cipher_bytes / 2U;
-    info.cipher_suites_.reserve(cipher_count);
-    for (std::size_t i = 0; i < cipher_count; ++i) {
-        std::uint16_t suite = 0;
-        (void)read_u16(suite);
+    info.cipher_suites_.reserve(cipher_bytes / 2U);
+    (void)detail::for_each_tls_u16(body.subspan(cursor, cipher_bytes), [&info](std::uint16_t suite) {
         if (!is_tls_grease_value(suite)) {
             info.cipher_suites_.push_back(suite);
         }
-    }
+    });
+    cursor += cipher_bytes;
 
     // Compression methods (1-byte length, non-empty).
     std::uint8_t comp_len = 0;
-    if (!read_u8(comp_len) || comp_len == 0 || cursor + comp_len > body_len) {
+    if (!read_u8(comp_len) || comp_len == 0U || cursor + comp_len > body.size()) {
         return std::nullopt;
     }
     cursor += comp_len;
 
-    if (cursor == body_len) {
+    if (cursor == body.size()) {
         return info;
     }
 
     std::uint16_t extensions_len = 0;
-    if (!read_u16(extensions_len) || cursor + extensions_len != body_len) {
+    if (!read_u16(extensions_len) || cursor + extensions_len != body.size()) {
         return std::nullopt;
     }
 
-    while (cursor < body_len) {
+    client_hello_extension_sink extension_sink{
+        .server_name_ = info.server_name_,
+        .supported_groups_ = info.supported_groups_,
+        .ec_point_formats_ = info.ec_point_formats_,
+        .signature_algorithms_ = info.signature_algorithms_,
+        .alpn_ = info.alpn_,
+        .supported_versions_ = info.supported_versions_,
+    };
+    while (cursor < body.size()) {
         std::uint16_t ext_type = 0;
         std::uint16_t ext_len = 0;
-        if (!read_u16(ext_type) || !read_u16(ext_len) || cursor + ext_len > body_len) {
+        if (!read_u16(ext_type) || !read_u16(ext_len) || cursor + ext_len > body.size()) {
             return std::nullopt;
         }
-        const std::uint8_t* const ext_data = body + cursor;
+        const auto ext_bytes = body.subspan(cursor, ext_len);
         cursor += ext_len;
 
         if (is_tls_grease_value(ext_type)) {
             continue;
         }
         info.extensions_.push_back(ext_type);
-
-        switch (ext_type) {
-            case 0x0000U: {  // server_name
-                if (ext_len < 2U) {
-                    return std::nullopt;
-                }
-                const std::size_t list_len = (static_cast<std::size_t>(ext_data[0]) << 8U) | ext_data[1];
-                if (list_len != ext_len - 2U) {
-                    return std::nullopt;
-                }
-                std::size_t pos = 2U;
-                while (pos < ext_len) {
-                    if (pos + 3U > ext_len) {
-                        return std::nullopt;
-                    }
-                    const std::uint8_t name_type = ext_data[pos];
-                    const std::size_t name_len = (static_cast<std::size_t>(ext_data[pos + 1U]) << 8U) | ext_data[pos + 2U];
-                    pos += 3U;
-                    if (name_len == 0 || pos + name_len > ext_len) {
-                        return std::nullopt;
-                    }
-                    if (name_type == 0 && info.server_name_.empty()) {
-                        info.server_name_.assign(reinterpret_cast<const char*>(ext_data + pos), name_len);
-                    }
-                    pos += name_len;
-                }
-                break;
-            }
-            case 0x000aU: {  // supported_groups
-                if (ext_len < 2U) {
-                    return std::nullopt;
-                }
-                const std::size_t list_len = (static_cast<std::size_t>(ext_data[0]) << 8U) | ext_data[1];
-                if (list_len != ext_len - 2U || (list_len % 2U) != 0) {
-                    return std::nullopt;
-                }
-                for (std::size_t pos = 2U; pos < ext_len; pos += 2U) {
-                    const auto group = static_cast<std::uint16_t>((static_cast<std::uint16_t>(ext_data[pos]) << 8U) | ext_data[pos + 1U]);
-                    if (!is_tls_grease_value(group)) {
-                        info.supported_groups_.push_back(group);
-                    }
-                }
-                break;
-            }
-            case 0x000bU: {  // ec_point_formats
-                if (ext_len < 1U) {
-                    return std::nullopt;
-                }
-                const std::size_t list_len = ext_data[0];
-                if (list_len == 0 || list_len != ext_len - 1U) {
-                    return std::nullopt;
-                }
-                for (std::size_t pos = 1U; pos < ext_len; ++pos) {
-                    info.ec_point_formats_.push_back(ext_data[pos]);
-                }
-                break;
-            }
-            case 0x000dU: {  // signature_algorithms
-                if (ext_len < 2U) {
-                    return std::nullopt;
-                }
-                const std::size_t list_len = (static_cast<std::size_t>(ext_data[0]) << 8U) | ext_data[1];
-                if (list_len != ext_len - 2U || (list_len % 2U) != 0) {
-                    return std::nullopt;
-                }
-                for (std::size_t pos = 2U; pos < ext_len; pos += 2U) {
-                    const auto scheme = static_cast<std::uint16_t>((static_cast<std::uint16_t>(ext_data[pos]) << 8U) | ext_data[pos + 1U]);
-                    if (!is_tls_grease_value(scheme)) {
-                        info.signature_algorithms_.push_back(scheme);
-                    }
-                }
-                break;
-            }
-            case 0x0010U: {  // application_layer_protocol_negotiation
-                if (ext_len < 2U) {
-                    return std::nullopt;
-                }
-                const std::size_t list_len = (static_cast<std::size_t>(ext_data[0]) << 8U) | ext_data[1];
-                if (list_len == 0 || list_len != ext_len - 2U) {
-                    return std::nullopt;
-                }
-                std::size_t pos = 2U;
-                while (pos < ext_len) {
-                    const std::size_t proto_len = ext_data[pos++];
-                    if (proto_len == 0 || pos + proto_len > ext_len) {
-                        return std::nullopt;
-                    }
-                    const bool grease_alpn = proto_len == 2U && is_tls_grease_value(static_cast<std::uint16_t>((static_cast<std::uint16_t>(ext_data[pos]) << 8U) | ext_data[pos + 1U]));
-                    if (!grease_alpn) {
-                        info.alpn_.emplace_back(reinterpret_cast<const char*>(ext_data + pos), proto_len);
-                    }
-                    pos += proto_len;
-                }
-                break;
-            }
-            case 0x002bU: {  // supported_versions
-                if (ext_len < 1U) {
-                    return std::nullopt;
-                }
-                const std::size_t list_len = ext_data[0];
-                if (list_len < 2U || list_len != ext_len - 1U || (list_len % 2U) != 0) {
-                    return std::nullopt;
-                }
-                for (std::size_t pos = 1U; pos < ext_len; pos += 2U) {
-                    const auto ver = static_cast<std::uint16_t>((static_cast<std::uint16_t>(ext_data[pos]) << 8U) | ext_data[pos + 1U]);
-                    if (!is_tls_grease_value(ver)) {
-                        info.supported_versions_.push_back(ver);
-                    }
-                }
-                break;
-            }
-            default:
-                break;
+        if (!parse_client_hello_extension(ext_type, ext_bytes, extension_sink)) {
+            return std::nullopt;
         }
     }
 

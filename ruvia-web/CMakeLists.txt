@@ -72,6 +72,7 @@ set(ruvia_web_sources
     src/tls_server.cpp
     src/web_worker_runtime.cpp
     src/websocket.cpp
+    src/websocket_liveness_clock.cpp
     src/websocket_runtime.cpp
     src/windows_acceptor.cpp
     src/worker_capabilities.cpp
@@ -79,7 +80,9 @@ set(ruvia_web_sources
 )
 if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_web_sources
-        src/http2_client.cpp
+        src/http2_client_exchange.cpp
+        src/http2_client_push.cpp
+        src/http2_client_session.cpp
         src/http2_session.cpp
         src/http2_stream_io.cpp
     )
@@ -148,6 +151,7 @@ set_source_files_properties(
     src/security_middleware.cpp
     src/streaming.cpp
     src/tls_client_hello.cpp
+    src/websocket_liveness_clock.cpp
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON
 )
 if(RUVIA_ENABLE_HTTP3)

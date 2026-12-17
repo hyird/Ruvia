@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -337,63 +338,106 @@ void detail::db_registry::add(asio::io_context& io_context, const worker_ref& wo
 }
 
 task<void> detail::db_registry::connect(operation_options options) {
+    if (entries_.empty()) {
+        co_return;
+    }
+    if (!worker_.is_current()) {
+        throw std::logic_error("worker cancellation registration must run on its bound worker");
+    }
     const operation_deadline deadline(options.timeout_);
     options.timeout_ = deadline.timeout();
 #ifdef RUVIA_ENABLE_REDIS
     // Hosts can construct registries before the worker starts. Register the
     // borrowed Redis executor only once its cache scope is on that worker.
-    for (auto& entry : entries_) {
-        if (entry.pending_cache_) {
-            auto& pending = *entry.pending_cache_;
-            pending.runtime_.general().retain_dns_during_shutdown();
-            const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
-            entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(),
-                executor, pending.policy_, std::move(pending.prefix_));
-            entry.pending_cache_.reset();
+    if (!closing_) {
+        for (auto& entry : entries_) {
+            if (entry.pending_cache_) {
+                auto& pending = *entry.pending_cache_;
+                pending.runtime_.general().retain_dns_during_shutdown();
+                const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
+                entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(),
+                    executor, pending.policy_, std::move(pending.prefix_));
+                entry.pending_cache_.reset();
+            }
         }
     }
 #endif
-    if (entries_.empty()) {
-        co_return;
-    }
     if (entries_.size() == 1U) {
         co_await visit_db_pool(pool_ref(entries_[0].pool_), [&](auto& pool) {
             return pool.connect(options);
         });
         co_return;
     }
-    task_group connect_scope(worker_);
-    const linked_operation_options linked(options, connect_scope.token());
+    if (closing_) {
+        throw db_error(backend_error_code::closing, std::nullopt, "database client is closing",
+            db_error_info{.kind_ = db_error_kind::connection_lost});
+    }
+    if (options.stop_token_.stop_requested()) {
+        throw db_error(backend_error_code::cancelled, std::nullopt, "database connection cancelled");
+    }
+    if (deadline.expired()) {
+        throw db_error(backend_error_code::timeout, std::nullopt, "database connection timed out");
+    }
+
+    constexpr std::size_t max_concurrent_alias_connects = 4;
+    const std::size_t worker_count = (std::min)(entries_.size(), max_concurrent_alias_connects);
+    stop_source attempt_stop;
+    const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_}, attempt_stop.token());
+    std::size_t next_index = 0;
     std::exception_ptr first_failure;
-    const auto connect_one = [](db_pool_ref_type pool_value, const operation_options& shared_options, task_group& scope, std::exception_ptr& recorded_failure) -> task<void> {
+    const auto connect_worker = [](std::vector<entry_type>& entry_list, std::size_t& cursor, std::exception_ptr& failure_out, stop_source& stop_out, const operation_options& linked_options) -> task<void> {
         try {
-            co_await visit_db_pool(pool_value, [&](auto& pool) {
-                return pool.connect(shared_options);
-            });
-        } catch (...) {
-            if (!recorded_failure) {
-                recorded_failure = std::current_exception();
-                scope.request_stop();
+            while (!failure_out && !stop_out.stop_requested() && !linked_options.stop_token_.stop_requested()) {
+                const std::size_t index = cursor++;
+                if (index >= entry_list.size()) {
+                    break;
+                }
+                co_await visit_db_pool(pool_ref(entry_list[index].pool_), [&](auto& pool) {
+                    return pool.connect(linked_options);
+                });
             }
+        } catch (...) {
+            if (!failure_out) {
+                failure_out = std::current_exception();
+            }
+            stop_out.request_stop();
         }
     };
+
+    task_group connect_tasks(worker_);
+    std::exception_ptr spawn_failure;
     try {
-        for (auto& entry : entries_) {
-            connect_scope.spawn(connect_one(pool_ref(entry.pool_), linked.options(), connect_scope, first_failure));
+        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
+            if (first_failure != nullptr || attempt_stop.stop_requested() || linked.options().stop_token_.stop_requested()) {
+                break;
+            }
+            connect_tasks.spawn(connect_worker(entries_, next_index, first_failure, attempt_stop, linked.options()));
         }
     } catch (...) {
-        if (!first_failure) {
-            first_failure = std::current_exception();
-        }
-        connect_scope.request_stop();
+        spawn_failure = std::current_exception();
+        attempt_stop.request_stop();
     }
-    co_await connect_scope.join();
-    if (first_failure) {
-        std::rethrow_exception(first_failure);
+    co_await connect_tasks.join();
+
+    if (first_failure != nullptr || spawn_failure != nullptr || closing_ || options.stop_token_.stop_requested()) {
+        for (auto& entry : entries_) {
+            visit_db_pool<db_pool_missing::ignore>(pool_ref(entry.pool_), [](auto& pool) noexcept {
+                pool.disconnect_all();
+            });
+        }
+        if (closing_) {
+            throw db_error(backend_error_code::closing, std::nullopt, "database client is closing",
+                db_error_info{.kind_ = db_error_kind::connection_lost});
+        }
+        if (options.stop_token_.stop_requested()) {
+            throw db_error(backend_error_code::cancelled, std::nullopt, "database connection cancelled");
+        }
+        std::rethrow_exception(first_failure != nullptr ? first_failure : spawn_failure);
     }
 }
 
 void detail::db_registry::close_now() noexcept {
+    closing_ = true;
     for (auto& entry : entries_) {
         if (entry.cache_) {
             entry.cache_->close_now();

@@ -343,8 +343,8 @@ ruvia::task<void> verify_tls_connect_defers_credential_io(ruvia::redis_client& c
     bool failed = false;
     try {
         co_await client.connect();
-    } catch (const std::system_error&) {
-        failed = true;
+    } catch (const ruvia::redis_error& error) {
+        failed = error.code() == ruvia::backend_error_code::connect_failed;
     }
     EXPECT_TRUE(failed);
     co_await client.shutdown();

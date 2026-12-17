@@ -367,11 +367,7 @@ postgresql_pipeline_io::statement_type postgresql_pipeline_io::prepare(db_c_str_
 }
 
 db_slot_socket::native_socket_type postgresql_pipeline_io::socket(pool_type& pool, std::size_t slot) {
-    const auto native = PQsocket(pool.slot(slot).connection_);
-    if (native < 0) {
-        throw db_error(backend_error_code::io_error, db_driver::postgresql, "PostgreSQL connection socket is unavailable");
-    }
-    return static_cast<db_slot_socket::native_socket_type>(native);
+    return postgresql_socket(pool, slot);
 }
 
 void postgresql_pipeline_io::open(state_type& state, std::size_t slot) {

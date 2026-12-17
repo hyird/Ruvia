@@ -305,8 +305,8 @@ task<void> worker_capabilities::stop() {
     }
 }
 
-context_services worker_capabilities::make_context_services(const stop_token& stop_token_value) {
-    return context_services(worker_services_, stop_token_value);
+connection_context_services worker_capabilities::make_connection_context_services(const stop_token& stop_token_value) {
+    return connection_context_services(worker_services_, stop_token_value);
 }
 
 worker_client_registry_view worker_capabilities::client_registries() noexcept {

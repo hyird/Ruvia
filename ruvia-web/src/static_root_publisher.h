@@ -167,7 +167,7 @@ public:
         return generation_.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] document_root_snapshot snapshot() const;
+    [[nodiscard]] document_root_snapshot snapshot() const noexcept;
 
     [[nodiscard]] bool refresh_sync();
 
@@ -176,15 +176,21 @@ public:
     [[nodiscard]] static task<void> run_periodic(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop);
 
 private:
+    struct refresh_flight;
+    class flight_lead;
+
     void record_failure(std::exception_ptr failure) noexcept;
     [[nodiscard]] bool try_publish(const document_root_snapshot& previous, document_root_snapshot next) noexcept;
+    [[nodiscard]] std::pair<std::shared_ptr<refresh_flight>, bool> claim_or_join_async_flight();
 
     std::filesystem::path root_;
     std::optional<timeout_duration> interval_;
     static_root_precompression_options precompression_;
     static_root_resident_options resident_;
-    mutable std::mutex snapshot_mutex_;
-    document_root_snapshot current_;
+    std::atomic<document_root_snapshot> current_;
+    std::mutex publish_mutex_;
+    std::mutex flight_mutex_;
+    std::shared_ptr<refresh_flight> active_async_flight_;
     std::atomic<std::uint64_t> generation_{1};
     std::atomic<std::size_t> failures_{0};
 };

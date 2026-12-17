@@ -109,6 +109,7 @@ private:
 #ifdef RUVIA_ENABLE_REDIS
     mutable capability_scope cache_scope_;
 #endif
+    bool closing_{false};
 };
 
 }  // namespace ruvia::detail

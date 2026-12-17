@@ -264,9 +264,9 @@ std::variant<bool, task<bool>> response_file_source::open_first() {
     }
     first_file_opened_ = true;
     for (auto index = next_segment_; index < segment_count_; ++index) {
-        if (const auto segment = response_.body_segment(index); segment.file_) {
-            select_file(*segment.file_);
-            return fill(0, segment.file_->length() == 0);
+        if (const auto segment = response_.body_segment(index); const auto* file = segment.file()) {
+            select_file(*file);
+            return fill(0, file->length() == 0);
         }
     }
     return true;
@@ -276,7 +276,7 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
     // A body that opens with in-memory bytes (a multipart boundary) still has
     // its first file range validated before anything is yielded. A body that
     // opens with a file validates it on the read that yields its first chunk.
-    if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).file_) {
+    if (!first_file_opened_ && next_segment_ < segment_count_ && !response_.body_segment(next_segment_).is_file()) {
         auto opened = open_first();
         const auto* ready = std::get_if<bool>(&opened);
         if (!(ready != nullptr ? *ready : co_await std::move(std::get<task<bool>>(opened)))) {
@@ -299,9 +299,9 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
             co_return response_body_chunk::end();
         }
         const auto segment = response_.body_segment(next_segment_++);
-        if (segment.file_) {
-            select_file(*segment.file_);
-            range_remaining_ = segment.file_->length();
+        if (const auto* file = segment.file()) {
+            select_file(*file);
+            range_remaining_ = file->length();
             // Empty files still complete a range: validate their snapshot
             // through the same owned I/O state before releasing the head.
             if (range_remaining_ == 0) {
@@ -313,8 +313,8 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes) {
             }
             continue;
         }
-        if (!segment.bytes_.empty()) {
-            co_return response_body_chunk::data(segment.bytes_);
+        if (const auto bytes = segment.bytes(); !bytes.empty()) {
+            co_return response_body_chunk::data(bytes);
         }
     }
 }
@@ -331,11 +331,11 @@ bool response_file_source::file_bytes_pending() const noexcept {
     // empty in-memory segments.
     for (auto index = next_segment_; index < segment_count_; ++index) {
         const auto segment = response_.body_segment(index);
-        if (segment.file_) {
-            if (segment.file_->length() != 0) {
+        if (const auto* file = segment.file()) {
+            if (file->length() != 0) {
                 return true;
             }
-        } else if (!segment.bytes_.empty()) {
+        } else if (!segment.bytes().empty()) {
             return false;
         }
     }

@@ -170,6 +170,7 @@ private:
             case backend_error_code::timeout:
                 return {.kind_ = db_error_kind::statement_timeout};
             case backend_error_code::connect_failed:
+            case backend_error_code::io_error:
                 return {.kind_ = db_error_kind::connection_lost};
             case backend_error_code::protocol_error:
                 return {.kind_ = db_error_kind::protocol_mismatch};

@@ -4,25 +4,18 @@
 #include <cstdint>
 #include <string_view>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_sql_literal.h"
 
 namespace ruvia::detail {
 
 [[nodiscard]] constexpr char sql_ascii_lower(char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    return static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(ch)));
 }
 
 [[nodiscard]] constexpr bool sql_ascii_iequals(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < lhs.size(); ++i) {
-        if (sql_ascii_lower(lhs[i]) != sql_ascii_lower(rhs[i])) {
-            return false;
-        }
-    }
-    return true;
+    return http_ascii_equals_ignore_case(lhs, rhs);
 }
 
 [[nodiscard]] constexpr bool is_sql_space(char ch) noexcept {

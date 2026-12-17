@@ -128,10 +128,11 @@ struct db_slot_socket final {
     };
 
     // Duplicates and registers the driver's socket unless the open duplicate
-    // was already made from this handle value. The value is the only identity
-    // checked, so a caller must close() before the driver can replace its
-    // socket with one that reuses the value.
-    [[nodiscard]] std::error_code attach(native_socket_type driver_socket) noexcept;
+    // already refers to this socket. When `verify_identity` is true (during
+    // connection startup, when the driver may replace its socket on multi-host
+    // failover with one that reuses the same handle value), the underlying
+    // kernel socket object is also verified before reusing the duplicate.
+    [[nodiscard]] std::error_code attach(native_socket_type driver_socket, bool verify_identity = false) noexcept;
     [[nodiscard]] readiness_awaiter wait(db_socket_readiness wanted) & noexcept {
         return readiness_awaiter(*this, wanted);
     }
@@ -142,6 +143,7 @@ struct db_slot_socket final {
     void close() noexcept;
 
 private:
+    [[nodiscard]] bool same_underlying_socket(native_socket_type driver_socket) noexcept;
     [[nodiscard]] waitable_type& waitable() noexcept;
 };
 

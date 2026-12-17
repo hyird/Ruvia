@@ -462,17 +462,6 @@ void append_listen_config(std::vector<detail::http_server_listener_definition>& 
     }
 }
 
-void cleanse_secret(std::string& secret) noexcept {
-    OPENSSL_cleanse(secret.data(), secret.size());
-    secret.clear();
-}
-
-void cleanse_identity(tls_identity_config& identity) noexcept {
-    cleanse_secret(identity.private_key_password_);
-    cleanse_secret(identity.private_key_pem_);
-    cleanse_secret(identity.certificate_chain_pem_);
-}
-
 // Owned TLS configuration retains passwords and PEM only until preparation
 // completes, fails, or the staged configuration is replaced or destroyed.
 class tls_secret_cleanser final {
@@ -485,12 +474,12 @@ public:
         if (fixed == nullptr) {
             return;
         }
-        cleanse_identity(fixed->primary_);
+        detail::cleanse_tls_identity(fixed->primary_);
         for (auto& sni : fixed->sni_) {
-            cleanse_identity(sni.identity_);
+            detail::cleanse_tls_identity(sni.identity_);
         }
         for (auto& local : fixed->local_addresses_) {
-            cleanse_identity(local.identity_);
+            detail::cleanse_tls_identity(local.identity_);
         }
     }
 

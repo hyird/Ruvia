@@ -106,7 +106,7 @@ bool http_client_connection::serves(std::string_view dial_host, std::uint16_t di
 }
 
 bool http_client_connection::idle() const noexcept {
-    if (!connected_ || retired_) {
+    if (!connected_ || retired_ || fresh_) {
         return false;
     }
 #ifdef RUVIA_ENABLE_HTTP2
@@ -250,7 +250,7 @@ void http_client_connection::begin_idle() noexcept {
 }
 
 void http_client_connection::on_idle_if_unused() noexcept {
-    if (users_ != 0 || !connected_ || retired_) {
+    if (users_ != 0 || !connected_ || retired_ || fresh_) {
         return;
     }
 #ifdef RUVIA_ENABLE_HTTP2
@@ -379,7 +379,7 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
         }
     } publication{pool_};
     const pool_lease_guard connect_lease_value(connect_scheduler_, acquired.value());
-    if (response.abandoned_) {
+    if (response.flags_.abandoned_) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response was abandoned");
     }
     end_idle();

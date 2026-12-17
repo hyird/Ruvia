@@ -153,9 +153,9 @@ private:
 
 class hpack_encoder final {
 public:
-    explicit hpack_encoder(std::uint32_t max_dynamic_table_bytes, bool suppress_initial_zero_update = false) :
+    explicit hpack_encoder(std::uint32_t max_dynamic_table_bytes) :
         memory_table_(make_c_library_mem_table<nghttp2_mem>(memory_)),
-        deflater_(create_deflater(max_dynamic_table_bytes, suppress_initial_zero_update)) {}
+        deflater_(create_deflater(max_dynamic_table_bytes)) {}
 
     ~hpack_encoder() = default;
     hpack_encoder(const hpack_encoder&) = delete;
@@ -163,7 +163,7 @@ public:
 
     void reset(std::uint32_t max_dynamic_table_bytes) {
         memory_.clear_allocation_failure();
-        deflater_ = create_deflater(max_dynamic_table_bytes, false);
+        deflater_ = create_deflater(max_dynamic_table_bytes);
         poisoned_ = false;
     }
 
@@ -271,24 +271,14 @@ private:
     };
     using deflater_owner = std::unique_ptr<nghttp2_hd_deflater, deflater_deleter>;
 
-    [[nodiscard]] deflater_owner create_deflater(std::uint32_t max_dynamic_table_bytes, bool suppress_initial_zero_update) {
+    [[nodiscard]] deflater_owner create_deflater(std::uint32_t max_dynamic_table_bytes) {
         nghttp2_hd_deflater* raw = nullptr;
         const int result = nghttp2_hd_deflate_new2(&raw, max_dynamic_table_bytes, &memory_table_);
         memory_.throw_if_nomem(result, NGHTTP2_ERR_NOMEM);
         if (result != 0) {
             throw std::runtime_error("nghttp2 failed to create an HPACK deflater");
         }
-        deflater_owner deflater(raw);
-        // Stateless fields can be appended mid-block, where a size update is not allowed.
-        if (suppress_initial_zero_update) {
-            std::array<std::uint8_t, 8> announcement{};
-            const auto primed = nghttp2_hd_deflate_hd2(deflater.get(), announcement.data(), announcement.size(), nullptr, 0);
-            memory_.throw_if_nomem(primed, NGHTTP2_ERR_NOMEM);
-            if (primed < 0) {
-                throw std::runtime_error("nghttp2 failed to prime the HPACK deflater");
-            }
-        }
-        return deflater;
+        return deflater_owner(raw);
     }
 
     http_c_library_memory memory_;
@@ -296,6 +286,464 @@ private:
     deflater_owner deflater_;
     bool poisoned_{false};
 };
+
+// RFC 7541 Appendix A static table (1-based indices 1..61).
+struct hpack_static_entry final {
+    std::string_view name_;
+    std::string_view value_;
+};
+
+inline constexpr std::array<hpack_static_entry, 61> hpack_static_table{{
+    {":authority", ""},
+    {":method", "GET"},
+    {":method", "POST"},
+    {":path", "/"},
+    {":path", "/index.html"},
+    {":scheme", "http"},
+    {":scheme", "https"},
+    {":status", "200"},
+    {":status", "204"},
+    {":status", "206"},
+    {":status", "304"},
+    {":status", "400"},
+    {":status", "404"},
+    {":status", "500"},
+    {"accept-charset", ""},
+    {"accept-encoding", "gzip, deflate"},
+    {"accept-language", ""},
+    {"accept-ranges", ""},
+    {"accept", ""},
+    {"access-control-allow-origin", ""},
+    {"age", ""},
+    {"allow", ""},
+    {"authorization", ""},
+    {"cache-control", ""},
+    {"content-disposition", ""},
+    {"content-encoding", ""},
+    {"content-language", ""},
+    {"content-length", ""},
+    {"content-location", ""},
+    {"content-range", ""},
+    {"content-type", ""},
+    {"cookie", ""},
+    {"date", ""},
+    {"etag", ""},
+    {"expect", ""},
+    {"expires", ""},
+    {"from", ""},
+    {"host", ""},
+    {"if-match", ""},
+    {"if-modified-since", ""},
+    {"if-none-match", ""},
+    {"if-range", ""},
+    {"if-unmodified-since", ""},
+    {"last-modified", ""},
+    {"link", ""},
+    {"location", ""},
+    {"max-forwards", ""},
+    {"proxy-authenticate", ""},
+    {"proxy-authorization", ""},
+    {"range", ""},
+    {"referer", ""},
+    {"refresh", ""},
+    {"retry-after", ""},
+    {"server", ""},
+    {"set-cookie", ""},
+    {"strict-transport-security", ""},
+    {"transfer-encoding", ""},
+    {"user-agent", ""},
+    {"vary", ""},
+    {"via", ""},
+    {"www-authenticate", ""},
+}};
+
+struct hpack_static_match final {
+    std::uint8_t name_index_{0};
+    std::uint8_t exact_index_{0};
+};
+
+[[nodiscard]] constexpr hpack_static_match find_hpack_static_entry(std::string_view name, std::string_view value) noexcept {
+    hpack_static_match match;
+    if (name.empty()) {
+        return match;
+    }
+    const char first = name[0];
+    for (std::size_t index = 0; index < hpack_static_table.size(); ++index) {
+        const auto& entry = hpack_static_table[index];
+        if (entry.name_.size() != name.size() || entry.name_[0] != first || entry.name_ != name) {
+            continue;
+        }
+        const auto one_based = static_cast<std::uint8_t>(index + 1);
+        if (match.name_index_ == 0) {
+            match.name_index_ = one_based;
+        }
+        if (entry.value_ == value) {
+            match.exact_index_ = one_based;
+            break;
+        }
+    }
+    return match;
+}
+
+// RFC 7541 §5.1 integer encoding byte count for an N-bit prefix (1 <= N <= 8).
+[[nodiscard]] constexpr std::size_t hpack_integer_encoded_size(std::uint8_t prefix_bits, std::size_t value) noexcept {
+    const auto max_prefix = static_cast<std::size_t>((1U << prefix_bits) - 1U);
+    if (value < max_prefix) {
+        return 1;
+    }
+    value -= max_prefix;
+    std::size_t bytes = 2;
+    while (value >= 128U) {
+        value >>= 7U;
+        ++bytes;
+    }
+    return bytes;
+}
+
+inline void append_hpack_integer(std::string& output, std::uint8_t prefix_mask, std::uint8_t prefix_bits, std::size_t value) {
+    const auto max_prefix = static_cast<std::size_t>((1U << prefix_bits) - 1U);
+    if (value < max_prefix) {
+        output.push_back(static_cast<char>(prefix_mask | static_cast<std::uint8_t>(value)));
+        return;
+    }
+    output.push_back(static_cast<char>(prefix_mask | static_cast<std::uint8_t>(max_prefix)));
+    value -= max_prefix;
+    while (value >= 128U) {
+        output.push_back(static_cast<char>((value & 0x7fU) | 0x80U));
+        value >>= 7U;
+    }
+    output.push_back(static_cast<char>(value));
+}
+
+struct hpack_huffman_code final {
+    std::uint32_t code_;
+    std::uint8_t bits_;
+};
+
+// RFC 7541 Appendix B static Huffman code table.
+constexpr std::array<hpack_huffman_code, 256> hpack_huffman_table = {{
+    {0x00001ff8U, 13U},
+    {0x007fffd8U, 23U},
+    {0x0fffffe2U, 28U},
+    {0x0fffffe3U, 28U},
+    {0x0fffffe4U, 28U},
+    {0x0fffffe5U, 28U},
+    {0x0fffffe6U, 28U},
+    {0x0fffffe7U, 28U},
+    {0x0fffffe8U, 28U},
+    {0x00ffffeaU, 24U},
+    {0x3ffffffcU, 30U},
+    {0x0fffffe9U, 28U},
+    {0x0fffffeaU, 28U},
+    {0x3ffffffdU, 30U},
+    {0x0fffffebU, 28U},
+    {0x0fffffecU, 28U},
+    {0x0fffffedU, 28U},
+    {0x0fffffeeU, 28U},
+    {0x0fffffefU, 28U},
+    {0x0ffffff0U, 28U},
+    {0x0ffffff1U, 28U},
+    {0x0ffffff2U, 28U},
+    {0x3ffffffeU, 30U},
+    {0x0ffffff3U, 28U},
+    {0x0ffffff4U, 28U},
+    {0x0ffffff5U, 28U},
+    {0x0ffffff6U, 28U},
+    {0x0ffffff7U, 28U},
+    {0x0ffffff8U, 28U},
+    {0x0ffffff9U, 28U},
+    {0x0ffffffaU, 28U},
+    {0x0ffffffbU, 28U},
+    {0x00000014U, 6U},
+    {0x000003f8U, 10U},
+    {0x000003f9U, 10U},
+    {0x00000ffaU, 12U},
+    {0x00001ff9U, 13U},
+    {0x00000015U, 6U},
+    {0x000000f8U, 8U},
+    {0x000007faU, 11U},
+    {0x000003faU, 10U},
+    {0x000003fbU, 10U},
+    {0x000000f9U, 8U},
+    {0x000007fbU, 11U},
+    {0x000000faU, 8U},
+    {0x00000016U, 6U},
+    {0x00000017U, 6U},
+    {0x00000018U, 6U},
+    {0x00000000U, 5U},
+    {0x00000001U, 5U},
+    {0x00000002U, 5U},
+    {0x00000019U, 6U},
+    {0x0000001aU, 6U},
+    {0x0000001bU, 6U},
+    {0x0000001cU, 6U},
+    {0x0000001dU, 6U},
+    {0x0000001eU, 6U},
+    {0x0000001fU, 6U},
+    {0x0000005cU, 7U},
+    {0x000000fbU, 8U},
+    {0x00007ffcU, 15U},
+    {0x00000020U, 6U},
+    {0x00000ffbU, 12U},
+    {0x000003fcU, 10U},
+    {0x00001ffaU, 13U},
+    {0x00000021U, 6U},
+    {0x0000005dU, 7U},
+    {0x0000005eU, 7U},
+    {0x0000005fU, 7U},
+    {0x00000060U, 7U},
+    {0x00000061U, 7U},
+    {0x00000062U, 7U},
+    {0x00000063U, 7U},
+    {0x00000064U, 7U},
+    {0x00000065U, 7U},
+    {0x00000066U, 7U},
+    {0x00000067U, 7U},
+    {0x00000068U, 7U},
+    {0x00000069U, 7U},
+    {0x0000006aU, 7U},
+    {0x0000006bU, 7U},
+    {0x0000006cU, 7U},
+    {0x0000006dU, 7U},
+    {0x0000006eU, 7U},
+    {0x0000006fU, 7U},
+    {0x00000070U, 7U},
+    {0x00000071U, 7U},
+    {0x00000072U, 7U},
+    {0x000000fcU, 8U},
+    {0x00000073U, 7U},
+    {0x000000fdU, 8U},
+    {0x00001ffbU, 13U},
+    {0x0007fff0U, 19U},
+    {0x00001ffcU, 13U},
+    {0x00003ffcU, 14U},
+    {0x00000022U, 6U},
+    {0x00007ffdU, 15U},
+    {0x00000003U, 5U},
+    {0x00000023U, 6U},
+    {0x00000004U, 5U},
+    {0x00000024U, 6U},
+    {0x00000005U, 5U},
+    {0x00000025U, 6U},
+    {0x00000026U, 6U},
+    {0x00000027U, 6U},
+    {0x00000006U, 5U},
+    {0x00000074U, 7U},
+    {0x00000075U, 7U},
+    {0x00000028U, 6U},
+    {0x00000029U, 6U},
+    {0x0000002aU, 6U},
+    {0x00000007U, 5U},
+    {0x0000002bU, 6U},
+    {0x00000076U, 7U},
+    {0x0000002cU, 6U},
+    {0x00000008U, 5U},
+    {0x00000009U, 5U},
+    {0x0000002dU, 6U},
+    {0x00000077U, 7U},
+    {0x00000078U, 7U},
+    {0x00000079U, 7U},
+    {0x0000007aU, 7U},
+    {0x0000007bU, 7U},
+    {0x00007ffeU, 15U},
+    {0x000007fcU, 11U},
+    {0x00003ffdU, 14U},
+    {0x00001ffdU, 13U},
+    {0x0ffffffcU, 28U},
+    {0x000fffe6U, 20U},
+    {0x003fffd2U, 22U},
+    {0x000fffe7U, 20U},
+    {0x000fffe8U, 20U},
+    {0x003fffd3U, 22U},
+    {0x003fffd4U, 22U},
+    {0x003fffd5U, 22U},
+    {0x007fffd9U, 23U},
+    {0x003fffd6U, 22U},
+    {0x007fffdaU, 23U},
+    {0x007fffdbU, 23U},
+    {0x007fffdcU, 23U},
+    {0x007fffddU, 23U},
+    {0x007fffdeU, 23U},
+    {0x00ffffebU, 24U},
+    {0x007fffdfU, 23U},
+    {0x00ffffecU, 24U},
+    {0x00ffffedU, 24U},
+    {0x003fffd7U, 22U},
+    {0x007fffe0U, 23U},
+    {0x00ffffeeU, 24U},
+    {0x007fffe1U, 23U},
+    {0x007fffe2U, 23U},
+    {0x007fffe3U, 23U},
+    {0x007fffe4U, 23U},
+    {0x001fffdcU, 21U},
+    {0x003fffd8U, 22U},
+    {0x007fffe5U, 23U},
+    {0x003fffd9U, 22U},
+    {0x007fffe6U, 23U},
+    {0x007fffe7U, 23U},
+    {0x00ffffefU, 24U},
+    {0x003fffdaU, 22U},
+    {0x001fffddU, 21U},
+    {0x000fffe9U, 20U},
+    {0x003fffdbU, 22U},
+    {0x003fffdcU, 22U},
+    {0x007fffe8U, 23U},
+    {0x007fffe9U, 23U},
+    {0x001fffdeU, 21U},
+    {0x007fffeaU, 23U},
+    {0x003fffddU, 22U},
+    {0x003fffdeU, 22U},
+    {0x00fffff0U, 24U},
+    {0x001fffdfU, 21U},
+    {0x003fffdfU, 22U},
+    {0x007fffebU, 23U},
+    {0x007fffecU, 23U},
+    {0x001fffe0U, 21U},
+    {0x001fffe1U, 21U},
+    {0x003fffe0U, 22U},
+    {0x001fffe2U, 21U},
+    {0x007fffedU, 23U},
+    {0x003fffe1U, 22U},
+    {0x007fffeeU, 23U},
+    {0x007fffefU, 23U},
+    {0x000fffeaU, 20U},
+    {0x003fffe2U, 22U},
+    {0x003fffe3U, 22U},
+    {0x003fffe4U, 22U},
+    {0x007ffff0U, 23U},
+    {0x003fffe5U, 22U},
+    {0x003fffe6U, 22U},
+    {0x007ffff1U, 23U},
+    {0x03ffffe0U, 26U},
+    {0x03ffffe1U, 26U},
+    {0x000fffebU, 20U},
+    {0x0007fff1U, 19U},
+    {0x003fffe7U, 22U},
+    {0x007ffff2U, 23U},
+    {0x003fffe8U, 22U},
+    {0x01ffffecU, 25U},
+    {0x03ffffe2U, 26U},
+    {0x03ffffe3U, 26U},
+    {0x03ffffe4U, 26U},
+    {0x07ffffdeU, 27U},
+    {0x07ffffdfU, 27U},
+    {0x03ffffe5U, 26U},
+    {0x00fffff1U, 24U},
+    {0x01ffffedU, 25U},
+    {0x0007fff2U, 19U},
+    {0x001fffe3U, 21U},
+    {0x03ffffe6U, 26U},
+    {0x07ffffe0U, 27U},
+    {0x07ffffe1U, 27U},
+    {0x03ffffe7U, 26U},
+    {0x07ffffe2U, 27U},
+    {0x00fffff2U, 24U},
+    {0x001fffe4U, 21U},
+    {0x001fffe5U, 21U},
+    {0x03ffffe8U, 26U},
+    {0x03ffffe9U, 26U},
+    {0x0ffffffdU, 28U},
+    {0x07ffffe3U, 27U},
+    {0x07ffffe4U, 27U},
+    {0x07ffffe5U, 27U},
+    {0x000fffecU, 20U},
+    {0x00fffff3U, 24U},
+    {0x000fffedU, 20U},
+    {0x001fffe6U, 21U},
+    {0x003fffe9U, 22U},
+    {0x001fffe7U, 21U},
+    {0x001fffe8U, 21U},
+    {0x007ffff3U, 23U},
+    {0x003fffeaU, 22U},
+    {0x003fffebU, 22U},
+    {0x01ffffeeU, 25U},
+    {0x01ffffefU, 25U},
+    {0x00fffff4U, 24U},
+    {0x00fffff5U, 24U},
+    {0x03ffffeaU, 26U},
+    {0x007ffff4U, 23U},
+    {0x03ffffebU, 26U},
+    {0x07ffffe6U, 27U},
+    {0x03ffffecU, 26U},
+    {0x03ffffedU, 26U},
+    {0x07ffffe7U, 27U},
+    {0x07ffffe8U, 27U},
+    {0x07ffffe9U, 27U},
+    {0x07ffffeaU, 27U},
+    {0x07ffffebU, 27U},
+    {0x0ffffffeU, 28U},
+    {0x07ffffecU, 27U},
+    {0x07ffffedU, 27U},
+    {0x07ffffeeU, 27U},
+    {0x07ffffefU, 27U},
+    {0x07fffff0U, 27U},
+    {0x03ffffeeU, 26U},
+}};
+
+struct hpack_string_plan final {
+    std::size_t payload_bytes_{0};
+    bool huffman_{false};
+};
+
+[[nodiscard]] constexpr hpack_string_plan plan_hpack_string(std::string_view text) noexcept {
+    std::uint64_t total_bits = 0;
+    for (const char ch : text) {
+        total_bits += hpack_huffman_table[static_cast<unsigned char>(ch)].bits_;
+    }
+    const std::uint64_t huffman_bytes = (total_bits + 7U) / 8U;
+    if (huffman_bytes < text.size()) {
+        return {.payload_bytes_ = static_cast<std::size_t>(huffman_bytes), .huffman_ = true};
+    }
+    return {.payload_bytes_ = text.size(), .huffman_ = false};
+}
+
+inline void append_hpack_string(std::string& output, std::string_view text, hpack_string_plan plan) {
+    if (!plan.huffman_) {
+        // RFC 7541 §5.2: H=0 (raw octets), 7-bit length prefix.
+        append_hpack_integer(output, 0x00U, 7, text.size());
+        output.append(text);
+        return;
+    }
+    // RFC 7541 §5.2: H=1 (Huffman-encoded octets), 7-bit length prefix.
+    append_hpack_integer(output, 0x80U, 7, plan.payload_bytes_);
+    std::uint64_t accumulator = 0;
+    unsigned bits = 0;
+    for (const char ch : text) {
+        const auto entry = hpack_huffman_table[static_cast<unsigned char>(ch)];
+        accumulator = (accumulator << entry.bits_) | entry.code_;
+        bits += entry.bits_;
+        while (bits >= 8U) {
+            bits -= 8U;
+            output.push_back(static_cast<char>((accumulator >> bits) & 0xffU));
+        }
+    }
+    if (bits > 0U) {
+        const unsigned pad = 8U - bits;
+        const auto final_byte = static_cast<std::uint8_t>(((accumulator << pad) | ((std::uint64_t{1} << pad) - 1U)) & 0xffU);
+        output.push_back(static_cast<char>(final_byte));
+    }
+}
+
+[[nodiscard]] constexpr std::uint8_t hpack_static_status_index(std::uint16_t status) noexcept {
+    switch (status) {
+        case 200:
+            return 8;
+        case 204:
+            return 9;
+        case 206:
+            return 10;
+        case 304:
+            return 11;
+        case 400:
+            return 12;
+        case 404:
+            return 13;
+        case 500:
+            return 14;
+        default:
+            return 0;
+    }
+}
 
 }  // namespace detail
 
@@ -348,13 +796,78 @@ void hpack_encoder::encode_status_field(std::string& output, http_status_code st
 }
 
 void hpack_encoder::encode_header(std::string& output, std::string_view name, std::string_view value) {
-    detail::hpack_encoder deflater(0, true);
-    deflater.encode_one(output, name, value, false);
+    // RFC 7541 §7.1.3: sensitive fields always use never-indexed literals.
+    const bool never_index = detail::classify_http_field_name(name).never_indexed();
+    const auto match = detail::find_hpack_static_entry(name, value);
+    if (!never_index && match.exact_index_ != 0) {
+        if (output.size() == output.max_size()) {
+            throw std::length_error("HPACK block exceeds the output size limit");
+        }
+        // RFC 7541 §6.1: Indexed Header Field Representation (1xxxxxxx).
+        output.push_back(static_cast<char>(0x80U | match.exact_index_));
+        return;
+    }
+
+    std::size_t encoded_size = detail::hpack_integer_encoded_size(4, match.name_index_);
+    if (encoded_size > output.max_size() - output.size()) {
+        throw std::length_error("HPACK block exceeds the output size limit");
+    }
+    const auto add_checked = [&output, &encoded_size](std::size_t bytes) {
+        if (bytes > output.max_size() - output.size() - encoded_size) {
+            throw std::length_error("HPACK block exceeds the output size limit");
+        }
+        encoded_size += bytes;
+    };
+    const auto name_plan = match.name_index_ == 0 ? detail::plan_hpack_string(name) : detail::hpack_string_plan{};
+    const auto value_plan = detail::plan_hpack_string(value);
+    if (match.name_index_ == 0) {
+        add_checked(detail::hpack_integer_encoded_size(7, name_plan.payload_bytes_));
+        add_checked(name_plan.payload_bytes_);
+    }
+    add_checked(detail::hpack_integer_encoded_size(7, value_plan.payload_bytes_));
+    add_checked(value_plan.payload_bytes_);
+
+    // Preserve inputs that alias output (including its NUL terminator) before mutating output.
+    std::string owned_name;
+    std::string owned_value;
+    if (match.name_index_ == 0 && detail::http_text_aliases_string(name, output)) {
+        owned_name.assign(name);
+        name = owned_name;
+    }
+    if (detail::http_text_aliases_string(value, output)) {
+        owned_value.assign(value);
+        value = owned_value;
+    }
+
+    output.reserve(output.size() + encoded_size);
+    // RFC 7541 §6.2.2 (without indexing: 0000xxxx) / §6.2.3 (never indexed: 0001xxxx).
+    const std::uint8_t prefix_mask = never_index ? std::uint8_t{0x10U} : std::uint8_t{0x00U};
+    detail::append_hpack_integer(output, prefix_mask, 4, match.name_index_);
+    if (match.name_index_ == 0) {
+        detail::append_hpack_string(output, name, name_plan);
+    }
+    detail::append_hpack_string(output, value, value_plan);
 }
 
 void hpack_encoder::encode_status(std::string& output, http_status_code status) {
+    if (const auto static_index = detail::hpack_static_status_index(status.value()); static_index != 0) {
+        if (output.size() == output.max_size()) {
+            throw std::length_error("HPACK block exceeds the output size limit");
+        }
+        output.push_back(static_cast<char>(0x80U | static_index));
+        return;
+    }
     const auto token = detail::http_status_code_token(status);
-    encode_header(output, ":status", detail::http_status_code_token_view(token));
+    const auto token_view = detail::http_status_code_token_view(token);
+    const auto token_plan = detail::plan_hpack_string(token_view);
+    const std::size_t encoded_size = 2 + token_plan.payload_bytes_;
+    if (encoded_size > output.max_size() - output.size()) {
+        throw std::length_error("HPACK block exceeds the output size limit");
+    }
+    output.reserve(output.size() + encoded_size);
+    // Static index 8 is ":status"; literal without indexing (0000 1000 = 0x08).
+    output.push_back(static_cast<char>(0x08U));
+    detail::append_hpack_string(output, token_view, token_plan);
 }
 
 }  // namespace ruvia

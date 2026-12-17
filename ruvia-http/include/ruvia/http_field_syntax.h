@@ -182,11 +182,13 @@ namespace detail {
     return is_valid_http_field_value_bytes(value);
 }
 
-// 校验单个出站响应字段：上述名称/规范化值语法及响应发送方的已知字段
-// 语义（Content-Type、Content-Encoding、Trailer），不分配内存。
-// 不应用请求专属字段语义或请求托管字段黑名单，不用于接收方校验。
-// 调用方仍负责重复字段、版本相关连接/分帧规则、应用禁改字段政策和
-// 完整响应约束；返回 true 不代表该字段在任意响应上下文中都可发送。
+// Validates a single outbound response field: name/normalized-value syntax and
+// response-sender semantics for known fields (Content-Type, Content-Encoding,
+// Trailer), without allocating. Does not apply request-only semantics,
+// request-managed field bans, or recipient checks. Callers remain responsible
+// for duplicate fields, version-specific connection/framing rules, application
+// policies, and whole-response constraints; returning true does not guarantee
+// the field is sendable in every response context.
 [[nodiscard]] bool is_valid_http_response_field(std::string_view name, std::string_view value) noexcept;
 
 // Index of the next `delimiter` at or after `start` that is outside an RFC 9110

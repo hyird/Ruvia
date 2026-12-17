@@ -1330,14 +1330,15 @@ TEST(Ruvia, empty_file_ranges_remain_segments_after_response_moves) {
         }, [&](const http_response& target) {
             EXPECT_EQ(target.body_segment_count(), std::size_t{1});
             const auto segment = target.body_segment(0);
-            EXPECT_TRUE(segment.bytes_.empty());
-            EXPECT_TRUE(segment.file_.has_value());
-            if (segment.file_) {
-                EXPECT_TRUE(std::filesystem::path(segment.file_->native_path()) == path);
-                EXPECT_EQ(segment.file_->size(), size);
-                EXPECT_EQ(segment.file_->offset(), size);
-                EXPECT_EQ(segment.file_->length(), std::uint64_t{0});
-                EXPECT_TRUE(segment.file_->identity() == identity);
+            EXPECT_TRUE(segment.is_file());
+            EXPECT_TRUE(segment.bytes().empty());
+            EXPECT_TRUE(segment.file() != nullptr);
+            if (const auto* segment_file = segment.file()) {
+                EXPECT_TRUE(std::filesystem::path(segment_file->native_path()) == path);
+                EXPECT_EQ(segment_file->size(), size);
+                EXPECT_EQ(segment_file->offset(), size);
+                EXPECT_EQ(segment_file->length(), std::uint64_t{0});
+                EXPECT_TRUE(segment_file->identity() == identity);
             }
             EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, target).content_length(), std::uint64_t{0});
         });

@@ -44,6 +44,9 @@ public:
 
 private:
     [[nodiscard]] task<void> receive(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser);
+    [[nodiscard]] task<http1_parsed_client_response_head> receive_response_head(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser, std::size_t& head_bytes);
+    [[nodiscard]] bool publish_response_head(const http_client_request_storage& request, http_client_response_state& state_value, http1_parsed_client_response_head& head, std::size_t head_bytes);
+    [[nodiscard]] task<void> receive_response_body(const http_client_request_storage& request, http_client_response_state& state_value, const http1_client_response_plan& plan, bool& head_notified);
     [[nodiscard]] task<void> wait_for_body_space(http_client_response_state& state_value);
     void expire_tunnel() noexcept;
     [[nodiscard]] task<void> write_tunnel_output(http_client_output_queue& output, client_tcp_tunnel& tunnel, std::exception_ptr& failure);

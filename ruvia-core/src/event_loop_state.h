@@ -56,6 +56,8 @@ struct attached_context final {
     worker_ref worker_;
     worker_stop_chain stop_;
     move_only_function<void(std::exception_ptr) noexcept> failure_;
+    std::mutex stop_listeners_mutex_;
+    std::vector<std::weak_ptr<event_loop_stop_listener>> stop_listeners_;
 };
 
 // A standalone worker_runtime that exposes its loop through
@@ -140,15 +142,12 @@ private:
     void seal_retirement() noexcept;
     void defer_finalize_stop() noexcept;
     void finalize_stop() noexcept;
-    void cancel_unstarted_stop_listeners() noexcept;
+    static void cancel_unstarted_stop_listeners(attached_context& attached) noexcept;
 
     // The stop transition and all three kinds of admission serialize here.
     std::mutex retirement_mutex_;
     retirement_phase phase_{retirement_phase::open};
     std::size_t pending_work_{};
-
-    std::mutex stop_listeners_mutex_;
-    std::vector<std::weak_ptr<event_loop_stop_listener>> stop_listeners_;
 };
 
 }  // namespace ruvia::detail

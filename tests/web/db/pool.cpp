@@ -910,6 +910,7 @@ TEST(Ruvia, db_error_carries_category_and_native_diagnostics) {
         {.kind_ = ruvia::db_error_kind::unique_violation, .sqlstate_ = "23505", .constraint_name_ = "uq_jobs_key"});
     const ruvia::db_error cancelled(ruvia::backend_error_code::cancelled, ruvia::db_driver::postgresql, "cancelled");
     const ruvia::db_error closing(ruvia::backend_error_code::closing, ruvia::db_driver::mariadb, "closing");
+    const ruvia::db_error io_failure(ruvia::backend_error_code::io_error, ruvia::db_driver::postgresql, "io failure");
     EXPECT_TRUE(timeout.code() == ruvia::backend_error_code::timeout);
     EXPECT_TRUE(timeout.kind() == ruvia::db_error_kind::statement_timeout);
     EXPECT_TRUE(timeout.driver() == ruvia::db_driver::mariadb);
@@ -925,6 +926,8 @@ TEST(Ruvia, db_error_carries_category_and_native_diagnostics) {
     EXPECT_TRUE(!cancelled.sqlstate());
     EXPECT_TRUE(!cancelled.constraint_name());
     EXPECT_TRUE(closing.code() == ruvia::backend_error_code::closing);
+    EXPECT_TRUE(io_failure.code() == ruvia::backend_error_code::io_error);
+    EXPECT_TRUE(io_failure.kind() == ruvia::db_error_kind::connection_lost);
     EXPECT_TRUE(timeout.code() == std::errc::timed_out);
     EXPECT_TRUE(cancelled.code() == std::errc::operation_canceled);
     EXPECT_TRUE(unique_violation.code() == ruvia::backend_error_code::command_failed);
@@ -2650,6 +2653,83 @@ TEST(Ruvia, db_pool_close_slot_wakes_unbounded_tls_preparation_waiter) {
     std::move(hold).take_value();
     loop.submit(client.shutdown()).take_value().take_value();
     pool.join();
+}
+
+TEST(Ruvia, db_registry_multi_alias_connect_rolls_back_on_partial_failure_and_bounds_concurrency) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+
+    for (const auto driver : database_drivers) {
+        const auto proto = driver == db_driver::postgresql ? peer_type::protocol::postgresql : peer_type::protocol::mariadb;
+
+        // Full startup with >4 aliases exercises the bounded concurrent alias worker loop.
+        {
+            peer_type peer0(proto, false, peer_type::after_startup::idle);
+            peer_type peer1(proto, false, peer_type::after_startup::idle);
+            peer_type peer2(proto, false, peer_type::after_startup::idle);
+            peer_type peer3(proto, false, peer_type::after_startup::idle);
+            peer_type peer4(proto, false, peer_type::after_startup::idle);
+            test_app app;
+            app.install(use_db(db_registration_config{.alias_ = "default", .config_ = peer0.config(driver)}))
+                .install(use_db(db_registration_config{.alias_ = "a1", .config_ = peer1.config(driver)}))
+                .install(use_db(db_registration_config{.alias_ = "a2", .config_ = peer2.config(driver)}))
+                .install(use_db(db_registration_config{.alias_ = "a3", .config_ = peer3.config(driver)}))
+                .install(use_db(db_registration_config{.alias_ = "a4", .config_ = peer4.config(driver)}))
+                .controllers<db_public_contract_test::contract_db_install_controller>();
+            const auto resp = app.dispatch(test_request::get("/contract-db-install/default"));
+            EXPECT_EQ(resp.status(), http_status::ok);
+            EXPECT_EQ(resp.body(), "configured");
+            EXPECT_EQ(peer0.startups(), std::size_t{1});
+            EXPECT_EQ(peer1.startups(), std::size_t{1});
+            EXPECT_EQ(peer2.startups(), std::size_t{1});
+            EXPECT_EQ(peer3.startups(), std::size_t{1});
+            EXPECT_EQ(peer4.startups(), std::size_t{1});
+        }
+
+        // Partial failure must cancel slow sibling connects promptly and disconnect already-connected aliases.
+        {
+            peer_type ok1(proto, false, peer_type::after_startup::idle);
+            peer_type ok2(proto, false, peer_type::after_startup::idle);
+            peer_type failing(proto, true, peer_type::after_startup::idle);
+            peer_type slow1(proto, true, peer_type::after_startup::idle);
+            peer_type slow2(proto, true, peer_type::after_startup::idle);
+
+            auto ok1_cfg = ok1.config(driver);
+            ok1_cfg.connect_timeout_ = std::chrono::seconds(5);
+            auto ok2_cfg = ok2.config(driver);
+            ok2_cfg.connect_timeout_ = std::chrono::seconds(5);
+            auto failing_cfg = failing.config(driver);
+            failing_cfg.connect_timeout_ = std::chrono::milliseconds(150);
+            auto slow1_cfg = slow1.config(driver);
+            slow1_cfg.connect_timeout_ = std::chrono::seconds(10);
+            auto slow2_cfg = slow2.config(driver);
+            slow2_cfg.connect_timeout_ = std::chrono::seconds(10);
+
+            test_app app;
+            app.install(use_db(db_registration_config{.alias_ = "ok1", .config_ = ok1_cfg}))
+                .install(use_db(db_registration_config{.alias_ = "ok2", .config_ = ok2_cfg}))
+                .install(use_db(db_registration_config{.alias_ = "failing", .config_ = failing_cfg}))
+                .install(use_db(db_registration_config{.alias_ = "slow1", .config_ = slow1_cfg}))
+                .install(use_db(db_registration_config{.alias_ = "slow2", .config_ = slow2_cfg}))
+                .controllers<db_public_contract_test::contract_db_install_controller>();
+
+            const auto started = std::chrono::steady_clock::now();
+            bool timed_out = false;
+            try {
+                (void)app.dispatch(test_request::get("/contract-db-install/default"));
+                ADD_FAILURE() << "expected multi-alias startup timeout";
+            } catch (const db_error& error) {
+                timed_out = error.code() == backend_error_code::timeout;
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            EXPECT_TRUE(timed_out);
+            EXPECT_LT(elapsed, std::chrono::seconds(5));
+            ok1.wait_for_disconnects();
+            ok2.wait_for_disconnects();
+            EXPECT_EQ(ok1.startups(), std::size_t{1});
+            EXPECT_EQ(ok2.startups(), std::size_t{1});
+        }
+    }
 }
 
 #ifdef RUVIA_ENABLE_POSTGRESQL

@@ -148,7 +148,7 @@ tl::expected<http3_connection::impl::stream_state*, http_response_head_error> ht
     if (!native_id) {
         return tl::unexpected(http_response_head_error::closed);
     }
-    if (role_ != http_connection_role::server || !control_streams_bound_) {
+    if (role_ != http_connection_role::server || !control_streams_bound()) {
         return tl::unexpected(http_response_head_error::invalid_state);
     }
     auto* stream = find_stream(*native_id);
@@ -305,10 +305,10 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
         return http_submit_status::closed;
     }
     const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (role_ != http_connection_role::client || !control_streams_bound_ || !native_id || (*native_id & 3) != 0) {
+    if (role_ != http_connection_role::client || !control_streams_bound() || !native_id || (*native_id & 3) != 0) {
         return http_submit_status::invalid_state;
     }
-    if (local_draining_ || peer_draining_) {
+    if (drain_.draining()) {
         return http_submit_status::closed;
     }
     auto extended_connect = http_submit_status::accepted;
@@ -536,7 +536,7 @@ http_submit_status http3_connection::submit_interim_response_head(http_stream_id
     if (stream->write_aborted()) {
         return http_submit_status::closed;
     }
-    if (!impl_->control_streams_bound_ || !stream->received_head() || stream->head_submitted()) {
+    if (!impl_->control_streams_bound() || !stream->received_head() || stream->head_submitted()) {
         return http_submit_status::invalid_state;
     }
     http3_field_list fields;
@@ -624,7 +624,7 @@ http_submit_status http3_connection::submit_origin_advertisement(argument_list<s
     if (impl_->connection_error_) {
         return http_submit_status::closed;
     }
-    if (impl_->role_ != http_connection_role::server || !impl_->control_streams_bound_ || drain_final()) {
+    if (impl_->role_ != http_connection_role::server || !impl_->control_streams_bound() || drain_final()) {
         return http_submit_status::invalid_state;
     }
     return impl_->control_output_.queue(origins.span(), impl_->max_stream_output_bytes_);
@@ -635,7 +635,7 @@ http_submit_status http3_connection::submit_priority_update(http_stream_id strea
         return http_submit_status::closed;
     }
     const auto native_id = detail::try_http3_stream_id(stream_id);
-    if (impl_->role_ != http_connection_role::client || !impl_->control_streams_bound_ || !native_id || (*native_id & 3) != 0) {
+    if (impl_->role_ != http_connection_role::client || !impl_->control_streams_bound() || !native_id || (*native_id & 3) != 0) {
         return http_submit_status::invalid_state;
     }
     std::array<char, 32> encoded{};

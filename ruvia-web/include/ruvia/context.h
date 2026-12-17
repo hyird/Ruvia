@@ -569,7 +569,7 @@ public:
     multipart_reader multipart_stream() && = delete;
 
     // 显式跨替换策略，只在最终交付/stream commit/升级握手时应用一次，也覆盖
-    // error() 与抛出的错误；builder 不继承它。在 next() 前写入的 header 覆盖
+    // error_response() / respond_error() 与抛出的错误；builder 不继承它。在 next() 前写入的 header 覆盖
     // handler 的同名字段。header/cookie 覆盖同名或同 cookie 身份的响应字段；
     // append 保留重复语义。
     // 警告：显式 response_overrides().status() 也覆盖错误响应；默认不强制任何状态。
@@ -776,8 +776,8 @@ public:
     task<std::vector<multipart_part>> read_multipart(operation_options = {}) && = delete;
 
     // The exception that failed the current middleware/handler dispatch, or
-    // null. Distinct from error(status) / error(http_error_view) which
-    // constructs an error response.
+    // null. Distinct from error_response(status) / error_response(http_error_view)
+    // which constructs an error response.
     [[nodiscard]] std::exception_ptr exception() const noexcept {
         return error_;
     }
@@ -814,13 +814,13 @@ public:
     [[nodiscard]] std::string url_for(std::string_view pattern, argument_list<std::string_view> values = {}) const;
 
     // 明确后处理已 respond 的缓冲响应；尚无响应或已提交时修改抛 logic_error。
-    // 字段只属于当前响应，下一次替换不继承；跨替换字段显式写入 policy()。
+    // 字段只属于当前响应，下一次替换不继承；跨替换字段显式写入 response_overrides()。
     [[nodiscard]] context_response_editor edit_response() & noexcept {
         return context_response_editor(*this, context_response_editor::target_type::selected);
     }
     context_response_editor edit_response() && = delete;
 
-    // 只读观察已选择的缓冲响应（不包含尚待应用的 policy）；没有响应则为 nullptr。
+    // 只读观察已选择的缓冲响应（不包含尚待应用的 response_overrides）；没有响应则为 nullptr。
     [[nodiscard]] const http_response* response() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_response* response() const&& = delete;
 

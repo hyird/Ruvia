@@ -62,16 +62,16 @@ enum class forwarded_body_change : std::uint8_t {
 };
 
 [[nodiscard]] forwarded_body_change forwarded_body_changes(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output) noexcept {
-    if (state.consumed_body_bytes_ != 0) {
+    if (state.body_.consumed_bytes_ != 0) {
         return forwarded_body_change::shortened;
     }
-    if (state.body_decoded_) {
+    if (state.flags_.body_decoded_) {
         return forwarded_body_change::decoded;
     }
-    const bool upstream_head = state.request_method_ == http_known_method::head;
+    const bool upstream_head = state.head_.request_method_ == http_known_method::head;
     const bool downstream_head = output.request_method_ == http_known_method::head;
-    if (upstream_head != downstream_head && state.content_length_ != 0 &&
-        plan_http_response_body(http_known_method::get, state.status_.status()).status_allows_body()) {
+    if (upstream_head != downstream_head && state.head_.content_length_ != 0 &&
+        plan_http_response_body(http_known_method::get, state.head_.status_.status()).status_allows_body()) {
         return downstream_head ? forwarded_body_change::content_suppressed : forwarded_body_change::representation_missing;
     }
     return forwarded_body_change::unchanged;
@@ -126,18 +126,18 @@ void announce_forwarded_trailers(detail::inline_http_header_views<>& headers, st
 }
 
 void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output, forwarded_body_change change) {
-    const auto status = state.status_.status();
+    const auto status = state.head_.status_.status();
     if (status == http_status::partial_content && change == forwarded_body_change::shortened) {
         // The original Content-Range or multipart sections no longer describe
         // an arbitrary suffix of the body (RFC 9110 §15.3.7).
         throw std::logic_error("cannot forward a partially consumed 206 response with its original range metadata");
     }
     const auto body_plan = plan_http_response_body(output.request_method_, status);
-    if (state.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
+    if (state.flags_.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
         throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");
     }
     auto& head = detail::context_access::stream_head(output.context_);
-    const auto& fields = state.headers_;
+    const auto& fields = state.head_.headers_;
     const auto nominated = parse_http_connection_nominated_fields(fields);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
@@ -174,19 +174,19 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     }
     std::optional<std::uint64_t> length;
     if (body_plan.explicit_content_length_allowed()) {
-        if (state.request_method_ == http_known_method::head && !body_plan.body_suppressed()) {
+        if (state.head_.request_method_ == http_known_method::head && !body_plan.body_suppressed()) {
             // A HEAD's representation length is not a body available to forward.
             length = 0;
-        } else if (state.content_length_ && saw_content_length &&
+        } else if (state.head_.content_length_ && saw_content_length &&
             !saw_transfer_encoding &&
             !is_http_hop_by_hop_or_nominated_field("content-length", nominated) &&
-            (state.framing_ == http_client_response_framing::fixed_length || state.framing_ == http_client_response_framing::none || state.framing_ == http_client_response_framing::stream)) {
+            (state.head_.framing_ == http_client_response_framing::fixed_length || state.head_.framing_ == http_client_response_framing::none || state.head_.framing_ == http_client_response_framing::stream)) {
             // Raw wire length survives decoding in state, but not in normalized
             // fields. Only an unchanged representation has a usable length.
-            length = *state.content_length_ - (std::min)(*state.content_length_, state.consumed_body_bytes_);
+            length = *state.head_.content_length_ - (std::min)(*state.head_.content_length_, state.body_.consumed_bytes_);
         }
         if (output.protocol_version_ == http_protocol_version::http11 &&
-            (!state.trailers_.empty() || (state.framing_ == http_client_response_framing::stream && !state.receive_complete()))) {
+            (!state.head_.trailers_.empty() || (state.head_.framing_ == http_client_response_framing::stream && !state.receive_complete()))) {
             // Multiplexed streams may still deliver unannounced trailing fields.
             // HTTP/1.1 needs chunked to preserve them without buffering the body.
             length.reset();
@@ -203,18 +203,18 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
 
 // finish() copies the selected fields before returning its cold task.
 task<void> finish_forwarded_response(response_stream_writer& writer, const detail::http_client_response_state& state, forwarded_body_change change, const operation_steps& steps) {
-    if (state.trailers_.empty()) {
+    if (state.head_.trailers_.empty()) {
         return writer.finish({}, state.downstream_step(steps));
     }
-    detail::inline_http_header_views trailers(state.trailers_.size());
+    detail::inline_http_header_views trailers(state.head_.trailers_.size());
     std::string weak_etag;
-    const auto nominated = parse_http_connection_nominated_fields(state.headers_);
+    const auto nominated = parse_http_connection_nominated_fields(state.head_.headers_);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
     const bool decoded = change == forwarded_body_change::decoded;
-    const auto etag = decoded ? find_unique_http_header(state.trailers_, "etag") : http_unique_field_lookup{};
-    for (const auto& field : state.trailers_) {
+    const auto etag = decoded ? find_unique_http_header(state.head_.trailers_, "etag") : http_unique_field_lookup{};
+    for (const auto& field : state.head_.trailers_) {
         if (is_http_hop_by_hop_trailer_field(field.name(), nominated) || describes_original_bytes(field.name(), change)) {
             continue;
         }
@@ -247,13 +247,13 @@ namespace detail {
 template <>
 task<tl::expected<void, http_client_failure>> http_client_response_state::consume_body<void>(operation_options operation, http_client_response_output output) {
     auto& state_value = *this;
-    auto activity = acquire_lane(state_value.body_operation_active_, "HTTP client response body operation is already active");
+    auto activity = acquire_lane(state_value.flags_.body_operation_active_, "HTTP client response body operation is already active");
     const operation_steps steps(operation);
     auto change = forwarded_body_change::unchanged;
     bool forwarded_head = false;
     const auto require_source = [&state_value] {
         state_value.rethrow_response_failure();
-        if (state_value.pool_closed_) {
+        if (state_value.flags_.pool_closed_) {
             throw state_value.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body forwarding failed");
         }
     };
@@ -290,7 +290,7 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
                 promote_pending_body();
             }
             const auto buffered = state_value.buffered_body();
-            if (state_value.offset_ == buffered.size()) {
+            if (state_value.body_.offset_ == buffered.size()) {
                 require_source();
                 state_value.discard_response_body();
                 if (output.forwarded_) {
@@ -302,20 +302,20 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
                 }
                 co_return tl::expected<void, http_client_failure>{};
             }
-            const auto chunk = buffered.substr(state_value.offset_);
+            const auto chunk = buffered.substr(state_value.body_.offset_);
             try {
                 co_await streaming_access::write_borrowed(output.writer_, chunk, state_value.downstream_step(steps));
             } catch (...) {
                 state_value.rethrow_downstream_failure(steps);
             }
-            state_value.offset_ += chunk.size();
-            state_value.consumed_body_bytes_ = saturating_add(state_value.consumed_body_bytes_, static_cast<std::uint64_t>(chunk.size()));
+            state_value.body_.offset_ += chunk.size();
+            state_value.body_.consumed_bytes_ = saturating_add(state_value.body_.consumed_bytes_, static_cast<std::uint64_t>(chunk.size()));
         }
     } catch (const http_client_error& error) {
         // A terminal upstream failure must not let handler return synthesize
         // a clean end-of-body. A body-only local read interrupt, unlike a
         // failed exchange, leaves the source available to resume.
-        if (forwarded_head || (!output.forwarded_ && (state_value.failure_ || state_value.pool_closed_))) {
+        if (forwarded_head || (!output.forwarded_ && (state_value.failure_ || state_value.flags_.pool_closed_))) {
             streaming_access::abort_committed(output.writer_);
         }
         co_return tl::unexpected(http_client_failure::from_error(error));

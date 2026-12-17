@@ -399,8 +399,8 @@ struct http1_connection_session final {
     http_server_session_config& listener_;
     server_byte_stream& stream_;
     connection_scanner::entry& scanner_entry_;
-    // The connection's route services, bound to its inbound buffer budget.
-    context_services& route_services_;
+    // The connection's immutable services block, bound to its inbound buffer budget.
+    const connection_context_services& connection_services_;
     inbound_buffer_account& inbound_buffers_;
     http1_request_sequence& request_sequence_;
     const http_request_admission_policy& admission_policy_;
@@ -456,6 +456,7 @@ template <typename make_completion_type>
 
 struct http1_request_body_route_state final {
     std::optional<body_reader_binding<stream_body_reader>> body_;
+    context_request_body_binding binding_{};
 
     static task<std::string_view> read_all_body(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation) {
         return static_cast<stream_body_reader*>(target)->read_all(body, reservation, max_bytes, std::move(operation));
@@ -463,12 +464,17 @@ struct http1_request_body_route_state final {
 
     void emplace(server_byte_stream& stream, inbound_buffer_account* inbound_buffers, std::string_view body_and_pipeline, http1_request_body_plan body_plan, protocol_byte_limit body_limit_value, connection_scanner::entry& scanner_entry, http_interim_response_output& interim_output, const worker_ref& worker) {
         body_.emplace(worker, stream, inbound_buffers, body_and_pipeline, body_plan, body_limit_value, scanner_entry, interim_output, worker);
+        binding_ = {
+            .wire_body_reader_ = &body_->facade(),
+            .wire_read_all_target_ = &body_->reader(),
+            .wire_read_all_fn_ = &read_all_body,
+            .trailers_ = &body_->reader().trailers(),
+        };
     }
 
-    [[nodiscard]] context_services with_body(const context_services& base_services) noexcept {
+    [[nodiscard]] context_services with_body(const context_services& base_services) const noexcept {
         auto services = base_services;
-        services.bind_request_body(body_->facade(), &body_->reader(), &read_all_body);
-        services.bind_request_trailers(body_->reader().trailers());
+        services.bind_request_body_binding(binding_);
         return services;
     }
 

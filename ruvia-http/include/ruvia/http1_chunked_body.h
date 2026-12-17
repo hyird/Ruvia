@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -102,6 +103,61 @@ struct http1_chunked_body_decoder_options final {
     http1_trailer_message trailer_message_{http1_trailer_message::request};
 };
 
+namespace detail {
+
+// Shared HTTP/1 chunk framing state machine used by both
+// http1_chunked_body_decoder and http1_chunk_cursor.
+class http1_chunk_framing_core final {
+public:
+    using pull_step = std::variant<decode_need_input, decode_output, const http_header_block*, http1_chunk_decode_error>;
+
+    explicit http1_chunk_framing_core(http1_chunked_body_decoder_options config = {}) noexcept :
+        body_limit_(config.body_limit_),
+        obs_fold_(config.obs_fold_),
+        trailer_message_(config.trailer_message_) {}
+    ~http1_chunk_framing_core();
+    http1_chunk_framing_core(const http1_chunk_framing_core&) = delete;
+    http1_chunk_framing_core& operator=(const http1_chunk_framing_core&) = delete;
+    http1_chunk_framing_core(http1_chunk_framing_core&&) noexcept;
+    http1_chunk_framing_core& operator=(http1_chunk_framing_core&&) noexcept;
+
+    [[nodiscard]] pull_step pull(std::string_view available RUVIA_LIFETIMEBOUND, std::size_t& cursor) & RUVIA_LIFETIMEBOUND;
+    [[nodiscard]] std::optional<http1_chunk_decode_error> commit_payload(std::string_view available, std::size_t& cursor, std::size_t consumed_payload_bytes) noexcept;
+    [[nodiscard]] codec_state state() const noexcept;
+    [[nodiscard]] bool has_remaining_payload() const noexcept {
+        return remaining_ != 0;
+    }
+    [[nodiscard]] http_header_block extract_trailers() & noexcept;
+    void retire_trailers() noexcept;
+    void reset() noexcept;
+
+private:
+    enum class progress : std::uint8_t {
+        size_line,
+        body,
+        delimiter,
+        trailers,
+        complete,
+    };
+
+    protocol_byte_limit body_limit_;
+    http1_trailer_obs_fold obs_fold_;
+    // A failed decoder keeps reporting its error without consuming input.
+    std::variant<progress, http1_chunk_decode_error> state_{progress::size_line};
+    // Bytes of the pending size line or trailer section already scanned for LF.
+    std::size_t size_line_search_offset_{0};
+    std::size_t trailer_search_offset_{0};
+    std::size_t remaining_{0};
+    std::size_t decoded_bytes_{0};
+    // Charged size-line bytes beyond the shortest hex size; never exceeds
+    // max_http_header_bytes.
+    std::size_t framing_overhead_bytes_{0};
+    http1_trailer_message trailer_message_;
+    http_header_block trailers_;
+};
+
+}  // namespace detail
+
 // Incremental sans-I/O HTTP/1 chunk framing decoder. Payload views borrow the
 // supplied input and remain valid only until it is modified;
 // incomplete framing stays unconsumed for the caller to retain. The body limit
@@ -153,28 +209,7 @@ public:
     void reset() noexcept;
 
 private:
-    enum class progress : std::uint8_t {
-        size_line,
-        body,
-        delimiter,
-        trailers,
-        complete,
-    };
-
-    protocol_byte_limit body_limit_;
-    http1_trailer_obs_fold obs_fold_;
-    // A failed decoder keeps reporting its error without consuming input.
-    std::variant<progress, http1_chunk_decode_error> state_{progress::size_line};
-    // Bytes of the pending size line or trailer section already scanned for LF.
-    std::size_t size_line_search_offset_{0};
-    std::size_t trailer_search_offset_{0};
-    std::size_t remaining_{0};
-    std::size_t decoded_bytes_{0};
-    // Charged size-line bytes beyond the shortest hex size; never exceeds
-    // max_http_header_bytes.
-    std::size_t framing_overhead_bytes_{0};
-    http1_trailer_message trailer_message_;
-    http_header_block trailers_;
+    detail::http1_chunk_framing_core core_;
 };
 
 [[nodiscard]] inline http_protocol_error make_http_protocol_error(http1_chunk_decode_error error) noexcept {

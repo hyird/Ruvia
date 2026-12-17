@@ -4,10 +4,13 @@
 #include <exception>
 #include <system_error>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -122,11 +125,43 @@ db_socket_wait_result db_slot_socket::readiness_awaiter::await_resume() const {
     return result_;
 }
 
-std::error_code db_slot_socket::attach(native_socket_type driver_socket) noexcept {
+bool db_slot_socket::same_underlying_socket(native_socket_type driver_socket) noexcept {
+#if defined(_WIN32)
+    if (!socket_.is_open()) {
+        return false;
+    }
+    using compare_object_handles_fn = BOOL(WINAPI*)(HANDLE, HANDLE);
+    static const compare_object_handles_fn compare_handles = []() noexcept -> compare_object_handles_fn {
+        const HMODULE kernelbase = ::GetModuleHandleW(L"kernelbase.dll");
+        if (kernelbase == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<compare_object_handles_fn>(::GetProcAddress(kernelbase, "CompareObjectHandles"));
+    }();
+    if (compare_handles == nullptr) {
+        return false;
+    }
+    return compare_handles(
+               reinterpret_cast<HANDLE>(static_cast<SOCKET>(driver_socket)),
+               reinterpret_cast<HANDLE>(socket_.native_handle())) != FALSE;
+#else
+    if (!descriptor_.is_open()) {
+        return false;
+    }
+    struct stat driver_stat{};
+    struct stat duplicate_stat{};
+    if (::fstat(driver_socket, &driver_stat) != 0 || ::fstat(descriptor_.native_handle(), &duplicate_stat) != 0) {
+        return false;
+    }
+    return driver_stat.st_ino != 0 && driver_stat.st_dev == duplicate_stat.st_dev && driver_stat.st_ino == duplicate_stat.st_ino;
+#endif
+}
+
+std::error_code db_slot_socket::attach(native_socket_type driver_socket, bool verify_identity) noexcept {
     if (driver_socket == invalid_socket) {
         return std::make_error_code(std::errc::bad_file_descriptor);
     }
-    if (source_ == driver_socket) {
+    if (source_ == driver_socket && (!verify_identity || same_underlying_socket(driver_socket))) {
         return {};
     }
     close();

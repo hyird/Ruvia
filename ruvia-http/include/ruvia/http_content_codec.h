@@ -209,6 +209,10 @@ public:
         recycle();
     }
 
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return encoder_ != nullptr;
+    }
+
     [[nodiscard]] http_content_encoder& encoder() & noexcept RUVIA_LIFETIMEBOUND {
         return *encoder_;
     }

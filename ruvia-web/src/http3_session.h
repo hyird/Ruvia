@@ -367,7 +367,7 @@ private:
     std::string client_certificate_;
     std::optional<tls_served_certificate> served_certificate_;
     inbound_buffer_account inbound_buffers_;
-    std::optional<context_services> base_services_;
+    std::optional<connection_context_services> base_services_;
     http_request_admission_policy admission_policy_;
     multiplexed_session_termination termination_;
     worker_signal write_signal_;

@@ -407,7 +407,7 @@ int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, vo
         const bool client = self.role_ == http_connection_role::client;
         const auto cutoff = static_cast<http_stream_id>(id);
         const bool notice = cutoff == (client ? NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID : NGHTTP3_SHUTDOWN_NOTICE_PUSH_ID);
-        self.peer_draining_ = true;
+        self.drain_.mark_peer_draining();
         self.progress_.mark_wake_all();
         self.events_.push(http3_goaway_event(notice ? std::nullopt : std::optional<http_stream_id>(cutoff)));
         // A server's notice is still an inclusive cutoff at the last request ID.

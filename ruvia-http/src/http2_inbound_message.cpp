@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -298,7 +299,7 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     stream->reserve_push(http2_push_reservation::remote, decoder.known_method());
     ++received_stream_progress_;
     abuse_budgets_.refund_non_progress_frames();
-    events_.push(http2_event(http2_push_promise_event{associated_id, promised_id, std::move(request)}));
+    events_.push(http2_event(std::make_unique<http2_push_promise_event>(http2_push_promise_event{associated_id, promised_id, std::move(request)})));
 }
 
 void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
@@ -308,7 +309,7 @@ void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
     const auto promised_id = header_block_->promised_stream_id_;
     header_block_.reset();
     // RFC 9113 §8.4: a client may cancel a promise it will not use.
-    submit_owner_reset(promised_id, http2_error_code::cancel);
+    submit_owner_reset(nullptr, promised_id, http2_error_code::cancel);
 }
 
 void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event) {

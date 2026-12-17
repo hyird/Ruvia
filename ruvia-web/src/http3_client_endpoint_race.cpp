@@ -103,6 +103,168 @@ task<void> http3_client_connection::address_race::run_candidate(std::size_t inde
     scheduler_.signal().notify();
 }
 
+struct http3_client_connection::address_race::adapter final {
+    address_race& race_;
+    happy_eyeballs_endpoint_sequence& sequence_;
+    std::unique_ptr<session>& retained_;
+    std::string_view host_;
+    const operation_deadline& bound_;
+    const stop_token& stop_;
+    http_client_response_state& response_;
+
+    [[nodiscard]] happy_eyeballs_launch_status launch_next() {
+        if (sequence_.empty()) {
+            return happy_eyeballs_launch_status::exhausted;
+        }
+        const auto target = *sequence_.peek();
+        const asio::ip::udp::endpoint udp_endpoint(target.address(), target.port());
+        for (std::size_t index = 0; index != race_.candidates_.size(); ++index) {
+            auto& entry = race_.candidates_[index];
+            if (entry.running_ || (entry.connection_ && entry.connection_->io_tasks_ != 0)) {
+                continue;
+            }
+            if (entry.connection_) {
+                entry.connection_->race_signal_ = nullptr;
+                entry.connection_.reset();
+            }
+            if (retained_ && (!retained_->connect_endpoint_ || *retained_->connect_endpoint_ == udp_endpoint)) {
+                race_.retained_ = nullptr;
+                entry.connection_ = std::move(retained_);
+            } else {
+                entry.connection_ = std::make_unique<session>(race_.pool_, nullptr, race_.shared_tls_, race_.route_, race_.index_);
+            }
+            entry.connection_->connect_endpoint_ = udp_endpoint;
+            entry.connection_->race_signal_ = &race_.scheduler_.signal();
+            std::size_t live = 0;
+            for (const auto& other : race_.candidates_) {
+                live += other.running_;
+            }
+            const auto candidate_bound = sequence_.wave_deadline(bound_, live, race_.candidates_.size());
+            entry.running_ = true;
+            try {
+                race_.pool_.tasks().spawn(race_.run_candidate(index, host_, candidate_bound, &response_.flags_.abandoned_));
+            } catch (...) {
+                entry.running_ = false;
+                entry.connection_->close();
+                throw;
+            }
+            (void)sequence_.take_next();
+            return sequence_.empty() ? happy_eyeballs_launch_status::launched_last : happy_eyeballs_launch_status::launched_more;
+        }
+        return happy_eyeballs_launch_status::slots_full;
+    }
+    [[nodiscard]] bool has_more() const noexcept {
+        return !sequence_.empty();
+    }
+    [[nodiscard]] bool has_pending(std::optional<std::size_t> keep) const noexcept {
+        return race_.pending(keep);
+    }
+    void close_losers(std::optional<std::size_t> keep) noexcept {
+        race_.close_losers(keep);
+    }
+    [[nodiscard]] bool external_cancelled() const noexcept {
+        return race_.reason_.has_value() || race_.retired_ || response_.flags_.abandoned_ || stop_.stop_requested();
+    }
+    void on_external_cancel() noexcept {
+        race_.cancel(race_.retired_ ? make_error_code(http_client_errc::closing) : std::make_error_code(std::errc::operation_canceled));
+    }
+};
+
+task<std::unique_ptr<http3_client_connection::session>> http3_client_connection::address_race::retire_session(std::unique_ptr<session>& active_session, stop_token stop, const http_client_response_state& response) {
+    if (!active_session) {
+        co_return nullptr;
+    }
+    active_session->race_signal_ = &scheduler_.signal();
+    while (active_session->open_ && !active_session->has_no_streams() && !reason_ && !response.flags_.abandoned_) {
+        co_await scheduler_.signal().wait();
+    }
+    if (reason_ || response.flags_.abandoned_ || stop.stop_requested()) {
+        active_session->race_signal_ = nullptr;
+        throw http_client_error(retired_ ? make_error_code(http_client_errc::closing) : reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
+    }
+    retained_ = active_session.get();
+    active_session->close();
+    while (active_session->io_tasks_ != 0 || active_session->borrowed_operations_ != 0) {
+        co_await scheduler_.signal().wait();
+    }
+    active_session->race_signal_ = nullptr;
+    active_session->reset_transport();
+    active_session->owner_connection_ = nullptr;
+    co_return std::move(active_session);
+}
+
+task<void> http3_client_connection::address_race::resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response) {
+    auto resolved = co_await pool_.resolve_addresses(host, port_number(port), resolver_, bound);
+    if (reason_) {
+        throw http_client_error(*reason_, "HTTP/3 resolution stopped");
+    }
+    if (resolved.error_ || (!resolved.literal_ && resolved.addresses_.empty())) {
+        if (bound.expired() || resolved.error_ == asio::error::timed_out) {
+            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 DNS resolution timed out");
+        }
+        if (!pool_.worker().accepting() && resolved.error_ == asio::error::operation_aborted) {
+            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is closing");
+        }
+        if (resolved.error_ == asio::error::no_buffer_space) {
+            throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP/3 DNS resolution queue full");
+        }
+        throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP/3 DNS resolution failed");
+    }
+    std::optional<happy_eyeballs_endpoint_sequence> sequence;
+    if (resolved.literal_) {
+        sequence.emplace(*resolved.literal_);
+    } else {
+        sequence.emplace(resolved.addresses_);
+    }
+    adapter race_adapter{*this, *sequence, retained, host, bound, stop, response};
+    auto race_state = scheduler_.state();
+    co_await race_state.run(race_adapter);
+}
+
+void http3_client_connection::address_race::finalize_selection(http3_client_connection& owner, std::unique_ptr<session>& active_session, std::unique_ptr<session>& retained, std::chrono::steady_clock::time_point selection_started, std::exception_ptr failure, stop_token stop, const http_client_response_state& response) {
+    retained_ = nullptr;
+    const auto winner = scheduler_.winner();
+    for (std::size_t index = 0; index != candidates_.size(); ++index) {
+        auto& entry = candidates_[index];
+        if (entry.connection_) {
+            entry.connection_->race_signal_ = nullptr;
+        }
+        if (index == winner) {
+            active_session = std::move(entry.connection_);
+            active_session->owner_connection_ = &owner;
+            active_session->connect_duration_ = (std::max)(std::chrono::steady_clock::duration{}, std::chrono::steady_clock::now() - selection_started - active_session->tls_duration_);
+        } else {
+            entry.connection_.reset();
+        }
+    }
+    scheduler_.winner().reset();
+    const auto restore_retained = [&]() noexcept {
+        if (!active_session && retained) {
+            retained->owner_connection_ = &owner;
+            active_session = std::move(retained);
+        }
+    };
+    if (scheduler_.failure()) {
+        restore_retained();
+        rethrow_http3_selection_failure(scheduler_.failure());
+    }
+    if (reason_ || retired_ || response.flags_.abandoned_ || stop.stop_requested()) {
+        restore_retained();
+        throw http_client_error(retired_ ? make_error_code(http_client_errc::closing) : reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
+    }
+    if (failure) {
+        restore_retained();
+        rethrow_http3_selection_failure(std::move(failure));
+    }
+    if (!active_session) {
+        restore_retained();
+        if (last_failure_) {
+            rethrow_http3_selection_failure(last_failure_);
+        }
+        throw http_client_error(make_error_code(http_client_errc::connect_failed), "no HTTP/3 endpoint completed its handshake");
+    }
+}
+
 task<void> http3_client_connection::select_endpoint(bool allow_early, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& response) {
     auto& race = *race_;
     const std::string_view host = route_.host_;
@@ -115,7 +277,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const clie
     if (race.retired_) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is retired");
     }
-    if (response.abandoned_ || stop.stop_requested()) {
+    if (response.flags_.abandoned_ || stop.stop_requested()) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 endpoint selection cancelled");
     }
     if (session_ && session_->usable()) {
@@ -131,11 +293,13 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const clie
     const auto selection_started = std::chrono::steady_clock::now();
     race.selecting_ = true;
     struct selecting_guard final {
+        http_client_pool& pool_;
         bool& selecting_;
         ~selecting_guard() noexcept {
             selecting_ = false;
+            pool_.admission_changed();
         }
-    } selecting_scope{race.selecting_};
+    } selecting_scope{pool_, race.selecting_};
     race.reason_.reset();
     race.last_failure_ = nullptr;
     race.scheduler_.reset();
@@ -156,168 +320,18 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, const clie
     std::unique_ptr<session> retained;
     std::exception_ptr failure;
     try {
-        if (session_) {
-            session_->race_signal_ = &race.scheduler_.signal();
-            while (session_->open_ && !session_->has_no_streams() && !race.reason_ && !response.abandoned_) {
-                co_await race.scheduler_.signal().wait();
-            }
-            if (race.reason_ || response.abandoned_ || stop.stop_requested()) {
-                session_->race_signal_ = nullptr;
-                throw http_client_error(race.retired_ ? make_error_code(http_client_errc::closing) : race.reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
-            }
-            race.retained_ = session_.get();
-            session_->close();
-            while (session_->io_tasks_ != 0 || session_->borrowed_operations_ != 0) {
-                co_await race.scheduler_.signal().wait();
-            }
-            session_->race_signal_ = nullptr;
-            session_->reset_transport();
-            session_->owner_connection_ = nullptr;
-            retained = std::move(session_);
-        }
+        retained = co_await race.retire_session(session_, stop, response);
         if (race.reason_) {
             throw http_client_error(*race.reason_, "HTTP/3 endpoint selection stopped");
         }
-        auto resolved = co_await race.pool_.resolve_addresses(host, port_number(port), race.resolver_, bound);
-        if (race.reason_) {
-            throw http_client_error(*race.reason_, "HTTP/3 resolution stopped");
-        }
-        if (resolved.error_ || (!resolved.literal_ && resolved.addresses_.empty())) {
-            if (bound.expired() || resolved.error_ == asio::error::timed_out) {
-                throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP/3 DNS resolution timed out");
-            }
-            if (!race.pool_.worker().accepting() && resolved.error_ == asio::error::operation_aborted) {
-                throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 client is closing");
-            }
-            if (resolved.error_ == asio::error::no_buffer_space) {
-                throw http_client_error(make_error_code(http_client_errc::queue_full), "HTTP/3 DNS resolution queue full");
-            }
-            throw http_client_error(make_error_code(http_client_errc::resolve_failed), "HTTP/3 DNS resolution failed");
-        }
-
-        std::optional<happy_eyeballs_endpoint_sequence> sequence;
-        if (resolved.literal_) {
-            sequence.emplace(*resolved.literal_);
-        } else {
-            sequence.emplace(resolved.addresses_);
-        }
-
-        struct http3_race_adapter final {
-            address_race& race_;
-            happy_eyeballs_endpoint_sequence& sequence_;
-            std::unique_ptr<session>& retained_;
-            std::string_view host_;
-            const operation_deadline& bound_;
-            const stop_token& stop_;
-            http_client_response_state& response_;
-
-            [[nodiscard]] happy_eyeballs_launch_status launch_next() {
-                if (sequence_.empty()) {
-                    return happy_eyeballs_launch_status::exhausted;
-                }
-                const auto target = *sequence_.peek();
-                const asio::ip::udp::endpoint udp_endpoint(target.address(), target.port());
-                for (std::size_t index = 0; index != race_.candidates_.size(); ++index) {
-                    auto& entry = race_.candidates_[index];
-                    if (entry.running_ || (entry.connection_ && entry.connection_->io_tasks_ != 0)) {
-                        continue;
-                    }
-                    if (entry.connection_) {
-                        entry.connection_->race_signal_ = nullptr;
-                        entry.connection_.reset();
-                    }
-                    if (retained_ && (!retained_->connect_endpoint_ || *retained_->connect_endpoint_ == udp_endpoint)) {
-                        race_.retained_ = nullptr;
-                        entry.connection_ = std::move(retained_);
-                    } else {
-                        entry.connection_ = std::make_unique<session>(race_.pool_, nullptr, race_.shared_tls_, race_.route_, race_.index_);
-                    }
-                    entry.connection_->connect_endpoint_ = udp_endpoint;
-                    entry.connection_->race_signal_ = &race_.scheduler_.signal();
-                    std::size_t live = 0;
-                    for (const auto& other : race_.candidates_) {
-                        live += other.running_;
-                    }
-                    const auto candidate_bound = sequence_.wave_deadline(bound_, live, race_.candidates_.size());
-                    entry.running_ = true;
-                    try {
-                        race_.pool_.tasks().spawn(race_.run_candidate(index, host_, candidate_bound, &response_.abandoned_));
-                    } catch (...) {
-                        entry.running_ = false;
-                        entry.connection_->close();
-                        throw;
-                    }
-                    (void)sequence_.take_next();
-                    return sequence_.empty() ? happy_eyeballs_launch_status::launched_last : happy_eyeballs_launch_status::launched_more;
-                }
-                return happy_eyeballs_launch_status::slots_full;
-            }
-            [[nodiscard]] bool has_more() const noexcept {
-                return !sequence_.empty();
-            }
-            [[nodiscard]] bool has_pending(std::optional<std::size_t> keep) const noexcept {
-                return race_.pending(keep);
-            }
-            void close_losers(std::optional<std::size_t> keep) noexcept {
-                race_.close_losers(keep);
-            }
-            [[nodiscard]] bool external_cancelled() const noexcept {
-                return race_.reason_.has_value() || race_.retired_ || response_.abandoned_ || stop_.stop_requested();
-            }
-            void on_external_cancel() noexcept {
-                race_.cancel(race_.retired_ ? make_error_code(http_client_errc::closing) : std::make_error_code(std::errc::operation_canceled));
-            }
-        } adapter{race, *sequence, retained, host, bound, stop, response};
-
-        auto race_state = race.scheduler_.state();
-        co_await race_state.run(adapter);
+        co_await race.resolve_and_run(host, port, retained, bound, stop, response);
     } catch (...) {
         failure = std::current_exception();
         race.scheduler_.winner().reset();
     }
     race.scheduler_.cancel_delay();
     deadline_timer.cancel();
-    race.retained_ = nullptr;
-    const auto winner = race.scheduler_.winner();
-    for (std::size_t index = 0; index != race.candidates_.size(); ++index) {
-        auto& entry = race.candidates_[index];
-        if (entry.connection_) {
-            entry.connection_->race_signal_ = nullptr;
-        }
-        if (index == winner) {
-            session_ = std::move(entry.connection_);
-            session_->owner_connection_ = this;
-            session_->connect_duration_ = (std::max)(std::chrono::steady_clock::duration{}, std::chrono::steady_clock::now() - selection_started - session_->tls_duration_);
-        } else {
-            entry.connection_.reset();
-        }
-    }
-    race.scheduler_.winner().reset();
-    const auto restore_retained = [&]() noexcept {
-        if (!session_ && retained) {
-            retained->owner_connection_ = this;
-            session_ = std::move(retained);
-        }
-    };
-    if (race.scheduler_.failure()) {
-        restore_retained();
-        rethrow_http3_selection_failure(race.scheduler_.failure());
-    }
-    if (race.reason_ || race.retired_ || response.abandoned_ || stop.stop_requested()) {
-        restore_retained();
-        throw http_client_error(race.retired_ ? make_error_code(http_client_errc::closing) : race.reason_.value_or(std::make_error_code(std::errc::operation_canceled)), "HTTP/3 endpoint selection stopped");
-    }
-    if (failure) {
-        restore_retained();
-        rethrow_http3_selection_failure(std::move(failure));
-    }
-    if (!session_) {
-        restore_retained();
-        if (race.last_failure_) {
-            rethrow_http3_selection_failure(race.last_failure_);
-        }
-        throw http_client_error(make_error_code(http_client_errc::connect_failed), "no HTTP/3 endpoint completed its handshake");
-    }
+    race.finalize_selection(*this, session_, retained, selection_started, std::move(failure), stop, response);
 }
 
 }  // namespace ruvia::detail

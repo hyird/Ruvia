@@ -1,555 +1,42 @@
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <limits>
-#include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <variant>
 #include <vector>
-
-#include <asio/buffer.hpp>
-#include <asio/error.hpp>
-#include <tl/expected.hpp>
 
 #include "http2_client_session.h"
 #include "http_client_connection.h"
 #include "http_client_deadlines.h"
-#include "http_client_idle_lru.h"
 #include "http_client_multiplexed.h"
 #include "http_client_pool.h"
 #include "http_client_request_storage.h"
 #include "http_client_response_state.h"
-#include "inline_storage.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_tcp_transport.h"
 #include "ruvia/client_tls.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
-#include "ruvia/http2_push.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
-#include "ruvia/http_io_buffer.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
-#include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/worker_ref.h"
-#include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
 namespace ruvia::detail {
-namespace {
-
-[[nodiscard]] client_transport_result http2_client_protocol_failure() noexcept {
-    return {.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::protocol_error)};
-}
-
-constexpr std::chrono::milliseconds http2_client_goaway_flush_time{1000};
-
-[[nodiscard]] bool http2_stream_write_stopped(const http2_client_stream& stream, const http_client_output_queue* output) noexcept {
-    return stream.failed() || stream.retry_ || (output != nullptr && output->stopped_);
-}
-
-}  // namespace
-
-http2_client_session::http2_client_session(http_client_connection& handler, client_tcp_transport& transport, task_group& tasks, const worker_ref& worker_value, std::optional<timeout_duration> ping_interval) :
-    handler_(handler),
-    transport_(transport),
-    tasks_(tasks),
-    worker_(worker_value),
-    ping_interval_(ping_interval),
-    read_buffer_(),
-    write_buffer_(),
-    write_signal_(worker_value),
-    state_signal_(worker_value),
-    capacity_signal_(worker_value) {}
-
-task<http2_client_session_start_result> http2_client_session::start(http2_client_options options, const operation_deadline& timeout) {
-    if (session_tasks_ != 0) {
-        std::terminate();
-    }
-    connection_.emplace(::ruvia::http2_connection::client(options));
-    next_nonzero_id(generation_);
-    failed_ = false;
-    draining_ = false;
-    closing_ = false;
-    request_capacity_ = 0;
-    read_buffer_.clear();
-    const auto input = read_buffer_.prepare(read_buffer_bytes);
-    for (;;) {
-        while (connection_->wants_write()) {
-            drain_output_batch(write_buffer_);
-            const auto written = co_await transport_.write(write_buffer_, timeout);
-            http_clear_string_retaining_small(write_buffer_, write_batch_bytes);
-            if (!written.ok()) {
-                reset();
-                co_return http2_client_session_start_result{.status_ = http2_client_session_start_status::transport_failed, .transport_ = written};
-            }
-        }
-        if (connection_->peer_settings().has_value()) {
-            break;
-        }
-        const auto read = co_await transport_.read_some(input, timeout);
-        if (!read.ok()) {
-            reset();
-            co_return http2_client_session_start_result{.status_ = http2_client_session_start_status::transport_failed, .transport_ = read};
-        }
-        if (!feed(std::string_view(input.data(), read.bytes_))) {
-            reset();
-            co_return http2_client_session_start_result{.status_ = http2_client_session_start_status::protocol_failed};
-        }
-    }
-    const auto generation = generation_;
-    try {
-        ++session_tasks_;
-        try {
-            tasks_.spawn(run_reader(generation));
-        } catch (...) {
-            --session_tasks_;
-            throw;
-        }
-        ++session_tasks_;
-        try {
-            tasks_.spawn(run_writer(generation));
-        } catch (...) {
-            --session_tasks_;
-            throw;
-        }
-        if (ping_interval_) {
-            last_input_ = std::chrono::steady_clock::now();
-            ping_pending_ = false;
-            schedule_ping(generation, deadline_after(last_input_, ping_interval_->value()));
-        }
-    } catch (...) {
-        const auto failure = std::current_exception();
-        fail(generation, {}, failure);
-        std::rethrow_exception(failure);
-    }
-    co_return http2_client_session_start_result{};
-}
-
-::ruvia::http2_connection& http2_client_session::connection() noexcept {
-    return *connection_;
-}
-
-bool http2_client_session::has_connection() const noexcept {
-    return connection_.has_value();
-}
-
-bool http2_client_session::usable() const noexcept {
-    return connection_.has_value() && session_tasks_ != 0 && !failed_ && !draining_;
-}
-
-std::size_t http2_client_session::available_request_streams(std::size_t local_limit) const noexcept {
-    return usable() ? connection_->available_request_streams(local_limit) : 0;
-}
-
-bool http2_client_session::running() const noexcept {
-    return session_tasks_ != 0;
-}
-
-bool http2_client_session::failed() const noexcept {
-    return failed_;
-}
-
-bool http2_client_session::draining() const noexcept {
-    return draining_;
-}
-
-bool http2_client_session::writing() const noexcept {
-    return writing_;
-}
-
-bool http2_client_session::closing() const noexcept {
-    return closing_ && !failed_;
-}
-
-std::uint64_t http2_client_session::generation() const noexcept {
-    return generation_;
-}
-
-std::uint64_t http2_client_session::input_reads() const noexcept {
-    return input_reads_;
-}
-
-void http2_client_session::mark_draining() noexcept {
-    const bool was_usable = usable();
-    draining_ = true;
-    if (was_usable) {
-        handler_.on_http2_draining();
-    }
-    state_signal_.notify();
-    capacity_signal_.notify();
-}
-
-void http2_client_session::wake_writer() noexcept {
-    if (connection_.has_value() && !failed_ && connection_->wants_write()) {
-        write_signal_.notify();
-    }
-}
-
-worker_signal& http2_client_session::state_signal() noexcept {
-    return state_signal_;
-}
-
-worker_signal& http2_client_session::capacity_signal() noexcept {
-    return capacity_signal_;
-}
-
-void http2_client_session::fail(const client_transport_result& transport, std::exception_ptr failure) noexcept {
-    fail(generation_, transport, std::move(failure));
-}
-
-bool http2_client_session::begin_close(const client_transport_result& transport) noexcept {
-    if (closing()) {
-        return true;
-    }
-    if (!connection_.has_value() || session_tasks_ == 0 || failed_) {
-        fail(transport);
-        return false;
-    }
-    const auto generation = generation_;
-    close_result_ = transport;
-    try {
-        (void)connection_->begin_drain();
-        if (!close_timer_.schedule(worker_, deadline_after(http2_client_goaway_flush_time), [this, generation](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                fail(generation, close_result_, {});
-            }
-        })) {
-            fail(generation, transport, {});
-            return false;
-        }
-    } catch (...) {
-        fail(generation, transport, {});
-        return false;
-    }
-    closing_ = true;
-    mark_draining();
-    write_signal_.notify();
-    return true;
-}
-
-void http2_client_session::submit_reset(http_stream_id stream_id, http2_error_code error) noexcept {
-    if (stream_id == 0 || !connection_.has_value() || failed_) {
-        return;
-    }
-    try {
-        if (connection_->submit_reset(stream_id, error) == http_submit_status::accepted && connection_->wants_write()) {
-            write_signal_.notify();
-        }
-    } catch (...) {
-        fail({}, std::current_exception());
-    }
-}
-
-http_finish_status http2_client_session::submit_request_finish(http_stream_id stream_id, const http_header_block& trailers) {
-    if (trailers.empty()) {
-        return connection_->finish_request(stream_id);
-    }
-    const inline_http_header_views views(trailers);
-    return connection_->finish_request(stream_id, views.view());
-}
-
-bool http2_client_session::output_flushed() const noexcept {
-    return !writing_ && connection_.has_value() && !connection_->wants_write();
-}
-
-task<void> http2_client_session::wait_output_flushed(const http2_client_stream& stream, const http_client_output_queue* output) {
-    return wait_output_flushed(generation_, stream, output);
-}
-
-task<void> http2_client_session::wait_output_flushed(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output) {
-    while (!ended(generation) && (connection_->wants_write() || writing_) && !http2_stream_write_stopped(stream, output)) {
-        co_await state_signal_.wait();
-    }
-}
-
-bool http2_client_session::should_wait_for_send_window(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output) const noexcept {
-    if (ended(generation) || http2_stream_write_stopped(stream, output)) {
-        return false;
-    }
-    const auto window = connection_->send_window_state(stream.stream_id_);
-    return window && window->available_ == 0 && !connection_->stream_aborted(stream.stream_id_);
-}
-
-task<http2_client_data_status> http2_client_session::send_data(const http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output, bool* end_submitted) {
-    const auto generation = generation_;
-    const auto stream_id = stream.stream_id_;
-    bool end_pending = http_stream_ends(end_stream);
-    while (!bytes.empty() || end_pending) {
-        if (ended(generation) || http2_stream_write_stopped(stream, output)) {
-            co_return http2_client_data_status::stopped;
-        }
-        if (connection_->stream_aborted(stream_id)) {
-            co_return http2_client_data_status::rejected;
-        }
-        http_data_submit_result submitted{};
-        try {
-            submitted = connection_->submit_data(stream_id, bytes, end_stream, chunk_bytes);
-        } catch (const std::logic_error&) {
-            co_return http2_client_data_status::rejected;
-        }
-        bytes.remove_prefix(submitted.consumed_bytes_);
-        if (submitted.status_ == http_data_submit_status::complete) {
-            if (end_pending && end_submitted != nullptr) {
-                *end_submitted = true;
-            }
-            end_pending = false;
-        }
-        wake_writer();
-        if (submitted.status_ == http_data_submit_status::closed || submitted.status_ == http_data_submit_status::invalid_message) {
-            co_return http2_client_data_status::rejected;
-        }
-        if (submitted.status_ == http_data_submit_status::expectation_pending) {
-            co_await state_signal_.wait();
-            continue;
-        }
-        co_await wait_output_flushed(generation, stream, output);
-        if (submitted.status_ == http_data_submit_status::backpressured) {
-            while (should_wait_for_send_window(generation, stream, output)) {
-                co_await state_signal_.wait();
-            }
-        }
-    }
-    co_return http2_client_data_status::submitted;
-}
-
-task<http2_client_data_status> http2_client_session::finish_request(const http2_client_stream& stream, const http_header_block& trailers, const http_client_output_queue* output) {
-    const auto generation = generation_;
-    const auto stream_id = stream.stream_id_;
-    for (;;) {
-        if (ended(generation) || http2_stream_write_stopped(stream, output)) {
-            co_return http2_client_data_status::stopped;
-        }
-        if (connection_->stream_aborted(stream_id)) {
-            co_return http2_client_data_status::rejected;
-        }
-        http_finish_status finished{};
-        try {
-            finished = submit_request_finish(stream_id, trailers);
-        } catch (const std::logic_error&) {
-            co_return http2_client_data_status::rejected;
-        }
-        wake_writer();
-        if (finished == http_finish_status::accepted) {
-            co_await wait_output_flushed(generation, stream, output);
-            co_return http2_client_data_status::submitted;
-        }
-        if (finished != http_finish_status::backpressured) {
-            co_return http2_client_data_status::rejected;
-        }
-        while (should_wait_for_send_window(generation, stream, output)) {
-            co_await state_signal_.wait();
-        }
-    }
-}
-
-void http2_client_session::reset() noexcept {
-    if (session_tasks_ == 0) {
-        connection_.reset();
-        read_buffer_.clear();
-        std::string().swap(write_buffer_);
-    }
-}
-
-bool http2_client_session::ended(std::uint64_t generation) const noexcept {
-    return generation != generation_ || failed_ || !connection_.has_value();
-}
-
-void http2_client_session::schedule_ping(std::uint64_t generation, std::chrono::steady_clock::time_point deadline) {
-    (void)ping_timer_.schedule(worker_, deadline, [this, generation](worker_timer_status outcome) noexcept {
-        if (outcome == worker_timer_status::expired) {
-            check_liveness(generation);
-        }
-    });
-}
-
-void http2_client_session::check_liveness(std::uint64_t generation) noexcept {
-    if (ended(generation) || session_tasks_ == 0) {
-        return;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    const auto interval = ping_interval_->value();
-    try {
-        if (ping_pending_ && last_input_ > ping_sent_at_) {
-            ping_pending_ = false;
-        }
-        if (ping_pending_) {
-            if (now >= deadline_after(ping_sent_at_, interval)) {
-                fail(generation, {.status_ = client_transport_status::aborted, .abort_ = client_abort_reason::timeout}, {});
-            } else {
-                schedule_ping(generation, deadline_after(ping_sent_at_, interval));
-            }
-            return;
-        }
-        if (const auto idle_deadline = deadline_after(last_input_, interval); idle_deadline > now) {
-            schedule_ping(generation, idle_deadline);
-            return;
-        }
-        if (connection_->submit_ping() != http_submit_status::accepted) {
-            return;
-        }
-        ping_pending_ = true;
-        ping_sent_at_ = now;
-        wake_writer();
-        schedule_ping(generation, deadline_after(now, interval));
-    } catch (...) {
-        fail(generation, {}, std::current_exception());
-    }
-}
-
-void http2_client_session::drain_output_batch(std::string& output) {
-    output.clear();
-    (void)connection_->drain_output_batch(write_batch_bytes, output);
-}
-
-bool http2_client_session::feed(std::string_view bytes_value) {
-    for (;;) {
-        const auto status = connection_->feed(bytes_value);
-        drain();
-        if (status == http2_feed_status::protocol_failure || connection_->connection_error()) {
-            return false;
-        }
-        if (status != http2_feed_status::events_pending) {
-            return true;
-        }
-    }
-}
-
-void http2_client_session::publish_state() noexcept {
-    state_signal_.notify();
-    const auto capacity = usable() ? connection_->available_request_streams((std::numeric_limits<std::size_t>::max)()) : 0;
-    if (capacity > request_capacity_) {
-        capacity_signal_.notify();
-        handler_.on_http2_capacity();
-    }
-    request_capacity_ = capacity;
-}
-
-void http2_client_session::finish_task(std::uint64_t generation) noexcept {
-    if (generation != generation_ || session_tasks_ == 0) {
-        std::terminate();
-    }
-    --session_tasks_;
-    state_signal_.notify();
-    if (session_tasks_ == 0) {
-        handler_.on_http2_stopped();
-    }
-}
-
-http2_client_session::task_guard::~task_guard() {
-    session_.finish_task(generation_);
-}
-
-task<void> http2_client_session::run_reader(std::uint64_t generation) {
-    const task_guard guard{*this, generation};
-    const auto input = read_buffer_.prepare(read_buffer_bytes);
-    const operation_deadline unbounded(std::nullopt);
-    try {
-        while (generation_ == generation && !failed_) {
-            const auto read = co_await transport_.read_some(input, unbounded);
-            if (!read.ok()) {
-                if (read.status_ == client_transport_status::eof) {
-                    while (generation_ == generation && writing_ && !failed_) {
-                        co_await state_signal_.wait();
-                    }
-                    if (generation_ != generation || failed_) {
-                        co_return;
-                    }
-                }
-                fail(generation, read, {});
-                co_return;
-            }
-            if (generation_ != generation || failed_) {
-                co_return;
-            }
-            ++input_reads_;
-            if (ping_interval_) {
-                last_input_ = std::chrono::steady_clock::now();
-            }
-            if (!feed(std::string_view(input.data(), read.bytes_))) {
-                fail(generation, http2_client_protocol_failure(), {});
-                co_return;
-            }
-        }
-    } catch (...) {
-        fail(generation, {}, std::current_exception());
-    }
-}
-
-task<void> http2_client_session::run_writer(std::uint64_t generation) {
-    const task_guard guard{*this, generation};
-    try {
-        for (;;) {
-            while (generation_ == generation && !failed_ && connection_->wants_write()) {
-                drain_output_batch(write_buffer_);
-                writing_ = true;
-                const auto written = co_await transport_.write(write_buffer_, operation_deadline(handler_.http2_write_timeout()));
-                writing_ = false;
-                http_clear_string_retaining_small(write_buffer_, write_batch_bytes);
-                if (!written.ok()) {
-                    fail(generation, written, {});
-                    co_return;
-                }
-                publish_state();
-            }
-            if (generation_ != generation || failed_) {
-                co_return;
-            }
-            if (closing_) {
-                fail(generation, close_result_, {});
-                co_return;
-            }
-            co_await write_signal_.wait();
-        }
-    } catch (...) {
-        writing_ = false;
-        fail(generation, {}, std::current_exception());
-    }
-}
-
-void http2_client_session::drain() {
-    while (auto event = connection_->next_event()) {
-        handler_.on_http2_event(*event);
-    }
-    if (connection_->wants_write()) {
-        write_signal_.notify();
-    }
-    publish_state();
-}
-
-void http2_client_session::fail(std::uint64_t generation, const client_transport_result& transport, std::exception_ptr failure) noexcept {
-    if (generation != generation_ || failed_) {
-        return;
-    }
-    failed_ = true;
-    draining_ = true;
-    ping_timer_.cancel();
-    close_timer_.cancel();
-    transport_.close();
-    handler_.on_http2_failure(transport, std::move(failure));
-    write_signal_.notify();
-    state_signal_.notify();
-    capacity_signal_.notify();
-}
 
 std::optional<timeout_duration> http_client_connection::http2_write_timeout() const noexcept {
     if (http2_streams_.empty()) {
@@ -852,7 +339,7 @@ void http_client_connection::on_http2_event(http2_event& event) {
                     output->stop();
                 }
                 stream->signal_.notify();
-            } else if (closed->source() == http_stream_close_source::peer && close_error == http2_error_code::http11_required && !state_value.head_ready_ && state_value.push() == nullptr) {
+            } else if (closed->source() == http_stream_close_source::peer && close_error == http2_error_code::http11_required && !state_value.flags_.head_ready_ && state_value.push() == nullptr) {
                 stream->retry_ = true;
                 stream->http11_required_ = true;
                 if (alpn_ == client_alpn::negotiate) {
@@ -944,7 +431,7 @@ void http_client_connection::remove_http2_stream(http2_client_stream& stream) no
     }
     const auto* output = stream.state_->output();
     const bool both_halves_closed = stream.complete_ && !stream.failed() && (output ? output->ended_ : !stream.request_body_pending_);
-    const bool response_kept = stream.complete_ && !stream.failed() && !stream.state_->abandoned_;
+    const bool response_kept = stream.complete_ && !stream.failed() && !stream.state_->flags_.abandoned_;
     if (!stream.retry_ && stream.stream_id_ != 0 && !both_halves_closed) {
         http2_.submit_reset(stream.stream_id_, response_kept ? http2_error_code::no_error : http2_error_code::cancel);
     }
@@ -1008,7 +495,7 @@ task<void> http_client_connection::wait_for_http2_session_stop(const operation_d
     http_client_response_cancellation cancellation(pool_, response, this, notify_state);
     cancellation.arm(stop_token_value);
     while (http2_.running() || !http2_streams_.empty()) {
-        if (stop_token_value.stop_requested() || response.abandoned_) {
+        if (stop_token_value.stop_requested() || response.flags_.abandoned_) {
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/2 session shutdown wait cancelled");
         }
         if (timeout.expired()) {
@@ -1102,8 +589,8 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         stream.websocket_ = request.websocket();
         stream.addresses_origin_ = pool_.policy().addresses_origin(request);
         stream.request_id_ = next_http2_request_id();
-        state_value.transport_ = http_client_response_transport::http2;
-        state_value.request_method_ = classify_http_method(request.method());
+        state_value.flags_.transport_ = http_client_response_transport::http2;
+        state_value.head_.request_method_ = classify_http_method(request.method());
         ex.connection_index_ = index_;
         ex.connection_serial_ = serial_;
         ex.connection_generation_ = generation_;
@@ -1142,7 +629,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
 
         const bool reused_session = stream.stream_id_ != 0 && http2_session_requests_ != 0;
         if (stream.stream_id_ != 0) {
-            state_value.request_written_ = true;
+            state_value.flags_.request_written_ = true;
 #ifdef RUVIA_ENABLE_HTTP3
             state_value.note_alt_svc_request_start();
 #endif
@@ -1162,7 +649,7 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
                 http2_.wake_writer();
                 co_await http2_.wait_output_flushed(stream);
             }
-            if (!state_value.head_ready_) {
+            if (!state_value.flags_.head_ready_) {
                 restart_http2_stream_read(stream);
             }
         }
@@ -1280,187 +767,5 @@ task<void> http_client_connection::stream_http2_upload(http2_client_stream& stre
         });
 }
 
-// --- server push: pool policy over a connection's stream registry ---------------
-
-// Optional heavy mode for accepted HTTP/2 server pushes.
-struct http_client_push_state final {
-    http_client_push_state(const worker_ref& worker_value, http2_push_request&& request) noexcept :
-        promised_request_(std::move(request)),
-        response_(worker_value) {}
-    http_client_push_state(worker_ref&&, http2_push_request&&) = delete;
-    http_client_push_state(const worker_ref&&, http2_push_request&&) = delete;
-
-    http2_push_request promised_request_;
-    http_client_response_handoff response_;
-};
-
-void http_client_push_state_deleter::operator()(http_client_push_state* state) const noexcept {
-    delete state;
-}
-
-http_client_push_state& http_client_response_state::emplace_push_mode(http2_push_request&& request) {
-    auto& box = mode_.emplace<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(memory_domain_, memory_domain_.worker(), std::move(request));
-    return *box;
-}
-
-http_client_push_state* http_client_response_state::push() noexcept {
-    auto* box = std::get_if<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-const http_client_push_state* http_client_response_state::push() const noexcept {
-    const auto* box = std::get_if<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-struct http_client_pool::http2_push_driver final {
-    http2_push_driver(http_client_pool& pool, http_client_connection& connection, http_client_response response, http_client_response_state& state_value) :
-        pool_(pool),
-        connection_(connection),
-        response_(std::move(response)),
-        state_(state_value),
-        stream_(
-            connection,
-            pool.worker_,
-            state_value,
-            client_exchange_deadline_tracker(
-                operation_deadline(pool.config_.push_.timeout_),
-                client_exchange_timeouts{.read_ = pool.config_.read_timeout_})) {}
-    ~http2_push_driver() {
-        if (registered_) {
-            connection_.remove_http2_stream(stream_);
-            --pool_.active_pushes_;
-        }
-    }
-    http2_push_driver(const http2_push_driver&) = delete;
-    http2_push_driver& operator=(const http2_push_driver&) = delete;
-
-    http_client_pool& pool_;
-    http_client_connection& connection_;
-    http_client_response response_;
-    http_client_response_state& state_;
-    http2_client_stream stream_;
-    bool registered_{false};
-};
-
-void http_client_pool::accept_http2_push(http_client_connection& connection, http2_push_promise_event&& promise) {
-    const bool https = config_.scheme_ == http_scheme::https;
-    if (!config_.push_.enabled_ || !connection.alias_route() || pushes_.size() >= config_.push_.max_queued_pushes_ || active_pushes_ >= config_.push_.max_concurrent_pushes_ || !http_ascii_equals_ignore_case(promise.request_.scheme_, https ? "https" : "http") || !http_authorities_equal(borrowed_text(promise.request_.authority_), borrowed_text(std::string_view(config_.authority_)), https ? 443 : 80)) {
-        ++rejected_pushes_;
-        connection.http2_.submit_reset(promise.promised_stream_id_);
-        return;
-    }
-    try {
-        http_client_response response(*this);
-        auto& state_value = *response.state_;
-        state_value.buffered_limit_ = config_.max_response_bytes_;
-        auto& ex = state_value.ensure_exchange_control();
-        ex.max_decompression_ratio_ = config_.max_decompression_ratio_;
-        ex.max_decompressed_response_bytes_ = config_.max_decompressed_response_bytes_;
-        state_value.transport_ = http_client_response_transport::http2;
-        state_value.request_method_ = classify_http_method(promise.request_.method_);
-        ex.connection_index_ = connection.index();
-        ex.connection_serial_ = connection.serial();
-        ex.connection_generation_ = connection.generation_;
-        ex.stream_id_ = promise.promised_stream_id_;
-        ex.request_id_ = connection.next_http2_request_id();
-        const auto& push_mode = state_value.emplace_push_mode(std::move(promise.request_));
-        auto driver = std::make_unique<http2_push_driver>(*this, connection, http_client_response(response.state_), state_value);
-        driver->stream_.request_target_ = push_mode.promised_request_.target_;
-        driver->stream_.request_id_ = ex.request_id_;
-        driver->stream_.stream_id_ = promise.promised_stream_id_;
-        driver->stream_.input_mark_ = connection.http2_.input_reads();
-        connection.register_http2_stream(driver->stream_);
-        driver->registered_ = true;
-        ++active_pushes_;
-        pushes_.push_back(http_client_push(std::move(response)));
-        try {
-            background_tasks_.spawn(run_http2_push(std::move(driver)));
-        } catch (...) {
-            pushes_.pop_back();
-            throw;
-        }
-        ++received_pushes_;
-    } catch (...) {
-        ++rejected_pushes_;
-        connection.http2_.submit_reset(promise.promised_stream_id_);
-    }
-}
-
-task<void> http_client_pool::run_http2_push(std::unique_ptr<http2_push_driver> driver) {
-    auto& stream = driver->stream_;
-    auto& state_value = driver->state_;
-    try {
-        while ((!stream.complete_ || state_value.informational_active()) && !stream.failed()) {
-            co_await stream.signal_.wait();
-        }
-        state_value.failure_ = stream.failure_;
-        if (stream.error_) {
-            state_value.failure_ = std::make_exception_ptr(http_client_error(*stream.error_, http_client_error_message(*stream.error_)));
-        }
-    } catch (...) {
-        state_value.failure_ = std::current_exception();
-        driver->connection_.http2_.submit_reset(stream.stream_id_);
-    }
-    if (state_value.failure_ != nullptr) {
-        state_value.discard_failed_encoded_response();
-    }
-    auto response = std::move(driver->response_);
-    driver.reset();
-    state_value.complete_ = true;
-    state_value.finish_exchange_control();
-    state_value.head_signal_.notify();
-    state_value.body_signal_.notify();
-    state_value.space_signal_.notify();
-}
-
 }  // namespace ruvia::detail
-
-namespace ruvia {
-http_client_push::http_client_push(http_client_response response) noexcept :
-    response_(std::move(response)) {}
-http_client_push::http_client_push(http_client_push&& other) noexcept :
-    response_(std::move(other.response_)) {}
-http_client_push& http_client_push::operator=(http_client_push&& other) noexcept {
-    if (this != &other) {
-        release();
-        response_ = std::move(other.response_);
-    }
-    return *this;
-}
-http_client_push::~http_client_push() {
-    release();
-}
-void http_client_push::release() noexcept {
-    if (auto* state_value = response_.state_; state_value != nullptr) {
-        if (!state_value->memory_domain().worker().is_current()) {
-            std::terminate();
-        }
-        if (auto* push_mode = state_value->push()) {
-            push_mode->response_.release(response_);
-        }
-    }
-    response_.release();
-}
-const http2_push_request& http_client_push::request() const& {
-    const auto* state_value = response_.state_;
-    const auto* push_mode = state_value != nullptr ? state_value->push() : nullptr;
-    if (push_mode == nullptr) {
-        throw std::logic_error("push owner has moved");
-    }
-    if (!state_value->memory_domain().worker().is_current()) {
-        throw std::logic_error("push requires its owner worker");
-    }
-    return push_mode->promised_request_;
-}
-task<tl::expected<http_client_response, http_client_failure>> http_client_push::response(operation_options operation) & {
-    auto* state_value = response_.state_;
-    (void)request();
-    auto& push_mode = *state_value->push();
-    if (push_mode.response_.taken() || push_mode.response_.has_pending_receive()) {
-        throw std::logic_error("push response has already been transferred or is active");
-    }
-    return push_mode.response_.receive(http_client_response(state_value), "HTTP push failed before its response head", std::move(operation));
-}
-}  // namespace ruvia
 #endif

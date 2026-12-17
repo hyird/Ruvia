@@ -871,6 +871,156 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
     return tls_trust_store(store.release());
 }
 
+namespace {
+
+struct hashed_trust_entry final {
+    unsigned long expected_hash_{0};
+    unsigned long sequence_{0};
+    bool crl_{false};
+};
+
+[[nodiscard]] std::optional<hashed_trust_entry> parse_hashed_trust_filename(const std::filesystem::path& filename_path, std::array<char, 32>& ascii_name) noexcept {
+    const auto& native_name = filename_path.native();
+    if (native_name.size() < 10 || native_name.size() > ascii_name.size()) {
+        return std::nullopt;
+    }
+    for (std::size_t pos = 0; pos < native_name.size(); ++pos) {
+        const auto unit = native_name[pos];
+        if (unit < 0x21 || unit > 0x7e) {
+            return std::nullopt;
+        }
+        ascii_name[pos] = static_cast<char>(unit);
+    }
+    const std::string_view name(ascii_name.data(), native_name.size());
+    if (name[8] != '.') {
+        return std::nullopt;
+    }
+    unsigned long expected_hash{};
+    for (std::size_t pos = 0; pos < 8; ++pos) {
+        const char value = name[pos];
+        if (value >= '0' && value <= '9') {
+            expected_hash = (expected_hash << 4) | static_cast<unsigned long>(value - '0');
+        } else if (value >= 'a' && value <= 'f') {
+            expected_hash = (expected_hash << 4) | static_cast<unsigned long>(value - 'a' + 10);
+        } else {
+            return std::nullopt;
+        }
+    }
+    std::string_view suffix(name.data() + 9, name.size() - 9);
+    const bool crl = suffix.starts_with('r');
+    if (crl) {
+        suffix.remove_prefix(1);
+    }
+    if (suffix.size() > 1 && suffix.front() == '0') {
+        return std::nullopt;
+    }
+    unsigned long sequence{};
+    const char* const sequence_end = suffix.data() + suffix.size();
+    const auto [parsed_end, parse_error] = std::from_chars(suffix.data(), sequence_end, sequence);
+    if (parse_error != std::errc{} || parsed_end != sequence_end) {
+        return std::nullopt;
+    }
+    return hashed_trust_entry{.expected_hash_ = expected_hash, .sequence_ = sequence, .crl_ = crl};
+}
+
+[[nodiscard]] bool hashed_trust_siblings_exist(const std::filesystem::path& directory_path, std::string_view hash_prefix, const hashed_trust_entry& parsed) {
+    for (unsigned long previous = 0; previous < parsed.sequence_; ++previous) {
+        std::array<char, 32> sibling{};
+        std::memcpy(sibling.data(), hash_prefix.data(), 9);
+        std::size_t sibling_size = 9;
+        if (parsed.crl_) {
+            sibling[sibling_size++] = 'r';
+        }
+        const auto [digits_end, digits_error] = std::to_chars(sibling.data() + sibling_size, sibling.data() + sibling.size(), previous);
+        if (digits_error != std::errc{}) {
+            return false;
+        }
+        sibling_size = static_cast<std::size_t>(digits_end - sibling.data());
+        std::error_code sibling_error;
+        if (!std::filesystem::exists(directory_path / std::string_view(sibling.data(), sibling_size), sibling_error) || sibling_error) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void load_hashed_trust_entry(X509_STORE& store, const std::filesystem::path& entry_path, const hashed_trust_entry& parsed) {
+    const auto file = make_tls_file_name(entry_path);
+    detail::openssl_x509_store_ptr candidate(X509_STORE_new());
+    if (candidate == nullptr || X509_STORE_load_file(candidate.get(), tls_file_name_c_str(file)) != 1) {
+        detail::throw_tls_credential_error("load system TLS trust entry");
+    }
+    const auto* objects = X509_STORE_get0_objects(candidate.get());
+    // Legacy MD5 hash links may coexist with current SHA-1 links.
+    // Only matching current indexes contribute trust objects.
+    for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
+        const auto* object = sk_X509_OBJECT_value(objects, index);
+        const auto type = X509_OBJECT_get_type(object);
+        auto* const certificate = !parsed.crl_ && type == X509_LU_X509 ? X509_OBJECT_get0_X509(object) : nullptr;
+        auto* const revocations = parsed.crl_ && type == X509_LU_CRL ? X509_OBJECT_get0_X509_CRL(object) : nullptr;
+        if (certificate == nullptr && revocations == nullptr) {
+            continue;
+        }
+        const auto* subject_or_issuer = parsed.crl_ ? X509_CRL_get_issuer(revocations) : X509_get_subject_name(certificate);
+        int hashed = 0;
+        const auto hash = X509_NAME_hash_ex(subject_or_issuer, nullptr, nullptr, &hashed);
+        if (hashed != 1) {
+            ERR_clear_error();
+            continue;
+        }
+        if (hash != parsed.expected_hash_) {
+            continue;
+        }
+        if (parsed.crl_) {
+            detail::add_trust_store_crl(store, revocations, "copy system TLS trust CRL");
+        } else {
+            detail::add_trust_store_cert(store, certificate, "copy system TLS trust certificate");
+        }
+    }
+}
+
+void materialize_trust_directory(X509_STORE& store, std::string_view directory, bool configured_directory) {
+    const auto path = detail::tls_directory_path(directory);
+    std::error_code error;
+    std::filesystem::directory_iterator entries(path, error);
+    if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
+        throw std::system_error(error, "reading system TLS trust directory");
+    }
+    for (const std::filesystem::directory_iterator end_entries; !error && entries != end_entries; entries.increment(error)) {
+        const auto entry_path = entries->path();
+        std::array<char, 32> ascii_name{};
+        const auto parsed = parse_hashed_trust_filename(entry_path.filename(), ascii_name);
+        if (!parsed || !hashed_trust_siblings_exist(path, std::string_view(ascii_name.data(), 9), *parsed)) {
+            continue;
+        }
+        load_hashed_trust_entry(store, entry_path, *parsed);
+    }
+    if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
+        throw std::system_error(error, "reading system TLS trust directory");
+    }
+}
+
+[[nodiscard]] detail::openssl_x509_store_ptr clone_trust_store_snapshot(X509_STORE& source) {
+    detail::openssl_x509_store_ptr snapshot(X509_STORE_new());
+    if (snapshot == nullptr) {
+        detail::throw_tls_credential_error("X509_STORE_new");
+    }
+    if (X509_VERIFY_PARAM_set1(X509_STORE_get0_param(snapshot.get()), X509_STORE_get0_param(&source)) != 1) {
+        detail::throw_tls_credential_error("copy system TLS trust parameters");
+    }
+    const auto* objects = X509_STORE_get0_objects(&source);
+    for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
+        const auto* object = sk_X509_OBJECT_value(objects, index);
+        const auto type = X509_OBJECT_get_type(object);
+        if ((type == X509_LU_X509 && X509_STORE_add_cert(snapshot.get(), X509_OBJECT_get0_X509(object)) != 1) || (type == X509_LU_CRL && X509_STORE_add_crl(snapshot.get(), X509_OBJECT_get0_X509_CRL(object)) != 1)) {
+            detail::throw_tls_credential_error("copy system TLS trust");
+        }
+    }
+    return snapshot;
+}
+
+}  // namespace
+
 tls_trust_store tls_trust_store::load_default() {
     using namespace detail;
     ::ERR_clear_error();
@@ -902,143 +1052,10 @@ tls_trust_store tls_trust_store::load_default() {
         const auto directory = end < remaining.size() ? remaining.substr(0, end) : remaining;
         remaining = end < remaining.size() ? remaining.substr(end + 1) : std::string_view{};
         if (!directory.empty()) {
-            const auto path = tls_directory_path(directory);
-            std::error_code error;
-            std::filesystem::directory_iterator entries(path, error);
-            if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
-                throw std::system_error(error, "reading system TLS trust directory");
-            }
-            for (const std::filesystem::directory_iterator end_entries; !error && entries != end_entries; entries.increment(error)) {
-                const auto entry_path = entries->path();
-                const auto filename_path = entry_path.filename();
-                const auto& native_name = filename_path.native();
-                std::array<char, 32> ascii_name{};
-                if (native_name.size() < 10 || native_name.size() > ascii_name.size()) {
-                    continue;
-                }
-                bool ascii = true;
-                for (std::size_t pos = 0; pos < native_name.size(); ++pos) {
-                    const auto unit = native_name[pos];
-                    if (unit < 0x21 || unit > 0x7e) {
-                        ascii = false;
-                        break;
-                    }
-                    ascii_name[pos] = static_cast<char>(unit);
-                }
-                if (!ascii) {
-                    continue;
-                }
-                const std::string_view name(ascii_name.data(), native_name.size());
-                if (name[8] != '.') {
-                    continue;
-                }
-                unsigned long expected_hash{};
-                const char* digit = name.data();
-                const char* const hash_end = digit + 8;
-                for (; digit != hash_end; ++digit) {
-                    const char value = *digit;
-                    if (value >= '0' && value <= '9') {
-                        expected_hash = (expected_hash << 4) | static_cast<unsigned long>(value - '0');
-                    } else if (value >= 'a' && value <= 'f') {
-                        expected_hash = (expected_hash << 4) | static_cast<unsigned long>(value - 'a' + 10);
-                    } else {
-                        break;
-                    }
-                }
-                if (digit != hash_end) {
-                    continue;
-                }
-                std::string_view suffix(name.data() + 9, name.size() - 9);
-                const bool crl = suffix.starts_with('r');
-                if (crl) {
-                    suffix.remove_prefix(1);
-                }
-                if (suffix.size() > 1 && suffix.front() == '0') {
-                    continue;
-                }
-                unsigned long sequence{};
-                const char* const sequence_end = suffix.data() + suffix.size();
-                const auto [parsed_end, parse_error] = std::from_chars(suffix.data(), sequence_end, sequence);
-                if (parse_error != std::errc{} || parsed_end != sequence_end) {
-                    continue;
-                }
-                bool contiguous = true;
-                for (unsigned long previous = 0; previous < sequence; ++previous) {
-                    std::array<char, 32> sibling{};
-                    std::memcpy(sibling.data(), name.data(), 9);
-                    std::size_t sibling_size = 9;
-                    if (crl) {
-                        sibling[sibling_size++] = 'r';
-                    }
-                    const auto [digits_end, digits_error] = std::to_chars(sibling.data() + sibling_size, sibling.data() + sibling.size(), previous);
-                    if (digits_error != std::errc{}) {
-                        contiguous = false;
-                        break;
-                    }
-                    sibling_size = static_cast<std::size_t>(digits_end - sibling.data());
-                    std::error_code sibling_error;
-                    if (!std::filesystem::exists(path / std::string_view(sibling.data(), sibling_size), sibling_error) || sibling_error) {
-                        contiguous = false;
-                        break;
-                    }
-                }
-                if (!contiguous) {
-                    continue;
-                }
-                const auto file = make_tls_file_name(entry_path);
-                openssl_x509_store_ptr candidate(X509_STORE_new());
-                if (candidate == nullptr || X509_STORE_load_file(candidate.get(), tls_file_name_c_str(file)) != 1) {
-                    throw_tls_credential_error("load system TLS trust entry");
-                }
-                const auto* objects = X509_STORE_get0_objects(candidate.get());
-                // Legacy MD5 hash links may coexist with current SHA-1 links.
-                // Only matching current indexes contribute trust objects.
-                for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
-                    const auto* object = sk_X509_OBJECT_value(objects, index);
-                    const auto type = X509_OBJECT_get_type(object);
-                    auto* const certificate = !crl && type == X509_LU_X509 ? X509_OBJECT_get0_X509(object) : nullptr;
-                    auto* const revocations = crl && type == X509_LU_CRL ? X509_OBJECT_get0_X509_CRL(object) : nullptr;
-                    if (certificate == nullptr && revocations == nullptr) {
-                        continue;
-                    }
-                    const auto* subject_or_issuer = crl ? X509_CRL_get_issuer(revocations) : X509_get_subject_name(certificate);
-                    int hashed = 0;
-                    const auto hash = X509_NAME_hash_ex(subject_or_issuer, nullptr, nullptr, &hashed);
-                    if (hashed != 1) {
-                        ERR_clear_error();
-                        continue;
-                    }
-                    if (hash != expected_hash) {
-                        continue;
-                    }
-                    if (crl) {
-                        add_trust_store_crl(*store, revocations, "copy system TLS trust CRL");
-                    } else {
-                        add_trust_store_cert(*store, certificate, "copy system TLS trust certificate");
-                    }
-                }
-            }
-            if (error && (configured_directory || error != std::errc::no_such_file_or_directory)) {
-                throw std::system_error(error, "reading system TLS trust directory");
-            }
+            materialize_trust_directory(*store, directory, configured_directory);
         }
     }
-    openssl_x509_store_ptr snapshot(X509_STORE_new());
-    if (snapshot == nullptr) {
-        throw_tls_credential_error("X509_STORE_new");
-    }
-    if (X509_VERIFY_PARAM_set1(X509_STORE_get0_param(snapshot.get()), X509_STORE_get0_param(store.get())) != 1) {
-        throw_tls_credential_error("copy system TLS trust parameters");
-    }
-    const auto* objects = X509_STORE_get0_objects(store.get());
-    for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
-        const auto* object = sk_X509_OBJECT_value(objects, index);
-        const auto type = X509_OBJECT_get_type(object);
-        if ((type == X509_LU_X509 && X509_STORE_add_cert(snapshot.get(), X509_OBJECT_get0_X509(object)) != 1) || (type == X509_LU_CRL && X509_STORE_add_crl(snapshot.get(), X509_OBJECT_get0_X509_CRL(object)) != 1)) {
-            throw_tls_credential_error("copy system TLS trust");
-        }
-    }
-    return tls_trust_store(snapshot.release());
+    return tls_trust_store(clone_trust_store_snapshot(*store).release());
 }
 
 void tls_trust_store::store_deleter::operator()(x509_store_st* store) const noexcept {
@@ -1077,6 +1094,41 @@ void tls_trust_store::install(SSL_CTX& context) const noexcept {
 
 x509_store_st* detail::tls_trust_store_access::native_handle(const tls_trust_store& store) noexcept {
     return store.store_.get();
+}
+
+void detail::cleanse_secret_string(std::string& secret, bool release_capacity) noexcept {
+    if (!secret.empty()) {
+        OPENSSL_cleanse(secret.data(), secret.size());
+    }
+    if (release_capacity) {
+        std::string{}.swap(secret);
+    } else {
+        secret.clear();
+    }
+}
+
+void detail::cleanse_tls_identity(tls_identity_config& identity) noexcept {
+    cleanse_secret_string(identity.private_key_password_);
+    cleanse_secret_string(identity.private_key_pem_);
+    cleanse_secret_string(identity.certificate_chain_pem_);
+}
+
+detail::tls_identity_source_kind detail::validate_tls_identity_source(const tls_identity_config& identity) {
+    const bool has_files = !identity.certificate_chain_file_.empty() || !identity.private_key_file_.empty();
+    const bool has_pem = !identity.certificate_chain_pem_.empty() || !identity.private_key_pem_.empty();
+    if (has_files && has_pem) {
+        throw std::invalid_argument("TLS identity must come from PEM files or in-memory PEM, not both");
+    }
+    if (!has_files && !has_pem) {
+        throw std::invalid_argument("TLS identity requires a certificate chain and private key");
+    }
+    if (has_files && (identity.certificate_chain_file_.empty() || identity.private_key_file_.empty())) {
+        throw std::invalid_argument("TLS file identity requires both certificate chain and private key");
+    }
+    if (has_pem && (identity.certificate_chain_pem_.empty() || identity.private_key_pem_.empty())) {
+        throw std::invalid_argument("in-memory TLS identity requires both certificate chain and private key PEM");
+    }
+    return has_pem ? tls_identity_source_kind::pem : tls_identity_source_kind::files;
 }
 
 }  // namespace ruvia

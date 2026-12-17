@@ -194,7 +194,7 @@ bool sleep_operation::await_ready() {
         return false;
     }
     // The immediate path must honor the same shutdown outcome as timer arming.
-    if (detail::worker_dispatcher::of(*worker_)->timers_stopping()) {
+    if (detail::worker_ref_access::timers_stopping(*worker_)) {
         result_ = sleep_status::worker_stopping;
     }
     return true;

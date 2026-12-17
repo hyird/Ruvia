@@ -39,6 +39,7 @@
 
 namespace ruvia::detail {
 
+struct http_client_exchange_control_state;
 struct http_client_websocket_handshake;
 
 struct free_http3_tls_ticket final {
@@ -163,6 +164,10 @@ public:
     void cancel(stream& item, std::error_code code, http3_error_code reset_code = http3_error_code::request_cancelled) noexcept;
     void fail_stream(stream& item, std::exception_ptr failure, http3_error_code reset_code) noexcept;
     void release(http_client_response_state& response) noexcept;
+    [[nodiscard]] task<void> prepare_stream_attempt(stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt, const operation_deadline& attempt_acquire);
+    [[nodiscard]] task<void> run_stream_exchange(stream& item, const http_client_request_storage& request, std::string_view alt_used, http_client_response_state& response);
+    void validate_retry_eligibility(const stream& item, const http_client_response_state& response, bool may_send_early, bool reused_retry, unsigned attempt) const;
+    [[nodiscard]] task<void> reconnect_for_retry(std::string_view host, const client_exchange_deadline_tracker& initial_deadlines, stop_token stop, http_client_response_state& response, http_client_exchange_control_state& ex);
     void submit_request_head(stream& item, const http_client_request_storage& request, std::string_view alt_used);
 
     void check_pending_fin_flushes() noexcept;
@@ -266,6 +271,10 @@ public:
     [[nodiscard]] bool pending(std::optional<std::size_t> keep = std::nullopt) const noexcept;
     // Decoupled from application stream registration: dials QUIC/TLS directly.
     [[nodiscard]] task<void> run_candidate(std::size_t index, std::string_view host, operation_deadline bound, const bool* abandoned);
+    struct adapter;
+    [[nodiscard]] task<std::unique_ptr<session>> retire_session(std::unique_ptr<session>& active_session, stop_token stop, const http_client_response_state& response);
+    [[nodiscard]] task<void> resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response);
+    void finalize_selection(http3_client_connection& owner, std::unique_ptr<session>& active_session, std::unique_ptr<session>& retained, std::chrono::steady_clock::time_point selection_started, std::exception_ptr failure, stop_token stop, const http_client_response_state& response);
 
     http_client_pool& pool_;
     http3_client_tls& shared_tls_;

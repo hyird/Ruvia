@@ -422,28 +422,54 @@ enum class http_client_errc : std::uint8_t {
     return {static_cast<int>(value), http_client_category()};
 }
 
+namespace detail {
+
+struct http_client_error_payload final {
+    http_client_error_payload(std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0) noexcept :
+        status_(status),
+        redirect_hops_(redirect_hops),
+        request_written_(request_written) {
+        if (connection != nullptr) {
+            connection_.emplace(*connection);
+        }
+    }
+
+    [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
+        return connection_ ? &*connection_ : nullptr;
+    }
+    const http_client_connection_info* connection_info() const&& = delete;
+    [[nodiscard]] bool followed_redirect() const noexcept {
+        return redirect_hops_ != 0;
+    }
+
+    std::optional<http_status_code> status_{};
+    std::optional<http_client_connection_info> connection_{};
+    std::size_t redirect_hops_{0};
+    bool request_written_{true};
+};
+
+}  // namespace detail
+
+class http_client_failure;
+
 // code() is an http_client_errc, or std::errc::timed_out /
 // std::errc::operation_canceled for an interrupted operation.
 class http_client_error final : public std::system_error {
 public:
     http_client_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0) :
         std::system_error(code, std::string(message)),
-        status_(status),
-        redirect_hops_(redirect_hops),
-        request_written_(request_written) {
-        capture_connection(connection);
-    }
+        payload_(status, connection, request_written, redirect_hops) {}
     http_client_error(const http_client_error&) noexcept = default;
     http_client_error(http_client_error&&) noexcept = default;
     http_client_error& operator=(const http_client_error&) noexcept = default;
     http_client_error& operator=(http_client_error&&) noexcept = default;
 
     [[nodiscard]] std::optional<http_status_code> status() const noexcept {
-        return status_;
+        return payload_.status_;
     }
     /// 已建立连接的失败保留快照；拨号尚未建立连接时为空。
     [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return connection_ ? &*connection_ : nullptr;
+        return payload_.connection_info();
     }
     const http_client_connection_info* connection_info() const&& = delete;
     /// false 保证本请求尚未向 transport 提交任何字节（排队、拨号、TLS 阶段）。
@@ -451,27 +477,19 @@ public:
     /// HTTP/2 REFUSED_STREAM / GOAWAY 与 HTTP/3 request_unprocessed 只保证
     /// 请求未被处理，不抹去已有写出进度；协议层的安全重试独立遵循此声明。
     [[nodiscard]] bool request_written() const noexcept {
-        return request_written_;
+        return payload_.request_written_;
     }
     [[nodiscard]] std::size_t redirect_hops() const noexcept {
-        return redirect_hops_;
+        return payload_.redirect_hops_;
     }
     [[nodiscard]] bool followed_redirect() const noexcept {
-        return redirect_hops_ != 0;
+        return payload_.followed_redirect();
     }
 
 private:
-    void capture_connection(const http_client_connection_info* connection) noexcept {
-        if (connection == nullptr) {
-            connection_.reset();
-            return;
-        }
-        connection_.emplace(*connection);
-    }
-    std::optional<http_status_code> status_;
-    std::optional<http_client_connection_info> connection_{};
-    std::size_t redirect_hops_{0};
-    bool request_written_;
+    friend class http_client_failure;
+
+    detail::http_client_error_payload payload_{};
 };
 
 // Non-throwing value error returned by tl::expected<T, http_client_failure>
@@ -481,15 +499,11 @@ public:
     http_client_failure(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, const http_client_connection_info* connection = nullptr, bool request_written = true, std::size_t redirect_hops = 0, std::vector<validation_issue> issues = {}) :
         code_(code),
         message_(message),
-        status_(status),
-        redirect_hops_(redirect_hops),
-        request_written_(request_written),
-        issues_(std::move(issues)) {
-        capture_connection(connection);
-    }
+        payload_(status, connection, request_written, redirect_hops),
+        issues_(std::move(issues)) {}
 
     [[nodiscard]] static http_client_failure from_error(const http_client_error& error) {
-        return http_client_failure(error.code(), error.what(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
+        return http_client_failure(error.code(), error.what(), error.payload_);
     }
 
     http_client_failure(const http_client_failure&) = default;
@@ -505,20 +519,20 @@ public:
     }
     std::string_view message() const&& = delete;
     [[nodiscard]] std::optional<http_status_code> status() const noexcept {
-        return status_;
+        return payload_.status_;
     }
     [[nodiscard]] const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND {
-        return connection_ ? &*connection_ : nullptr;
+        return payload_.connection_info();
     }
     const http_client_connection_info* connection_info() const&& = delete;
     [[nodiscard]] bool request_written() const noexcept {
-        return request_written_;
+        return payload_.request_written_;
     }
     [[nodiscard]] std::size_t redirect_hops() const noexcept {
-        return redirect_hops_;
+        return payload_.redirect_hops_;
     }
     [[nodiscard]] bool followed_redirect() const noexcept {
-        return redirect_hops_ != 0;
+        return payload_.followed_redirect();
     }
     [[nodiscard]] const std::vector<validation_issue>& issues() const& noexcept RUVIA_LIFETIMEBOUND {
         return issues_;
@@ -526,20 +540,14 @@ public:
     const std::vector<validation_issue>& issues() const&& = delete;
 
 private:
-    void capture_connection(const http_client_connection_info* connection) noexcept {
-        if (connection == nullptr) {
-            connection_.reset();
-            return;
-        }
-        connection_.emplace(*connection);
-    }
+    http_client_failure(std::error_code code, std::string_view message, const detail::http_client_error_payload& payload) :
+        code_(code),
+        message_(message),
+        payload_(payload) {}
 
     std::error_code code_{};
     std::string message_{};
-    std::optional<http_status_code> status_{};
-    std::optional<http_client_connection_info> connection_{};
-    std::size_t redirect_hops_{0};
-    bool request_written_{true};
+    detail::http_client_error_payload payload_{};
     std::vector<validation_issue> issues_{};
 };
 

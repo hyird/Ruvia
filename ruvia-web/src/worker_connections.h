@@ -44,6 +44,7 @@ namespace ruvia::detail {
 
 using tcp_socket_type = asio::ip::tcp::socket;
 class accepted_connection_lease;
+class connection_context_services;
 class context_services;
 struct http1_connection_session;
 class route_table;
@@ -292,11 +293,12 @@ private:
     // the lease; absent when the socket no longer knew its peer.
     task<void> run_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id);
     task<void> run_tls_session(http_server_session_config& listener, accepted_connection_lease connection, std::optional<asio::ip::tcp::endpoint> remote, std::uint64_t connection_id);
+    task<void> serve_plain_stream(http_server_session_config& listener_value, inbound_socket_stream& input, tcp_socket_type& socket, connection_lifecycle& lifecycle, std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port);
     void report_session_failure(tcp_socket_type& socket, std::string_view remote_address, std::exception_ptr failure) noexcept;
-    task<http_connection_close> run_stream(http_server_session_config& listener_value, server_byte_stream& stream, tcp_socket_type& socket, context_services services);
+    task<http_connection_close> run_stream(http_server_session_config& listener_value, server_byte_stream& stream, tcp_socket_type& socket, connection_context_services services);
 #if defined(RUVIA_ENABLE_HTTP2)
     template <typename stream_type>
-    task<http_connection_close> run_http2(stream_type& stream, tcp_socket_type& socket, context_services services);
+    task<http_connection_close> run_http2(stream_type& stream, tcp_socket_type& socket, connection_context_services services);
 #endif
     // A listener_dispatch::connection listener's connection: the host's connection_ callback
     // owns it until its task completes. `fields` names everything but the
@@ -353,11 +355,11 @@ private:
 namespace ruvia::detail {
 
 // What an HTTP/2 session needs from the server that accepted the connection.
-// context_services is copied per session; the remaining dependencies are stable
-// server-owned borrows that cannot be absent or rebound.
+// connection_context_services is moved once per session; the remaining
+// dependencies are stable server-owned borrows that cannot be absent or rebound.
 class http2_sans_io_session_context final {
 public:
-    http2_sans_io_session_context(context_services services, const http_server_options& options, connection_scanner::entry& scanner_entry) :
+    http2_sans_io_session_context(connection_context_services services, const http_server_options& options, connection_scanner::entry& scanner_entry) :
         services_(std::move(services)),
         options_(options),
         scanner_entry_(scanner_entry) {}
@@ -372,13 +374,13 @@ public:
     }
     connection_scanner::entry& scanner_entry() const&& = delete;
 
-    [[nodiscard]] const context_services& services() const& noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] const connection_context_services& services() const& noexcept RUVIA_LIFETIMEBOUND {
         return services_;
     }
-    const context_services& services() const&& = delete;
+    const connection_context_services& services() const&& = delete;
 
 private:
-    context_services services_;
+    connection_context_services services_;
     const http_server_options& options_;
     connection_scanner::entry& scanner_entry_;
 };

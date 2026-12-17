@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "ruvia/delivery_result.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_completion_node.h"
 
@@ -264,7 +265,20 @@ public:
     // throws, or that produces an empty callable (std::invalid_argument),
     // releases the reservation. accepted does not guarantee execution: detaching
     // the runtime abandons an admitted callback and releases its owned inputs.
-    [[nodiscard]] post_status post_factory(move_only_function<move_only_function<void()>()> factory) const;
+    [[nodiscard]] post_status post_factory(function_ref<move_only_function<void()>()> factory) const;
+
+    template <typename fn_type>
+        requires(!detail::is_function_ref_v<std::remove_cvref_t<fn_type>>) &&
+        (!std::same_as<std::remove_cvref_t<fn_type>, std::nullptr_t>) &&
+        (!detail::is_function_pointer_v<std::remove_cvref_t<fn_type>>) &&
+        (!std::is_function_v<std::remove_reference_t<fn_type>>) &&
+        std::constructible_from<function_ref<move_only_function<void()>()>, fn_type&>
+    [[nodiscard]] post_status post_factory(fn_type&& factory) const {
+        if (detail::is_null_callable(factory)) {
+            throw std::invalid_argument("worker post factory requires a callable");
+        }
+        return post_factory(function_ref<move_only_function<void()>()>(factory));
+    }
 
     // post_factory() for a typed payload: `wrap` turns the payload into the
     // posted callable only after admission, and a refusal returns the
@@ -273,9 +287,10 @@ public:
         requires std::invocable<wrap_type&, payload_type&&> && std::convertible_to<std::invoke_result_t<wrap_type&, payload_type&&>, move_only_function<void()>>
     [[nodiscard]] delivery_result<payload_type, post_status, post_status::accepted> post_payload(payload_type payload, wrap_type wrap) const {
         using result_type = delivery_result<payload_type, post_status, post_status::accepted>;
-        const auto status = post_factory([&]() -> move_only_function<void()> {
+        auto build = [&]() -> move_only_function<void()> {
             return wrap(std::move(payload));
-        });
+        };
+        const auto status = post_factory(function_ref<move_only_function<void()>()>(build));
         if (status != post_status::accepted) {
             return detail::delivery_access::reject<result_type>(status, std::move(payload));
         }
@@ -335,6 +350,7 @@ struct worker_ref_access final {
     // On the bound worker, as the last action of a scope wake: resume later
     // or inline if no queue owns the continuation (detachment or failed growth).
     static void resume_later_or_inline(const worker_ref& worker, std::coroutine_handle<> continuation) noexcept;
+    [[nodiscard]] static bool timers_stopping(const worker_ref& worker) noexcept;
 };
 
 }  // namespace detail

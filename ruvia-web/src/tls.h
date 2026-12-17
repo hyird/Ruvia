@@ -166,4 +166,31 @@ struct tls_trust_store_access final {
 
 [[nodiscard]] tls_certificate load_server_tls_certificate(const tls_identity_config& identity);
 
+void cleanse_secret_string(std::string& secret, bool release_capacity = false) noexcept;
+void cleanse_tls_identity(tls_identity_config& identity) noexcept;
+
+class tls_identity_cleanser final {
+public:
+    explicit tls_identity_cleanser(tls_identity_config& identity) noexcept :
+        identity_(identity) {}
+    ~tls_identity_cleanser() {
+        cleanse_tls_identity(identity_);
+    }
+
+    tls_identity_cleanser(const tls_identity_cleanser&) = delete;
+    tls_identity_cleanser& operator=(const tls_identity_cleanser&) = delete;
+    tls_identity_cleanser(tls_identity_cleanser&&) = delete;
+    tls_identity_cleanser& operator=(tls_identity_cleanser&&) = delete;
+
+private:
+    tls_identity_config& identity_;
+};
+
+enum class tls_identity_source_kind : std::uint8_t {
+    files,
+    pem,
+};
+
+[[nodiscard]] tls_identity_source_kind validate_tls_identity_source(const tls_identity_config& identity);
+
 }  // namespace ruvia::detail

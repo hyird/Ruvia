@@ -544,8 +544,9 @@ public:
     // not acknowledged yet (acknowledge_output()); it stays charged to
     // max_stream_output_bytes_ until then, whether or not QUIC already sent it.
     [[nodiscard]] std::size_t unacknowledged_data_bytes(http_stream_id stream_id) const noexcept;
-    // 当前排队的 HEADERS/DATA/尾部已全部交给 QUIC；不表示对端已确认，
-    // 也不表示之后不能继续提交正文。已移除的流返回 true。
+    // True once all currently queued HEADERS/DATA/trailers have been handed to
+    // QUIC; does not imply peer acknowledgement or prevent later body writes.
+    // Returns true for retired streams.
     [[nodiscard]] bool output_flushed(http_stream_id stream_id) const noexcept;
     // Remaining DATA capacity; unavailable and ended streams have no capacity.
     [[nodiscard]] std::size_t available_output_bytes(http_stream_id stream_id) const noexcept;
@@ -665,6 +666,8 @@ private:
     void begin_packet_input() noexcept;
     void end_packet_input() noexcept;
     void mark_early_data(http_stream_id stream_id);
+    void mark_progress_wake_all() noexcept;
+    [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept;
     void remember_peer_settings(http3_peer_settings settings) noexcept;
     [[nodiscard]] bool events_pending() const noexcept;
     void rethrow_if_failed();

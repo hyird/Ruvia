@@ -404,7 +404,7 @@ void http3_session::start_application() {
         client_subject = extract_tls_client_certificate(&tls_.native(), client_certificate_);
     }
     served_certificate_.emplace(SSL_get_certificate(&tls_.native()));
-    base_services_.emplace(services_.capabilities_.make_context_services(services_.stop_token_).with_tls_transport(connection_id_, remote_address_, remote_.port(), tls_connection_transport(client_subject, tls_selected_alpn(tls_.native()), tls_server_name(tls_.native())), *served_certificate_).with_connection_lifecycle(connection_lifecycle_).with_inbound_buffers(inbound_buffers_).with_request_stream(endpoint_.session_config().request_stream_ ? services_.options_.request_stream_ : request_stream_callback_ref{}));
+    base_services_.emplace(services_.capabilities_.make_connection_context_services(services_.stop_token_).with_tls_transport(connection_id_, remote_address_, remote_.port(), tls_connection_transport(client_subject, tls_selected_alpn(tls_.native()), tls_server_name(tls_.native())), *served_certificate_).with_connection_lifecycle(connection_lifecycle_).with_inbound_buffers(inbound_buffers_).with_request_stream(endpoint_.session_config().request_stream_ ? services_.options_.request_stream_ : request_stream_callback_ref{}));
     base_services_->bind_routes(services_.routes_);
     set_inactivity_phase();
     if (drain_begun_) {
@@ -712,7 +712,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
             return finish_multiplexed_advertisement_submit(session.codec().submit_origin_advertisement(origins), "HTTP/3 ORIGIN advertisement rejected", notify);
         }, nullptr);
         const auto expectation_plan = head.expectation_plan(http_unsupported_expectation_policy::reject);
-        auto admission_services = *base_services_;
+        auto admission_services = base_services_->make_request_services();
         auto reset_request = [this, stream_id](request_reset_code error) {
             const auto* code = std::get_if<http3_error_code>(&error);
             reset_stream(stream_id, code != nullptr ? *code : http3_error_code::request_cancelled);
@@ -727,8 +727,10 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
         };
         request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
         const auto& initial = head.snapshot();
+        context_request_transport request_transport;
+        context_request_body_binding initial_body_binding;
         bind_multiplexed_request_services(
-            admission_services, *stream, initial, initial.initial_end_stream_, head.early_data(), stream_control,
+            admission_services, request_transport, initial_body_binding, *stream, initial, initial.initial_end_stream_, head.early_data(), stream_control,
             {
                 .interim_output_ = &interim_output,
                 .connection_advertisements_ = &advertisements,

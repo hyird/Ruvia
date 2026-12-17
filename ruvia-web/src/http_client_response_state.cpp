@@ -81,6 +81,32 @@ void http_client_in_flight_reservation::swap(http_client_in_flight_reservation& 
     std::swap(bytes_, other.bytes_);
 }
 
+void http_client_in_flight_charge::resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes) {
+    if (target_bytes == bytes_) {
+        return;
+    }
+    if (target_bytes > bytes_) {
+        domain.charge_in_flight(target_bytes - bytes_);
+    } else {
+        domain.release_in_flight(bytes_ - target_bytes);
+    }
+    bytes_ = target_bytes;
+}
+
+void http_client_in_flight_charge::shrink_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept {
+    if (target_bytes < bytes_) {
+        domain.release_in_flight(bytes_ - target_bytes);
+        bytes_ = target_bytes;
+    }
+}
+
+void http_client_in_flight_charge::clear(http_client_response_memory_domain& domain) noexcept {
+    if (bytes_ != 0) {
+        domain.release_in_flight(bytes_);
+        bytes_ = 0;
+    }
+}
+
 http_client_output_queue::http_client_output_queue(const worker_ref& worker_value) :
     chunk_signal_(worker_value),
     space_(worker_value),
@@ -271,8 +297,121 @@ void http_client_body_buffer::swap(http_client_body_buffer& other) noexcept {
     storage_.swap(other.storage_);
 }
 
+void response_head_state::set_headers(http_client_response_memory_domain& domain, http_header_block&& fields) {
+    headers_charge_.resize_to(domain, fields.heap_bytes());
+    headers_ = std::move(fields);
+}
+
+void response_head_state::set_trailers(http_client_response_memory_domain& domain, http_header_block&& fields) {
+    trailers_charge_.resize_to(domain, fields.heap_bytes());
+    trailers_ = std::move(fields);
+}
+
+http_header_block response_head_state::take_headers(http_client_response_memory_domain& domain) noexcept {
+    auto extracted = std::exchange(headers_, {});
+    headers_charge_.clear(domain);
+    return extracted;
+}
+
+http_header_block response_head_state::take_trailers(http_client_response_memory_domain& domain) noexcept {
+    auto extracted = std::exchange(trailers_, {});
+    trailers_charge_.clear(domain);
+    return extracted;
+}
+
+void response_head_state::reset_for_retry(http_client_response_memory_domain& domain) noexcept {
+    status_ = http_received_status{http_status::ok};
+    protocol_version_ = http_protocol_version::http11;
+    response_body_plan_.reset();
+    framing_ = http_client_response_framing::none;
+    content_length_.reset();
+    headers_ = {};
+    headers_charge_.clear(domain);
+    trailers_ = {};
+    trailers_charge_.clear(domain);
+    informational_.clear();
+    informational_charge_.shrink_to(domain, http_client_response_state::saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
+}
+
+void response_head_state::release_charges(http_client_response_memory_domain& domain) noexcept {
+    headers_charge_.clear(domain);
+    trailers_charge_.clear(domain);
+    informational_charge_.clear(domain);
+}
+
+void response_body_buffer::shrink_charge(http_client_response_memory_domain& domain) noexcept {
+    charge_.shrink_to(domain, saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
+}
+
+void response_body_buffer::append_in_flight(http_client_response_memory_domain& domain, std::string_view chunk, std::optional<std::uint64_t> content_length) {
+    if (chunk.empty()) {
+        return;
+    }
+    if (pending_offset_ != 0 && chunk.size() > pending_.capacity() - pending_.size()) {
+        pending_.erase_prefix(std::exchange(pending_offset_, 0));
+    }
+    const auto capacity = pending_.capacity();
+    const auto size = pending_.size();
+    if (chunk.size() > capacity - size) {
+        constexpr auto max_size = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+        if (chunk.size() > max_size - size) {
+            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
+        }
+        const auto needed = size + chunk.size();
+        auto target = (std::max)(needed, (std::min)(max_size, http_client_response_state::saturating_mul(pending_.heap_bytes(), 2)));
+        // A declared length may cap geometric growth, never trigger it.
+        if (!content_decoder_ && content_length && *content_length >= needed && *content_length < target) {
+            target = static_cast<std::size_t>(*content_length);
+        }
+        const auto buffered_heap = buffered_.heap_bytes();
+        charge_.resize_to(domain, saturating_add(buffered_heap, target));
+        try {
+            pending_.reserve(target);
+        } catch (...) {
+            shrink_charge(domain);
+            throw;
+        }
+        if (pending_.heap_bytes() != target) {
+            charge_.resize_to(domain, saturating_add(buffered_heap, pending_.heap_bytes()));
+        }
+    }
+    pending_.append(chunk);
+}
+
+void response_body_buffer::adopt_pending(http_client_response_memory_domain& domain, std::vector<std::byte>&& owned) {
+    charge_.resize_to(domain, saturating_add(buffered_.heap_bytes(), owned.capacity()));
+    pending_.adopt(std::move(owned));
+}
+
+bool response_body_buffer::exceeds_limit(std::size_t limit) const noexcept {
+    if (content_decoder_ != nullptr) {
+        return buffered_view().size() - offset_ > limit;
+    }
+    const auto unread_pending = unread_pending_bytes();
+    return unread_pending > limit || buffered_.size() - offset_ > limit - unread_pending;
+}
+
+bool response_body_buffer::collecting() const noexcept {
+    return collection_limit_ && !exceeds_limit(*collection_limit_);
+}
+
+bool response_body_buffer::collecting_wire() const noexcept {
+    return !content_decoder_ && collecting();
+}
+
+bool response_body_buffer::awaiting_space() const noexcept {
+    if (collecting()) {
+        return content_decoder_ && !pending_.empty();
+    }
+    return !pending_.empty() || !buffered_view().empty();
+}
+
+void response_body_buffer::release_charges(http_client_response_memory_domain& domain) noexcept {
+    charge_.clear(domain);
+}
+
 http_client_error http_client_response_state::make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status) const {
-    return http_client_error(code, message, status, bound_connection_info(), request_written_);
+    return http_client_error(code, message, status, bound_connection_info(), flags_.request_written_);
 }
 
 http_client_exchange_control_state& http_client_response_state::ensure_exchange_control() {
@@ -307,7 +446,7 @@ bool http_client_response_state::informational_active() const noexcept {
 }
 
 bool http_client_response_state::read_inactivity_suppressed() const noexcept {
-    return informational_active() || (data_credit_.has_value() && accepted_tunnel() == nullptr);
+    return informational_active() || (body_.data_credit_.has_value() && accepted_tunnel() == nullptr);
 }
 
 void http_client_response_state::request_informational_stop() noexcept {
@@ -320,67 +459,25 @@ void http_client_response_state::request_informational_stop() noexcept {
 }
 
 void http_client_response_state::shrink_body_in_flight() noexcept {
-    body_reservation_.shrink_to(saturating_add(buffered_.heap_bytes(), pending_.heap_bytes()));
+    body_.shrink_charge(memory_domain_);
 }
 
 void http_client_response_state::append_in_flight_body(std::string_view chunk) {
-    if (chunk.empty()) {
-        return;
-    }
-    if (pending_offset_ != 0 && chunk.size() > pending_.capacity() - pending_.size()) {
-        pending_.erase_prefix(std::exchange(pending_offset_, 0));
-    }
-    const auto capacity = pending_.capacity();
-    const auto size = pending_.size();
-    if (chunk.size() > capacity - size) {
-        constexpr auto max_size = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-        if (chunk.size() > max_size - size) {
-            throw http_client_error(make_error_code(http_client_errc::result_budget_exceeded), "HTTP client in-flight response memory budget is exhausted");
-        }
-        const auto needed = size + chunk.size();
-        auto target = (std::max)(needed, (std::min)(max_size, saturating_mul(pending_.heap_bytes(), 2)));
-        // A declared length may cap geometric growth, never trigger it.
-        if (!content_decoder_ && content_length_ && *content_length_ >= needed && *content_length_ < target) {
-            target = static_cast<std::size_t>(*content_length_);
-        }
-        const auto buffered_heap = buffered_.heap_bytes();
-        body_reservation_.resize_to(saturating_add(buffered_heap, target));
-        try {
-            pending_.reserve(target);
-        } catch (...) {
-            shrink_body_in_flight();
-            throw;
-        }
-        if (pending_.heap_bytes() != target) {
-            body_reservation_.resize_to(saturating_add(buffered_heap, pending_.heap_bytes()));
-        }
-    }
-    pending_.append(chunk);
+    body_.append_in_flight(memory_domain_, chunk, head_.content_length_);
 }
 
 void http_client_response_state::set_headers(http_header_block&& fields) {
-    headers_reservation_.resize_to(fields.heap_bytes());
-    headers_ = std::move(fields);
+    head_.set_headers(memory_domain_, std::move(fields));
 }
 
 void http_client_response_state::set_trailers(http_header_block&& fields) {
-    trailers_reservation_.resize_to(fields.heap_bytes());
-    trailers_ = std::move(fields);
+    head_.set_trailers(memory_domain_, std::move(fields));
 }
 
 void http_client_response_state::reset_for_retry() noexcept {
-    status_ = http_received_status{http_status::ok};
-    protocol_version_ = http_protocol_version::http11;
-    response_body_plan_.reset();
-    framing_ = http_client_response_framing::none;
-    content_length_.reset();
-    headers_ = {};
-    headers_reservation_.clear();
-    trailers_ = {};
-    trailers_reservation_.clear();
-    informational_.clear();
+    head_.reset_for_retry(memory_domain_);
     discard_response_body();
-    consumed_body_bytes_ = 0;
+    body_.consumed_bytes_ = 0;
     if (auto* ex = exchange_control()) {
         ex->informational_budget_ = {};
         ex->informational_heap_ = 0;
@@ -389,44 +486,32 @@ void http_client_response_state::reset_for_retry() noexcept {
         ex->informational_stop_requested_ = false;
         ex->informational_abort_.reset();
     }
-    request_written_ = false;
-    head_ready_ = false;
-    body_decoded_ = false;
-    body_decode_blocks_forwarding_ = false;
-    informational_failed_ = false;
-    informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
+    flags_.reset_for_retry();
 }
 
 bool http_client_response_state::exceeds_body_limit(std::size_t limit) const noexcept {
-    if (content_decoder_ != nullptr) {
-        return buffered_body().size() - offset_ > limit;
-    }
-    const auto unread_pending = unread_pending_bytes();
-    return unread_pending > limit || buffered_.size() - offset_ > limit - unread_pending;
+    return body_.exceeds_limit(limit);
 }
 
 bool http_client_response_state::collecting_body() const noexcept {
-    return collection_limit_ && !exceeds_body_limit(*collection_limit_);
+    return body_.collecting();
 }
 
 bool http_client_response_state::collecting_wire_body() const noexcept {
-    return !content_decoder_ && collecting_body();
+    return body_.collecting_wire();
 }
 
 bool http_client_response_state::awaiting_body_space() const noexcept {
-    if (collecting_body()) {
-        return content_decoder_ && !pending_.empty();
-    }
-    return !pending_.empty() || !buffered_body().empty();
+    return body_.awaiting_space();
 }
 
 bool http_client_response_state::awaiting_body_delivery() const noexcept {
-    return !receive_complete() && buffered_body().size() == offset_ && pending_offset_ == pending_.size() && !has_pending_decoder_work();
+    return !receive_complete() && buffered_body().size() == body_.offset_ && body_.pending_offset_ == body_.pending_.size() && !has_pending_decoder_work();
 }
 
 bool http_client_response_state::admit_body_bytes(std::size_t count, std::size_t max_response_bytes) {
     if (collecting_wire_body()) {
-        const auto retained = buffered_.size() - offset_ + unread_pending_bytes();
+        const auto retained = body_.buffered_.size() - body_.offset_ + unread_pending_bytes();
         if (count > max_response_bytes - (std::min)(retained, max_response_bytes)) {
             discard_response_body();
             return false;
@@ -449,15 +534,13 @@ bool http_client_response_state::append_received_data_event(http_stream_data_eve
     if (incoming.empty()) {
         return true;
     }
-    if (!event.owns_bytes() || !pending_.empty()) {
+    if (!event.owns_bytes() || !body_.pending_.empty()) {
         return append_received_body(as_chars(incoming), max_response_bytes);
     }
     if (!admit_body_bytes(incoming.size(), max_response_bytes)) {
         return false;
     }
-    auto owned = std::move(event).take_bytes();
-    body_reservation_.resize_to(saturating_add(buffered_.heap_bytes(), owned.capacity()));
-    pending_.adopt(std::move(owned));
+    body_.adopt_pending(memory_domain_, std::move(event).take_bytes());
     body_signal_.notify();
     return true;
 }
@@ -466,19 +549,19 @@ bool http_client_response_state::retain_data_credit(::ruvia::http_received_data_
     if (collecting_wire_body() || !credit.valid()) {
         return false;
     }
-    if (data_credit_) {
-        data_credit_->merge(std::move(credit));
+    if (body_.data_credit_) {
+        body_.data_credit_->merge(std::move(credit));
     } else {
-        data_credit_.emplace(std::move(credit));
+        body_.data_credit_.emplace(std::move(credit));
     }
     return true;
 }
 
 bool http_client_response_state::release_data_credit() noexcept {
-    if (!data_credit_) {
+    if (!body_.data_credit_) {
         return false;
     }
-    data_credit_.reset();
+    body_.data_credit_.reset();
     return true;
 }
 
@@ -555,7 +638,7 @@ bool http_client_response_state::tunnel_receive_ended() const noexcept {
 }
 
 bool http_client_response_state::receive_complete() const noexcept {
-    return complete_ || tunnel_receive_ended();
+    return flags_.complete_ || tunnel_receive_ended();
 }
 
 }  // namespace ruvia::detail

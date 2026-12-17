@@ -111,16 +111,16 @@ struct http1_field_section_scan final {
     bool bare_lf_{false};
 };
 
-// The start line has already ended in CRLF. Count only newly observed
-// nonterminal CRLFs, even when the input splits a CRLF or the empty line.
-// Requests forbid obs-fold, so each such line supplies one descriptor.
+// Scans newly observed field lines until the empty CRLF line, even when the
+// input splits a CRLF or the empty line. Works for both message heads (after
+// the start-line CRLF) and standalone trailer sections (from offset 0).
 [[nodiscard]] inline http1_field_section_scan scan_http1_field_section(std::string_view buffer, std::size_t offset) noexcept {
     buffer = buffer.substr(0, max_http_header_bytes);
     http1_field_section_scan scan;
     for (auto lf = buffer.find('\n', offset); lf != std::string_view::npos; lf = buffer.find('\n', lf + 1)) {
-        if (buffer[lf - 1] != '\r') {
+        if (lf == 0 || buffer[lf - 1] != '\r') {
             scan.bare_lf_ = true;
-        } else if (buffer[lf - 2] == '\n' && buffer[lf - 3] == '\r') {
+        } else if (lf >= 3 && buffer[lf - 2] == '\n' && buffer[lf - 3] == '\r') {
             scan.head_bytes_ = lf + 1;
             break;
         } else {

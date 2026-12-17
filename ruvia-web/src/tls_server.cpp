@@ -48,6 +48,7 @@
 #include "server_listener.h"
 #include "server_options.h"
 #include "tls.h"
+#include "tls_client_hello_wire.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "ruvia/http3_quic_tls.h"
 #endif
@@ -55,25 +56,13 @@
 namespace ruvia {
 namespace {
 
-struct cleanse_identity final {
-    tls_identity_config& identity_;
-    ~cleanse_identity() {
-        for (auto* secret : {&identity_.certificate_chain_pem_, &identity_.private_key_pem_, &identity_.private_key_password_}) {
-            if (!secret->empty()) {
-                OPENSSL_cleanse(secret->data(), secret->size());
-                secret->clear();
-            }
-        }
-    }
-};
-
 // Never move a secret-bearing config between coroutine/lambda frames: an SSO
 // move may leave bytes in its source. One stable, process-owned payload crosses
 // the pool boundary, and every incoming/partially populated copy is cleansed.
 struct owned_identity final {
     tls_identity_config value_;
     ~owned_identity() {
-        const cleanse_identity cleanse{value_};
+        detail::cleanse_tls_identity(value_);
     }
 };
 
@@ -132,7 +121,7 @@ tls_certificate_store::tls_certificate_store() :
 tls_certificate_store::~tls_certificate_store() = default;
 
 task<void> tls_certificate_store::insert_or_assign(worker_ref caller, tls_certificate_id id, tls_identity_config identity) {
-    const cleanse_identity cleanse{identity};
+    const detail::tls_identity_cleanser cleanse{identity};
     auto owner = state_;
     if (id == 0) {
         throw std::invalid_argument("TLS certificate ID zero is reserved");
@@ -444,25 +433,20 @@ int bind_session_to_server_name(SSL* ssl, int* alert, void* argument) noexcept {
     if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &extension, &extension_size) == 1) {
         // One non-empty host_name entry: any other ServerNameList shape fails
         // the handshake before OpenSSL could resume a session under it.
-        if (extension_size < 5 || static_cast<std::size_t>((extension[0] << 8) | extension[1]) != extension_size - 2 || extension[2] != TLSEXT_NAMETYPE_host_name) {
+        if (!parse_tls_server_name_extension(std::as_bytes(std::span<const unsigned char>(extension, extension_size)), true, TLSEXT_MAXLEN_host_name, server_name)) {
             *alert = SSL_AD_DECODE_ERROR;
             return SSL_CLIENT_HELLO_ERROR;
         }
-        const auto name_size = static_cast<std::size_t>((extension[3] << 8) | extension[4]);
-        if (name_size == 0 || name_size != extension_size - 5 || name_size > TLSEXT_MAXLEN_host_name) {
-            *alert = SSL_AD_DECODE_ERROR;
-            return SSL_CLIENT_HELLO_ERROR;
-        }
-        server_name = std::string_view(reinterpret_cast<const char*>(extension + 5), name_size);
+        const auto name_size = server_name.size();
         if (name_size <= context.size()) {
             for (std::size_t i = 0; i < name_size; ++i) {
-                context[i] = http_ascii_to_lower(extension[5 + i]);
+                context[i] = http_ascii_to_lower(static_cast<unsigned char>(server_name[i]));
             }
             context_size = name_size;
         } else {
             std::array<unsigned char, TLSEXT_MAXLEN_host_name> name;
             for (std::size_t i = 0; i < name_size; ++i) {
-                name[i] = http_ascii_to_lower(extension[5 + i]);
+                name[i] = http_ascii_to_lower(static_cast<unsigned char>(server_name[i]));
             }
             if (!compute_sha256(std::as_bytes(std::span<const unsigned char>(name.data(), name_size)), std::span<std::byte, sha256_digest_size>(reinterpret_cast<std::byte*>(context.data()), sha256_digest_size))) {
                 *alert = SSL_AD_INTERNAL_ERROR;
@@ -487,14 +471,7 @@ std::optional<std::span<const std::byte>> client_hello_list(SSL* ssl, unsigned i
     if (SSL_client_hello_get0_ext(ssl, type, &bytes, &size) != 1) {
         return std::span<const std::byte>{};
     }
-    if (size < prefix) {
-        return std::nullopt;
-    }
-    const auto length = prefix == 1 ? static_cast<std::size_t>(bytes[0]) : static_cast<std::size_t>((bytes[0] << 8) | bytes[1]);
-    if (length != size - prefix) {
-        return std::nullopt;
-    }
-    return std::span<const std::byte>{reinterpret_cast<const std::byte*>(bytes + prefix), length};
+    return parse_tls_length_prefixed_list(std::as_bytes(std::span<const unsigned char>(bytes, size)), prefix);
 }
 
 template <typename t_type, std::size_t inline_capacity>
@@ -545,16 +522,13 @@ private:
 
 template <std::size_t inline_capacity>
 [[nodiscard]] bool decode_u16_list(std::optional<std::span<const std::byte>> raw, inline_decoded_list<std::uint16_t, inline_capacity>& out) {
-    if (!raw || raw->size() % 2U != 0U) {
+    if (!raw || (raw->size() % 2U) != 0U) {
         return false;
     }
     out.reserve(raw->size() / 2U);
-    for (std::size_t i = 0; i < raw->size(); i += 2U) {
-        const auto hi = static_cast<std::uint16_t>(std::to_integer<unsigned int>((*raw)[i]));
-        const auto lo = static_cast<std::uint16_t>(std::to_integer<unsigned int>((*raw)[i + 1U]));
-        out.push_back(static_cast<std::uint16_t>((hi << 8U) | lo));
-    }
-    return true;
+    return for_each_tls_u16(*raw, [&out](std::uint16_t value) {
+        out.push_back(value);
+    });
 }
 
 template <std::size_t inline_capacity>
@@ -562,15 +536,9 @@ template <std::size_t inline_capacity>
     if (!raw) {
         return false;
     }
-    for (std::size_t pos = 0; pos < raw->size();) {
-        const auto length = static_cast<std::size_t>(std::to_integer<unsigned int>((*raw)[pos]));
-        if (length == 0U || pos + 1U + length > raw->size()) {
-            return false;
-        }
-        out.emplace_back(reinterpret_cast<const char*>(raw->data() + pos + 1U), length);
-        pos += 1U + length;
-    }
-    return true;
+    return for_each_tls_alpn(*raw, [&out](std::string_view proto) {
+        out.emplace_back(proto);
+    });
 }
 
 // ClientHello precedes OpenSSL's status_request parsing. Give this SSL its
@@ -798,17 +766,8 @@ struct tls_identity_source final {
 [[nodiscard]] tls_identity_source make_tls_identity_source(const tls_identity_config& identity) {
     const std::span<const std::byte> ocsp_response = identity.ocsp_response_;
     validate_ocsp_response(ocsp_response);
-    const bool files = !identity.certificate_chain_file_.empty() || !identity.private_key_file_.empty();
-    const bool pem = !identity.certificate_chain_pem_.empty() || !identity.private_key_pem_.empty();
-    if (files && pem) {
-        throw std::invalid_argument("TLS identity must come from PEM files or in-memory PEM, not both");
-    }
-    if (!pem) {
-        // Both names are required: an empty one throws.
+    if (validate_tls_identity_source(identity) == tls_identity_source_kind::files) {
         return {.location_ = make_tls_identity_files(identity), .private_key_password_ = identity.private_key_password_, .ocsp_response_ = ocsp_response};
-    }
-    if (identity.certificate_chain_pem_.empty() || identity.private_key_pem_.empty()) {
-        throw std::invalid_argument("in-memory TLS identity requires both certificate chain and private key PEM");
     }
     return {.location_ = tls_identity_pem{.certificate_chain_ = identity.certificate_chain_pem_, .private_key_ = identity.private_key_pem_}, .private_key_password_ = identity.private_key_password_, .ocsp_response_ = ocsp_response};
 }

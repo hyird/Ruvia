@@ -77,7 +77,7 @@ namespace detail {
 // called with the exact byte count accepted by the consumer.
 class http1_chunk_cursor final {
 public:
-    using pull_step = std::variant<decode_need_input, decode_output, const http_header_block*, http1_chunk_decode_error>;
+    using pull_step = http1_chunk_framing_core::pull_step;
 
     explicit http1_chunk_cursor(http1_chunked_body_decoder_options config = {}) noexcept;
     ~http1_chunk_cursor();
@@ -89,32 +89,15 @@ public:
     [[nodiscard]] std::optional<http1_chunk_decode_error> commit_payload(std::string_view available, std::size_t& cursor, std::size_t consumed_payload_bytes) noexcept;
 
     [[nodiscard]] bool has_remaining_payload() const noexcept {
-        return remaining_ != 0;
+        return core_.has_remaining_payload();
     }
     [[nodiscard]] http_header_block extract_trailers() & noexcept;
     void retire_trailers() noexcept;
     void reset() noexcept;
 
 private:
-    enum class progress : std::uint8_t {
-        size_line,
-        body,
-        delimiter,
-        trailers,
-        complete,
-    };
-
-    protocol_byte_limit body_limit_;
-    http1_trailer_obs_fold obs_fold_;
-    std::variant<progress, http1_chunk_decode_error> state_{progress::size_line};
-    std::size_t size_line_search_offset_{0};
-    std::size_t trailer_search_offset_{0};
-    std::size_t remaining_{0};
-    std::size_t decoded_bytes_{0};
-    std::size_t framing_overhead_bytes_{0};
+    http1_chunk_framing_core core_;
     std::size_t unreported_bytes_{0};
-    http1_trailer_message trailer_message_;
-    http_header_block trailers_;
 };
 
 }  // namespace detail

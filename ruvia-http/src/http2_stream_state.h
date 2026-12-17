@@ -219,6 +219,17 @@ public:
     void mark_informational_response() noexcept {
         has_informational_response_ = true;
     }
+    [[nodiscard]] bool owner_reset_pending() const noexcept {
+        return owner_reset_pending_;
+    }
+    void mark_owner_reset_pending() noexcept {
+        owner_reset_pending_ = true;
+    }
+    [[nodiscard]] bool take_owner_reset_pending() noexcept {
+        const bool pending = owner_reset_pending_;
+        owner_reset_pending_ = false;
+        return pending;
+    }
 
 private:
     std::uint32_t id_;
@@ -234,6 +245,7 @@ private:
     bool websocket_requested_ : 1 {false};
     bool saw_tunnel_data_ : 1 {false};
     bool has_informational_response_ : 1 {false};
+    bool owner_reset_pending_ : 1 {false};
 };
 
 }  // namespace ruvia::detail

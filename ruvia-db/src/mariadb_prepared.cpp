@@ -433,10 +433,15 @@ void mariadb_statement_cache::clear() noexcept {
         }
     }
     retired_.clear();
-    transient_sql_.clear();
+    std::string{}.swap(transient_sql_);
     statements_.clear();
     refused_.fill(0);
-    release_wide_column_buffers();
+    next_refused_ = 0;
+    std::vector<unsigned int>{}.swap(types_);
+    std::vector<MYSQL_BIND>{}.swap(binds_);
+    std::vector<mariadb_param_value>{}.swap(values_);
+    std::vector<mariadb_column>{}.swap(columns_);
+    std::string{}.swap(column_scratch_);
     tracked_ = false;
     all_variables_ = false;
     schema_tracked_ = false;

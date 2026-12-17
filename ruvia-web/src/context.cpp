@@ -900,11 +900,11 @@ bool detail::context_response_output::committed() const noexcept {
 
 connection_info detail::context_services::resolve_connection_info(
     const http_request& request) const noexcept {
-    auto resolved = connection_services_.info_;
-    if (!connection_services_.peer_trusted_ || worker_services_->trusted_proxies_ == nullptr) {
+    auto resolved = get_connection_info();
+    if (!peer_trusted() || connection_->worker_services_->trusted_proxies_ == nullptr) {
         return resolved;
     }
-    const auto forwarded = worker_services_->trusted_proxies_->resolve(resolved.remote().address(), request);
+    const auto forwarded = connection_->worker_services_->trusted_proxies_->resolve(resolved.remote().address(), request);
     if (forwarded.from_forwarded_header()) {
         resolved.apply_forwarded(forwarded.address(), forwarded.scheme());
     }

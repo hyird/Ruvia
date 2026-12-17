@@ -546,6 +546,76 @@ bool http2_sans_io_session_engine::push_request(http_stream_id associated_stream
     return true;
 }
 
+struct http2_sans_io_session_engine::dispatch_adapter final {
+    using body_reader_type = http2_sans_io_request_body_reader;
+    using response_sink_type = http2_sans_io_response_stream_sink;
+    using tunnel_transport_type = http2_sans_io_tunnel_transport;
+
+    http2_sans_io_session_engine& engine_;
+    http_stream_id stream_id_;
+    http2_sans_io_stream_runtime& runtime_;
+    multiplexed_stream_signal& signal_;
+    bool connect_pending_;
+
+    [[nodiscard]] http_stream_id stream_id() const noexcept {
+        return stream_id_;
+    }
+    [[nodiscard]] http2_buffered_response_writer& writer() const noexcept {
+        return engine_.buffered_response_writer_;
+    }
+    void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
+        storage.emplace(engine_.session_.services().worker(), engine_.connection_, stream_id_, runtime_, signal_, engine_.write_signal_, continue_output);
+    }
+    void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression, const http_cors_policy* cors) const {
+        storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, method, codecs, coding, compression, cors);
+    }
+    void reset_stream(bool cancelled) const noexcept {
+        engine_.reset_stream_no_throw(stream_id_, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);
+    }
+    [[nodiscard]] bool stream_aborted() const noexcept {
+        return engine_.connection_.stream_aborted(stream_id_);
+    }
+    [[nodiscard]] bool reject_replay_unsafe_early_request() const noexcept {
+        return false;
+    }
+    [[nodiscard]] bool can_accept_tunnel() const noexcept {
+        return connect_pending_;
+    }
+    [[nodiscard]] bool can_accept_websocket() const noexcept {
+        return true;
+    }
+    void submit_connect_head(const http_response& head_response) const {
+        if (engine_.connection_.submit_connect_response_head(stream_id_, head_response, detail::current_http_date_seconds()) != http_submit_status::accepted || !engine_.mark_stream_tunnel(stream_id_)) {
+            throw std::invalid_argument("HTTP/2 CONNECT response head rejected");
+        }
+    }
+    [[nodiscard]] auto validate_websocket(const http_request& req, websocket_handshake_validation_options opts) const {
+        return engine_.connection_.validate_websocket_handshake(stream_id_, req, opts);
+    }
+    [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
+        const auto result = engine_.connection_.submit_websocket_handshake(stream_id_, req, validation, opts, detail::current_http_date_seconds());
+        if (!result || !engine_.mark_stream_tunnel(stream_id_)) {
+            throw std::invalid_argument("HTTP/2 WebSocket handshake rejected");
+        }
+        return *result;
+    }
+    [[nodiscard]] tunnel_transport_type finish_upgrade_commit(http_status_code status, context& context_value, http_response_tail& tail) const {
+        const auto set_phase = [this]() noexcept {
+            engine_.set_inactivity_phase();
+        };
+        const auto wake = [this]() noexcept {
+            engine_.wake_writer();
+        };
+        commit_multiplexed_upgrade_common(runtime_, context_value, tail, engine_.session_.options().access_log_, status, set_phase, wake);
+        return tunnel_transport_type(engine_, engine_.connection_, stream_id_, runtime_.body_queue(), signal_, engine_.write_signal_, engine_.output_budget_);
+    }
+    void prepare_response_stream_dispatch() const noexcept {
+        if (engine_.connection_.stream_aborted(stream_id_)) {
+            signal_.stop();
+        }
+    }
+};
+
 task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) {
     struct stream_cleanup_guard final {
         http2_sans_io_session_engine& engine_;
@@ -612,7 +682,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             return target.owner_.push_request(target.stream_id_, promised_request);
         });
         const auto expectation_plan = request_head->expectation_plan(http_unsupported_expectation_policy::reject);
-        auto admission_services = base_services_;
+        auto admission_services = base_services_.make_request_services();
         const auto& initial = request_head->snapshot();
         auto reset_request = [this, stream_id](request_reset_code error) {
             const auto* code = std::get_if<http2_error_code>(&error);
@@ -622,83 +692,15 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
             return stream_runtime->priority();
         };
         request_stream_control stream_control{.reset_ = reset_request, .priority_ = request_priority};
+        context_request_transport request_transport;
+        context_request_body_binding initial_body_binding;
         bind_multiplexed_request_services(
-            admission_services, *stream_runtime, initial, (stream_id & 1U) != 0 ? std::optional(initial.initial_end_stream_) : std::nullopt, false, stream_control,
+            admission_services, request_transport, initial_body_binding, *stream_runtime, initial, (stream_id & 1U) != 0 ? std::optional(initial.initial_end_stream_) : std::nullopt, false, stream_control,
             {
                 .interim_output_ = &interim_output,
                 .connection_advertisements_ = &advertisements,
                 .push_output_ = &push_output,
             });
-
-        struct dispatch_adapter final {
-            using body_reader_type = http2_sans_io_request_body_reader;
-            using response_sink_type = http2_sans_io_response_stream_sink;
-            using tunnel_transport_type = http2_sans_io_tunnel_transport;
-
-            http2_sans_io_session_engine& engine_;
-            http_stream_id stream_id_;
-            http2_sans_io_stream_runtime& runtime_;
-            multiplexed_stream_signal& signal_;
-            bool connect_pending_;
-
-            [[nodiscard]] http_stream_id stream_id() const noexcept {
-                return stream_id_;
-            }
-            [[nodiscard]] http2_buffered_response_writer& writer() const noexcept {
-                return engine_.buffered_response_writer_;
-            }
-            void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
-                storage.emplace(engine_.session_.services().worker(), engine_.connection_, stream_id_, runtime_, signal_, engine_.write_signal_, continue_output);
-            }
-            void emplace_response_sink(std::optional<response_sink_type>& storage, http_known_method method, worker_codecs& codecs, http_response_coding_selection coding, const compression_config* compression, const http_cors_policy* cors) const {
-                storage.emplace(engine_.connection_, stream_id_, runtime_, engine_.write_signal_, signal_, engine_.output_budget_, method, codecs, coding, compression, cors);
-            }
-            void reset_stream(bool cancelled) const noexcept {
-                engine_.reset_stream_no_throw(stream_id_, cancelled ? http2_error_code::cancel : http2_error_code::internal_error);
-            }
-            [[nodiscard]] bool stream_aborted() const noexcept {
-                return engine_.connection_.stream_aborted(stream_id_);
-            }
-            [[nodiscard]] bool reject_replay_unsafe_early_request() const noexcept {
-                return false;
-            }
-            [[nodiscard]] bool can_accept_tunnel() const noexcept {
-                return connect_pending_;
-            }
-            [[nodiscard]] bool can_accept_websocket() const noexcept {
-                return true;
-            }
-            void submit_connect_head(const http_response& head_response) const {
-                if (engine_.connection_.submit_connect_response_head(stream_id_, head_response, detail::current_http_date_seconds()) != http_submit_status::accepted || !engine_.mark_stream_tunnel(stream_id_)) {
-                    throw std::invalid_argument("HTTP/2 CONNECT response head rejected");
-                }
-            }
-            [[nodiscard]] auto validate_websocket(const http_request& req, websocket_handshake_validation_options opts) const {
-                return engine_.connection_.validate_websocket_handshake(stream_id_, req, opts);
-            }
-            [[nodiscard]] websocket_extended_connect_negotiation submit_websocket(const http_request& req, const websocket_handshake_validation_result& validation, websocket_server_handshake_options opts) const {
-                const auto result = engine_.connection_.submit_websocket_handshake(stream_id_, req, validation, opts, detail::current_http_date_seconds());
-                if (!result || !engine_.mark_stream_tunnel(stream_id_)) {
-                    throw std::invalid_argument("HTTP/2 WebSocket handshake rejected");
-                }
-                return *result;
-            }
-            [[nodiscard]] tunnel_transport_type finish_upgrade_commit(http_status_code status, context& context_value, http_response_tail& tail) const {
-                const auto set_phase = [this]() noexcept {
-                    engine_.set_inactivity_phase();
-                };
-                const auto wake = [this]() noexcept {
-                    engine_.wake_writer();
-                };
-                commit_multiplexed_upgrade_common(runtime_, context_value, tail, engine_.session_.options().access_log_, status, set_phase, wake);
-                return tunnel_transport_type(engine_, engine_.connection_, stream_id_, runtime_.body_queue(), signal_, engine_.write_signal_, engine_.output_budget_);
-            }
-            void prepare_response_stream_dispatch() const noexcept {
-                if (engine_.connection_.stream_aborted(stream_id_)) {
-                    signal_.stop();
-                }
-            }
-        };
 
         co_await dispatch_multiplexed_request_stream(
             dispatch_adapter{
@@ -996,14 +998,14 @@ task<http_connection_close> run_http2_sans_io_session(server_tls_stream& stream,
 }
 
 template <typename stream_type>
-task<http_connection_close> worker_connections::run_http2(stream_type& stream, tcp_socket_type& socket, context_services services) {
+task<http_connection_close> worker_connections::run_http2(stream_type& stream, tcp_socket_type& socket, connection_context_services services) {
     connection_scanner::entry scanner_entry;
     connection_scanner::guard scanner_guard(scanner_, scanner_entry, connection_transport::tcp(socket));
     co_return co_await run_http2_sans_io_session(stream, routes_, http2_sans_io_session_context(std::move(services), options_, scanner_entry));
 }
 
-template task<http_connection_close> worker_connections::run_http2<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, context_services);
-template task<http_connection_close> worker_connections::run_http2<server_tls_stream>(server_tls_stream&, tcp_socket_type&, context_services);
+template task<http_connection_close> worker_connections::run_http2<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, connection_context_services);
+template task<http_connection_close> worker_connections::run_http2<server_tls_stream>(server_tls_stream&, tcp_socket_type&, connection_context_services);
 
 }  // namespace ruvia::detail
 

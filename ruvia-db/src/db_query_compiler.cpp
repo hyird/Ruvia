@@ -59,27 +59,16 @@ void validate_query_shape(const db_query_storage& s) {
     }
 }
 
-[[nodiscard]] std::string ascii_lower_copy(std::string_view input) {
-    std::string lowered(input);
-    for (char& ch : lowered) {
-        const auto byte = static_cast<unsigned char>(ch);
-        if (byte >= 'A' && byte <= 'Z') {
-            ch = static_cast<char>(byte - 'A' + 'a');
-        }
-    }
-    return lowered;
-}
-
 void record_normalized_table(std::vector<std::string>& tables, std::string_view name) {
     if (name.empty()) {
         return;
     }
     if (const auto dot = name.rfind('.'); dot != std::string_view::npos) {
-        tables.push_back(ascii_lower_copy(name));
-        tables.push_back(ascii_lower_copy(name.substr(dot + 1)));
+        tables.push_back(http_ascii_lowercase(name));
+        tables.push_back(http_ascii_lowercase(name.substr(dot + 1)));
         return;
     }
-    tables.push_back(ascii_lower_copy(name));
+    tables.push_back(http_ascii_lowercase(name));
 }
 
 void dedup_sorted_tables(std::vector<std::string>& tables) {

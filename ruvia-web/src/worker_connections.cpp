@@ -649,6 +649,23 @@ task<void> worker_connections::run_accept_loop(std::size_t index) {
 }
 #endif
 
+task<void> worker_connections::serve_plain_stream(http_server_session_config& listener_value, inbound_socket_stream& input, tcp_socket_type& socket, connection_lifecycle& lifecycle, std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port) {
+    if (listener_value.connection_.has_value()) {
+        co_await serve_connection(input, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = std::nullopt, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
+        ruvia::close_socket(socket);
+        co_return;
+    }
+    server_byte_stream byte_stream(input);
+    const auto close_mode = co_await run_stream(listener_value, byte_stream, socket, capabilities_.make_connection_context_services(stop_token_).with_plain_transport(connection_id, remote_address, remote_port).with_connection_lifecycle(lifecycle).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{}));
+    // Plain TCP has no close alert: only a lingering close differs from an
+    // immediate one. A worker stop closes at once; scanner close_all
+    // reaches a lingering close that is already running.
+    if (close_mode == http_connection_close::linger && !stop_token_.stop_requested()) {
+        co_await linger_http_connection(socket, scanner_, worker_);
+    }
+    ruvia::close_socket(socket);
+}
+
 // Plain and TLS sessions are separate coroutines so a plain connection's frame
 // carries none of the TLS stream, handshake and certificate state. Both keep
 // the remote address outside their try so the failure report can name the
@@ -664,20 +681,7 @@ task<void> worker_connections::run_session(http_server_session_config& listener_
         if (!http_server_worker_running(state_) || !socket.is_open()) {
             co_return;
         }
-        if (listener_value.connection_.has_value()) {
-            co_await serve_connection(input, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = std::nullopt, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
-            ruvia::close_socket(socket);
-            co_return;
-        }
-        server_byte_stream byte_stream(input);
-        const auto close_mode = co_await run_stream(listener_value, byte_stream, socket, capabilities_.make_context_services(stop_token_).with_plain_transport(connection_id, remote_address, remote_port).with_connection_lifecycle(lifecycle).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{}));
-        // Plain TCP has no close alert: only a lingering close differs from an
-        // immediate one. A worker stop closes at once; scanner close_all
-        // reaches a lingering close that is already running.
-        if (close_mode == http_connection_close::linger && !stop_token_.stop_requested()) {
-            co_await linger_http_connection(socket, scanner_, worker_);
-        }
-        ruvia::close_socket(socket);
+        co_await serve_plain_stream(listener_value, input, socket, lifecycle, connection_id, remote_address, remote_port);
     } catch (...) {
         lifecycle.note_exception(std::current_exception());
         report_session_failure(socket, remote_address, std::current_exception());
@@ -716,18 +720,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
             }
             if (first != 0x16) {
                 handshake_guard.reset();
-                inbound_socket_stream plain_input(socket, input.take_prefix(), &lifecycle);
-                if (listener_value.connection_.has_value()) {
-                    co_await serve_connection(plain_input, socket, server_connection_fields{.endpoints_ = lifecycle.endpoint_snapshot(), .tls_ = std::nullopt, .state_ = &lifecycle.state(), .lifecycle_ = &lifecycle});
-                    ruvia::close_socket(socket);
-                    co_return;
-                }
-                server_byte_stream byte_stream(plain_input);
-                const auto close_mode = co_await run_stream(listener_value, byte_stream, socket, capabilities_.make_context_services(stop_token_).with_plain_transport(connection_id, remote_address, remote_port).with_connection_lifecycle(lifecycle).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{}));
-                if (close_mode == http_connection_close::linger && !stop_token_.stop_requested()) {
-                    co_await linger_http_connection(socket, scanner_, worker_);
-                }
-                ruvia::close_socket(socket);
+                co_await serve_plain_stream(listener_value, input, socket, lifecycle, connection_id, remote_address, remote_port);
                 co_return;
             }
         }
@@ -771,7 +764,7 @@ task<void> worker_connections::run_tls_session(http_server_session_config& liste
             co_return;
         }
         tls_served_certificate served_certificate(SSL_get_certificate(&native_tls));
-        const auto services = capabilities_.make_context_services(stop_token_).with_tls_transport(connection_id, remote_address, remote_port, tls_connection_transport(client_subject, alpn, server_name), served_certificate).with_connection_lifecycle(lifecycle).with_alternative_service(listener_value.alternative_service_).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{});
+        const auto services = capabilities_.make_connection_context_services(stop_token_).with_tls_transport(connection_id, remote_address, remote_port, tls_connection_transport(client_subject, alpn, server_name), served_certificate).with_connection_lifecycle(lifecycle).with_alternative_service(listener_value.alternative_service_).with_request_stream(listener_value.request_stream_ ? options_.request_stream_ : request_stream_callback_ref{});
         server_byte_stream byte_stream(tls_stream);
 #if defined(RUVIA_ENABLE_HTTP2)
         const auto close_mode = alpn == "h2" ? co_await run_http2(tls_stream, socket, services) : co_await run_stream(listener_value, byte_stream, socket, services);

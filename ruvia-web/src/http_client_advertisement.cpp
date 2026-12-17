@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <ctime>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -9,10 +10,13 @@
 #include <utility>
 #include <variant>
 
-#include "http_client_pool.h"
+#include "http_client_advertisement_inbox.h"
+#include "http_client_config_storage.h"
+#include "http_client_request_storage.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/worker_ref.h"
 
@@ -197,6 +201,26 @@ void http_client_advertisement_queue::retire() noexcept {
     require_current();
     pending_.clear();
     memory_.reset();
+}
+
+#ifdef RUVIA_ENABLE_HTTP3
+bool client_advertisement_inbox::can_observe_alt_svc(const http_client_config_storage& config, const http_client_route& route) const noexcept {
+    return config.scheme_ == http_scheme::https && (config.versions_.http3_ || route.versions_.http3_) && (route.versions_.http1_ || route.versions_.http2_);
+}
+#endif
+
+void client_advertisement_inbox::observe_alt_svc(const http_client_config_storage& config, const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time) {
+#ifdef RUVIA_ENABLE_HTTP3
+    if (!can_observe_alt_svc(config, route)) {
+        return;
+    }
+    alt_svc_cache_.observe(route, fields, config.http3_.max_alt_svc_entries_, request_time);
+#else
+    (void)config;
+    (void)route;
+    (void)fields;
+    (void)request_time;
+#endif
 }
 
 }  // namespace ruvia::detail

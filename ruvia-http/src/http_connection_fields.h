@@ -210,4 +210,57 @@ enum class http_response_control_field_status : std::uint8_t {
     return !upgrade_protocols.has_field() || connection_options.upgrade();
 }
 
+enum class http_upgrade_match_mode : std::uint8_t {
+    // At least one offered member matches target; other members are allowed.
+    any_member,
+    // Every member matches target (repeated target occurrences allowed).
+    only_target,
+    // Exactly one member across all Upgrade fields, and it matches target.
+    single_target,
+};
+
+// Incremental scanner for one or more Upgrade header values against a target
+// protocol. Unifies recipient/sender Upgrade field scanning across HTTP/1,
+// WebSocket, and CONNECT-UDP handshakes.
+class http_upgrade_protocol_matcher final {
+public:
+    constexpr explicit http_upgrade_protocol_matcher(http_upgrade_protocol target, http_upgrade_match_mode mode = http_upgrade_match_mode::any_member) noexcept :
+        target_(target),
+        mode_(mode) {}
+
+    [[nodiscard]] http_field_list_parse_status observe(std::string_view value, http_field_list_role role) noexcept {
+        return protocols_.parse_field(value, role, [this](const http_upgrade_protocol& protocol) noexcept {
+            const bool matches = http_upgrade_protocol_equals(protocol, target_);
+            if (mode_ == http_upgrade_match_mode::any_member) {
+                matched_ = matched_ || matches;
+                return true;
+            }
+            if (!matches || (mode_ == http_upgrade_match_mode::single_target && matched_)) {
+                return false;
+            }
+            matched_ = true;
+            return true;
+        });
+    }
+
+    [[nodiscard]] bool has_field() const noexcept {
+        return protocols_.has_field();
+    }
+
+    [[nodiscard]] bool matched() const noexcept {
+        return protocols_.has_protocol() && matched_;
+    }
+
+private:
+    http_upgrade_protocol target_;
+    http_upgrade_protocols protocols_{};
+    http_upgrade_match_mode mode_;
+    bool matched_{false};
+};
+
+[[nodiscard]] inline bool http_upgrade_field_offers_protocol(std::string_view field_value, const http_upgrade_protocol& target, http_field_list_role role = http_field_list_role::recipient) noexcept {
+    http_upgrade_protocol_matcher matcher(target, http_upgrade_match_mode::any_member);
+    return matcher.observe(field_value, role) == http_field_list_parse_status::ok && matcher.matched();
+}
+
 }  // namespace ruvia::detail

@@ -306,12 +306,20 @@ void visit_offered_upgrade_protocols(const http_request& request, visitor_type&&
 }
 
 [[nodiscard]] bool request_offers_upgrade_protocol(const http_request& request, const http_upgrade_protocol& selected) noexcept {
-    bool offered = false;
-    visit_offered_upgrade_protocols(request, [&offered, &selected](const http_upgrade_protocol& protocol) noexcept {
-        offered = http_upgrade_protocol_equals(protocol, selected);
-        return !offered;
-    });
-    return offered;
+    detail::http_upgrade_protocol_matcher matcher(selected, detail::http_upgrade_match_mode::any_member);
+    const auto headers = request.headers();
+    for (std::size_t index = 0; index < headers.size(); ++index) {
+        if (detail::http_request_access::header_kind(request, index) != detail::http_field_kind::upgrade) {
+            continue;
+        }
+        if (matcher.observe(headers[index].value(), http_field_list_role::recipient) != http_field_list_parse_status::ok) {
+            break;
+        }
+        if (matcher.matched()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace

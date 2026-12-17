@@ -377,6 +377,7 @@ private:
     void on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end) noexcept;
     void on_message_end(http_stream_message_end_event& message_end);
     void on_stream_closed(const http_stream_closed_event& stream_closed) noexcept;
+    struct dispatch_adapter;
     [[nodiscard]] bool push_request(http_stream_id associated_stream_id, http_request_head_view request);
     [[nodiscard]] task<void> dispatch_one(http_stream_id stream_id);
     [[nodiscard]] bool admit_stream(http_stream_id stream_id);
@@ -397,7 +398,7 @@ private:
     const route_table& routes_;
     http2_sans_io_session_context session_;
     inbound_buffer_account inbound_buffers_;
-    context_services base_services_;
+    connection_context_services base_services_;
     std::string_view remote_address_;
     ruvia::http2_connection connection_;
     worker_signal write_signal_;

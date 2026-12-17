@@ -20,10 +20,12 @@
 #include <asio/ssl/context.hpp>
 #include <tl/expected.hpp>
 
+#include "http2_push_inbox.h"
 #include "http3_client_connection.h"
-#include "http_client_alt_svc.h"
+#include "http_client_advertisement_inbox.h"
 #include "http_client_config_storage.h"
 #include "http_client_connection.h"
+#include "http_client_connection_registry.h"
 #include "http_client_deadlines.h"
 #include "http_client_idle_lru.h"
 #include "http_client_request_storage.h"
@@ -211,38 +213,6 @@ struct http_client_worker_services final {
 // Validates `config`; throws std::invalid_argument.
 [[nodiscard]] http_client_worker_services make_http_client_worker_services(const http_client_worker_config& config);
 
-class http_client_advertisement_memory;
-
-class http_client_advertisement_queue final {
-public:
-    http_client_advertisement_queue(const worker_ref& worker_value, http_client_advertisement_config config);
-    http_client_advertisement_queue(worker_ref&&, http_client_advertisement_config) = delete;
-    ~http_client_advertisement_queue();
-    http_client_advertisement_queue(const http_client_advertisement_queue&) = delete;
-    http_client_advertisement_queue& operator=(const http_client_advertisement_queue&) = delete;
-
-    void retain(std::size_t slot, http_protocol_version protocol, http_origin_advertisement&& origins);
-    void retain(std::size_t slot, const http_alternative_service_advertisement& service);
-    [[nodiscard]] std::optional<http_client_advertisement> next();
-    void retire() noexcept;
-    [[nodiscard]] std::size_t dropped() const noexcept {
-        return dropped_;
-    }
-
-private:
-    struct retire_memory final {
-        void operator()(http_client_advertisement_memory* memory) const noexcept;
-    };
-
-    void require_current() const noexcept;
-    [[nodiscard]] bool admit(std::size_t bytes) noexcept;
-    const worker_ref& worker_;
-    http_client_advertisement_config config_;
-    std::unique_ptr<http_client_advertisement_memory, retire_memory> memory_;
-    std::deque<http_client_advertisement> pending_;
-    std::size_t dropped_{};
-};
-
 using http_client_cancellation_target = worker_cancellation_target<http_client_pool>;
 
 [[nodiscard]] bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept;
@@ -266,13 +236,14 @@ private:
 };
 
 inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused) noexcept {
-    if (response.connection_info_.id_ != connection_id) {
-        response.connection_info_.remote_ = ip_endpoint(peer_ip, peer_port);
-        response.connection_info_.id_ = connection_id;
+    auto& info = response.head_.connection_info_;
+    if (info.id_ != connection_id) {
+        info.remote_ = ip_endpoint(peer_ip, peer_port);
+        info.id_ = connection_id;
     }
-    response.connection_info_.reused_ = reused;
-    response.connection_info_.connect_duration_ = reused ? std::chrono::steady_clock::duration{} : connect_duration;
-    response.connection_info_.tls_duration_ = reused ? std::chrono::steady_clock::duration{} : tls_duration;
+    info.reused_ = reused;
+    info.connect_duration_ = reused ? std::chrono::steady_clock::duration{} : connect_duration;
+    info.tls_duration_ = reused ? std::chrono::steady_clock::duration{} : tls_duration;
 }
 
 class http_client_pool final {
@@ -297,10 +268,12 @@ public:
     [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout);
     [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop);
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
-        return advertisements_.next();
+        return advertisement_inbox_.next();
     }
 #ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] std::optional<http_client_push> next_push();
+    [[nodiscard]] std::optional<http_client_push> next_push() {
+        return push_inbox_.next(worker_);
+    }
 #endif
     [[nodiscard]] std::string_view host() const noexcept {
         return config_.host_;
@@ -349,7 +322,7 @@ public:
         return config_.policy_;
     }
     [[nodiscard]] http_client_advertisement_queue& advertisements() noexcept {
-        return advertisements_;
+        return advertisement_inbox_.queue();
     }
     [[nodiscard]] task_group& tasks() noexcept {
         return background_tasks_;
@@ -386,11 +359,12 @@ public:
         prefers_http11_ = true;
     }
 #ifdef RUVIA_ENABLE_HTTP2
-    void accept_http2_push(http_client_connection& connection, http2_push_promise_event&& promise);
+    void accept_http2_push(http_client_connection& connection, http2_push_promise_event&& promise) {
+        push_inbox_.accept(*this, connection, std::move(promise));
+    }
 #endif
 
 private:
-    using pool_idle_list = http_client_idle_lru_list<&http_client_idle_node::pool_link_>;
     struct request_admission;
     void require_accepting() const;
     void require_open() const;
@@ -404,23 +378,6 @@ private:
     void schedule_dns_refresh();
     [[nodiscard]] task<void> background_refresh_dns();
     void retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept;
-#ifdef RUVIA_ENABLE_HTTP2
-    struct http2_push_driver;
-#endif
-    struct route_slot final {
-        std::uint64_t hash_;
-        std::size_t index_;
-    };
-    template <typename connection_type>
-    struct connection_slots final {
-        std::vector<std::unique_ptr<connection_type>> owners_;
-        std::vector<route_slot> routes_;
-        std::size_t first_free_{};
-    };
-
-#ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] task<void> run_http2_push(std::unique_ptr<http2_push_driver> driver);
-#endif
     [[nodiscard]] task<void> execute_into(http_client_request_storage request, operation_options options, http_client_response_state* state);
     [[nodiscard]] task<http_client_connection*> acquire_tcp_connection(const http_client_request_storage& request, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     [[nodiscard]] task<void> execute_tcp_request(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
@@ -450,25 +407,13 @@ private:
 
     template <typename callback_type>
     void for_each_connection(callback_type&& callback) const {
-        for (const auto& owner : connections_.owners_) {
-            if (owner) {
-                callback(*owner);
-            }
-        }
+        connections_.for_each(callback);
 #ifdef RUVIA_ENABLE_HTTP3
-        for (const auto& owner : http3_connections_.owners_) {
-            if (owner) {
-                callback(*owner);
-            }
-        }
+        http3_connections_.for_each(callback);
 #endif
     }
     template <typename predicate_type>
     [[nodiscard]] bool any_connection(predicate_type&& predicate) noexcept;
-    template <typename connection_type>
-    [[nodiscard]] bool reclaim_connection_slots(connection_slots<connection_type>& slots) noexcept;
-    template <typename connection_type, typename factory_type>
-    [[nodiscard]] connection_type* emplace_connection_slot(connection_slots<connection_type>& slots, std::optional<std::uint64_t> reuse_hash, factory_type&& factory);
     template <typename connection_type>
     void claim_connection(connection_type& connection, request_admission& admission) noexcept;
     template <typename connection_type>
@@ -477,7 +422,6 @@ private:
     [[nodiscard]] client_alpn tcp_offer(const http_client_request_storage& request) const noexcept;
     void throw_if_admission_ended(const stop_token& stop, const http_client_response_state& state) const;
     [[nodiscard]] bool admits_new_connection() noexcept;
-    void enforce_idle_limits() noexcept;
     void start_reclaimer();
     [[nodiscard]] task<void> run_reclaimer();
     void reclaim_connections() noexcept;
@@ -486,6 +430,7 @@ private:
     void spawn_request(http_client_request_storage request, operation_options options, http_client_response_state& state_value);
 
 #ifdef RUVIA_ENABLE_HTTP3
+    [[nodiscard]] task<http3_client_connection*> acquire_http3_connection(std::string_view host, std::uint16_t port, std::string_view server_name, bool fresh, const operation_deadline& acquire_timeout, const stop_token& stop, http_client_response_state& state);
     [[nodiscard]] task<bool> execute_http3(const http_client_request_storage& request, const client_exchange_deadline_tracker& deadlines, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
     [[nodiscard]] http3_client_connection* find_http3_connection(const http_client_response_state& state) noexcept;
 #endif
@@ -493,13 +438,10 @@ private:
     worker_ref worker_;
     http_client_config_storage config_;
     std::optional<http_origin_view> origin_;
-    http_client_advertisement_queue advertisements_;
+    client_advertisement_inbox advertisement_inbox_;
 #ifdef RUVIA_ENABLE_HTTP2
-    std::deque<http_client_push> pushes_;
-    std::size_t active_pushes_{};
+    http2_push_inbox push_inbox_{};
 #endif
-    std::size_t received_pushes_{};
-    std::size_t rejected_pushes_{};
     std::shared_ptr<http_client_result_budget_domain> result_budget_domain_;
     std::shared_ptr<http_client_worker_limits> worker_limits_;
     http_client_response_memory_domain::owner response_memory_{};
@@ -509,13 +451,12 @@ private:
     std::shared_ptr<http_client_cancellation_target> cancellation_target_;
     indexed_waiter_directory<http_client_cancel_entry*> cancellation_directory_{};
     task_group background_tasks_;
-    connection_slots<http_client_connection> connections_;
+    client_connection_registry<http_client_connection> connections_{};
 #ifdef RUVIA_ENABLE_HTTP3
-    http_client_alt_svc_cache alt_svc_cache_{};
     std::unique_ptr<http3_client_tls> http3_tls_{};
-    connection_slots<http3_client_connection> http3_connections_;
+    client_connection_registry<http3_client_connection> http3_connections_{};
 #endif
-    std::array<pool_idle_list, 2> idle_lists_{};
+    client_idle_lru_registry idle_lru_;
     worker_signal admission_signal_;
     worker_signal reclaim_signal_;
     std::size_t open_connections_{0};

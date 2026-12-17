@@ -13,7 +13,6 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include <asio/cancellation_signal.hpp>
 
@@ -35,6 +34,7 @@
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "server_options.h"
+#include "websocket_liveness_clock.h"
 
 namespace ruvia::detail {
 
@@ -44,33 +44,6 @@ enum class websocket_write_extent : std::uint8_t {
     fragment,
     final_fragment,
 };
-
-// The one lifecycle check of server routes and clients.
-void validate_websocket_lifecycle_options(const websocket_lifecycle_options& options);
-
-// Validated options with an absent pong timeout defaulted to the ping interval.
-[[nodiscard]] websocket_lifecycle_options normalize_websocket_lifecycle_options(websocket_lifecycle_options options);
-
-class websocket_liveness_idle final {};
-
-// The ping write and its Pong wait are separate states. A Pong may arrive as
-// soon as the transport accepts the bytes and before the write coroutine is
-// resumed, so the in-flight state must be visible to the reader without
-// starting the timeout prematurely.
-struct websocket_sending_ping final {
-    std::uint64_t challenge_;
-};
-
-struct websocket_awaiting_pong final {
-    std::int64_t sent_at_ms_;
-    std::uint64_t challenge_;
-};
-
-struct websocket_awaiting_peer_close final {
-    std::int64_t started_at_ms_;
-};
-
-using websocket_liveness_state_type = std::variant<websocket_liveness_idle, websocket_sending_ping, websocket_awaiting_pong, websocket_awaiting_peer_close>;
 
 class websocket_peer_close_info final {
 public:
@@ -361,7 +334,7 @@ private:
     connection_scanner::entry* scanner_entry_{nullptr};
     std::int64_t* external_activity_ms_{nullptr};
     std::int64_t local_activity_ms_{steady_stamp_ms()};
-    websocket_lifecycle_options lifecycle_options_{};
+    websocket_liveness_clock liveness_clock_;
     http_io_buffer buffer_;
     inbound_buffer_reservation buffer_reservation_{};
     // Fragment reassembly and inflate output inside protocol_, charged to the
@@ -382,27 +355,17 @@ private:
     asio::cancellation_signal read_cancellation_;
     // Created by the first operation with a stop token; detached on destruction.
     std::shared_ptr<cancellation_target_type> cancellation_target_;
-    websocket_liveness_state_type liveness_state_{websocket_liveness_idle{}};
     std::exception_ptr background_failure_;
-    std::uint64_t heartbeat_sequence_{0};
     // Whether the last read between frames received less than
     // websocket_idle_read_bytes: the next such read then waits in a buffer of
     // that size.
     bool small_frames_{true};
-    // When a frame byte was last read or written.
-    std::int64_t last_transfer_ms_{steady_stamp_ms()};
-    // The message clock: its deadline while a read is pending, or what remains
-    // of its budget while none is.
-    std::optional<std::int64_t> message_deadline_ms_;
-    std::optional<std::int64_t> message_remaining_ms_;
     task_group background_tasks_;
     // Tracks cold/in-flight websocket_runtime::close() and join() tasks so
     // unstarted cold frames are retired before core_ dies and unjoined
     // in-flight operations terminate on destruction.
     capability_scope close_operations_;
     capability_scope join_operations_;
-    // How often a session without a scanner ticks; nullopt without any timeout.
-    std::optional<std::chrono::milliseconds> liveness_interval_;
     bool liveness_stopped_{false};
     // Declared last so destruction unregisters before any callback target state
     // starts to disappear.

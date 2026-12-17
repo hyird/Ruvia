@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -182,6 +183,8 @@ task<void> redis_client_runtime::connect(operation_options options) {
         std::exception_ptr failure;
         try {
             prepared.emplace(co_await prepare_client_tls_config(worker_, config_.tls_, linked.options()));
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             failure = std::current_exception();
         }
@@ -194,10 +197,18 @@ task<void> redis_client_runtime::connect(operation_options options) {
         if (timeout.expired()) {
             throw redis_error(backend_error_code::timeout, "redis connection timed out");
         }
-        if (failure) {
-            std::rethrow_exception(failure);
+        try {
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            configure_client_tls_context(*tls_context_.native_handle(), *prepared);
+        } catch (const redis_error&) {
+            throw;
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception& error) {
+            throw redis_error(backend_error_code::connect_failed, error.what());
         }
-        configure_client_tls_context(*tls_context_.native_handle(), *prepared);
         config_.tls_ = std::move(*prepared);
     }
     // Every pool slot uses the same absolute startup budget.

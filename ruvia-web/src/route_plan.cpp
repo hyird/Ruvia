@@ -21,7 +21,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/websocket_protocol.h"
-#include "websocket_runtime.h"
+#include "websocket_liveness_clock.h"
 
 namespace ruvia::detail {
 namespace {

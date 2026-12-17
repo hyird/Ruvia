@@ -11,6 +11,7 @@ set(ruvia_http_sources
     src/http_binary_request_head.cpp
     src/http_c_library_memory.cpp
     src/http_cache.cpp
+    src/http_cache_validation.cpp
     src/http_capsule.cpp
     src/http_client_ip.cpp
     src/http_client_redirect.cpp
@@ -24,11 +25,13 @@ set(ruvia_http_sources
     src/http_cookie_jar.cpp
     src/http_cors.cpp
     src/http_date.cpp
+    src/http_encoding_negotiation.cpp
     src/http_field_validation.cpp
     src/http_header.cpp
     src/http_io_buffer.cpp
     src/http_message.cpp
     src/http_multipart.cpp
+    src/http_multipart_syntax.cpp
     src/http_multiplexed_stream.cpp
     src/http_priority.cpp
     src/http_protocol.cpp
@@ -40,6 +43,7 @@ set(ruvia_http_sources
     src/http_response.cpp
     src/http_response_head_buffer.cpp
     src/http_response_headers.cpp
+    src/http_response_headers_batch.cpp
     src/http_response_headers_stage.cpp
     src/http_response_stream.cpp
     src/http_server_sent_events.cpp
@@ -54,6 +58,7 @@ set(ruvia_http_sources
     src/url_encoding.cpp
     src/websocket_client_handshake.cpp
     src/websocket_protocol.cpp
+    src/websocket_protocol_outbound.cpp
     src/websocket_deflate.cpp
     src/websocket_frame.cpp
     src/websocket_handshake.cpp
@@ -61,8 +66,9 @@ set(ruvia_http_sources
 if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_http_sources
         src/http2_connection.cpp
-        src/http2_connection_facade.cpp
+        src/http2_control_and_flow.cpp
         src/http2_fingerprint.cpp
+        src/http2_frame_dispatch.cpp
         src/http2_hpack.cpp
         src/http2_inbound_message.cpp
         src/http2_submit.cpp
@@ -75,6 +81,8 @@ if(RUVIA_ENABLE_HTTP3)
         src/http3_fingerprint.cpp
         src/http3_inbound.cpp
         src/http3_quic_connection.cpp
+        src/http3_quic_packet.cpp
+        src/http3_quic_path.cpp
         src/http3_raw_header_inspector.cpp
         src/http3_submit.cpp
     )

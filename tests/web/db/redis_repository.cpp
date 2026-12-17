@@ -3175,6 +3175,33 @@ TEST(Ruvia, redis_repository_update_short_circuits_pk_only_and_validates_expirat
     EXPECT_TRUE(server.commands().empty());
 }
 
+TEST(Ruvia, redis_repository_rejects_non_finite_floating_values_with_invalid_argument) {
+    redis_command_server server(std::vector<std::string>{});
+    decltype(auto) io_context = ruvia::test::new_test_io_context();
+    redis_test_worker worker(io_context);
+    {
+        ruvia::redis_client client(worker.loop(), ruvia::test::redis_peer_config(server.port()));
+        exercise_with_server(worker, client, server, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+            const auto repo = connected.executor().repository<test_redis_user>(test_redis_user_mapping());
+            for (const double invalid : {
+                     std::numeric_limits<double>::quiet_NaN(),
+                     std::numeric_limits<double>::infinity(),
+                     -std::numeric_limits<double>::infinity(),
+                 }) {
+                test_redis_user entity;
+                entity.set<"id">("u-1");
+                entity.set<"name">("Ada");
+                entity.set<"active">(true);
+                entity.set<"score">(invalid);
+                EXPECT_THROW((void)repo.insert(entity), std::invalid_argument);
+                EXPECT_THROW((void)repo.update(entity), std::invalid_argument);
+            }
+            co_return;
+        });
+    }
+    EXPECT_TRUE(server.commands().empty());
+}
+
 }  // namespace redis_repository_core_tests
 
 namespace redis_entity_interop_test {

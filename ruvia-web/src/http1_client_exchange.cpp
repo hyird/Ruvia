@@ -118,7 +118,7 @@ constexpr std::size_t max_response_read_chunk_bytes = 65536;
 }  // namespace
 
 task<void> http1_client_exchange::write(std::span<const asio::const_buffer> parts) {
-    response_->request_written_ = true;
+    response_->flags_.request_written_ = true;
     const auto written = co_await connection_.transport_.write(parts, deadlines_.single_write_deadline());
     if (!written.ok()) {
         throw_http_client_transport_error(written, "upstream closed while receiving the HTTP request");
@@ -200,8 +200,8 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     } cancel_context{connection, connection.generation_};
     http_client_response_cancellation cancellation(pool_, state_value, &cancel_context, &exchange_cancel_context::cancel);
     connection.http1_response_ = &state_value;
-    state_value.transport_ = http_client_response_transport::http1;
-    state_value.request_method_ = classify_http_method(request.method());
+    state_value.flags_.transport_ = http_client_response_transport::http1;
+    state_value.head_.request_method_ = classify_http_method(request.method());
     cancellation.arm(stop_token_value);
 
     auto* const upload = state_value.upload();
@@ -248,7 +248,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     std::exception_ptr receive_failure;
     try {
         co_await receive(request, state_value, parser);
-        state_value.complete_ = true;
+        state_value.flags_.complete_ = true;
         state_value.body_signal_.notify();
         if (immediate_content && !immediate_completed) {
             connection_.close();
@@ -288,11 +288,9 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     connection_.throw_if_aborted();
 }
 
-task<void> http1_client_exchange::receive(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser) {
+task<http1_parsed_client_response_head> http1_client_exchange::receive_response_head(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser, std::size_t& head_bytes) {
     auto& read_buffer = connection_.read_buffer_;
-    std::optional<http1_parsed_client_response_head> head;
-    std::size_t head_bytes = 0;
-    while (!head) {
+    for (;;) {
         connection_.throw_if_aborted();
         if (deadlines_.active_deadline().expired()) {
             throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP response head timed out");
@@ -321,8 +319,7 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
         }
         if (!parsed->plan().informational()) {
             head_bytes = parse_result.consumed_bytes();
-            head.emplace(std::move(*parsed));
-            break;
+            co_return std::move(*parsed);
         }
         const auto content_signal = parsed->plan().request_content_signal();
         state_value.retain_informational(std::move(*parsed).take_head(), content_signal);
@@ -339,67 +336,68 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
             }
         }
     }
+}
+
+bool http1_client_exchange::publish_response_head(const http_client_request_storage& request, http_client_response_state& state_value, http1_parsed_client_response_head& head, std::size_t head_bytes) {
     if (auto* websocket = request.websocket()) {
-        const auto negotiated = validate_http1_websocket_client_response(websocket->key_, websocket->negotiation_, *head);
+        const auto negotiated = validate_http1_websocket_client_response(websocket->key_, websocket->negotiation_, head);
         if (!negotiated) {
-            throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "invalid HTTP/1 WebSocket handshake response", head->head().status());
+            throw http_client_error(make_error_code(http_client_errc::handshake_rejected), "invalid HTTP/1 WebSocket handshake response", head.head().status());
         }
         websocket->selected_subprotocol_ = negotiated->selected_subprotocol_;
         websocket->compression_ = negotiated->compression_;
     }
-    const auto& plan = head->plan();
-    state_value.content_length_ = head->head().content_length();
+    const auto& plan = head.plan();
+    state_value.head_.content_length_ = head.head().content_length();
     const auto* framing = plan.framing();
     if (plan.connect_tunnel()) {
-        state_value.framing_ = http_client_response_framing::tunnel;
+        state_value.head_.framing_ = http_client_response_framing::tunnel;
     } else if (plan.protocol_upgrade()) {
-        state_value.framing_ = http_client_response_framing::protocol_upgrade;
+        state_value.head_.framing_ = http_client_response_framing::protocol_upgrade;
     } else {
         switch (framing->kind()) {
             case http1_framing_kind::known_length:
-                state_value.framing_ = http_client_response_framing::fixed_length;
+                state_value.head_.framing_ = http_client_response_framing::fixed_length;
                 break;
             case http1_framing_kind::chunked:
-                state_value.framing_ = http_client_response_framing::chunked;
+                state_value.head_.framing_ = http_client_response_framing::chunked;
                 break;
             case http1_framing_kind::close_delimited:
-                state_value.framing_ = http_client_response_framing::close_delimited;
+                state_value.head_.framing_ = http_client_response_framing::close_delimited;
                 break;
             case http1_framing_kind::no_content:
-                state_value.framing_ = http_client_response_framing::none;
+                state_value.head_.framing_ = http_client_response_framing::none;
                 break;
         }
     }
     stop_inactivity();
-    const bool tunnel_opened = opens_tunnel(request, *head);
+    const bool tunnel_opened = opens_tunnel(request, head);
     if (!tunnel_opened && (plan.connect_tunnel() || plan.protocol_upgrade())) {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP tunnel and protocol upgrade responses require a dedicated API");
     }
     const http_client_final_head final_head{
-        .status_ = head->head().received_status(),
-        .protocol_version_ = head->head().protocol_version(),
+        .status_ = head.head().received_status(),
+        .protocol_version_ = head.head().protocol_version(),
         .request_content_signal_ = plan.request_content_signal(),
         .origin_target_ = pool_.policy().addresses_origin(request) ? std::optional(request.target()) : std::nullopt,
         .opens_tunnel_ = tunnel_opened,
     };
-    state_value.set_headers(std::move(*head).take_head().take_headers());
-    read_buffer.consume(head_bytes);
+    state_value.set_headers(std::move(head).take_head().take_headers());
+    connection_.read_buffer_.consume(head_bytes);
     publish_http_client_final_head(state_value, pool_.policy(), final_head, false);
     deadlines_.on_final_head(tunnel_opened, false);
-    bool head_notified = false;
+    return tunnel_opened;
+}
+
+task<void> http1_client_exchange::receive_response_body(const http_client_request_storage& request, http_client_response_state& state_value, const http1_client_response_plan& plan, bool& head_notified) {
+    auto& read_buffer = connection_.read_buffer_;
     const auto notify_head_once = [&]() noexcept {
         if (!head_notified) {
             head_notified = true;
             state_value.head_signal_.notify();
         }
     };
-    if (const auto* upload = state_value.upload(); tunnel_opened || (upload && !upload->output_.ended_)) {
-        notify_head_once();
-    }
-    if (tunnel_opened) {
-        co_await run_tunnel(state_value);
-        co_return;
-    }
+    const auto* framing = plan.framing();
     const auto body_framing = !plan.discards_content() ? *framing : framing->kind() == http1_framing_kind::chunked ? http1_message_framing::chunked()
         : framing->kind() == http1_framing_kind::close_delimited                                                   ? http1_message_framing::close_delimited()
                                                                                                                    : *framing;
@@ -415,13 +413,13 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     std::uint64_t body_wire_consumed = 0;
     bool eof = false;
     for (;;) {
-        if (!state_value.collecting_wire_body() && state_value.pending_.size() >= max_response_bytes) {
+        if (!state_value.collecting_wire_body() && state_value.body_.pending_.size() >= max_response_bytes) {
             notify_head_once();
             co_await wait_for_body_space(state_value);
         }
         connection_.throw_if_aborted();
         const auto decode_step_bytes = (!needs_transfer_scratch && (head_notified || state_value.collecting_body())) ? max_response_read_chunk_bytes : http_body_buffer_bytes;
-        const auto capacity = state_value.collecting_wire_body() ? decode_step_bytes : (std::min)(decode_step_bytes, max_response_bytes - state_value.pending_.size());
+        const auto capacity = state_value.collecting_wire_body() ? decode_step_bytes : (std::min)(decode_step_bytes, max_response_bytes - state_value.body_.pending_.size());
         const auto decoded = [&] {
             try {
                 return eof ? body_decoder.finish_input(read_buffer.view(), transfer_output, capacity) : body_decoder.decode(read_buffer.view(), transfer_output, capacity);
@@ -478,6 +476,23 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
     }
 }
 
+task<void> http1_client_exchange::receive(const http_client_request_storage& request, http_client_response_state& state_value, http1_client_response_parser& parser) {
+    std::size_t head_bytes = 0;
+    auto head = co_await receive_response_head(request, state_value, parser, head_bytes);
+    const auto plan = head.plan();
+    const bool tunnel_opened = publish_response_head(request, state_value, head, head_bytes);
+    bool head_notified = false;
+    if (const auto* upload = state_value.upload(); tunnel_opened || (upload && !upload->output_.ended_)) {
+        head_notified = true;
+        state_value.head_signal_.notify();
+    }
+    if (tunnel_opened) {
+        co_await run_tunnel(state_value);
+        co_return;
+    }
+    co_await receive_response_body(request, state_value, plan, head_notified);
+}
+
 task<void> http1_client_exchange::wait_for_body_space(http_client_response_state& state_value) {
     deadlines_.suspend_read_inactivity();
     const auto& timeout = deadlines_.active_deadline();
@@ -503,7 +518,7 @@ task<void> http1_client_exchange::wait_for_body_space(http_client_response_state
         if (expired || timeout.expired()) {
             throw_body_timeout();
         }
-        if (state_value.abandoned_) {
+        if (state_value.flags_.abandoned_) {
             throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response body was abandoned");
         }
     }
@@ -596,17 +611,17 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
         auto& read_buffer = connection.read_buffer_;
         constexpr std::size_t read_chunk_bytes = 4096;
         for (;;) {
-            while (state_value.pending_.size() >= max_response_bytes && !state_value.abandoned_ && connection.connected_ && !writer_failure) {
+            while (state_value.body_.pending_.size() >= max_response_bytes && !state_value.flags_.abandoned_ && connection.connected_ && !writer_failure) {
                 co_await state_value.space_signal_.wait();
                 connection.throw_if_aborted();
             }
-            if (state_value.abandoned_) {
+            if (state_value.flags_.abandoned_) {
                 throw http_client_error(std::make_error_code(std::errc::operation_canceled), "CONNECT tunnel abandoned");
             }
             if (!connection.connected_ || writer_failure) {
                 break;
             }
-            const auto room = max_response_bytes - state_value.pending_.size();
+            const auto room = max_response_bytes - state_value.body_.pending_.size();
             if (!read_buffer.empty()) {
                 const auto count = (std::min)(read_buffer.size(), room);
                 state_value.append_in_flight_body(std::string_view(read_buffer.data(), count));
@@ -743,7 +758,7 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             }
             writer.commit_finish();
             const auto completed = parser.complete_request_content();
-            if (completed == http1_client_request_content_completion_status::exchange_terminal && !state_value.head_ready_) {
+            if (completed == http1_client_request_content_completion_status::exchange_terminal && !state_value.flags_.head_ready_) {
                 co_return;
             }
             upload.output_.finish();
@@ -751,13 +766,13 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
         }
     } catch (...) {
         const auto upload_failure = std::current_exception();
-        const bool preserve_response = !state_value.abandoned_ && connection_.transport_.abort_reason() == client_abort_reason::none && http_client_failure_code(upload_failure) == make_error_code(http_client_errc::io_error);
+        const bool preserve_response = !state_value.flags_.abandoned_ && connection_.transport_.abort_reason() == client_abort_reason::none && http_client_failure_code(upload_failure) == make_error_code(http_client_errc::io_error);
         if (preserve_response) {
             upload.failure_ = upload_failure;
-            if (!state_value.complete_ && !upload.output_.stopped_) {
+            if (!state_value.flags_.complete_ && !upload.output_.stopped_) {
                 failure = upload_failure;
             }
-        } else if (!state_value.complete_ && !upload.output_.stopped_) {
+        } else if (!state_value.flags_.complete_ && !upload.output_.stopped_) {
             failure = upload_failure;
             if (state_value.failure_ == nullptr) {
                 state_value.failure_ = failure;

@@ -27,6 +27,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "tls.h"
 
 namespace ruvia::detail {
 
@@ -39,15 +40,9 @@ struct client_tls_material final {
         erase_secrets();
     }
     void erase_secrets() noexcept {
-        if (!password_.empty()) {
-            OPENSSL_cleanse(password_.data(), password_.size());
-            std::string{}.swap(password_);
-        }
-        if (!private_key_pem_.empty()) {
-            OPENSSL_cleanse(private_key_pem_.data(), private_key_pem_.size());
-            std::string{}.swap(private_key_pem_);
-        }
-        std::string{}.swap(certificate_chain_pem_);
+        cleanse_secret_string(password_, true);
+        cleanse_secret_string(private_key_pem_, true);
+        cleanse_secret_string(certificate_chain_pem_, true);
         std::string{}.swap(ca_pem_);
     }
 
@@ -284,20 +279,7 @@ void validate_client_tls_config(const client_tls_config& config) {
         if (!identity.ocsp_response_.empty()) {
             throw std::invalid_argument("client TLS identities must not carry an OCSP response");
         }
-        const bool has_files = !identity.certificate_chain_file_.empty() || !identity.private_key_file_.empty();
-        const bool has_pem = !identity.certificate_chain_pem_.empty() || !identity.private_key_pem_.empty();
-        if (has_files && has_pem) {
-            throw std::invalid_argument("client TLS identity must not mix file and PEM sources");
-        }
-        if (!has_files && !has_pem) {
-            throw std::invalid_argument("client TLS identity must specify certificate chain and private key");
-        }
-        if (has_files && (identity.certificate_chain_file_.empty() || identity.private_key_file_.empty())) {
-            throw std::invalid_argument("client TLS file identity requires both certificate chain and private key");
-        }
-        if (has_pem && (identity.certificate_chain_pem_.empty() || identity.private_key_pem_.empty())) {
-            throw std::invalid_argument("client TLS PEM identity requires both certificate chain and private key");
-        }
+        (void)detail::validate_tls_identity_source(identity);
     }
 }
 

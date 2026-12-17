@@ -139,7 +139,7 @@ template <typename adapter_type>
 
 // Binds the per-stream body state, stream control, early-data flag, request
 // channels, and request trailers onto `services` before admission/dispatch.
-void bind_multiplexed_request_services(context_services& services, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept;
+void bind_multiplexed_request_services(context_services& services, context_request_transport& transport, context_request_body_binding& body_binding, multiplexed_request_stream_state& stream, const http_stream_request_snapshot& snapshot, std::optional<bool> initial_end_stream, bool early_data, request_stream_control& stream_control, const context_request_channels& channels) noexcept;
 
 // Shared upgrade/tunnel commit tail for HTTP/2 and HTTP/3 after the protocol
 // head is submitted: marks response committed, updates inactivity phase,
@@ -797,8 +797,15 @@ template <typename adapter_type>
         adapter.emplace_body_reader(body_reader_storage, continue_on_read ? &interim_output : nullptr);
     }
     auto dispatch_services = request_services;
+    context_request_body_binding body_binding{
+        .trailers_ = &stream.trailers(),
+        .trailers_published_ = &stream.trailers_published(),
+    };
     if (body_reader_storage) {
-        dispatch_services.bind_request_body(body_reader_storage->facade(), &body_reader_storage->reader(), &body_reader_type::read_all_body);
+        body_binding.wire_body_reader_ = &body_reader_storage->facade();
+        body_binding.wire_read_all_target_ = &body_reader_storage->reader();
+        body_binding.wire_read_all_fn_ = &body_reader_type::read_all_body;
+        dispatch_services.bind_request_body_binding(body_binding);
     }
     dispatch_services.bind_lazy_stop_token(&signal, &multiplexed_stream_signal::resolve_combined_stop_token);
 

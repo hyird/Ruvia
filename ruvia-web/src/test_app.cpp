@@ -349,10 +349,11 @@ struct test_app::impl_type final {
         const auto resolution = routes_value.resolve(parsed_value);
         detail::http_response_tail tail(parsed_value, request_start);
         // A test request has no transport connection, hence connection id zero.
-        auto services = capabilities_->make_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0});
+        auto connection_services = capabilities_->make_connection_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0});
         if (!clients_.empty()) {
-            services.bind_router_capabilities(&clients_, nullptr);
+            connection_services.bind_router_capabilities(&clients_, nullptr);
         }
+        auto services = connection_services.make_request_services();
 
         // A malformed request is rejected before admission, with no coding
         // promise, exactly as a server answers a malformed head.

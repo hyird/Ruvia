@@ -1,6 +1,7 @@
 #include "ruvia/router.h"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -2175,6 +2176,142 @@ TEST(Ruvia, router_rejections_and_ignored_upgrade_match_application_semantics) {
             failure = std::current_exception();
         }
         co_await limited_server.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}
+
+TEST(Ruvia, router_buffered_body_limit_includes_prior_stream_reads) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io);
+    const auto loop = attachment.loop();
+    ruvia::test::tcp_port_reservation port(io);
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::worker_signal chunk_read(loop.worker());
+        bool first_chunk_consumed = false;
+        bool second_chunk_consumed = false;
+
+        ruvia::router routes(loop.worker());
+        routes.post("/stream-then-buffer", [&chunk_read, &first_chunk_consumed](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            const auto first = co_await ctx.body_stream().read_text();
+            std::string prefix(first.value_or(std::string_view{}));
+            first_chunk_consumed = true;
+            chunk_read.notify();
+            const auto rest = co_await ctx.read_body_text_view();
+            co_return ctx.text(prefix + "|" + std::string(rest));
+        });
+        routes.post("/stream-over-then-buffer", [&chunk_read, &first_chunk_consumed, &second_chunk_consumed](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            const auto first = co_await ctx.body_stream().read_text();
+            (void)first;
+            first_chunk_consumed = true;
+            chunk_read.notify();
+            const auto second = co_await ctx.body_stream().read_text();
+            (void)second;
+            second_chunk_consumed = true;
+            chunk_read.notify();
+            const auto rest = co_await ctx.read_body_text_view();
+            co_return ctx.text(std::string(rest));
+        });
+        routes.freeze();
+
+        ruvia::server_config cfg{};
+        cfg.max_buffered_body_bytes_ = 16;
+        cfg.max_stream_body_bytes_ = 64;
+
+        ruvia::http_server server(
+            loop,
+            {.request_stream_ = [&routes](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
+        }},
+            cfg);
+        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+
+        const auto send_chunked = [&](std::string_view path, std::string_view first_chunk, std::string_view second_chunk, bool wait_second) -> ruvia::task<std::string> {
+            first_chunk_consumed = false;
+            second_chunk_consumed = false;
+            asio::ip::tcp::socket sock(io);
+            const auto connected = co_await ruvia::async_asio([&sock, ep = port.endpoint()](auto handler) {
+                sock.async_connect(ep, std::move(handler));
+            });
+            EXPECT_TRUE(connected.ok());
+            const auto format_chunk = [](std::string_view chunk) {
+                std::array<char, 16> hex{};
+                const auto [end, ec] = std::to_chars(hex.data(), hex.data() + hex.size(), chunk.size(), 16);
+                EXPECT_EQ(ec, std::errc{});
+                std::string wire(hex.data(), end);
+                wire.append("\r\n");
+                wire.append(chunk);
+                wire.append("\r\n");
+                return wire;
+            };
+            const std::string head_and_first =
+                "POST " + std::string(path) +
+                " HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+                format_chunk(first_chunk);
+            const auto wrote_first = co_await ruvia::async_asio<std::size_t>([&sock, &head_and_first](auto handler) {
+                asio::async_write(sock, asio::buffer(head_and_first), std::move(handler));
+            });
+            EXPECT_TRUE(wrote_first.ok());
+            while (!first_chunk_consumed) {
+                co_await chunk_read.wait();
+            }
+            const std::string second_wire = format_chunk(second_chunk) + (wait_second ? "" : "0\r\n\r\n");
+            const auto wrote_second = co_await ruvia::async_asio<std::size_t>([&sock, &second_wire](auto handler) {
+                asio::async_write(sock, asio::buffer(second_wire), std::move(handler));
+            });
+            EXPECT_TRUE(wrote_second.ok());
+            if (wait_second) {
+                while (!second_chunk_consumed) {
+                    co_await chunk_read.wait();
+                }
+                const std::string final_wire = "0\r\n\r\n";
+                const auto wrote_final = co_await ruvia::async_asio<std::size_t>([&sock, &final_wire](auto handler) {
+                    asio::async_write(sock, asio::buffer(final_wire), std::move(handler));
+                });
+                EXPECT_TRUE(wrote_final.ok());
+            }
+            std::string reply;
+            std::array<char, 1024> buf{};
+            for (;;) {
+                const auto rd = co_await ruvia::async_asio<std::size_t>([&sock, &buf](auto handler) {
+                    sock.async_read_some(asio::buffer(buf), std::move(handler));
+                });
+                if (!rd.ok() || rd.value() == 0) {
+                    break;
+                }
+                reply.append(buf.data(), rd.value());
+            }
+            std::error_code ec;
+            sock.close(ec);
+            co_return reply;
+        };
+
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+
+            // 10 + 6 == 16 (within max_buffered_body_bytes_): succeeds.
+            const auto exact = co_await send_chunked("/stream-then-buffer", "0123456789", "abcdef", false);
+            EXPECT_TRUE(exact.starts_with("HTTP/1.1 200 ")) << exact;
+            EXPECT_TRUE(exact.ends_with("\r\n\r\n0123456789|abcdef")) << exact;
+
+            // 10 + 7 == 17 > 16: buffered follow-up must account for prior streamed bytes.
+            const auto exceeded = co_await send_chunked("/stream-then-buffer", "0123456789", "abcdefg", false);
+            EXPECT_TRUE(exceeded.starts_with("HTTP/1.1 413 ")) << exceeded;
+
+            // 10 + 10 == 20 > 16 already streamed before buffered follow-up: rejected with 413.
+            const auto already_over = co_await send_chunked("/stream-over-then-buffer", "0123456789", "abcdefghij", true);
+            EXPECT_TRUE(already_over.starts_with("HTTP/1.1 413 ")) << already_over;
+        } catch (...) {
+            failure = std::current_exception();
+        }
         co_await server.shutdown();
         attachment.request_stop();
         if (failure) {

@@ -348,6 +348,9 @@ private:
 
     void ensure_initialized();
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk_unlocked(const operation_steps& steps);
+    [[nodiscard]] task<std::string_view> read_all_uncompressed_fresh(const operation_steps& steps, std::size_t effective_limit);
+    [[nodiscard]] task<std::string_view> read_all_encoded_raw(const operation_steps& steps, std::size_t wire_limit);
+    [[nodiscard]] task<std::string_view> decode_all_offloaded(const operation_steps& steps, std::size_t effective_limit, std::string_view raw_encoded_view);
     void commit_decoded_body(std::string decoded_value);
     void clear_staged_buffers() noexcept;
     void note_failure(const operation_steps& steps) noexcept;

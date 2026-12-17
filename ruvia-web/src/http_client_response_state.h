@@ -45,6 +45,7 @@ namespace ruvia {
 #ifdef RUVIA_ENABLE_HTTP2
 struct http2_push_request;
 #endif
+class http_io_buffer;
 class operation_deadline;
 class response_stream_writer;
 }  // namespace ruvia
@@ -58,6 +59,10 @@ class http_client_response_state;
 struct http2_client_stream;
 struct http_client_route;
 struct http_client_websocket_handshake;
+
+struct http_client_content_decoder_deleter final {
+    void operator()(http_client_content_decoder* decoder) const noexcept;
+};
 
 #ifdef RUVIA_ENABLE_HTTP2
 struct http_client_push_state;
@@ -213,6 +218,22 @@ public:
 
 private:
     http_client_response_memory_domain* domain_{nullptr};
+    std::size_t bytes_{0};
+};
+
+// Domain-less in-flight byte counter for fields resident inside
+// http_client_response_state, sharing its single memory_domain_ reference.
+class http_client_in_flight_charge final {
+public:
+    http_client_in_flight_charge() noexcept = default;
+    http_client_in_flight_charge(const http_client_in_flight_charge&) = delete;
+    http_client_in_flight_charge& operator=(const http_client_in_flight_charge&) = delete;
+
+    void resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes);
+    void shrink_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept;
+    void clear(http_client_response_memory_domain& domain) noexcept;
+
+private:
     std::size_t bytes_{0};
 };
 
@@ -492,6 +513,96 @@ struct http_client_response_output final {
     std::optional<http_client_forwarded_response> forwarded_{};
 };
 
+// Cohesive response head metadata, field blocks, and their domain-less
+// in-flight charges (sharing http_client_response_state::memory_domain_).
+struct response_head_state final {
+    http_received_status status_{http_status::ok};
+    http_known_method request_method_{http_known_method::unknown};
+    http_protocol_version protocol_version_{http_protocol_version::http11};
+    http_client_response_framing framing_{http_client_response_framing::none};
+    std::optional<http_response_body_plan> response_body_plan_{};
+    std::optional<std::uint64_t> content_length_{};
+    http_client_connection_info connection_info_{};
+    std::vector<http_client_informational_response> informational_{};
+    http_header_block headers_{};
+    http_header_block trailers_{};
+    http_client_in_flight_charge headers_charge_{};
+    http_client_in_flight_charge trailers_charge_{};
+    http_client_in_flight_charge informational_charge_{};
+
+    void set_headers(http_client_response_memory_domain& domain, http_header_block&& fields);
+    void set_trailers(http_client_response_memory_domain& domain, http_header_block&& fields);
+    [[nodiscard]] http_header_block take_headers(http_client_response_memory_domain& domain) noexcept;
+    [[nodiscard]] http_header_block take_trailers(http_client_response_memory_domain& domain) noexcept;
+    void reset_for_retry(http_client_response_memory_domain& domain) noexcept;
+    void release_charges(http_client_response_memory_domain& domain) noexcept;
+};
+
+// Cohesive response body buffers, read cursors, byte ceilings, incremental
+// content decoder, flow-control credit, and domain-less in-flight charge.
+struct response_body_buffer final {
+    http_client_body_buffer buffered_{};
+    http_client_body_buffer pending_{};
+    std::size_t offset_{0};
+    std::size_t pending_offset_{0};
+    std::uint64_t consumed_bytes_{0};
+    std::size_t buffered_limit_{default_max_buffered_body_bytes};
+    std::optional<std::size_t> collection_limit_{};
+    std::unique_ptr<http_client_content_decoder, http_client_content_decoder_deleter> content_decoder_{};
+    std::optional<::ruvia::http_received_data_credit> data_credit_{};
+    http_client_in_flight_charge charge_{};
+
+    [[nodiscard]] std::size_t unread_pending_bytes() const noexcept {
+        return pending_.size() - pending_offset_;
+    }
+    [[nodiscard]] std::string_view buffered_view() const noexcept;
+    [[nodiscard]] bool has_available_bytes() const noexcept {
+        return offset_ < buffered_.size() || !pending_.empty();
+    }
+    [[nodiscard]] bool has_pending_decoder_work() const noexcept;
+    [[nodiscard]] bool exceeds_limit(std::size_t limit) const noexcept;
+    [[nodiscard]] bool collecting() const noexcept;
+    [[nodiscard]] bool collecting_wire() const noexcept;
+    [[nodiscard]] bool awaiting_space() const noexcept;
+    void shrink_charge(http_client_response_memory_domain& domain) noexcept;
+    void append_in_flight(http_client_response_memory_domain& domain, std::string_view chunk, std::optional<std::uint64_t> content_length);
+    void adopt_pending(http_client_response_memory_domain& domain, std::vector<std::byte>&& owned);
+    void recycle(http_client_response_memory_domain& domain, http_client_body_buffer& buffer, http_protocol_version protocol_version) noexcept;
+    void discard(http_client_response_memory_domain& domain) noexcept;
+    void release_charges(http_client_response_memory_domain& domain) noexcept;
+};
+
+// Cohesive response lifecycle and transport flags. Addressable flags used as
+// cancellation/lane targets stay ordinary booleans; the rest pack into one byte.
+struct response_lifecycle_flags final {
+    http_client_response_transport transport_{http_client_response_transport::unassigned};
+    bool abandoned_{false};
+    bool body_operation_active_{false};
+    bool request_written_ : 1 {false};
+    bool decode_content_ : 1 {true};
+    bool pool_closed_ : 1 {false};
+    bool head_ready_ : 1 {false};
+    bool complete_ : 1 {false};
+    bool body_decoded_ : 1 {false};
+    bool body_decode_blocks_forwarding_ : 1 {false};
+    bool informational_failed_ : 1 {false};
+
+    void reset_for_retry() noexcept {
+        request_written_ = false;
+        head_ready_ = false;
+        body_decoded_ = false;
+        body_decode_blocks_forwarding_ = false;
+        informational_failed_ = false;
+    }
+
+    void mark_pool_closed() noexcept {
+        if (!complete_) {
+            pool_closed_ = true;
+            complete_ = true;
+        }
+    }
+};
+
 // Lean address-stable resident response storage. Heavy modes (tunnel, upload,
 // push, H3 datagrams) and transient in-flight exchange control state live in
 // separate domain-charged allocations.
@@ -531,7 +642,7 @@ public:
     [[nodiscard]] task<void> await_head(std::string_view head_message);
     void rethrow_response_failure() const;
     [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
-        return connection_info_.id_ != 0 ? &connection_info_ : nullptr;
+        return head_.connection_info_.id_ != 0 ? &head_.connection_info_ : nullptr;
     }
     [[nodiscard]] http_client_error make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const;
     [[nodiscard]] bool read_interrupted() const noexcept {
@@ -583,10 +694,17 @@ public:
     void release_consumed_body_prefix();
     [[nodiscard]] std::string_view buffered_body() const noexcept;
     void promote_pending_body(std::optional<std::size_t> collection_limit = std::nullopt);
+    [[nodiscard]] bool has_available_body_bytes() const noexcept {
+        return body_.has_available_bytes();
+    }
+    // Promotes pending wire bytes and drains all unread buffered bytes into
+    // `target` (used by WebSocket tunnel consumers). Returns true when bytes
+    // were appended.
+    [[nodiscard]] bool drain_available(http_io_buffer& target);
     [[nodiscard]] bool has_pending_decoder_work() const noexcept;
     void finish_decoder_at_eof();
     [[nodiscard]] std::size_t unread_pending_bytes() const noexcept {
-        return pending_.size() - pending_offset_;
+        return body_.unread_pending_bytes();
     }
     [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept;
     [[nodiscard]] bool collecting_body() const noexcept;
@@ -623,44 +741,13 @@ public:
     worker_signal body_signal_;
     worker_signal space_signal_;
     http_client_pool* pool_{nullptr};
-    http_received_status status_{http_status::ok};
-    http_known_method request_method_{http_known_method::unknown};
-    http_protocol_version protocol_version_{http_protocol_version::http11};
-    std::optional<http_response_body_plan> response_body_plan_{};
-    http_client_response_framing framing_{http_client_response_framing::none};
-    std::optional<std::uint64_t> content_length_;
-    http_client_connection_info connection_info_;
-    std::vector<http_client_informational_response> informational_;
-    http_header_block headers_;
-    http_header_block trailers_;
-    http_client_body_buffer buffered_;
-    http_client_body_buffer pending_;
-    std::size_t offset_{0};
-    std::size_t pending_offset_{0};
-    std::uint64_t consumed_body_bytes_{0};
-    std::size_t buffered_limit_{default_max_buffered_body_bytes};
+    response_head_state head_{};
+    response_body_buffer body_{};
     std::exception_ptr failure_;
     std::size_t references_{1};
-    std::optional<std::size_t> collection_limit_;
     const operation_abort_guard* read_operation_{};
     const operation_abort_guard* output_operation_{};
-    std::unique_ptr<http_client_content_decoder> content_decoder_;
-    std::optional<::ruvia::http_received_data_credit> data_credit_{};
-    http_client_in_flight_reservation body_reservation_;
-    http_client_in_flight_reservation headers_reservation_;
-    http_client_in_flight_reservation trailers_reservation_;
-    http_client_in_flight_reservation informational_reservation_;
-    http_client_response_transport transport_{http_client_response_transport::unassigned};
-    bool request_written_{false};
-    bool decode_content_{true};
-    bool pool_closed_{false};
-    bool head_ready_{false};
-    bool complete_{false};
-    bool abandoned_{false};
-    bool body_operation_active_{false};
-    bool body_decoded_{false};
-    bool body_decode_blocks_forwarding_{false};
-    bool informational_failed_{false};
+    response_lifecycle_flags flags_{};
     operation_abort_source interrupt_source_;
     // Declared after every field a body coroutine borrows, so the operation
     // scope closes while they are alive.

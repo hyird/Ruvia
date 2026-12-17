@@ -3160,7 +3160,7 @@ public:
 | `has_file_representation()` | 正文来自 `file_body()`、`multipart_file_body()` 或 `file_representation_body()` 时为 `true`：这些字节是文件的表示，发送方原样传送（例如不再做动态内容编码）。 |
 | `has_head_metadata_only()` | 当前正文由 `mark_head_metadata_only()` 设置时为 `true`。 |
 | `body_segment_count()` | 表示的存储片段数，不等于待发送字节数：空字节正文为 `0`；字节正文为 `1`；文件正文即使长度为零也为 `1`（保留路径、描述符与 identity）；multipart 文件正文为计划中的文件区间与边界元数据片段总数。 |
-| `body_segment(index) const&` | 返回第 `index` 个片段的 `http_response_body_segment_view`（字节片段填 `bytes_`，文件片段填 `file_`）；越界抛 `std::out_of_range`。 |
+| `body_segment(index) const&` | 返回第 `index` 个片段的 `http_response_body_segment_view`（字节片段由 `bytes()` 读取，文件片段由 `is_file()` / `file()` 读取）；越界抛 `std::out_of_range`。 |
 
 长度为零的文件片段仍然存在，调用方必须完成适用的文件校验（打开、identity 验证），不能因写计划 `send_body() == false` 就丢弃它；`send_body()` 只表示方法/状态允许且正文长度非零时需要传送 payload（见 [`http_buffered_response_write_plan`](#api-http-response-body-h)）。
 
@@ -3429,7 +3429,7 @@ public:
 | `explicit operator bool` | 是否占用。 |
 | `native()` | 原生值；仅占用时有意义，在本对象存活期间借用。 |
 
-#### 6.3.4 `class http_response_file_view` 与 `struct http_response_body_segment_view`
+#### 6.3.4 `class http_response_file_view` 与 `class http_response_body_segment_view`
 
 ```cpp
 class http_response_file_view final {
@@ -3448,15 +3448,22 @@ public:
 
 class http_response;
 
-struct http_response_body_segment_view final {
-    std::string_view bytes_{};
-    std::optional<http_response_file_view> file_{};
+class http_response_body_segment_view final {
+public:
+    constexpr http_response_body_segment_view() noexcept = default;
+    constexpr explicit http_response_body_segment_view(std::string_view bytes) noexcept;
+    constexpr explicit http_response_body_segment_view(http_response_file_view file) noexcept;
+
+    [[nodiscard]] constexpr bool is_file() const noexcept;
+    [[nodiscard]] constexpr std::string_view bytes() const noexcept;
+    [[nodiscard]] constexpr const http_response_file_view* file() const& noexcept RUVIA_LIFETIMEBOUND;
+    const http_response_file_view* file() const&& = delete;
 };
 ```
 
 `http_response_file_view` 是响应文件的只读描述：路径与已打开文件均借用，有效期等于取得它的响应正文的生命周期。`native_path_c_str()` 为 NUL 结尾原生路径；`native_path()` 返回原生路径视图（`http_native_path_view`）；`size()` 为文件总长，`[offset(), offset() + length())` 为待发送区间；`identity()` 为运行时 identity；`opened_file()` 为分帧时的描述符，未占用时为 `nullptr`，此时传输层须自行打开 `native_path_c_str()` 并校验 `identity()`。构造时传入未占用的描述符等同于 `nullptr`。
 
-`http_response_body_segment_view` 是一个正文片段的借用视图（由 `http_response::body_segment()` 返回）：字节片段设置 `bytes_`，文件片段设置 `file_`（此时 `bytes_` 为空）。其中的字节与路径仅在所属 `http_response` 存活且未被修改期间有效。
+`http_response_body_segment_view` 是一个正文片段的借用视图（由 `http_response::body_segment()` 返回），内部以 `std::variant<std::string_view, http_response_file_view>` 互斥保存字节片段或文件片段：文件片段时 `is_file() == true`、`file()` 返回指向 `http_response_file_view` 的非空指针、`bytes()` 为空；字节片段时 `is_file() == false`、`file() == nullptr`、`bytes()` 返回片段字节。其中的字节与路径仅在所属 `http_response` 存活且未被修改期间有效。
 
 #### 6.3.5 正文计划与缓冲写计划
 
@@ -9170,7 +9177,7 @@ public:
 
 - `feed(input)`：见 `http2_feed_status`（11.4.1）。被接受的输入，其背后存储必须在该次调用产生的全部事件被取出、且借用该输入的字节视图失效之前保持存活且不变；再次 `feed()` 可能使这些视图失效。拥有型字符串右值（`std::string` 临时对象等）在编译期被删除重载拒绝，避免视图借用临时存储。
 - `next_event()`：按顺序取出下一个事件，队列空时返回 `std::nullopt`。事件队列容量几何增长并保留复用。
-- `drain_output_batch(max_bytes, output, observer, observer_context)`：向 `output` 追加整帧边界的输出（第一帧可超过 `max_bytes`；`max_bytes` 不受限时取出全部待写帧）；客户端前言视为一个不可分割段。完整未消费批次在 `output` 为空时交换存储，其余情况复制所选字节。复制失败时输出游标与观察器均不变；游标总停在帧边界，并在 DATA 观察之前提交。观察器可以在回调中提交或取出更多输出，那些帧与本批无关。
+- `drain_output_batch(max_bytes, output, observer, observer_context)`：向 `output` 追加整帧边界的输出（第一帧可超过 `max_bytes`；`max_bytes` 不受限时取出全部待写帧）；客户端前言视为一个不可分割段。将所选字节追加至 `output`；复制失败时输出游标与观察器均不变；游标总停在帧边界，并在 DATA 观察之前提交。观察器可以在回调中提交或取出更多输出，那些帧与本批无关。
 - `wants_write()`：存在待写输出时为真。
 
 客户端请求：

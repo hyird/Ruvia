@@ -216,7 +216,13 @@ enum class blocking_offload_phase : std::uint8_t {
     abandoned,
 };
 
+class blocking_offload_state_base;
 class blocking_offload_wait_base;
+
+struct blocking_offload_ops final {
+    void (*run_)(blocking_offload_state_base&) noexcept;
+    void (*discard_)(blocking_offload_state_base&) noexcept;
+};
 
 // Dedicated single-waiter offload exchange without one_shot virtual close hooks
 // or double-wait arming. Once a joined offload enters `running`, timeout,
@@ -235,8 +241,15 @@ public:
     [[nodiscard]] bool try_start() noexcept;
     [[nodiscard]] static bool register_shutdown(const std::shared_ptr<blocking_offload_state_base>& state);
 
+    void run_queued() noexcept {
+        ops_->run_(*this);
+    }
+    void discard_queued() noexcept {
+        ops_->discard_(*this);
+    }
+
 protected:
-    blocking_offload_state_base(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode) noexcept;
+    blocking_offload_state_base(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode, const blocking_offload_ops* ops) noexcept;
     ~blocking_offload_state_base() noexcept;
 
     [[nodiscard]] bool begin_publish() noexcept;
@@ -252,11 +265,12 @@ private:
     [[nodiscard]] bool can_publish_locked(blocking_offload_wait_base*& wake) noexcept;
 
     // First member: unlinks from the worker registry after every other member
-    // (including derived payload storage) is gone.
+    // (including derived payload and callable storage) is gone.
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
     const operation_deadline deadline_;
     const stop_token stop_token_;
+    const blocking_offload_ops* const ops_;
     const blocking_wait_mode mode_;
     std::mutex mutex_;
     blocking_offload_phase phase_{blocking_offload_phase::pending};
@@ -264,9 +278,9 @@ private:
 };
 
 template <typename t_type>
-struct blocking_offload_state final : blocking_offload_state_base {
-    blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode) noexcept :
-        blocking_offload_state_base(std::move(worker_value), deadline, std::move(stop_token_value), mode) {}
+struct blocking_offload_state : blocking_offload_state_base {
+    blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode, const blocking_offload_ops* ops) noexcept :
+        blocking_offload_state_base(std::move(worker_value), deadline, std::move(stop_token_value), mode, ops) {}
 
     void publish_payload(blocking_payload<t_type>&& payload_value) noexcept {
         if (!begin_publish()) {
@@ -283,56 +297,87 @@ struct blocking_offload_state final : blocking_offload_state_base {
     }
 
     std::optional<blocking_payload<t_type>> payload_;
+
+protected:
+    ~blocking_offload_state() noexcept = default;
 };
 
 template <typename fn_type>
+struct blocking_offload_state_impl final : blocking_offload_state<std::invoke_result_t<fn_type&>> {
+    using result_type = std::invoke_result_t<fn_type&>;
+    using base_type = blocking_offload_state<result_type>;
+
+    blocking_offload_state_impl(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode, fn_type&& fn) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
+        base_type(std::move(worker_value), deadline, std::move(stop_token_value), mode, &ops),
+        call_(std::in_place, std::move(fn)) {}
+
+    static void run_entry(blocking_offload_state_base& base) noexcept {
+        auto& self = static_cast<blocking_offload_state_impl&>(base);
+        if (!self.try_start()) {
+            self.call_.reset();
+            return;
+        }
+        blocking_payload<result_type> payload_value;
+        try {
+            if constexpr (std::is_void_v<result_type>) {
+                (*self.call_)();
+                payload_value.outcome_.template emplace<0>();
+            } else {
+                payload_value.outcome_.template emplace<0>((*self.call_)());
+            }
+        } catch (...) {
+            payload_value.outcome_.template emplace<1>(std::current_exception());
+        }
+        self.call_.reset();
+        self.publish_payload(std::move(payload_value));
+    }
+
+    static void discard_entry(blocking_offload_state_base& base) noexcept {
+        auto& self = static_cast<blocking_offload_state_impl&>(base);
+        self.call_.reset();
+        self.publish_payload(blocking_payload<result_type>(std::in_place_index<2>, blocking_status::pool_stopped));
+    }
+
+    static constexpr blocking_offload_ops ops{
+        .run_ = &run_entry,
+        .discard_ = &discard_entry,
+    };
+
+    std::optional<fn_type> call_;
+};
+
+// Non-template 16-byte queue handle that always fits inside move_only_function's
+// inline buffer, eliminating a separate heap allocation for each queued offload.
 class blocking_job final {
 public:
-    using result_type = std::invoke_result_t<fn_type&>;
-
-    blocking_job(std::shared_ptr<blocking_offload_state<result_type>> state, fn_type&& fn) noexcept(std::is_nothrow_move_constructible_v<fn_type>) :
-        state_(std::move(state)),
-        call_(std::move(fn)) {}
+    explicit blocking_job(std::shared_ptr<blocking_offload_state_base> state) noexcept :
+        state_(std::move(state)) {}
 
     blocking_job(const blocking_job&) = delete;
     blocking_job& operator=(const blocking_job&) = delete;
-    blocking_job(blocking_job&&) noexcept(std::is_nothrow_move_constructible_v<fn_type>) = default;
+    blocking_job(blocking_job&&) noexcept = default;
     blocking_job& operator=(blocking_job&&) = delete;
 
     ~blocking_job() {
         // A discarded queue entry still owes its waiter a result. Retire all
         // captures before publication, just as on the invocation path.
         if (auto state = std::exchange(state_, nullptr)) {
-            call_.reset();
-            state->publish_payload(blocking_payload<result_type>(std::in_place_index<2>, blocking_status::pool_stopped));
+            state->discard_queued();
         }
     }
 
-    void operator()() {
-        auto state = std::exchange(state_, nullptr);
-        if (!state->try_start()) {
-            call_.reset();
-            return;
+    void operator()() noexcept {
+        if (auto state = std::exchange(state_, nullptr)) {
+            state->run_queued();
         }
-        blocking_payload<result_type> payload_value;
-        try {
-            if constexpr (std::is_void_v<result_type>) {
-                (*call_)();
-                payload_value.outcome_.template emplace<0>();
-            } else {
-                payload_value.outcome_.template emplace<0>((*call_)());
-            }
-        } catch (...) {
-            payload_value.outcome_.template emplace<1>(std::current_exception());
-        }
-        call_.reset();
-        state->publish_payload(std::move(payload_value));
     }
 
 private:
-    std::shared_ptr<blocking_offload_state<result_type>> state_;
-    std::optional<fn_type> call_;
+    std::shared_ptr<blocking_offload_state_base> state_;
 };
+
+static_assert(sizeof(blocking_job) == sizeof(std::shared_ptr<blocking_offload_state_base>));
+static_assert(move_only_function_fits_inline<blocking_job>);
 
 }  // namespace detail
 
@@ -603,74 +648,39 @@ private:
     }
 };
 
-class retained_io_token;
-
-// Owner-worker only. Available only while the host retains I/O deadlines.
-[[nodiscard]] bool retained_io_available(const worker_ref& worker) noexcept;
-[[nodiscard]] bool retained_io_available(retained_io_token token) noexcept;
-[[nodiscard]] worker_ref retained_io_worker(retained_io_token token) noexcept;
-
-struct no_retained_io_token final {};
-
 struct blocking_admission_result final {
     std::shared_ptr<blocking_offload_state_base> state_{};
     blocking_status status_{blocking_status::completed};
 };
 
-using blocking_state_factory = std::shared_ptr<blocking_offload_state_base> (*)(worker_ref, operation_deadline, stop_token, blocking_wait_mode);
-
-template <typename t_type>
-[[nodiscard]] std::shared_ptr<blocking_offload_state_base> make_blocking_offload_state(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode) {
-    return std::make_shared<blocking_offload_state<t_type>>(std::move(worker_value), deadline, std::move(stop_token_value), mode);
-}
+using blocking_state_factory = function_ref<std::shared_ptr<blocking_offload_state_base>(worker_ref, operation_deadline, stop_token, blocking_wait_mode)>;
 
 [[nodiscard]] blocking_admission_result prepare_blocking_admission(
     const worker_ref& worker_value,
     operation_options& options,
     blocking_wait_mode mode,
     const std::optional<std::weak_ptr<blocking_pool_access::state_type>>& explicit_pool,
-    const retained_io_token* retained_io,
-    blocking_state_factory make_state,
-    function_ref<move_only_function<void()>(const std::shared_ptr<blocking_offload_state_base>&)> make_job);
+    blocking_state_factory make_state);
 
-template <blocking_callable fn_type, typename retained_io_type = no_retained_io_token>
-[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt, [[maybe_unused]] retained_io_type retained_io = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+template <blocking_callable fn_type>
+[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, blocking_wait_mode mode, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     using result_type = std::invoke_result_t<fn_type&>;
     using outcome_type = blocking_result<result_type>;
-    const retained_io_token* retained_io_ptr = nullptr;
-    if constexpr (std::same_as<retained_io_type, retained_io_token>) {
-        retained_io_ptr = &retained_io;
-    }
-    auto make_job = [&fn](const std::shared_ptr<blocking_offload_state_base>& base_state) -> move_only_function<void()> {
-        return function_access::make<void(), blocking_job<fn_type>>(
-            std::static_pointer_cast<blocking_offload_state<result_type>>(base_state),
-            std::move(fn));
+    auto make_state = [&fn](worker_ref bound_worker, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode wait_mode) -> std::shared_ptr<blocking_offload_state_base> {
+        return std::make_shared<blocking_offload_state_impl<fn_type>>(std::move(bound_worker), deadline, std::move(stop_token_value), wait_mode, std::move(fn));
     };
     auto admission = prepare_blocking_admission(
         worker_value,
         options,
         mode,
         explicit_pool,
-        retained_io_ptr,
-        &make_blocking_offload_state<result_type>,
-        make_job);
+        make_state);
     if (admission.status_ != blocking_status::completed) {
         co_return outcome_type::from_status(admission.status_);
     }
 
     co_return co_await blocking_offload_wait<result_type>(
         std::static_pointer_cast<blocking_offload_state<result_type>>(std::move(admission.state_)));
-}
-
-template <blocking_callable fn_type, std::same_as<retained_io_token> token_type>
-[[nodiscard]] auto run_blocking_impl(worker_ref worker_value, fn_type fn, operation_options options, token_type retained_io, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    return run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), blocking_wait_mode::retained_io, std::move(explicit_pool), retained_io);
-}
-
-template <std::same_as<retained_io_token> token_type, blocking_callable fn_type>
-[[nodiscard]] auto run_blocking_impl(token_type retained_io, fn_type fn, operation_options options = {}, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    auto worker_value = retained_io_worker(retained_io);
-    return run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), retained_io, std::move(explicit_pool));
 }
 
 }  // namespace detail

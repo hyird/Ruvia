@@ -55,6 +55,8 @@ class http_client_connection;
 class http_client_output_queue;
 struct http2_client_stream;
 
+[[nodiscard]] bool http2_stream_write_stopped(const http2_client_stream& stream, const http_client_output_queue* output) noexcept;
+
 // The HTTP/2 client connection driver: preface, the sole socket reader and
 // writer, event drain, DATA submission under flow control, PING liveness and
 // generation-safe failure over a borrowed client_tcp_transport. The writer

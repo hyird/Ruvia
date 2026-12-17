@@ -112,10 +112,6 @@ inline constexpr bool is_redis_entity_primary_key_scalar =
     redis_column_value_kind<t_type>() == redis_column_kind::signed_value ||
     redis_column_value_kind<t_type>() == redis_column_kind::unsigned_value;
 
-[[noreturn]] inline void throw_invalid_redis_scalar(std::string_view message) {
-    throw redis_error(backend_error_code::protocol_error, message);
-}
-
 inline constexpr std::size_t redis_scalar_scratch_size = 128;
 using redis_scalar_scratch_type = std::array<char, redis_scalar_scratch_size>;
 
@@ -123,11 +119,11 @@ template <typename t_type>
 [[nodiscard]] std::string_view encode_redis_number(t_type value, std::span<char, redis_scalar_scratch_size> scratch) {
     if constexpr (std::is_floating_point_v<t_type>) {
         if (!std::isfinite(value)) {
-            throw_invalid_redis_scalar("non-finite Redis scalar");
+            throw std::invalid_argument("non-finite Redis scalar");
         }
         const auto result_value = std::to_chars(scratch.data(), scratch.data() + scratch.size(), value, std::chars_format::general, std::numeric_limits<t_type>::max_digits10);
         if (result_value.ec != std::errc{}) {
-            throw_invalid_redis_scalar("failed to encode Redis scalar");
+            throw std::logic_error("failed to encode Redis scalar");
         }
         return {scratch.data(), static_cast<std::size_t>(result_value.ptr - scratch.data())};
     } else {

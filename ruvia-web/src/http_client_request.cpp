@@ -599,6 +599,62 @@ namespace {
     return url;
 }
 
+[[nodiscard]] detail::http_client_request_storage build_redirect_hop_storage(std::string& method, std::string& target, detail::http_client_stored_request_options& stored_options, std::shared_ptr<http_client_informational_callback>& informational_callback, bool has_body, std::string& body, std::shared_ptr<const std::string>& replay_body, const std::shared_ptr<detail::http_client_pool>& pool_owner, const stop_token& host_stop_token, bool last_hop) {
+    auto stored = last_hop ? detail::http_client_request_storage(std::move(method), std::move(target)) : detail::http_client_request_storage(method, target);
+    stored.options_ = last_hop ? std::move(stored_options) : stored_options;
+    stored.informational_ = last_hop ? std::move(informational_callback) : informational_callback;
+    stored.pool_owner_ = pool_owner;
+    stored.set_host_stop(host_stop_token);
+    if (has_body) {
+        // A prior hop's driver may still have a pending write after
+        // delivering its response head. Each driver keeps its own share.
+        if (!last_hop && !replay_body && body.size() > std::string{}.capacity()) {
+            replay_body = std::make_shared<const std::string>(std::move(body));
+        }
+        if (replay_body) {
+            stored.share_body(last_hop ? std::move(replay_body) : replay_body);
+        } else {
+            stored.set_body(last_hop ? std::move(body) : body);
+        }
+    }
+    return stored;
+}
+
+[[nodiscard]] task<bool> evaluate_async_redirect_policy(http_client_async_redirect_observer& observer, const http_client_redirect_hop& hop_event, const http_client_response& response, std::size_t redirects, const operation_deadline& total, const worker_ref& worker, stop_token request_stop, stop_token host_stop) {
+    stop_source deadline_stop;
+    stop_group cancellation{request_stop, host_stop, deadline_stop.token()};
+    worker_timer_registration timer;
+    if (const auto deadline_value = total.deadline()) {
+        (void)timer.schedule(worker, *deadline_value, [&deadline_stop](worker_timer_status outcome) noexcept {
+            if (outcome == worker_timer_status::expired) {
+                deadline_stop.request_stop();
+            }
+        });
+    }
+    const auto require_live_observer = [&]() {
+        if (total.expired()) {
+            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
+        }
+        if (cancellation.token().stop_requested()) {
+            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
+        }
+    };
+    require_live_observer();
+    const auto accepted = co_await observer(hop_event, cancellation.token());
+    require_live_observer();
+    co_return accepted;
+}
+
+void strip_redirect_request_headers(std::vector<http_header>& headers, bool cross_origin, bool drop) noexcept {
+    std::erase_if(headers, [cross_origin, drop](const http_header& field) {
+        const auto name = field.name();
+        if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie") || http_ascii_equals_ignore_case(name, "cookie2")))) {
+            return true;
+        }
+        return drop && (http_ascii_equals_ignore_case(name.substr(0, 8), "content-") || http_ascii_equals_ignore_case(name, "digest") || http_ascii_equals_ignore_case(name, "repr-digest") || http_ascii_equals_ignore_case(name, "last-modified") || http_ascii_equals_ignore_case(name, "transfer-encoding") || http_ascii_equals_ignore_case(name, "trailer") || http_ascii_equals_ignore_case(name, "expect"));
+    });
+}
+
 }  // namespace
 
 task<tl::expected<http_client_response, http_client_failure>> http_client_request::follow_redirects(http_client_request request, std::optional<http_client_response> initial_response, std::optional<operation_deadline> initial_deadline) {
@@ -622,42 +678,15 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 }
                 request.client_.options_.timeout_ = total.timeout();
                 const bool last_hop = redirects == request.max_redirects_;
-                auto task_value = [&] {
-                    auto stored = last_hop
-                        ? detail::http_client_request_storage(std::move(request.method_), std::move(request.target_))
-                        : detail::http_client_request_storage(request.method_, request.target_);
-                    stored.options_ = last_hop ? std::move(stored_options) : stored_options;
-                    stored.informational_ = last_hop ? std::move(request.informational_callback_) : request.informational_callback_;
-                    stored.pool_owner_ = request.client_.pool_owner_;
-                    stored.set_host_stop(request.client_.host_stop_token_);
-                    if (request.has_body_) {
-                        // A prior hop's driver may still have a pending write after
-                        // delivering its response head. Each driver keeps its own share.
-                        if (!last_hop && !replay_body && request.body_.size() > std::string{}.capacity()) {
-                            replay_body = std::make_shared<const std::string>(std::move(request.body_));
-                        }
-                        if (replay_body) {
-                            stored.share_body(last_hop ? std::move(replay_body) : replay_body);
-                        } else {
-                            stored.set_body(last_hop ? std::move(request.body_) : request.body_);
-                        }
-                    }
-                    return request.client_.pool_->execute(std::move(stored), std::move(request.headers_), request.client_.options_, request.max_redirects_ - redirects);
-                }();
+                auto stored = build_redirect_hop_storage(request.method_, request.target_, stored_options, request.informational_callback_, request.has_body_, request.body_, replay_body, request.client_.pool_owner_, request.client_.host_stop_token_, last_hop);
+                auto task_value = request.client_.pool_->execute(std::move(stored), std::move(request.headers_), request.client_.options_, request.max_redirects_ - redirects);
                 auto hop_result = (redirects != 0 || upload_initial_hop)
                     ? co_await request.client_.registration_.attach(std::move(task_value))
                     : co_await std::move(task_value);
                 if (!hop_result) {
                     const auto& failure = hop_result.error();
                     if (redirects != 0 && failure.redirect_hops() == 0) {
-                        co_return tl::unexpected(http_client_failure(
-                            failure.code(),
-                            failure.message(),
-                            failure.status(),
-                            failure.connection_info(),
-                            failure.request_written(),
-                            redirects,
-                            failure.issues()));
+                        co_return tl::unexpected(http_client_failure(failure.code(), failure.message(), failure.status(), failure.connection_info(), failure.request_written(), redirects, failure.issues()));
                     }
                     co_return tl::unexpected(std::move(hop_result.error()));
                 }
@@ -692,8 +721,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             const bool source_asterisk = source_target == "*";
             // RFC 9112 §§3.2.1, 3.3: OPTIONS * has an empty URI path, which
             // projects to "/" when resolving a resource's origin-form target.
-            const auto resolution_target = source_asterisk ? std::string_view("/") : source_target;
-            auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = resolution_target, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
+            auto resolved = resolve_http_client_redirect_target(current_origin, {.current_target_ = source_asterisk ? std::string_view("/") : source_target, .location_ = location, .request_target_policy_ = request.client_.pool_->config().request_target_policy_});
             if (!resolved) {
                 co_return response;
             }
@@ -708,14 +736,11 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             const bool cross_origin = next->cross_origin();
             std::string_view location_fragment_suffix;
             if (has_custom_policy) {
-                // RFC 9110 §10.2.2: inherit only when the fragment component is
-                // missing. Retain the '#' so an explicitly empty fragment replaces it.
                 if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
                     location_fragment_suffix = reference.substr(hash);
                 }
                 const auto target = keep_asterisk ? source_target : next->target();
                 const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
-                // The leading slash for an empty URI path belongs only to origin-form.
                 const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
                 const auto target_origin = next->origin();
                 const auto target_url = format_origin_target_url(target_origin, target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
@@ -727,28 +752,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                     request.client_.registration_.require_active();
                 }
                 if (request.async_redirect_observer_) {
-                    stop_source deadline_stop;
-                    stop_group cancellation{request.client_.options_.stop_token_, request.client_.host_stop_token_, deadline_stop.token()};
-                    worker_timer_registration timer;
-                    if (const auto deadline_value = total.deadline()) {
-                        (void)timer.schedule(request.client_.pool_->worker(), *deadline_value, [&deadline_stop](worker_timer_status outcome) noexcept {
-                            if (outcome == worker_timer_status::expired) {
-                                deadline_stop.request_stop();
-                            }
-                        });
-                    }
-                    const auto require_live_observer = [&]() {
-                        if (total.expired()) {
-                            throw http_client_error(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
-                        }
-                        if (cancellation.token().stop_requested()) {
-                            throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
-                        }
-                    };
-                    require_live_observer();
-                    const auto accepted = co_await request.async_redirect_observer_(hop_event, cancellation.token());
-                    require_live_observer();
-                    if (!accepted) {
+                    if (!co_await evaluate_async_redirect_policy(request.async_redirect_observer_, hop_event, response, redirects, total, request.client_.pool_->worker(), request.client_.options_.stop_token_, request.client_.host_stop_token_)) {
                         co_return response;
                     }
                     request.client_.registration_.require_active();
@@ -760,10 +764,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 if (!has_custom_policy && request.client_.scheme() == http_scheme::https && next->scheme() != http_scheme::https) {
                     co_return response;
                 }
-                // Route overrides belong to the origin that set them.
                 stored_options.clear_route_overrides();
                 if (!request.client_.pool_->config().fixed_origin_ && has_custom_policy && next->scheme() == request.client_.scheme()) {
-                    // An alias without a fixed origin reaches the accepted origin itself.
                     stored_options.set_origin_authority(next->origin());
                 } else {
                     if (request.client_.registry_ == nullptr) {
@@ -781,7 +783,6 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 upload.abandoned_ = true;
                 upload.output_.stop();
             }
-
             if (action == http_client_redirect_request_action::get_without_content) {
                 request.method_ = "GET";
             }
@@ -791,13 +792,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             if (!location_fragment_suffix.empty()) {
                 fragment_suffix.assign(location_fragment_suffix);
             }
-            std::erase_if(request.headers_, [&](const http_header& field) {
-                const auto name = field.name();
-                if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie") || http_ascii_equals_ignore_case(name, "cookie2")))) {
-                    return true;
-                }
-                return drop && (http_ascii_equals_ignore_case(name.substr(0, 8), "content-") || http_ascii_equals_ignore_case(name, "digest") || http_ascii_equals_ignore_case(name, "repr-digest") || http_ascii_equals_ignore_case(name, "last-modified") || http_ascii_equals_ignore_case(name, "transfer-encoding") || http_ascii_equals_ignore_case(name, "trailer") || http_ascii_equals_ignore_case(name, "expect"));
-            });
+            strip_redirect_request_headers(request.headers_, cross_origin, drop);
             if (drop) {
                 request.has_body_ = false;
                 replay_body.reset();

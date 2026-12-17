@@ -99,8 +99,11 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
     const auto list_role = (role == handshake_message_role::request_recipient || role == handshake_message_role::response_recipient) ? http_field_list_role::recipient : http_field_list_role::sender;
     handshake_fields found;
     detail::http_connection_options connection_options;
-    http_upgrade_protocols upgrade_protocols;
-    bool connect_udp_offered = false;
+    constexpr http_upgrade_protocol connect_udp_protocol{.name_ = "connect-udp", .version_ = {}};
+    const auto upgrade_mode = role == handshake_message_role::request_recipient
+        ? detail::http_upgrade_match_mode::any_member
+        : (role == handshake_message_role::response_recipient ? detail::http_upgrade_match_mode::only_target : detail::http_upgrade_match_mode::single_target);
+    detail::http_upgrade_protocol_matcher upgrade_matcher(connect_udp_protocol, upgrade_mode);
     for (const auto& field : headers) {
         if (!is_valid_http_header_name(field.name()) || !is_valid_http_header_value(field.value())) {
             return tl::unexpected(syntax_error);
@@ -124,20 +127,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             }
         } else if (kind == detail::http_field_kind::upgrade) {
             found.upgrade_field_ = true;
-            if (upgrade_protocols.parse_field(field.value(), list_role, [&](const http_upgrade_protocol& protocol) noexcept {
-                const bool is_connect_udp = protocol.version_.empty() && http_ascii_equals_ignore_case(protocol.name_, "connect-udp");
-                if (role == handshake_message_role::request_recipient) {
-                    if (is_connect_udp) {
-                        connect_udp_offered = true;
-                    }
-                    return true;
-                }
-                if (!is_connect_udp || (role != handshake_message_role::response_recipient && connect_udp_offered)) {
-                    return false;
-                }
-                connect_udp_offered = true;
-                return true;
-            }) != http_field_list_parse_status::ok) {
+            if (upgrade_matcher.observe(field.value(), list_role) != http_field_list_parse_status::ok) {
                 return tl::unexpected(syntax_error);
             }
         } else if (kind == detail::http_field_kind::connection) {
@@ -162,7 +152,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             found.forbidden_ = true;
         }
     }
-    found.upgrade_ = upgrade_protocols.has_protocol() && connect_udp_offered;
+    found.upgrade_ = upgrade_matcher.matched();
     if (found.upgrade_field_ && !found.upgrade_) {
         return tl::unexpected(syntax_error);
     }
@@ -291,17 +281,11 @@ bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept {
     if (request.protocol_version() != http_protocol_version::http11 || request.known_method() != http_known_method::get) {
         return false;
     }
-    http_upgrade_protocols upgrade_protocols;
-    bool connect_udp = false;
-    const bool valid = detail::http_request_access::visit_known_headers(request, detail::http_field_kind::upgrade, [&](std::string_view value) noexcept {
-        return upgrade_protocols.parse_field(value, http_field_list_role::recipient, [&connect_udp](const http_upgrade_protocol& protocol) noexcept {
-            if (protocol.version_.empty() && http_ascii_equals_ignore_case(protocol.name_, "connect-udp")) {
-                connect_udp = true;
-            }
-            return true;
-        }) == http_field_list_parse_status::ok;
+    detail::http_upgrade_protocol_matcher upgrade_matcher({.name_ = "connect-udp", .version_ = {}}, detail::http_upgrade_match_mode::any_member);
+    const bool valid = detail::http_request_access::visit_known_headers(request, detail::http_field_kind::upgrade, [&upgrade_matcher](std::string_view value) noexcept {
+        return upgrade_matcher.observe(value, http_field_list_role::recipient) == http_field_list_parse_status::ok;
     });
-    return valid && upgrade_protocols.has_protocol() && connect_udp;
+    return valid && upgrade_matcher.matched();
 }
 tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy) noexcept {
     if (!detail::is_valid_http_request_target_policy(target_policy)) {

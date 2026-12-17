@@ -321,30 +321,6 @@ struct context_worker_services final {
     const http_client_ip_extractor* trusted_proxies_{};
 };
 
-struct context_connection_services final {
-    connection_info info_;
-    inbound_buffer_account* inbound_buffers_{};
-    const route_table* routes_{};
-    rate_limiter* route_rate_limiter_{};
-    // Whether the peer is a configured trusted proxy. Decided once per
-    // connection: the peer address never changes, so its IP parse and block
-    // match are not repeated per request.
-    bool peer_trusted_{false};
-    // The certificate a TLS connection presented; null for cleartext.
-    tls_served_certificate* served_certificate_{};
-    // The Alt-Svc field value (RFC 7838 §3) this connection's listener
-    // advertises on every response; empty when it advertises none.
-    std::string_view alternative_service_{};
-    // Set for a listener_dispatch::request_stream connection: every request
-    // goes to this callback instead of the routes.
-    request_stream_callback_ref request_stream_{};
-    connection_lifecycle* lifecycle_{};
-    // A router's borrowed clients and worker states, bound for its dispatches
-    // like routes_; null keeps the worker's own.
-    const borrowed_clients* router_clients_{};
-    const worker_state_registry* router_states_{};
-};
-
 // The code request_stream::reset() chose; monostate selects the protocol's
 // cancellation code (HTTP/2 CANCEL, H3_REQUEST_CANCELLED).
 using request_reset_code = std::variant<std::monostate, http2_error_code, http3_error_code>;
@@ -393,516 +369,200 @@ struct context_request_channels final {
     http_push_output* push_output_{};
 };
 
-struct context_request_services final {
-    using lazy_stop_token_fn_type = const stop_token* (*)(void*, const stop_token&) noexcept;
+// Per-request protocol transport handles that live on the request's session
+// coroutine frame and outlive every context dispatched for that request.
+struct context_request_transport final {
+    context_request_channels channels_{};
+    request_stream_control* stream_control_{nullptr};
+    request_body_state body_state_{};
+};
+
+// Per-request wire body reader and trailer handles that live on the request's
+// body-dispatch coroutine frame and outlive every context reading that body.
+struct context_request_body_binding final {
     using wire_read_all_fn_type = task<std::string_view> (*)(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation);
 
-    std::reference_wrapper<const stop_token> stop_token_;
-    lazy_stop_token_fn_type lazy_stop_token_fn_{nullptr};
-    void* lazy_stop_target_{nullptr};
     body_reader* wire_body_reader_{nullptr};
     void* wire_read_all_target_{nullptr};
     wire_read_all_fn_type wire_read_all_fn_{nullptr};
-    const http_request_trailers* trailers_{};
-    const bool* trailers_published_{};
-    context_request_channels channels_{};
-    context_response_output response_output_{};
-    std::size_t dispatch_depth_{};
-    // The matched route's declared body_limit; 0 when it declares none.
-    std::size_t route_body_limit_{};
+    const http_request_trailers* trailers_{nullptr};
+    const bool* trailers_published_{nullptr};
+};
+
+// Per-request admission/tail facts owned by http_response_tail on the request
+// frame, borrowed by every context_services created for that request.
+struct context_request_tail_state final {
     request_io_metrics* io_metrics_{nullptr};
     dispatched_router_scope* router_scope_{nullptr};
-    // Admission's Accept-Encoding selection for this request; empty for a
-    // context created outside admission.
+    const connection_info* connection_info_{nullptr};
     std::optional<http_response_coding_selection> response_coding_{};
-    // The arrival instant the request's owner pinned for rate-limit decisions
-    // (test_app); empty when those decisions read the steady clock.
     std::optional<std::chrono::steady_clock::time_point> pinned_arrival_{};
-    bool early_data_{false};
-    request_body_state body_state_{};
-    request_stream_control* stream_control_{};
 };
 
 // Narrow routing overlay swapped when a standalone router dispatches over a
 // borrowed request-stream context, avoiding copies of the full context_services.
 struct context_routing_overlay final {
     const route_table* routes_{nullptr};
-    rate_limiter* route_rate_limiter_{nullptr};
-    request_stream_callback_ref request_stream_{};
+    detail::rate_limiter* route_rate_limiter_{nullptr};
     const borrowed_clients* router_clients_{nullptr};
     const worker_state_registry* router_states_{nullptr};
     std::size_t route_body_limit_{0};
+    bool request_stream_cleared_{false};
 };
 
-class context_services final {
-public:
-    context_services() = delete;
+class context_services;
 
-    context_services(const context_worker_services& services_value, const stop_token& stop_token_value) :
+// Immutable per-connection / per-worker services block. Constructed once per
+// connection (or per test_app dispatch) on the session frame that strictly
+// outlives every dispatched request coroutine, and borrowed via a single
+// pointer by lightweight per-request context_services values.
+class connection_context_services final {
+public:
+    connection_context_services() = delete;
+
+    connection_context_services(const context_worker_services& services_value, const ::ruvia::stop_token& stop_token_value) :
         worker_services_(&services_value),
-        worker_stop_token_(stop_token_value),
-        request_services_{.stop_token_ = stop_token_value} {
+        worker_stop_token_(stop_token_value) {
         if (!worker_services_->worker_.get().valid()) {
             throw std::invalid_argument("context services require a valid worker");
         }
     }
-    context_services(context_worker_services&&, const stop_token&) = delete;
-    context_services(const context_worker_services&, stop_token&&) = delete;
+    connection_context_services(context_worker_services&&, const ::ruvia::stop_token&) = delete;
+    connection_context_services(const context_worker_services&, ::ruvia::stop_token&&) = delete;
 
-    [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
-        return worker_services_->clients_.with_overlay(connection_services_.router_clients_);
-    }
-
-    [[nodiscard]] constexpr worker_client_registry_view base_client_registries() const noexcept {
-        return worker_services_->clients_;
-    }
-
-    [[nodiscard]] constexpr const borrowed_clients* router_clients() const noexcept {
-        return connection_services_.router_clients_;
-    }
-
-    [[nodiscard]] const worker_state_registry* base_worker_states() const noexcept {
-        return worker_services_->states_;
-    }
-
-    [[nodiscard]] constexpr const worker_state_registry* router_states() const noexcept {
-        return connection_services_.router_states_;
-    }
-
-    // Either argument may be null to keep the worker's own capability.
-    void bind_router_capabilities(const borrowed_clients* clients, const worker_state_registry* states) noexcept {
-        connection_services_.router_clients_ = clients;
-        connection_services_.router_states_ = states;
-    }
-
-    [[nodiscard]] detail::rate_limiter* rate_limiter() const noexcept {
-        return connection_services_.route_rate_limiter_ != nullptr ? connection_services_.route_rate_limiter_ : worker_services_->rate_limiter_;
-    }
-
-    [[nodiscard]] const ruvia::env* env() const noexcept {
-        return worker_services_->env_;
-    }
-
-    [[nodiscard]] inbound_buffer_account* inbound_buffers() const noexcept {
-        return connection_services_.inbound_buffers_;
-    }
-
-    [[nodiscard]] context_services with_inbound_buffers(inbound_buffer_account& account) const noexcept {
-        auto services = *this;
-        services.connection_services_.inbound_buffers_ = &account;
-        return services;
-    }
-    context_services with_inbound_buffers(inbound_buffer_account&&) const = delete;
-    [[nodiscard]] constexpr std::size_t max_decoded_body_bytes() const noexcept {
-        return worker_services_->max_decoded_body_bytes_;
-    }
-
-    [[nodiscard]] constexpr http_request_target_policy request_target_policy() const noexcept {
-        return worker_services_->request_target_policy_;
-    }
-
-    // Ceiling for this request's decoded Content-Encoding representation. A
-    // route's body_limit bounds what the route reads, not only the wire
-    // bytes: a small compressed body must not inflate past it up to the
-    // worker-wide bound.
-    [[nodiscard]] constexpr std::size_t max_decoded_request_body_bytes() const noexcept {
-        const auto route_limit = request_services_.route_body_limit_;
-        return route_limit != 0 && route_limit < worker_services_->max_decoded_body_bytes_ ? route_limit : worker_services_->max_decoded_body_bytes_;
-    }
-
-    void bind_route_body_limit(std::size_t limit) noexcept {
-        request_services_.route_body_limit_ = limit;
-    }
-
-    [[nodiscard]] constexpr std::size_t route_body_limit() const noexcept {
-        return request_services_.route_body_limit_;
-    }
-
-    [[nodiscard]] request_io_metrics* io_metrics() const noexcept {
-        return request_services_.io_metrics_;
-    }
-
-    void bind_io_metrics(request_io_metrics* metrics) noexcept {
-        request_services_.io_metrics_ = metrics;
-    }
-
-    [[nodiscard]] dispatched_router_scope* router_scope() const noexcept {
-        return request_services_.router_scope_;
-    }
-
-    void bind_router_scope(dispatched_router_scope* scope) noexcept {
-        request_services_.router_scope_ = scope;
-    }
-
-    void disable_response_coding() const noexcept {
-        if (auto* const scope = request_services_.router_scope_) {
-            scope->disable_response_coding();
-        }
-    }
+    [[nodiscard]] context_services make_request_services() const& noexcept;
+    context_services make_request_services() const&& = delete;
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_services_->worker_.get();
-    }
-
-    [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
-        if (request_services_.lazy_stop_token_fn_ != nullptr) {
-            return *request_services_.lazy_stop_token_fn_(request_services_.lazy_stop_target_, request_services_.stop_token_.get());
-        }
-        return request_services_.stop_token_.get();
     }
 
     [[nodiscard]] const ::ruvia::stop_token& worker_stop_token() const noexcept {
         return worker_stop_token_.get();
     }
 
-    // A transport that can observe the client leaving binds a request stop
-    // that also fires then, on a request-local copy; `token` must observe the previous one and
-    // outlive every context dispatched with these services.
-    void bind_stop_token(const ::ruvia::stop_token& token) noexcept {
-        request_services_.stop_token_ = token;
-        request_services_.lazy_stop_token_fn_ = nullptr;
-        request_services_.lazy_stop_target_ = nullptr;
-    }
-    void bind_stop_token(::ruvia::stop_token&&) = delete;
-
-    void bind_lazy_stop_token(void* target, context_request_services::lazy_stop_token_fn_type resolve) noexcept {
-        request_services_.lazy_stop_target_ = target;
-        request_services_.lazy_stop_token_fn_ = resolve;
-    }
-
-    void bind_early_data(bool value) noexcept {
-        request_services_.early_data_ = value;
-    }
-    [[nodiscard]] bool early_data() const noexcept {
-        return request_services_.early_data_;
-    }
-
-    void bind_body_state(request_body_state state) noexcept {
-        request_services_.body_state_ = state;
-    }
-    [[nodiscard]] request_body_state body_state() const noexcept {
-        return request_services_.body_state_;
-    }
-    void bind_stream_control(request_stream_control& control) noexcept {
-        request_services_.stream_control_ = &control;
-    }
-    [[nodiscard]] std::optional<http_priority> request_priority() const noexcept {
-        const auto* control = request_services_.stream_control_;
-        return control != nullptr ? control->priority_() : std::nullopt;
-    }
-    [[nodiscard]] bool request_reset() const noexcept {
-        const auto* control = request_services_.stream_control_;
-        return control != nullptr && control->reset_requested_;
-    }
-    void reset_request(request_reset_code error) const {
-        if (auto* control = request_services_.stream_control_) {
-            if (!control->reset_requested_) {
-                control->reset_requested_ = true;
-                control->reset_(error);
-            }
-        } else {
-            abort_connection();
-        }
-    }
-
-    [[nodiscard]] const route_table* routes() const noexcept {
-        return connection_services_.routes_;
-    }
-
-    // Every dispatch path hands the context the table it may re-enter, which
-    // also selects the not-found handler for the request path when the
-    // handler asks for one. The route table is server-owned and outlives every
-    // dispatched request.
-    void bind_routes(const route_table& routes_value) noexcept {
-        connection_services_.routes_ = &routes_value;
-    }
-    void bind_routes(route_table&&) = delete;
-    void bind_route_rate_limiter(detail::rate_limiter& limiter) noexcept {
-        connection_services_.route_rate_limiter_ = &limiter;
-    }
-
-    void clear_request_stream() noexcept {
-        connection_services_.request_stream_ = {};
-    }
-
-    [[nodiscard]] context_routing_overlay save_routing_overlay() const noexcept {
-        return {
-            .routes_ = connection_services_.routes_,
-            .route_rate_limiter_ = connection_services_.route_rate_limiter_,
-            .request_stream_ = connection_services_.request_stream_,
-            .router_clients_ = connection_services_.router_clients_,
-            .router_states_ = connection_services_.router_states_,
-            .route_body_limit_ = request_services_.route_body_limit_,
-        };
-    }
-
-    void restore_routing_overlay(const context_routing_overlay& overlay) noexcept {
-        connection_services_.routes_ = overlay.routes_;
-        connection_services_.route_rate_limiter_ = overlay.route_rate_limiter_;
-        connection_services_.request_stream_ = overlay.request_stream_;
-        connection_services_.router_clients_ = overlay.router_clients_;
-        connection_services_.router_states_ = overlay.router_states_;
-        request_services_.route_body_limit_ = overlay.route_body_limit_;
-    }
-
-    [[nodiscard]] constexpr body_reader* wire_request_body() const noexcept {
-        return request_services_.wire_body_reader_;
-    }
-
-    [[nodiscard]] constexpr bool has_wire_read_all() const noexcept {
-        return request_services_.wire_read_all_fn_ != nullptr;
-    }
-
-    [[nodiscard]] constexpr void* wire_read_all_target() const noexcept {
-        return request_services_.wire_read_all_target_;
-    }
-
-    [[nodiscard]] constexpr context_request_services::wire_read_all_fn_type wire_read_all_fn() const noexcept {
-        return request_services_.wire_read_all_fn_;
-    }
-
-    // Bind on a request-local copy; the worker and connection views stay shared.
-    void bind_request_body(body_reader& value, void* read_all_target = nullptr, context_request_services::wire_read_all_fn_type read_all_fn = nullptr) noexcept {
-        request_services_.wire_body_reader_ = &value;
-        request_services_.wire_read_all_target_ = read_all_target;
-        request_services_.wire_read_all_fn_ = read_all_fn;
-    }
-
-    [[nodiscard]] task<std::string_view> read_all_wire_request_body(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) const {
-        if (request_services_.wire_read_all_fn_ == nullptr) {
-            throw std::logic_error("wire request body does not support read_all");
-        }
-        return request_services_.wire_read_all_fn_(request_services_.wire_read_all_target_, body, reservation, max_bytes, std::move(operation));
-    }
-
-    [[nodiscard]] const http_request_trailers* request_trailers() const noexcept {
-        if (request_services_.trailers_published_ != nullptr && !*request_services_.trailers_published_) {
-            return nullptr;
-        }
-        return request_services_.trailers_;
-    }
-
-    // Bound by whichever layer owns the request body, alongside its source.
-    // When `published` is supplied, the terminal section stays hidden until
-    // the owner marks the body complete at EOF.
-    void bind_request_trailers(const http_request_trailers& trailers, const bool* published = nullptr) noexcept {
-        request_services_.trailers_ = &trailers;
-        request_services_.trailers_published_ = published;
-    }
-    void bind_request_trailers(http_request_trailers&&) = delete;
-
-    [[nodiscard]] http_interim_response_output* interim_output() const noexcept {
-        return request_services_.channels_.interim_output_;
-    }
-
-    [[nodiscard]] http_connection_advertisement_output* connection_advertisements() const noexcept {
-        return request_services_.channels_.connection_advertisements_;
-    }
-
-    [[nodiscard]] http_push_output* push_output() const noexcept {
-        return request_services_.channels_.push_output_;
-    }
-
-    void bind_request_channels(const context_request_channels& channels) noexcept {
-        request_services_.channels_ = channels;
-    }
-
-    void bind_interim_output(http_interim_response_output& output) noexcept {
-        request_services_.channels_.interim_output_ = &output;
-    }
-
-    [[nodiscard]] constexpr context_response_output& response_output() noexcept {
-        return request_services_.response_output_;
-    }
-
-    [[nodiscard]] constexpr const context_response_output& response_output() const noexcept {
-        return request_services_.response_output_;
-    }
-
-    void bind_response_stream(response_stream_writer& value) noexcept {
-        request_services_.response_output_ = context_response_output::response_stream(value);
-    }
-
-    [[nodiscard]] std::size_t dispatch_depth() const noexcept {
-        return request_services_.dispatch_depth_;
-    }
-
-    // Subrequests inherit the parent connection identity, one dispatch level deeper.
-    [[nodiscard]] context_services for_subrequest(const ::ruvia::stop_token& stop_token_value) const {
-        context_services services(*worker_services_, worker_stop_token_.get());
-        services.bind_stop_token(stop_token_value);
-        services.connection_services_.info_ = connection_services_.info_;
-        services.connection_services_.inbound_buffers_ = connection_services_.inbound_buffers_;
-        services.connection_services_.routes_ = connection_services_.routes_;
-        services.connection_services_.route_rate_limiter_ = connection_services_.route_rate_limiter_;
-        services.connection_services_.lifecycle_ = connection_services_.lifecycle_;
-        services.connection_services_.router_clients_ = connection_services_.router_clients_;
-        services.connection_services_.router_states_ = connection_services_.router_states_;
-        services.request_services_.dispatch_depth_ = request_services_.dispatch_depth_ + 1;
-        services.request_services_.io_metrics_ = request_services_.io_metrics_;
-        services.request_services_.early_data_ = request_services_.early_data_;
-        services.request_services_.pinned_arrival_ = request_services_.pinned_arrival_;
-        return services;
-    }
-    context_services for_subrequest(::ruvia::stop_token&&) const = delete;
-
-    // Server-owned static-file policy. When response compression is enabled,
-    // static_file() may negotiate an indexed precompressed variant. It never
-    // performs request-time file compression.
-    [[nodiscard]] constexpr bool precompressed_static_files() const noexcept {
-        return worker_services_->precompressed_static_files_;
-    }
-
-    [[nodiscard]] constexpr std::optional<timeout_duration> file_io_timeout() const noexcept {
-        return worker_services_->file_io_timeout_;
-    }
-
-    [[nodiscard]] const connection_failure_sink& connection_failure() const noexcept {
-        return *worker_services_->connection_failure_;
-    }
-
-    // The request's Accept-Encoding selection as admission folded it, or
-    // null for a context created outside admission. A failed negotiation is a
-    // selection whose acceptable() is false.
-    [[nodiscard]] const http_response_coding_selection* response_coding() const noexcept {
-        return request_services_.response_coding_ ? &*request_services_.response_coding_ : nullptr;
-    }
-
-    void bind_response_coding(const http_response_coding_selection& selection) noexcept {
-        request_services_.response_coding_ = selection;
-    }
-
-    [[nodiscard]] const std::optional<std::chrono::steady_clock::time_point>& pinned_arrival() const noexcept {
-        return request_services_.pinned_arrival_;
-    }
-
-    void pin_arrival(std::chrono::steady_clock::time_point arrival) noexcept {
-        request_services_.pinned_arrival_ = arrival;
-    }
-
-    [[nodiscard]] const worker_state_registry* worker_states() const noexcept {
-        return connection_services_.router_states_ != nullptr ? connection_services_.router_states_ : worker_services_->states_;
+    [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
+        return worker_stop_token_.get();
     }
 
     [[nodiscard]] constexpr const connection_info& get_connection_info() const noexcept {
-        return connection_services_.info_;
+        return info_;
     }
 
-    // The connection metadata one request sees. Identical to get_connection_info() unless
-    // the peer is a configured trusted proxy, in which case its forwarding
-    // headers name the client. Resolved per request rather than per connection:
-    // each keep-alive request may carry different forwarding headers. Admission
-    // resolves it once and binds the result with bind_connection_info, so every
-    // context created for the request reads get_connection_info().
-    [[nodiscard]] connection_info resolve_connection_info(const http_request& request) const noexcept;
-
-    void bind_connection_info(const connection_info& resolved) noexcept {
-        connection_services_.info_ = resolved;
+    [[nodiscard]] std::string_view remote_address() const noexcept {
+        return info_.remote_text_;
     }
 
-    // The RFC 9110 §7.4 facts of the transport connection, never of a
-    // forwarded hop: whether its peer is a trusted gateway, and the
-    // certificate it presented (null for cleartext and for subrequests).
+    [[nodiscard]] connection_lifecycle* connection_lifecycle_value() const noexcept {
+        return lifecycle_;
+    }
+
+    void note_connection_request() const noexcept {
+        if (lifecycle_ != nullptr) {
+            lifecycle_->note_request();
+        }
+    }
+
+    void set_connection_close_reason(connection_close_reason reason) const noexcept {
+        if (lifecycle_ != nullptr) {
+            lifecycle_->set_reason(reason);
+        }
+    }
+
+    [[nodiscard]] constexpr request_stream_callback_ref request_stream() const noexcept {
+        return request_stream_;
+    }
+
+    [[nodiscard]] constexpr std::string_view alternative_service() const noexcept {
+        return alternative_service_;
+    }
+
     [[nodiscard]] constexpr bool peer_trusted() const noexcept {
-        return connection_services_.peer_trusted_;
+        return peer_trusted_;
     }
 
     [[nodiscard]] constexpr tls_served_certificate* served_certificate() const noexcept {
-        return connection_services_.served_certificate_;
-    }
-    [[nodiscard]] connection_lifecycle* connection_lifecycle_value() const noexcept {
-        return connection_services_.lifecycle_;
-    }
-    void note_connection_request() const noexcept {
-        if (auto* lifecycle = connection_services_.lifecycle_) {
-            lifecycle->note_request();
-        }
-    }
-    void set_connection_close_reason(connection_close_reason reason) const noexcept {
-        if (auto* lifecycle = connection_services_.lifecycle_) {
-            lifecycle->set_reason(reason);
-        }
-    }
-    [[nodiscard]] std::shared_ptr<void> connection_state() const noexcept {
-        const auto* lifecycle = connection_services_.lifecycle_;
-        return lifecycle == nullptr ? std::shared_ptr<void>{} : lifecycle->state();
-    }
-    void abort_connection() const noexcept {
-        if (auto* lifecycle = connection_services_.lifecycle_) {
-            lifecycle->abort();
-        }
-    }
-    [[nodiscard]] bool connection_aborted() const noexcept {
-        const auto* lifecycle = connection_services_.lifecycle_;
-        return lifecycle != nullptr && lifecycle->aborted();
-    }
-    [[nodiscard]] std::string_view remote_address() const noexcept {
-        return connection_services_.info_.remote_text_;
+        return served_certificate_;
     }
 
-    [[nodiscard]] context_services with_connection_lifecycle(connection_lifecycle& lifecycle) const noexcept {
-        auto services = *this;
-        services.connection_services_.lifecycle_ = &lifecycle;
-        services.connection_services_.info_.assign_endpoints(lifecycle.endpoint_snapshot());
+    void bind_inbound_buffers(inbound_buffer_account& account) noexcept {
+        inbound_buffers_ = &account;
+    }
+    void bind_inbound_buffers(inbound_buffer_account&&) = delete;
+
+    void bind_routes(const route_table& routes_value) noexcept {
+        routes_ = &routes_value;
+    }
+    void bind_routes(route_table&&) = delete;
+
+    void bind_router_capabilities(const borrowed_clients* clients, const worker_state_registry* states) noexcept {
+        router_clients_ = clients;
+        router_states_ = states;
+    }
+
+    [[nodiscard]] connection_context_services with_inbound_buffers(inbound_buffer_account& account) const noexcept {
+        auto copy = *this;
+        copy.inbound_buffers_ = &account;
+        return copy;
+    }
+    connection_context_services with_inbound_buffers(inbound_buffer_account&&) const = delete;
+
+    [[nodiscard]] connection_context_services with_connection_lifecycle(connection_lifecycle& lifecycle) const noexcept {
+        auto copy = *this;
+        copy.lifecycle_ = &lifecycle;
+        copy.info_.assign_endpoints(lifecycle.endpoint_snapshot());
         if (lifecycle.forwarding_trust_restricted()) {
             const auto& hop = lifecycle.nearest_hop();
-            services.connection_services_.peer_trusted_ = services.connection_services_.peer_trusted_ && hop.has_value() && services.trusts_peer(*hop);
+            copy.peer_trusted_ = copy.peer_trusted_ && hop.has_value() && copy.trusts_peer(*hop);
         }
-        return services;
+        return copy;
     }
 
     // Views borrow connection-owned storage and remain valid for every context
     // created while that connection is dispatched. `connection_id` is the
     // worker's connection_info::connection_id() for the connection, zero without one.
-    [[nodiscard]] context_services with_plain_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port) const noexcept {
-        auto services = *this;
-        services.connection_services_.info_ = connection_info::plain(transport_endpoints(connection_id, remote_address, remote_port), remote_address);
-        services.connection_services_.peer_trusted_ = trusts_peer(services.connection_services_.info_.remote().address());
-        services.connection_services_.served_certificate_ = nullptr;
-        return services;
+    [[nodiscard]] connection_context_services with_plain_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port) const noexcept {
+        auto copy = *this;
+        copy.info_ = connection_info::plain(transport_endpoints(connection_id, remote_address, remote_port), remote_address);
+        copy.peer_trusted_ = trusts_peer(copy.info_.remote().address());
+        copy.served_certificate_ = nullptr;
+        return copy;
     }
 
     template <typename traits_type, typename allocator_type>
-    context_services with_plain_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t) const = delete;
+    connection_context_services with_plain_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t) const = delete;
 
     // The transport's views borrow the connection's SSL, which outlives it.
-    [[nodiscard]] context_services with_tls_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port, const tls_connection_transport& transport, tls_served_certificate& served_certificate) const noexcept {
-        auto services = *this;
-        services.connection_services_.info_ = connection_info::tls(transport_endpoints(connection_id, remote_address, remote_port), remote_address, transport);
-        services.connection_services_.peer_trusted_ = trusts_peer(services.connection_services_.info_.remote().address());
-        services.connection_services_.served_certificate_ = &served_certificate;
-        return services;
+    [[nodiscard]] connection_context_services with_tls_transport(std::uint64_t connection_id, std::string_view remote_address, std::uint16_t remote_port, const tls_connection_transport& transport, tls_served_certificate& served_certificate) const noexcept {
+        auto copy = *this;
+        copy.info_ = connection_info::tls(transport_endpoints(connection_id, remote_address, remote_port), remote_address, transport);
+        copy.peer_trusted_ = trusts_peer(copy.info_.remote().address());
+        copy.served_certificate_ = &served_certificate;
+        return copy;
     }
 
     template <typename traits_type, typename allocator_type>
-    context_services with_tls_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t, const tls_connection_transport&, tls_served_certificate&) const = delete;
+    connection_context_services with_tls_transport(std::uint64_t, std::basic_string<char, traits_type, allocator_type>&&, std::uint16_t, const tls_connection_transport&, tls_served_certificate&) const = delete;
 
-    [[nodiscard]] constexpr std::string_view alternative_service() const noexcept {
-        return connection_services_.alternative_service_;
-    }
-
-    // Empty unless the connection's listener is a listener_dispatch::request_stream one.
-    [[nodiscard]] constexpr request_stream_callback_ref request_stream() const noexcept {
-        return connection_services_.request_stream_;
-    }
-
-    [[nodiscard]] context_services with_request_stream(request_stream_callback_ref callback) const noexcept {
-        auto services = *this;
-        services.connection_services_.request_stream_ = callback;
-        return services;
+    [[nodiscard]] connection_context_services with_request_stream(request_stream_callback_ref callback) const noexcept {
+        auto copy = *this;
+        copy.request_stream_ = callback;
+        return copy;
     }
 
     // `value` borrows listener-owned storage that outlives the connection.
-    [[nodiscard]] context_services with_alternative_service(std::string_view value) const noexcept {
-        auto services = *this;
-        services.connection_services_.alternative_service_ = value;
-        return services;
+    [[nodiscard]] connection_context_services with_alternative_service(std::string_view value) const noexcept {
+        auto copy = *this;
+        copy.alternative_service_ = value;
+        return copy;
     }
 
     template <typename traits_type, typename allocator_type>
-    context_services with_alternative_service(std::basic_string<char, traits_type, allocator_type>&&) const = delete;
+    connection_context_services with_alternative_service(std::basic_string<char, traits_type, allocator_type>&&) const = delete;
 
 private:
+    friend class context_services;
+
     [[nodiscard]] bool trusts_peer(const ip_address& remote_address) const noexcept {
         return worker_services_->trusted_proxies_ != nullptr && worker_services_->trusted_proxies_->is_trusted_proxy(remote_address);
     }
@@ -914,9 +574,420 @@ private:
 
     const context_worker_services* worker_services_;
     std::reference_wrapper<const ::ruvia::stop_token> worker_stop_token_;
-    context_connection_services connection_services_{.info_ = connection_info::plain({}, {})};
-    context_request_services request_services_;
+    connection_info info_{connection_info::plain({}, {})};
+    inbound_buffer_account* inbound_buffers_{nullptr};
+    const route_table* routes_{nullptr};
+    bool peer_trusted_{false};
+    tls_served_certificate* served_certificate_{nullptr};
+    std::string_view alternative_service_{};
+    request_stream_callback_ref request_stream_{};
+    connection_lifecycle* lifecycle_{nullptr};
+    const borrowed_clients* router_clients_{nullptr};
+    const worker_state_registry* router_states_{nullptr};
 };
+
+// Lightweight per-request services view: borrows the immutable per-connection
+// block via a single pointer and carries only small per-request/per-dispatch
+// overrides so copying into request coroutine frames stays compact.
+class context_services final {
+public:
+    using lazy_stop_token_fn_type = const ::ruvia::stop_token* (*)(void*, const ::ruvia::stop_token&) noexcept;
+    using wire_read_all_fn_type = context_request_body_binding::wire_read_all_fn_type;
+
+    context_services() = delete;
+
+    explicit context_services(const connection_context_services& connection) noexcept :
+        connection_(&connection),
+        routes_(connection.routes_),
+        router_clients_(connection.router_clients_),
+        router_states_(connection.router_states_),
+        stop_token_(connection.worker_stop_token_) {}
+    context_services(connection_context_services&&) = delete;
+
+    [[nodiscard]] constexpr worker_client_registry_view client_registries() const noexcept {
+        return connection_->worker_services_->clients_.with_overlay(router_clients_);
+    }
+
+    [[nodiscard]] constexpr worker_client_registry_view base_client_registries() const noexcept {
+        return connection_->worker_services_->clients_;
+    }
+
+    [[nodiscard]] constexpr const borrowed_clients* router_clients() const noexcept {
+        return router_clients_;
+    }
+
+    [[nodiscard]] const worker_state_registry* base_worker_states() const noexcept {
+        return connection_->worker_services_->states_;
+    }
+
+    [[nodiscard]] constexpr const worker_state_registry* router_states() const noexcept {
+        return router_states_;
+    }
+
+    // Either argument may be null to keep the worker's own capability.
+    void bind_router_capabilities(const borrowed_clients* clients, const worker_state_registry* states) noexcept {
+        router_clients_ = clients;
+        router_states_ = states;
+    }
+
+    [[nodiscard]] detail::rate_limiter* rate_limiter() const noexcept {
+        return route_rate_limiter_ != nullptr ? route_rate_limiter_ : connection_->worker_services_->rate_limiter_;
+    }
+
+    [[nodiscard]] const ruvia::env* env() const noexcept {
+        return connection_->worker_services_->env_;
+    }
+
+    [[nodiscard]] inbound_buffer_account* inbound_buffers() const noexcept {
+        return connection_->inbound_buffers_;
+    }
+
+    [[nodiscard]] constexpr std::size_t max_decoded_body_bytes() const noexcept {
+        return connection_->worker_services_->max_decoded_body_bytes_;
+    }
+
+    [[nodiscard]] constexpr http_request_target_policy request_target_policy() const noexcept {
+        return connection_->worker_services_->request_target_policy_;
+    }
+
+    // Ceiling for this request's decoded Content-Encoding representation. A
+    // route's body_limit bounds what the route reads, not only the wire
+    // bytes: a small compressed body must not inflate past it up to the
+    // worker-wide bound.
+    [[nodiscard]] constexpr std::size_t max_decoded_request_body_bytes() const noexcept {
+        const auto max_worker = connection_->worker_services_->max_decoded_body_bytes_;
+        return route_body_limit_ != 0 && route_body_limit_ < max_worker ? route_body_limit_ : max_worker;
+    }
+
+    void bind_route_body_limit(std::size_t limit) noexcept {
+        route_body_limit_ = limit;
+    }
+
+    [[nodiscard]] constexpr std::size_t route_body_limit() const noexcept {
+        return route_body_limit_;
+    }
+
+    void bind_request_tail(context_request_tail_state& tail) noexcept {
+        tail_ = &tail;
+    }
+    void bind_request_tail(context_request_tail_state&&) = delete;
+
+    void bind_request_transport(const context_request_transport& transport) noexcept {
+        transport_ = &transport;
+    }
+    void bind_request_transport(context_request_transport&&) = delete;
+
+    void bind_request_body_binding(const context_request_body_binding& binding) noexcept {
+        body_binding_ = &binding;
+    }
+    void bind_request_body_binding(context_request_body_binding&&) = delete;
+
+    [[nodiscard]] request_io_metrics* io_metrics() const noexcept {
+        return tail_ != nullptr ? tail_->io_metrics_ : nullptr;
+    }
+
+    [[nodiscard]] dispatched_router_scope* router_scope() const noexcept {
+        return tail_ != nullptr ? tail_->router_scope_ : nullptr;
+    }
+
+    void disable_response_coding() const noexcept {
+        if (auto* const scope = router_scope()) {
+            scope->disable_response_coding();
+        }
+    }
+
+    [[nodiscard]] const worker_ref& worker() const noexcept {
+        return connection_->worker_services_->worker_.get();
+    }
+
+    [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
+        if (lazy_stop_token_fn_ != nullptr) {
+            return *lazy_stop_token_fn_(lazy_stop_target_, stop_token_.get());
+        }
+        return stop_token_.get();
+    }
+
+    [[nodiscard]] const ::ruvia::stop_token& worker_stop_token() const noexcept {
+        return connection_->worker_stop_token_.get();
+    }
+
+    // A transport that can observe the client leaving binds a request stop
+    // that also fires then, on a request-local copy; `token` must observe the previous one and
+    // outlive every context dispatched with these services.
+    void bind_stop_token(const ::ruvia::stop_token& token) noexcept {
+        stop_token_ = token;
+        lazy_stop_token_fn_ = nullptr;
+        lazy_stop_target_ = nullptr;
+    }
+    void bind_stop_token(::ruvia::stop_token&&) = delete;
+
+    void bind_lazy_stop_token(void* target, lazy_stop_token_fn_type resolve) noexcept {
+        lazy_stop_target_ = target;
+        lazy_stop_token_fn_ = resolve;
+    }
+
+    void bind_early_data(bool value) noexcept {
+        early_data_ = value;
+    }
+    [[nodiscard]] bool early_data() const noexcept {
+        return early_data_;
+    }
+
+    [[nodiscard]] request_body_state body_state() const noexcept {
+        return transport_ != nullptr ? transport_->body_state_ : request_body_state{};
+    }
+
+    [[nodiscard]] std::optional<http_priority> request_priority() const noexcept {
+        const auto* control = transport_ != nullptr ? transport_->stream_control_ : nullptr;
+        return control != nullptr ? control->priority_() : std::nullopt;
+    }
+    [[nodiscard]] bool request_reset() const noexcept {
+        const auto* control = transport_ != nullptr ? transport_->stream_control_ : nullptr;
+        return control != nullptr && control->reset_requested_;
+    }
+    void reset_request(request_reset_code error) const {
+        if (auto* control = transport_ != nullptr ? transport_->stream_control_ : nullptr) {
+            if (!control->reset_requested_) {
+                control->reset_requested_ = true;
+                control->reset_(error);
+            }
+        } else {
+            abort_connection();
+        }
+    }
+
+    [[nodiscard]] const route_table* routes() const noexcept {
+        return routes_;
+    }
+
+    // Every dispatch path hands the context the table it may re-enter, which
+    // also selects the not-found handler for the request path when the
+    // handler asks for one. The route table is server-owned and outlives every
+    // dispatched request.
+    void bind_routes(const route_table& routes_value) noexcept {
+        routes_ = &routes_value;
+    }
+    void bind_routes(route_table&&) = delete;
+    void bind_route_rate_limiter(detail::rate_limiter& limiter) noexcept {
+        route_rate_limiter_ = &limiter;
+    }
+
+    void clear_request_stream() noexcept {
+        request_stream_cleared_ = true;
+    }
+
+    [[nodiscard]] context_routing_overlay save_routing_overlay() const noexcept {
+        return {
+            .routes_ = routes_,
+            .route_rate_limiter_ = route_rate_limiter_,
+            .router_clients_ = router_clients_,
+            .router_states_ = router_states_,
+            .route_body_limit_ = route_body_limit_,
+            .request_stream_cleared_ = request_stream_cleared_,
+        };
+    }
+
+    void restore_routing_overlay(const context_routing_overlay& overlay) noexcept {
+        routes_ = overlay.routes_;
+        route_rate_limiter_ = overlay.route_rate_limiter_;
+        router_clients_ = overlay.router_clients_;
+        router_states_ = overlay.router_states_;
+        route_body_limit_ = overlay.route_body_limit_;
+        request_stream_cleared_ = overlay.request_stream_cleared_;
+    }
+
+    [[nodiscard]] constexpr body_reader* wire_request_body() const noexcept {
+        return body_binding_ != nullptr ? body_binding_->wire_body_reader_ : nullptr;
+    }
+
+    [[nodiscard]] constexpr bool has_wire_read_all() const noexcept {
+        return body_binding_ != nullptr && body_binding_->wire_read_all_fn_ != nullptr;
+    }
+
+    [[nodiscard]] constexpr void* wire_read_all_target() const noexcept {
+        return body_binding_ != nullptr ? body_binding_->wire_read_all_target_ : nullptr;
+    }
+
+    [[nodiscard]] constexpr wire_read_all_fn_type wire_read_all_fn() const noexcept {
+        return body_binding_ != nullptr ? body_binding_->wire_read_all_fn_ : nullptr;
+    }
+
+    [[nodiscard]] task<std::string_view> read_all_wire_request_body(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) const {
+        if (body_binding_ == nullptr || body_binding_->wire_read_all_fn_ == nullptr) {
+            throw std::logic_error("wire request body does not support read_all");
+        }
+        return body_binding_->wire_read_all_fn_(body_binding_->wire_read_all_target_, body, reservation, max_bytes, std::move(operation));
+    }
+
+    [[nodiscard]] const http_request_trailers* request_trailers() const noexcept {
+        if (body_binding_ == nullptr) {
+            return nullptr;
+        }
+        if (body_binding_->trailers_published_ != nullptr && !*body_binding_->trailers_published_) {
+            return nullptr;
+        }
+        return body_binding_->trailers_;
+    }
+
+    [[nodiscard]] http_interim_response_output* interim_output() const noexcept {
+        return transport_ != nullptr ? transport_->channels_.interim_output_ : nullptr;
+    }
+
+    [[nodiscard]] http_connection_advertisement_output* connection_advertisements() const noexcept {
+        return transport_ != nullptr ? transport_->channels_.connection_advertisements_ : nullptr;
+    }
+
+    [[nodiscard]] http_push_output* push_output() const noexcept {
+        return transport_ != nullptr ? transport_->channels_.push_output_ : nullptr;
+    }
+
+    [[nodiscard]] constexpr context_response_output& response_output() noexcept {
+        return response_output_;
+    }
+
+    [[nodiscard]] constexpr const context_response_output& response_output() const noexcept {
+        return response_output_;
+    }
+
+    void bind_response_stream(response_stream_writer& value) noexcept {
+        response_output_ = context_response_output::response_stream(value);
+    }
+
+    [[nodiscard]] std::size_t dispatch_depth() const noexcept {
+        return dispatch_depth_;
+    }
+
+    // Subrequests inherit the parent connection identity, one dispatch level deeper.
+    // The parent context and its tail outlive the subrequest coroutine.
+    [[nodiscard]] context_services for_subrequest(const ::ruvia::stop_token& stop_token_value) const noexcept {
+        context_services services(*connection_);
+        services.bind_stop_token(stop_token_value);
+        services.routes_ = routes_;
+        services.route_rate_limiter_ = route_rate_limiter_;
+        services.router_clients_ = router_clients_;
+        services.router_states_ = router_states_;
+        services.tail_ = tail_;
+        services.dispatch_depth_ = static_cast<std::uint8_t>(dispatch_depth_ + 1U);
+        services.early_data_ = early_data_;
+        services.request_stream_cleared_ = true;
+        return services;
+    }
+    context_services for_subrequest(::ruvia::stop_token&&) const = delete;
+
+    // Server-owned static-file policy. When response compression is enabled,
+    // static_file() may negotiate an indexed precompressed variant. It never
+    // performs request-time file compression.
+    [[nodiscard]] constexpr bool precompressed_static_files() const noexcept {
+        return connection_->worker_services_->precompressed_static_files_;
+    }
+
+    [[nodiscard]] constexpr std::optional<timeout_duration> file_io_timeout() const noexcept {
+        return connection_->worker_services_->file_io_timeout_;
+    }
+
+    [[nodiscard]] const connection_failure_sink& connection_failure() const noexcept {
+        return *connection_->worker_services_->connection_failure_;
+    }
+
+    // The request's Accept-Encoding selection as admission folded it, or
+    // null for a context created outside admission. A failed negotiation is a
+    // selection whose acceptable() is false.
+    [[nodiscard]] const http_response_coding_selection* response_coding() const noexcept {
+        return (tail_ != nullptr && tail_->response_coding_) ? &*tail_->response_coding_ : nullptr;
+    }
+
+    [[nodiscard]] const std::optional<std::chrono::steady_clock::time_point>& pinned_arrival() const noexcept {
+        static constexpr std::optional<std::chrono::steady_clock::time_point> none{};
+        return tail_ != nullptr ? tail_->pinned_arrival_ : none;
+    }
+
+    [[nodiscard]] const worker_state_registry* worker_states() const noexcept {
+        return router_states_ != nullptr ? router_states_ : connection_->worker_services_->states_;
+    }
+
+    [[nodiscard]] constexpr const connection_info* resolved_connection_info() const noexcept {
+        return tail_ != nullptr ? tail_->connection_info_ : nullptr;
+    }
+
+    [[nodiscard]] constexpr const connection_info& get_connection_info() const noexcept {
+        return (tail_ != nullptr && tail_->connection_info_ != nullptr) ? *tail_->connection_info_ : connection_->info_;
+    }
+
+    // The connection metadata one request sees. Identical to get_connection_info() unless
+    // the peer is a configured trusted proxy, in which case its forwarding
+    // headers name the client. Resolved per request rather than per connection:
+    // each keep-alive request may carry different forwarding headers. Admission
+    // resolves it once and stores it on http_response_tail, so every context
+    // created for the request reads get_connection_info().
+    [[nodiscard]] connection_info resolve_connection_info(const http_request& request) const noexcept;
+
+    // The RFC 9110 §7.4 facts of the transport connection, never of a
+    // forwarded hop: whether its peer is a trusted gateway, and the
+    // certificate it presented (null for cleartext and for subrequests).
+    [[nodiscard]] constexpr bool peer_trusted() const noexcept {
+        return dispatch_depth_ == 0 && connection_->peer_trusted_;
+    }
+
+    [[nodiscard]] constexpr tls_served_certificate* served_certificate() const noexcept {
+        return dispatch_depth_ == 0 ? connection_->served_certificate_ : nullptr;
+    }
+    [[nodiscard]] connection_lifecycle* connection_lifecycle_value() const noexcept {
+        return connection_->lifecycle_;
+    }
+    void note_connection_request() const noexcept {
+        connection_->note_connection_request();
+    }
+    void set_connection_close_reason(connection_close_reason reason) const noexcept {
+        connection_->set_connection_close_reason(reason);
+    }
+    [[nodiscard]] std::shared_ptr<void> connection_state() const noexcept {
+        const auto* lifecycle = connection_->lifecycle_;
+        return lifecycle == nullptr ? std::shared_ptr<void>{} : lifecycle->state();
+    }
+    void abort_connection() const noexcept {
+        if (auto* lifecycle = connection_->lifecycle_) {
+            lifecycle->abort();
+        }
+    }
+    [[nodiscard]] bool connection_aborted() const noexcept {
+        const auto* lifecycle = connection_->lifecycle_;
+        return lifecycle != nullptr && lifecycle->aborted();
+    }
+    [[nodiscard]] std::string_view remote_address() const noexcept {
+        return get_connection_info().remote_text_;
+    }
+
+    [[nodiscard]] constexpr std::string_view alternative_service() const noexcept {
+        return dispatch_depth_ == 0 ? connection_->alternative_service_ : std::string_view{};
+    }
+
+    // Empty unless the connection's listener is a listener_dispatch::request_stream one.
+    [[nodiscard]] constexpr request_stream_callback_ref request_stream() const noexcept {
+        return request_stream_cleared_ ? request_stream_callback_ref{} : connection_->request_stream_;
+    }
+
+private:
+    const connection_context_services* connection_;
+    const context_request_transport* transport_{nullptr};
+    const context_request_body_binding* body_binding_{nullptr};
+    context_request_tail_state* tail_{nullptr};
+    const route_table* routes_{nullptr};
+    detail::rate_limiter* route_rate_limiter_{nullptr};
+    const borrowed_clients* router_clients_{nullptr};
+    const worker_state_registry* router_states_{nullptr};
+    std::size_t route_body_limit_{0};
+    std::reference_wrapper<const ::ruvia::stop_token> stop_token_;
+    lazy_stop_token_fn_type lazy_stop_token_fn_{nullptr};
+    void* lazy_stop_target_{nullptr};
+    context_response_output response_output_{};
+    std::uint8_t dispatch_depth_{0};
+    bool early_data_{false};
+    bool request_stream_cleared_{false};
+};
+
+inline context_services connection_context_services::make_request_services() const& noexcept {
+    return context_services(*this);
+}
 
 // Adds the listener's Alt-Svc advertisement (RFC 7838 §3) to a final
 // response. An application that set its own Alt-Svc field keeps it: the

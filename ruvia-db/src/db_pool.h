@@ -345,6 +345,7 @@ public:
     db_pool& operator=(const db_pool&) = delete;
 
     [[nodiscard]] task<void> connect(operation_options options = {});
+    void disconnect_all() noexcept;
     void close_now() noexcept;
     [[nodiscard]] task<void> join() &;
 

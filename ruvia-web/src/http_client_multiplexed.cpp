@@ -34,7 +34,7 @@ void settle_multiplexed_client_informational(http_client_response_state& respons
         if (auto* ex = response.exchange_control()) {
             ex->informational_phase_ = http_client_informational_delivery_phase::failed;
         }
-        response.informational_failed_ = true;
+        response.flags_.informational_failed_ = true;
         response.failure_ = std::move(failure);
     }
     response.head_signal_.notify();
@@ -141,7 +141,7 @@ void publish_multiplexed_client_final_head(http_client_response_state& response,
     const auto semantic_status = received_status.status();
     retain_http_client_binary_response_head(response, std::move(event).take_head());
     if (context.websocket_ != nullptr) {
-        accept_extended_connect_websocket_response(*context.websocket_, semantic_status, response.headers_, stream_ended, context.websocket_error_message_);
+        accept_extended_connect_websocket_response(*context.websocket_, semantic_status, response.head_.headers_, stream_ended, context.websocket_error_message_);
     }
     publish_http_client_final_head(
         response,
@@ -177,11 +177,11 @@ void finish_multiplexed_client_body(http_client_response_state& response, client
     response.set_trailers(std::move(end).take_trailers());
     check_response_decode_deadline(response, deadlines.active_deadline());
     deadlines.on_receive_complete();
-    response.complete_ = true;
+    response.flags_.complete_ = true;
 }
 
 void complete_client_websocket_tunnel(http_client_response_state& response) noexcept {
-    response.complete_ = true;
+    response.flags_.complete_ = true;
     auto& output = response.tunnel()->output_;
     output.ended_ = true;
     output.notify_chunk();

@@ -289,17 +289,26 @@ public:
     [[nodiscard]] tl::expected<std::string_view, http1_request_content_write_error> plan_finish(std::span<char> buffer RUVIA_LIFETIMEBOUND, argument_list<http_header_view> trailers = {}) noexcept;
     void commit_finish();
     [[nodiscard]] bool finished() const noexcept {
-        return finished_;
+        return phase_ == phase::finished;
     }
     [[nodiscard]] std::uint64_t committed_payload_bytes() const noexcept {
         return committed_;
     }
 
 private:
+    enum class phase : std::uint8_t {
+        awaiting_continue,
+        ready,
+        writing_chunk,
+        finishing,
+        finished,
+        stopped,
+    };
+
     std::optional<std::uint64_t> length_;
     std::uint64_t committed_{0};
     std::size_t pending_{0};
-    bool gated_{false}, stopped_{false}, writing_{false}, finishing_{false}, finished_{false};
+    phase phase_{phase::stopped};
 };
 
 }  // namespace ruvia

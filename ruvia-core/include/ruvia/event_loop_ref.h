@@ -2,21 +2,26 @@
 
 #include <chrono>
 #include <concepts>
+#include <condition_variable>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_wait.h"
 
 namespace ruvia {
 
@@ -52,15 +57,19 @@ private:
 // retired loop falls back to the unhandled-failure diagnostic.
 void report_root_task_failure(const std::weak_ptr<event_loop_state>& loop, std::exception_ptr failure) noexcept;
 
+class root_task_waiter;
+
 class root_task_completion final {
 public:
-    root_task_completion(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value);
+    root_task_completion(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept;
     ~root_task_completion();
 
     root_task_completion(const root_task_completion&) = delete;
     root_task_completion& operator=(const root_task_completion&) = delete;
 
-    [[nodiscard]] const worker_ref& worker() const noexcept;
+    [[nodiscard]] const worker_ref& worker() const noexcept {
+        return worker_;
+    }
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] bool valid_and_ready() const noexcept;
@@ -76,12 +85,56 @@ public:
 
     void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept;
     [[nodiscard]] std::exception_ptr take_failure();
-
-    [[nodiscard]] static task<void> await_completion(std::shared_ptr<root_task_completion> self, worker_ref caller, operation_options options);
+    void worker_stopping() noexcept;
 
 private:
-    struct impl;
-    std::unique_ptr<impl> impl_;
+    friend class root_task_waiter;
+
+    void require_foreign_thread() const;
+    void report(std::exception_ptr failure) const noexcept;
+
+    // First member: unlinks from the caller worker's shutdown registry after
+    // every other member (including derived result storage) is gone.
+    worker_shutdown_registration caller_shutdown_registration_;
+    worker_ref worker_;
+    std::weak_ptr<event_loop_state> loop_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable completed_;
+    std::exception_ptr failure_;
+    root_task_waiter* async_waiter_{nullptr};
+    bool complete_{false};
+    bool owner_alive_{true};
+    bool report_failure_{true};
+    bool caller_stopping_{false};
+};
+
+class root_task_waiter final {
+public:
+    root_task_waiter(std::shared_ptr<root_task_completion> completion_value, worker_ref caller_value, operation_options options) noexcept;
+    ~root_task_waiter();
+
+    root_task_waiter(const root_task_waiter&) = delete;
+    root_task_waiter& operator=(const root_task_waiter&) = delete;
+    root_task_waiter(root_task_waiter&&) = delete;
+    root_task_waiter& operator=(root_task_waiter&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready();
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
+    void await_resume();
+
+private:
+    friend class root_task_completion;
+
+    [[nodiscard]] bool complete_result(wait_result<void>&& result_value) noexcept;
+    void wake() noexcept;
+    void on_end(wait_status status) noexcept;
+
+    std::shared_ptr<root_task_completion> completion_;
+    worker_ref caller_;
+    // Declared last so stop callback unregistration completes before
+    // completion_, caller_, and timer teardown.
+    bounded_wait_node<wait_result<void>> wait_;
 };
 
 struct root_task_void_result final {};
@@ -325,7 +378,7 @@ private:
         }
         if (!owner.ready()) {
             std::shared_ptr<detail::root_task_completion> completion_owner(owner.state_, &owner.state_->completion());
-            co_await detail::root_task_completion::await_completion(std::move(completion_owner), caller, std::move(options));
+            co_await detail::root_task_waiter(std::move(completion_owner), caller, std::move(options));
         }
         if constexpr (std::is_void_v<t_type>) {
             std::move(owner).take_value();
@@ -515,9 +568,10 @@ public:
             throw std::invalid_argument("event loop cleanup must be callable");
         }
         const event_loop_ref snapshot = *this;
-        return snapshot.defer_cleanup_task([&fn] {
+        auto prepare = [&fn] {
             return move_only_function<void()>(std::forward<fn_type>(fn));
-        });
+        };
+        return snapshot.defer_cleanup_task(prepare);
     }
 
     // Submits one lazy task on this loop. Accepted: the loop owns the started
@@ -549,8 +603,7 @@ public:
                 raw_state->start(std::move(state_value));
             };
         };
-        // post_factory calls this synchronously; borrow it to fit inline.
-        const auto status = bound_worker.post_factory(std::ref(launch_root));
+        const auto status = bound_worker.post_factory(launch_root);
         if (status != post_status::accepted) {
             detail::task_start_access::check_worker(task_value);
             return detail::delivery_access::reject<result_type>(status, std::move(task_value));
@@ -574,7 +627,7 @@ public:
 private:
     explicit event_loop_ref(std::shared_ptr<detail::event_loop_state> state_value) noexcept;
     [[nodiscard]] event_loop_stop_registration register_stop_callback(move_only_function<task<void>()> callback) const;
-    [[nodiscard]] bool defer_cleanup_task(move_only_function<move_only_function<void()>()> prepare) const;
+    [[nodiscard]] bool defer_cleanup_task(function_ref<move_only_function<void()>()> prepare) const;
 
     std::shared_ptr<detail::event_loop_state> state_;
     friend struct detail::event_loop_access;

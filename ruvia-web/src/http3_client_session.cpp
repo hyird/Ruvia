@@ -325,6 +325,10 @@ void http3_client_connection::session::begin_idle() noexcept {
     if (!open_ || !has_no_streams() || migrating_ || draining_) {
         return;
     }
+    if (owner_connection_ != nullptr && owner_connection_->fresh_) {
+        close();
+        return;
+    }
     arm_http_client_idle(
         pool_,
         idle_timer_,
@@ -348,7 +352,7 @@ void http3_client_connection::session::check(stream& item) {
     if (item.error_) {
         throw http_client_error(*item.error_, http_client_error_message(*item.error_));
     }
-    if (item.response_.abandoned_) {
+    if (item.response_.flags_.abandoned_) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }
     if (item.deadlines_.active_deadline().expired()) {
@@ -564,8 +568,8 @@ void http3_client_connection::session::consume_stream_event(stream& item, http_s
         item.retry_425_ = true;
         return;
     }
-    if (!response.connection_info_.reused_) {
-        response.connection_info_.tls_duration_ = tls_duration_;
+    if (!response.head_.connection_info_.reused_) {
+        response.head_.connection_info_.tls_duration_ = tls_duration_;
     }
     publish_multiplexed_client_final_head(
         response,
@@ -593,7 +597,7 @@ void http3_client_connection::session::consume_stream_event(stream& item, http_s
     if (item.retry_425_) {
         return;
     }
-    const auto& body_plan = response.response_body_plan_;
+    const auto& body_plan = response.head_.response_body_plan_;
     const bool suppressed = body_plan && (body_plan->body_suppressed() || body_plan->content_semantics() != http_response_content_semantics::with_content);
     if (suppressed && !response.accepted_tunnel()) {
         read_progress(item);
@@ -674,7 +678,7 @@ void http3_client_connection::session::consume_stream_event(stream& item, const 
 void http3_client_connection::session::consume_stream_event(stream& item, const http_stream_request_unprocessed_event&) {
     item.rejected_ = true;
     auto& response = item.response_;
-    if (response.head_ready_ || (!draining_ && response.has_output())) {
+    if (response.flags_.head_ready_ || (!draining_ && response.has_output())) {
         fail_closed_stream(item, http3_error_code::request_rejected);
         return;
     }

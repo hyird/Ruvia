@@ -15,6 +15,7 @@
 #include <nghttp3/nghttp3.h>
 
 #include "http3_control_extension.h"
+#include "http3_options.h"
 #include "http3_output_queue.h"
 #include "http3_raw_header_inspector.h"
 #include "http_binary_message.h"
@@ -38,58 +39,86 @@
 
 namespace ruvia::detail {
 
-inline constexpr std::uint64_t max_http3_stream_id = (std::uint64_t{1} << 62) - 1;
-
-[[nodiscard]] constexpr std::optional<std::int64_t> try_http3_stream_id(http_stream_id stream_id) noexcept {
-    if (stream_id > max_http3_stream_id) {
-        return std::nullopt;
-    }
-    return static_cast<std::int64_t>(stream_id);
-}
-
-struct http3_engine_options final {
-    explicit http3_engine_options(const auto& options) noexcept :
-        max_field_section_size_(options.max_field_section_size_),
-        max_concurrent_streams_(options.max_concurrent_streams_),
-        qpack_max_dtable_capacity_(options.qpack_max_dtable_capacity_),
-        qpack_blocked_streams_(options.qpack_blocked_streams_),
-        max_stream_output_bytes_(options.max_stream_output_bytes_),
-        enable_h3_datagram_(options.enable_h3_datagram_),
-        frame_observer_(options.frame_observer_),
-        field_observer_(options.field_observer_),
-        observer_context_(options.observer_context_),
-        request_target_policy_(options.request_target_policy_) {
-        if constexpr (requires { options.enable_connect_protocol_; }) {
-            enable_connect_protocol_ = options.enable_connect_protocol_;
-            origins_ = options.origins_.view();
-        }
-        // Only standalone codecs take ownership and credit policy from the caller.
-        if constexpr (requires { options.own_data_events_; }) {
-            own_data_events_ = options.own_data_events_;
-            received_data_credit_sink_ = options.received_data_credit_sink_;
-            received_data_credit_context_ = options.received_data_credit_context_;
-            memory_ = options.memory_;
-            max_native_memory_bytes_ = options.max_native_memory_bytes_;
-        }
+// Restores a flag or optional state slot on scope exit, even when a callback
+// throws or nghttp3 reports an error.
+template <typename value_type>
+class scoped_value_guard final {
+public:
+    scoped_value_guard(value_type& slot, value_type temporary_value) noexcept :
+        slot_(slot),
+        previous_(std::exchange(slot, std::move(temporary_value))) {}
+    scoped_value_guard(const scoped_value_guard&) = delete;
+    scoped_value_guard& operator=(const scoped_value_guard&) = delete;
+    ~scoped_value_guard() {
+        slot_ = std::move(previous_);
     }
 
-    std::uint64_t max_field_section_size_;
-    std::size_t max_concurrent_streams_;
-    std::uint64_t qpack_max_dtable_capacity_;
-    std::uint64_t qpack_blocked_streams_;
-    std::size_t max_stream_output_bytes_;
-    bool enable_h3_datagram_;
-    http3_frame_observer frame_observer_;
-    http3_field_observer field_observer_;
-    void* observer_context_;
-    http_request_target_policy request_target_policy_;
-    bool enable_connect_protocol_{false};
-    std::span<const std::string_view> origins_{};
-    bool own_data_events_{false};
-    http3_received_data_credit_sink received_data_credit_sink_{nullptr};
-    void* received_data_credit_context_{nullptr};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{0};
+private:
+    value_type& slot_;
+    value_type previous_;
+};
+
+// Monotonic HTTP/3 graceful-drain state machine (RFC 9114 §5.2).
+// Local drain progresses open -> notice_sent (server shutdown notice) ->
+// final_submitted (final GOAWAY queued). Peer GOAWAY is orthogonal and
+// immediately makes draining()/drain_final() true without marking local_draining().
+class http3_drain_state final {
+public:
+    struct open_phase final {};
+    struct notice_sent_phase final {};
+    struct final_submitted_phase final {
+        bool locally_initiated_{false};
+    };
+
+    [[nodiscard]] bool local_draining() const noexcept {
+        if (std::holds_alternative<notice_sent_phase>(local_)) {
+            return true;
+        }
+        if (const auto* final_phase = std::get_if<final_submitted_phase>(&local_)) {
+            return final_phase->locally_initiated_;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool local_drain_final() const noexcept {
+        const auto* final_phase = std::get_if<final_submitted_phase>(&local_);
+        return final_phase != nullptr && final_phase->locally_initiated_;
+    }
+
+    [[nodiscard]] bool final_goaway_submitted() const noexcept {
+        return std::holds_alternative<final_submitted_phase>(local_);
+    }
+
+    [[nodiscard]] bool peer_draining() const noexcept {
+        return peer_draining_;
+    }
+
+    [[nodiscard]] bool draining() const noexcept {
+        return local_draining() || peer_draining_;
+    }
+
+    [[nodiscard]] bool drain_final() const noexcept {
+        return local_drain_final() || peer_draining_;
+    }
+
+    void mark_notice_sent() noexcept {
+        if (std::holds_alternative<open_phase>(local_)) {
+            local_ = notice_sent_phase{};
+        }
+    }
+
+    void mark_final_submitted(bool locally_initiated) noexcept {
+        const bool initiated = locally_initiated || local_draining();
+        local_ = final_submitted_phase{.locally_initiated_ = initiated};
+    }
+
+    void mark_peer_draining() noexcept {
+        peer_draining_ = true;
+    }
+
+private:
+    std::variant<open_phase, notice_sent_phase, final_submitted_phase> local_{open_phase{}};
+    bool peer_draining_{false};
 };
 
 }  // namespace ruvia::detail
@@ -427,6 +456,10 @@ public:
         return streams_.find(stream_id);
     }
 
+    [[nodiscard]] bool control_streams_bound() const noexcept {
+        return control_stream_id_.has_value();
+    }
+
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
         if (connection_error_ || !enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
             return false;
@@ -549,13 +582,9 @@ public:
     std::size_t active_header_blocks_{0};
     std::optional<http3_error_code> connection_error_;
     detail::c_callback_failure_slot callback_error_;
-    bool control_streams_bound_{false};
+    detail::http3_drain_state drain_;
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};
-    bool local_draining_{false};
-    bool local_drain_final_{false};
-    bool final_goaway_submitted_{false};
-    bool peer_draining_{false};
 };
 
 }  // namespace ruvia

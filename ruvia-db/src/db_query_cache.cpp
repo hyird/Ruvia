@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "db_query_cache_internal.h"
-#include "db_sql_lexer.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/server_observation.h"
@@ -44,9 +44,7 @@ std::vector<std::string> generation_keys(std::string_view prefix, std::span<cons
     for (const auto& tag : tags) {
         if (!tag.empty()) {
             auto& key = keys.emplace_back(db_cache_generation_key(prefix, tag));
-            for (auto i = key.size() - tag.size(); i < key.size(); ++i) {
-                key[i] = sql_ascii_lower(key[i]);
-            }
+            http_ascii_lowercase_in_place(key.data() + (key.size() - tag.size()), tag.size());
         }
     }
     dedup_sorted_tags(keys);
@@ -347,7 +345,7 @@ task<db_rows> db_query_cache_state::query(
         return tag.empty();
     });
     for (auto& tag : entry_tags) {
-        std::ranges::transform(tag, tag.begin(), sql_ascii_lower);
+        http_ascii_lowercase_in_place(tag.data(), tag.size());
     }
     entry_tags.emplace_back(db_cache_global_generation_tag);
     if (auto id_tag = try_extract_id_generation_tag(prefix_, key); id_tag.has_value()) {

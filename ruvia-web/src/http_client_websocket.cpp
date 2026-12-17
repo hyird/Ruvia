@@ -101,27 +101,21 @@ public:
                 response_.body_signal_.notify();
             });
         }
-        while (response_.offset_ == response_.buffered_.size() && response_.pending_.empty() && !response_.receive_complete() && !response_.failure_ && !response_.pool_closed_ && !response_.abandoned_) {
+        while (!response_.has_available_body_bytes() && !response_.receive_complete() && !response_.failure_ && !response_.flags_.pool_closed_ && !response_.flags_.abandoned_) {
             check();
             co_await response_.body_signal_.wait();
         }
         check();
         try {
-            response_.promote_pending_body();
-            if (response_.offset_ == response_.buffered_.size()) {
-                response_.rethrow_response_failure();
-                if (response_.pool_closed_) {
-                    throw response_.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
-                }
-                response_.discard_response_body();
-                co_return false;
+            if (response_.drain_available(bytes)) {
+                co_return true;
             }
-            const auto unread = response_.buffered_.view().substr(response_.offset_);
-            bytes.append(unread);
-            response_.offset_ = response_.buffered_.size();
-            response_.consumed_body_bytes_ = saturating_add(response_.consumed_body_bytes_, static_cast<std::uint64_t>(unread.size()));
-            response_.release_consumed_body_prefix();
-            co_return true;
+            response_.rethrow_response_failure();
+            if (response_.flags_.pool_closed_) {
+                throw response_.make_response_error(make_error_code(http_client_errc::closing), "HTTP response body read failed");
+            }
+            response_.discard_response_body();
+            co_return false;
         } catch (const http_client_error& error) {
             throw inbound_transport_error(transport_error(error), "WebSocket tunnel read");
         }
@@ -132,11 +126,11 @@ public:
                 auto& tunnel = *response_.tunnel();
                 auto& output = tunnel.output_;
                 const auto require_open = [&] {
-                    if (response_.pool_ == nullptr || output.stopped_ || output.end_requested_ || output.ended_ || !tunnel.accepted_ || response_.abandoned_ || response_.failure_ || response_.pool_closed_) {
+                    if (response_.pool_ == nullptr || output.stopped_ || output.end_requested_ || output.ended_ || !tunnel.accepted_ || response_.flags_.abandoned_ || response_.failure_ || response_.flags_.pool_closed_) {
                         if (response_.failure_) {
                             std::rethrow_exception(response_.failure_);
                         }
-                        if (response_.pool_closed_) {
+                        if (response_.flags_.pool_closed_) {
                             throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
                         }
                         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
@@ -216,7 +210,7 @@ public:
             self->retire_signal_.notify();
         });
         auto& response = self->connection_.transport().response();
-        while (!self->retiring_ && !response.pool_closed_ && !pool_stop.stop_requested()) {
+        while (!self->retiring_ && !response.flags_.pool_closed_ && !pool_stop.stop_requested()) {
             co_await self->retire_signal_.wait();
         }
         stop_registration.reset();

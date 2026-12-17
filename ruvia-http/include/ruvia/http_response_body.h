@@ -177,11 +177,31 @@ private:
 
 class http_response;
 
-// A borrowed view of one response-body segment. Any bytes and file path remain
-// valid only while the owning http_response is alive and unmodified.
-struct http_response_body_segment_view final {
-    std::string_view bytes_{};
-    std::optional<http_response_file_view> file_{};
+// A borrowed view of one response-body segment (either bytes or a file slice).
+// Any bytes and file path remain valid only while the owning http_response is
+// alive and unmodified.
+class http_response_body_segment_view final {
+public:
+    constexpr http_response_body_segment_view() noexcept = default;
+    constexpr explicit http_response_body_segment_view(std::string_view bytes) noexcept :
+        value_(bytes) {}
+    constexpr explicit http_response_body_segment_view(http_response_file_view file) noexcept :
+        value_(file) {}
+
+    [[nodiscard]] constexpr bool is_file() const noexcept {
+        return std::holds_alternative<http_response_file_view>(value_);
+    }
+    [[nodiscard]] constexpr std::string_view bytes() const noexcept {
+        const auto* value = std::get_if<std::string_view>(&value_);
+        return value != nullptr ? *value : std::string_view{};
+    }
+    [[nodiscard]] constexpr const http_response_file_view* file() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_response_file_view>(&value_);
+    }
+    const http_response_file_view* file() const&& = delete;
+
+private:
+    std::variant<std::string_view, http_response_file_view> value_{std::string_view{}};
 };
 
 enum class http_response_content_semantics : std::uint8_t {
@@ -394,9 +414,9 @@ public:
     [[nodiscard]] http_response_body_segment_view segment(std::size_t index) const& RUVIA_LIFETIMEBOUND {
         const auto& item = plan_.segments()[index];
         if (item.kind_ == http_multipart_byte_range_plan::segment_kind::metadata) {
-            return {.bytes_ = plan_.metadata().substr(item.metadata_offset_, item.metadata_length_)};
+            return http_response_body_segment_view(plan_.metadata().substr(item.metadata_offset_, item.metadata_length_));
         }
-        return {.file_ = http_response_file_view(native_path_.c_str(), {.size_ = http_content_length(size_), .offset_ = http_content_length(item.file_offset_), .length_ = http_content_length(item.file_length_)}, identity_, &opened_)};
+        return http_response_body_segment_view(http_response_file_view(native_path_.c_str(), {.size_ = http_content_length(size_), .offset_ = http_content_length(item.file_offset_), .length_ = http_content_length(item.file_length_)}, identity_, &opened_));
     }
     http_response_body_segment_view segment(std::size_t) const&& = delete;
     [[nodiscard]] std::uint64_t content_length() const noexcept {

@@ -14,6 +14,7 @@
 namespace ruvia {
 
 namespace detail {
+class connection_context_services;
 class context_services;
 }  // namespace detail
 
@@ -73,6 +74,7 @@ public:
     const tls_connection_transport* tls() const&& = delete;
 
 private:
+    friend class detail::connection_context_services;
     friend class detail::context_services;
 
     using transport_type = std::variant<plain_connection_transport, tls_connection_transport>;

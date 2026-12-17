@@ -624,30 +624,35 @@ namespace {
 }  // namespace
 
 using error_type = http1_request_content_write_error;
-http1_request_content_writer::http1_request_content_writer(const prepared_http1_client_request& prepared) noexcept :
-    gated_(prepared.continue_gated()) {
+http1_request_content_writer::http1_request_content_writer(const prepared_http1_client_request& prepared) noexcept {
     const auto* streaming = prepared.content().streaming_content();
-    stopped_ = streaming == nullptr;
-    if (streaming != nullptr && streaming->expected_length()) {
+    if (streaming == nullptr) {
+        phase_ = phase::stopped;
+        return;
+    }
+    phase_ = prepared.continue_gated() ? phase::awaiting_continue : phase::ready;
+    if (streaming->expected_length()) {
         length_ = streaming->expected_length()->value();
     }
 }
 void http1_request_content_writer::release_content() noexcept {
-    gated_ = false;
+    if (phase_ == phase::awaiting_continue) {
+        phase_ = phase::ready;
+    }
 }
 void http1_request_content_writer::abort() noexcept {
-    stopped_ = true;
-    writing_ = false;
-    finishing_ = false;
+    if (phase_ != phase::finished) {
+        phase_ = phase::stopped;
+    }
 }
 tl::expected<http1_request_content_writer::chunk, error_type> http1_request_content_writer::plan_chunk(std::span<const char> payload_value) noexcept {
-    if (stopped_ || finished_) {
+    if (phase_ == phase::stopped || phase_ == phase::finished) {
         return tl::unexpected(error_type::stopped);
     }
-    if (gated_) {
+    if (phase_ == phase::awaiting_continue) {
         return tl::unexpected(error_type::awaiting_continue);
     }
-    if (writing_ || finishing_) {
+    if (phase_ != phase::ready) {
         return tl::unexpected(error_type::write_pending);
     }
     if (payload_value.size() > (std::numeric_limits<std::uint64_t>::max)() - committed_) {
@@ -665,26 +670,26 @@ tl::expected<http1_request_content_writer::chunk, error_type> http1_request_cont
         result.prefix_size_ = prefix.size();
         result.suffix_ = http1_chunk_data_terminator;
     }
-    writing_ = true;
+    phase_ = phase::writing_chunk;
     pending_ = payload_value.size();
     return result;
 }
 void http1_request_content_writer::commit_chunk() {
-    if (stopped_ || finished_ || !writing_) {
+    if (phase_ != phase::writing_chunk) {
         throw std::logic_error("HTTP/1 request content chunk commit requires a pending chunk write");
     }
     committed_ += pending_;
     pending_ = 0;
-    writing_ = false;
+    phase_ = phase::ready;
 }
 tl::expected<std::string_view, error_type> http1_request_content_writer::plan_finish(std::span<char> buffer, argument_list<http_header_view> trailers) noexcept {
-    if (stopped_ || finished_) {
+    if (phase_ == phase::stopped || phase_ == phase::finished) {
         return tl::unexpected(error_type::stopped);
     }
-    if (gated_) {
+    if (phase_ == phase::awaiting_continue) {
         return tl::unexpected(error_type::awaiting_continue);
     }
-    if (writing_ || finishing_) {
+    if (phase_ != phase::ready) {
         return tl::unexpected(error_type::write_pending);
     }
     if (length_ && committed_ != *length_) {
@@ -713,14 +718,13 @@ tl::expected<std::string_view, error_type> http1_request_content_writer::plan_fi
         // Trailer inputs may borrow the last-chunk prefix's output bytes.
         std::ranges::copy(http1_last_chunk_prefix, output.begin());
     }
-    finishing_ = true;
+    phase_ = phase::finishing;
     return required ? std::string_view(buffer.data(), required) : std::string_view{};
 }
 void http1_request_content_writer::commit_finish() {
-    if (stopped_ || finished_ || !finishing_) {
+    if (phase_ != phase::finishing) {
         throw std::logic_error("HTTP/1 request content finish commit requires a pending finish write");
     }
-    finishing_ = false;
-    finished_ = true;
+    phase_ = phase::finished;
 }
 }  // namespace ruvia

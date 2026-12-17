@@ -2,6 +2,7 @@ option(RUVIA_CORE_USE_SYSTEM_ALLOCATOR "Default Core executables and shared libr
 
 set(ruvia_core_sources
     src/asio_bridge.cpp
+    src/blocking_offload.cpp
     src/blocking_pool.cpp
     src/capability_scope.cpp
     src/channel.cpp
@@ -17,9 +18,13 @@ set(ruvia_core_sources
     src/task_group.cpp
     src/worker_cancellation.cpp
     src/worker_dispatcher.cpp
+    src/worker_dispatcher_lifecycle.cpp
     src/worker_group.cpp
+    src/worker_lanes.cpp
     src/worker_pool.cpp
+    src/worker_ref.cpp
     src/worker_runtime.cpp
+    src/worker_shutdown_registry.cpp
     src/worker_signal.cpp
     src/worker_stop_chain.cpp
     src/worker_timer.cpp
@@ -29,6 +34,7 @@ add_library(ruvia-core STATIC ${ruvia_core_sources})
 ruvia_configure_library(ruvia-core core)
 
 set_source_files_properties(
+    src/blocking_offload.cpp
     src/blocking_pool.cpp
     src/capability_scope.cpp
     src/channel.cpp
@@ -39,6 +45,7 @@ set_source_files_properties(
     src/stop_token.cpp
     src/task_group.cpp
     src/worker_cancellation.cpp
+    src/worker_lanes.cpp
     src/worker_signal.cpp
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON
 )
