@@ -1187,14 +1187,17 @@ task<bool> http_client_connection::execute_http2(const http_client_request_stora
         const bool may_retry = attempt_value == 0 && !total_timeout.expired() && !stop_token_value.stop_requested();
         if (http11_required) {
             if (alpn_ == client_alpn::negotiate && pool_.prefers_http11() && !state_value.has_output() && may_retry) {
+                state_value.reset_for_retry();
                 continue;
             }
             throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream requires HTTP/1.1 for this request");
         }
         if (submitted_stream_id == 0 && failure == nullptr && error == make_error_code(http_client_errc::io_error) && may_retry) {
+            state_value.reset_for_retry();
             continue;
         }
         if (submitted_stream_id != 0 && reused_session && may_retry && can_retry_reused_connection_request(failure != nullptr ? http_client_failure_code(failure) : error, request, state_value)) {
+            state_value.reset_for_retry();
             continue;
         }
         if (retry && (!state_value.has_output() || submitted_stream_id == 0) && attempt_value == 0 && !total_timeout.expired()) {

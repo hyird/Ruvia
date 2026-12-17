@@ -163,7 +163,7 @@ class http_response_coding_policy_disabled final {};
 // negotiation" and "do not transform this error again" are never conflated.
 class http_response_coding_policy final {
 public:
-    [[nodiscard]] static http_response_coding_policy disabled() noexcept {
+    [[nodiscard]] static constexpr http_response_coding_policy disabled() noexcept {
         return http_response_coding_policy(http_response_coding_policy_disabled{});
     }
 
@@ -173,20 +173,20 @@ public:
     // response into a false 406. The selection's identity coding is then only
     // a placeholder that never becomes a silent identity fallback for a
     // response that actually has a body.
-    [[nodiscard]] static http_response_coding_policy selected(http_response_coding_selection selection) noexcept {
+    [[nodiscard]] static constexpr http_response_coding_policy selected(http_response_coding_selection selection) noexcept {
         return http_response_coding_policy(selection);
     }
 
-    [[nodiscard]] const http_response_coding_selection* selection() const& noexcept {
+    [[nodiscard]] constexpr const http_response_coding_selection* selection() const& noexcept {
         return std::get_if<http_response_coding_selection>(&value_);
     }
     const http_response_coding_selection* selection() const&& = delete;
 
 private:
-    explicit http_response_coding_policy(http_response_coding_policy_disabled disabled) noexcept :
+    explicit constexpr http_response_coding_policy(http_response_coding_policy_disabled disabled) noexcept :
         value_(disabled) {}
 
-    explicit http_response_coding_policy(http_response_coding_selection selection) noexcept :
+    explicit constexpr http_response_coding_policy(http_response_coding_selection selection) noexcept :
         value_(selection) {}
 
     using value_type = std::variant<http_response_coding_selection, http_response_coding_policy_disabled>;

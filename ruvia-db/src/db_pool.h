@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <concepts>
@@ -153,6 +154,7 @@ struct db_postgresql_batch final {
     std::vector<range> committed_;
     std::size_t pending_begin_{0};
     std::size_t pending_commit_end_{0};
+    std::size_t sent_end_{0};
     boundary first_boundary_{boundary::none};
     db_statement_commit pending_commit_{db_statement_commit::none};
 };
@@ -170,6 +172,19 @@ struct db_pipeline_batch final {
     std::optional<db_postgresql_batch> postgresql_{};
     [[nodiscard]] std::span<db_pipeline_command> affected() const noexcept {
         return commands_.first(possibly_applied_);
+    }
+    [[nodiscard]] std::size_t ddl_affected_count() const noexcept {
+        std::size_t count = possibly_applied_;
+        if (postgresql_) {
+            count = (std::max)(count, postgresql_->sent_end_);
+            if (postgresql_->pending_commit_ != db_statement_commit::none) {
+                count = (std::max)(count, postgresql_->pending_commit_end_);
+            }
+        }
+        return (std::min)(count, commands_.size());
+    }
+    [[nodiscard]] std::span<db_pipeline_command> ddl_affected() const noexcept {
+        return commands_.first(ddl_affected_count());
     }
     void collect_write_tags(db_write_set& writes, db_driver driver) const;
 };

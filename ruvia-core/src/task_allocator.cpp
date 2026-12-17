@@ -30,7 +30,7 @@ void* allocate_task_storage(std::size_t bytes, std::size_t alignment) {
         return block;
     }
 #else
-    if (effective_alignment <= alignof(std::max_align_t)) {
+    if (effective_alignment <= alignof(std::max_align_t) && bytes >= effective_alignment) {
         if (void* block = std::malloc(bytes)) {
             return block;
         }

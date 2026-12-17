@@ -752,7 +752,6 @@ private:
     // A local connection error: GOAWAY(error) through nghttp2, then terminal state.
     void fail_connection(http2_error_code error);
     void discard_inbound_header_block() noexcept;
-    void record_callback_failure() noexcept;
 
     int on_begin_frame(const nghttp2_frame_hd& header);
     void charge_non_progress_frame();
@@ -860,7 +859,7 @@ private:
     std::vector<std::uint32_t> owner_resets_;
     std::string extension_payload_;
     std::optional<header_block_type> header_block_;
-    std::exception_ptr callback_failure_;
+    c_callback_failure_slot callback_failure_;
 
     http2_local_connection_state local_connection_state_;
     http2_local_settings local_settings_{};

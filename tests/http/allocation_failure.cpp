@@ -2223,6 +2223,40 @@ TEST(Ruvia, http3_quic_connection_enforces_shared_native_memory_budget) {
     options.max_native_memory_bytes_ = 64;
     EXPECT_THROW((void)ruvia::http3_quic_connection::client(options), std::bad_alloc);
 }
+
+TEST(Ruvia, http3_null_observers_avoid_control_and_idle_inspector_allocations) {
+    if (has_msvc_debug_container_proxies()) {
+        GTEST_SKIP() << "MSVC debug iterator proxies allocate in noexcept container constructors";
+    }
+    auto server = ruvia::http3_connection::server({});
+    ASSERT_EQ(server.bind_control_streams(3, 7, 11), ruvia::http3_transport_status::accepted);
+    // Open peer control stream (0x00 + empty SETTINGS), empty QPACK encoder (0x02),
+    // and empty QPACK decoder (0x03). Shadow QPACK decoder stays unallocated.
+    constexpr std::string_view control_open{"\x00\x04\x00", 3};
+    constexpr std::string_view encoder_open{"\x02", 1};
+    constexpr std::string_view decoder_open{"\x03", 1};
+    ASSERT_EQ(server.read_stream(2, ruvia::as_bytes(control_open), ruvia::http_stream_end::keep_open, 1).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(server.read_stream(6, ruvia::as_bytes(encoder_open), ruvia::http_stream_end::keep_open, 2).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(server.read_stream(10, ruvia::as_bytes(decoder_open), ruvia::http_stream_end::keep_open, 3).status_, ruvia::http3_transport_status::accepted);
+    const auto native_before_headers = server.live_native_memory_bytes();
+
+    // Subsequent control frames (reserved/unknown GREASE frame 0x21, length 0)
+    // require zero heap allocations when frame_observer_ == nullptr.
+    constexpr std::string_view grease_frame{"\x21\x00", 2};
+    {
+        const allocation_scope zero_allocs(0);
+        ASSERT_EQ(server.read_stream(2, ruvia::as_bytes(grease_frame), ruvia::http_stream_end::keep_open, 4).status_, ruvia::http3_transport_status::accepted);
+    }
+    EXPECT_EQ(server.live_native_memory_bytes(), native_before_headers);
+
+    // First HEADERS frame lazily instantiates the shadow QPACK decoder.
+    // Frame type 0x01 (HEADERS), length 8:
+    // RIC=0, DeltaBase=0, :method=GET (0xd1), :scheme=https (0xd7),
+    // :path=/ (0xc1), :authority="a" (0x50, 0x01, 'a').
+    constexpr std::string_view valid_headers{"\x01\x08\x00\x00\xd1\xd7\xc1\x50\x01\x61", 10};
+    ASSERT_EQ(server.read_stream(0, ruvia::as_bytes(valid_headers), ruvia::http_stream_end::end_stream, 5).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_GT(server.live_native_memory_bytes(), native_before_headers);
+}
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP2)

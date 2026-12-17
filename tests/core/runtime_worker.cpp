@@ -3723,3 +3723,49 @@ TEST(Ruvia, worker_runtime_join_waits_for_foreign_failure_hook) {
     EXPECT_TRUE(join_returned.load(std::memory_order_acquire));
     EXPECT_TRUE(hook_saw_live_host.load(std::memory_order_acquire));
 }
+
+TEST(Ruvia, worker_runtime_async_join_concurrent_callers_resume_on_bound_workers) {
+    constexpr std::size_t caller_count = 4;
+    ruvia::worker_pool pool({.loop_count_ = caller_count});
+    pool.start();
+
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        const bool started = (iteration % 2) == 1;
+        SCOPED_TRACE(iteration);
+        ruvia::worker_runtime target;
+        target.configure({.startup_ = [&target] {
+            target.mark_ready();
+        }});
+        if (started) {
+            ASSERT_TRUE(target.start());
+            ASSERT_TRUE(target.wait_until_ready());
+        }
+
+        std::barrier<> race_start(static_cast<std::ptrdiff_t>(caller_count));
+        std::array<bool, caller_count> resumed_on_caller{};
+        std::array<ruvia::worker_runtime_state, caller_count> states_after{};
+        std::vector<ruvia::root_task<void>> roots;
+        roots.reserve(caller_count);
+
+        const auto join_coro = [](ruvia::worker_runtime& rt, ruvia::worker_ref caller_worker, std::barrier<>& barrier, bool& resumed_out, ruvia::worker_runtime_state& state_out) -> ruvia::task<void> {
+            barrier.arrive_and_wait();
+            co_await rt.async_join(caller_worker);
+            resumed_out = ruvia::worker_ref::current().valid() && ruvia::worker_ref::current().id() == caller_worker.id();
+            state_out = rt.state();
+        };
+
+        for (std::size_t i = 0; i < caller_count; ++i) {
+            const auto caller = pool.loop(i);
+            roots.push_back(caller.submit(join_coro(target, caller.worker(), race_start, resumed_on_caller[i], states_after[i])).take_value());
+        }
+        for (auto& root : roots) {
+            std::move(root).take_value();
+        }
+        for (std::size_t i = 0; i < caller_count; ++i) {
+            EXPECT_TRUE(resumed_on_caller[i]);
+            EXPECT_EQ(states_after[i], ruvia::worker_runtime_state::stopped);
+        }
+    }
+
+    pool.join();
+}

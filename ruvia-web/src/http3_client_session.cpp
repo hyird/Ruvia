@@ -93,6 +93,8 @@ http3_client_connection::session::stream::stream(session& owner, http_client_res
     input_mark_(owner.input_packets_) {}
 
 void http3_client_connection::session::stream::reset_for_retry() noexcept {
+    timer_.cancel();
+    input_mark_ = owner_.input_packets_;
     done_ = false;
     early_ = false;
     retry_ = false;
@@ -104,6 +106,7 @@ void http3_client_connection::session::stream::reset_for_retry() noexcept {
     request_end_flushed_ = false;
     stop_sending_error_.reset();
     error_.reset();
+    failure_ = nullptr;
 }
 
 http3_client_connection::session::session(http_client_pool& pool, http3_client_connection* owner_connection, http3_client_tls& shared_tls, const http3_client_route& route, std::size_t index) :
@@ -180,7 +183,9 @@ void http3_client_connection::session::bind_stream_id(stream& item, http_stream_
 void http3_client_connection::session::release_stream_id(stream& item) noexcept {
     unlink_fin_flush(item);
     if (item.id_) {
-        (void)active_streams_.erase(*item.id_);
+        if (auto* const active = active_streams_.find(*item.id_); active == &item) {
+            (void)active_streams_.erase(*item.id_);
+        }
         item.id_.reset();
     }
     link_unassigned(item);
@@ -192,7 +197,9 @@ void http3_client_connection::session::unregister_stream(stream& item) noexcept 
     unlink_unassigned(item);
     unlink_fin_flush(item);
     if (item.id_) {
-        (void)active_streams_.erase(*item.id_);
+        if (auto* const active = active_streams_.find(*item.id_); active == &item) {
+            (void)active_streams_.erase(*item.id_);
+        }
         item.id_.reset();
         if (!unassigned_.empty()) {
             wake_unassigned();

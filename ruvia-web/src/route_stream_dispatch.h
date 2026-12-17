@@ -276,7 +276,9 @@ template <typename sink>
 
 // Selects the refusal response the server sends after the callback returns
 // and disables negotiated response coding so the rejection stays unencoded.
-[[nodiscard]] websocket_rejection reject_request_stream_websocket(context& context_value, websocket_handshake_error failure, http_response_tail& tail);
+// When dispatched through a router, invokes the router's configured error
+// handler before attaching protocol handshake headers.
+[[nodiscard]] task<websocket_rejection> reject_request_stream_websocket(context& context_value, websocket_handshake_error failure, http_response_tail& tail);
 
 struct websocket_accept_access final {
     [[nodiscard]] static websocket_accept_result accepted(websocket& session) noexcept {

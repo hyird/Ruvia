@@ -181,7 +181,7 @@ http_submit_status http2_engine::submit_interim_response_head(std::uint32_t stre
             case http_response_head_error::closed:
                 return http_submit_status::closed;
             case http_response_head_error::peer_stream_limit_reached:
-                return http_submit_status::peer_capability_unavailable;
+                return http_submit_status::peer_stream_limit_reached;
             default:
                 return http_submit_status::invalid_state;
         }

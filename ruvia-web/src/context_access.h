@@ -360,6 +360,7 @@ private:
     inbound_buffer_reservation raw_encoded_reservation_;
     std::optional<http_content_coding_field_result> content_coding_;
     std::optional<std::string_view> borrowed_body_;
+    std::size_t wire_bytes_consumed_{0};
     std::size_t total_decoded_bytes_{0};
     stream_phase phase_{stream_phase::fresh};
     bool operation_active_{false};

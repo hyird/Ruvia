@@ -233,11 +233,15 @@ private:
     [[nodiscard]] db_predicate compare_array(detail::db_binary_op op, std::span<const t_type> values) const {
         static_assert(detail::is_std_vector<raw_value_type>::value, "array predicates require an array column");
         using item_type = typename detail::is_std_vector<raw_value_type>::value_type;
-        constexpr auto type = column_type::options.data_type_ == db_data_type::inferred || column_type::options.data_type_ == db_data_type::array
-            ? detail::db_entity_type_traits<item_type>::data_type
-            : column_type::options.data_type_;
+        constexpr bool has_enum_name = !column_type::options.enum_name_.view().empty();
+        constexpr auto type = has_enum_name
+            ? db_data_type::inferred
+            : (column_type::options.data_type_ == db_data_type::inferred || column_type::options.data_type_ == db_data_type::array
+                      ? detail::db_entity_type_traits<item_type>::data_type
+                      : column_type::options.data_type_);
         const db_type_definition array_type{
             .data_type_ = type,
+            .custom_name_ = column_type::options.enum_name_.view(),
             .length_ = column_type::options.length_,
             .precision_ = column_type::options.precision_,
             .scale_ = column_type::options.scale_,

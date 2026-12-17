@@ -1361,4 +1361,49 @@ TEST(Ruvia, http_client_recovers_max_open_one_after_orphan_reader_completion) {
     run_operation(worker, io, operation);
 }
 
+TEST(Ruvia, http1_reused_connection_retry_resets_request_sent_on_reconnect_failure) {
+    using namespace http_client_pool_test;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    scripted_origin origin(io, worker.worker_);
+    const auto script = [&]() -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        origin.watch(socket.lowest_layer());
+        asio::streambuf first_request;
+        co_await asio::async_read_until(socket, first_request, "\r\n\r\n", asio::use_awaitable);
+        constexpr std::string_view first_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        co_await asio::async_write(socket, asio::buffer(first_response), asio::use_awaitable);
+        // Wait until the reused connection sends the second request, then close
+        // both the listener and the socket so the retry fails during connect.
+        asio::streambuf second_request;
+        co_await asio::async_read_until(socket, second_request, "\r\n\r\n", asio::use_awaitable);
+        std::error_code ec;
+        origin.acceptor().close(ec);
+        socket.set_option(asio::socket_base::linger(true, 0), ec);
+        socket.close(ec);
+    };
+    origin.start(script());
+    const std::string config_url = "http://127.0.0.1:" + std::to_string(origin.port());
+    ruvia::http_client_config config{.base_url_ = config_url};
+    config.connection_limits_.max_open_ = 1;
+    config.request_timeout_ = std::chrono::seconds(3);
+    ruvia::http_client client(worker.attachment_.loop(), config);
+    ruvia::task_group requests(worker.worker_);
+    auto operation = [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            auto first = unwrap_client(co_await client.executor().get("/first").send());
+            EXPECT_EQ(first.status(), ruvia::http_status::ok);
+            EXPECT_EQ(response_text(unwrap_client(co_await first.bytes())), "ok");
+
+            auto second = co_await client.executor().get("/second").send();
+            EXPECT_FALSE(second.has_value());
+            if (!second) {
+                EXPECT_EQ(second.error().code(), ruvia::make_error_code(ruvia::http_client_errc::connect_failed));
+                EXPECT_FALSE(second.error().request_written());
+            }
+        });
+    };
+    run_operation(worker, io, operation);
+}
+
 }  // namespace connection_pool_test

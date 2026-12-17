@@ -98,12 +98,9 @@ struct http2_session_callbacks final {
     template <typename function_type>
     static int guard(void* user_data, function_type&& function) noexcept {
         auto& connection = *static_cast<http2_engine*>(user_data);
-        try {
+        return connection.callback_failure_.guard(NGHTTP2_ERR_CALLBACK_FAILURE, [&] {
             return std::forward<function_type>(function)(connection);
-        } catch (...) {
-            connection.record_callback_failure();
-            return NGHTTP2_ERR_CALLBACK_FAILURE;
-        }
+        });
     }
 
     static int on_begin_frame(nghttp2_session*, const nghttp2_frame_hd* header, void* user_data) noexcept {
@@ -327,19 +324,11 @@ void http2_engine::create_session() {
 
     nghttp2_session* raw_session = nullptr;
     const int result = role_ == http_connection_role::client ? nghttp2_session_client_new3(&raw_session, callbacks.get(), this, option.get(), &memory_table_) : nghttp2_session_server_new3(&raw_session, callbacks.get(), this, option.get(), &memory_table_);
-    if (result == NGHTTP2_ERR_NOMEM) {
-        memory_.rethrow_allocation_failure();
-    }
+    memory_.throw_if_nomem(result, NGHTTP2_ERR_NOMEM);
     if (result != 0) {
         throw std::runtime_error("nghttp2 failed to create an HTTP/2 session");
     }
     session_.reset(raw_session);
-}
-
-void http2_engine::record_callback_failure() noexcept {
-    if (!callback_failure_) {
-        callback_failure_ = std::current_exception();
-    }
 }
 
 void http2_engine::discard_inbound_header_block() noexcept {
@@ -362,7 +351,7 @@ void http2_engine::fail_connection(http2_error_code error) {
 }
 
 void http2_engine::fail_on_nghttp2_error(int error) {
-    auto failure = std::exchange(callback_failure_, nullptr);
+    auto failure = callback_failure_.take();
     auto code = http2_error_code::internal_error;
     switch (error) {
         case NGHTTP2_ERR_FLOODED:
@@ -380,9 +369,7 @@ void http2_engine::fail_on_nghttp2_error(int error) {
     if (failure) {
         std::rethrow_exception(failure);
     }
-    if (error == NGHTTP2_ERR_NOMEM) {
-        memory_.rethrow_allocation_failure();
-    }
+    memory_.throw_if_nomem(error, NGHTTP2_ERR_NOMEM);
 }
 
 void http2_engine::check_nghttp2(int result) {
@@ -402,18 +389,14 @@ void http2_engine::flush_session() {
             const std::uint8_t* data = nullptr;
             const auto produced = nghttp2_session_mem_send2(session_.get(), &data);
             if (produced <= 0) {
-                if (auto failure = std::exchange(callback_failure_, nullptr)) {
-                    std::rethrow_exception(failure);
-                }
+                callback_failure_.rethrow_if_failed();
                 // HPACK allocation failure can queue GOAWAY without a negative
                 // mem_send2 result. Never report that submission as successful.
                 memory_.rethrow_if_failed();
                 if (produced == 0) {
                     break;
                 }
-                if (produced == NGHTTP2_ERR_NOMEM) {
-                    memory_.rethrow_allocation_failure();
-                }
+                memory_.throw_if_nomem(produced, NGHTTP2_ERR_NOMEM);
                 throw std::runtime_error(nghttp2_strerror(static_cast<int>(produced)));
             }
             // DATA bypasses this path through append_data_frame; every chunk

@@ -578,7 +578,7 @@ template <typename writer_type, typename reset_type>
     for (;;) {
         if (!retried_file_failure && body_failure.has_value() && !body_failure_handled) {
             body_failure_handled = true;
-            response = co_await respond_http_request_body_failure(routes, request, *body_failure, request_services, tail);
+            response = co_await respond_http_request_body_failure(tail.effective_routes(routes), request, *body_failure, tail.effective_services(request_services), tail);
             deferred.first_.reset();
         }
         if (deferred.first_.has_value()) {
@@ -756,6 +756,17 @@ template <typename adapter_type>
     co_return multiplexed_buffered_response_write_result{.committed_status_ = committed_status};
 }
 
+template <typename adapter_type>
+[[nodiscard]] task<websocket_upgrade_attempt<typename adapter_type::tunnel_transport_type>> commit_multiplexed_websocket_upgrade(adapter_type& adapter, const http_request& request, http_response_tail& tail, context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) {
+    using tunnel_transport_type = typename adapter_type::tunnel_transport_type;
+    const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
+    if (!validation) {
+        co_return tl::unexpected(co_await reject_request_stream_websocket(context_value, validation.error(), tail));
+    }
+    const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
+    co_return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, tail), handshake.compression(), handshake.subprotocol());
+}
+
 // Shared request-stream dispatch spine for HTTP/2 and HTTP/3 after the
 // protocol-specific request head and channels have been assembled:
 //   admit -> bind body reader / combined stop -> early/body-failure check ->
@@ -821,13 +832,8 @@ template <typename adapter_type>
                     adapter.submit_connect_head(head_response);
                     return adapter.finish_upgrade_commit(head_response.status(), context_value, tail);
                 };
-                auto commit_websocket = [&adapter, &request, &tail](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) -> websocket_upgrade_attempt<tunnel_transport_type> {
-                    const auto validation = adapter.validate_websocket(request, endpoint.handshake_validation());
-                    if (!validation) {
-                        return tl::unexpected(reject_request_stream_websocket(context_value, validation.error(), tail));
-                    }
-                    const auto handshake = adapter.submit_websocket(request, validation, {.supported_subprotocols_ = endpoint.subprotocols(), .response_headers_ = headers, .deflate_ = endpoint.deflate()});
-                    return websocket_upgrade_commit<tunnel_transport_type>(adapter.finish_upgrade_commit(http_status::ok, context_value, tail), handshake.compression(), handshake.subprotocol());
+                auto commit_websocket = [&adapter, &request, &tail](context& context_value, const websocket_route_endpoint& endpoint, std::span<const http_header_view> headers) {
+                    return commit_multiplexed_websocket_upgrade(adapter, request, tail, context_value, endpoint, headers);
                 };
                 std::optional<response_sink_type> refusal_sink;
                 adapter.emplace_response_sink(refusal_sink, request.known_method(), *options.codecs_, *tail.coding_policy().selection(), options.compression_ ? &*options.compression_ : nullptr, tail.cors(options));

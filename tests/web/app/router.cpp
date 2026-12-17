@@ -1932,3 +1932,256 @@ TEST(Ruvia, frozen_router_rejects_connect_protocol_with_logic_error_before_proto
     attachment.run();
     std::move(root).take_value();
 }
+
+TEST(Ruvia, router_rejections_and_ignored_upgrade_match_application_semantics) {
+    asio::io_context io;
+    ruvia::event_loop_attachment attachment(io);
+    const auto loop = attachment.loop();
+    ruvia::test::tcp_port_reservation port(io);
+    ruvia::test::tcp_port_reservation limited_port(io);
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::worker_signal h2_body_sent(loop.worker());
+        bool h2_body_ready = false;
+
+        ruvia::router routes(loop.worker());
+        routes.use<public_router_test::unmatched_header>();
+        routes.on_error([](ruvia::context& ctx, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+            auto response = ctx.text("router-error:" + std::string(error.code_.empty() ? "none" : error.code_), {.status_ = error.status_});
+            response.header("X-Custom-Error", "router");
+            co_return response;
+        });
+        routes.get("/hello", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            co_return ctx.text("ok");
+        });
+        routes.post<ruvia::body_limit<8>>("/small", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            (void)co_await ctx.read_body_text_view();
+            co_return ctx.text("unreachable");
+        });
+        routes.post("/ignore-oversized", [&](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            while (!h2_body_ready) {
+                co_await h2_body_sent.wait();
+            }
+            co_return ctx.text("ignored");
+        });
+        routes.get("/bad-final", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            // 426 without Upgrade fails HTTP/1 final-response commit validation.
+            co_return ctx.text("missing-upgrade", {.status_ = ruvia::http_status::upgrade_required});
+        });
+        routes.websocket("/ws", [](ruvia::upgraded_context&, ruvia::websocket&) -> ruvia::task<void> {
+            co_return;
+        });
+        routes.freeze();
+
+        ruvia::router limited_routes(loop.worker());
+        limited_routes.use<public_router_test::unmatched_header>();
+        limited_routes.set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = std::chrono::seconds(60)}, .capacity_per_worker_ = 64});
+        limited_routes.on_error([](ruvia::context& ctx, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+            auto response = ctx.text("router-rate:" + std::string(error.code_), {.status_ = error.status_});
+            response.header("X-Custom-Error", "router");
+            co_return response;
+        });
+        limited_routes.get("/ping", [](ruvia::context& ctx) -> ruvia::task<ruvia::http_response> {
+            co_return ctx.text("pong");
+        });
+        limited_routes.freeze();
+
+        ruvia::server_config cfg{};
+        cfg.compression_ = ruvia::compression_config{.min_bytes_ = 1};
+        cfg.max_stream_body_bytes_ = 32;
+
+        ruvia::http_server server(
+            loop,
+            {.request_stream_ = [&routes](ruvia::request_stream& stream) {
+            return routes.dispatch(stream);
+        }},
+            cfg);
+        server.append_listener({.address_ = "127.0.0.1", .http_ = port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+
+        ruvia::http_server limited_server(
+            loop,
+            {.request_stream_ = [&limited_routes](ruvia::request_stream& stream) {
+            return limited_routes.dispatch(stream);
+        }},
+            cfg);
+        limited_server.append_listener({.address_ = "127.0.0.1", .http_ = limited_port.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::request_stream});
+
+        const auto exchange_raw = [&](const asio::ip::tcp::endpoint& ep, std::string_view wire) -> ruvia::task<std::string> {
+            asio::ip::tcp::socket sock(io);
+            const auto connected = co_await ruvia::async_asio([&](auto handler) {
+                sock.async_connect(ep, std::move(handler));
+            });
+            EXPECT_TRUE(connected.ok());
+            const auto wrote = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                asio::async_write(sock, asio::buffer(wire), std::move(handler));
+            });
+            EXPECT_TRUE(wrote.ok());
+            std::string reply;
+            std::array<char, 1024> buf{};
+            for (;;) {
+                const auto rd = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                    sock.async_read_some(asio::buffer(buf), std::move(handler));
+                });
+                if (!rd.ok() || rd.value() == 0) {
+                    break;
+                }
+                reply.append(buf.data(), rd.value());
+            }
+            std::error_code ec;
+            sock.close(ec);
+            co_return reply;
+        };
+
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+            co_await limited_server.start();
+
+            // 1. Router 413 declared body limit (exceeds router body_limit<8>, within host max_stream_body_bytes_=32):
+            // runs unmatched middleware + on_error, stays unencoded (not 406).
+            for (const std::string_view ae : {std::string_view("identity;q=0"), std::string_view("gzip, identity;q=0")}) {
+                const std::string req = "POST /small HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: " + std::string(ae) + "\r\nContent-Length: 20\r\nConnection: close\r\n\r\n";
+                const auto resp = co_await exchange_raw(port.endpoint(), req);
+                EXPECT_TRUE(resp.starts_with("HTTP/1.1 413 ")) << ae << ": " << resp;
+                EXPECT_EQ(resp.find("Content-Encoding:"), std::string::npos) << resp;
+                EXPECT_NE(resp.find("X-All-Routes: present\r\n"), std::string::npos) << resp;
+                EXPECT_NE(resp.find("X-Custom-Error: router\r\n"), std::string::npos) << resp;
+            }
+
+            // 2. Router 429 rate limit: runs unmatched middleware + on_error, stays unencoded (not 406).
+            {
+                const auto first = co_await exchange_raw(limited_port.endpoint(), "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                EXPECT_TRUE(first.starts_with("HTTP/1.1 200 ")) << first;
+                for (const std::string_view ae : {std::string_view("identity;q=0"), std::string_view("gzip, identity;q=0")}) {
+                    const std::string req = "GET /ping HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: " + std::string(ae) + "\r\nConnection: close\r\n\r\n";
+                    const auto resp = co_await exchange_raw(limited_port.endpoint(), req);
+                    EXPECT_TRUE(resp.starts_with("HTTP/1.1 429 ")) << ae << ": " << resp;
+                    EXPECT_EQ(resp.find("Content-Encoding:"), std::string::npos) << resp;
+                    EXPECT_NE(resp.find("X-All-Routes: present\r\n"), std::string::npos) << resp;
+                    EXPECT_NE(resp.find("X-Custom-Error: router\r\n"), std::string::npos) << resp;
+                }
+            }
+
+            // 3. Router WebSocket plain GET (400) & unsupported version (400 + Sec-WebSocket-Version: 13).
+            for (const std::string_view ae : {std::string_view("identity;q=0"), std::string_view("gzip, identity;q=0")}) {
+                const std::string plain_ws = "GET /ws HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: " + std::string(ae) + "\r\nConnection: close\r\n\r\n";
+                const auto resp = co_await exchange_raw(port.endpoint(), plain_ws);
+                EXPECT_TRUE(resp.starts_with("HTTP/1.1 400 ")) << ae << ": " << resp;
+                EXPECT_EQ(resp.find("Content-Encoding:"), std::string::npos) << resp;
+                EXPECT_NE(resp.find("X-All-Routes: present\r\n"), std::string::npos) << resp;
+                EXPECT_NE(resp.find("X-Custom-Error: router\r\n"), std::string::npos) << resp;
+
+                const std::string bad_ver =
+                    "GET /ws HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: " + std::string(ae) +
+                    "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n";
+                const auto ver_resp = co_await exchange_raw(port.endpoint(), bad_ver);
+                EXPECT_TRUE(ver_resp.starts_with("HTTP/1.1 400 ")) << ae << ": " << ver_resp;
+                EXPECT_EQ(ver_resp.find("Content-Encoding:"), std::string::npos) << ver_resp;
+                EXPECT_NE(ver_resp.find("Sec-WebSocket-Version: 13\r\n"), std::string::npos) << ver_resp;
+                EXPECT_NE(ver_resp.find("X-All-Routes: present\r\n"), std::string::npos) << ver_resp;
+                EXPECT_NE(ver_resp.find("X-Custom-Error: router\r\n"), std::string::npos) << ver_resp;
+            }
+
+            // 4. Router HTTP/1 rejected_final_response runs router::on_error (not empty host routes), unencoded.
+            {
+                const auto resp = co_await exchange_raw(port.endpoint(), "GET /bad-final HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity;q=0\r\nConnection: close\r\n\r\n");
+                EXPECT_TRUE(resp.starts_with("HTTP/1.1 500 ")) << resp;
+                EXPECT_EQ(resp.find("Content-Encoding:"), std::string::npos) << resp;
+                EXPECT_NE(resp.find("X-Custom-Error: router\r\n"), std::string::npos) << resp;
+            }
+
+            // 5. HTTP/1 ignored Upgrade: preserves keep-alive for subsequent requests on the same socket.
+            {
+                asio::ip::tcp::socket sock(io);
+                const auto connected = co_await ruvia::async_asio([&](auto handler) {
+                    sock.async_connect(port.endpoint(), std::move(handler));
+                });
+                EXPECT_TRUE(connected.ok());
+                constexpr std::string_view first_req =
+                    "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: custom/1\r\n\r\n";
+                const auto w1 = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                    asio::async_write(sock, asio::buffer(first_req), std::move(handler));
+                });
+                EXPECT_TRUE(w1.ok());
+                std::string first_resp;
+                std::array<char, 512> buf{};
+                while (first_resp.find("\r\n\r\nok") == std::string::npos) {
+                    const auto rd = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                        sock.async_read_some(asio::buffer(buf), std::move(handler));
+                    });
+                    EXPECT_TRUE(rd.ok() && rd.value() > 0);
+                    if (!rd.ok() || rd.value() == 0) {
+                        break;
+                    }
+                    first_resp.append(buf.data(), rd.value());
+                }
+                EXPECT_TRUE(first_resp.starts_with("HTTP/1.1 200 ")) << first_resp;
+                EXPECT_EQ(first_resp.find("Connection: close"), std::string::npos) << first_resp;
+
+                constexpr std::string_view second_req =
+                    "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                const auto w2 = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                    asio::async_write(sock, asio::buffer(second_req), std::move(handler));
+                });
+                EXPECT_TRUE(w2.ok());
+                std::string second_resp;
+                for (;;) {
+                    const auto rd = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
+                        sock.async_read_some(asio::buffer(buf), std::move(handler));
+                    });
+                    if (!rd.ok() || rd.value() == 0) {
+                        break;
+                    }
+                    second_resp.append(buf.data(), rd.value());
+                }
+                EXPECT_TRUE(second_resp.starts_with("HTTP/1.1 200 ")) << second_resp;
+                EXPECT_TRUE(second_resp.ends_with("\r\n\r\nok")) << second_resp;
+                std::error_code ec;
+                sock.close(ec);
+            }
+
+#if defined(RUVIA_ENABLE_HTTP2)
+            // 6. HTTP/2 post-dispatch body failure uses effective router::on_error + unmatched middleware.
+            {
+                const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+                ruvia::http_client h2_client(loop, {.base_url_ = origin, .versions_ = ruvia::http_client_versions{.http1_ = false}});
+                std::exception_ptr h2_failure;
+                try {
+                    auto upload = (co_await h2_client.executor().post("/ignore-oversized").set_header("Accept-Encoding", "identity;q=0").upload({})).value();
+                    const std::string oversized(64, 'x');
+                    (void)co_await upload.body().write(oversized);
+                    (void)co_await upload.body().finish();
+                    (void)co_await ruvia::sleep_for(loop.worker(), std::chrono::milliseconds(20));
+                    h2_body_ready = true;
+                    h2_body_sent.notify();
+                    auto response = (co_await upload.response()).value();
+                    EXPECT_EQ(response.status(), ruvia::http_status::content_too_large);
+                    EXPECT_EQ(response.header("X-All-Routes"), std::optional<std::string_view>{"present"});
+                    EXPECT_EQ(response.header("X-Custom-Error"), std::optional<std::string_view>{"router"});
+                    EXPECT_FALSE(response.header("Content-Encoding").has_value());
+                    (void)co_await response.bytes();
+                } catch (...) {
+                    h2_body_ready = true;
+                    h2_body_sent.notify();
+                    h2_failure = std::current_exception();
+                }
+                co_await h2_client.shutdown();
+                if (h2_failure) {
+                    std::rethrow_exception(h2_failure);
+                }
+            }
+#endif
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await limited_server.shutdown();
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}

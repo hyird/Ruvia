@@ -117,9 +117,7 @@ http3_connection::impl::impl(http_connection_role role, const detail::http3_engi
     nghttp3_conn* raw_connection = nullptr;
     const int result = role == http_connection_role::client ? nghttp3_conn_client_new(&raw_connection, &callbacks, &settings, &memory_table_, this) : nghttp3_conn_server_new(&raw_connection, &callbacks, &settings, &memory_table_, this);
     if (result != 0) {
-        if (result == NGHTTP3_ERR_NOMEM) {
-            memory_->rethrow_allocation_failure();
-        }
+        memory_->throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
         memory_->rethrow_if_failed();
         throw std::runtime_error("failed to create nghttp3 connection");
     }
@@ -173,24 +171,19 @@ http_submit_status http3_connection::impl::submit_status_from(int result) noexce
 }
 
 void http3_connection::impl::throw_if_no_memory(int result) {
-    if (result == NGHTTP3_ERR_NOMEM) {
+    if (result == NGHTTP3_ERR_NOMEM || memory_->failed()) {
         connection_error_ = http3_error_code::internal_error;
         progress_.mark_wake_all();
-        memory_->rethrow_allocation_failure();
-    }
-    if (memory_->failed()) {
-        connection_error_ = http3_error_code::internal_error;
-        progress_.mark_wake_all();
+        memory_->throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
         memory_->rethrow_if_failed();
     }
 }
 
 void http3_connection::impl::rethrow_callback_error() {
-    if (callback_error_) {
+    if (callback_error_.has_failure()) {
         connection_error_ = http3_error_code::internal_error;
         progress_.mark_wake_all();
-        auto error = std::exchange(callback_error_, {});
-        std::rethrow_exception(error);
+        callback_error_.rethrow_if_failed();
     }
     if (memory_->failed()) {
         connection_error_ = http3_error_code::internal_error;
@@ -343,11 +336,12 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = http3_transport_status::invalid_state};
     }
+    int inspector_error = 0;
     try {
         const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
         const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
         const bool read_aborted = existing != nullptr && existing->read_aborted();
-        impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted);
+        inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted);
     } catch (const std::bad_alloc&) {
         (void)impl_->fail(NGHTTP3_ERR_NOMEM);
         throw;
@@ -360,7 +354,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     const auto result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
     impl_->input_stream_id_.reset();
     if (!impl_->deferred_read_shutdowns_.empty()) {
-        if (impl_->callback_error_ || result < 0) {
+        if (impl_->callback_error_.has_failure() || result < 0) {
             impl_->deferred_read_shutdowns_.clear();
         } else {
             impl_->suppress_transport_callbacks_ = true;
@@ -385,6 +379,9 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
         return impl_->fail(static_cast<int>(result));
+    }
+    if (inspector_error < 0) {
+        return impl_->fail(inspector_error);
     }
     // A peer that sent GOAWAY opens no further streams (RFC 9114 §5.2), so a
     // server queues its directional final GOAWAY immediately without a round trip.

@@ -19,6 +19,7 @@
 #include "db_config_storage.h"
 #include "db_registry.h"
 #include "db_sql_dialect.h"
+#include "db_sql_lexer.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
@@ -66,16 +67,12 @@ namespace {
     return true;
 }
 
-[[nodiscard]] constexpr bool is_migration_whitespace(char ch) noexcept {
-    return is_sql_whitespace(ch) || ch == '\f' || ch == '\v';
-}
-
 // MariaDB's collations are PAD SPACE, including the binary one the migrations
 // table pins, so "v1" and "v1 " are one id there and two everywhere else. An id
 // wrapped in whitespace is a typo in every case that matters, so it is refused
 // rather than quietly folded.
 [[nodiscard]] bool has_surrounding_whitespace(std::string_view id) noexcept {
-    return !id.empty() && (is_migration_whitespace(id.front()) || is_migration_whitespace(id.back()));
+    return !id.empty() && (is_sql_space(id.front()) || is_sql_space(id.back()));
 }
 
 // A migration is one statement. Both backends enforce that anyway -- libpq's
@@ -84,58 +81,18 @@ namespace {
 // backend syntax error pointing at the second statement, which reads like the
 // SQL is wrong rather than the packaging. A trailing separator is accepted by
 // both, so only a separator with statement text after it is refused.
-[[nodiscard]] std::size_t skip_migration_comment(std::string_view sql, std::size_t index, db_driver driver) noexcept {
-    if (index >= sql.size()) {
-        return index;
-    }
-    if (driver == db_driver::mariadb && sql[index] == '#') {
-        return skip_sql_line_comment(sql, index + 1, false);
-    }
-    if (driver == db_driver::mariadb ? is_mariadb_double_dash_comment(sql, index) : (sql[index] == '-' && index + 1 < sql.size() && sql[index + 1] == '-')) {
-        return skip_sql_line_comment(sql, index + 2, driver == db_driver::postgresql);
-    }
-    if (sql[index] == '/' && index + 1 < sql.size() && sql[index + 1] == '*') {
-        if (driver == db_driver::postgresql) {
-            return skip_postgresql_block_comment(sql, index);
-        }
-        // Executable comments contribute SQL tokens, not trivia. MariaDB
-        // does not allow statement delimiters within these comments.
-        const auto body = sql.substr(index + 2);
-        if (body.starts_with('!') || body.starts_with("M!")) {
-            return index;
-        }
-        return skip_sql_block_comment(sql, index);
-    }
-    return index;
-}
-
 [[nodiscard]] bool has_trailing_sql_only(std::string_view sql, std::size_t after, db_driver driver) noexcept {
-    for (auto index = after; index < sql.size();) {
-        if (!is_migration_whitespace(sql[index])) {
-            const auto next_value = skip_migration_comment(sql, index, driver);
-            if (next_value == index) {
-                return false;
-            }
-            index = next_value;
-            continue;
-        }
-        ++index;
-    }
-    return true;
+    return skip_sql_trivia(sql, after, driver, true).pos_ == sql.size();
 }
 
 [[nodiscard]] bool has_migration_statement_text(std::string_view sql, db_driver driver) noexcept {
     for (auto index = std::size_t{0}; index < sql.size();) {
-        if (is_migration_whitespace(sql[index]) || sql[index] == ';') {
+        index = skip_sql_trivia(sql, index, driver, true).pos_;
+        if (index < sql.size() && sql[index] == ';') {
             ++index;
             continue;
         }
-        const auto next_value = skip_migration_comment(sql, index, driver);
-        if (next_value != index) {
-            index = next_value;
-            continue;
-        }
-        return true;
+        return index < sql.size();
     }
     return false;
 }

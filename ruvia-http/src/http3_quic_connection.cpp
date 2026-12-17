@@ -365,9 +365,7 @@ public:
         ngtcp2_conn* raw_connection = nullptr;
         const int result = server ? ngtcp2_conn_server_new(&raw_connection, &native_dcid, &native_scid, &initial_path.path_, options.version_, &callbacks_, &settings, &transport_params, &memory_table_, this) : ngtcp2_conn_client_new(&raw_connection, &native_dcid, &native_scid, &initial_path.path_, options.version_, &callbacks_, &settings, &transport_params, &memory_table_, this);
         if (result != 0) {
-            if (result == NGTCP2_ERR_NOMEM) {
-                memory_.rethrow_allocation_failure();
-            }
+            memory_.throw_if_nomem(result, NGTCP2_ERR_NOMEM);
             memory_.rethrow_if_failed();
             throw std::invalid_argument("ngtcp2 rejected HTTP/3 connection options");
         }
@@ -448,12 +446,11 @@ public:
         return {.status_ = http3_quic_status::closed, .transport_error_code_ = transport_error_, .application_error_code_ = application_error_};
     }
     void rethrow_if_failed(int result = 0) {
-        if (callback_error_) {
+        if (callback_error_.has_failure()) {
             if (state_ == close_state::open) {
                 (void)fail_application(http3_error_code::internal_error);
             }
-            auto error = std::exchange(callback_error_, {});
-            std::rethrow_exception(error);
+            callback_error_.rethrow_if_failed();
         }
         try {
             http3_.rethrow_if_failed();
@@ -463,16 +460,11 @@ public:
             }
             throw;
         }
-        if (result == NGTCP2_ERR_NOMEM) {
+        if (result == NGTCP2_ERR_NOMEM || memory_.failed()) {
             if (state_ == close_state::open) {
                 (void)fail_transport(NGTCP2_ERR_NOMEM);
             }
-            memory_.rethrow_allocation_failure();
-        }
-        if (memory_.failed()) {
-            if (state_ == close_state::open) {
-                (void)fail_transport(NGTCP2_ERR_NOMEM);
-            }
+            memory_.throw_if_nomem(result, NGTCP2_ERR_NOMEM);
             memory_.rethrow_if_failed();
         }
     }
@@ -510,8 +502,8 @@ public:
 
     void record_stream_shutdown_error(int result) noexcept {
         if (result == NGTCP2_ERR_NOMEM) {
-            if (!memory_.failed() && !callback_error_) {
-                callback_error_ = std::make_exception_ptr(std::bad_alloc{});
+            if (!memory_.failed()) {
+                callback_error_.record(std::make_exception_ptr(std::bad_alloc{}));
             }
         } else {
             memory_.clear_allocation_failure();
@@ -563,18 +555,18 @@ public:
     // kept for rethrow_if_failed() and the connection closes with
     // internal_error. Call only from a catch handler.
     void keep_current_failure() noexcept {
-        callback_error_ = std::current_exception();
+        callback_error_.record_current();
         (void)fail_application(http3_error_code::internal_error);
     }
 
     template <typename function_type>
     static int callback_guard(impl& value, function_type&& function) noexcept {
-        try {
-            return function();
-        } catch (...) {
-            value.keep_current_failure();
-            return NGTCP2_ERR_CALLBACK_FAILURE;
-        }
+        return value.callback_error_.guard(
+            NGTCP2_ERR_CALLBACK_FAILURE,
+            std::forward<function_type>(function),
+            [&value]() noexcept {
+            (void)value.fail_application(http3_error_code::internal_error);
+        });
     }
 
     static int early_data_rejected_callback(ngtcp2_conn*, void* user_data) noexcept {
@@ -816,7 +808,7 @@ public:
     std::optional<std::uint64_t> transport_error_;
     std::optional<http3_error_code> application_error_;
     close_state state_{close_state::open};
-    std::exception_ptr callback_error_;
+    detail::c_callback_failure_slot callback_error_;
 };
 
 http3_quic_connection::http3_quic_connection(http_connection_role role, const engine_options& options) :

@@ -408,13 +408,7 @@ public:
 
     template <typename function_type>
     static int callback_guard(impl& self, function_type&& function) noexcept {
-        try {
-            function();
-            return 0;
-        } catch (...) {
-            self.callback_error_ = std::current_exception();
-            return NGHTTP3_ERR_CALLBACK_FAILURE;
-        }
+        return self.callback_error_.guard(NGHTTP3_ERR_CALLBACK_FAILURE, std::forward<function_type>(function));
     }
 
     void publish_action(std::int64_t stream_id, http3_transport_action action, http3_error_code error, http3_transport_action_origin origin) {
@@ -554,7 +548,7 @@ public:
     std::uint64_t received_stream_progress_{0};
     std::size_t active_header_blocks_{0};
     std::optional<http3_error_code> connection_error_;
-    std::exception_ptr callback_error_;
+    detail::c_callback_failure_slot callback_error_;
     bool control_streams_bound_{false};
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};

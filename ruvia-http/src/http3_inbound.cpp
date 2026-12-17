@@ -232,7 +232,7 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
     auto& self = *static_cast<impl*>(user_data);
     auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
     if (stream == nullptr || (!stream->read_aborted() && !stream->decoding_section_)) {
-        self.callback_error_ = std::make_exception_ptr(std::logic_error("nghttp3 header callback without section"));
+        self.callback_error_.record(std::make_exception_ptr(std::logic_error("nghttp3 header callback without section")));
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }
     const auto name_view = rcbuf_view(name);

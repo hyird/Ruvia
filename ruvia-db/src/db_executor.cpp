@@ -428,7 +428,21 @@ void detail::prepared_db_statement::collect_writes(db_write_set& writes, db_driv
 }
 
 void detail::db_write_set::collect(std::string_view sql, db_driver dialect) {
-    if (sql_ascii_iequals(leading_sql_keyword(sql, dialect), "SELECT") && sql.find(';') == sql.npos && sql.find("/*!") == sql.npos && sql.find("/*M!") == sql.npos) {
+    const auto has_word_hint = [](std::string_view text, std::string_view word) noexcept {
+        if (text.size() < word.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i + word.size() <= text.size(); ++i) {
+            if ((i == 0 || !is_sql_ident_char(text[i - 1])) &&
+                (i + word.size() == text.size() || !is_sql_ident_char(text[i + word.size()])) &&
+                sql_ascii_iequals(text.substr(i, word.size()), word)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (sql_ascii_iequals(leading_sql_keyword(sql, dialect), "SELECT") && sql.find(';') == sql.npos && sql.find("/*!") == sql.npos && sql.find("/*M!") == sql.npos &&
+        (dialect == db_driver::mariadb || !has_word_hint(sql, "INTO"))) {
         return;
     }
     bool wildcard = false;

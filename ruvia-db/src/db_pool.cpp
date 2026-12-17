@@ -36,7 +36,7 @@ namespace {
 
 void observe_batch_ddl(auto& pool, const db_pipeline_batch& batch) noexcept {
     const auto driver = pool.config().driver_;
-    if (std::ranges::any_of(batch.affected(), [driver](const auto& cmd) {
+    if (std::ranges::any_of(batch.ddl_affected(), [driver](const auto& cmd) {
         return is_ddl_sql(cmd.statement_.sql_, driver);
     })) {
         pool.increment_ddl_epoch();

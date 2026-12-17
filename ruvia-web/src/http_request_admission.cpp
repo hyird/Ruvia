@@ -258,9 +258,10 @@ task<void> http_response_tail::dispatch_buffered(const route_table& routes, cons
 
 http_response_preparation http_response_tail::prepare(http_response& response, const http_server_options& options, const worker_ref& worker) const {
     const auto& request = *request_;
-    const auto first_pass = prepare_representation(request, coding_policy_, alternative_service_, cors(options), response, options, worker);
+    const auto& active_policy = coding_policy();
+    const auto first_pass = prepare_representation(request, active_policy, alternative_service_, cors(options), response, options, worker);
     if (!first_pass.offload_) {
-        auto policy = coding_policy_;
+        auto policy = active_policy;
         buffered_response_recovery recovery;
         const auto step = recovery.advance(policy, request, response, first_pass.status_);
         if (step.action_ == buffered_response_recovery_action::ready) {
@@ -268,7 +269,7 @@ http_response_preparation http_response_tail::prepare(http_response& response, c
         }
         return http_response_preparation(policy, recovery, step);
     }
-    return http_response_preparation(coding_policy_);
+    return http_response_preparation(active_policy);
 }
 
 task<prepared_application_response> http_response_tail::finish_prepare(const http_response_preparation& preparation, http_response& response, const http_server_options& options, const route_table& routes, const context_services& services) const {

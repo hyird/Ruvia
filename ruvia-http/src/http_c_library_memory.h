@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <exception>
 #include <limits>
+#include <type_traits>
+#include <utility>
 
 #include "ruvia/http_codec_memory.h"
 
@@ -39,6 +41,12 @@ public:
     }
     void rethrow_if_failed();
     [[noreturn]] void rethrow_allocation_failure() const;
+    template <std::signed_integral result_type>
+    void throw_if_nomem(result_type rc, int nomem_code) const {
+        if (rc == static_cast<result_type>(nomem_code)) {
+            rethrow_allocation_failure();
+        }
+    }
     void clear_allocation_failure() noexcept {
         failure_ = nullptr;
         budget_exceeded_ = false;
@@ -87,5 +95,72 @@ template <typename table_type>
         &http_c_library_memory::reallocate,
     };
 }
+
+// First-failure-wins exception slot across C library callback frames
+// (nghttp2, nghttp3, ngtcp2). Exceptions must never cross C frames: callbacks
+// capture the first failure and return the C library's abort code, then the
+// C++ owner poisons the connection and rethrows after the C call returns.
+class c_callback_failure_slot final {
+public:
+    [[nodiscard]] bool has_failure() const noexcept {
+        return failure_ != nullptr;
+    }
+
+    void record(std::exception_ptr failure) noexcept {
+        if (!failure_ && failure) {
+            failure_ = std::move(failure);
+        }
+    }
+
+    void record_current() noexcept {
+        if (!failure_) {
+            failure_ = std::current_exception();
+        }
+    }
+
+    [[nodiscard]] std::exception_ptr take() noexcept {
+        return std::exchange(failure_, nullptr);
+    }
+
+    void rethrow_if_failed() {
+        if (auto failure = take()) {
+            std::rethrow_exception(failure);
+        }
+    }
+
+    template <typename fn_type>
+    [[nodiscard]] int guard(int err_code, fn_type&& fn) noexcept {
+        try {
+            if constexpr (std::is_void_v<std::invoke_result_t<fn_type>>) {
+                std::forward<fn_type>(fn)();
+                return 0;
+            } else {
+                return std::forward<fn_type>(fn)();
+            }
+        } catch (...) {
+            record_current();
+            return err_code;
+        }
+    }
+
+    template <typename fn_type, typename on_catch_type>
+    [[nodiscard]] int guard(int err_code, fn_type&& fn, on_catch_type&& on_catch) noexcept {
+        try {
+            if constexpr (std::is_void_v<std::invoke_result_t<fn_type>>) {
+                std::forward<fn_type>(fn)();
+                return 0;
+            } else {
+                return std::forward<fn_type>(fn)();
+            }
+        } catch (...) {
+            record_current();
+            std::forward<on_catch_type>(on_catch)();
+            return err_code;
+        }
+    }
+
+private:
+    std::exception_ptr failure_;
+};
 
 }  // namespace ruvia::detail

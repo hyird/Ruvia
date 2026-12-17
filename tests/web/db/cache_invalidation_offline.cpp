@@ -2327,4 +2327,59 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     pool.join();
 }
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
+TEST(Ruvia, db_query_result_cache_postgresql_select_into_invalidates_target_table) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+
+    // Non-write SELECTs mentioning INTO only inside literals, comments, quoted
+    // identifiers, qualified attribute accesses, or unrelated target tables
+    // must not spuriously invalidate cached reads of `records`.
+    const std::array<std::string_view, 6> non_invalidating{
+        "SELECT v FROM other WHERE v = 'INTO'",
+        "SELECT /* INTO records */ v FROM other",
+        R"(SELECT "into" FROM other)",
+        "SELECT o.into FROM other o",
+        "SELECT col_into FROM other",
+        "SELECT * INTO unrelated_archive FROM other",
+    };
+    const std::array<std::string_view, 9> pg_select_into_writes{
+        "SELECT * INTO records FROM other",
+        "SELECT v INTO TABLE records FROM other",
+        "SELECT v INTO TEMP records FROM other",
+        "SELECT v INTO TEMPORARY TABLE records FROM other",
+        "SELECT v INTO UNLOGGED TABLE public.records FROM other",
+        "SELECT v INTO LOCAL TEMP TABLE records FROM other",
+        "WITH src AS (SELECT v FROM other) SELECT v INTO records FROM src",
+        "SELECT v FROM other INTO records",
+        "SELECT * INTO",
+    };
+
+    std::vector<peer_type::postgres_reply> replies{{.rows_ = {"v0"}}};
+    for (std::size_t i = 0; i < non_invalidating.size(); ++i) {
+        replies.push_back({.column_ = "", .command_ = "OK"});
+    }
+    for (std::size_t i = 0; i < pg_select_into_writes.size(); ++i) {
+        replies.push_back({.column_ = "", .command_ = "SELECT 1"});
+        replies.push_back({.rows_ = {"v" + std::to_string(i + 1)}});
+    }
+
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
+    run_cached_client(peer.config(), [&](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        EXPECT_EQ(co_await read_one(db), "v0");
+
+        for (const auto sql : non_invalidating) {
+            (void)co_await db.execute(sql);
+            EXPECT_EQ(co_await read_one(db), "v0") << sql;
+        }
+
+        for (std::size_t i = 0; i < pg_select_into_writes.size(); ++i) {
+            (void)co_await db.execute(pg_select_into_writes[i]);
+            EXPECT_EQ(co_await read_one(db), "v" + std::to_string(i + 1)) << pg_select_into_writes[i];
+        }
+    });
+}
+#endif
+
 }  // namespace query_cache_test

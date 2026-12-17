@@ -197,7 +197,7 @@ inline void append_header_section(std::string& wire, http_stream_id stream_id, s
             return http_submit_status::closed;
         }
         if (error == http_response_head_error::peer_stream_limit_reached) {
-            return http_submit_status::peer_capability_unavailable;
+            return http_submit_status::peer_stream_limit_reached;
         }
         return http_submit_status::invalid_state;
     }

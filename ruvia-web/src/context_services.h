@@ -359,16 +359,30 @@ struct request_stream_control final {
 
 // Retains a standalone router's route table and bound capabilities across the
 // request's post-dispatch response tail (such as 406 coding recovery or late
-// file-open error recovery after context retirement).
+// file-open error recovery after context retirement), and lets router-generated
+// rejections suppress negotiated response coding on the owning tail.
 struct dispatched_router_scope final {
     std::shared_ptr<const void> owner_{};
     const route_table* routes_{nullptr};
     rate_limiter* rate_limiter_{nullptr};
     const borrowed_clients* clients_{nullptr};
     const worker_state_registry* states_{nullptr};
+    bool response_coding_disabled_{false};
 
     [[nodiscard]] bool active() const noexcept {
         return routes_ != nullptr;
+    }
+
+    void bind_router(std::shared_ptr<const void> owner, const route_table& routes, rate_limiter* limiter, const borrowed_clients* clients, const worker_state_registry* states) noexcept {
+        owner_ = std::move(owner);
+        routes_ = &routes;
+        rate_limiter_ = limiter;
+        clients_ = clients;
+        states_ = states;
+    }
+
+    void disable_response_coding() noexcept {
+        response_coding_disabled_ = true;
     }
 };
 
@@ -418,12 +432,6 @@ struct context_routing_overlay final {
     const borrowed_clients* router_clients_{nullptr};
     const worker_state_registry* router_states_{nullptr};
     std::size_t route_body_limit_{0};
-};
-
-struct context_request_body_binding final {
-    body_reader* wire_body_reader_{nullptr};
-    void* wire_read_all_target_{nullptr};
-    context_request_services::wire_read_all_fn_type wire_read_all_fn_{nullptr};
 };
 
 class context_services final {
@@ -524,6 +532,12 @@ public:
 
     void bind_router_scope(dispatched_router_scope* scope) noexcept {
         request_services_.router_scope_ = scope;
+    }
+
+    void disable_response_coding() const noexcept {
+        if (auto* const scope = request_services_.router_scope_) {
+            scope->disable_response_coding();
+        }
     }
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
@@ -629,20 +643,6 @@ public:
         connection_services_.router_clients_ = overlay.router_clients_;
         connection_services_.router_states_ = overlay.router_states_;
         request_services_.route_body_limit_ = overlay.route_body_limit_;
-    }
-
-    [[nodiscard]] constexpr context_request_body_binding save_request_body() const noexcept {
-        return {
-            .wire_body_reader_ = request_services_.wire_body_reader_,
-            .wire_read_all_target_ = request_services_.wire_read_all_target_,
-            .wire_read_all_fn_ = request_services_.wire_read_all_fn_,
-        };
-    }
-
-    void restore_request_body(const context_request_body_binding& binding) noexcept {
-        request_services_.wire_body_reader_ = binding.wire_body_reader_;
-        request_services_.wire_read_all_target_ = binding.wire_read_all_target_;
-        request_services_.wire_read_all_fn_ = binding.wire_read_all_fn_;
     }
 
     [[nodiscard]] constexpr body_reader* wire_request_body() const noexcept {

@@ -1760,27 +1760,124 @@ TEST(Ruvia, http3_qpack_cancel_overflow_poisoning_is_reported) {
 }
 
 TEST(Ruvia, http3_rejects_malformed_headers_nghttp3_would_silently_strip) {
-    for (const auto& bad_field : std::array<http3_wire_field, 4>{{
-             {"", "empty-name"},
-             {"bad name", "value"},
-             {"x-ctrl", "line1\r\nline2"},
-             {"host", "evil.test@victim.test"},
-         }}) {
-        SCOPED_TRACE(bad_field.name_);
-        bool observed_bad = false;
-        ruvia::http3_server_options server_opts;
-        server_opts.field_observer_ = +[](void* ctx, const ruvia::http3_field_metadata& field) noexcept {
-            auto* flag = static_cast<bool*>(ctx);
-            if (field.phase_ == ruvia::http3_field_observation_phase::field &&
-                (field.name_.empty() || field.name_ == "bad name" || field.name_ == "x-ctrl" || field.name_ == "host")) {
-                *flag = true;
+    for (const bool with_observer : {false, true}) {
+        for (const auto& bad_field : std::array<http3_wire_field, 4>{{
+                 {"", "empty-name"},
+                 {"bad name", "value"},
+                 {"x-ctrl", "line1\r\nline2"},
+                 {"host", "evil.test@victim.test"},
+             }}) {
+            SCOPED_TRACE(bad_field.name_);
+            bool observed_bad = false;
+            ruvia::http3_server_options server_opts;
+            if (with_observer) {
+                server_opts.field_observer_ = +[](void* ctx, const ruvia::http3_field_metadata& field) noexcept {
+                    auto* flag = static_cast<bool*>(ctx);
+                    if (field.phase_ == ruvia::http3_field_observation_phase::field &&
+                        (field.name_.empty() || field.name_ == "bad name" || field.name_ == "x-ctrl" || field.name_ == "host")) {
+                        *flag = true;
+                    }
+                };
+                server_opts.observer_context_ = &observed_bad;
             }
-        };
-        server_opts.observer_context_ = &observed_bad;
-        http3_peers peers(server_opts);
-        const std::vector<http3_wire_field> fields{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, bad_field};
-        const auto received = receive_request(peers, fields, true);
-        EXPECT_TRUE(rejected(received, peers.server_));
-        EXPECT_TRUE(observed_bad);
+            http3_peers peers(server_opts);
+            const std::vector<http3_wire_field> fields{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, bad_field};
+            const auto received = receive_request(peers, fields, true);
+            EXPECT_TRUE(rejected(received, peers.server_));
+            EXPECT_EQ(observed_bad, with_observer);
+        }
+    }
+}
+
+TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_reject_malformed_headers) {
+    http3_peers peers({.qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 16});
+    http3_event_log server_log;
+    // Deliver only client's control stream (stream 2) so SETTINGS arrives while
+    // we drive the QPACK encoder stream (stream 6) directly.
+    std::string control;
+    control.push_back('\x00');
+    append_http3_wire_frame(control, 4, "");
+    ASSERT_EQ(receive_http3_wire(peers.server_, 2, control, false, peers.timestamp_, server_log).status_, ruvia::http3_transport_status::accepted);
+
+    const auto make_blocked_headers = [](std::size_t required_insert_count, std::initializer_list<http3_wire_field> literals) {
+        std::string section;
+        // MaxEntries = 4096 / 32 = 128 => Encoded RIC = RIC + 1, Delta Base = 0.
+        append_qpack_integer(section, required_insert_count + 1, 8, 0x00);
+        append_qpack_integer(section, 0, 7, 0x00);
+        for (const auto& field : literals) {
+            append_qpack_integer(section, field.name_.size(), 3, 0x20);
+            section.append(field.name_);
+            append_qpack_integer(section, field.value_.size(), 7, 0x00);
+            section.append(field.value_);
+        }
+        // Dynamic table relative index 0 (refers to Base - 1).
+        section.push_back(static_cast<char>(0x80));
+        std::string wire;
+        append_http3_wire_frame(wire, 1, section);
+        return wire;
+    };
+
+    const auto stream0_wire = make_blocked_headers(1, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/one"}});
+    auto stream4_wire = make_blocked_headers(2, {{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/two"}, {"host", "evil.test@victim.test"}});
+    // Include DATA in the same chunk as the blocked HEADERS frame.
+    append_http3_wire_frame(stream4_wire, 0, "payload");
+
+    ASSERT_EQ(receive_http3_wire(peers.server_, 0, stream0_wire, true, peers.timestamp_, server_log).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(receive_http3_wire(peers.server_, 4, stream4_wire, true, peers.timestamp_, server_log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(server_log.headers_.empty());
+
+    // First QPACK encoder chunk: stream type 0x02 + Set Capacity 4096 + Insert #1.
+    std::string encoder_part1;
+    encoder_part1.push_back('\x02');
+    append_qpack_integer(encoder_part1, 4096, 5, 0x20);
+    append_qpack_integer(encoder_part1, 5, 5, 0x40);
+    encoder_part1.append("x-one");
+    append_qpack_integer(encoder_part1, 5, 7, 0x00);
+    encoder_part1.append("alpha");
+    ASSERT_EQ(receive_http3_wire(peers.server_, 6, encoder_part1, false, peers.timestamp_, server_log).status_, ruvia::http3_transport_status::accepted);
+
+    ASSERT_EQ(server_log.headers_.size(), 1U);
+    EXPECT_EQ(server_log.headers_[0].stream_id_, 0U);
+    EXPECT_EQ(server_log.headers_[0].field("x-one"), "alpha");
+    EXPECT_TRUE(server_log.ended(0));
+    EXPECT_FALSE(server_log.names_message(4));
+    EXPECT_FALSE(has_local_message_error(server_log, 4));
+
+    // Second QPACK encoder chunk: Insert #2 unblocks stream 4, whose invalid
+    // Host header must still be rejected fail-closed even though DATA arrived
+    // in the same chunk while stream 4 was blocked.
+    std::string encoder_part2;
+    append_qpack_integer(encoder_part2, 5, 5, 0x40);
+    encoder_part2.append("x-two");
+    append_qpack_integer(encoder_part2, 4, 7, 0x00);
+    encoder_part2.append("beta");
+    ASSERT_EQ(receive_http3_wire(peers.server_, 6, encoder_part2, false, peers.timestamp_, server_log).status_, ruvia::http3_transport_status::accepted);
+
+    EXPECT_EQ(server_log.headers_.size(), 1U);
+    EXPECT_FALSE(server_log.names_message(4));
+    EXPECT_TRUE(has_local_message_error(server_log, 4));
+    EXPECT_FALSE(peers.server_.connection_error().has_value());
+}
+
+TEST(Ruvia, http3_malformed_qpack_encoder_stream_fails_connection) {
+    for (const bool with_frame_observer : {false, true}) {
+        http3_observation observation;
+        ruvia::http3_server_options options{.qpack_max_dtable_capacity_ = 64};
+        if (with_frame_observer) {
+            options.frame_observer_ = &http3_observation::frame;
+            options.observer_context_ = &observation;
+        }
+        auto server = ruvia::http3_connection::server(options);
+        ASSERT_EQ(server.bind_control_streams(3, 7, 11), ruvia::http3_transport_status::accepted);
+        std::string invalid_encoder;
+        invalid_encoder.push_back('\x02');
+        // Set Dynamic Table Capacity = 128 exceeds max capacity 64 (RFC 9204 §4.3.1).
+        append_qpack_integer(invalid_encoder, 128, 5, 0x20);
+        http3_event_log log;
+        std::uint64_t timestamp = 1;
+        const auto result = receive_http3_wire(server, 6, invalid_encoder, false, timestamp, log);
+        EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_encoder_stream_error);
+        EXPECT_EQ(server.connection_error(), ruvia::http3_error_code::qpack_encoder_stream_error);
     }
 }

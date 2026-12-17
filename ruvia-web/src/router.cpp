@@ -18,10 +18,9 @@
 #include <vector>
 
 #include "context_access.h"
-#include "inbound_buffer_ops.h"
+#include "http_request_admission.h"
 #include "rate_limit.h"
 #include "route_table.h"
-#include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/function_ref.h"
@@ -32,134 +31,20 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/inbound_buffer.h"
-#include "ruvia/operation_abort.h"
-#include "ruvia/operation_options.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/static_root.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
+#include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
 #include "static_root_index.h"
 #include "static_root_publisher.h"
-#include "transport_stream_end.h"
 #include "worker_capabilities.h"
 
 namespace ruvia::detail {
 namespace {
-
-// The transport still owns framing, timeouts and the stream limit. This view
-// can only tighten its wire-byte budget and buffers lazily, never from a peer's
-// advertised length. Storage counts against the same inbound budget.
-class routed_body final {
-public:
-    routed_body(body_reader* source, void* upstream_read_all_target, context_request_services::wire_read_all_fn_type upstream_read_all_fn, std::optional<std::size_t> limit) :
-        source_(source),
-        upstream_read_all_target_(upstream_read_all_target),
-        upstream_read_all_fn_(upstream_read_all_fn),
-        limit_(limit) {}
-
-    [[nodiscard]] static task<std::string_view> read_all_body(void* target, std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation) {
-        return static_cast<routed_body*>(target)->read_all(body, reservation, max_bytes, std::move(operation));
-    }
-
-    task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) {
-        if (failure_) {
-            std::rethrow_exception(failure_);
-        }
-        // An Upgrade/CONNECT request has no HTTP content; subsequent bytes
-        // belong exclusively to the transport's tunnel acceptance operation.
-        if (source_ == nullptr) {
-            co_return std::nullopt;
-        }
-        const operation_steps steps(operation);
-        try {
-            auto chunk = co_await source_->read(std::move(operation));
-            if (chunk && limit_) {
-                if (chunk->size() > *limit_ - consumed_) {
-                    throw make_http_protocol_error(http_request_body_failure::too_large);
-                }
-                consumed_ += chunk->size();
-            }
-            co_return chunk;
-        } catch (const std::system_error& error) {
-            // An interrupted read leaves the underlying stream readable.
-            if (!steps.interrupted(error)) {
-                failure_ = std::current_exception();
-            }
-            throw;
-        } catch (...) {
-            failure_ = std::current_exception();
-            throw;
-        }
-    }
-
-    task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) {
-        if (failure_) {
-            std::rethrow_exception(failure_);
-        }
-        // An Upgrade/CONNECT request has no HTTP content; subsequent bytes
-        // belong exclusively to the transport's tunnel acceptance operation.
-        if (source_ == nullptr) {
-            co_return std::string_view(body);
-        }
-        const operation_steps steps(operation);
-        try {
-            if (upstream_read_all_fn_ != nullptr && consumed_ == 0) {
-                const auto effective_limit = limit_ ? (std::min)(max_bytes, *limit_) : max_bytes;
-                const auto before = body.size();
-                struct account_partial_read final {
-                    const std::string& body_;
-                    std::size_t before_;
-                    std::size_t& consumed_;
-                    bool committed_{false};
-                    ~account_partial_read() {
-                        if (!committed_ && body_.size() > before_) {
-                            consumed_ += body_.size() - before_;
-                        }
-                    }
-                } guard{body, before, consumed_};
-                auto result = co_await upstream_read_all_fn_(upstream_read_all_target_, body, reservation, effective_limit, std::move(operation));
-                guard.committed_ = true;
-                consumed_ = body.size() > before ? body.size() - before : result.size();
-                co_return result;
-            }
-            if (body.size() > max_bytes) {
-                throw make_http_protocol_error(http_request_body_failure::too_large);
-            }
-            for (;;) {
-                auto chunk = co_await read(next_step_or_timeout(steps, "request body read"));
-                if (!chunk) {
-                    break;
-                }
-                if (chunk->size() > max_bytes - body.size()) {
-                    throw make_http_protocol_error(http_request_body_failure::too_large);
-                }
-                inbound_append(body, reservation, as_chars(*chunk));
-            }
-            co_return std::string_view(body);
-        } catch (const std::system_error& error) {
-            // An interrupted read leaves the underlying stream readable.
-            if (!steps.interrupted(error)) {
-                failure_ = std::current_exception();
-            }
-            throw;
-        } catch (...) {
-            failure_ = std::current_exception();
-            throw;
-        }
-    }
-
-private:
-    body_reader* source_;
-    void* upstream_read_all_target_{nullptr};
-    context_request_services::wire_read_all_fn_type upstream_read_all_fn_{nullptr};
-    std::optional<std::size_t> limit_;
-    std::size_t consumed_{0};
-    std::exception_ptr failure_;
-};
 
 struct scoped_response_output final {
     context_response_output& slot_;
@@ -348,13 +233,7 @@ public:
         const auto* const clients = self->clients_.empty() ? nullptr : &self->clients_;
         const auto* const states = self->worker_states_ ? &*self->worker_states_ : nullptr;
         if (auto* const router_scope = services.router_scope()) {
-            *router_scope = dispatched_router_scope{
-                .owner_ = self,
-                .routes_ = &table,
-                .rate_limiter_ = self->limiter_.get(),
-                .clients_ = clients,
-                .states_ = states,
-            };
+            router_scope->bind_router(self, table, self->limiter_.get(), clients, states);
         }
         services.clear_request_stream();
         services.bind_routes(table);
@@ -365,13 +244,10 @@ public:
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
         if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.connection().client().address(), services.pinned_arrival())) {
+            services.disable_response_coding();
             // Retire the by-value call arguments before the symmetric transfer.
-            auto pending_response = table.respond_error_outcome(request, rate_limit_rejection_error(), services);
-            auto outcome = co_await std::move(pending_response);
-            if (!outcome.handler_failed_) {
-                apply_rate_limit_headers(outcome.response_, *rejection);
-            }
-            context_access::set_response(context_value, std::move(outcome.response_));
+            auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::rate_limited(*rejection), services);
+            context_access::set_response(context_value, co_await std::move(pending_response));
             co_return;
         }
         if (resolved == nullptr) {
@@ -396,36 +272,23 @@ public:
         const auto limit = route.max_request_body_bytes() != 0
             ? std::optional<std::size_t>(route.max_request_body_bytes())
             : std::nullopt;
-        const auto saved_body = services.save_request_body();
-        auto* const body_source = stream.tunnel_requested() ? nullptr : saved_body.wire_body_reader_;
-        auto* const read_all_target = stream.tunnel_requested() ? nullptr : saved_body.wire_read_all_target_;
-        const auto read_all_fn = stream.tunnel_requested() ? nullptr : saved_body.wire_read_all_fn_;
+        // The transport already validated and published the declared length
+        // in body_state(). Reject oversized bodies before sending 100 Continue,
+        // matching application admission so unmatched middleware runs and
+        // response coding stays disabled.
+        if (limit) {
+            const auto declared = services.body_state().content_length_;
+            const bool declared_too_large = declared.has_value() && *declared > static_cast<std::uint64_t>(*limit);
+            const bool buffered_too_large = services.wire_request_body() == nullptr && !stream.tunnel_requested() && request.body_bytes().size() > *limit;
+            if (declared_too_large || buffered_too_large) {
+                services.disable_response_coding();
+                auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::error(make_http_protocol_error(http_request_body_failure::too_large)), services);
+                context_access::set_response(context_value, co_await std::move(pending_response));
+                co_return;
+            }
+        }
         std::exception_ptr failure;
         try {
-            // The transport already validated and published the declared length
-            // in body_state(). Reject oversized bodies before sending 100 Continue.
-            if (limit) {
-                if (const auto declared = services.body_state().content_length_; declared.has_value() && *declared > static_cast<std::uint64_t>(*limit)) {
-                    throw make_http_protocol_error(http_request_body_failure::too_large);
-                }
-            }
-            if (limit && body_source == nullptr && !stream.tunnel_requested() && request.body_bytes().size() > *limit) {
-                throw make_http_protocol_error(http_request_body_failure::too_large);
-            }
-            routed_body body(body_source, read_all_target, read_all_fn, limit);
-            auto reader = make_body_reader_facade(services.worker(), body);
-            // Retire the borrowed body and output bindings before their owners,
-            // even when dispatch throws or this coroutine frame is destroyed.
-            struct restore_body_binding final {
-                context_services& current_;
-                context_request_body_binding previous_;
-                ~restore_body_binding() {
-                    current_.restore_request_body(previous_);
-                }
-            } restore_body{services, saved_body};
-            if (body_source != nullptr || stream.tunnel_requested()) {
-                services.bind_request_body(reader, &body, &routed_body::read_all_body);
-            }
             if (buffered != nullptr) {
                 http_response response;
                 {
@@ -524,11 +387,20 @@ private:
         // The route exists only for the upgrade its endpoint names: a plain
         // GET, or an upgrade request carrying content, cannot reach it.
         if (websocket_route ? stream.accept_websocket_ == nullptr : !stream.tunnel_requested()) {
+            services.disable_response_coding();
+            if (websocket_route) {
+                const auto protocol_error = make_http_protocol_error(websocket_handshake_error::invalid_request);
+                auto response = co_await table.respond_error(
+                    request,
+                    http_error_view{.status_ = protocol_error.status(), .code_ = protocol_error.code(), .message_ = std::string_view(protocol_error.what())},
+                    services);
+                apply_websocket_handshake_error_headers(websocket_handshake_error::invalid_request, response);
+                context_access::set_response(context_value, std::move(response));
+                co_return;
+            }
             auto response = co_await table.respond_error(
                 request,
-                websocket_route
-                    ? http_error_view{.status_ = http_status::bad_request, .code_ = "invalid_websocket_handshake", .message_ = "invalid WebSocket handshake"}
-                    : http_error_view{.status_ = http_status::bad_request, .message_ = "tunnel route requires a CONNECT or upgrade request without content"},
+                http_error_view{.status_ = http_status::bad_request, .message_ = "tunnel route requires a CONNECT or upgrade request without content"},
                 services);
             context_access::set_response(context_value, std::move(response));
             co_return;

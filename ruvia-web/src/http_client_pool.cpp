@@ -979,6 +979,7 @@ task<bool> http_client_pool::execute_http1(http_client_connection& connection_va
             }
             connection_value.close();
             connection_value.retain_idle_buffers();
+            state_value.reset_for_retry();
             retried = true;
             reused_http1 = false;
             attempt_deadlines = deadlines;
@@ -1177,7 +1178,8 @@ task<bool> http_client_pool::execute_http3(const http_client_request_storage& re
     co_return used;
 }
 
-task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input(http_client_response_state& state, operation_options operation) {
+task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input(http_client_response pin, operation_options operation) {
+    auto& state = *pin.state_;
     auto lane = acquire_lane(state.body_operation_active_, "HTTP/3 tunnel input is already active");
     const http_client_operation_interruption interruption(state, http_client_operation_lane::read, operation);
     for (;;) {
@@ -1193,7 +1195,11 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
             http_tunnel_input result{state.pending_.take_string_from(state.pending_offset_), false};
             state.pending_offset_ = 0;
             state.shrink_body_in_flight();
-            release_response_data(state);
+            if (auto* const pool = state.pool_) {
+                pool->release_response_data(state);
+            } else {
+                state.data_credit_.reset();
+            }
             co_return result;
         }
         if (auto* const tunnel = state.tunnel()) {
@@ -1208,14 +1214,21 @@ task<std::optional<http_tunnel_input>> http_client_pool::read_http3_tunnel_input
         if (state.receive_complete()) {
             co_return std::nullopt;
         }
+        if (state.pool_ == nullptr) {
+            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel input closed");
+        }
         state.throw_if_read_interrupted();
         co_await state.body_signal_.wait();
     }
 }
 
-task<bool> http_client_pool::send_http3_datagram(http_client_response_state& state, std::string_view payload, operation_options operation) {
+task<bool> http_client_pool::send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation) {
+    auto& state = *pin.state_;
     auto* const tunnel = state.tunnel();
-    auto* const connection_value = tunnel && state.transport_ == http_client_response_transport::http3 ? find_http3_connection(state) : nullptr;
+    if (tunnel == nullptr || !tunnel->accepted_ || state.pool_ == nullptr || state.pool_closed_ || state.abandoned_ || tunnel->output_.stopped_ || tunnel->output_.ended_ || tunnel->output_.end_requested_) {
+        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
+    }
+    auto* const connection_value = state.transport_ == http_client_response_transport::http3 ? state.pool_->find_http3_connection(state) : nullptr;
     if (connection_value == nullptr) {
         throw http_client_error(make_error_code(http_client_errc::closing), "HTTP/3 tunnel output closed");
     }

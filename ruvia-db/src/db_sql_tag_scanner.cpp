@@ -545,6 +545,31 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                 }
             } else if (stmt_start && !is_non_write_statement_starter(token.text_)) {
                 out_wildcard = true;
+            } else if (!stmt_start && dialect != db_driver::mariadb && paren_depth == 0 && !prev_token.is_punct(".") && sql_ascii_iequals(token.text_, "INTO")) {
+                // PostgreSQL `SELECT ... INTO [LOCAL|GLOBAL] [TEMPORARY|TEMP|UNLOGGED] [TABLE] target`
+                // creates and populates `target`.
+                auto probe = cursor;
+                auto next = next_sql_token(probe, dialect, &out_wildcard);
+                if (next.is_word("LOCAL") || next.is_word("GLOBAL")) {
+                    auto after_scope = probe;
+                    const auto scope_next = next_sql_token(after_scope, dialect, &out_wildcard);
+                    if (scope_next.is_word("TEMP") || scope_next.is_word("TEMPORARY")) {
+                        cursor = probe;
+                        next = next_sql_token(probe, dialect, &out_wildcard);
+                    }
+                }
+                if (next.is_word("TEMP") || next.is_word("TEMPORARY") || next.is_word("UNLOGGED")) {
+                    auto after_mod = probe;
+                    const auto mod_next = next_sql_token(after_mod, dialect, &out_wildcard);
+                    const bool is_modifier = mod_next.is_word("TABLE") ||
+                        mod_next.kind_ == sql_token::kind_type::quoted_identifier ||
+                        (mod_next.kind_ == sql_token::kind_type::word && !mod_next.is_word("FROM") && !is_from_clause_terminator(mod_next.text_));
+                    if (is_modifier) {
+                        cursor = probe;
+                    }
+                }
+                consume_word("TABLE");
+                read_target();
             } else if (!stmt_start && (sql_ascii_iequals(token.text_, "CALL") || sql_ascii_iequals(token.text_, "EXECUTE"))) {
                 out_wildcard = true;
             }

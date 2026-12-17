@@ -158,7 +158,8 @@ public:
     [[nodiscard]] task<void> dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) &;
 
     [[nodiscard]] const http_response_coding_policy& coding_policy() const& noexcept RUVIA_LIFETIMEBOUND {
-        return coding_policy_;
+        static constexpr http_response_coding_policy disabled = http_response_coding_policy::disabled();
+        return router_scope_.response_coding_disabled_ ? disabled : coding_policy_;
     }
     const http_response_coding_policy& coding_policy() const&& = delete;
 

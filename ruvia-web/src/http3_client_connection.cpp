@@ -270,6 +270,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
         }
     } catch (...) {
         if (can_fallback_from_http3(std::current_exception(), fallback, stop, response, initial_deadlines.total_deadline(), self.retired_)) {
+            response.reset_for_retry();
             response.transport_ = http_client_response_transport::unassigned;
             co_return false;
         }
@@ -327,6 +328,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             }
             co_await item.signal_.wait();
         }
+        bool reused_retry = false;
         if (!item.retry_) {
             ex.stream_id_ = *item.id_;
             const bool reused = self.requests_++ != 0;
@@ -334,6 +336,7 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             item.early_ = !self.quic_->handshake_completed();
             item.deadlines_.begin_exchange(false);
             self.schedule(item);
+            std::exception_ptr attempt_failure;
             try {
                 self.submit_request_head(item, request, alt_used);
                 response.request_written_ = true;
@@ -392,25 +395,35 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
                 self.check(item);
             } catch (...) {
                 self.reset_stream(item);
-                throw;
+                attempt_failure = std::current_exception();
+            }
+            if (attempt_failure != nullptr) {
+                const bool connection_lost = !self.usable() || ex.connection_generation_ != self.generation_;
+                if (reused && connection_lost && attempt == 0 && !self.retired_ && !initial_deadlines.total_deadline().expired() && !stop.stop_requested() && can_retry_reused_connection_request(http_client_failure_code(attempt_failure), request, response)) {
+                    reused_retry = true;
+                    item.retry_ = true;
+                } else {
+                    std::rethrow_exception(attempt_failure);
+                }
             }
         }
         if (!item.retry_) {
             co_return true;
         }
-        if (self.usable()) {
-            if ((!may_send_early && !item.rejected_) || attempt != 0 || (item.id_.has_value() && response.has_output())) {
-                throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 early request replay exhausted");
+        if (!reused_retry) {
+            if (self.usable()) {
+                if ((!may_send_early && !item.rejected_) || attempt != 0 || (item.id_.has_value() && response.has_output())) {
+                    throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 early request replay exhausted");
+                }
+            } else if (attempt != 0 || (item.id_.has_value() && response.has_output())) {
+                throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 request was not processed by the server (GOAWAY)");
             }
-        } else if (attempt != 0 || (item.id_.has_value() && response.has_output())) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 request was not processed by the server (GOAWAY)");
         }
         self.reset_stream(item);
         self.release_stream_id(item);
         item.reset_for_retry();
         response.reset_for_retry();
         self.release(response);
-        response.discard_response_body();
         if (!self.usable()) {
             client_exchange_deadline_tracker retry_deadlines = initial_deadlines;
             const auto retry_acquire = retry_deadlines.begin_acquire();
@@ -418,6 +431,9 @@ task<bool> http3_client_connection::execute(const http_client_request_storage& r
             co_await self.connect_handshake(host, false, connect_bound, retry_acquire, stop, &response.abandoned_);
             ex.connection_generation_ = self.generation_;
             self.capture_connection_info(response, false);
+        } else if (ex.connection_generation_ != self.generation_) {
+            ex.connection_generation_ = self.generation_;
+            self.capture_connection_info(response, self.requests_ != 0);
         }
     }
     throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP/3 request attempts exhausted");

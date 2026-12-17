@@ -514,11 +514,13 @@ void http_client_tunnel_state::bind_native_datagrams() noexcept {
 }
 task<std::optional<http_tunnel_input>> http_client_tunnel_state::read_datagram(void* target, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
-    return state_value.body_operation_scope_.attach(state_value.pool_->read_http3_tunnel_input(state_value, std::move(operation)));
+    state_value.require_owner_worker("HTTP client tunnel requires its owner worker");
+    return state_value.body_operation_scope_.attach(http_client_pool::read_http3_tunnel_input(http_client_response(&state_value), std::move(operation)));
 }
 task<bool> http_client_tunnel_state::write_datagram(void* target, std::string_view bytes, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
-    return state_value.tunnel()->output_.output_scope_.attach(state_value.pool_->send_http3_datagram(state_value, bytes, std::move(operation)));
+    state_value.require_owner_worker("HTTP client tunnel requires its owner worker");
+    return state_value.tunnel()->output_.output_scope_.attach(http_client_pool::send_http3_datagram(http_client_response(&state_value), bytes, std::move(operation)));
 }
 #endif
 }  // namespace ruvia::detail

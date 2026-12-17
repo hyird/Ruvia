@@ -411,7 +411,7 @@ TEST(Ruvia, http2_push_reservation_does_not_consume_peer_concurrency_until_respo
     ASSERT_TRUE(first_promise && first_promise->push_promise());
     EXPECT_EQ(first_promise->push_promise()->promised_stream_id_, first_id);
     const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints);
-    EXPECT_EQ(server.submit_interim_response_head(first_id, hints), ruvia::http_submit_status::peer_capability_unavailable);
+    EXPECT_EQ(server.submit_interim_response_head(first_id, hints), ruvia::http_submit_status::peer_stream_limit_reached);
     EXPECT_FALSE(server.wants_write());
 
     ASSERT_EQ(client.submit_max_concurrent_streams(1), ruvia::http_submit_status::accepted);
@@ -431,6 +431,7 @@ TEST(Ruvia, http2_push_reservation_does_not_consume_peer_concurrency_until_respo
     const auto second_promise = client.next_event();
     ASSERT_TRUE(second_promise && second_promise->push_promise());
     EXPECT_EQ(second_promise->push_promise()->promised_stream_id_, second_id);
+    EXPECT_EQ(server.submit_interim_response_head(second_id, hints), ruvia::http_submit_status::peer_stream_limit_reached);
     const auto blocked = server.submit_streaming_response_head(second_id, ruvia::http_response{});
     ASSERT_FALSE(blocked.has_value());
     EXPECT_EQ(blocked.error(), ruvia::http_response_head_error::peer_stream_limit_reached);

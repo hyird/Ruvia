@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -48,9 +47,7 @@ public:
         const int result = nghttp2_hd_inflate_change_table_size(inflater_.get(), bytes);
         if (result != 0) {
             phase_ = phase::poisoned;
-            if (result == NGHTTP2_ERR_NOMEM) {
-                memory_.rethrow_allocation_failure();
-            }
+            memory_.throw_if_nomem(result, NGHTTP2_ERR_NOMEM);
             throw std::invalid_argument("invalid HPACK dynamic table size");
         }
     }
@@ -69,7 +66,7 @@ public:
 
         bool rejected = phase_ == phase::rejected;
         phase_ = phase::decoding;
-        std::exception_ptr callback_failure;
+        c_callback_failure_slot callback_failure;
         const auto* cursor = reinterpret_cast<const std::uint8_t*>(fragment.data());
         auto remaining = fragment.size();
         for (;;) {
@@ -77,13 +74,11 @@ public:
             int flags = 0;
             const auto consumed = nghttp2_hd_inflate_hd3(inflater_.get(), &field, &flags, cursor, remaining, end_headers ? 1 : 0);
             if (consumed < 0) {
-                if (callback_failure) {
+                if (callback_failure.has_failure()) {
                     break;
                 }
                 phase_ = phase::poisoned;
-                if (consumed == NGHTTP2_ERR_NOMEM) {
-                    memory_.rethrow_allocation_failure();
-                }
+                memory_.throw_if_nomem(consumed, NGHTTP2_ERR_NOMEM);
                 return hpack_decode_status::compression_error;
             }
             cursor += consumed;
@@ -96,7 +91,7 @@ public:
                 } catch (...) {
                     // Drain without calling user code again. The wrapper may now
                     // own a different inflater, so settle on this state alone.
-                    callback_failure = std::current_exception();
+                    callback_failure.record_current();
                     rejected = true;
                 }
             }
@@ -108,9 +103,9 @@ public:
                 break;
             }
         }
-        if (callback_failure) {
+        if (callback_failure.has_failure()) {
             phase_ = phase::poisoned;
-            std::rethrow_exception(callback_failure);
+            callback_failure.rethrow_if_failed();
         }
         if (end_headers) {
             phase_ = phase::ready;
@@ -143,9 +138,7 @@ private:
     [[nodiscard]] inflater_owner create_inflater() {
         nghttp2_hd_inflater* inflater = nullptr;
         const int result = nghttp2_hd_inflate_new2(&inflater, &memory_table_);
-        if (result == NGHTTP2_ERR_NOMEM) {
-            memory_.rethrow_allocation_failure();
-        }
+        memory_.throw_if_nomem(result, NGHTTP2_ERR_NOMEM);
         if (result != 0) {
             throw std::runtime_error("nghttp2 failed to create an HPACK inflater");
         }
@@ -179,12 +172,9 @@ public:
             throw std::logic_error("HPACK encoder is poisoned until reset");
         }
         const int result = nghttp2_hd_deflate_change_table_size(deflater_.get(), bytes);
-        if (result == NGHTTP2_ERR_NOMEM) {
-            poisoned_ = true;
-            memory_.rethrow_allocation_failure();
-        }
         if (result != 0) {
             poisoned_ = true;
+            memory_.throw_if_nomem(result, NGHTTP2_ERR_NOMEM);
             throw std::invalid_argument("invalid HPACK encoder dynamic table size");
         }
     }
@@ -203,9 +193,7 @@ public:
         if (encoded < 0) {
             output.resize(previous_size);
             poisoned_ = true;
-            if (encoded == NGHTTP2_ERR_NOMEM) {
-                memory_.rethrow_allocation_failure();
-            }
+            memory_.throw_if_nomem(encoded, NGHTTP2_ERR_NOMEM);
             throw std::length_error("nghttp2 rejected the HPACK field block");
         }
         output.resize(previous_size + static_cast<std::size_t>(encoded));
@@ -286,9 +274,7 @@ private:
     [[nodiscard]] deflater_owner create_deflater(std::uint32_t max_dynamic_table_bytes, bool suppress_initial_zero_update) {
         nghttp2_hd_deflater* raw = nullptr;
         const int result = nghttp2_hd_deflate_new2(&raw, max_dynamic_table_bytes, &memory_table_);
-        if (result == NGHTTP2_ERR_NOMEM) {
-            memory_.rethrow_allocation_failure();
-        }
+        memory_.throw_if_nomem(result, NGHTTP2_ERR_NOMEM);
         if (result != 0) {
             throw std::runtime_error("nghttp2 failed to create an HPACK deflater");
         }
@@ -297,9 +283,7 @@ private:
         if (suppress_initial_zero_update) {
             std::array<std::uint8_t, 8> announcement{};
             const auto primed = nghttp2_hd_deflate_hd2(deflater.get(), announcement.data(), announcement.size(), nullptr, 0);
-            if (primed == NGHTTP2_ERR_NOMEM) {
-                memory_.rethrow_allocation_failure();
-            }
+            memory_.throw_if_nomem(primed, NGHTTP2_ERR_NOMEM);
             if (primed < 0) {
                 throw std::runtime_error("nghttp2 failed to prime the HPACK deflater");
             }

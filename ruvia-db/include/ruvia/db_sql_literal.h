@@ -209,8 +209,9 @@ namespace ruvia::detail {
 
 // PostgreSQL differs from MariaDB in the constructs that can hide a statement
 // separator: ordinary strings and quoted identifiers use doubled delimiters,
-// not backslash escapes, and '#' is an operator byte rather than a comment
-// opener. Escape strings keep the explicit E'...' backslash rule.
+// not backslash escapes, and '#' and '`' are operator bytes rather than
+// comment or quote delimiters. Escape strings keep the explicit E'...'
+// backslash rule.
 [[nodiscard]] constexpr std::size_t skip_postgresql_sql_atom(std::string_view sql, std::size_t index) noexcept {
     const auto size = sql.size();
     if (index >= size) {
@@ -234,12 +235,6 @@ namespace ruvia::detail {
         case '\'':
         case '"':
             return skip_sql_quoted_run(sql, index, sql[index], false);
-        case '`':
-            // PostgreSQL does not use backtick identifiers, but stepping over a
-            // MariaDB-style quoted identifier keeps backend-specific migrations
-            // from being rejected just because an otherwise opaque identifier
-            // contains the wanted byte.
-            return skip_sql_quoted_run(sql, index, '`', false);
         case '-':
             if (index + 1 < size && sql[index + 1] == '-') {
                 return skip_sql_line_comment(sql, index + 2, true);

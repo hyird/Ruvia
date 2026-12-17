@@ -1709,4 +1709,210 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     resetting.join();
 }
 
+TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
+    asio::io_context io;
+    auto attachment = ruvia::event_loop_attachment(io);
+    const auto loop = attachment.loop();
+    shared_port_reservation reservation(io);
+    const ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
+
+    std::size_t retry_attempts = 0;
+    std::size_t reset_attempts = 0;
+    std::size_t post_attempts = 0;
+    ruvia::worker_signal udp_server_ready(loop.worker());
+
+    const auto run = [&]() -> ruvia::task<void> {
+        ruvia::http_server server(
+            loop,
+            {.request_stream_ = [&](ruvia::request_stream& stream) -> ruvia::task<void> {
+            const auto path = stream.request().path();
+            if (stream.tunnel_requested()) {
+                auto* tunnel = co_await stream.accept_tunnel();
+                if (tunnel == nullptr) {
+                    co_return;
+                }
+                auto udp = tunnel->udp();
+                if (const auto first = co_await udp.read()) {
+                    co_await udp.write(first->text());
+                    udp_server_ready.notify();
+                }
+                while (const auto next = co_await udp.read()) {
+                    co_await udp.write(next->text());
+                }
+                co_return;
+            }
+            if (path == "/hello") {
+                stream.respond(stream.text("hello"));
+                co_return;
+            }
+            if (path == "/retry-once") {
+                if (++retry_attempts == 1) {
+                    stream.abort_connection();
+                    co_return;
+                }
+                stream.respond(stream.text("retried-ok"));
+                co_return;
+            }
+            if (path == "/single-reset") {
+                ++reset_attempts;
+                stream.reset_stream();
+                co_return;
+            }
+            if (path == "/no-retry") {
+                ++post_attempts;
+                stream.abort_connection();
+                co_return;
+            }
+            stream.respond(stream.text("missing", {.status_ = ruvia::http_status::not_found}));
+        }});
+        server.append_listener({
+            .address_ = "127.0.0.1",
+            .https_ = reservation.port(),
+            .http3_ = reservation.port(),
+            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}},
+            .dispatch_ = ruvia::listener_dispatch::request_stream,
+        });
+
+        const std::string base_url = "https://localhost:" + std::to_string(reservation.port());
+        const auto make_h3_cfg = [&] {
+            ruvia::http_client_config cfg{.base_url_ = base_url};
+            cfg.versions_ = ruvia::http_client_versions{.http1_ = false, .http2_ = false, .http3_ = true};
+            cfg.connection_limits_.max_open_ = 1;
+            cfg.connect_timeout_ = 5s;
+            cfg.acquire_timeout_ = 5s;
+            cfg.read_timeout_ = 5s;
+            cfg.write_timeout_ = 5s;
+            cfg.request_timeout_ = 10s;
+            cfg.tls_.ca_file_ = identity.ca_file_;
+            return cfg;
+        };
+
+        std::exception_ptr failure;
+        try {
+            co_await server.start();
+
+            // Part A: HTTP/3 client UDP tunnel datagram read/write safety across and after client.shutdown().
+            {
+                ruvia::http_client udp_client(loop, make_h3_cfg());
+                auto opened1 = unwrap_client(co_await udp_client.executor().connect_udp("/.well-known/masque/udp/echo.test/53/").open());
+                auto opened2 = unwrap_client(co_await udp_client.executor().connect_udp("/.well-known/masque/udp/echo.test/53/").open());
+                auto opened3 = unwrap_client(co_await udp_client.executor().connect_udp("/.well-known/masque/udp/echo.test/53/").open());
+                auto* tunnel1 = opened1.tunnel();
+                auto* tunnel2 = opened2.tunnel();
+                auto* tunnel3 = opened3.tunnel();
+                EXPECT_NE(tunnel1, nullptr);
+                EXPECT_NE(tunnel2, nullptr);
+                EXPECT_NE(tunnel3, nullptr);
+                if (tunnel1 != nullptr && tunnel2 != nullptr && tunnel3 != nullptr) {
+                    auto udp1 = tunnel1->stream().udp();
+                    auto udp2 = tunnel2->stream().udp();
+                    auto udp3 = tunnel3->stream().udp();
+                    co_await udp1.write("ping");
+                    const auto echoed = co_await udp1.read();
+                    EXPECT_TRUE(echoed.has_value() && echoed->text() == "ping");
+
+                    // Create cold datagram tasks before shutdown so they enter
+                    // read_datagram/write_datagram after shutdown sets pool_ == nullptr.
+                    auto deferred_read = udp2.read();
+                    auto deferred_write = udp3.write("after-shutdown");
+
+                    std::optional<std::error_code> suspended_read_error;
+                    ruvia::task_group readers(loop.worker());
+                    const auto run_reader = [&]() -> ruvia::task<void> {
+                        try {
+                            (void)co_await udp1.read();
+                        } catch (const ruvia::http_client_error& error) {
+                            suspended_read_error = error.code();
+                        }
+                    };
+                    readers.spawn(run_reader());
+                    (void)co_await ruvia::sleep_for(loop.worker(), 15ms);
+                    co_await udp_client.shutdown();
+                    co_await readers.join();
+                    EXPECT_TRUE(suspended_read_error == std::make_error_code(std::errc::operation_canceled) || suspended_read_error == ruvia::make_error_code(ruvia::http_client_errc::closing));
+
+                    // Awaiting deferred datagram tasks after shutdown (pool_ == nullptr) must fail cleanly, never SIGSEGV.
+                    bool post_read_failed = false;
+                    try {
+                        (void)co_await std::move(deferred_read);
+                    } catch (const std::logic_error&) {
+                        post_read_failed = true;
+                    } catch (const ruvia::http_client_error& error) {
+                        post_read_failed = error.code() == std::make_error_code(std::errc::operation_canceled) || error.code() == ruvia::make_error_code(ruvia::http_client_errc::closing);
+                    }
+                    EXPECT_TRUE(post_read_failed);
+
+                    bool post_write_failed = false;
+                    try {
+                        co_await std::move(deferred_write);
+                    } catch (const std::logic_error&) {
+                        post_write_failed = true;
+                    } catch (const ruvia::http_client_error& error) {
+                        post_write_failed = error.code() == ruvia::make_error_code(ruvia::http_client_errc::closing);
+                    }
+                    EXPECT_TRUE(post_write_failed);
+                } else {
+                    co_await udp_client.shutdown();
+                }
+            }
+
+            // Part B: HTTP/3 reused-connection retry on connection abort, without retrying single-stream reset or POST.
+            {
+                ruvia::http_client retry_client(loop, make_h3_cfg());
+                std::exception_ptr retry_failure;
+                try {
+                    auto warm = unwrap_client(co_await retry_client.executor().get("/hello").send());
+                    EXPECT_EQ(warm.status(), ruvia::http_status::ok);
+                    const auto first_conn_id = warm.connection_info().id_;
+                    EXPECT_FALSE(warm.connection_info().reused_);
+                    const auto warm_body = unwrap_client(co_await warm.bytes());
+                    EXPECT_EQ(warm_body.text(), "hello");
+
+                    auto retried = unwrap_client(co_await retry_client.executor().get("/retry-once").send());
+                    EXPECT_EQ(retried.status(), ruvia::http_status::ok);
+                    EXPECT_EQ(retry_attempts, 2U);
+                    const auto second_conn_id = retried.connection_info().id_;
+                    EXPECT_NE(second_conn_id, first_conn_id);
+                    EXPECT_FALSE(retried.connection_info().reused_);
+                    const auto retried_body = unwrap_client(co_await retried.bytes());
+                    EXPECT_EQ(retried_body.text(), "retried-ok");
+
+                    // Single-stream reset on a healthy QUIC connection must not retry or close the connection.
+                    const auto reset_resp = co_await retry_client.executor().get("/single-reset").send();
+                    EXPECT_FALSE(reset_resp.has_value());
+                    EXPECT_EQ(reset_attempts, 1U);
+
+                    auto still_same = unwrap_client(co_await retry_client.executor().get("/hello").send());
+                    EXPECT_EQ(still_same.status(), ruvia::http_status::ok);
+                    EXPECT_EQ(still_same.connection_info().id_, second_conn_id);
+                    EXPECT_TRUE(still_same.connection_info().reused_);
+                    const auto same_body = unwrap_client(co_await still_same.bytes());
+                    EXPECT_EQ(same_body.text(), "hello");
+
+                    // Non-idempotent POST must not retry on connection abort.
+                    const auto post_resp = co_await retry_client.executor().post("/no-retry").body("payload").send();
+                    EXPECT_FALSE(post_resp.has_value());
+                    EXPECT_EQ(post_attempts, 1U);
+                } catch (...) {
+                    retry_failure = std::current_exception();
+                }
+                co_await retry_client.shutdown();
+                if (retry_failure) {
+                    std::rethrow_exception(retry_failure);
+                }
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await server.shutdown();
+        attachment.request_stop();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    };
+    auto root = loop.submit(run()).take_value();
+    attachment.run();
+    std::move(root).take_value();
+}
+
 }  // namespace http3_serving_test

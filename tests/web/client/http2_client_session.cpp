@@ -1982,4 +1982,80 @@ TEST(Ruvia, http_client_retries_over_http11_after_http11_required) {
     EXPECT_TRUE(offered_h2 == std::vector<bool>({true, false}));
 }
 
+TEST(Ruvia, http2_downgrade_retry_clears_prior_informational_responses) {
+    using namespace http_client_pool_test;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    test_worker worker(io);
+    ruvia::test::tls_identity identity("localhost");
+    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), [](SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in, unsigned int inlen, void*) -> int {
+        const unsigned char* http11 = nullptr;
+        for (unsigned int pos = 0; pos < inlen;) {
+            const unsigned int len = in[pos++];
+            if (pos + len > inlen) {
+                break;
+            }
+            const std::string_view protocol(reinterpret_cast<const char*>(in + pos), len);
+            if (protocol == "h2") {
+                *out = in + pos;
+                *outlen = static_cast<unsigned char>(len);
+                return SSL_TLSEXT_ERR_OK;
+            }
+            if (protocol == "http/1.1") {
+                http11 = in + pos;
+            }
+            pos += len;
+        }
+        if (http11 != nullptr) {
+            *out = http11;
+            *outlen = 8;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        return SSL_TLSEXT_ERR_NOACK;
+    }, nullptr);
+    scripted_origin origin(io, worker.worker_);
+    using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
+    const auto script = [&]() -> asio::awaitable<void> {
+        {
+            tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+            co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+            http2_origin_connection<tls_stream> refusing(origin, std::move(stream));
+            (void)co_await refusing.flush();
+            auto req = co_await refusing.next_request();
+            const std::array hints{ruvia::http_header_view("link", "</stale.css>; rel=preload")};
+            if (refusing.connection().submit_interim_response_head(req.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints)) != ruvia::http_submit_status::accepted) {
+                throw std::runtime_error("scripted HTTP/2 103 rejected");
+            }
+            (void)co_await refusing.flush();
+            refusing.refuse(std::move(req), ruvia::http2_error_code::http11_required);
+            (void)co_await refusing.flush();
+            co_await refusing.read_until_end();
+        }
+        tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+        origin.watch(stream.lowest_layer());
+        co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+        std::string request{};
+        co_await asio::async_read_until(stream, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+        constexpr std::string_view response = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nh1-clean";
+        co_await asio::async_write(stream, asio::buffer(response), asio::use_awaitable);
+    };
+    origin.start(script());
+    const std::string config_url = "https://localhost:" + std::to_string(origin.port());
+    ruvia::http_client_config config{.base_url_ = config_url};
+    config.tls_.ca_file_ = identity.ca_file_;
+    config.connection_limits_.max_open_ = 1;
+    config.request_timeout_ = std::chrono::seconds(5);
+    ruvia::http_client client(worker.attachment_.loop(), config);
+    ruvia::task_group requests(worker.worker_);
+    auto operation = [&]() -> ruvia::task<void> {
+        co_await run_against(client, origin, requests, [&]() -> ruvia::task<void> {
+            auto response = unwrap_client(co_await client.executor().get("/first").send());
+            EXPECT_TRUE(response.protocol_version() == ruvia::http_protocol_version::http11);
+            EXPECT_TRUE(response.informational_responses().empty());
+            EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "h1-clean");
+        });
+    };
+    run_operation(worker, io, operation);
+    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
+}
+
 }  // namespace http2_client_session_tests

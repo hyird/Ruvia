@@ -308,7 +308,8 @@ private:
         }
         if (expected == phase::suspended && phase_.compare_exchange_strong(expected, phase::ready_after_suspend, std::memory_order_acq_rel, std::memory_order_acquire)) {
             if constexpr (worker_bound) {
-                worker_.defer_resume(continuation);
+                const auto worker = worker_;
+                worker.defer_resume(continuation);
             } else {
                 continuation.resume();
             }

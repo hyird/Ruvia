@@ -369,16 +369,30 @@ void http_client_response_state::set_trailers(http_header_block&& fields) {
 }
 
 void http_client_response_state::reset_for_retry() noexcept {
+    status_ = http_received_status{http_status::ok};
+    protocol_version_ = http_protocol_version::http11;
+    response_body_plan_.reset();
+    framing_ = http_client_response_framing::none;
+    content_length_.reset();
     headers_ = {};
     headers_reservation_.clear();
     trailers_ = {};
     trailers_reservation_.clear();
     informational_.clear();
+    discard_response_body();
+    consumed_body_bytes_ = 0;
     if (auto* ex = exchange_control()) {
         ex->informational_budget_ = {};
         ex->informational_heap_ = 0;
         ex->informational_delivered_ = 0;
+        ex->informational_phase_ = http_client_informational_delivery_phase::idle;
+        ex->informational_stop_requested_ = false;
+        ex->informational_abort_.reset();
     }
+    request_written_ = false;
+    head_ready_ = false;
+    body_decoded_ = false;
+    body_decode_blocks_forwarding_ = false;
     informational_failed_ = false;
     informational_reservation_.shrink_to(saturating_mul(informational_.capacity(), sizeof(http_client_informational_response)));
 }

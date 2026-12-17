@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/db_entity.h"
+#include "ruvia/db_executor.h"
 #include "ruvia/db_pg_query.h"
 #include "ruvia/db_query.h"
 
@@ -1403,6 +1404,108 @@ TEST(Ruvia, pg_query_and_pg_expr_compose_postgresql_extensions_cleanly) {
     EXPECT_TRUE(statement.sql().find("ON CONFLICT (\"id\") WHERE (\"kind\" ILIKE ") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("DO UPDATE SET \"payload\" = (\"payload\" || excluded.\"payload\")") != std::string_view::npos);
     EXPECT_TRUE(statement.sql().find("WHERE ((\"e\".\"payload\" ->> ") != std::string_view::npos);
+}
+
+}  // namespace
+
+namespace pg_enum_array_regression_test {
+
+enum class user_role : std::uint8_t {
+    viewer,
+    editor,
+    admin,
+};
+
+RUVIA_ENUM(
+    user_role,
+    RUVIA_ENUM_VALUE(user_role::viewer, "viewer"),
+    RUVIA_ENUM_VALUE(user_role::editor, "editor"),
+    RUVIA_ENUM_VALUE(user_role::admin, "admin"));
+
+RUVIA_DB_ENTITY(
+    role_members_entity,
+    "role_members",
+    ruvia::db_column<"roles", std::vector<user_role>, ruvia::db_column_options{.enum_name_ = ruvia::fixed_string{"user_role"}}>);
+
+RUVIA_DB_ENTITY(
+    qualified_role_members_entity,
+    "qualified_role_members",
+    ruvia::db_column<"roles", std::vector<user_role>, ruvia::db_column_options{.enum_name_ = ruvia::fixed_string{"app.user_role"}}>);
+
+}  // namespace pg_enum_array_regression_test
+
+namespace {
+
+TEST(Ruvia, pg_field_reference_array_predicates_cast_to_named_enum_array) {
+    using pg_enum_array_regression_test::qualified_role_members_entity;
+    using pg_enum_array_regression_test::role_members_entity;
+    using pg_enum_array_regression_test::user_role;
+
+    const auto roles = pg_column(role_members_entity::column<"roles">());
+    {
+        db_query query;
+        const auto pred = roles.array_contains({user_role::editor, user_role::admin});
+        query.from("role_members").where(pred.expression(query));
+        const auto stmt = query.compile(db_driver::postgresql);
+        EXPECT_EQ(stmt.sql(), R"(SELECT * FROM "role_members" WHERE ("role_members"."roles" @> CAST(ARRAY[$1, $2] AS "user_role"[])))");
+        ASSERT_EQ(stmt.params().size(), std::size_t{2});
+        EXPECT_EQ(stmt.params()[0].text(), "editor");
+        EXPECT_EQ(stmt.params()[1].text(), "admin");
+    }
+    {
+        db_query query;
+        const auto pred = roles.array_contained_by({});
+        query.from("role_members").where(pred.expression(query));
+        const auto stmt = query.compile(db_driver::postgresql);
+        EXPECT_EQ(stmt.sql(), R"(SELECT * FROM "role_members" WHERE ("role_members"."roles" <@ CAST(ARRAY[] AS "user_role"[])))");
+        EXPECT_TRUE(stmt.params().empty());
+    }
+    {
+        db_query query;
+        const std::vector<user_role> wanted{user_role::viewer};
+        const auto pred = roles.array_overlap(wanted);
+        query.from("role_members").where(pred.expression(query));
+        const auto stmt = query.compile(db_driver::postgresql);
+        EXPECT_EQ(stmt.sql(), R"(SELECT * FROM "role_members" WHERE ("role_members"."roles" && CAST(ARRAY[$1] AS "user_role"[])))");
+        ASSERT_EQ(stmt.params().size(), std::size_t{1});
+        EXPECT_EQ(stmt.params()[0].text(), "viewer");
+    }
+    {
+        db_query query;
+        const auto qualified_roles = pg_column(qualified_role_members_entity::column<"roles">());
+        const auto pred = qualified_roles.array_contains({user_role::admin});
+        query.from("qualified_role_members").where(pred.expression(query));
+        const auto stmt = query.compile(db_driver::postgresql);
+        EXPECT_EQ(stmt.sql(), R"(SELECT * FROM "qualified_role_members" WHERE ("qualified_role_members"."roles" @> CAST(ARRAY[$1] AS "app"."user_role"[])))");
+        ASSERT_EQ(stmt.params().size(), std::size_t{1});
+        EXPECT_EQ(stmt.params()[0].text(), "admin");
+    }
+}
+
+TEST(Ruvia, postgresql_backtick_operator_does_not_swallow_positional_parameters) {
+    // In PostgreSQL '`' is an operator byte, not a quote delimiter, so a
+    // positional parameter after '`' must still be detected by raw_sql() and
+    // counted by compile-time SQL literal validation.
+    db_query rejected;
+    rejected.select(db_expr::raw_sql("a ` $1")).from("items");
+    EXPECT_TRUE(testing::throws_on([&] {
+        (void)rejected.compile(db_driver::postgresql);
+    }));
+
+    db_query allowed;
+    allowed.select(db_expr::raw_sql("a ` b")).from("items");
+    const auto allowed_stmt = allowed.compile(db_driver::postgresql);
+    EXPECT_EQ(allowed_stmt.sql(), R"(SELECT (a ` b) FROM "items")");
+
+    // Instantiate compile-time placeholder checking for PostgreSQL backtick operator SQL.
+    const auto check_literal = [](const db_executor& db) -> task<db_rows> {
+        return db.query<"SELECT a ` $1 FROM items", db_driver::postgresql>(42);
+    };
+    (void)check_literal;
+    const auto check_unspecified_literal = [](const db_executor& db) -> task<db_rows> {
+        return db.query<"SELECT a ` $1 FROM items">(42);
+    };
+    (void)check_unspecified_literal;
 }
 
 }  // namespace

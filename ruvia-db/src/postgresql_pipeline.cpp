@@ -571,6 +571,7 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
         // executed and survive if the caller rolls back to an earlier
         // SAVEPOINT and commits.
         batch.possibly_applied_ = explicit_transaction ? (std::max)(batch.committed_prefix_, recv_cmd_idx) : batch.committed_prefix_;
+        progress.sent_end_ = batch.possibly_applied_;
         update_commit_progress();
     };
 
@@ -696,6 +697,9 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
         }
         encoder.encode(commands[i].statement_.params_);
         const bool forced = !force_prepare.empty() && force_prepare[i] != 0U;
+        if (!server_failed) {
+            progress.sent_end_ = i + 1U;
+        }
         ent.flight_ = queue_statement(pool, index, commands[i].statement_.sql_, encoder, commands[i].policy_, forced);
         entries.push_back(std::move(ent));
         while (flush_postgresql(*connection)) {
