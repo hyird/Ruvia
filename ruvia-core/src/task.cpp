@@ -11,6 +11,7 @@
 
 #include "ruvia/capability_scope.h"
 #include "ruvia/worker_runtime.h"
+#include "scoped_task_node.h"
 #include "task_allocator.h"
 #include "worker_dispatcher.h"
 
@@ -28,11 +29,31 @@ void task_frame_deallocate(void* pointer) noexcept {
     }
 }
 
+bool scoped_task_header::has_live_frame() const noexcept {
+    return static_cast<const scoped_task_node*>(this)->has_live_frame_impl();
+}
+
+bool scoped_task_header::forbids_owner_move() const noexcept {
+    return static_cast<const scoped_task_node*>(this)->forbids_owner_move_impl();
+}
+
+void scoped_task_header::terminate_contract_violation() noexcept {
+    std::terminate();
+}
+
+void scoped_task_header::check_start_worker(const worker_ref* destination) const {
+    static_cast<const scoped_task_node*>(this)->check_start_worker_impl(destination);
+}
+
+void scoped_task_header::retire_owner() noexcept {
+    static_cast<scoped_task_node*>(this)->retire_owner_impl();
+}
+
 scoped_task_node::scoped_task_node(void* coroutine_address, const worker_ref& worker) noexcept :
-    coroutine_address_(coroutine_address),
+    scoped_task_header(coroutine_address),
     dispatcher_(worker_dispatcher::of(worker)->weak_from_this()) {}
 
-void scoped_task_node::check_start_worker(const worker_ref* destination) const {
+void scoped_task_node::check_start_worker_impl(const worker_ref* destination) const {
     if (phase_.load(std::memory_order_acquire) == scope_phase::expired) {
         return;
     }
@@ -51,10 +72,6 @@ void scoped_task_node::dec_ref() noexcept {
     }
 }
 
-void scoped_task_node::terminate_contract_violation() noexcept {
-    std::terminate();
-}
-
 void scoped_task_node::destroy_coroutine_frame() noexcept {
     if (void* address = std::exchange(coroutine_address_, nullptr)) {
         const auto coroutine = std::coroutine_handle<>::from_address(address);
@@ -65,7 +82,7 @@ void scoped_task_node::destroy_coroutine_frame() noexcept {
     }
 }
 
-void scoped_task_node::retire_owner() noexcept {
+void scoped_task_node::retire_owner_impl() noexcept {
     const auto phase = phase_.load(std::memory_order_acquire);
     if (phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::retiring) [[unlikely]] {
         const auto dispatcher = dispatcher_.lock();

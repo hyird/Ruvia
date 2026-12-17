@@ -51,7 +51,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_handshake_common.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "server_options.h"

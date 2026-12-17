@@ -5,8 +5,8 @@
 #include "http_field_kind.h"
 #include "http_message_access.h"
 #include "http_response_framing.h"
-#include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 
 namespace ruvia {
 

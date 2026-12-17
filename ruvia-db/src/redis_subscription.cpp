@@ -41,7 +41,7 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
     if (options_.stop_token_.stoppable()) {
         cancellation_ticket_ = owner_.cancellations_.insert(this);
         try {
-            cancellation_.emplace(owner_.cancellation_target_, cancellation_id_, cancellation_ticket_);
+            cancellation_.bind(owner_.cancellation_target_, cancellation_id_, cancellation_ticket_);
         } catch (...) {
             (void)owner_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
             throw;
@@ -55,9 +55,9 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
     }
     // An already-requested stop is delivered inline, so the connection must
     // be linked and addressable by its ticket first.
-    if (cancellation_.has_value()) {
+    if (cancellation_.bound()) {
         try {
-            cancellation_->arm(options_.stop_token_);
+            cancellation_.arm(options_.stop_token_);
         } catch (...) {
             cancellation_.reset();
             if (cancellation_ticket_ != 0) {

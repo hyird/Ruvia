@@ -135,7 +135,7 @@ private:
     capability_scope scope_;
     // Declared last: it is armed with the stop token once the connection is
     // linked and is released before any other member is destroyed.
-    std::optional<worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>>> cancellation_;
+    worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>> cancellation_;
 };
 
 // The live Pub/Sub connections of one alias on one worker. Owned by

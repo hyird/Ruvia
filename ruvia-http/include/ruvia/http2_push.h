@@ -6,7 +6,7 @@
 #include <string>
 
 #include "ruvia/http_header.h"
-#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_protocol.h"
 
 namespace ruvia {
 

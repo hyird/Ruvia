@@ -209,7 +209,7 @@ private:
     std::uint64_t id_{};
     worker_timer_registration timer_;
     // Declared last: its reset joins a pending stop callback first.
-    std::optional<worker_cancellation_registration<worker_cancellation_target<operation_abort_source>>> cancellation_;
+    worker_cancellation_registration<worker_cancellation_target<operation_abort_source>> cancellation_;
 };
 
 // One operation made of several interruptible steps: each step runs with the

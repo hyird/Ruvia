@@ -12,7 +12,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
@@ -186,49 +185,15 @@ public:
 
     void abandon_unstarted() noexcept;
 
-    template <typename callback_type>
+    static void launch_worker_task(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete)
         requires std::is_void_v<t_type>
-    static void launch_worker_task(worker_ref worker_value, task<void>&& task_value, callback_type on_complete) {
-        task_start_access::check_worker(task_value, &worker_value);
-        struct runner final : worker_completion_node {
-            runner(worker_ref worker_in, task<void> task_in, callback_type on_complete_in) :
-                worker_(std::move(worker_in)),
-                task_(std::move(task_in)),
-                on_complete_(std::move(on_complete_in)) {}
-
-            static void on_complete(void* raw) noexcept {
-                auto* const self = static_cast<runner*>(raw);
-                self->run_ = &deliver;
-                const worker_ref worker = self->worker_;
-                if (!worker.enqueue_completion(*self)) {
-                    report_unhandled_failure("worker cleanup task", std::make_exception_ptr(std::logic_error("worker context detached during cleanup task")));
-                    std::terminate();
-                }
-            }
-
-            static void deliver(worker_completion_node* node) noexcept {
-                std::unique_ptr<runner> self(static_cast<runner*>(node));
-                self->task_.prepare_direct_completion();
-                auto failure = self->task_.coroutine().promise().take_failure();
-                self->task_.finish_direct_completion();
-                auto callback = std::move(self->on_complete_);
-                self.reset();
-                callback(std::move(failure));
-            }
-
-            worker_ref worker_;
-            task<void> task_;
-            callback_type on_complete_;
-        };
-        auto owned = std::make_unique<runner>(std::move(worker_value), std::move(task_value), std::move(on_complete));
-        auto* const raw = owned.get();
-        raw->task_.prepare_direct_start();
-        raw->task_.set_completion(raw, &runner::on_complete);
-        owned.release();
-        raw->task_.start();
+    {
+        launch_worker_task_impl(std::move(worker_value), std::move(task_value), std::move(on_complete));
     }
 
 private:
+    static void launch_worker_task_impl(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete);
+
     static void on_complete(void* raw) noexcept {
         auto* state = static_cast<root_task_state*>(raw);
         const worker_ref bound_worker = state->completion().worker();
@@ -273,6 +238,9 @@ private:
     std::optional<task<t_type>> task_;
     std::shared_ptr<root_task_state> self_pin_;
 };
+
+template <>
+void root_task_state<void>::launch_worker_task_impl(worker_ref worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete);
 
 }  // namespace detail
 

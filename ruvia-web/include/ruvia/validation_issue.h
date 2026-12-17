@@ -146,6 +146,18 @@ concept json_parsable = std::same_as<t_type, std::remove_cvref_t<t_type>> && req
 
 namespace detail {
 
+template <json_serializable value_type>
+[[nodiscard]] std::string serialize_json_value(const value_type& value) {
+    using raw_type = std::remove_cvref_t<value_type>;
+    if constexpr (requires(const raw_type& v) {
+                      { json_model_codec<raw_type>::serialize(v) } -> std::same_as<std::string>;
+                  }) {
+        return json_model_codec<raw_type>::serialize(value);
+    } else {
+        return to_json(value);
+    }
+}
+
 void validate_model_parse_options(const model_parse_options& options);
 
 namespace model {

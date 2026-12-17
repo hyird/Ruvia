@@ -29,6 +29,7 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/validation_issue.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
@@ -612,13 +613,7 @@ public:
 
     template <json_serializable t_type>
     [[nodiscard]] http_response json(const t_type& value, response_options options = {}) const {
-        if constexpr (requires(const t_type& v) {
-                          { json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
-                      }) {
-            return json_serialized(json_model_codec<t_type>::serialize(value), options);
-        } else {
-            return json_serialized(to_json(value), options);
-        }
+        return json_serialized(detail::serialize_json_value(value), options);
     }
     [[nodiscard]] http_response json_raw(outbound_bytes body, response_options options = {}) const;
     [[nodiscard]] http_response json_raw(static_text body, response_options options = {}) const;

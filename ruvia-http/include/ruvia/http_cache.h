@@ -15,11 +15,8 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_header_views.h"
-#include "ruvia/http_response.h"
 
 namespace ruvia {
-
-class http_response;
 
 namespace detail {
 struct targeted_cache_control_access;

@@ -1,20 +1,18 @@
 #pragma once
 
-#include <atomic>
 #include <cassert>
 #include <concepts>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
-#include "ruvia/worker_ref.h"
+#include "ruvia/worker_completion_node.h"
 
 #if defined(_MSC_VER)
 #define RUVIA_DETAIL_NOINLINE __declspec(noinline)
@@ -27,6 +25,7 @@
 namespace ruvia {
 
 class capability_scope;
+class worker_ref;
 template <typename t_type>
 class task;
 template <typename t_type>
@@ -44,53 +43,22 @@ class task_promise;
 template <typename t_type, typename handler_type>
 class task_completion_state;
 
-// Heap-allocated only when a task is attached to an capability_scope. Its fixed
-// address lets scope retirement destroy a cold coroutine while leaving a valid
-// control block for the task owner.
-class scoped_task_node final {
-public:
-    enum class scope_phase : std::uint8_t {
-        cold,
-        running,
-        completing,
-        retiring,
-        complete,
-        expired,
-    };
-
-    scoped_task_node(void* coroutine_address, const worker_ref& worker) noexcept;
-
-    ~scoped_task_node() {
-        const auto phase = phase_.load(std::memory_order_acquire);
-        if (scope_ != nullptr || phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::retiring) [[unlikely]] {
-            terminate_contract_violation();
-        }
-    }
-
-    scoped_task_node(const scoped_task_node&) = delete;
-    scoped_task_node& operator=(const scoped_task_node&) = delete;
-    scoped_task_node(scoped_task_node&&) = delete;
-    scoped_task_node& operator=(scoped_task_node&&) = delete;
+// 1-pointer inline header of a heap-allocated scoped_task_node (created only
+// when a task is attached to a capability_scope). The full control block lives
+// in src/scoped_task_node.h so task.h stays free of <atomic>, <memory>, and
+// worker_ref.h while keeping coroutine_address() inline.
+struct scoped_task_header {
+    scoped_task_header(const scoped_task_header&) = delete;
+    scoped_task_header& operator=(const scoped_task_header&) = delete;
+    scoped_task_header(scoped_task_header&&) = delete;
+    scoped_task_header& operator=(scoped_task_header&&) = delete;
 
     [[nodiscard]] void* coroutine_address() const noexcept {
         return coroutine_address_;
     }
 
-    [[nodiscard]] bool has_live_frame() const noexcept {
-        const auto phase = phase_.load(std::memory_order_acquire);
-        return phase == scope_phase::cold || phase == scope_phase::running || phase == scope_phase::completing;
-    }
-
-    [[nodiscard]] bool started() const noexcept {
-        const auto phase = phase_.load(std::memory_order_acquire);
-        return phase == scope_phase::running || phase == scope_phase::completing || phase == scope_phase::complete;
-    }
-
-    [[nodiscard]] bool forbids_owner_move() const noexcept {
-        const auto phase = phase_.load(std::memory_order_acquire);
-        return phase == scope_phase::running || phase == scope_phase::retiring;
-    }
-
+    [[nodiscard]] bool has_live_frame() const noexcept;
+    [[nodiscard]] bool forbids_owner_move() const noexcept;
     void mark_started() noexcept;
 
     [[noreturn]] static RUVIA_DETAIL_NOINLINE void terminate_contract_violation() noexcept;
@@ -100,29 +68,16 @@ public:
     void prepare_completion() noexcept;
     void finish_completion() noexcept;
     void retire_owner() noexcept;
-    void retire_from_scope() noexcept;
 
-private:
-    friend class ::ruvia::capability_scope;
-
-    void inc_ref() noexcept {
-        refs_.fetch_add(1, std::memory_order_relaxed);
-    }
-    void dec_ref() noexcept;
-    void destroy_coroutine_frame() noexcept;
-    void retire_cold_owner() noexcept;
+protected:
+    explicit scoped_task_header(void* coroutine_address) noexcept :
+        coroutine_address_(coroutine_address) {}
+    ~scoped_task_header() = default;
 
     void* coroutine_address_{nullptr};
-    // Snapshot the endpoint without extending its lifetime past scope retirement.
-    const std::weak_ptr<worker_dispatcher> dispatcher_;
-    capability_scope* scope_{nullptr};
-    scoped_task_node* previous_{nullptr};
-    scoped_task_node* next_{nullptr};
-    // Foreign takeover checks may only observe the phase and weak endpoint.
-    std::atomic<scope_phase> phase_{scope_phase::cold};
-    std::atomic<std::uint8_t> refs_{1};
 };
-static_assert(alignof(scoped_task_node) >= 2);
+static_assert(sizeof(scoped_task_header) == sizeof(void*));
+static_assert(alignof(scoped_task_header) >= 2);
 
 [[nodiscard]] void* task_frame_allocate(std::size_t bytes_value, std::size_t alignment);
 void task_frame_deallocate(void* pointer) noexcept;
@@ -187,14 +142,14 @@ public:
 
     void mark_started() noexcept {
         if (started_) [[unlikely]] {
-            scoped_task_node::terminate_contract_violation();
+            scoped_task_header::terminate_contract_violation();
         }
         started_ = true;
     }
 
     void set_continuation(std::coroutine_handle<> continuation) noexcept {
         if (kind_ != task_delivery_kind::none) [[unlikely]] {
-            scoped_task_node::terminate_contract_violation();
+            scoped_task_header::terminate_contract_violation();
         }
         ::new (static_cast<void*>(&storage_.continuation_)) std::coroutine_handle<>(continuation);
         kind_ = task_delivery_kind::continuation;
@@ -202,7 +157,7 @@ public:
 
     void set_completion(void* state_value, void (*completion)(void*) noexcept) noexcept {
         if (kind_ != task_delivery_kind::none) [[unlikely]] {
-            scoped_task_node::terminate_contract_violation();
+            scoped_task_header::terminate_contract_violation();
         }
         ::new (static_cast<void*>(&storage_.callback_)) task_completion_callback{state_value, completion};
         kind_ = task_delivery_kind::callback;
@@ -212,7 +167,7 @@ public:
         requires(allow_scope_spawn)
     {
         if (kind_ != task_delivery_kind::none) [[unlikely]] {
-            scoped_task_node::terminate_contract_violation();
+            scoped_task_header::terminate_contract_violation();
         }
         auto* const node = ::new (static_cast<void*>(&storage_.scope_completion_)) task_group_completion_node{};
         node->next_ = nullptr;
@@ -241,7 +196,7 @@ public:
                 if constexpr (allow_scope_spawn) {
                     complete_task_group_child(storage_.scope_completion_);
                 } else {
-                    scoped_task_node::terminate_contract_violation();
+                    scoped_task_header::terminate_contract_violation();
                 }
                 return std::noop_coroutine();
         }
@@ -420,7 +375,7 @@ private:
 }  // namespace detail
 
 // task is a pointer-sized, structured, lazy coroutine owner. A cold task may be
-// discarded (and optionally attached to an capability_scope) and a completed
+// discarded (and optionally attached to a capability_scope) and a completed
 // task may be destroyed, but a started task must run to completion.
 // Frame allocation happens when the coroutine is called; allocation failure
 // throws std::bad_alloc before a task is returned.
@@ -455,7 +410,7 @@ public:
         if (raw_ == 0 || raw_ == expired_raw) {
             return false;
         }
-        if (is_scoped()) {
+        if (is_scoped()) [[unlikely]] {
             return scoped_node()->has_live_frame();
         }
         return true;
@@ -489,15 +444,15 @@ private:
         return (raw_ & scoped_tag_bit) != 0;
     }
 
-    [[nodiscard]] detail::scoped_task_node* scoped_node() const noexcept {
-        return reinterpret_cast<detail::scoped_task_node*>(raw_ ^ scoped_tag_bit);
+    [[nodiscard]] detail::scoped_task_header* scoped_node() const noexcept {
+        return reinterpret_cast<detail::scoped_task_header*>(raw_ ^ scoped_tag_bit);
     }
 
     [[nodiscard]] void* unscoped_coroutine_address() const noexcept {
         return reinterpret_cast<void*>(raw_);
     }
 
-    void set_scoped_node(detail::scoped_task_node* node) noexcept {
+    void set_scoped_node(detail::scoped_task_header* node) noexcept {
         raw_ = reinterpret_cast<std::uintptr_t>(node) | scoped_tag_bit;
     }
 
@@ -513,10 +468,10 @@ private:
         if (other.raw_ != 0 && other.raw_ != expired_raw) {
             if (other.is_scoped()) [[unlikely]] {
                 if (other.scoped_node()->forbids_owner_move()) [[unlikely]] {
-                    detail::scoped_task_node::terminate_contract_violation();
+                    detail::scoped_task_header::terminate_contract_violation();
                 }
             } else if (other.control().started() && !other.coroutine().done()) [[unlikely]] {
-                detail::scoped_task_node::terminate_contract_violation();
+                detail::scoped_task_header::terminate_contract_violation();
             }
         }
         return std::exchange(other.raw_, 0);
@@ -575,7 +530,7 @@ private:
     void finish_direct_completion() noexcept {
         const auto raw = std::exchange(raw_, 0);
         if ((raw & scoped_tag_bit) != 0) [[unlikely]] {
-            reinterpret_cast<detail::scoped_task_node*>(raw ^ scoped_tag_bit)->finish_completion();
+            reinterpret_cast<detail::scoped_task_header*>(raw ^ scoped_tag_bit)->finish_completion();
             return;
         }
         coroutine_type::from_address(reinterpret_cast<void*>(raw)).destroy();
@@ -587,12 +542,12 @@ private:
             return;
         }
         if ((raw & scoped_tag_bit) != 0) [[unlikely]] {
-            reinterpret_cast<detail::scoped_task_node*>(raw ^ scoped_tag_bit)->retire_owner();
+            reinterpret_cast<detail::scoped_task_header*>(raw ^ scoped_tag_bit)->retire_owner();
             return;
         }
         const auto handle = coroutine_type::from_address(reinterpret_cast<void*>(raw));
         if (!handle.done() && handle.promise().control_.started()) [[unlikely]] {
-            detail::scoped_task_node::terminate_contract_violation();
+            detail::scoped_task_header::terminate_contract_violation();
         }
         handle.destroy();
     }
@@ -639,7 +594,9 @@ public:
     void operator&() const = delete;
 
     [[nodiscard]] bool await_ready() const noexcept {
-        return task_.coroutine().done();
+        // prepare_direct_start() already rejected any started or done task;
+        // a cold task is always suspended at initial_suspend().
+        return false;
     }
 
     [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
@@ -668,16 +625,10 @@ private:
         if (task_.is_scoped()) [[unlikely]] {
             return await_resume_scoped();
         }
-        if (!task_.control().started()) [[unlikely]] {
-            task_.mark_started();
-        }
         return task_.coroutine().promise().result();
     }
 
     RUVIA_DETAIL_NOINLINE t_type await_resume_scoped() {
-        if (!task_.scoped_node()->started()) [[unlikely]] {
-            task_.mark_started();
-        }
         task_.prepare_direct_completion();
         struct complete_guard final {
             explicit complete_guard(task_awaiter& awaiter) noexcept :

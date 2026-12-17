@@ -82,7 +82,10 @@ endif()
 add_library(ruvia-http STATIC ${ruvia_http_sources})
 
 ruvia_configure_library(ruvia-http http)
-target_include_directories(ruvia-http PRIVATE "${PROJECT_SOURCE_DIR}/internal")
+target_include_directories(ruvia-http PRIVATE
+    "${PROJECT_SOURCE_DIR}/internal/common"
+    "${PROJECT_SOURCE_DIR}/internal/http"
+)
 
 target_link_libraries(ruvia-http
     PUBLIC
@@ -145,6 +148,7 @@ set(ruvia_http_headers
     include/ruvia/http_message.h
     include/ruvia/http_multipart.h
     include/ruvia/http_multiplexed_stream.h
+    include/ruvia/http_observation.h
     include/ruvia/http_priority.h
     include/ruvia/http_protocol.h
     include/ruvia/http_proxy_forwarding.h
@@ -156,6 +160,7 @@ set(ruvia_http_headers
     include/ruvia/http_request_expectation.h
     include/ruvia/http_response.h
     include/ruvia/http_response_body.h
+    include/ruvia/http_response_head_error.h
     include/ruvia/http_response_headers.h
     include/ruvia/http_response_stream.h
     include/ruvia/http_server_sent_events.h
@@ -174,6 +179,7 @@ set(ruvia_http_headers
     include/ruvia/websocket_protocol.h
     include/ruvia/websocket_frame.h
     include/ruvia/websocket_handshake.h
+    include/ruvia/websocket_handshake_common.h
 )
 if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_http_headers

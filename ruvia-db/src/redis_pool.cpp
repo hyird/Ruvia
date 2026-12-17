@@ -102,8 +102,8 @@ redis_pool::shared_member::shared_member(redis_pool& pool, redis_request_wire wi
     if (stop_token_.stoppable()) {
         cancellation_ticket_ = pool_.shared_cancellations_.insert(this);
         try {
-            cancellation_.emplace(pool_.shared_cancellation_target_, cancellation_id_, cancellation_ticket_);
-            cancellation_->arm(stop_token_);
+            cancellation_.bind(pool_.shared_cancellation_target_, cancellation_id_, cancellation_ticket_);
+            cancellation_.arm(stop_token_);
         } catch (...) {
             cancellation_.reset();
             if (cancellation_ticket_ != 0) {

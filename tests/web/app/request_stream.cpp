@@ -46,6 +46,7 @@
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_json.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"

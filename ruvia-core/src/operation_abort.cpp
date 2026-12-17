@@ -91,8 +91,8 @@ operation_abort_guard::operation_abort_guard(operation_abort_source& source, con
         next_ = source_.running_;
         source_.running_ = this;
         try {
-            cancellation_.emplace(source_.target_, id_);
-            cancellation_->arm(options.stop_token_);
+            cancellation_.bind(source_.target_, id_);
+            cancellation_.arm(options.stop_token_);
         } catch (...) {
             cancellation_.reset();
             unlink();
@@ -102,7 +102,7 @@ operation_abort_guard::operation_abort_guard(operation_abort_source& source, con
 }
 
 operation_abort_guard::~operation_abort_guard() {
-    if (cancellation_.has_value()) {
+    if (cancellation_.bound()) {
         // Joins a stop callback before this operation leaves the source.
         cancellation_.reset();
         unlink();

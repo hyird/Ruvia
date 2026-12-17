@@ -43,6 +43,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/tls_certificate_store.h"
 #if defined(RUVIA_ENABLE_HTTP3)

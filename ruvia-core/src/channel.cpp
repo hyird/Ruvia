@@ -11,7 +11,6 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
 #include "ruvia/operation_options.h"
 #include "ruvia/wait_result.h"
@@ -98,10 +97,10 @@ channel_state_base::channel_state_base(worker_ref target, std::size_t requested_
 channel_state_base::~channel_state_base() noexcept = default;
 
 std::optional<channel_send_status> channel_state_base::check_open_locked() const noexcept {
-    if (std::holds_alternative<channel_closed>(lifecycle_)) {
+    if (lifecycle_ == channel_lifecycle::closed) {
         return channel_send_status::closed;
     }
-    if (std::holds_alternative<channel_worker_stopping>(lifecycle_) || !worker_.accepting()) {
+    if (lifecycle_ == channel_lifecycle::worker_stopping || !worker_.accepting()) {
         return channel_send_status::worker_stopping;
     }
     return std::nullopt;
@@ -156,7 +155,7 @@ bool channel_state_base::detach_send_waiter_locked(channel_send_waiter_base& wai
 
 void channel_state_base::grant_send_waiters_locked(channel_send_wake_batch& send_wakes) noexcept {
     while (auto* waiter = send_waiters_.front()) {
-        if (!std::holds_alternative<channel_open>(lifecycle_)) {
+        if (lifecycle_ != channel_lifecycle::open) {
             return;
         }
         // The sender's timer, stop callback, or worker shutdown may still
@@ -295,8 +294,8 @@ bool channel_state_base::close_state(bool retire_receiver) noexcept {
         // The first receiver retirement owns the drain, including when a
         // buffered value's destructor closes or destroys the receiver again.
         drain = retire_receiver && !std::exchange(receiver_closed_, true);
-        if (std::holds_alternative<channel_open>(lifecycle_)) {
-            lifecycle_.emplace<channel_closed>();
+        if (lifecycle_ == channel_lifecycle::open) {
+            lifecycle_ = channel_lifecycle::closed;
             // A close cannot overtake a bound that already ended a pending wait.
             complete_receive_waiters_locked(wait_status::closed, true, wakes.receives_);
             complete_send_waiters_locked(channel_send_status::closed, wakes.sends_);
@@ -310,7 +309,7 @@ void channel_state_base::worker_stopping() noexcept {
     channel_wake_batch wakes;
     {
         auto lock = lock_state();
-        lifecycle_.emplace<channel_worker_stopping>();
+        lifecycle_ = channel_lifecycle::worker_stopping;
         complete_receive_waiters_locked(wait_status::worker_stopping, false, wakes.receives_);
         complete_send_waiters_locked(channel_send_status::worker_stopping, wakes.sends_);
     }
@@ -611,17 +610,17 @@ bool channel_receive_waiter_base::await_ready() {
             }
         }
         if (!ready) {
-            if (std::holds_alternative<channel_worker_stopping>(owner_value.lifecycle_)) {
+            if (owner_value.lifecycle_ == channel_lifecycle::worker_stopping) {
                 (void)complete_status(wait_status::worker_stopping);
                 ready = true;
-            } else if (std::holds_alternative<channel_closed>(owner_value.lifecycle_)) {
+            } else if (owner_value.lifecycle_ == channel_lifecycle::closed) {
                 (void)complete_status(wait_status::closed);
                 ready = true;
             } else if (const auto ended = wait_.bounds().ended()) {
                 (void)complete_status(*ended);
                 ready = true;
             } else {
-                assert(std::holds_alternative<channel_open>(owner_value.lifecycle_));
+                assert(owner_value.lifecycle_ == channel_lifecycle::open);
                 owner_value.receive_waiters_.push_back(*this);
             }
         }

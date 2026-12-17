@@ -487,7 +487,7 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
         }
         response.commit_headers(std::move(staged));
     }
-    response.status_code_ = http_status::switching_protocols;
+    detail::http_response_access::set_switching_protocols_status(response);
     return plan_http1_response_stream_head(plan_http_response_body(http_known_method::get, http_status::switching_protocols), http1_request_connection_plan::http11_close(), http1_message_framing::close_delimited());
 }
 

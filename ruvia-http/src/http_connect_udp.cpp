@@ -335,7 +335,7 @@ tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_res
         response.header("Capsule-Protocol", "?1");
     }
     if (version == http_protocol_version::http11) {
-        response.status_code_ = http_status::switching_protocols;
+        detail::http_response_access::set_switching_protocols_status(response);
         response.header(detail::http_connection_field_name, detail::http_connection_upgrade_option);
         response.header("Upgrade", "connect-udp");
     }

@@ -714,7 +714,7 @@ TEST(RuviaHttpPrimitives, structured_parameters_stop_on_rejection_of_the_final_v
 
 TEST(RuviaHttpPrimitives, structured_inner_list_honors_read_only_visitor_rejection) {
     using item = ruvia::http_structured_item;
-    using parser_type = ruvia::http_structured_parser<ruvia::http_structured_text_input>;
+    using parser_type = ruvia::http_structured_parser;
     struct check_limit final {
         bool operator()(const item& element) const {
             return element.integer().value_or(0) < 5;

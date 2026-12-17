@@ -1,6 +1,5 @@
 #pragma once
 
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -24,24 +23,22 @@
 #include "ruvia/http2_push.h"
 #endif
 #include "ruvia/http_authority.h"
-#include "ruvia/http_capsule.h"
 #include "ruvia/http_client_types.h"
-#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
-#include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
-#include "ruvia/http_request_head_view.h"
-#include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/task.h"
+#include "ruvia/validation_issue.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_protocol.h"
+#include "ruvia/worker_ref.h"
 namespace ruvia {
 
 class body_reader;
@@ -757,15 +754,7 @@ public:
     }
     template <json_serializable value_type>
     http_client_request& json(const value_type& value) & RUVIA_LIFETIMEBOUND {
-        std::string encoded = [&] {
-            if constexpr (requires(const value_type& v) {
-                              { json_model_codec<std::remove_cvref_t<value_type>>::serialize(v) } -> std::same_as<std::string>;
-                          }) {
-                return json_model_codec<std::remove_cvref_t<value_type>>::serialize(value);
-            } else {
-                return to_json(value);
-            }
-        }();
+        std::string encoded = detail::serialize_json_value(value);
         set_header("Content-Type", "application/json");
         body_.swap(encoded);
         has_body_ = true;

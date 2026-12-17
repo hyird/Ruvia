@@ -72,6 +72,32 @@ task<result_type> map_redis_command(task<redis_value> command, mapper_type mappe
     }
 }
 
+template <typename result_type>
+using redis_batch_slot_type = std::conditional_t<std::is_void_v<result_type>, std::monostate, result_type>;
+
+template <typename result_type, result_type (*decoder)(redis_value&&)>
+void invoke_redis_batch_decoder(redis_value&& reply_val, void* out) {
+    using slot_type = redis_batch_slot_type<result_type>;
+    auto* const target = static_cast<std::optional<slot_type>*>(out);
+    if constexpr (std::is_void_v<result_type>) {
+        decoder(std::move(reply_val));
+        target->emplace();
+    } else {
+        target->emplace(decoder(std::move(reply_val)));
+    }
+}
+
+template <typename result_type>
+struct redis_typed_decoder final {
+    result_type (*decode_)(redis_value&&);
+    void (*decode_slot_)(redis_value&&, void*);
+};
+
+template <typename result_type, result_type (*decoder)(redis_value&&)>
+[[nodiscard]] constexpr redis_typed_decoder<result_type> make_redis_typed_decoder() noexcept {
+    return {decoder, &invoke_redis_batch_decoder<result_type, decoder>};
+}
+
 struct redis_owned_command final {
     static constexpr std::size_t inline_capacity = 256;
 
@@ -839,9 +865,14 @@ protected:
 
 private:
     // Hands one encoded command and its reply decoder to the surface.
-    template <typename result_type, typename decoder_type>
-    static reply<result_type> typed(command_surface& self, detail::redis_owned_command&& command, decoder_type decoder) {
-        return self.template issue<result_type>(std::move(command), std::move(decoder));
+    template <typename result_type, result_type (*decoder)(redis_value&&)>
+    static reply<result_type> typed(command_surface& self, detail::redis_owned_command&& command) {
+        return self.template issue<result_type>(std::move(command), detail::make_redis_typed_decoder<result_type, decoder>());
+    }
+
+    template <typename result_type>
+    static reply<result_type> typed(command_surface& self, detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
+        return self.template issue<result_type>(std::move(command), decoder);
     }
 
     static reply<redis_value> raw(command_surface& self, detail::redis_owned_command&& command);
@@ -861,15 +892,14 @@ private:
 };
 
 template <typename result_type>
-using redis_batch_slot_t = std::conditional_t<std::is_void_v<result_type>, std::monostate, result_type>;
+using redis_batch_slot_t = detail::redis_batch_slot_type<result_type>;
 
 namespace detail {
 using ::ruvia::redis_batch_slot_t;
 
 struct redis_batch_decoder_entry final {
     const void* result_type_key_{nullptr};
-    void (*raw_fn_)(){nullptr};
-    void (*invoke_)(void (*raw_fn)(), redis_value&&, void*){nullptr};
+    void (*invoke_)(redis_value&&, void*){nullptr};
 
     friend bool operator==(const redis_batch_decoder_entry&, const redis_batch_decoder_entry&) noexcept = default;
 };
@@ -903,7 +933,7 @@ template <typename requested_type>
         return std::move(reply);
     } else {
         std::optional<slot_type> out;
-        entry.invoke_(entry.raw_fn_, std::move(reply), &out);
+        entry.invoke_(std::move(reply), &out);
         return std::move(*out);
     }
 }
@@ -1031,27 +1061,11 @@ private:
     [[nodiscard]] task<std::vector<redis_value>> consume();
     redis_batch& append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder);
 
-    template <typename result_type, typename decoder_type>
-    redis_batch& issue(detail::redis_owned_command&& command, decoder_type decoder) {
+    template <typename result_type>
+    redis_batch& issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
         using slot_type = detail::redis_batch_slot_t<result_type>;
-        static_assert(std::is_convertible_v<decoder_type, result_type (*)(redis_value&&)>);
         require_ready();
-        result_type (*const typed_fn)(redis_value&&) = decoder;
-        detail::redis_batch_decoder_entry entry{
-            type_key<slot_type>(),
-            reinterpret_cast<void (*)()>(typed_fn),
-            +[](void (*raw_fn)(), redis_value&& reply_val, void* out) {
-            auto* const fn = reinterpret_cast<result_type (*)(redis_value&&)>(raw_fn);
-            auto* const target = static_cast<std::optional<slot_type>*>(out);
-            if constexpr (std::is_void_v<result_type>) {
-                fn(std::move(reply_val));
-                target->emplace();
-            } else {
-                target->emplace(fn(std::move(reply_val)));
-            }
-        },
-        };
-        return append_owned(std::move(command), entry);
+        return append_owned(std::move(command), detail::redis_batch_decoder_entry{type_key<slot_type>(), decoder.decode_slot_});
     }
 
     void expire_capability() noexcept;
@@ -1114,8 +1128,8 @@ private:
 
     redis_watch_queue& append_owned(detail::redis_owned_command&& command);
 
-    template <typename result_type, typename decoder_type>
-    redis_watch_queue& issue(detail::redis_owned_command&& command, decoder_type) {
+    template <typename result_type>
+    redis_watch_queue& issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type>) {
         require_ready();
         return append_owned(std::move(command));
     }
@@ -1183,10 +1197,10 @@ private:
         queue_.invalidate();
     }
 
-    template <typename result_type, typename decoder_type>
-    [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, decoder_type decoder) {
+    template <typename result_type>
+    [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
         auto& session = require_session();
-        return detail::watched_session_scope(session).attach(detail::map_redis_command<result_type>(detail::run_redis_watched_session_raw(session, std::move(command)), std::move(decoder)));
+        return detail::watched_session_scope(session).attach(detail::map_redis_command<result_type>(detail::run_redis_watched_session_raw(session, std::move(command)), decoder.decode_));
     }
 
     detail::redis_watched_session* session_{nullptr};
@@ -1432,8 +1446,8 @@ private:
 
     // A typed command from redis_command_set: trusted, neither blocking nor
     // connection-stateful, so it runs on the ordinary pool.
-    template <typename result_type, typename decoder_type>
-    [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, decoder_type decoder) const;
+    template <typename result_type>
+    [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) const;
 
     friend redis_executor detail::redis_from_services(ruvia::const_worker_services);
     friend redis_executor detail::redis_from_services(ruvia::const_worker_services, std::string_view);

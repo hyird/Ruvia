@@ -1873,13 +1873,31 @@ struct noop_cancelable final {
     bool& zero_id_rejected_on_worker) {
     using target_type = ruvia::worker_cancellation_target<noop_cancelable>;
     std::uint64_t on_worker_identity = 0;
-    ruvia::worker_cancellation_registration<target_type> registration(target, on_worker_identity);
+    ruvia::worker_cancellation_registration<target_type> registration;
+    EXPECT_FALSE(registration.bound());
+    EXPECT_EQ(registration.id(), std::uint64_t{0});
+    EXPECT_THROW(registration.arm(token), std::logic_error);
+    registration.reset();
+    registration.bind(target, on_worker_identity);
+    EXPECT_TRUE(registration.bound());
+    EXPECT_NE(registration.id(), std::uint64_t{0});
+    EXPECT_EQ(on_worker_identity, registration.id());
+    EXPECT_THROW(registration.bind(target, on_worker_identity), std::logic_error);
     registration.arm(token);
     try {
         registration.arm(token);
     } catch (const std::logic_error&) {
         armed_twice_rejected = true;
     }
+    registration.reset();
+    EXPECT_FALSE(registration.bound());
+    EXPECT_EQ(on_worker_identity, std::uint64_t{0});
+    // Can rebind after reset() with an explicit non-zero operation id.
+    registration.bind(target, on_worker_identity, 77);
+    EXPECT_TRUE(registration.bound());
+    EXPECT_EQ(registration.id(), std::uint64_t{77});
+    EXPECT_EQ(on_worker_identity, std::uint64_t{77});
+    registration.arm(token);
     try {
         ruvia::worker_cancellation_registration<target_type> zero_id(target, on_worker_identity, 0);
         static_cast<void>(zero_id);

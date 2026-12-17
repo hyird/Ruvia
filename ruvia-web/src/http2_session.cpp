@@ -43,7 +43,7 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
-#include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_handshake_common.h"
 #include "ruvia/worker_signal.h"
 #include "server_options.h"
 #include "server_socket_stream.h"

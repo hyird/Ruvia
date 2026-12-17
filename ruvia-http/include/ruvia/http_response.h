@@ -11,8 +11,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <tl/expected.hpp>
-
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_header.h"
@@ -24,10 +22,9 @@
 
 namespace ruvia {
 
-enum class http_connect_udp_error : std::uint8_t;
-enum class http_response_head_error : std::uint8_t;
-class http1_response_head_plan;
-class http_request;
+namespace detail {
+struct http_response_access;
+}  // namespace detail
 
 // Composes one header block with one body. Header rules belong to
 // http_response_headers; this type only publishes body and headers together.
@@ -142,8 +139,7 @@ public:
 
 private:
     friend class editable_http_headers;
-    friend tl::expected<http_response, http_connect_udp_error> prepare_http_connect_udp_response(http_response, http_protocol_version);
-    friend tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_upgrade_response_head(http_response&, const http_request&);
+    friend struct detail::http_response_access;
     friend struct detail::http_response_body_access;
     friend struct detail::http_response_header_batch_access;
 

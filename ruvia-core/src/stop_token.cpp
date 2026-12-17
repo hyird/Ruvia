@@ -14,12 +14,84 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace ruvia {
 
 namespace detail {
+
+// The full state one stop_source lazily shares with its tokens and registrations.
+// Callbacks form an intrusive list under a mutex. request_stop() runs each one
+// with the mutex released; unlinking a callback that is running on another
+// thread waits for it to return, while a callback unlinking itself does not.
+class stop_state final : public stop_state_header {
+public:
+    stop_state(const stop_state&) = delete;
+    stop_state& operator=(const stop_state&) = delete;
+
+    [[nodiscard]] static stop_state* create_for_source(bool initially_stopped) {
+        return new stop_state(initially_stopped, 2);
+    }
+
+    void destroy_unshared() noexcept {
+        delete this;
+    }
+
+    void sync_requested_unshared(bool stopped) noexcept {
+        flags_.store(static_cast<std::uint8_t>(source_flag | (stopped ? requested_flag : 0)), std::memory_order_relaxed);
+    }
+
+    void retire_source() noexcept {
+        flags_.fetch_and(static_cast<std::uint8_t>(~source_flag), std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] bool request_stop() noexcept;
+    // Returns false without linking if stop was requested, the source retired,
+    // or registration was reset before linking.
+    [[nodiscard]] bool link(stop_callback_node& node) noexcept;
+    void unlink(stop_callback_node& node) noexcept;
+    void unlink_locked(stop_callback_node& node, std::unique_lock<std::mutex>& lock) noexcept;
+
+private:
+    friend class stop_state_header;
+    friend class ::ruvia::stop_registration;
+    friend class ::ruvia::stop_group;
+    friend class stop_callback_invocation;
+
+    stop_state(bool initially_stopped, std::size_t initial_references) noexcept :
+        stop_state_header(initially_stopped, initial_references) {}
+    ~stop_state() = default;
+
+    // Requires mutex_ and a node still in the list.
+    void detach_linked(stop_callback_node& node) noexcept;
+    // Waits for a change to running_ or invocations_ with mutex_ held.
+    void await_run_change(std::unique_lock<std::mutex>& lock) noexcept;
+    void notify_run_change() noexcept;
+
+    std::mutex mutex_;
+    stop_callback_node* head_{nullptr};
+    // The callback request_stop() is running with the mutex released, and the
+    // thread running it.
+    stop_callback_node* running_{nullptr};
+    std::thread::id requester_;
+    // Requester stack records for registrations anchored to this state.
+    // The same mutex guards this list, its sequence, and the wait epoch.
+    stop_callback_invocation* invocations_{nullptr};
+    std::uint64_t invocation_sequence_{0};
+    bool run_awaited_{false};
+    std::atomic<std::uint32_t> run_epoch_{0};
+};
+
+static_assert(!std::is_polymorphic_v<stop_state_header>);
+static_assert(!std::is_polymorphic_v<stop_state>);
+
+[[nodiscard]] stop_state* as_stop_state(stop_state_header* header) noexcept {
+    return static_cast<stop_state*>(header);
+}
+
+void stop_state_header::destroy() noexcept {
+    delete static_cast<stop_state*>(this);
+}
 
 // Keep claims on requester stacks. The registration's first state anchors
 // claims from every later source, and waiters retain it across retirement.
@@ -101,14 +173,6 @@ private:
     stop_callback_invocation* next_;
 };
 
-stop_state* stop_state::create_for_source(bool initially_stopped) {
-    return new stop_state(initially_stopped, 2);
-}
-
-void stop_state::destroy() noexcept {
-    delete this;
-}
-
 bool stop_state::request_stop() noexcept {
     std::unique_lock lock(mutex_);
     if ((flags_.load(std::memory_order_relaxed) & requested_flag) != 0) {
@@ -117,8 +181,8 @@ bool stop_state::request_stop() noexcept {
     flags_.fetch_or(requested_flag, std::memory_order_release);
     requester_ = std::this_thread::get_id();
     const auto head_anchor = [this]() noexcept -> stop_state* {
-        const auto* registration = std::get_if<stop_registration*>(&head_->target_);
-        return registration ? (*registration)->invocation_state_.load(std::memory_order_acquire) : nullptr;
+        const auto* registration = head_->registration_target();
+        return registration != nullptr ? as_stop_state(registration->invocation_state_.load(std::memory_order_acquire)) : nullptr;
     };
     while (head_ != nullptr) {
         auto* const anchor = head_anchor();
@@ -142,13 +206,13 @@ bool stop_state::request_stop() noexcept {
         if (anchor == nullptr) {
             // Downstream callbacks may destroy the group, including this link.
             // Pin the destination under the parent lock; never revisit the node.
-            auto* const downstream = std::get<stop_state*>(node.target_);
+            auto* const downstream = as_stop_state(node.state_target());
             downstream->retain();
             lock.unlock();
             const stop_state_ref held(downstream);
-            (void)held->request_stop();
+            (void)downstream->request_stop();
         } else {
-            auto& registration = *std::get<stop_registration*>(node.target_);
+            auto& registration = *node.registration_target();
             // Record the claim before reset can observe this slot as reusable.
             stop_callback_invocation invocation(*anchor, registration, requester_);
             // Publish the claim before moving or invoking user code. A concurrent
@@ -182,8 +246,8 @@ bool stop_state::link(stop_callback_node& node) noexcept {
     if (flags_.load(std::memory_order_relaxed) != source_flag) {
         return false;
     }
-    if (const auto* registration = std::get_if<stop_registration*>(&node.target_)) {
-        auto& phase = (*registration)->phase_;
+    if (auto* const registration = node.registration_target()) {
+        auto& phase = registration->phase_;
         auto expected = stop_registration_phase::registering;
         if (!phase.compare_exchange_strong(expected, stop_registration_phase::registered, std::memory_order_acq_rel, std::memory_order_acquire)) {
             if (expected != stop_registration_phase::reset_pending) {
@@ -328,15 +392,16 @@ void stop_registration::unlink_and_join(retirement mode) noexcept {
         return;
     }
 
-    auto* anchor = invocation_state_.load(std::memory_order_acquire);
-    if (anchor == nullptr) {
+    auto* anchor_header = invocation_state_.load(std::memory_order_acquire);
+    if (anchor_header == nullptr) {
         if (phase_.load(std::memory_order_acquire) == registration_phase_type::idle) {
             return;
         }
         // Entering a non-idle phase publishes the anchor first.
-        anchor = invocation_state_.load(std::memory_order_acquire);
+        anchor_header = invocation_state_.load(std::memory_order_acquire);
     }
 
+    auto* const anchor = detail::as_stop_state(anchor_header);
     const auto caller = std::this_thread::get_id();
     detail::stop_state_ref held_anchor;
     std::unique_lock lock(anchor->mutex_);
@@ -344,7 +409,7 @@ void stop_registration::unlink_and_join(retirement mode) noexcept {
     const auto through = anchor->invocation_sequence_;
     const auto claim = claim_reset();
     bool already_unlinked = false;
-    if (claim == reset_claim::retire && state_.operator->() == anchor) {
+    if (claim == reset_claim::retire && state_.operator->() == anchor_header) {
         anchor->unlink_locked(node_, lock);
         already_unlinked = true;
     }
@@ -388,7 +453,7 @@ stop_registration::reset_claim stop_registration::claim_reset() noexcept {
 bool stop_registration::retire_callback(retirement mode, bool already_unlinked) noexcept {
     // Unlink (and join a foreign invocation) before touching the target.
     if (!already_unlinked) {
-        state_->unlink(node_);
+        detail::as_stop_state(state_.operator->())->unlink(node_);
     }
     if (mode == retirement::destroy) {
         // Keep the resetting phase through target destruction. Publishing
@@ -457,7 +522,7 @@ void stop_registration::register_callback(const detail::stop_state_ref& state, c
     }
 
     if (invocation_state_.load(std::memory_order_acquire) == nullptr) {
-        detail::stop_state* no_anchor = nullptr;
+        detail::stop_state_header* no_anchor = nullptr;
         auto* const anchor = state.operator->();
         anchor->retain();
         if (!invocation_state_.compare_exchange_strong(no_anchor, anchor, std::memory_order_release, std::memory_order_relaxed)) {
@@ -472,9 +537,9 @@ void stop_registration::register_callback(const detail::stop_state_ref& state, c
     {
         callback_actions actions(*this, &pending);
         state_ = state;
-        callback_.emplace(std::move(callback_value));
+        callback_ = std::move(callback_value);
     }
-    if (!pending.changed_ && state->link(node_)) {
+    if (!pending.changed_ && detail::as_stop_state(state.operator->())->link(node_)) {
         return;
     }
 
@@ -493,11 +558,11 @@ void stop_registration::register_callback(const detail::stop_state_ref& state, c
 
 stop_registration::callback_type stop_registration::take_callback(pending_callback& pending) noexcept {
     callback_actions actions(*this, &pending);
-    return std::move(*callback_);
+    return std::move(callback_);
 }
 
 void stop_registration::clear_callback() noexcept {
-    callback_.reset();
+    detail::function_access::retire(callback_);
     state_ = {};
 }
 
@@ -523,7 +588,7 @@ void stop_registration::invoke_claimed() noexcept {
 stop_source::~stop_source() {
     const auto raw = state_.load(std::memory_order_acquire);
     if (raw > detail::stop_source_unallocated_stopped) {
-        auto* const state = reinterpret_cast<detail::stop_state*>(raw);
+        auto* const state = detail::as_stop_state(reinterpret_cast<detail::stop_state_header*>(raw));
         state->retire_source();
         state->release();
     }
@@ -541,36 +606,37 @@ bool stop_source::request_stop() noexcept {
         if (raw == detail::stop_source_unallocated_stopped) {
             return false;
         }
-        auto* const state = reinterpret_cast<detail::stop_state*>(raw);
+        auto* const state = detail::as_stop_state(reinterpret_cast<detail::stop_state_header*>(raw));
         state->retain();
         const detail::stop_state_ref held(state);
-        return held->request_stop();
+        return state->request_stop();
     }
 }
 
 stop_token stop_source::token() const& {
     auto raw = state_.load(std::memory_order_acquire);
     if (raw > detail::stop_source_unallocated_stopped) {
-        auto* const existing = reinterpret_cast<detail::stop_state*>(raw);
+        auto* const existing = reinterpret_cast<detail::stop_state_header*>(raw);
         existing->retain();
         return stop_token(detail::stop_state_ref(existing));
     }
     auto* candidate = detail::stop_state::create_for_source(raw == detail::stop_source_unallocated_stopped);
+    detail::stop_state_header* const candidate_header = candidate;
     while (raw <= detail::stop_source_unallocated_stopped) {
         candidate->sync_requested_unshared(raw == detail::stop_source_unallocated_stopped);
-        if (state_.compare_exchange_weak(raw, reinterpret_cast<std::uintptr_t>(candidate), std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return stop_token(detail::stop_state_ref(candidate));
+        if (state_.compare_exchange_weak(raw, reinterpret_cast<std::uintptr_t>(candidate_header), std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return stop_token(detail::stop_state_ref(candidate_header));
         }
     }
     candidate->destroy_unshared();
-    auto* const winner = reinterpret_cast<detail::stop_state*>(raw);
+    auto* const winner = reinterpret_cast<detail::stop_state_header*>(raw);
     winner->retain();
     return stop_token(detail::stop_state_ref(winner));
 }
 
 namespace {
 
-[[nodiscard]] std::size_t hash_stop_state(const detail::stop_state* state) noexcept {
+[[nodiscard]] std::size_t hash_stop_state(const detail::stop_state_header* state) noexcept {
     auto value = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(state));
     value ^= value >> 33U;
     value *= 0xff51afd7ed558ccdULL;
@@ -582,7 +648,7 @@ namespace {
 
 stop_group::parent_link::~parent_link() {
     if (state_) {
-        state_->unlink(node_);
+        detail::as_stop_state(state_.operator->())->unlink(node_);
     }
 }
 
@@ -684,8 +750,8 @@ void stop_group::attach(std::span<const stop_token* const> distinct) {
     for (std::size_t i = 0; i < distinct.size(); ++i) {
         auto& link = i < parents_.size() ? parents_[i] : extra_parents_[i - parents_.size()];
         const auto& state = distinct[i]->state_;
-        link.node_.target_ = output_.state_.operator->();
-        if (state->link(link.node_)) {
+        link.node_.set_state(output_.state_.operator->());
+        if (detail::as_stop_state(state.operator->())->link(link.node_)) {
             link.state_ = state;
         } else if (state->stop_requested()) {
             // A request won the race with publication of this parent link.

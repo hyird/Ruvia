@@ -114,7 +114,12 @@ endif()
 add_library(ruvia-web STATIC ${ruvia_web_sources})
 
 ruvia_configure_library(ruvia-web web)
-target_include_directories(ruvia-web PRIVATE "${PROJECT_SOURCE_DIR}/internal")
+target_include_directories(ruvia-web PRIVATE
+    "${PROJECT_SOURCE_DIR}/internal/common"
+    "${PROJECT_SOURCE_DIR}/internal/core"
+    "${PROJECT_SOURCE_DIR}/internal/http"
+    "${PROJECT_SOURCE_DIR}/internal/web"
+)
 
 # Keep pure non-I/O data/routing/model translation units isolated from the
 # Asio/OpenSSL precompiled header so they cannot silently depend on network
@@ -178,6 +183,7 @@ set(ruvia_web_headers
     include/ruvia/context.h
     include/ruvia/controller.h
     include/ruvia/crypto.h
+    include/ruvia/dispatch_configuration.h
     include/ruvia/dns_resolver.h
     include/ruvia/duplex_byte_transport.h
     include/ruvia/env.h

@@ -8,7 +8,9 @@
 #include <string>
 #include <string_view>
 
-#include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/byte_view.h"
+#include "ruvia/http_observation.h"
+#include "ruvia/http_protocol.h"
 
 namespace ruvia {
 

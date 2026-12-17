@@ -9,6 +9,7 @@
 
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
+#include "scoped_task_node.h"
 #include "task_allocator.h"
 
 namespace ruvia {
@@ -151,7 +152,7 @@ void capability_scope::check_worker() const {
     }
 }
 
-detail::scoped_task_node* capability_scope::attach_cold_frame(void* coroutine_address) {
+detail::scoped_task_header* capability_scope::attach_cold_frame(void* coroutine_address) {
     if (!active_) {
         std::coroutine_handle<>::from_address(coroutine_address).destroy();
         return nullptr;
@@ -306,7 +307,27 @@ void capability_scope::complete_retiring_operation() noexcept {
 
 namespace detail {
 
-void scoped_task_node::mark_started() noexcept {
+void scoped_task_header::mark_started() noexcept {
+    static_cast<scoped_task_node*>(this)->mark_started_impl();
+}
+
+void scoped_task_header::prepare_start() const {
+    static_cast<const scoped_task_node*>(this)->prepare_start_impl();
+}
+
+const worker_ref& scoped_task_header::bound_worker() const noexcept {
+    return static_cast<const scoped_task_node*>(this)->bound_worker_impl();
+}
+
+void scoped_task_header::prepare_completion() noexcept {
+    static_cast<scoped_task_node*>(this)->prepare_completion_impl();
+}
+
+void scoped_task_header::finish_completion() noexcept {
+    static_cast<scoped_task_node*>(this)->finish_completion_impl();
+}
+
+void scoped_task_node::mark_started_impl() noexcept {
     if (phase_.load(std::memory_order_relaxed) != scope_phase::cold || scope_ == nullptr || !scope_->on_bound_worker()) [[unlikely]] {
         terminate_contract_violation();
     }
@@ -314,8 +335,8 @@ void scoped_task_node::mark_started() noexcept {
     phase_.store(scope_phase::running, std::memory_order_release);
 }
 
-void scoped_task_node::prepare_start() const {
-    check_start_worker();
+void scoped_task_node::prepare_start_impl() const {
+    check_start_worker_impl();
     const auto phase = phase_.load(std::memory_order_relaxed);
     if (phase == scope_phase::expired) {
         throw std::logic_error("capability operation scope has expired");
@@ -328,18 +349,18 @@ void scoped_task_node::prepare_start() const {
     }
 }
 
-const worker_ref& scoped_task_node::bound_worker() const noexcept {
+const worker_ref& scoped_task_node::bound_worker_impl() const noexcept {
     return scope_->worker_;
 }
 
-void scoped_task_node::prepare_completion() noexcept {
+void scoped_task_node::prepare_completion_impl() noexcept {
     if (phase_.load(std::memory_order_relaxed) != scope_phase::running || scope_ == nullptr || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }
     phase_.store(scope_phase::completing, std::memory_order_release);
 }
 
-void scoped_task_node::finish_completion() noexcept {
+void scoped_task_node::finish_completion_impl() noexcept {
     if (phase_.load(std::memory_order_relaxed) != scope_phase::completing || scope_ == nullptr || !scope_->on_bound_worker()) [[unlikely]] {
         std::terminate();
     }

@@ -168,7 +168,7 @@ private:
         worker_timer_registration timer_;
         std::uint64_t cancellation_id_{0};
         std::uint64_t cancellation_ticket_{0};
-        std::optional<worker_cancellation_registration<shared_cancellation_target_type>> cancellation_;
+        worker_cancellation_registration<shared_cancellation_target_type> cancellation_;
     };
 
     // Borrows inline bytes from the caller's frame, or transfers heap storage.

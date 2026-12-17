@@ -21,6 +21,7 @@
 #include "event_loop_state.h"
 #include "join_dependency.h"
 #include "runtime_thread.h"
+#include "ruvia/asio_bridge.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
@@ -95,7 +96,7 @@ public:
                 }
                 return false;
             }
-            if (failure_ || (group_ != nullptr && group_->failure_admission_closed_.load(std::memory_order_acquire))) {
+            if (failure_ || (group_ != nullptr && group_->failure_admission_closed())) {
                 return false;
             }
             // Only the winner reads the hook; it can then move the target unlocked.
@@ -843,8 +844,18 @@ worker_runtime_state worker_runtime::state() const noexcept {
     return impl->state();
 }
 
+namespace detail {
+
+struct worker_runtime_access final {
+    [[nodiscard]] static asio::io_context& io_context(worker_runtime& runtime) noexcept {
+        return runtime.impl_->io_context_;
+    }
+};
+
+}  // namespace detail
+
 asio::io_context& asio_context(worker_runtime& runtime) noexcept {
-    return runtime.impl_->io_context_;
+    return detail::worker_runtime_access::io_context(runtime);
 }
 
 const worker_ref& worker_runtime::worker() const& noexcept {

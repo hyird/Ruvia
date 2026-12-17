@@ -21,8 +21,7 @@ using item_type = http_structured_item;
 constexpr std::size_t max_priority_text_bytes = std::string_view("u=0, i=?0").size();
 constexpr std::size_t http2_priority_target_bytes = 4;
 
-template <typename input_type>
-tl::expected<void, http_priority_error> parse_priority_members(http_structured_parser<input_type> parser, http_priority_fields& fields_value) noexcept {
+tl::expected<void, http_priority_error> parse_priority_members(http_structured_parser parser, http_priority_fields& fields_value) noexcept {
     parser.spaces();
     while (!parser.empty()) {
         const auto key = parser.key();

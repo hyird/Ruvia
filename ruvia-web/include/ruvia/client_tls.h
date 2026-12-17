@@ -14,9 +14,8 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/client_transport_config.h"
-#include "ruvia/dns_resolver.h"
+#include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/tls_config.h"
 #include "ruvia/worker_ref.h"

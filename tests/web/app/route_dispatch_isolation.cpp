@@ -19,6 +19,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/streaming.h"
 #include "ruvia/worker_pool.h"
 namespace route_dispatch_isolation_test {
 

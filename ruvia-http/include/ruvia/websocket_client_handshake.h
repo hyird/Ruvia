@@ -96,7 +96,7 @@ private:
     friend tl::expected<websocket_client_negotiation_result_view, websocket_client_handshake_error> detail::validate_websocket_client_selection(const websocket_client_negotiation&, const http_header_block&, bool);
 
     websocket_client_deflate_offer deflate_;
-    std::array<http_header, 3> fields_{};
+    std::array<http_header, 3> fields_;
     std::size_t field_count_{0};
     // The owned Sec-WebSocket-Protocol request value; empty when none is offered.
     std::string_view offered_subprotocols_{};

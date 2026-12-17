@@ -38,6 +38,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/streaming.h"
 #include "ruvia/tls_certificate_store.h"
 namespace server_options_callback_tests {
 

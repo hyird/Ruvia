@@ -3581,6 +3581,9 @@ TEST(Ruvia, root_task_await_resumes_on_caller_worker_and_rejects_sync_wait_on_wo
 
 TEST(Ruvia, defer_cleanup_null_callable_checks_and_client_lifecycle_unrun_attachment_unwind) {
     using ruvia::test::runtime_worker_lifecycle_tests::lifecycle_mock_owner;
+    static_assert(ruvia::client_lifecycle_owner<lifecycle_mock_owner>);
+    static_assert(!ruvia::client_lifecycle_owner<int>);
+    static_assert(!ruvia::client_lifecycle_owner<void>);
     static_assert(!std::is_move_constructible_v<ruvia::client_lifecycle<lifecycle_mock_owner>>);
     static_assert(!std::is_move_assignable_v<ruvia::client_lifecycle<lifecycle_mock_owner>>);
 

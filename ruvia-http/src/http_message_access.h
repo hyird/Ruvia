@@ -254,6 +254,12 @@ struct http_request_access final {
     return http_response_content_semantics::with_content;
 }
 
+struct http_response_access final {
+    static void set_switching_protocols_status(http_response& response) noexcept {
+        response.status_code_ = http_status::switching_protocols;
+    }
+};
+
 struct http_response_body_access final {
     [[nodiscard]] static const http_response_body& body(const http_response& response) noexcept {
         return response.body_;
@@ -352,6 +358,21 @@ inline void validate_response_header_storage_size(std::size_t name_size, std::si
     }
     return http_text_overlaps({name.data(), name.size() + header_value.value().size()}, value);
 }
+
+struct http_header_access final {
+    [[nodiscard]] static http_header make_empty() noexcept {
+        return http_header{};
+    }
+
+    [[nodiscard]] static http_header make_static(const char* static_bytes, std::size_t name_size, std::size_t value_size) noexcept {
+        return http_header(static_bytes, name_size, value_size);
+    }
+
+    template <typename fill_type>
+    [[nodiscard]] static http_header make_filled(std::string_view name, std::size_t value_size, fill_type&& fill) {
+        return http_header(name, value_size, http_header::name_case::preserve, std::forward<fill_type>(fill));
+    }
+};
 
 struct http_header_block_access final {
     // The caller has bounded the additions, either by a section budget or

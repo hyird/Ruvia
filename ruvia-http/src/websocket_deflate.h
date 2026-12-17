@@ -17,6 +17,9 @@
 
 namespace ruvia::detail {
 
+class zlib_deflate_stream;
+class zlib_inflate_stream;
+
 // Both receive strings grow and release capacity here. Their capacities are
 // authoritative; only the total already reported to the owner needs tracking.
 class websocket_receive_storage final {
@@ -117,9 +120,6 @@ public:
     websocket_deflate& operator=(const websocket_deflate&) = delete;
 
     using output_block = std::array<char, 4096>;
-
-    // The constructor and the standalone codec entry validate their options.
-    [[nodiscard]] static std::unique_ptr<zlib_deflate_stream>& shared_deflater_slot(websocket_deflate_codecs& shared, websocket_deflate_message_options config) noexcept;
 
     [[nodiscard]] bool can_shrink(std::size_t bytes) const noexcept {
         return bytes > 4 && options_.deflater_.compression_level_ != 0;

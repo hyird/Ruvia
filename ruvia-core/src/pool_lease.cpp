@@ -13,7 +13,6 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/slot_pool.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
@@ -23,11 +22,6 @@
 #include "worker_dispatcher.h"
 
 namespace ruvia {
-
-void detail::raise_slot_error(function_ref<void()> raise, const char* returned_message) {
-    raise();
-    throw std::logic_error(returned_message);
-}
 
 struct pool_lease_scheduler::waiter_state_type final : std::enable_shared_from_this<waiter_state_type> {
     using acquire_result_type = wait_result<std::size_t>;
@@ -307,7 +301,7 @@ bool pool_lease_acquire_operation::await_suspend(std::coroutine_handle<> continu
                 on_end(wait_status::cancelled);
                 return;
             }
-            detail::defer_worker_cancellation(owner_->waiter_state_, waiter_id_);
+            detail::defer_worker_cancellation_task(owner_->worker_, worker_cancellation_dispatch(owner_->waiter_state_, waiter_id_));
         };
         static_assert(move_only_function_fits_inline<decltype(cancel)>);
         bounds_.token().register_callback(stop_registration_, std::move(cancel));

@@ -1,16 +1,9 @@
 #pragma once
 
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <mutex>
-#include <thread>
-#include <vector>
-
-#include <asio/fwd.hpp>
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -33,6 +26,7 @@ namespace detail {
 struct borrowed_runtime;
 struct event_loop_state;
 class worker_dispatcher;
+struct worker_runtime_access;
 }  // namespace detail
 
 enum class worker_io_policy : std::uint8_t {
@@ -153,7 +147,7 @@ private:
     friend class worker_group;
     friend struct detail::borrowed_runtime;
     friend struct detail::event_loop_state;
-    friend asio::io_context& asio_context(worker_runtime& runtime) noexcept;
+    friend struct detail::worker_runtime_access;
     static void request_stop(const std::shared_ptr<impl_type>& impl) noexcept;
     static void finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept;
     [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
@@ -182,8 +176,10 @@ private:
 // to retire its members. All calls except request_stop() and stop_requested()
 // belong to one lifecycle thread.
 class worker_group final {
+    struct impl_type;
+
 public:
-    worker_group() = default;
+    worker_group();
     ~worker_group();
 
     worker_group(const worker_group&) = delete;
@@ -219,39 +215,14 @@ public:
 private:
     friend class worker_runtime;
     friend class worker_pool;
-    enum class startup_phase : std::uint8_t {
-        ready,
-        serving,
-    };
 
     [[nodiscard]] const char* join_rejection() const noexcept;
     [[nodiscard]] std::exception_ptr join_members(std::exception_ptr primary) noexcept;
-    void seal();
-    [[nodiscard]] bool launch_members();
-    [[nodiscard]] bool wait_for_members(startup_phase phase);
-    [[nodiscard]] bool settle(bool reached, startup_phase phase);
+    [[nodiscard]] bool failure_admission_closed() const noexcept;
     void member_failed(worker_runtime& member, std::exception_ptr failure) noexcept;
     void member_stopping() noexcept;
-    void wait_for_stop_dispatch() noexcept;
-    [[nodiscard]] std::exception_ptr observe_phase_failure() noexcept;
-    [[noreturn]] void rethrow_phase_failure(std::exception_ptr fallback);
 
-    // Borrowed members in registration order.
-    std::vector<worker_runtime*> members_;
-    std::atomic_bool failure_admission_closed_{false};
-    mutable std::mutex mutex_;
-    std::condition_variable stop_changed_;
-    bool stopping_{false};
-    bool stop_dispatching_{false};
-    bool sealed_{false};
-    bool ready_{false};
-    bool serve_requested_{false};
-    bool member_stopped_{false};
-    std::exception_ptr failure_;
-    worker_runtime* failed_member_{nullptr};
-    std::thread::id joining_thread_;
-    bool joined_{false};
-    std::exception_ptr join_failure_;
+    std::unique_ptr<impl_type> impl_;
 };
 
 // Collects the calling thread's mimalloc heap and forces the shared arenas to

@@ -21,6 +21,7 @@
 namespace ruvia {
 
 namespace detail {
+struct http_header_access;
 struct http_header_block_access;
 }  // namespace detail
 
@@ -91,8 +92,7 @@ public:
     std::string_view value() const&& = delete;
 
 private:
-    friend class websocket_client_negotiation;
-    friend class http_cors_policy;
+    friend struct detail::http_header_access;
 
     constexpr http_header() noexcept = default;
 
@@ -194,13 +194,6 @@ using http_unique_field_lookup = unique_lookup<std::string_view>;
 // exposing value-returning http_header_view iteration and lookups.
 class http_header_block final {
 public:
-    struct entry final {
-        std::size_t name_offset_{0};
-        std::size_t name_length_{0};
-        std::size_t value_offset_{0};
-        std::size_t value_length_{0};
-    };
-
     using value_type = http_header_view;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;

@@ -17,6 +17,7 @@
 #include "http_field_kind.h"
 #include "http_field_text.h"
 #include "http_field_validation.h"
+#include "http_message_access.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
@@ -235,11 +236,12 @@ void websocket_client_negotiation::validate_configuration(websocket_client_negot
     (void)make_client_offer_plan(config);
 }
 websocket_client_negotiation::websocket_client_negotiation(websocket_client_negotiation_config_view config) :
-    deflate_(config.deflate_) {
+    deflate_(config.deflate_),
+    fields_{detail::http_header_access::make_empty(), detail::http_header_access::make_empty(), detail::http_header_access::make_empty()} {
     const auto plan = make_client_offer_plan(config);
-    fields_[field_count_++] = http_header(version_storage.data(), version_header_name.size(), 2);
+    fields_[field_count_++] = detail::http_header_access::make_static(version_storage.data(), version_header_name.size(), 2);
     if (plan.subprotocol_bytes_ != 0) {
-        fields_[field_count_] = http_header(protocol_header_name, plan.subprotocol_bytes_, http_header::name_case::preserve, [protocols = config.subprotocols_](char* start) noexcept {
+        fields_[field_count_] = detail::http_header_access::make_filled(protocol_header_name, plan.subprotocol_bytes_, [protocols = config.subprotocols_](char* start) noexcept {
             auto* output = start;
             for (const auto protocol : protocols) {
                 if (output != start) {
@@ -253,7 +255,7 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
         offered_subprotocols_ = fields_[field_count_++].value();
     }
     if (config.deflate_.compression_.enabled_) {
-        fields_[field_count_++] = plan.static_extension_ != nullptr ? http_header(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : make_extension_field(plan);
+        fields_[field_count_++] = plan.static_extension_ != nullptr ? detail::http_header_access::make_static(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : make_extension_field(plan);
     }
 }
 tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(std::span<const http_header> fields_value) const {

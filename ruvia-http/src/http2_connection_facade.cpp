@@ -27,7 +27,7 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/websocket_client_handshake.h"
-#include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_handshake_common.h"
 #include "websocket_negotiation.h"
 
 namespace ruvia {

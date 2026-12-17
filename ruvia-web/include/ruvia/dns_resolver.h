@@ -19,7 +19,6 @@
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 
-#include "ruvia/asio_bridge.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/http_authority.h"

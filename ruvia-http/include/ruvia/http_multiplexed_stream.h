@@ -25,6 +25,7 @@
 #include "ruvia/http_request_content_plan.h"
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_response_head_error.h"
 
 // The stream-level contract shared by http2_connection and http3_connection:
 // one stream identifier type (http_stream_id), one request head view, one set
@@ -43,12 +44,7 @@
 //   streams and, after local finish_drain(), nghttp3_conn_is_drained2()).
 namespace ruvia {
 
-class http2_connection;
-class http3_connection;
-class http_stream_message_end_event;
-
-using http_stream_id = std::uint64_t;
-
+#ifdef RUVIA_ENABLE_HTTP3
 // HTTP/3 error codes (RFC 9114 §8.1), the QPACK codes (RFC 9204 §6) and
 // H3_DATAGRAM_ERROR (RFC 9297 §5.2), carried by RESET_STREAM, STOP_SENDING
 // and CONNECTION_CLOSE. A received code outside this list, including the
@@ -77,6 +73,7 @@ enum class http3_error_code : std::uint64_t {
     qpack_decoder_stream_error = 0x0202,
     datagram_error = 0x33,
 };
+#endif  // RUVIA_ENABLE_HTTP3
 
 enum class http_connection_role : std::uint8_t {
     client,
@@ -148,71 +145,9 @@ struct http_data_submit_result final {
     http_data_submit_status status_{http_data_submit_status::complete};
 };
 
-// Failure alternative of every value-carrying response-head submission.
-enum class http_response_head_error : std::uint8_t {
-    // The stream no longer exists or the connection failed.
-    closed,
-    // A final head was already submitted, or the role or stream cannot take it.
-    invalid_state,
-    // The response cannot be represented (connection-specific fields, a
-    // non-final status, an invalid Content-Length or Transfer-Encoding).
-    invalid_message,
-    // The write plan does not describe this response.
-    response_plan_mismatch,
-    // HTTP/2 only: a pushed stream found no slot under the peer's
-    // SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 §8.4).
-    peer_stream_limit_reached,
-};
-
-// Observation budget of the HTTP/2 and HTTP/3 fingerprint collectors: a
-// collector fails once it has seen more frames, or more frame and field
-// bytes, before the first request header block completes.
-struct http_fingerprint_options final {
-    std::size_t max_frames_{32};
-    std::size_t max_bytes_{16384};
-};
-
 namespace detail {
 
 class http_received_data_target;
-
-template <std::size_t capacity_value>
-class bounded_fingerprint_text final {
-public:
-    constexpr void clear() noexcept {
-        size_ = 0;
-    }
-    [[nodiscard]] constexpr bool empty() const noexcept {
-        return size_ == 0;
-    }
-    [[nodiscard]] constexpr std::size_t size() const noexcept {
-        return size_;
-    }
-    [[nodiscard]] constexpr bool push_back(char ch) noexcept {
-        if (size_ >= capacity_value) {
-            return false;
-        }
-        data_[size_++] = ch;
-        return true;
-    }
-    [[nodiscard]] constexpr bool append(std::string_view text) noexcept {
-        if (text.size() > capacity_value - size_) {
-            return false;
-        }
-        for (const char ch : text) {
-            data_[size_++] = ch;
-        }
-        return true;
-    }
-    [[nodiscard]] constexpr std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return {data_.data(), size_};
-    }
-    std::string_view view() const&& = delete;
-
-private:
-    std::array<char, capacity_value> data_{};
-    std::size_t size_{0};
-};
 
 }  // namespace detail
 
@@ -705,6 +640,7 @@ public:
         }
         return static_cast<http2_error_code>(error_code_);
     }
+#ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] constexpr std::optional<http3_error_code> try_http3_error() const noexcept {
         switch (error_code_) {
             case static_cast<std::uint64_t>(http3_error_code::datagram_error):
@@ -733,6 +669,7 @@ public:
                 return std::nullopt;
         }
     }
+#endif  // RUVIA_ENABLE_HTTP3
     [[nodiscard]] constexpr http_stream_close_source source() const noexcept {
         return source_;
     }

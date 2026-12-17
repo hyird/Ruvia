@@ -307,9 +307,7 @@ bool cache_control::has_no_cache_field(std::string_view field_name) const noexce
 namespace detail {
 
 struct targeted_cache_control_access final {
-    template <typename input_type>
-    [[nodiscard]] static std::optional<cache_control> parse(input_type input) {
-        http_structured_parser<input_type> parser{std::move(input)};
+    [[nodiscard]] static std::optional<cache_control> parse(http_structured_parser parser) {
         parser.spaces();
         if (parser.empty()) {
             return std::nullopt;
@@ -466,14 +464,14 @@ struct targeted_cache_control_access final {
 }  // namespace detail
 
 std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept {
-    return detail::targeted_cache_control_access::parse(http_structured_text_input{value});
+    return detail::targeted_cache_control_access::parse(http_structured_parser{http_structured_text_input{value}});
 }
 
 std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name) {
     if (header_name.empty()) {
         return std::nullopt;
     }
-    return detail::targeted_cache_control_access::parse(http_structured_header_input{headers.begin(), headers.end(), header_name});
+    return detail::targeted_cache_control_access::parse(http_structured_parser{http_structured_header_input{headers.begin(), headers.end(), header_name}});
 }
 
 targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers) {

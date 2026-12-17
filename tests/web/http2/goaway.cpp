@@ -28,6 +28,7 @@
 #include "ruvia/controller.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_hpack.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 namespace http2_goaway_test {
 using namespace std::chrono_literals;

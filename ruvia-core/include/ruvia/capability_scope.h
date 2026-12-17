@@ -17,6 +17,8 @@ class capability_scope;
 
 namespace detail {
 
+class scoped_task_node;
+
 template <typename member_type>
 struct capability_owner_traits;
 
@@ -126,7 +128,7 @@ private:
     friend class capability_link;
     void check_worker() const;
     [[nodiscard]] bool on_bound_worker() const noexcept;
-    [[nodiscard]] detail::scoped_task_node* attach_cold_frame(void* coroutine_address);
+    [[nodiscard]] detail::scoped_task_header* attach_cold_frame(void* coroutine_address);
     void close_scope(bool destroying) noexcept;
     void expire_for_join() noexcept;
     void expire_capabilities() noexcept;

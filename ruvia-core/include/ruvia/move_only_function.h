@@ -611,6 +611,13 @@ struct function_access final {
         task.reset();
     }
 
+    // Direct in-place teardown for non-reentrant internal slots (e.g. dying
+    // stop_registration) without moving an inline target to a temporary first.
+    template <typename signature_type>
+    static void retire(move_only_function<signature_type>& fn) noexcept {
+        fn.reset();
+    }
+
     template <typename owner_signature, typename stored_type, typename... ctor_arg_types>
     [[nodiscard]] static move_only_function<owner_signature> make(ctor_arg_types&&... args) noexcept(move_only_function_fits_inline<stored_type> && std::is_nothrow_constructible_v<stored_type, ctor_arg_types&&...>) {
         move_only_function<owner_signature> owner;

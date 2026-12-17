@@ -34,7 +34,7 @@
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_status.h"
-#include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_handshake_common.h"
 
 namespace ruvia::detail {
 namespace {

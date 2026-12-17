@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <compare>
 #include <concepts>
 #include <cstddef>
@@ -373,8 +372,6 @@ private:
 };
 
 namespace detail {
-class zlib_deflate_stream;
-class zlib_inflate_stream;
 class websocket_deflate;
 }  // namespace detail
 
@@ -421,15 +418,14 @@ public:
     [[nodiscard]] websocket_inflate_status inflate_message(std::string_view payload, std::string& out, protocol_byte_limit message_limit);
 
 private:
-    // A connection inflates through the shared inflater under its receive
-    // storage budget.
+    // A connection checks out shared deflaters and inflates through the shared
+    // inflater under its receive storage budget.
     friend class detail::websocket_deflate;
-    static constexpr int min_window_bits = 8;
-    static constexpr int max_window_bits = 15;
-    static constexpr int compression_levels = 10;
+    struct impl_type;
 
-    std::array<std::unique_ptr<detail::zlib_deflate_stream>, static_cast<std::size_t>((max_window_bits - min_window_bits + 1) * compression_levels)> deflaters_{};
-    std::unique_ptr<detail::zlib_inflate_stream> inflater_;
+    [[nodiscard]] impl_type& ensure_impl();
+
+    std::unique_ptr<impl_type> impl_;
 };
 
 enum class websocket_feed_status : std::uint8_t { accepted,

@@ -34,6 +34,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/websocket_protocol.h"

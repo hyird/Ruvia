@@ -37,6 +37,7 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
 #include "worker_task_fixture.h"

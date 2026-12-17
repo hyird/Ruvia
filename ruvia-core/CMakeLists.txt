@@ -5,13 +5,17 @@ set(ruvia_core_sources
     src/blocking_pool.cpp
     src/capability_scope.cpp
     src/channel.cpp
+    src/client_lifecycle.cpp
     src/event_loop.cpp
     src/failure_report.cpp
+    src/one_shot.cpp
     src/operation_abort.cpp
     src/pool_lease.cpp
+    src/slot_pool.cpp
     src/stop_token.cpp
     src/task.cpp
     src/task_group.cpp
+    src/worker_cancellation.cpp
     src/worker_dispatcher.cpp
     src/worker_group.cpp
     src/worker_pool.cpp
@@ -24,8 +28,24 @@ add_library(ruvia-core STATIC ${ruvia_core_sources})
 
 ruvia_configure_library(ruvia-core core)
 
+set_source_files_properties(
+    src/blocking_pool.cpp
+    src/capability_scope.cpp
+    src/channel.cpp
+    src/client_lifecycle.cpp
+    src/one_shot.cpp
+    src/operation_abort.cpp
+    src/slot_pool.cpp
+    src/stop_token.cpp
+    src/task_group.cpp
+    src/worker_cancellation.cpp
+    src/worker_signal.cpp
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+)
+
 target_include_directories(ruvia-core PRIVATE
-    "${PROJECT_SOURCE_DIR}/internal"
+    "${PROJECT_SOURCE_DIR}/internal/common"
+    "${PROJECT_SOURCE_DIR}/internal/core"
 )
 
 target_link_libraries(ruvia-core
@@ -62,8 +82,8 @@ target_link_libraries(ruvia-core PRIVATE
     "$<$<NOT:${_ruvia_use_system_allocator}>:${_ruvia_mimalloc_backend}>"
 )
 if(WIN32)
-    target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>")
-    target_link_libraries(ruvia-core PUBLIC ws2_32 mswsock PRIVATE Advapi32 Bcrypt)
+    target_link_libraries(ruvia-core-allocator-mimalloc PRIVATE "$<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>" Advapi32 Bcrypt)
+    target_link_libraries(ruvia-core PUBLIC ws2_32 mswsock)
 else()
     if(NOT TARGET mimalloc-static)
         message(FATAL_ERROR "Ruvia non-Windows core requires a static mimalloc build with override enabled")
@@ -87,6 +107,7 @@ ruvia_install_component(ruvia-core core ruvia-core-allocator-system ruvia-core-a
 
 ruvia_install_public_headers(core
     include/ruvia/asio_bridge.h
+    include/ruvia/asio_completion.h
     include/ruvia/blocking_pool.h
     include/ruvia/blocking_pool_options.h
     include/ruvia/capability_scope.h
@@ -111,6 +132,7 @@ ruvia_install_public_headers(core
     include/ruvia/timeout_duration.h
     include/ruvia/wait_result.h
     include/ruvia/worker_cancellation.h
+    include/ruvia/worker_completion_node.h
     include/ruvia/worker_pool.h
     include/ruvia/worker_ref.h
     include/ruvia/worker_runtime.h

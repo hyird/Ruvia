@@ -35,7 +35,6 @@
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "ruvia/worker_wait.h"
 
 namespace ruvia::detail {
 

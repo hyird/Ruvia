@@ -6,12 +6,8 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <span>
-#include <thread>
 #include <utility>
-#include <variant>
 
 #include "ruvia/move_only_function.h"
 
@@ -40,62 +36,15 @@ enum class stop_registration_phase : std::uint8_t {
 inline constexpr std::uintptr_t stop_source_unallocated_idle = 0;
 inline constexpr std::uintptr_t stop_source_unallocated_stopped = 1;
 
-// Shared ownership of one stop_state. Copies retain it; the last owner, on
-// whichever thread it retires, returns the state to its memory resource.
-class stop_state_ref final {
+// Minimal inline header of one shared stop_state (allocated lazily when
+// token() is requested). Only the flags and reference count live in the public
+// header; the mutex, callback list, and futex wait epoch live in stop_state
+// inside stop_token.cpp.
+class alignas(8) stop_state_header {
 public:
-    stop_state_ref() noexcept = default;
-    stop_state_ref(const stop_state_ref& other) noexcept;
-    stop_state_ref(stop_state_ref&& other) noexcept :
-        state_(std::exchange(other.state_, nullptr)) {}
-    stop_state_ref& operator=(stop_state_ref other) noexcept {
-        std::swap(state_, other.state_);
-        return *this;
-    }
-    ~stop_state_ref();
+    stop_state_header(const stop_state_header&) = delete;
+    stop_state_header& operator=(const stop_state_header&) = delete;
 
-    [[nodiscard]] stop_state* operator->() const noexcept {
-        return state_;
-    }
-    // Whether this refers to a stop state at all. Unlike stoppable(), this
-    // stays true after the source died unstopped.
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return state_ != nullptr;
-    }
-    [[nodiscard]] friend bool operator==(const stop_state_ref&, const stop_state_ref&) noexcept = default;
-
-private:
-    friend class stop_state;
-    friend class ::ruvia::stop_source;
-    friend class ::ruvia::stop_registration;
-
-    // Adopts a reference the caller already holds.
-    explicit stop_state_ref(stop_state* adopted) noexcept :
-        state_(adopted) {}
-
-    stop_state* state_{nullptr};
-};
-
-// The state one stop_source lazily shares with its tokens and registrations.
-// It is allocated only when token() is requested, from the process-lifetime
-// mimalloc resource, and lives until the source and every token and
-// registration observing it retire, on whichever thread that is.
-//
-// Callbacks form an intrusive list under a mutex. request_stop() runs each one
-// with the mutex released; unlinking a callback that is running on another
-// thread waits for it to return, while a callback unlinking itself does not.
-class alignas(8) stop_state final {
-public:
-    stop_state(const stop_state&) = delete;
-    stop_state& operator=(const stop_state&) = delete;
-
-    [[nodiscard]] static stop_state* create_for_source(bool initially_stopped);
-    void destroy_unshared() noexcept {
-        delete this;
-    }
-    void sync_requested_unshared(bool stopped) noexcept {
-        flags_.store(static_cast<std::uint8_t>(source_flag | (stopped ? requested_flag : 0)), std::memory_order_relaxed);
-    }
     void retain() noexcept {
         references_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -112,64 +61,69 @@ public:
     [[nodiscard]] bool stop_possible() const noexcept {
         return flags_.load(std::memory_order_acquire) != 0;
     }
-    void retire_source() noexcept {
-        flags_.fetch_and(static_cast<std::uint8_t>(~source_flag), std::memory_order_acq_rel);
-    }
-    [[nodiscard]] bool request_stop() noexcept;
 
-private:
-    friend class ::ruvia::stop_registration;
-    friend class ::ruvia::stop_group;
-    friend class stop_callback_invocation;
-
+protected:
     static constexpr std::uint8_t source_flag = 1;
     static constexpr std::uint8_t requested_flag = 2;
 
-    stop_state(bool initially_stopped, std::size_t initial_references) noexcept :
+    stop_state_header(bool initially_stopped, std::size_t initial_references) noexcept :
         flags_(static_cast<std::uint8_t>(source_flag | (initially_stopped ? requested_flag : 0))),
         references_(initial_references) {}
-    ~stop_state() = default;
+    ~stop_state_header() = default;
 
     void destroy() noexcept;
-    // Returns false without linking if stop was requested, the source retired,
-    // or registration was reset before linking.
-    [[nodiscard]] bool link(stop_callback_node& node) noexcept;
-    void unlink(stop_callback_node& node) noexcept;
-    void unlink_locked(stop_callback_node& node, std::unique_lock<std::mutex>& lock) noexcept;
-    // Requires mutex_ and a node still in the list.
-    void detach_linked(stop_callback_node& node) noexcept;
-    // Waits for a change to running_ or invocations_ with mutex_ held.
-    void await_run_change(std::unique_lock<std::mutex>& lock) noexcept;
-    void notify_run_change() noexcept;
 
     std::atomic<std::uint8_t> flags_{source_flag};
     std::atomic<std::size_t> references_{1};
-    std::mutex mutex_;
-    stop_callback_node* head_{nullptr};
-    // The callback request_stop() is running with the mutex released, and the
-    // thread running it.
-    stop_callback_node* running_{nullptr};
-    std::thread::id requester_;
-    // Requester stack records for registrations anchored to this state.
-    // The same mutex guards this list, its sequence, and the wait epoch.
-    stop_callback_invocation* invocations_{nullptr};
-    std::uint64_t invocation_sequence_{0};
-    bool run_awaited_{false};
-    std::atomic<std::uint64_t> run_epoch_{0};
 };
 
-inline stop_state_ref::stop_state_ref(const stop_state_ref& other) noexcept :
-    state_(other.state_) {
-    if (state_ != nullptr) {
-        state_->retain();
-    }
-}
+static_assert(sizeof(stop_state_header) == 2 * sizeof(void*));
+static_assert(alignof(stop_state_header) >= 2);
 
-inline stop_state_ref::~stop_state_ref() {
-    if (state_ != nullptr) {
-        state_->release();
+// Shared ownership of one stop_state. Copies retain it; the last owner, on
+// whichever thread it retires, returns the state to its memory resource.
+class stop_state_ref final {
+public:
+    stop_state_ref() noexcept = default;
+    stop_state_ref(const stop_state_ref& other) noexcept :
+        state_(other.state_) {
+        if (state_ != nullptr) {
+            state_->retain();
+        }
     }
-}
+    stop_state_ref(stop_state_ref&& other) noexcept :
+        state_(std::exchange(other.state_, nullptr)) {}
+    stop_state_ref& operator=(stop_state_ref other) noexcept {
+        std::swap(state_, other.state_);
+        return *this;
+    }
+    ~stop_state_ref() {
+        if (state_ != nullptr) {
+            state_->release();
+        }
+    }
+
+    [[nodiscard]] stop_state_header* operator->() const noexcept {
+        return state_;
+    }
+    // Whether this refers to a stop state at all. Unlike stoppable(), this
+    // stays true after the source died unstopped.
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return state_ != nullptr;
+    }
+    [[nodiscard]] friend bool operator==(const stop_state_ref&, const stop_state_ref&) noexcept = default;
+
+private:
+    friend class stop_state;
+    friend class ::ruvia::stop_source;
+    friend class ::ruvia::stop_registration;
+
+    // Adopts a reference the caller already holds.
+    explicit stop_state_ref(stop_state_header* adopted) noexcept :
+        state_(adopted) {}
+
+    stop_state_header* state_{nullptr};
+};
 
 // Both kinds of subscription share the parent's list and running slot.
 // Only a rebindable registration needs callback storage and an invocation anchor.
@@ -177,7 +131,7 @@ class stop_callback_node final {
 public:
     stop_callback_node() noexcept = default;
     explicit stop_callback_node(stop_registration& registration) noexcept :
-        target_(&registration) {}
+        target_(reinterpret_cast<std::uintptr_t>(&registration)) {}
 
     stop_callback_node(const stop_callback_node&) = delete;
     stop_callback_node& operator=(const stop_callback_node&) = delete;
@@ -189,11 +143,34 @@ private:
     friend class ::ruvia::stop_group;
     friend class stop_state;
 
+    static constexpr std::uintptr_t state_tag_bit = 1;
+
+    void set_state(stop_state_header* state) noexcept {
+        target_ = reinterpret_cast<std::uintptr_t>(state) | state_tag_bit;
+    }
+
+    [[nodiscard]] stop_registration* registration_target() const noexcept {
+        if (target_ == 0 || (target_ & state_tag_bit) != 0) {
+            return nullptr;
+        }
+        return reinterpret_cast<stop_registration*>(target_);
+    }
+
+    [[nodiscard]] stop_state_header* state_target() const noexcept {
+        if ((target_ & state_tag_bit) == 0) {
+            return nullptr;
+        }
+        return reinterpret_cast<stop_state_header*>(target_ ^ state_tag_bit);
+    }
+
+    // 1-bit tagged pointer: 0 = empty, bit0 == 0 = stop_registration*, bit0 == 1 = stop_state_header*.
     // A group owns its downstream state until all parent links are detached.
-    std::variant<stop_registration*, stop_state*> target_{};
+    std::uintptr_t target_{0};
     stop_callback_node** previous_{nullptr};
     stop_callback_node* next_{nullptr};
 };
+
+static_assert(sizeof(stop_callback_node) == 3 * sizeof(void*));
 
 }  // namespace detail
 
@@ -256,12 +233,14 @@ private:
     std::atomic<registration_phase_type> phase_{registration_phase_type::idle};
     // Retains the first state used to construct a node until destruction.
     // Published before leaving idle; the state's mutex guards invocation_owner_.
-    std::atomic<detail::stop_state*> invocation_state_{nullptr};
+    std::atomic<detail::stop_state_header*> invocation_state_{nullptr};
     std::uint64_t invocation_owner_{0};
     detail::stop_state_ref state_;
     detail::stop_callback_node node_{*this};
-    std::optional<callback_type> callback_;
+    callback_type callback_;
 };
+
+static_assert(alignof(stop_registration) >= 2);
 
 // A copyable reference to one cancellation state. Combining cancellation requires
 // an explicit address-stable stop_group owner, not additional state in a token.
@@ -347,7 +326,7 @@ public:
         if (raw == detail::stop_source_unallocated_stopped) {
             return true;
         }
-        return reinterpret_cast<const detail::stop_state*>(raw)->stop_requested();
+        return reinterpret_cast<const detail::stop_state_header*>(raw)->stop_requested();
     }
 
     [[nodiscard]] stop_token token() const&;
@@ -356,8 +335,6 @@ public:
 private:
     mutable std::atomic<std::uintptr_t> state_{detail::stop_source_unallocated_idle};
 };
-
-static_assert(alignof(detail::stop_state) >= 2);
 
 // Address-stable owner of parent registrations and one downstream cancellation
 // state. Keep it alive until all operations using token() have completed/joined.

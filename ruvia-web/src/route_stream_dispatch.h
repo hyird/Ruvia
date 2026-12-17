@@ -34,7 +34,7 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
-#include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_handshake_common.h"
 #include "ruvia/websocket_protocol.h"
 #include "server_options.h"
 #include "websocket_runtime.h"

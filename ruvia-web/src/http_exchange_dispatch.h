@@ -15,7 +15,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 #include "ruvia/task.h"
-#include "ruvia/websocket_handshake.h"
+#include "ruvia/websocket_handshake_common.h"
 
 // Shared streaming response and WebSocket rejection paths for HTTP/1, HTTP/2,
 // and HTTP/3 server sessions.

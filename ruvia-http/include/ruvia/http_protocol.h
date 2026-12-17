@@ -109,6 +109,8 @@ private:
     std::array<char, 128> message_{};
 };
 
+using http_stream_id = std::uint64_t;
+
 enum class http_stream_end : std::uint8_t {
     keep_open,
     end_stream,

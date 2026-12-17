@@ -9,14 +9,15 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
-#include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_uri.h"
 #include "ruvia/ip_address.h"
 
 namespace ruvia {
 
+class http1_response_head_plan;
 class http_request;
 
 struct http_connect_udp_target_view final {

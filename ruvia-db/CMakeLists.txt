@@ -16,6 +16,7 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         src/db_query_compiler.cpp
         src/db_query_graph.cpp
         src/db_query_writer.cpp
+        src/db_relations.cpp
         src/db_repository.cpp
         src/db_result.cpp
         src/db_schema.cpp
@@ -65,7 +66,11 @@ endif()
 add_library(ruvia-db STATIC ${ruvia_db_sources})
 
 ruvia_configure_library(ruvia-db db)
-target_include_directories(ruvia-db PRIVATE "${PROJECT_SOURCE_DIR}/internal")
+target_include_directories(ruvia-db PRIVATE
+    "${PROJECT_SOURCE_DIR}/internal/common"
+    "${PROJECT_SOURCE_DIR}/internal/core"
+    "${PROJECT_SOURCE_DIR}/internal/web"
+)
 
 # Keep pure non-I/O data/codec/SQL translation units isolated from the
 # Asio precompiled header so they stay self-contained and build cleanly
@@ -81,6 +86,7 @@ if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
         src/db_query_compiler.cpp
         src/db_query_graph.cpp
         src/db_query_writer.cpp
+        src/db_relations.cpp
         src/db_repository.cpp
         src/db_result.cpp
         src/db_schema.cpp
@@ -107,12 +113,11 @@ target_link_libraries(ruvia-db
     PUBLIC
         ruvia::web
     PRIVATE
-        OpenSSL::Crypto
         ${RUVIA_DB_DEPENDENCIES}
 )
-target_compile_definitions(ruvia-db PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 if(RUVIA_ENABLE_REDIS)
-    target_link_libraries(ruvia-db PRIVATE OpenSSL::SSL)
+    target_link_libraries(ruvia-db PRIVATE OpenSSL::Crypto OpenSSL::SSL)
+    target_compile_definitions(ruvia-db PRIVATE ${RUVIA_OPENSSL_DEFINITIONS})
 endif()
 
 foreach(_ruvia_feature IN ITEMS MARIADB POSTGRESQL REDIS)

@@ -2,17 +2,14 @@
 
 #ifdef RUVIA_ENABLE_DATABASE
 
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -22,12 +19,10 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/client_transport_config.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_result.h"
 #include "ruvia/db_sql_literal.h"
-#include "ruvia/entity_storage.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/function_ref.h"
@@ -35,7 +30,6 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
@@ -92,216 +86,6 @@ struct db_write_set final {
     }
     void collect(std::string_view sql, db_driver dialect = db_driver::unspecified);
     void merge_from(db_write_set&& other);
-};
-
-// A database stream or transaction owns one pool lease. Cold guards only
-// register lifetime obligations that forbid destroying their owner; they do
-// not reserve the operation right. Operating is the sole state that grants
-// that right. Closed and Failed are terminal states so a failed lease can
-// never be reused accidentally.
-template <typename payload>
-class db_operation_guard;
-
-template <typename payload>
-class db_operation_state final {
-public:
-    struct closed_type final {};
-    struct failed_type final {};
-
-    struct active_type final {
-        payload payload_;
-    };
-
-    struct operating_type final {
-        payload payload_;
-    };
-
-    db_operation_state() noexcept = default;
-
-    explicit db_operation_state(payload payload_value) noexcept :
-        state_(std::in_place_type<active_type>, std::move(payload_value)) {
-        static_assert(std::is_nothrow_move_constructible_v<payload>);
-    }
-
-    db_operation_state(const db_operation_state&) = delete;
-    db_operation_state& operator=(const db_operation_state&) = delete;
-    ~db_operation_state() {
-        reset();
-    }
-
-    db_operation_state(db_operation_state&&) = delete;
-    db_operation_state& operator=(db_operation_state&&) = delete;
-
-    [[nodiscard]] bool active() const noexcept {
-        return std::holds_alternative<active_type>(state_);
-    }
-
-    [[nodiscard]] bool finished() const noexcept {
-        return std::holds_alternative<closed_type>(state_) || std::holds_alternative<failed_type>(state_);
-    }
-    // Preparation only borrows immutable connection and resource metadata. It
-    // never grants the operation right, even while another task holds it.
-    [[nodiscard]] const payload& preparation_payload() const {
-        if (const auto* active = std::get_if<active_type>(&state_); active != nullptr) {
-            return active->payload_;
-        }
-        if (const auto* operating = std::get_if<operating_type>(&state_); operating != nullptr) {
-            return operating->payload_;
-        }
-        throw std::logic_error("database resource is not active");
-    }
-
-    void reset() noexcept {
-        if (cold_borrows_ != 0 || std::holds_alternative<operating_type>(state_)) {
-            // Destroying the database owner while any operation borrows it would
-            // leave that coroutine with a dangling owner, even before start().
-            std::terminate();
-        }
-        if (auto* active = std::get_if<active_type>(&state_); active != nullptr) {
-            active->payload_.abort();
-        }
-        state_.template emplace<closed_type>();
-    }
-
-    [[nodiscard]] std::optional<payload> release_active() noexcept {
-        if (cold_borrows_ != 0 || std::holds_alternative<operating_type>(state_)) {
-            std::terminate();
-        }
-        if (auto* active = std::get_if<active_type>(&state_); active != nullptr) {
-            std::optional<payload> extracted(std::move(active->payload_));
-            state_.template emplace<closed_type>();
-            return extracted;
-        }
-        state_.template emplace<closed_type>();
-        return std::nullopt;
-    }
-
-private:
-    friend class db_operation_guard<payload>;
-
-    void register_cold_borrow() noexcept {
-        ++cold_borrows_;
-    }
-
-    void start() {
-        auto* active = std::get_if<active_type>(&state_);
-        if (active == nullptr) {
-            throw std::logic_error(std::holds_alternative<operating_type>(state_) ? "database operation is already in progress" : "database resource is not active");
-        }
-        if (cold_borrows_ == 0) {
-            std::terminate();
-        }
-        --cold_borrows_;
-        payload payload_value(std::move(active->payload_));
-        state_.template emplace<operating_type>(std::move(payload_value));
-    }
-
-    void release_cold_borrow() noexcept {
-        if (cold_borrows_ == 0) {
-            std::terminate();
-        }
-        --cold_borrows_;
-    }
-
-    [[nodiscard]] payload& operation_payload() noexcept {
-        auto* operating = std::get_if<operating_type>(&state_);
-        if (operating == nullptr) {
-            std::terminate();
-        }
-        return operating->payload_;
-    }
-
-    void finish_active() noexcept {
-        if (!std::holds_alternative<operating_type>(state_)) {
-            std::terminate();
-        }
-        auto& operating = std::get<operating_type>(state_);
-        payload payload_value(std::move(operating.payload_));
-        state_.template emplace<active_type>(std::move(payload_value));
-    }
-
-    void finish_closed() noexcept {
-        if (!std::holds_alternative<operating_type>(state_)) {
-            std::terminate();
-        }
-        state_.template emplace<closed_type>();
-    }
-
-    void finish_failed() noexcept {
-        if (!std::holds_alternative<operating_type>(state_)) {
-            std::terminate();
-        }
-        state_.template emplace<failed_type>();
-    }
-
-    std::variant<closed_type, active_type, operating_type, failed_type> state_{};
-    std::size_t cold_borrows_{0};
-};
-
-// One operation on a db_operation_state. Construction only registers a cold
-// lifetime borrow. start() acquires the exclusive lease when the coroutine
-// actually begins. Dropping a cold guard unregisters only its own borrow;
-// destroying a started guard without naming an ending fails the lease.
-template <typename payload>
-class db_operation_guard final {
-public:
-    using state_type = db_operation_state<payload>;
-
-    explicit db_operation_guard(state_type& state_value) noexcept :
-        state_(&state_value) {
-        state_->register_cold_borrow();
-    }
-
-    db_operation_guard(const db_operation_guard&) = delete;
-    db_operation_guard& operator=(const db_operation_guard&) = delete;
-    db_operation_guard(db_operation_guard&& other) noexcept :
-        state_(std::exchange(other.state_, nullptr)),
-        started_(std::exchange(other.started_, false)) {}
-    db_operation_guard& operator=(db_operation_guard&&) = delete;
-
-    ~db_operation_guard() {
-        if (state_ != nullptr) {
-            if (started_) {
-                state_->finish_failed();
-            } else {
-                state_->release_cold_borrow();
-            }
-        }
-    }
-
-    void start() {
-        state_->start();
-        started_ = true;
-    }
-
-    [[nodiscard]] bool finished() const noexcept {
-        return state_ != nullptr && state_->finished();
-    }
-    [[nodiscard]] payload& lease() noexcept {
-        if (state_ == nullptr || !started_) {
-            std::terminate();
-        }
-        return state_->operation_payload();
-    }
-
-    void finish_active() noexcept {
-        state_->finish_active();
-        state_ = nullptr;
-    }
-
-    void finish_closed() noexcept {
-        state_->finish_closed();
-        state_ = nullptr;
-    }
-
-    void finish_failed() noexcept {
-        state_->finish_failed();
-        state_ = nullptr;
-    }
-
-private:
-    state_type* state_;
-    bool started_{false};
 };
 
 [[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services);
@@ -376,35 +160,14 @@ private:
     template <typename driver_type>
     friend class detail::db_pool;
 
-    // The driver's result handle lives in the pool slot, so the pool alone
-    // frees it, including when the stream's deadline expires between reads.
-    struct lease_type final {
-        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options) noexcept;
-        void abort() noexcept;
-
-        detail::db_pool_ref_type client_;
-        std::size_t slot_;
-        operation_options options_;
-    };
-
-    using operation_state_type = detail::db_operation_state<lease_type>;
-    using operation_guard_type = detail::db_operation_guard<lease_type>;
-
-    struct state_type final {
-        state_type(lease_type lease, std::vector<std::string> column_names);
-        std::vector<std::string> column_names_;
-        detail::db_rows_storage row_storage_;
-        operation_state_type operation_;
-    };
+    struct state_type;
     using state_owner_type = std::unique_ptr<state_type>;
 
-    db_stream_result() noexcept = default;
+    db_stream_result() noexcept;
     db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options);
     void reset() noexcept;
     void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
-    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
-    static task<void> close_task(request_io_metrics* io_metrics, detail::db_rows_storage& row_storage, operation_guard_type operation, operation_options operation_value, stop_token request_stop);
 
     // Declared before state_: the lease token links through it until state_ dies.
     std::unique_ptr<const linked_operation_options> request_link_;
@@ -776,8 +539,8 @@ public:
     // enclosing savepoint's local options. The original failure is rethrown.
     template <db_savepoint_callback fn_type>
     [[nodiscard]] task<db_savepoint_result_t<fn_type>> in_savepoint(std::string_view name, fn_type fn, operation_options options = {}) & RUVIA_LIFETIMEBOUND {
-        validate_savepoint_entry(name);
-        return registration_.attach(run_in_savepoint<fn_type, db_savepoint_result_t<fn_type>>(*state_, operation_guard_type(state_->operation_), std::string(name), std::move(fn), std::move(options)));
+        auto pending = prepare_savepoint(name);
+        return registration_.attach(run_in_savepoint<fn_type, db_savepoint_result_t<fn_type>>(std::move(pending), std::string(name), std::move(fn), std::move(options)));
     }
     template <db_savepoint_callback fn_type>
     task<db_savepoint_result_t<fn_type>> in_savepoint(std::string_view, fn_type, operation_options = {}) && = delete;
@@ -798,40 +561,23 @@ private:
     template <typename driver_type>
     friend class detail::db_pool;
 
-    struct lease_type final {
-        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache = nullptr) noexcept;
-        void abort() noexcept;
-        void schedule_rollback_cleanup() noexcept;
-
-        detail::db_pool_ref_type client_;
-        std::size_t slot_;
-        operation_options options_;
-        std::vector<std::string> savepoints_{};
-        detail::db_write_set writes_;
-        detail::db_write_set committed_writes_{};
-        detail::db_query_cache_state* cache_{nullptr};
-    };
-
-    using operation_state_type = detail::db_operation_state<lease_type>;
-    using operation_guard_type = detail::db_operation_guard<lease_type>;
-
-    struct savepoint_scope_options final {
-        const savepoint_scope_options* parent_{nullptr};
-        std::optional<operation_timeout> timeout_{};
-        stop_token stop_token_{};
-    };
-
-    struct state_type final {
-        state_type(db_transaction& owner, lease_type lease) noexcept :
-            owner_(&owner),
-            operation_(std::move(lease)) {}
-
-        db_transaction* owner_;
-        operation_state_type operation_;
-        const savepoint_scope_options* active_savepoint_scope_{nullptr};
-    };
-
+    struct state_type;
     using state_owner_type = std::shared_ptr<state_type>;
+
+    class savepoint_guard final {
+    public:
+        savepoint_guard(const savepoint_guard&) = delete;
+        savepoint_guard& operator=(const savepoint_guard&) = delete;
+        savepoint_guard(savepoint_guard&& other) noexcept :
+            state_(std::exchange(other.state_, nullptr)) {}
+        savepoint_guard& operator=(savepoint_guard&&) = delete;
+        ~savepoint_guard();
+
+    private:
+        friend class db_transaction;
+        explicit savepoint_guard(state_type& state) noexcept;
+        state_type* state_;
+    };
 
     enum class savepoint_op : std::uint8_t {
         none,
@@ -851,18 +597,11 @@ private:
     [[nodiscard]] task<void> rollback_in_scope(operation_options options = {});
     [[nodiscard]] task<void> savepoint_in_scope(std::string_view name, operation_options options = {});
     [[nodiscard]] task<void> release_savepoint_in_scope(std::string_view name);
-    [[nodiscard]] static task<void> recover_savepoint(state_type& state, std::string_view name);
-    [[nodiscard]] static std::optional<task<void>> retire_after_savepoint_failure(state_type& state, operation_guard_type& operation, std::exception_ptr failure);
-    void validate_savepoint_entry(std::string_view name) const;
+    [[nodiscard]] savepoint_guard prepare_savepoint(std::string_view name);
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options, bool attach_to_scope);
     template <typename result_type, bool exec_statement>
     task<result_type> run_statement(detail::prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::attached);
-    // `io_metrics` is the request's counter block, or null outside a request.
-    template <typename result_type, bool exec_statement>
-    static task<result_type> statement_task(state_type& state, detail::prepared_db_statement statement, db_statement_policy policy, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop, savepoint_op sp_op, std::string savepoint_name, statement_context context);
-    template <bool commit_lease>
-    static task<void> finish_task(state_type& state, request_io_metrics* io_metrics, operation_guard_type operation, operation_options options, stop_token request_stop);
     static task<std::vector<db_pipeline_result>> pipeline_task(std::weak_ptr<state_type> transaction, std::vector<detail::db_pipeline_command> commands, operation_options options);
     // A command naming one identifier: SAVEPOINT, RELEASE, CLOSE and the like.
     task<void> run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op = savepoint_op::none, statement_context context = statement_context::attached);
@@ -891,34 +630,27 @@ private:
     };
 
     static task<void> execute_in_savepoint(
-        state_type& state,
-        operation_guard_type pending,
+        savepoint_guard pending,
         std::string name,
         function_ref<task<void>()> callback,
         operation_options options);
 
     template <typename fn_type, typename result_type>
-    static task<result_type> run_in_savepoint(state_type& state, operation_guard_type pending, std::string name, fn_type fn, operation_options options) {
+    static task<result_type> run_in_savepoint(savepoint_guard pending, std::string name, fn_type fn, operation_options options) {
         if constexpr (std::is_void_v<result_type>) {
             void_savepoint_callback_invoker<fn_type> invoker{.fn_ = fn};
-            co_await execute_in_savepoint(state, std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
+            co_await execute_in_savepoint(std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
         } else {
             std::optional<result_type> result;
             savepoint_callback_invoker<fn_type, result_type> invoker{.fn_ = fn, .out_ = result};
-            co_await execute_in_savepoint(state, std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
+            co_await execute_in_savepoint(std::move(pending), std::move(name), function_ref<task<void>()>(invoker), std::move(options));
             co_return std::move(*result);
         }
     }
     void require_postgresql_transaction(std::string_view feature) const;
-    template <typename result_type>
-    task<result_type> run_advisory_lock(std::string_view sql, std::span<const db_value> params, operation_options options);
     void reset() noexcept;
     void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::unique_ptr<const linked_operation_options> request_link, stop_token request_stop);
     void expire_capability() noexcept;
-
-    [[nodiscard]] detail::db_query_backend query_backend(const lease_type& lease) const;
-    template <bool with_count>
-    static task<detail::db_query_result<with_count>> query_plan_prepared(state_type& state, detail::db_query_plan plan, detail::db_query_backend backend, operation_guard_type operation, operation_options options, stop_token request_stop, db_statement_policy policy);
     // Declared before state_: the lease token links through it until state_ dies.
     std::unique_ptr<const linked_operation_options> request_link_;
     state_owner_type state_;

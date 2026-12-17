@@ -14,9 +14,9 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
-#include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_status.h"
 
 namespace ruvia {

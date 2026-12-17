@@ -7,7 +7,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "ruvia/asio_bridge.h"
+#include "ruvia/asio_completion.h"
 #include "ruvia/duplex_byte_transport.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/worker_ref.h"

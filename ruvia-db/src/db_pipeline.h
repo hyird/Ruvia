@@ -224,7 +224,7 @@ public:
     worker_timer_registration admission_timer_;
     std::uint64_t cancellation_ticket_{0};
     std::uint64_t cancellation_id_{0};
-    std::optional<worker_cancellation_registration<worker_cancellation_target<state_type>>> cancellation_;
+    worker_cancellation_registration<worker_cancellation_target<state_type>> cancellation_;
 };
 
 // One flight in a group, in send order.
@@ -441,8 +441,8 @@ db_pipeline_member<io_type>::db_pipeline_member(state_type& state, db_rows* rows
     if (stop_token_.stoppable()) {
         cancellation_ticket_ = state_.cancellations_.insert(this);
         try {
-            cancellation_.emplace(state_.cancellation_target(), cancellation_id_, cancellation_ticket_);
-            cancellation_->arm(stop_token_);
+            cancellation_.bind(state_.cancellation_target(), cancellation_id_, cancellation_ticket_);
+            cancellation_.arm(stop_token_);
         } catch (...) {
             cancellation_.reset();
             (void)state_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));

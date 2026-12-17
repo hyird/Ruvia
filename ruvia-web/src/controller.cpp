@@ -17,8 +17,11 @@
 #include "route_table.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/dispatch_configuration.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
@@ -109,6 +112,19 @@ std::string detail::join_route_group_path(std::string_view prefix, std::string_v
         return std::move(joined.heap_);
     }
     return std::string(joined.view_);
+}
+
+std::string_view detail::require_extended_connect_protocol(std::string_view protocol) {
+    if (protocol.empty()) {
+        throw std::invalid_argument("extended CONNECT protocol must not be empty");
+    }
+    if (!is_valid_http_header_name(protocol)) {
+        throw std::invalid_argument("CONNECT protocol must be an HTTP token");
+    }
+    if (http_ascii_equals_ignore_case(protocol, "websocket")) {
+        throw std::invalid_argument("websocket routes must use websocket() or RUVIA_GET_WS");
+    }
+    return protocol;
 }
 
 detail::controller_route_builder::controller_route_builder(router& router_value, std::string_view prefix, std::vector<controller_middleware_descriptor> middlewares) :

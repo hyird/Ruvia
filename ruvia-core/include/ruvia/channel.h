@@ -10,7 +10,6 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "ruvia/delivery_result.h"
@@ -60,9 +59,11 @@ using channel_send_result = delivery_result<t_type, channel_send_status, channel
 
 namespace detail {
 
-struct channel_open final {};
-struct channel_closed final {};
-struct channel_worker_stopping final {};
+enum class channel_lifecycle : std::uint8_t {
+    open,
+    closed,
+    worker_stopping,
+};
 
 // Type-erased link base for one channel slot; derived typed nodes embed
 // `std::optional<t_type>` next to this single pointer with zero extra heap
@@ -255,8 +256,7 @@ private:
     slot_queue queue_;
     std::size_t queued_{0};
     std::size_t reserved_{0};
-    using lifecycle_type = std::variant<channel_open, channel_closed, channel_worker_stopping>;
-    lifecycle_type lifecycle_;
+    channel_lifecycle lifecycle_{channel_lifecycle::open};
     bool receiver_closed_{false};
     intrusive_waiter_fifo<channel_receive_waiter_base> receive_waiters_;
     intrusive_waiter_fifo<channel_send_waiter_base> send_waiters_;

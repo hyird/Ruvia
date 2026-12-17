@@ -16,6 +16,8 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/dispatch_configuration.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
@@ -107,13 +109,7 @@ public:
     template <typename t_type>
         requires(!std::convertible_to<const t_type&, outbound_bytes> && json_serializable<t_type>)
     test_request& json(const t_type& value) & RUVIA_LIFETIMEBOUND {
-        if constexpr (requires(const t_type& v) {
-                          { json_model_codec<t_type>::serialize(v) } -> std::same_as<std::string>;
-                      }) {
-            body_ = json_model_codec<t_type>::serialize(value);
-        } else {
-            body_ = to_json(value);
-        }
+        body_ = detail::serialize_json_value(value);
         return set_header("Content-Type", "application/json");
     }
     template <typename t_type>

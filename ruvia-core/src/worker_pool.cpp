@@ -104,12 +104,12 @@ void worker_pool::impl_type::report_failure(detail::event_loop_state& loop, std:
     if (!failure) {
         return;
     }
-    if (group_.failure_admission_closed_.load(std::memory_order_acquire)) {
+    if (group_.failure_admission_closed()) {
         report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
         return;
     }
     if (!loop.owned_runtime().fail(failure)) {
-        if (group_.failure_admission_closed_.load(std::memory_order_acquire)) {
+        if (group_.failure_admission_closed()) {
             report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
         } else if (!equivalent_failures(failure, loop.recorded_failure())) {
             report_unhandled_failure("additional event loop failure", std::move(failure));
