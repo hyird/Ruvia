@@ -301,6 +301,7 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                 if (conn.wants_write()) {
                     ruvia::test::drain_output(conn, out);
                     co_await asio::async_write(sock, asio::buffer(out), asio::use_awaitable);
+                    out.clear();
                 }
                 std::error_code ec;
                 const auto n = co_await sock.async_read_some(asio::buffer(in), asio::redirect_error(asio::use_awaitable, ec));
@@ -311,16 +312,17 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                 if (req) {
                     continue;
                 }
+                std::string end_headers;
                 feed_all(conn, {in.data(), n}, [&](ruvia::http2_event& ev) {
                     auto* h = ev.request_head();
                     if (!h) {
                         return;
                     }
                     if (mode == 2) {
-                        ruvia::test::drain_output(conn, out);
+                        ruvia::test::drain_output(conn, end_headers);
                         std::string blk;
                         ruvia::test::hpack_encoder::encode_status(blk, ruvia::http_status::ok);
-                        ruvia::test::append_frame(out, ruvia::http2_frame_type::headers, 0x5, h->stream_id(), blk);
+                        ruvia::test::append_frame(end_headers, ruvia::http2_frame_type::headers, 0x5, h->stream_id(), blk);
                     } else {
                         const auto b = h->build_request();
                         EXPECT_TRUE(conn.submit_websocket_handshake(h->stream_id(), b, conn.validate_websocket_handshake(h->stream_id(), b)).has_value());
@@ -331,9 +333,8 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                     }
                     req.emplace(std::move(*h));
                 });
-                if (mode == 2 && !out.empty()) {
-                    co_await asio::async_write(sock, asio::buffer(out), asio::use_awaitable);
-                    out.clear();
+                if (!end_headers.empty()) {
+                    co_await asio::async_write(sock, asio::buffer(end_headers), asio::use_awaitable);
                 }
             }
         }, [&](ruvia::http_client& client) -> ruvia::task<void> {

@@ -144,6 +144,9 @@ private:
                 co_await asio::async_read(socket_, asio::dynamic_buffer(input), asio::transfer_exactly(6 - input.size()), asio::use_awaitable);
             }
             body_ = std::move(input);
+            // Wait for the client to finish() its known-length upload before sending Connection: close.
+            std::error_code ignored;
+            co_await response_release_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
         } else {
             ruvia::http1_chunked_body_decoder decoder;
             for (;;) {
@@ -622,6 +625,7 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_trailers_and_drives_continue
                     } catch (...) {
                         write_failure = std::current_exception();
                     }
+                    peer.release_response();
                     co_await receivers.join();
                     if (write_failure) {
                         std::rethrow_exception(write_failure);
