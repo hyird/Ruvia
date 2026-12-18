@@ -642,9 +642,6 @@ public:                                                                         
         name##_command(static_cast<surface_type&>(*this) RUVIA_DETAIL_REDIS_FORWARD arguments);              \
         return static_cast<surface_type&&>(*this);                                                           \
     }                                                                                                        \
-    reply<result> name parameters&&                                                                          \
-        requires is_lvalue_only_surface                                                                      \
-    = delete;                                                                                                \
                                                                                                              \
 private:                                                                                                     \
     static reply<result> name##_command(command_surface& self RUVIA_DETAIL_REDIS_FORWARD bare_parameters);
@@ -744,7 +741,7 @@ public:
     // hand-built array plus a span. A span argument is not convertible to
     // string_view and therefore never selects one of these.
 #define RUVIA_DETAIL_REDIS_EXPAND(...) __VA_ARGS__
-#define RUVIA_DETAIL_REDIS_VARIADIC(result, name, pack, condition, parameters, arguments)                      \
+#define RUVIA_DETAIL_REDIS_VARIADIC(result, name, pack, condition, parameters, arguments, ...)                 \
 public:                                                                                                        \
     template <typename... pack>                                                                                \
         requires(is_executor_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                                 \
@@ -767,91 +764,23 @@ public:                                                                         
         name##_arguments(static_cast<surface_type&>(*this), RUVIA_DETAIL_REDIS_EXPAND arguments);              \
         return static_cast<surface_type&&>(*this);                                                             \
     }                                                                                                          \
-    template <typename... pack>                                                                                \
-        requires(is_lvalue_only_surface && (RUVIA_DETAIL_REDIS_EXPAND condition))                              \
-    reply<result> name parameters&& = delete;                                                                  \
                                                                                                                \
-private:
-    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, mget, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
-    template <typename... keys_type>
-        requires redis_argument_pack<keys_type...>
-    static reply<std::vector<std::optional<std::string>>> mget_arguments(command_surface& self, keys_type&&... keys) {
-        const std::string_view views[]{std::string_view(keys)...};
-        return self.mget(std::span<const std::string_view>(views));
+private:                                                                                                       \
+    template <typename... pack>                                                                                \
+        requires(RUVIA_DETAIL_REDIS_EXPAND condition)                                                          \
+    static reply<result> name##_arguments(command_surface& self, RUVIA_DETAIL_REDIS_EXPAND parameters) {       \
+        __VA_ARGS__                                                                                            \
     }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, del, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
-    template <typename... keys_type>
-        requires(redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)
-    static reply<std::int64_t> del_arguments(command_surface& self, keys_type&&... keys) {
-        const std::string_view views[]{std::string_view(keys)...};
-        return self.del(std::span<const std::string_view>(views));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, unlink, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
-    template <typename... keys_type>
-        requires(redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)
-    static reply<std::int64_t> unlink_arguments(command_surface& self, keys_type&&... keys) {
-        const std::string_view views[]{std::string_view(keys)...};
-        return self.unlink(std::span<const std::string_view>(views));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(void, mset, args_type, (redis_pair_argument_pack<args_type...>), (args_type && ... args), (std::forward<args_type>(args)...))
-    template <typename... args_type>
-        requires redis_pair_argument_pack<args_type...>
-    static reply<void> mset_arguments(command_surface& self, args_type&&... args) {
-        const auto items = pair_arguments(std::string_view(args)...);
-        return self.mset(std::span<const std::pair<std::string_view, std::string_view>>(items));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, hset, args_type, ((redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)), (std::string_view key, args_type&&... args), (key, std::forward<args_type>(args)...))
-    template <typename... args_type>
-        requires(redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)
-    static reply<std::int64_t> hset_arguments(command_surface& self, std::string_view key, args_type&&... args) {
-        const auto fields = pair_arguments(std::string_view(args)...);
-        return self.hset(key, std::span<const std::pair<std::string_view, std::string_view>>(fields));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, hmget, fields_type, (redis_argument_pack<fields_type...>), (std::string_view key, fields_type&&... fields), (key, std::forward<fields_type>(fields)...))
-    template <typename... fields_type>
-        requires redis_argument_pack<fields_type...>
-    static reply<std::vector<std::optional<std::string>>> hmget_arguments(command_surface& self, std::string_view key, fields_type&&... fields) {
-        const std::string_view views[]{std::string_view(fields)...};
-        return self.hmget(key, std::span<const std::string_view>(views));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sinter, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
-    template <typename... keys_type>
-        requires redis_argument_pack<keys_type...>
-    static reply<std::vector<std::string>> sinter_arguments(command_surface& self, keys_type&&... keys) {
-        const std::string_view views[]{std::string_view(keys)...};
-        return self.sinter(std::span<const std::string_view>(views));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sunion, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
-    template <typename... keys_type>
-        requires redis_argument_pack<keys_type...>
-    static reply<std::vector<std::string>> sunion_arguments(command_surface& self, keys_type&&... keys) {
-        const std::string_view views[]{std::string_view(keys)...};
-        return self.sunion(std::span<const std::string_view>(views));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sdiff, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...))
-    template <typename... keys_type>
-        requires redis_argument_pack<keys_type...>
-    static reply<std::vector<std::string>> sdiff_arguments(command_surface& self, keys_type&&... keys) {
-        const std::string_view views[]{std::string_view(keys)...};
-        return self.sdiff(std::span<const std::string_view>(views));
-    }
-
-    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<bool>, script_exists, sha1s_type, (redis_argument_pack<sha1s_type...>), (sha1s_type && ... sha1s), (std::forward<sha1s_type>(sha1s)...))
-    template <typename... sha1s_type>
-        requires redis_argument_pack<sha1s_type...>
-    static reply<std::vector<bool>> script_exists_arguments(command_surface& self, sha1s_type&&... sha1s) {
-        const std::string_view views[]{std::string_view(sha1s)...};
-        return self.script_exists(std::span<const std::string_view>(views));
-    }
-
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, mget, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.mget(std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, del, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.del(std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, unlink, keys_type, ((redis_argument_pack<keys_type...> && sizeof...(keys_type) >= 2)), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.unlink(std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(void, mset, args_type, (redis_pair_argument_pack<args_type...>), (args_type && ... args), (std::forward<args_type>(args)...), const auto items = pair_arguments(std::string_view(args)...); return self.mset(std::span<const std::pair<std::string_view, std::string_view>>(items));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::int64_t, hset, args_type, ((redis_pair_argument_pack<args_type...> && sizeof...(args_type) >= 4)), (std::string_view key, args_type&&... args), (key, std::forward<args_type>(args)...), const auto fields = pair_arguments(std::string_view(args)...); return self.hset(key, std::span<const std::pair<std::string_view, std::string_view>>(fields));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::optional<std::string>>, hmget, fields_type, (redis_argument_pack<fields_type...>), (std::string_view key, fields_type&&... fields), (key, std::forward<fields_type>(fields)...), const std::string_view views[]{std::string_view(fields)...}; return self.hmget(key, std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sinter, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.sinter(std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sunion, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.sunion(std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<std::string>, sdiff, keys_type, (redis_argument_pack<keys_type...>), (keys_type && ... keys), (std::forward<keys_type>(keys)...), const std::string_view views[]{std::string_view(keys)...}; return self.sdiff(std::span<const std::string_view>(views));)
+    RUVIA_DETAIL_REDIS_VARIADIC(std::vector<bool>, script_exists, sha1s_type, (redis_argument_pack<sha1s_type...>), (sha1s_type && ... sha1s), (std::forward<sha1s_type>(sha1s)...), const std::string_view views[]{std::string_view(sha1s)...}; return self.script_exists(std::span<const std::string_view>(views));)
 #undef RUVIA_DETAIL_REDIS_VARIADIC
 #undef RUVIA_DETAIL_REDIS_EXPAND
 
@@ -1094,9 +1023,7 @@ public:
     redis_watch_queue& operator=(redis_watch_queue&&) = delete;
 
     redis_watch_queue& command(std::span<const std::string_view> args) & RUVIA_LIFETIMEBOUND;
-    redis_watch_queue&& command(std::span<const std::string_view> args) && = delete;
     redis_watch_queue& command(std::initializer_list<std::string_view> args) & = delete;
-    redis_watch_queue&& command(std::initializer_list<std::string_view> args) && = delete;
 
     template <typename... args_type>
         requires redis_argument_pack<args_type...>
@@ -1104,9 +1031,6 @@ public:
         const std::string_view views[]{std::string_view(args)...};
         return command(std::span<const std::string_view>(views));
     }
-    template <typename... args_type>
-        requires redis_argument_pack<args_type...>
-    redis_watch_queue&& command(args_type&&...) && = delete;
 
     [[nodiscard]] bool empty() const noexcept {
         return commands_.size() == 0;
@@ -1152,7 +1076,6 @@ public:
     [[nodiscard]] redis_watch_queue& queue() & noexcept RUVIA_LIFETIMEBOUND {
         return queue_;
     }
-    redis_watch_queue& queue() && = delete;
 
     template <typename result_type = redis_value>
         requires(std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>)
@@ -1167,12 +1090,7 @@ public:
         }
     }
     template <typename result_type = redis_value>
-        requires(std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>)
-    task<result_type> command(std::span<const std::string_view>) && = delete;
-    template <typename result_type = redis_value>
     task<result_type> command(std::initializer_list<std::string_view> args) & = delete;
-    template <typename result_type = redis_value>
-    task<result_type> command(std::initializer_list<std::string_view> args) && = delete;
 
     template <typename result_type = redis_value, typename... args_type>
         requires((std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>) && redis_argument_pack<args_type...>)
@@ -1180,9 +1098,6 @@ public:
         const std::string_view views[]{std::string_view(args)...};
         return command<result_type>(std::span<const std::string_view>(views));
     }
-    template <typename result_type = redis_value, typename... args_type>
-        requires((std::same_as<result_type, redis_value> || redis_direct_unpackable<result_type>) && redis_argument_pack<args_type...>)
-    task<result_type> command(args_type&&...) && = delete;
 
 private:
     friend class detail::redis_pool;
@@ -1482,7 +1397,6 @@ public:
     // relative budget starts when awaited and bounds all ordinary connections,
     // including DNS, TCP/TLS, AUTH and SELECT. Configuration limits still apply.
     [[nodiscard]] task<void> connect(operation_options options = {}) &;
-    task<void> connect(operation_options = {}) && = delete;
     // Each call registers one allocation-free capability with the client
     // operation scope, so keep the returned handle for a sequence of commands
     // instead of calling executor() per command. Like ruvia::redis(host), the
@@ -1495,7 +1409,6 @@ public:
     void request_stop() noexcept;
     // Await on the bound loop to cancel and join all started operations.
     [[nodiscard]] task<void> shutdown() &;
-    task<void> shutdown() && = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
@@ -1510,8 +1423,6 @@ class redis_installer final {
 public:
     void operator()(application& app) &&;
     void operator()(test_app& app) &&;
-    void operator()(application&) & = delete;
-    void operator()(test_app&) & = delete;
     void operator&() const = delete;
 
 private:
@@ -1530,8 +1441,6 @@ class borrowed_redis_installer final {
 public:
     void operator()(::ruvia::router& target) &&;
     void operator()(test_app& target) &&;
-    void operator()(::ruvia::router&) & = delete;
-    void operator()(test_app&) & = delete;
     void operator&() const = delete;
 
 private:

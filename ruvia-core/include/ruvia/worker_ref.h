@@ -237,15 +237,9 @@ public:
     // lifetime; a caller on another thread must synchronize with retirement.
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
-    // Links `owner->*registration` into the worker's shutdown registry, so the
-    // worker's stop reaches the owner's worker_stopping() and
-    // worker_stopping_complete() phases on the stopping thread. The registry
-    // holds only a weak reference: an owner already being destroyed is skipped,
-    // and destroying the registration unlinks it. Returns false, linking
-    // nothing, once the worker no longer accepts work (or on an empty
-    // worker_ref). An already registered member throws std::logic_error on
-    // any nonempty endpoint, including a different worker. A null owner or
-    // member throws std::invalid_argument.
+    // Links `owner->*registration` into the worker's shutdown registry (weak
+    // ref). Returns false once not accepting; throws logic_error if already
+    // registered, invalid_argument on null owner/member.
     template <worker_shutdown_observer owner_type>
     [[nodiscard]] bool register_shutdown(const std::shared_ptr<owner_type>& owner, worker_shutdown_registration std::type_identity_t<owner_type>::* registration) const {
         if (owner == nullptr || registration == nullptr) {
@@ -255,16 +249,9 @@ public:
         return link_shutdown((*owner).*registration, std::weak_ptr<void>(owner), detail::worker_shutdown_operations<owner_type>);
     }
 
-    // The general bounded post. Reserves admission before synchronously
-    // invoking `factory`, so the caller's inputs are consumed only after
-    // admission: a refusal (queue_full, or stopping, also for an empty
-    // worker_ref) never calls it. Keeps the selected endpoint alive across
-    // factory code, even if it reentrantly retires the runtime and clears the
-    // caller's worker_ref. An empty factory throws std::invalid_argument
-    // before admission, whatever the worker's state. An admitted factory that
-    // throws, or that produces an empty callable (std::invalid_argument),
-    // releases the reservation. accepted does not guarantee execution: detaching
-    // the runtime abandons an admitted callback and releases its owned inputs.
+    // Bounded post: reserves admission before calling `factory` synchronously;
+    // refusal (queue_full/stopping) never calls it. Empty factory or factory
+    // result throws std::invalid_argument.
     [[nodiscard]] post_status post_factory(function_ref<move_only_function<void()>()> factory) const;
 
     template <typename fn_type>

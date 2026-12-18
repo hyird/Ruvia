@@ -159,14 +159,10 @@ public:
 
     // Non-empty name lists; names are binary-safe.
     [[nodiscard]] task<void> subscribe(std::span<const std::string_view> channels) & RUVIA_LIFETIMEBOUND;
-    task<void> subscribe(std::span<const std::string_view>) && = delete;
     [[nodiscard]] task<void> psubscribe(std::span<const std::string_view> patterns) & RUVIA_LIFETIMEBOUND;
-    task<void> psubscribe(std::span<const std::string_view>) && = delete;
     // An empty list unsubscribes from every channel (pattern) of this connection.
     [[nodiscard]] task<void> unsubscribe(std::span<const std::string_view> channels = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> unsubscribe(std::span<const std::string_view> = {}) && = delete;
     [[nodiscard]] task<void> punsubscribe(std::span<const std::string_view> patterns = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> punsubscribe(std::span<const std::string_view> = {}) && = delete;
 
     template <typename... channels_type>
         requires redis_argument_pack<channels_type...>
@@ -174,9 +170,6 @@ public:
         const std::string_view views[]{std::string_view(channels)...};
         return subscribe(std::span<const std::string_view>(views));
     }
-    template <typename... channels_type>
-        requires redis_argument_pack<channels_type...>
-    task<void> subscribe(channels_type&&...) && = delete;
 
     template <typename... patterns_type>
         requires redis_argument_pack<patterns_type...>
@@ -184,9 +177,6 @@ public:
         const std::string_view views[]{std::string_view(patterns)...};
         return psubscribe(std::span<const std::string_view>(views));
     }
-    template <typename... patterns_type>
-        requires redis_argument_pack<patterns_type...>
-    task<void> psubscribe(patterns_type&&...) && = delete;
 
     template <typename... channels_type>
         requires redis_argument_pack<channels_type...>
@@ -194,9 +184,6 @@ public:
         const std::string_view views[]{std::string_view(channels)...};
         return unsubscribe(std::span<const std::string_view>(views));
     }
-    template <typename... channels_type>
-        requires redis_argument_pack<channels_type...>
-    task<void> unsubscribe(channels_type&&...) && = delete;
 
     template <typename... patterns_type>
         requires redis_argument_pack<patterns_type...>
@@ -204,9 +191,6 @@ public:
         const std::string_view views[]{std::string_view(patterns)...};
         return punsubscribe(std::span<const std::string_view>(views));
     }
-    template <typename... patterns_type>
-        requires redis_argument_pack<patterns_type...>
-    task<void> punsubscribe(patterns_type&&...) && = delete;
     // The next confirmation or message. std::nullopt once the subscription is
     // closed by abort(), its stop token or worker shutdown. The server ending
     // the connection throws redis_error(io_error); an error reply (for example
@@ -224,7 +208,6 @@ public:
     // Redis connection interrupted mid-reply is never reused -- and throws
     // redis_error(timeout / cancelled).
     [[nodiscard]] task<std::optional<redis_pubsub_event>> read(operation_options operation = {}) & RUVIA_LIFETIMEBOUND;
-    task<std::optional<redis_pubsub_event>> read(operation_options = {}) && = delete;
 
     // Closes the connection now; a pending read() completes with std::nullopt.
     void abort() noexcept;

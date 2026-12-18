@@ -603,6 +603,10 @@ struct route_param_view final {
     }
 };
 
+[[nodiscard]] detail::request_query_cache& ensure_query_cache(detail::context_request_storage& storage) {
+    return storage.query_ ? *storage.query_ : storage.query_.emplace();
+}
+
 }  // namespace
 
 request_name_value_list::request_name_value_list(request_name_value_list&& other) noexcept :
@@ -724,11 +728,7 @@ const request_name_value_list& context_request::header_fields() const {
 
 const request_name_value_list& context_request::query_fields() const {
     const auto raw_query = context_->request_.query_string();
-    if (raw_query.empty()) {
-        return empty_request_fields();
-    }
-    auto& cache = context_->request_storage().query_;
-    return (cache ? *cache : cache.emplace()).fields(raw_query);
+    return raw_query.empty() ? empty_request_fields() : ensure_query_cache(context_->request_storage()).fields(raw_query);
 }
 
 std::optional<std::string_view> context_request::query(std::string_view name) const {
@@ -742,19 +742,12 @@ std::optional<std::string_view> context_request::query(std::string_view name) co
 
 std::span<const std::string_view> context_request::queries(std::string_view name) const {
     const auto raw_query = context_->request_.query_string();
-    if (raw_query.empty()) {
-        return {};
-    }
-    auto& cache = context_->request_storage().query_;
-    return (cache ? *cache : cache.emplace()).values(raw_query, name);
+    return raw_query.empty() ? std::span<const std::string_view>{} : ensure_query_cache(context_->request_storage()).values(raw_query, name);
 }
 
 http_unique_field_lookup context_request::unique_query(std::string_view name) const {
     const auto raw_query = context_->request_.query_string();
-    if (raw_query.empty()) {
-        return {};
-    }
-    return detail::lookup_query(raw_query, name, context_->request_storage(), detail::query_lookup::unique);
+    return raw_query.empty() ? http_unique_field_lookup{} : detail::lookup_query(raw_query, name, context_->request_storage(), detail::query_lookup::unique);
 }
 
 std::optional<std::string_view> context_request::cookie(std::string_view name) const {
@@ -787,12 +780,11 @@ const request_name_value_list& context_request::param_fields() const {
     if (context_->param_count_ == 0) {
         return empty_request_fields();
     }
-    auto& storage = context_->request_storage();
-    const route_param_view params{{context_->param_names_, context_->param_count_}, {context_->param_values_, context_->param_count_}, storage};
+    const route_param_view params{{context_->param_names_, context_->param_count_}, {context_->param_values_, context_->param_count_}, context_->request_storage()};
     if (!params.prepare()) {
         throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
     }
-    if (const auto* fields = std::get_if<request_name_value_list>(&storage.route_params_)) {
+    if (const auto* fields = std::get_if<request_name_value_list>(&params.storage_.route_params_)) {
         return *fields;
     }
     auto fields = detail::request_name_value_list_access::make();
@@ -800,7 +792,7 @@ const request_name_value_list& context_request::param_fields() const {
     for (std::size_t i = 0; i < params.values_.size(); ++i) {
         detail::request_name_value_list_access::push_back(fields, http_header_view{params.names_[i], params.value_at(i)});
     }
-    return storage.route_params_.emplace<request_name_value_list>(std::move(fields));
+    return params.storage_.route_params_.emplace<request_name_value_list>(std::move(fields));
 }
 
 std::optional<std::string_view> context_request::param(std::string_view name) const {
@@ -843,16 +835,31 @@ namespace {
     return request_param_error(failure_code, std::string(parameter_name), std::string(error_code), std::string(invalid_message));
 }
 
-template <std::floating_point number_type>
-[[nodiscard]] tl::expected<number_type, request_param_error> parse_request_floating_param_impl(std::string_view raw, std::string_view parameter_name, request_param_source source) {
+template <typename number_type>
+[[nodiscard]] tl::expected<number_type, request_param_error> parse_request_numeric_param(std::string_view raw, std::string_view parameter_name, request_param_source source, number_type min_value = {}, number_type max_value = {}) {
     if (raw.empty()) {
         return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
     }
     number_type value{};
     const auto* last = raw.data() + raw.size();
-    const auto [end, error] = std::from_chars(raw.data(), last, value, std::chars_format::general);
-    if (error == std::errc{} && end == last && std::isfinite(value)) {
-        return value;
+    const auto [end, error] = [&] {
+        if constexpr (std::floating_point<number_type>) {
+            return std::from_chars(raw.data(), last, value, std::chars_format::general);
+        } else {
+            return std::from_chars(raw.data(), last, value, 10);
+        }
+    }();
+    if (error == std::errc{} && end == last) {
+        if constexpr (std::floating_point<number_type>) {
+            if (std::isfinite(value)) {
+                return value;
+            }
+        } else {
+            if (value >= min_value && value <= max_value) {
+                return value;
+            }
+            return tl::unexpected(make_request_param_error(request_param_error_code::out_of_range, parameter_name, source));
+        }
     }
     const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
     return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
@@ -868,49 +875,23 @@ tl::expected<bool, request_param_error> parse_request_bool_param(std::string_vie
 }
 
 tl::expected<std::int64_t, request_param_error> parse_request_signed_param(std::string_view raw, std::int64_t min_value, std::int64_t max_value, std::string_view parameter_name, request_param_source source) {
-    if (raw.empty()) {
-        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
-    }
-    std::int64_t value{};
-    const auto* last = raw.data() + raw.size();
-    const auto [end, error] = std::from_chars(raw.data(), last, value, 10);
-    if (error == std::errc{} && end == last) {
-        if (value >= min_value && value <= max_value) {
-            return value;
-        }
-        return tl::unexpected(make_request_param_error(request_param_error_code::out_of_range, parameter_name, source));
-    }
-    const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
-    return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+    return parse_request_numeric_param<std::int64_t>(raw, parameter_name, source, min_value, max_value);
 }
 
 tl::expected<std::uint64_t, request_param_error> parse_request_unsigned_param(std::string_view raw, std::uint64_t max_value, std::string_view parameter_name, request_param_source source) {
-    if (raw.empty()) {
-        return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, parameter_name, source));
-    }
-    std::uint64_t value{};
-    const auto* last = raw.data() + raw.size();
-    const auto [end, error] = std::from_chars(raw.data(), last, value, 10);
-    if (error == std::errc{} && end == last) {
-        if (value <= max_value) {
-            return value;
-        }
-        return tl::unexpected(make_request_param_error(request_param_error_code::out_of_range, parameter_name, source));
-    }
-    const auto failure_code = (error == std::errc::result_out_of_range && end == last) ? request_param_error_code::out_of_range : request_param_error_code::invalid_value;
-    return tl::unexpected(make_request_param_error(failure_code, parameter_name, source));
+    return parse_request_numeric_param<std::uint64_t>(raw, parameter_name, source, 0, max_value);
 }
 
 tl::expected<float, request_param_error> parse_request_float_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
-    return parse_request_floating_param_impl<float>(raw, parameter_name, source);
+    return parse_request_numeric_param<float>(raw, parameter_name, source);
 }
 
 tl::expected<double, request_param_error> parse_request_double_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
-    return parse_request_floating_param_impl<double>(raw, parameter_name, source);
+    return parse_request_numeric_param<double>(raw, parameter_name, source);
 }
 
 tl::expected<long double, request_param_error> parse_request_long_double_param(std::string_view raw, std::string_view parameter_name, request_param_source source) {
-    return parse_request_floating_param_impl<long double>(raw, parameter_name, source);
+    return parse_request_numeric_param<long double>(raw, parameter_name, source);
 }
 
 tl::expected<std::optional<std::string_view>, request_param_error> try_request_param(const context& context_value, std::string_view name) {

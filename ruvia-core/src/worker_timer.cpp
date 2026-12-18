@@ -119,9 +119,9 @@ bool worker_timer_registration::pending() const noexcept {
         return false;
     }
     if (detail::current_worker_dispatcher() == dispatcher.get()) {
-        return dispatcher->has_occupied_timer(slot_, generation_);
+        return dispatcher->timers().has_occupied_timer_on_worker(slot_, generation_);
     }
-    return dispatcher->has_occupied_timer_foreign(slot_, generation_);
+    return dispatcher->timers().has_occupied_timer_foreign(slot_, generation_);
 }
 
 wait_bounds::wait_bounds(wait_bounds&& other) noexcept :
@@ -590,7 +590,7 @@ void worker_timer_queue::arm(worker_dispatcher& dispatcher) {
     timer_->async_wait(asio::bind_allocator(
         single_slot_allocator<std::byte>(timer_wait_slot_),
         [self = dispatcher.shared_from_this(), generation](const std::error_code& error) {
-        self->on_timer_fired(generation, error);
+        self->timers().on_wait_complete(*self, generation, error);
     }));
     // Initiation may allocate and throw; only a successful wait is armed.
     armed_ = true;
@@ -645,10 +645,6 @@ void worker_timer_queue::release_slot(std::size_t slot_index, std::optional<work
     }
 }
 
-bool worker_dispatcher::schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept>&& completion, timer_kind kind) {
-    return timers_.schedule(*this, registration, deadline_value, std::move(completion), kind);
-}
-
 void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) noexcept {
     if (!is_current()) {
         // Two-step lock-free-nesting protocol: record cancellation under
@@ -656,45 +652,19 @@ void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64
         // under mutex_ only. Never nest timer_mutex_ and mutex_.
         if (timers_.record_remote_cancel(slot, generation, delivery)) {
             try_post_detached_safe([self = shared_from_this(), slot, generation] {
-                self->complete_timer_cancellation(slot, generation);
+                self->timers().complete_cancellation(slot, generation);
             }, "worker_timer_cancellation");
         }
         return;
     }
     if (timers_.prepare_local_cancel(slot, generation, delivery)) {
-        // The caller is running synchronously on the worker; delivering its own
-        // completion here would re-enter it, so the completion is posted.
         // Deferring slot extraction lets a subsequent registration.cancel() or
         // destruction on this worker withdraw the callback before the posted
-        // turn runs.
+        // turn runs without re-entering the caller synchronously.
         defer_or_terminate([self = shared_from_this(), slot, generation] {
-            self->complete_timer_cancellation(slot, generation);
+            self->timers().complete_cancellation(slot, generation);
         });
     }
-}
-
-void worker_dispatcher::stop_admission_timers() noexcept {
-    timers_.stop_admission();
-}
-
-void worker_dispatcher::stop_timers(timer_cancel_delivery delivery) noexcept {
-    timers_.stop(delivery);
-}
-
-bool worker_dispatcher::has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept {
-    return timers_.has_occupied_timer_on_worker(slot, generation);
-}
-
-bool worker_dispatcher::has_occupied_timer_foreign(std::size_t slot, std::uint64_t generation) const noexcept {
-    return timers_.has_occupied_timer_foreign(slot, generation);
-}
-
-void worker_dispatcher::complete_timer_cancellation(std::size_t slot, std::uint64_t generation) noexcept {
-    timers_.complete_cancellation(slot, generation);
-}
-
-void worker_dispatcher::on_timer_fired(std::uint64_t generation, const std::error_code& error) {
-    timers_.on_wait_complete(*this, generation, error);
 }
 
 }  // namespace ruvia::detail
@@ -713,7 +683,7 @@ bool schedule_worker_timer(worker_timer_registration& timer, const worker_ref& w
     if (dispatcher == nullptr) {
         throw std::invalid_argument("worker timer requires a valid worker");
     }
-    return dispatcher->schedule_timer(timer, deadline, std::move(completion), kind);
+    return dispatcher->timers().schedule(*dispatcher, timer, deadline, std::move(completion), kind);
 }
 
 }  // namespace
@@ -729,7 +699,7 @@ bool detail::retained_io_token::schedule_timer(worker_timer_registration& timer,
     if (dispatcher_ == nullptr) {
         return false;
     }
-    return dispatcher_->schedule_timer(timer, deadline, std::move(completion), detail::timer_kind::io);
+    return dispatcher_->timers().schedule(*dispatcher_, timer, deadline, std::move(completion), detail::timer_kind::io);
 }
 
 bool detail::schedule_io_timer(worker_timer_registration& timer, const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) {

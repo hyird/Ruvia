@@ -88,14 +88,10 @@ struct db_dialect_access final {
     [[nodiscard]] static db_predicate compare_expr(const db_expr& lhs, db_binary_op op, const db_expr& rhs) {
         return lhs.compare_expr(op, rhs);
     }
-    static void from_query(db_query& query, const db_query& source, std::string_view alias, const pg_source_options& options) {
+    template <typename source_type>
+    static void from_query(db_query& query, source_type&& source, std::string_view alias, const pg_source_options& options) {
         with_pg_source_spec(options, [&](const db_source_spec& spec) {
-            query.do_from(source, alias, spec);
-        });
-    }
-    static void from_query(db_query& query, db_query&& source, std::string_view alias, const pg_source_options& options) {
-        with_pg_source_spec(options, [&](const db_source_spec& spec) {
-            query.do_from(std::move(source), alias, spec);
+            query.do_from(std::forward<source_type>(source), alias, spec);
         });
     }
     static void from_function(db_query& query, const db_expr& function, std::string_view alias, const pg_source_options& options) {
@@ -106,14 +102,10 @@ struct db_dialect_access final {
     static void join_table(db_query& query, db_join_kind type, std::string_view table, const db_expr& on, std::string_view alias, std::span<const std::string_view> using_columns) {
         query.do_join(type, table, on, alias, using_columns);
     }
-    static void join_query(db_query& query, db_join_kind type, const db_query& source, const db_expr& on, std::string_view alias, const pg_source_options& options) {
+    template <typename source_type>
+    static void join_query(db_query& query, db_join_kind type, source_type&& source, const db_expr& on, std::string_view alias, const pg_source_options& options) {
         with_pg_source_spec(options, [&](const db_source_spec& spec) {
-            query.do_join(type, source, on, alias, spec);
-        });
-    }
-    static void join_query(db_query& query, db_join_kind type, db_query&& source, const db_expr& on, std::string_view alias, const pg_source_options& options) {
-        with_pg_source_spec(options, [&](const db_source_spec& spec) {
-            query.do_join(type, std::move(source), on, alias, spec);
+            query.do_join(type, std::forward<source_type>(source), on, alias, spec);
         });
     }
     static void join_function(db_query& query, db_join_kind type, const db_expr& function, const db_expr& on, std::string_view alias, const pg_source_options& options) {
@@ -127,32 +119,24 @@ struct db_dialect_access final {
     static void lock(db_query& query, const pg_lock_options& options) {
         query.do_lock(to_pg_lock_spec(options));
     }
-    static void with_cte(db_query& query, std::string_view name, const db_query& source, const pg_cte_options& options) {
-        query.do_with(name, source, to_pg_cte_spec(options));
-    }
-    static void with_cte(db_query& query, std::string_view name, db_query&& source, const pg_cte_options& options) {
-        query.do_with(name, std::move(source), to_pg_cte_spec(options));
+    template <typename source_type>
+    static void with_cte(db_query& query, std::string_view name, source_type&& source, const pg_cte_options& options) {
+        query.do_with(name, std::forward<source_type>(source), to_pg_cte_spec(options));
     }
     static void with_columns(db_query& query, std::string_view name, const db_query& source, pg_materialization materialization, std::span<const std::string> columns) {
         query.with_columns(name, source, materialization, columns);
     }
-    static void combine(db_query& query, pg_set_operation operation, const db_query& source) {
-        query.do_combine(operation, source);
+    template <typename source_type>
+    static void combine(db_query& query, pg_set_operation operation, source_type&& source) {
+        query.do_combine(operation, std::forward<source_type>(source));
     }
-    static void combine(db_query& query, pg_set_operation operation, db_query&& source) {
-        query.do_combine(operation, std::move(source));
-    }
-    static void update_from(db_query& query, std::string_view table, std::string_view alias) {
-        query.do_update_from(table, alias);
-    }
-    static void update_from(db_query& query, const db_query& source, std::string_view alias) {
-        query.do_update_from(source, alias);
-    }
-    static void delete_using(db_query& query, std::string_view table, std::string_view alias) {
-        query.do_delete_using(table, alias);
-    }
-    static void delete_using(db_query& query, const db_query& source, std::string_view alias) {
-        query.do_delete_using(source, alias);
+    template <typename source_type>
+    static void write_source(db_query& query, bool is_delete, const source_type& source, std::string_view alias) {
+        if (is_delete) {
+            query.do_delete_using(source, alias);
+        } else {
+            query.do_update_from(source, alias);
+        }
     }
 };
 
@@ -165,13 +149,43 @@ db_predicate pg_json_has_string_keys(const db_expr& target, db_binary_op op, std
     return db_dialect_access::make_predicate(db_owned_expression::make_json_path_op(db_dialect_access::owned(target), op, views));
 }
 
+void pg_join_table(pg_builder_target target, pg_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on) {
+    db_dialect_access::join_table(target.query_, type, joined_table, import_join_predicate(target.query_, on, target.root_table_, target.root_alias_, joined_table, alias), alias, {});
+}
+
+void pg_join_using(db_query& query, pg_join_type type, std::string_view target, std::string_view alias, std::span<const std::string_view> using_columns) {
+    db_dialect_access::join_table(query, type, target, {}, alias, using_columns);
+}
+
+void pg_join_builder(pg_builder_target target, pg_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
+    source.require_plain_projection();
+    std::optional<db_query> scratch;
+    db_dialect_access::join_query(target.query_, type, source.target(scratch), import_join_predicate(target.query_, on, target.root_table_, target.root_alias_, source.meta().table_name_, alias), alias, options);
+}
+
+void pg_join_query(pg_builder_target target, pg_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
+    db_dialect_access::join_query(target.query_, type, source, on.expression(target.query_, target.root_table_, target.root_alias_), alias, options);
+}
+
+void pg_join_cte(pg_builder_target target, pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on) {
+    db_dialect_access::join_table(target.query_, type, name, on.expression(target.query_, target.root_table_, target.root_alias_), alias, {});
+}
+
+void pg_join_function(pg_builder_target target, pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
+    db_dialect_access::join_function(target.query_, type, function, on.expression(target.query_, target.root_table_, target.root_alias_), alias, options);
+}
+
+void pg_with_query(db_query& query, std::string_view name, const db_query& source, const pg_cte_options& options) {
+    db_dialect_access::with_cte(query, name, source, options);
+}
+
+void pg_with_values(db_query& query, std::string_view name, const db_values_builder& values, pg_materialization materialization) {
+    db_dialect_access::with_columns(query, name, values.query(), materialization, values.columns());
+}
+
 void pg_qb_from_function(db_query_builder_core& core, const db_expr& function, std::string_view alias, const pg_source_options& options) {
     core.require_plain_projection();
     db_dialect_access::from_function(core.raw_query(), function, alias.empty() ? core.alias() : alias, options);
-}
-
-void pg_qb_join_function(db_query_builder_core& core, pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
-    db_dialect_access::join_function(core.raw_query(), type, function, core.import_predicate(on), alias, options);
 }
 
 void pg_qb_distinct_on(db_query_builder_core& core, std::span<const db_expr> expressions) {
@@ -182,32 +196,6 @@ void pg_qb_distinct_on(db_query_builder_core& core, std::span<const db_expr> exp
     });
 }
 
-void pg_qb_join_table(db_query_builder_core& core, pg_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on) {
-    db_dialect_access::join_table(core.raw_query(), type, joined_table, import_join_predicate(core.raw_query(), on, core.meta().table_name_, core.alias(), joined_table, alias), alias, {});
-}
-
-void pg_qb_join_using_table(db_query_builder_core& core, pg_join_type type, std::string_view joined_table, std::string_view alias, std::span<const std::string_view> using_columns) {
-    db_dialect_access::join_table(core.raw_query(), type, joined_table, {}, alias, using_columns);
-}
-
-void pg_qb_join_builder(db_query_builder_core& core, pg_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
-    source.require_plain_projection();
-    std::optional<db_query> scratch;
-    db_dialect_access::join_query(core.raw_query(), type, source.target(scratch), import_join_predicate(core.raw_query(), on, core.meta().table_name_, core.alias(), source.meta().table_name_, alias), alias, options);
-}
-
-void pg_qb_join_query(db_query_builder_core& core, pg_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
-    db_dialect_access::join_query(core.raw_query(), type, source, core.import_predicate(on), alias, options);
-}
-
-void pg_qb_join_cte(db_query_builder_core& core, pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on) {
-    db_dialect_access::join_table(core.raw_query(), type, name, core.import_predicate(on), alias, {});
-}
-
-void pg_qb_join_cte_using(db_query_builder_core& core, pg_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns) {
-    db_dialect_access::join_table(core.raw_query(), type, name, {}, alias, using_columns);
-}
-
 void pg_qb_lock(db_query_builder_core& core, const pg_lock_options& options) {
     db_dialect_access::lock(core.raw_query(), options);
 }
@@ -216,11 +204,7 @@ void pg_qb_with_query(db_query_builder_core& core, std::string_view name, const 
     if (source.has_writes()) {
         core.require_plain_projection();
     }
-    db_dialect_access::with_cte(core.raw_query(), name, source, options);
-}
-
-void pg_qb_with_values(db_query_builder_core& core, std::string_view name, const db_values_builder& values, pg_materialization materialization) {
-    db_dialect_access::with_columns(core.raw_query(), name, values.query(), materialization, values.columns());
+    pg_with_query(core.raw_query(), name, source, options);
 }
 
 void pg_qb_combine(db_query_builder_core& core, pg_set_operation operation, const db_query_builder_core& source) {
@@ -230,58 +214,18 @@ void pg_qb_combine(db_query_builder_core& core, pg_set_operation operation, cons
     db_dialect_access::combine(core.raw_query(), operation, source.target(scratch));
 }
 
-void pg_wb_update_from_table(db_write_builder_core& core, std::string_view table, std::string_view alias) {
-    db_dialect_access::update_from(core.raw_query(), table, alias);
+void pg_wb_source_table(db_write_builder_core& core, bool is_delete, std::string_view table, std::string_view alias) {
+    db_dialect_access::write_source(core.raw_query(), is_delete, table, alias);
 }
 
-void pg_wb_update_from_builder(db_write_builder_core& core, const db_query_builder_core& source, std::string_view alias) {
+void pg_wb_source_builder(db_write_builder_core& core, bool is_delete, const db_query_builder_core& source, std::string_view alias) {
     source.require_plain_projection();
     std::optional<db_query> scratch;
-    db_dialect_access::update_from(core.raw_query(), source.target(scratch), alias);
-}
-
-void pg_wb_delete_using_table(db_write_builder_core& core, std::string_view table, std::string_view alias) {
-    db_dialect_access::delete_using(core.raw_query(), table, alias);
-}
-
-void pg_wb_delete_using_builder(db_write_builder_core& core, const db_query_builder_core& source, std::string_view alias) {
-    source.require_plain_projection();
-    std::optional<db_query> scratch;
-    db_dialect_access::delete_using(core.raw_query(), source.target(scratch), alias);
-}
-
-void pg_wb_join_table(db_write_builder_core& core, pg_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on) {
-    db_dialect_access::join_table(core.raw_query(), type, joined_table, import_join_predicate(core.raw_query(), on, core.meta().table_name_, core.alias(), joined_table, alias), alias, {});
-}
-
-void pg_wb_join_builder(db_write_builder_core& core, pg_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
-    source.require_plain_projection();
-    std::optional<db_query> scratch;
-    db_dialect_access::join_query(core.raw_query(), type, source.target(scratch), import_join_predicate(core.raw_query(), on, core.meta().table_name_, core.alias(), source.meta().table_name_, alias), alias, options);
-}
-
-void pg_wb_join_query(db_write_builder_core& core, pg_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
-    db_dialect_access::join_query(core.raw_query(), type, source, on.expression(core.raw_query(), core.meta().table_name_, core.alias()), alias, options);
-}
-
-void pg_wb_join_cte(db_write_builder_core& core, pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on) {
-    db_dialect_access::join_table(core.raw_query(), type, name, on.expression(core.raw_query(), core.meta().table_name_, core.alias()), alias, {});
-}
-
-void pg_wb_join_function(db_write_builder_core& core, pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on, const pg_source_options& options) {
-    db_dialect_access::join_function(core.raw_query(), type, function, on.expression(core.raw_query(), core.meta().table_name_, core.alias()), alias, options);
+    db_dialect_access::write_source(core.raw_query(), is_delete, source.target(scratch), alias);
 }
 
 void pg_wb_on_conflict(db_write_builder_core& core, const pg_conflict_options& options) {
     core.on_conflict(to_db_conflict_options(options));
-}
-
-void pg_wb_with_query(db_write_builder_core& core, std::string_view name, const db_query& source, const pg_cte_options& options) {
-    db_dialect_access::with_cte(core.raw_query(), name, source, options);
-}
-
-void pg_wb_with_values(db_write_builder_core& core, std::string_view name, const db_values_builder& values, pg_materialization materialization) {
-    db_dialect_access::with_columns(core.raw_query(), name, values.query(), materialization, values.columns());
 }
 
 }  // namespace ruvia::detail
@@ -505,115 +449,33 @@ pg_query pg_query::clone() const {
     return pg_query(query_.clone());
 }
 
-pg_query& pg_query::from(std::string_view table, std::string_view alias) & {
-    base_type::from(table, alias);
-    return *this;
-}
-
-pg_query& pg_query::from_query(const db_query& source, std::string_view alias, const pg_source_options& options) & {
-    detail::db_dialect_access::from_query(query_, source, alias, options);
-    return *this;
-}
-
-pg_query& pg_query::from_query(db_query&& source, std::string_view alias, const pg_source_options& options) & {
-    detail::db_dialect_access::from_query(query_, std::move(source), alias, options);
-    return *this;
-}
-
-pg_query& pg_query::from_function(const db_expr& function, std::string_view alias, const pg_source_options& options) & {
-    detail::db_dialect_access::from_function(query_, function, alias, options);
-    return *this;
-}
-
-pg_query& pg_query::join(pg_join_type type, std::string_view table, const db_expr& on) & {
-    detail::db_dialect_access::join_table(query_, type, table, on, {}, {});
-    return *this;
-}
-
-pg_query& pg_query::join(pg_join_type type, std::string_view table, std::string_view alias, const db_expr& on) & {
-    detail::db_dialect_access::join_table(query_, type, table, on, alias, {});
-    return *this;
-}
-
-pg_query& pg_query::join_using(pg_join_type type, std::string_view table, argument_list<std::string_view> using_columns) & {
-    detail::db_dialect_access::join_table(query_, type, table, {}, {}, using_columns.span());
-    return *this;
-}
-
-pg_query& pg_query::join_using(pg_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) & {
-    detail::db_dialect_access::join_table(query_, type, table, {}, alias, using_columns.span());
-    return *this;
-}
-
-pg_query& pg_query::join_query(pg_join_type type, const db_query& source, std::string_view alias, const db_expr& on, const pg_source_options& options) & {
-    detail::db_dialect_access::join_query(query_, type, source, on, alias, options);
-    return *this;
-}
-
-pg_query& pg_query::join_query(pg_join_type type, db_query&& source, std::string_view alias, const db_expr& on, const pg_source_options& options) & {
-    detail::db_dialect_access::join_query(query_, type, std::move(source), on, alias, options);
-    return *this;
-}
-
-pg_query& pg_query::join_function(pg_join_type type, const db_expr& function, std::string_view alias, const db_expr& on, const pg_source_options& options) & {
-    detail::db_dialect_access::join_function(query_, type, function, on, alias, options);
-    return *this;
-}
-
-pg_query& pg_query::distinct_on(argument_list<db_expr> expressions) & {
-    detail::db_dialect_access::distinct_on(query_, expressions.span());
-    return *this;
-}
-
-pg_query& pg_query::lock(const pg_lock_options& options) & {
-    detail::db_dialect_access::lock(query_, options);
-    return *this;
-}
-
-pg_query& pg_query::with_query(std::string_view name, const db_query& source, const pg_cte_options& options) & {
-    detail::db_dialect_access::with_cte(query_, name, source, options);
-    return *this;
-}
-
-pg_query& pg_query::with_query(std::string_view name, db_query&& source, const pg_cte_options& options) & {
-    detail::db_dialect_access::with_cte(query_, name, std::move(source), options);
-    return *this;
-}
-
-pg_query& pg_query::combine_query(pg_set_operation operation, const db_query& source) & {
-    detail::db_dialect_access::combine(query_, operation, source);
-    return *this;
-}
-
-pg_query& pg_query::combine_query(pg_set_operation operation, db_query&& source) & {
-    detail::db_dialect_access::combine(query_, operation, std::move(source));
-    return *this;
-}
-
-pg_query& pg_query::on_conflict(const pg_conflict_options& conflict) & {
-    query_.on_conflict(detail::to_db_conflict_options(conflict));
-    return *this;
-}
-
-pg_query& pg_query::update_from(std::string_view table, std::string_view alias) & {
-    detail::db_dialect_access::update_from(query_, table, alias);
-    return *this;
-}
-
-pg_query& pg_query::update_from_query(const db_query& source, std::string_view alias) & {
-    detail::db_dialect_access::update_from(query_, source, alias);
-    return *this;
-}
-
-pg_query& pg_query::delete_using(std::string_view table, std::string_view alias) & {
-    detail::db_dialect_access::delete_using(query_, table, alias);
-    return *this;
-}
-
-pg_query& pg_query::delete_using_query(const db_query& source, std::string_view alias) & {
-    detail::db_dialect_access::delete_using(query_, source, alias);
-    return *this;
-}
+#define RUVIA_DETAIL_PG_QUERY_METHOD(name, params, ...) \
+    pg_query& pg_query::name params& {                  \
+        __VA_ARGS__;                                    \
+        return *this;                                   \
+    }
+RUVIA_DETAIL_PG_QUERY_METHOD(from_query, (const db_query& source, std::string_view alias, const pg_source_options& options), detail::db_dialect_access::from_query(query_, source, alias, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(from_query, (db_query && source, std::string_view alias, const pg_source_options& options), detail::db_dialect_access::from_query(query_, std::move(source), alias, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(from_function, (const db_expr& function, std::string_view alias, const pg_source_options& options), detail::db_dialect_access::from_function(query_, function, alias, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(join, (pg_join_type type, std::string_view table, const db_expr& on), query_.do_join(type, table, on, {}, {}))
+RUVIA_DETAIL_PG_QUERY_METHOD(join, (pg_join_type type, std::string_view table, std::string_view alias, const db_expr& on), query_.do_join(type, table, on, alias, {}))
+RUVIA_DETAIL_PG_QUERY_METHOD(join_using, (pg_join_type type, std::string_view table, argument_list<std::string_view> using_columns), query_.do_join(type, table, {}, {}, using_columns.span()))
+RUVIA_DETAIL_PG_QUERY_METHOD(join_using, (pg_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns), query_.do_join(type, table, {}, alias, using_columns.span()))
+RUVIA_DETAIL_PG_QUERY_METHOD(join_query, (pg_join_type type, const db_query& source, std::string_view alias, const db_expr& on, const pg_source_options& options), detail::db_dialect_access::join_query(query_, type, source, on, alias, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(join_query, (pg_join_type type, db_query&& source, std::string_view alias, const db_expr& on, const pg_source_options& options), detail::db_dialect_access::join_query(query_, type, std::move(source), on, alias, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(join_function, (pg_join_type type, const db_expr& function, std::string_view alias, const db_expr& on, const pg_source_options& options), detail::db_dialect_access::join_function(query_, type, function, on, alias, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(distinct_on, (argument_list<db_expr> expressions), query_.do_distinct_on(expressions.span()))
+RUVIA_DETAIL_PG_QUERY_METHOD(lock, (const pg_lock_options& options), detail::db_dialect_access::lock(query_, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(with_query, (std::string_view name, const db_query& source, const pg_cte_options& options), detail::db_dialect_access::with_cte(query_, name, source, options))
+RUVIA_DETAIL_PG_QUERY_METHOD(with_query, (std::string_view name, db_query&& source, const pg_cte_options& options), detail::db_dialect_access::with_cte(query_, name, std::move(source), options))
+RUVIA_DETAIL_PG_QUERY_METHOD(combine_query, (pg_set_operation operation, const db_query& source), query_.do_combine(operation, source))
+RUVIA_DETAIL_PG_QUERY_METHOD(combine_query, (pg_set_operation operation, db_query&& source), query_.do_combine(operation, std::move(source)))
+RUVIA_DETAIL_PG_QUERY_METHOD(on_conflict, (const pg_conflict_options& conflict), query_.on_conflict(detail::to_db_conflict_options(conflict)))
+RUVIA_DETAIL_PG_QUERY_METHOD(update_from, (std::string_view table, std::string_view alias), query_.do_update_from(table, alias))
+RUVIA_DETAIL_PG_QUERY_METHOD(update_from_query, (const db_query& source, std::string_view alias), query_.do_update_from(source, alias))
+RUVIA_DETAIL_PG_QUERY_METHOD(delete_using, (std::string_view table, std::string_view alias), query_.do_delete_using(table, alias))
+RUVIA_DETAIL_PG_QUERY_METHOD(delete_using_query, (const db_query& source, std::string_view alias), query_.do_delete_using(source, alias))
+#undef RUVIA_DETAIL_PG_QUERY_METHOD
 
 db_statement pg_query::compile(db_parameter_mode mode) const {
     return query_.compile(db_driver::postgresql, mode);

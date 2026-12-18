@@ -29,7 +29,6 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/channel.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lane_lease.h"
@@ -994,8 +993,6 @@ TEST(Ruvia, null_assignment_preserves_reentrant_replacement_lifetime) {
 TEST(Ruvia, move_only_function_qualifier_matrix_and_noexcept_forwarding) {
     using fn_type = ruvia::move_only_function<int() noexcept>;
     using const_fn_type = ruvia::move_only_function<int() const noexcept>;
-    using rvalue_fn_type = ruvia::move_only_function<int() && noexcept>;
-    using const_rvalue_fn_type = ruvia::move_only_function<int() const && noexcept>;
 
     const auto throwing = [] {
         return 0;
@@ -1004,17 +1001,11 @@ TEST(Ruvia, move_only_function_qualifier_matrix_and_noexcept_forwarding) {
         return ++*count;
     };
     struct qualifier_probe final {
-        int operator()() & noexcept {
+        int operator()() noexcept {
             return 1;
         }
-        int operator()() const& noexcept {
+        int operator()() const noexcept {
             return 2;
-        }
-        int operator()() && noexcept {
-            return 3;
-        }
-        int operator()() const&& noexcept {
-            return 4;
         }
     };
 
@@ -1023,10 +1014,6 @@ TEST(Ruvia, move_only_function_qualifier_matrix_and_noexcept_forwarding) {
     static_assert(!std::is_invocable_v<const fn_type&>);
     static_assert(std::is_nothrow_invocable_r_v<int, const const_fn_type&>);
     static_assert(!std::is_constructible_v<const_fn_type, decltype(mutable_only)>);
-    static_assert(!std::is_invocable_v<rvalue_fn_type&>);
-    static_assert(std::is_nothrow_invocable_r_v<int, rvalue_fn_type&&>);
-    static_assert(!std::is_invocable_v<const const_rvalue_fn_type&>);
-    static_assert(std::is_nothrow_invocable_r_v<int, const const_rvalue_fn_type&&>);
 
     fn_type source(std::move(mutable_only));
     fn_type destination(std::move(source));
@@ -1036,14 +1023,6 @@ TEST(Ruvia, move_only_function_qualifier_matrix_and_noexcept_forwarding) {
 
     const const_fn_type const_owner{qualifier_probe{}};
     EXPECT_EQ(const_owner(), 2);
-
-    rvalue_fn_type rvalue_owner{qualifier_probe{}};
-    EXPECT_EQ(std::move(rvalue_owner)(), 3);
-    EXPECT_FALSE(static_cast<bool>(rvalue_owner));
-
-    const const_rvalue_fn_type const_rvalue_owner{qualifier_probe{}};
-    EXPECT_EQ(std::move(const_rvalue_owner)(), 4);
-    EXPECT_TRUE(static_cast<bool>(const_rvalue_owner));
 }
 
 namespace core_public_surface_test {
@@ -1215,16 +1194,6 @@ ruvia::task<bool> verify_core_public_primitives(ruvia::event_loop_ref loop) {
         co_return false;
     }
 
-    // Rvalue channel_sender supports send_wait directly.
-    auto [sender, receiver] = ruvia::make_channel<int>(current, {.capacity_ = 1});
-    if (!(co_await std::move(sender).send_wait(19)).accepted()) {
-        co_return false;
-    }
-    const auto received = co_await receiver.receive();
-    if (!received.has_value() || received.value() != 19) {
-        co_return false;
-    }
-
     // Public slot_pool + cancellation_guard.
     slot_driver owner;
     ruvia::slot_pool<slot_driver::policy> pool(owner, 1, current);
@@ -1320,10 +1289,10 @@ TEST(Ruvia, function_ref_borrowed_owner_invokes_replacement_without_extra_moves)
     struct heap_target final {
         std::array<int, 16> bias_;
 
-        int operator()(move_counted item) & noexcept {
+        int operator()(move_counted item) noexcept {
             return (item.value_ + bias_[0]++) * 10 + item.moves_;
         }
-        int operator()(move_counted item) const& noexcept {
+        int operator()(move_counted item) const noexcept {
             return (item.value_ - bias_[0]) * 10 + item.moves_;
         }
     };
@@ -1333,7 +1302,7 @@ TEST(Ruvia, function_ref_borrowed_owner_invokes_replacement_without_extra_moves)
     static_assert(!ruvia::move_only_function_fits_inline<heap_target>);
     static_assert(!ruvia::move_only_function_fits_inline<decltype(replacement)>);
 
-    ruvia::move_only_function<int(move_counted) & noexcept> mutable_owner(heap_target{{3}});
+    ruvia::move_only_function<int(move_counted) noexcept> mutable_owner(heap_target{{3}});
     const ruvia::function_ref<int(move_counted) noexcept> mutable_view(mutable_owner);
     static_assert(noexcept(mutable_view(move_counted(4))));
     EXPECT_EQ(mutable_view(move_counted(4)), 71);
@@ -1341,7 +1310,7 @@ TEST(Ruvia, function_ref_borrowed_owner_invokes_replacement_without_extra_moves)
     mutable_owner = replacement;
     EXPECT_EQ(mutable_view(move_counted(4)), 121);
 
-    ruvia::move_only_function<int(move_counted) const & noexcept> const_owner(heap_target{{3}});
+    ruvia::move_only_function<int(move_counted) const noexcept> const_owner(heap_target{{3}});
     const ruvia::function_ref<int(move_counted) const noexcept> const_view(std::as_const(const_owner));
     const ruvia::function_ref<int(move_counted)> relaxed_view(const_view);
     EXPECT_EQ(const_view(move_counted(4)), 11);
@@ -2122,22 +2091,6 @@ TEST(Ruvia, move_only_function_cross_signature_preserves_empty_state) {
     const ruvia::move_only_function<void()> from_const_noexcept_to_plain(std::move(empty_const_noexcept_c));
     EXPECT_FALSE(static_cast<bool>(from_const_noexcept_to_plain));
 
-    ruvia::move_only_function<void() & noexcept> empty_lref{};
-    const ruvia::move_only_function<void() &> from_lref(std::move(empty_lref));
-    EXPECT_FALSE(static_cast<bool>(from_lref));
-
-    ruvia::move_only_function<void() && noexcept> empty_rref{};
-    const ruvia::move_only_function<void() &&> from_rref(std::move(empty_rref));
-    EXPECT_FALSE(static_cast<bool>(from_rref));
-
-    ruvia::move_only_function<void() const & noexcept> empty_const_lref{};
-    const ruvia::move_only_function<void() const&> from_const_lref(std::move(empty_const_lref));
-    EXPECT_FALSE(static_cast<bool>(from_const_lref));
-
-    ruvia::move_only_function<void() const && noexcept> empty_const_rref{};
-    const ruvia::move_only_function<void() const&&> from_const_rref(std::move(empty_const_rref));
-    EXPECT_FALSE(static_cast<bool>(from_const_rref));
-
     // Empty function_ref conversions into move_only_function stay empty.
     const ruvia::function_ref<void()> empty_ref{};
     const ruvia::move_only_function<void()> from_empty_ref(empty_ref);
@@ -2254,19 +2207,15 @@ static_assert(accepts_single_type_template<ruvia::move_only_function>::value);
 template <typename signature_type>
 concept owning_callable_signature = requires { sizeof(ruvia::move_only_function<signature_type>); };
 
-struct member_reference final {
-    int& operator()() && noexcept {
-        return value_;
-    }
-    int value_{};
-};
-
+static_assert(owning_callable_signature<int&()>);
+static_assert(owning_callable_signature<int&() const>);
+static_assert(owning_callable_signature<int&() noexcept>);
+static_assert(owning_callable_signature<int&() const noexcept>);
+static_assert(!owning_callable_signature<int&() &>);
+static_assert(!owning_callable_signature<int&() const&>);
 static_assert(!owning_callable_signature<int&() &&>);
-using nothrow_consuming_reference = int&() && noexcept;
-static_assert(!owning_callable_signature<nothrow_consuming_reference>);
-static_assert(!ruvia::move_only_function_target<nothrow_consuming_reference, member_reference>);
+static_assert(!owning_callable_signature<int&() const&&>);
 static_assert(!ruvia::convertible_move_only_function_signature<int&() const, int&() &&>);
-static_assert(owning_callable_signature<int&() &>);
 
 }  // namespace worker_queue_contract_tests
 

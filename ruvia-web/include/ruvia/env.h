@@ -64,19 +64,15 @@ public:
 
     // Captures real process environment variables into this snapshot.
     env& load_process(dotenv_existing_variable_policy policy = dotenv_existing_variable_policy::override) & RUVIA_LIFETIMEBOUND;
-    env& load_process(dotenv_existing_variable_policy = dotenv_existing_variable_policy::override) && = delete;
 
     // Sets one explicit entry in the snapshot (replaces the immutable map).
     env& set(std::string_view name, std::string_view value, dotenv_existing_variable_policy policy = dotenv_existing_variable_policy::override) & RUVIA_LIFETIMEBOUND;
-    env& set(std::string_view, std::string_view, dotenv_existing_variable_policy = dotenv_existing_variable_policy::override) && = delete;
 
     // Loads into this instance only, never into the process environment.
     // The default file is beside the executable. Successful loads may
     // invalidate get() views; malformed files leave the prior state intact.
     env& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
-    env& load_dotenv(dotenv_options = {}) && = delete;
     env& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
-    env& load_dotenv(const std::filesystem::path&, dotenv_options = {}) && = delete;
 
     env(const env&) = delete;
     env& operator=(const env&) = delete;

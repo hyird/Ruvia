@@ -424,72 +424,54 @@ public:
         derived.registration_router().template register_http<prefix_models_type, modifiers...>(derived.registration_descriptors(), std::string(method), derived.resolve_registration_path(path), std::forward<args_types>(args)...);
         return derived;
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& add(std::string_view, std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& get(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("GET", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& get(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& post(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("POST", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& post(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& put(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("PUT", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& put(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& patch(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("PATCH", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& patch(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& delete_(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("DELETE", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& delete_(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& head(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("HEAD", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& head(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& options(std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>("OPTIONS", path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& options(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(check_stream_http_route_args<prefix_models_type, route_arg_pack<args_types...>, modifiers...>())
     derived_type& stream(std::string_view method, std::string_view path, args_types&&... args) & RUVIA_LIFETIMEBOUND {
         return add<modifiers...>(method, path, std::forward<args_types>(args)...);
     }
-    template <route_modifier... modifiers, typename... args_types>
-    derived_type& stream(std::string_view, std::string_view, args_types&&...) && = delete;
 
     // The WebSocket route of `path`: `(upgraded_context&, websocket&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
@@ -508,12 +490,6 @@ public:
         derived.registration_router().template register_websocket<prefix_models_type, modifiers...>(derived.registration_descriptors(), derived.resolve_registration_path(path), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
         return derived;
     }
-    template <route_modifier... modifiers, typename fn_type>
-        requires(!route_modifier<std::remove_cvref_t<fn_type>>)
-    derived_type& websocket(std::string_view, fn_type&&, websocket_route_config = {}) && = delete;
-    template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
-        requires(route_modifier<std::remove_cvref_t<first_modifier>> && sizeof...(rest_types) >= 1)
-    derived_type& websocket(std::string_view, first_modifier&&, rest_types&&...) && = delete;
 
     // CONNECT to host:port or "*": `(upgraded_context&, http_tunnel&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
@@ -532,12 +508,6 @@ public:
         derived.registration_router().template register_tunnel<prefix_models_type, modifiers...>(derived.registration_descriptors(), {}, std::string(authority), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
         return derived;
     }
-    template <route_modifier... modifiers, typename fn_type>
-        requires(!route_modifier<std::remove_cvref_t<fn_type>>)
-    derived_type& connect(std::string_view, fn_type&&, http_tunnel_route_config = {}) && = delete;
-    template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
-        requires(route_modifier<std::remove_cvref_t<first_modifier>> && sizeof...(rest_types) >= 1)
-    derived_type& connect(std::string_view, first_modifier&&, rest_types&&...) && = delete;
 
     // Extended CONNECT protocol on `path`: `(upgraded_context&, http_tunnel&, const Models&...) -> task<void>`.
     template <route_modifier... modifiers, typename fn_type>
@@ -560,12 +530,6 @@ public:
         owner.template register_tunnel<prefix_models_type, modifiers...>(derived.registration_descriptors(), std::string(require_extended_connect_protocol(protocol)), derived.resolve_registration_path(path), std::forward<first_modifier>(first), std::forward<rest_types>(rest)...);
         return derived;
     }
-    template <route_modifier... modifiers, typename fn_type>
-        requires(!route_modifier<std::remove_cvref_t<fn_type>>)
-    derived_type& connect_protocol(std::string_view, std::string_view, fn_type&&, http_tunnel_route_config = {}) && = delete;
-    template <route_modifier... modifiers, typename first_modifier, typename... rest_types>
-        requires(route_modifier<std::remove_cvref_t<first_modifier>> && sizeof...(rest_types) >= 1)
-    derived_type& connect_protocol(std::string_view, std::string_view, first_modifier&&, rest_types&&...) && = delete;
 
     // Route groups: either pass a callback receiving `route_group<Models...>&`,
     // or omit the callback to obtain a handle for prefix + shared middleware
@@ -578,9 +542,6 @@ public:
         auto tuple = std::forward_as_tuple(std::forward<args_types>(group_modifiers)...);
         return derived.registration_router().template make_group<child_type, modifiers...>(derived.registration_descriptors(), derived.registration_prefix(), prefix, tuple, std::make_index_sequence<sizeof...(args_types)>{});
     }
-    template <route_modifier... modifiers, typename... args_types>
-        requires(all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types)>{}))
-    child_group_type<std::tuple<args_types&&...>, sizeof...(args_types), modifiers...> group(std::string_view, args_types&&...) && = delete;
 
     template <route_modifier... modifiers, typename... args_types>
         requires(sizeof...(args_types) >= 1 &&
@@ -596,13 +557,6 @@ public:
         derived.registration_router().template make_group<child_type, modifiers...>(derived.registration_descriptors(), derived.registration_prefix(), prefix, tuple, std::make_index_sequence<mod_count>{});
         return derived;
     }
-    template <route_modifier... modifiers, typename... args_types>
-        requires(sizeof...(args_types) >= 1 &&
-                    all_tuple_copyable_route_modifiers<std::tuple<args_types&&...>>(std::make_index_sequence<sizeof...(args_types) - 1>{}) &&
-                    valid_group_callback<
-                        std::tuple_element_t<sizeof...(args_types) - 1, std::tuple<args_types&&...>>,
-                        child_group_type<std::tuple<args_types&&...>, sizeof...(args_types) - 1, modifiers...>>)
-    derived_type& group(std::string_view, args_types&&...) && = delete;
 
 protected:
     route_registration_api() = default;
@@ -647,9 +601,6 @@ public:
         const std::array<detail::controller_registrar, sizeof...(controller_types)> registrars{detail::controller_registrar_of<controller_types>()...};
         return add_controllers(registrars);
     }
-    template <typename... controller_types>
-        requires(sizeof...(controller_types) > 0)
-    router& controllers() && = delete;
 
     // use(), use_at(), use_worker_state(), on_error(), on_not_found() and
     // rate_limit() are the dispatch_configuration members application shares.
@@ -670,14 +621,11 @@ public:
     // unique per kind; "default" is what alias-less lookups name.
     // alias names this client's default configuration in this router.
     router& bind_http_client(std::string_view alias, const http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
-    router& bind_http_client(std::string_view, const http_client&) && = delete;
     router& bind_http_client(std::string_view, const http_client&&) = delete;
     template <typename client_type>
     router& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));
     }
-    template <typename client_type>
-    router& bind_client_extension(const worker_ref&, borrowed_text, const client_type&) && = delete;
     template <typename client_type>
     router& bind_client_extension(const worker_ref&, borrowed_text, const client_type&&) = delete;
     // One caller-owned instance per type; the router never destroys it. The
@@ -686,23 +634,18 @@ public:
     router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
-    template <typename state_type>
-    router& bind_worker_state(state_type&) && = delete;
 
     // Mounts a static-root publisher onto this standalone router before
     // freeze(). Unmatched requests check the publisher's latest snapshot before
     // falling back to on_not_found(); snapshot updates take effect atomically
     // between requests. Call clear_static_root() to clear.
     router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    router& set_static_root(static_root_publisher) && = delete;
     router& clear_static_root() & RUVIA_LIFETIMEBOUND;
-    router& clear_static_root() && = delete;
 
     // Compiles the shared route/method/parameter/middleware engine and creates
     // this worker's middleware once. Failure leaves configuration editable;
     // success seals every registration. Repeated freeze is a logic error.
     void freeze() &;
-    void freeze() && = delete;
 
     // Single-shot for each request, before another response has been selected.
     // Uses the transport's cancellation, body budgets, response writer,
@@ -712,7 +655,6 @@ public:
     // Cold operations retain router state and belong to the request's scope;
     // neither a saved operation nor a handler may outlive its request.
     [[nodiscard]] task<void> dispatch(request_stream& stream) &;
-    task<void> dispatch(request_stream&) && = delete;
 
 private:
     friend class dispatch_configuration<router>;
@@ -849,8 +791,6 @@ public:
         (descriptors_.push_back(detail::make_route_modifier_descriptor<modifiers>()), ...);
         return *this;
     }
-    template <route_modifier... modifiers>
-    route_group& use() && = delete;
 
     template <int = 0, typename modifier_type>
         requires(route_modifier<std::remove_cvref_t<modifier_type>> &&
@@ -861,8 +801,6 @@ public:
         descriptors_.push_back(detail::make_route_modifier_descriptor_value(std::forward<modifier_type>(modifier)));
         return *this;
     }
-    template <int = 0, typename modifier_type>
-    route_group& use(modifier_type&&) && = delete;
 
 private:
     friend class router;

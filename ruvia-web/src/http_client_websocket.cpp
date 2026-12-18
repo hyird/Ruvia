@@ -236,9 +236,8 @@ public:
 namespace ruvia {
 
 http_client_websocket_request::http_client_websocket_request(const http_executor& client, std::string_view path) :
-    client_(client),
+    http_client_request_builder(client),
     path_(path),
-    headers_(),
     subprotocols_() {
     require_worker();
     if (!is_valid_http_origin_form_target(path_, client_.pool_->config().request_target_policy_)) {
@@ -250,21 +249,6 @@ void http_client_websocket_request::require_worker() const {
     if (!client_.pool_->worker().is_current()) {
         throw std::logic_error("WebSocket builder used outside its worker");
     }
-}
-http_client_websocket_request& http_client_websocket_request::set_header(std::string_view name, std::string_view value) & {
-    require_worker();
-    editable_http_headers(headers_).set(name, value);
-    return *this;
-}
-http_client_websocket_request& http_client_websocket_request::append_header(std::string_view name, std::string_view value) & {
-    require_worker();
-    headers_.emplace_back(name, value);
-    return *this;
-}
-http_client_websocket_request& http_client_websocket_request::append_headers(argument_list<http_header_view> fields) & {
-    require_worker();
-    detail::append_request_headers(headers_, fields.span());
-    return *this;
 }
 http_client_websocket_request& http_client_websocket_request::subprotocol(std::string_view value) & {
     require_worker();
@@ -287,12 +271,6 @@ http_client_websocket_request& http_client_websocket_request::max_message_bytes(
         throw std::invalid_argument("WebSocket message limit must be greater than zero");
     }
     max_message_bytes_ = limit;
-    return *this;
-}
-http_client_websocket_request& http_client_websocket_request::configure(http_client_request_options options) & {
-    require_worker();
-    detail::validate_http_client_request_options(options);
-    request_options_ = std::move(options);
     return *this;
 }
 task<tl::expected<websocket, http_client_failure>> http_client_websocket_request::connect() && {

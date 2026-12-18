@@ -40,7 +40,7 @@
 #include "worker_task_fixture.h"
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 
 using ruvia::http_client_test::check_client;
@@ -154,13 +154,13 @@ private:
             }
             if (header->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::headers)) {
                 stream = header->stream_id_;
-                ruvia::hpack_decoder decoder;
+                ruvia::test::hpack_decoder decoder;
                 EXPECT_EQ(decoder
                               .decode(payload, [this](std::string_view name, std::string_view value) {
                     received_.append(name).append(": ").append(value).append("\n");
                     return true;
                 }),
-                    ruvia::hpack_decode_status::accepted);
+                    ruvia::test::hpack_decode_status::accepted);
             }
         }
         if (silent_) {
@@ -168,13 +168,13 @@ private:
         }
         wire.clear();
         std::string fields;
-        ruvia::hpack_encoder::encode_header(fields, ":status", "103");
-        ruvia::hpack_encoder::encode_header(fields, "link", "</style.css>; rel=preload");
+        ruvia::test::hpack_encoder::encode_header(fields, ":status", "103");
+        ruvia::test::hpack_encoder::encode_header(fields, "link", "</style.css>; rel=preload");
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, stream, fields);
         fields.clear();
-        ruvia::hpack_encoder::encode_header(fields, ":status", "200");
-        ruvia::hpack_encoder::encode_header(fields, "content-encoding", "gzip");
-        ruvia::hpack_encoder::encode_header(fields, "content-length", std::to_string(encoded_.size()));
+        ruvia::test::hpack_encoder::encode_header(fields, ":status", "200");
+        ruvia::test::hpack_encoder::encode_header(fields, "content-encoding", "gzip");
+        ruvia::test::hpack_encoder::encode_header(fields, "content-length", std::to_string(encoded_.size()));
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, stream, fields);
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::data, 0, stream, std::string_view(encoded_).substr(0, 1));
         co_await asio::async_write(socket_, asio::buffer(wire), asio::use_awaitable);
@@ -397,13 +397,13 @@ void informational_backpressure(bool fail_callback) {
             wire.clear();
             std::string fields;
             if (++requests == 1) {
-                ruvia::hpack_encoder::encode_header(fields, ":status", "103");
-                ruvia::hpack_encoder::encode_header(fields, "x-hint", hint);
+                ruvia::test::hpack_encoder::encode_header(fields, ":status", "103");
+                ruvia::test::hpack_encoder::encode_header(fields, "x-hint", hint);
                 ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, header->stream_id_, fields);
                 fields.clear();
             }
-            ruvia::hpack_encoder::encode_header(fields, ":status", "200");
-            ruvia::hpack_encoder::encode_header(fields, "content-length", "0");
+            ruvia::test::hpack_encoder::encode_header(fields, ":status", "200");
+            ruvia::test::hpack_encoder::encode_header(fields, "content-length", "0");
             ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 5, header->stream_id_, fields);
             co_await asio::async_write(socket, asio::buffer(wire), asio::use_awaitable);
         }

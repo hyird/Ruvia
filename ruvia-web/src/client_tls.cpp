@@ -424,9 +424,12 @@ client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host
     if (!is_ip_address && host.ends_with('.')) {
         host.remove_suffix(1);
     }
-    if (SSL_clear(&ssl) != 1) {
+    const auto fail_openssl = [](client_tls_setup_error error) noexcept {
         ERR_clear_error();
-        return client_tls_setup_error::reset_failed;
+        return error;
+    };
+    if (SSL_clear(&ssl) != 1) {
+        return fail_openssl(client_tls_setup_error::reset_failed);
     }
     // SNI is DNS-only. The SNI setter and OpenSSL's textual IP parser both
     // require a terminated string, unlike the DNS identity setter.
@@ -434,19 +437,16 @@ client_tls_setup_error prepare_client_tls_stream(SSL& ssl, std::string_view host
     std::ranges::copy(host, tls_host_buffer.begin());
     tls_host_buffer[host.size()] = '\0';
     if (!is_ip_address && SSL_set_tlsext_host_name(&ssl, tls_host_buffer.data()) != 1) {
-        ERR_clear_error();
-        return client_tls_setup_error::sni_failed;
+        return fail_openssl(client_tls_setup_error::sni_failed);
     }
     if (!configure_client_tls_peer_identity(ssl, {tls_host_buffer.data(), host.size()}, is_ip_address)) {
-        ERR_clear_error();
-        return client_tls_setup_error::peer_identity_failed;
+        return fail_openssl(client_tls_setup_error::peer_identity_failed);
     }
     if (protocols.size() > 65535U || !std::in_range<unsigned int>(protocols.size())) {
         return client_tls_setup_error::alpn_failed;
     }
     if (SSL_set_alpn_protos(&ssl, protocols.empty() ? nullptr : protocols.data(), static_cast<unsigned int>(protocols.size())) != 0) {
-        ERR_clear_error();
-        return client_tls_setup_error::alpn_failed;
+        return fail_openssl(client_tls_setup_error::alpn_failed);
     }
     return client_tls_setup_error::none;
 }

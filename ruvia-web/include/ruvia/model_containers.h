@@ -65,10 +65,162 @@ struct ruvia_map_traits<model_map<mapped_type>> final : std::true_type {
     using value_type = mapped_type;
 };
 
+template <typename derived_type, typename element_type>
+class model_sequence_mixin {
+    static constexpr bool is_bool = std::same_as<element_type, bool>;
+    static constexpr bool is_boxed = is_ruvia_boxed_array<derived_type>;
+
+public:
+    [[nodiscard]] bool empty() const noexcept {
+        return size() == 0;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        if constexpr (is_bool) {
+            return derived().size_;
+        } else {
+            return derived().items_.size();
+        }
+    }
+
+    [[nodiscard]] element_type& operator[](std::size_t index) & noexcept RUVIA_LIFETIMEBOUND {
+        return element_ref(derived(), index);
+    }
+    [[nodiscard]] const element_type& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
+        return element_ref(derived(), index);
+    }
+    [[nodiscard]] const element_type& operator[](std::size_t) const&& = delete;
+
+    [[nodiscard]] element_type& front() & noexcept RUVIA_LIFETIMEBOUND {
+        return element_ref(derived(), 0);
+    }
+    [[nodiscard]] const element_type& front() const& noexcept RUVIA_LIFETIMEBOUND {
+        return element_ref(derived(), 0);
+    }
+    [[nodiscard]] const element_type& front() const&& = delete;
+
+    [[nodiscard]] element_type& back() & noexcept RUVIA_LIFETIMEBOUND {
+        return element_ref(derived(), size() - 1);
+    }
+    [[nodiscard]] const element_type& back() const& noexcept RUVIA_LIFETIMEBOUND {
+        return element_ref(derived(), size() - 1);
+    }
+    [[nodiscard]] const element_type& back() const&& = delete;
+
+    [[nodiscard]] auto begin() & noexcept RUVIA_LIFETIMEBOUND {
+        return iter_begin(derived());
+    }
+    [[nodiscard]] auto begin() const& noexcept RUVIA_LIFETIMEBOUND {
+        return iter_begin(derived());
+    }
+    void begin() const&& = delete;
+
+    [[nodiscard]] auto end() & noexcept RUVIA_LIFETIMEBOUND {
+        return iter_end(derived());
+    }
+    [[nodiscard]] auto end() const& noexcept RUVIA_LIFETIMEBOUND {
+        return iter_end(derived());
+    }
+    void end() const&& = delete;
+
+    void clear() & noexcept {
+        if constexpr (is_bool) {
+            derived().size_ = 0;
+        } else {
+            derived().items_.clear();
+        }
+    }
+
+    [[nodiscard]] derived_type clone() const
+        requires(!is_bool)
+    {
+        derived_type copy;
+        copy.reserve(size());
+        for (const auto& value : derived()) {
+            copy.emplace_parsed(clone_model_value(value));
+        }
+        return copy;
+    }
+
+    void push_back(const element_type& value) &
+        requires(!is_bool)
+    {
+        (void)derived().emplace_back(value);
+    }
+    void push_back(element_type&& value) &
+        requires(!is_bool)
+    {
+        (void)derived().emplace_back(std::move(value));
+    }
+    template <std::same_as<bool> bool_type>
+    void push_back(bool_type value) &
+        requires(is_bool)
+    {
+        (void)derived().emplace_back(value);
+    }
+
+    friend bool operator==(const derived_type& left, const derived_type& right) noexcept(is_bool) {
+        if constexpr (is_bool) {
+            return left.equals(right);
+        } else {
+            return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
+        }
+    }
+
+protected:
+    model_sequence_mixin() noexcept = default;
+    model_sequence_mixin(const model_sequence_mixin&) = delete;
+    model_sequence_mixin& operator=(const model_sequence_mixin&) = delete;
+    model_sequence_mixin(model_sequence_mixin&&) noexcept = default;
+    model_sequence_mixin& operator=(model_sequence_mixin&&) noexcept = default;
+    ~model_sequence_mixin() = default;
+
+private:
+    [[nodiscard]] derived_type& derived() noexcept {
+        return static_cast<derived_type&>(*this);
+    }
+    [[nodiscard]] const derived_type& derived() const noexcept {
+        return static_cast<const derived_type&>(*this);
+    }
+
+    template <typename self_type>
+    [[nodiscard]] static decltype(auto) element_ref(self_type& self, std::size_t index) noexcept {
+        if constexpr (is_bool) {
+            return (self.data_[index]);
+        } else if constexpr (is_boxed) {
+            return (*self.items_[index]);
+        } else {
+            return (self.items_[index]);
+        }
+    }
+
+    template <typename self_type>
+    [[nodiscard]] static auto iter_begin(self_type& self) noexcept {
+        if constexpr (is_bool) {
+            return self.data_.get();
+        } else if constexpr (is_boxed) {
+            return std::conditional_t<std::is_const_v<self_type>, typename derived_type::const_iterator, typename derived_type::iterator>(self.items_.begin());
+        } else {
+            return self.items_.begin();
+        }
+    }
+
+    template <typename self_type>
+    [[nodiscard]] static auto iter_end(self_type& self) noexcept {
+        if constexpr (is_bool) {
+            return self.data_.get() + self.size_;
+        } else if constexpr (is_boxed) {
+            return std::conditional_t<std::is_const_v<self_type>, typename derived_type::const_iterator, typename derived_type::iterator>(self.items_.end());
+        } else {
+            return self.items_.end();
+        }
+    }
+};
+
 }  // namespace detail
 
 template <typename t_type>
-class model_array final {
+class model_array final : public detail::model_sequence_mixin<model_array<t_type>, t_type> {
     static constexpr bool nothrow_move_assign = detail::nothrow_model_move_leaf<t_type>;
 
 public:
@@ -103,66 +255,9 @@ public:
 
     ~model_array() = default;
 
-    [[nodiscard]] model_array clone() const {
-        model_array copy;
-        copy.reserve(size());
-        for (const auto& value : items_) {
-            copy.items_.emplace_back(detail::clone_model_value(value));
-        }
-        return copy;
-    }
-
-    [[nodiscard]] bool empty() const noexcept {
-        return items_.empty();
-    }
-
-    [[nodiscard]] size_type size() const noexcept {
-        return items_.size();
-    }
-
     [[nodiscard]] size_type capacity() const noexcept {
         return items_.capacity();
     }
-
-    [[nodiscard]] reference operator[](size_type index) & noexcept RUVIA_LIFETIMEBOUND {
-        return items_[index];
-    }
-    [[nodiscard]] const_reference operator[](size_type index) const& noexcept RUVIA_LIFETIMEBOUND {
-        return items_[index];
-    }
-    [[nodiscard]] const_reference operator[](size_type) const&& = delete;
-
-    [[nodiscard]] reference front() & noexcept RUVIA_LIFETIMEBOUND {
-        return items_.front();
-    }
-    [[nodiscard]] const_reference front() const& noexcept RUVIA_LIFETIMEBOUND {
-        return items_.front();
-    }
-    [[nodiscard]] const_reference front() const&& = delete;
-
-    [[nodiscard]] reference back() & noexcept RUVIA_LIFETIMEBOUND {
-        return items_.back();
-    }
-    [[nodiscard]] const_reference back() const& noexcept RUVIA_LIFETIMEBOUND {
-        return items_.back();
-    }
-    [[nodiscard]] const_reference back() const&& = delete;
-
-    [[nodiscard]] iterator begin() & noexcept RUVIA_LIFETIMEBOUND {
-        return items_.begin();
-    }
-    [[nodiscard]] const_iterator begin() const& noexcept RUVIA_LIFETIMEBOUND {
-        return items_.begin();
-    }
-    iterator begin() const&& = delete;
-
-    [[nodiscard]] iterator end() & noexcept RUVIA_LIFETIMEBOUND {
-        return items_.end();
-    }
-    [[nodiscard]] const_iterator end() const& noexcept RUVIA_LIFETIMEBOUND {
-        return items_.end();
-    }
-    iterator end() const&& = delete;
 
     void reserve(size_type count) & {
         if (count > capacity()) {
@@ -170,15 +265,9 @@ public:
             items_.reserve(count);
         }
     }
-    void reserve(size_type) && = delete;
-
-    void clear() & noexcept {
-        items_.clear();
-    }
-    void clear() && = delete;
 
     void resize(size_type count) & {
-        if (count < size()) {
+        if (count < this->size()) {
             truncate(count);
             return;
         }
@@ -187,10 +276,9 @@ public:
         }
         items_.resize(count);
     }
-    void resize(size_type) && = delete;
 
     void resize(size_type count, const t_type& value) & {
-        const auto old_size = size();
+        const auto old_size = this->size();
         if (count <= old_size) {
             if (count < old_size) {
                 truncate(count);
@@ -200,18 +288,17 @@ public:
         t_type stable = detail::clone_model_value(value);
         reserve(count);
         try {
-            while (size() < count - 1) {
+            while (this->size() < count - 1) {
                 items_.emplace_back(detail::clone_model_value(std::as_const(stable)));
             }
             items_.emplace_back(std::move(stable));
         } catch (...) {
-            while (size() > old_size) {
+            while (this->size() > old_size) {
                 items_.pop_back();
             }
             throw;
         }
     }
-    void resize(size_type, const t_type&) && = delete;
 
     [[nodiscard]] std::span<const t_type> items() const& noexcept RUVIA_LIFETIMEBOUND {
         return items_;
@@ -224,46 +311,28 @@ public:
         auto moved = std::exchange(value, {});
         items_ = std::move(moved);
     }
-    template <std::same_as<std::vector<t_type>> vector_type>
-    void assign(vector_type&&) && = delete;
 
     [[nodiscard]] std::vector<t_type> take_items() && noexcept {
         return std::exchange(items_, {});
     }
-    std::vector<t_type> take_items() & = delete;
 
     template <typename... args_type>
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         auto prepared = detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...);
-        if (size() == capacity()) {
+        if (this->size() == capacity()) {
             retain_before_relocation();
         }
         return items_.emplace_back(std::move(prepared));
     }
-    template <typename... args_type>
-    reference emplace_back(args_type&&...) && = delete;
-
-    void push_back(const t_type& value) & {
-        (void)emplace_back(value);
-    }
-    void push_back(const t_type&) && = delete;
-
-    void push_back(t_type&& value) & {
-        (void)emplace_back(std::move(value));
-    }
-    void push_back(t_type&&) && = delete;
-
-    friend bool operator==(const model_array& left, const model_array& right) {
-        return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
-    }
 
 private:
+    friend class detail::model_sequence_mixin<model_array<t_type>, t_type>;
     friend struct detail::model_value_factory;
     friend struct detail::model_move_guard;
 
     void truncate(size_type count) {
         detail::retain_model_prefix(*this, count);
-        while (size() > count) {
+        while (this->size() > count) {
             items_.pop_back();
         }
     }
@@ -289,7 +358,7 @@ private:
 };
 
 template <>
-class model_array<bool> final {
+class model_array<bool> final : public detail::model_sequence_mixin<model_array<bool>, bool> {
 public:
     using value_type = bool;
     using size_type = std::size_t;
@@ -316,71 +385,15 @@ public:
 
     [[nodiscard]] model_array clone() const;
 
-    [[nodiscard]] bool empty() const noexcept {
-        return size_ == 0;
-    }
-
-    [[nodiscard]] size_type size() const noexcept {
-        return size_;
-    }
-
     [[nodiscard]] size_type capacity() const noexcept {
         return capacity_;
     }
 
-    [[nodiscard]] reference operator[](size_type index) & noexcept RUVIA_LIFETIMEBOUND {
-        return data_[index];
-    }
-    [[nodiscard]] const_reference operator[](size_type index) const& noexcept RUVIA_LIFETIMEBOUND {
-        return data_[index];
-    }
-    const_reference operator[](size_type) const&& = delete;
-
-    [[nodiscard]] reference front() & noexcept RUVIA_LIFETIMEBOUND {
-        return data_[0];
-    }
-    [[nodiscard]] const_reference front() const& noexcept RUVIA_LIFETIMEBOUND {
-        return data_[0];
-    }
-    const_reference front() const&& = delete;
-
-    [[nodiscard]] reference back() & noexcept RUVIA_LIFETIMEBOUND {
-        return data_[size_ - 1];
-    }
-    [[nodiscard]] const_reference back() const& noexcept RUVIA_LIFETIMEBOUND {
-        return data_[size_ - 1];
-    }
-    const_reference back() const&& = delete;
-
-    [[nodiscard]] iterator begin() & noexcept RUVIA_LIFETIMEBOUND {
-        return data_.get();
-    }
-    [[nodiscard]] const_iterator begin() const& noexcept RUVIA_LIFETIMEBOUND {
-        return data_.get();
-    }
-    iterator begin() const&& = delete;
-
-    [[nodiscard]] iterator end() & noexcept RUVIA_LIFETIMEBOUND {
-        return data_.get() + size_;
-    }
-    [[nodiscard]] const_iterator end() const& noexcept RUVIA_LIFETIMEBOUND {
-        return data_.get() + size_;
-    }
-    iterator end() const&& = delete;
-
     void reserve(size_type count) &;
-    void reserve(size_type) && = delete;
-
-    void clear() & noexcept {
-        size_ = 0;
-    }
-    void clear() && = delete;
 
     void resize(size_type count) &;
-    void resize(size_type) && = delete;
 
     void resize(size_type count, bool value) &;
-    void resize(size_type, bool) && = delete;
 
     [[nodiscard]] std::span<const bool> items() const& noexcept RUVIA_LIFETIMEBOUND {
         return {data_.get(), size_};
@@ -391,11 +404,8 @@ public:
     void assign(vector_type&& value) & {
         assign_vector(value);
     }
-    template <std::same_as<std::vector<bool>> vector_type>
-    void assign(vector_type&&) && = delete;
 
     [[nodiscard]] std::vector<bool> take_items() &&;
-    std::vector<bool> take_items() & = delete;
 
     template <typename... args_type>
     reference emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
@@ -404,21 +414,9 @@ public:
         data_[size_] = prepared;
         return data_[size_++];
     }
-    template <typename... args_type>
-    reference emplace_back(args_type&&...) && = delete;
-
-    template <std::same_as<bool> bool_type>
-    void push_back(bool_type value) & {
-        (void)emplace_back(value);
-    }
-    template <std::same_as<bool> bool_type>
-    void push_back(bool_type) && = delete;
-
-    friend bool operator==(const model_array& left, const model_array& right) noexcept {
-        return left.equals(right);
-    }
 
 private:
+    friend class detail::model_sequence_mixin<model_array<bool>, bool>;
     friend struct detail::model_value_factory;
 
     void assign_vector(std::vector<bool>& value);
@@ -439,7 +437,7 @@ inline constexpr bool adopts_model_argument<model_array<t_type>, std::vector<t_t
 }  // namespace detail
 
 template <typename t_type>
-class model_boxed_array final {
+class model_boxed_array final : public detail::model_sequence_mixin<model_boxed_array<t_type>, t_type> {
     static constexpr bool nothrow_move_assign = detail::nothrow_model_move_leaf<t_type>;
 
     template <bool const_value>
@@ -511,75 +509,12 @@ public:
 
     ~model_boxed_array() = default;
 
-    [[nodiscard]] model_boxed_array clone() const {
-        model_boxed_array copy;
-        copy.reserve(size());
-        for (const auto& value : *this) {
-            copy.emplace_parsed(detail::clone_model_value(value));
-        }
-        return copy;
-    }
-
-    [[nodiscard]] bool empty() const noexcept {
-        return items_.empty();
-    }
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return items_.size();
-    }
-
-    [[nodiscard]] const t_type& operator[](std::size_t index) const& noexcept RUVIA_LIFETIMEBOUND {
-        return *items_[index];
-    }
-    [[nodiscard]] t_type& operator[](std::size_t index) & noexcept RUVIA_LIFETIMEBOUND {
-        return *items_[index];
-    }
-    [[nodiscard]] const t_type& operator[](std::size_t) const&& = delete;
-
-    [[nodiscard]] const t_type& front() const& noexcept RUVIA_LIFETIMEBOUND {
-        return *items_.front();
-    }
-    [[nodiscard]] t_type& front() & noexcept RUVIA_LIFETIMEBOUND {
-        return *items_.front();
-    }
-    [[nodiscard]] const t_type& front() const&& = delete;
-
-    [[nodiscard]] const t_type& back() const& noexcept RUVIA_LIFETIMEBOUND {
-        return *items_.back();
-    }
-    [[nodiscard]] t_type& back() & noexcept RUVIA_LIFETIMEBOUND {
-        return *items_.back();
-    }
-    [[nodiscard]] const t_type& back() const&& = delete;
-
-    [[nodiscard]] iterator begin() & noexcept RUVIA_LIFETIMEBOUND {
-        return iterator(items_.begin());
-    }
-    [[nodiscard]] const_iterator begin() const& noexcept RUVIA_LIFETIMEBOUND {
-        return const_iterator(items_.begin());
-    }
-    void begin() const&& = delete;
-
-    [[nodiscard]] iterator end() & noexcept RUVIA_LIFETIMEBOUND {
-        return iterator(items_.end());
-    }
-    [[nodiscard]] const_iterator end() const& noexcept RUVIA_LIFETIMEBOUND {
-        return const_iterator(items_.end());
-    }
-    void end() const&& = delete;
-
-    void clear() & noexcept {
-        items_.clear();
-    }
-    void clear() && = delete;
-
     void reserve(std::size_t count) & {
         items_.reserve(count);
     }
-    void reserve(std::size_t) && = delete;
 
     void resize(std::size_t count) & {
-        const auto old_size = size();
+        const auto old_size = this->size();
         if (count < old_size) {
             detail::retain_model_prefix(*this, count);
             items_.resize(count);
@@ -587,7 +522,7 @@ public:
         }
         reserve(count);
         try {
-            while (size() < count) {
+            while (this->size() < count) {
                 emplace_back();
             }
         } catch (...) {
@@ -595,38 +530,14 @@ public:
             throw;
         }
     }
-    void resize(std::size_t) && = delete;
 
     template <typename... args_type>
     t_type& emplace_back(args_type&&... args) & RUVIA_LIFETIMEBOUND {
         return emplace_parsed(detail::prepare_model_element<t_type>(*this, std::forward<args_type>(args)...));
     }
-    template <typename... args_type>
-    t_type& emplace_back(args_type&&...) && = delete;
-
-    void push_back(const t_type& value) & {
-        (void)emplace_back(value);
-    }
-    void push_back(const t_type&) && = delete;
-
-    void push_back(t_type&& value) & {
-        (void)emplace_back(std::move(value));
-    }
-    void push_back(t_type&&) && = delete;
-
-    friend bool operator==(const model_boxed_array& left, const model_boxed_array& right) {
-        if (left.size() != right.size()) {
-            return false;
-        }
-        for (std::size_t i = 0; i < left.size(); ++i) {
-            if (!(left[i] == right[i])) {
-                return false;
-            }
-        }
-        return true;
-    }
 
 private:
+    friend class detail::model_sequence_mixin<model_boxed_array<t_type>, t_type>;
     friend struct detail::model_value_factory;
     friend struct detail::model_move_guard;
 
@@ -643,12 +554,12 @@ private:
 
     template <typename input_type>
     t_type& emplace_parsed(input_type&& value) {
-        if (size() == items_.capacity()) {
-            if (size() == items_.max_size()) {
+        if (this->size() == items_.capacity()) {
+            if (this->size() == items_.max_size()) {
                 throw std::length_error("model boxed array is too large");
             }
-            const auto growth = (std::min)((std::max)(size(), std::size_t{1}), items_.max_size() - size());
-            items_.reserve(size() + growth);
+            const auto growth = (std::min)((std::max)(this->size(), std::size_t{1}), items_.max_size() - this->size());
+            items_.reserve(this->size() + growth);
         }
         auto stored = std::make_unique<t_type>(std::forward<input_type>(value));
         auto& ref = *stored;
@@ -886,13 +797,11 @@ public:
             entries_.reserve(count);
         }
     }
-    void reserve(size_type) && = delete;
 
     void clear() & noexcept {
         entries_.clear();
         buckets_.clear();
     }
-    void clear() && = delete;
 
     [[nodiscard]] iterator begin() & noexcept RUVIA_LIFETIMEBOUND {
         return iterator(entries_.begin());
@@ -958,8 +867,6 @@ public:
         }
         return append_unique(std::move(owned_key), std::move(prepared), position);
     }
-    template <typename... args_type>
-    v_type& insert_or_assign(std::string_view, args_type&&...) && = delete;
 
     bool erase(std::string_view key) & noexcept(std::is_nothrow_move_assignable_v<stored_entry>) {
         const auto position = locate_key(key);
@@ -1005,7 +912,6 @@ public:
         buckets_[hole] = empty_bucket;
         return true;
     }
-    bool erase(std::string_view) && = delete;
 
     friend bool operator==(const model_map& left, const model_map& right) {
         if (left.size() != right.size()) {

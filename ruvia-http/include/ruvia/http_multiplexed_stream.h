@@ -240,28 +240,28 @@ public:
         return protocol_version_;
     }
     [[nodiscard]] std::string_view method() const& noexcept RUVIA_LIFETIMEBOUND {
-        return slice(method_);
+        return method_;
     }
     std::string_view method() const&& = delete;
     [[nodiscard]] std::string_view scheme() const& noexcept RUVIA_LIFETIMEBOUND {
-        return slice(scheme_);
+        return scheme_;
     }
     std::string_view scheme() const&& = delete;
     [[nodiscard]] std::string_view authority() const& noexcept RUVIA_LIFETIMEBOUND {
-        return has_authority_ ? slice(authority_) : (has_host_ ? slice(host_) : std::string_view{});
+        return has_authority_ ? std::string_view(authority_) : host_value();
     }
     std::string_view authority() const&& = delete;
     [[nodiscard]] std::string_view path() const& noexcept RUVIA_LIFETIMEBOUND {
-        return slice(path_);
+        return path_;
     }
     std::string_view path() const&& = delete;
     [[nodiscard]] std::string_view protocol() const& noexcept RUVIA_LIFETIMEBOUND {
-        return slice(protocol_);
+        return protocol_;
     }
     std::string_view protocol() const&& = delete;
     // Extended CONNECT canonical :protocol token (empty when not extended CONNECT).
     [[nodiscard]] std::string_view connect_protocol() const& noexcept RUVIA_LIFETIMEBOUND {
-        return http_canonical_extended_connect_protocol(slice(protocol_));
+        return http_canonical_extended_connect_protocol(protocol_);
     }
     std::string_view connect_protocol() const&& = delete;
     // CONNECT, with or without :protocol (RFC 9113 §8.5, RFC 9114 §4.4, RFC 9220).
@@ -315,53 +315,29 @@ private:
     friend struct detail::http_stream_request_head_access;
     friend class detail::binary_request_head_decoder;
 
-    struct text_slice final {
-        std::uint32_t offset_{0};
-        std::uint32_t size_{0};
-    };
-
     http_stream_request_head_event() noexcept = default;
-    [[nodiscard]] const char* bytes() const noexcept {
-        return overflow_ ? overflow_.get() : local_.data();
+    [[nodiscard]] bool has_host() const noexcept {
+        return host_index_ < headers_.size();
     }
-    [[nodiscard]] char* bytes() noexcept {
-        return overflow_ ? overflow_.get() : local_.data();
+    [[nodiscard]] std::string_view host_value() const noexcept {
+        return has_host() ? headers_[host_index_].value() : std::string_view{};
     }
-    [[nodiscard]] std::string_view slice(text_slice value) const noexcept {
-        return {bytes() + value.offset_, value.size_};
-    }
-    void grow(std::size_t capacity);
-    void reserve_append(std::size_t additional);
-    [[nodiscard]] text_slice append_text(std::string_view text);
-    void append_header(std::string_view name, std::string_view value, detail::http_field_kind kind);
-    [[nodiscard]] std::size_t regular_fields_offset() const noexcept;
-    template <typename visitor_type>
-    void visit_headers(const visitor_type& visit) const;
 
-    // Text grows from the front and the field directory from the back.
-    // Offsets from either end survive growth and moving the event. The
-    // joined Cookie is the only gap between regular fields.
-    std::array<char, 32> local_;
-    std::unique_ptr<char[]> overflow_;
-    std::size_t capacity_{local_.size()};
-    std::uint32_t text_size_{0};
-    std::uint16_t directory_size_{0};
-    std::uint16_t header_count_{0};
     http_stream_id stream_id_{0};
-    text_slice method_{};
-    text_slice scheme_{};
-    text_slice authority_{};
-    text_slice host_{};
-    text_slice path_{};
-    text_slice protocol_{};
-    text_slice cookie_{};
+    std::string method_;
+    std::string scheme_;
+    std::string authority_;
+    std::string path_;
+    std::string protocol_;
+    std::string cookie_;
+    http_header_block headers_;
+    std::uint16_t host_index_{static_cast<std::uint16_t>(max_http_header_fields)};
     std::array<http2_request_pseudo_header, 5> pseudo_header_order_{};
     std::uint8_t pseudo_header_count_{0};
     http_protocol_version protocol_version_{http_protocol_version::http2};
     http_stream_request_snapshot snapshot_{};
     http_request_expectations expectations_{};
     bool has_authority_{false};
-    bool has_host_{false};
     http_known_method known_method_{http_known_method::unknown};
     bool synthesize_host_{false};
     bool early_data_{false};
@@ -709,5 +685,95 @@ private:
         stream_id_(stream_id) {}
     http_stream_id stream_id_;
 };
+
+struct http_origin_advertisement;
+
+namespace detail {
+
+// Shared accessors for stream events common to http2_event and http3_event.
+template <typename derived_type>
+class http_stream_event_accessors {
+public:
+    [[nodiscard]] http_stream_informational_head_event* informational_head() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_informational_head_event>(&self().value_);
+    }
+    [[nodiscard]] const http_stream_informational_head_event* informational_head() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_informational_head_event>(&self().value_);
+    }
+    const http_stream_informational_head_event* informational_head() const&& = delete;
+
+    [[nodiscard]] http_stream_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_request_head_event>(&self().value_);
+    }
+    [[nodiscard]] const http_stream_request_head_event* request_head() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_request_head_event>(&self().value_);
+    }
+    const http_stream_request_head_event* request_head() const&& = delete;
+
+    [[nodiscard]] http_stream_response_head_event* response_head() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_response_head_event>(&self().value_);
+    }
+    [[nodiscard]] const http_stream_response_head_event* response_head() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_response_head_event>(&self().value_);
+    }
+    const http_stream_response_head_event* response_head() const&& = delete;
+
+    [[nodiscard]] http_stream_data_event* data() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_data_event>(&self().value_);
+    }
+    [[nodiscard]] const http_stream_data_event* data() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_data_event>(&self().value_);
+    }
+    const http_stream_data_event* data() const&& = delete;
+
+    [[nodiscard]] http_stream_message_end_event* message_end() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_message_end_event>(&self().value_);
+    }
+    [[nodiscard]] const http_stream_message_end_event* message_end() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_message_end_event>(&self().value_);
+    }
+    const http_stream_message_end_event* message_end() const&& = delete;
+
+    [[nodiscard]] const http_stream_tunnel_end_event* tunnel_end() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_tunnel_end_event>(&self().value_);
+    }
+    const http_stream_tunnel_end_event* tunnel_end() const&& = delete;
+
+    [[nodiscard]] const http_stream_closed_event* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_closed_event>(&self().value_);
+    }
+    const http_stream_closed_event* stream_closed() const&& = delete;
+
+    [[nodiscard]] const http_stream_request_unprocessed_event* request_unprocessed() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_stream_request_unprocessed_event>(&self().value_);
+    }
+    const http_stream_request_unprocessed_event* request_unprocessed() const&& = delete;
+
+    [[nodiscard]] http_origin_advertisement* origin_advertisement() & noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_origin_advertisement>(&self().value_);
+    }
+    [[nodiscard]] const http_origin_advertisement* origin_advertisement() const& noexcept RUVIA_LIFETIMEBOUND {
+        return std::get_if<http_origin_advertisement>(&self().value_);
+    }
+    const http_origin_advertisement* origin_advertisement() const&& = delete;
+
+protected:
+    http_stream_event_accessors() noexcept = default;
+    http_stream_event_accessors(const http_stream_event_accessors&) = default;
+    http_stream_event_accessors(http_stream_event_accessors&&) noexcept = default;
+    http_stream_event_accessors& operator=(const http_stream_event_accessors&) = default;
+    http_stream_event_accessors& operator=(http_stream_event_accessors&&) noexcept = default;
+    ~http_stream_event_accessors() = default;
+
+private:
+    [[nodiscard]] derived_type& self() noexcept {
+        return static_cast<derived_type&>(*this);
+    }
+    [[nodiscard]] const derived_type& self() const noexcept {
+        return static_cast<const derived_type&>(*this);
+    }
+};
+
+}  // namespace detail
 
 }  // namespace ruvia

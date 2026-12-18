@@ -23,8 +23,8 @@
 #include "ruvia/connection_info.h"
 #include "ruvia/controller.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_server.h"
+#include "support/http2_hpack_fixture.h"
 namespace http2_frame_observation_test {
 using namespace std::chrono_literals;
 
@@ -103,7 +103,7 @@ std::string opening(bool reverse, bool empty_initial) {
             : name == ":authority"
             ? "localhost"
             : "/fingerprint";
-        ruvia::hpack_encoder::encode_header(block, name, value);
+        ruvia::test::hpack_encoder::encode_header(block, name, value);
     }
     // PADDED | PRIORITY | END_STREAM, followed by two CONTINUATION frames.
     payload.assign(1, '\x02');

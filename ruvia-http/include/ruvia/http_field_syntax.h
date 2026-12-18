@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -12,34 +11,6 @@
 #include "ruvia/borrowed_text.h"
 
 namespace ruvia {
-
-namespace detail {
-
-// The first set high bit identifies the first invalid input byte. DEL detection
-// can also mark later bytes, but never changes the position of its first match.
-[[nodiscard]] inline std::uint64_t invalid_http_field_value_mask(std::uint64_t bytes_value) noexcept {
-    constexpr std::uint64_t ones = 0x0101010101010101ULL;
-    constexpr std::uint64_t high_bits = ones * 0x80U;
-    constexpr std::uint64_t low_bits = ones * 0x7fU;
-    const auto del = bytes_value ^ low_bits;
-    // Setting each high bit prevents inter-byte borrow when testing < SP.
-    // Exclude original high-bit bytes so obs-text remains valid.
-    const auto controls = ~((bytes_value | high_bits) - ones * 0x20U) & ~bytes_value;
-    const auto special = (controls | ((del - ones) & ~del)) & high_bits;
-    if (special == 0) {
-        return 0;
-    }
-    // This exact HTAB mask cannot carry between bytes or hide a DEL match.
-    const auto tabs = bytes_value ^ (ones * 9U);
-    const auto tab_bits = ~(((tabs & low_bits) + low_bits) | tabs | low_bits);
-    return special & ~tab_bits;
-}
-
-[[nodiscard]] inline bool has_invalid_http_field_value_word(std::uint64_t bytes_value) noexcept {
-    return invalid_http_field_value_mask(bytes_value) != 0;
-}
-
-}  // namespace detail
 
 // The single owner of HTTP field-line syntax (RFC 9110 section 5): token and
 // field-content byte classes and the normalized field name/value predicates.
@@ -100,65 +71,18 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
     return http_field_value_char_table[c];
 }
 
-// Find the first non-token byte. Independent table loads let valid runs avoid
-// one loop branch per byte; the final scan preserves the exact stop position.
-[[nodiscard]] inline std::size_t http_token_prefix_size(std::string_view value) noexcept {
+[[nodiscard]] constexpr std::size_t http_token_prefix_size(std::string_view value) noexcept {
     std::size_t index = 0;
-    while (value.size() - index >= 4) {
-        const auto* bytes_value = value.data() + index;
-        // Plain bool operands keep the bitwise '&' branchless without the
-        // short-circuit warning on call operands.
-        const bool first = is_http_token_char(static_cast<unsigned char>(bytes_value[0]));
-        const bool second = is_http_token_char(static_cast<unsigned char>(bytes_value[1]));
-        const bool third = is_http_token_char(static_cast<unsigned char>(bytes_value[2]));
-        const bool fourth = is_http_token_char(static_cast<unsigned char>(bytes_value[3]));
-        if (!(first & second & third & fourth)) {
-            break;
-        }
-        index += 4;
-    }
     while (index < value.size() && is_http_token_char(static_cast<unsigned char>(value[index]))) {
         ++index;
     }
     return index;
 }
 
-namespace detail {
-// Keep bulk-scan register use outside inlined short-value callers.
-[[nodiscard]] bool is_valid_long_http_field_value_bytes(const char* data, std::size_t size) noexcept;
-}  // namespace detail
-
 // Byte repertoire only. Field parsing separately handles leading/trailing OWS.
-[[nodiscard]] inline bool is_valid_http_field_value_bytes(std::string_view value) noexcept {
-    const std::size_t size = value.size();
-    if (size >= 8) {
-        if (size <= 16) {
-            std::uint64_t first = 0;
-            std::uint64_t last = 0;
-            std::memcpy(&first, value.data(), 8);
-            std::memcpy(&last, value.data() + size - 8, 8);
-            return !detail::has_invalid_http_field_value_word(first) && !detail::has_invalid_http_field_value_word(last);
-        }
-        if (size > 64) {
-            return detail::is_valid_long_http_field_value_bytes(value.data(), size);
-        }
-        std::size_t index = 0;
-        for (; index + 8 <= size; index += 8) {
-            std::uint64_t word = 0;
-            std::memcpy(&word, value.data() + index, 8);
-            if (detail::has_invalid_http_field_value_word(word)) {
-                return false;
-            }
-        }
-        if (index < size) {
-            std::uint64_t tail = 0;
-            std::memcpy(&tail, value.data() + size - 8, 8);
-            return !detail::has_invalid_http_field_value_word(tail);
-        }
-        return true;
-    }
-    for (std::size_t index = 0; index < size; ++index) {
-        if (!is_http_field_value_char(static_cast<unsigned char>(value[index]))) {
+[[nodiscard]] constexpr bool is_valid_http_field_value_bytes(std::string_view value) noexcept {
+    for (const char ch : value) {
+        if (!is_http_field_value_char(static_cast<unsigned char>(ch))) {
             return false;
         }
     }

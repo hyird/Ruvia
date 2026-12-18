@@ -10,25 +10,24 @@
 #include <string_view>
 #include <variant>
 
+#include "http_sf_parser.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_header_views.h"
-#include "ruvia/http_structured_field.h"
 
 namespace ruvia {
 
 namespace {
-using item_type = http_structured_item;
 constexpr std::size_t max_priority_text_bytes = std::string_view("u=0, i=?0").size();
 constexpr std::size_t http2_priority_target_bytes = 4;
 
-tl::expected<void, http_priority_error> parse_priority_members(http_structured_parser parser, http_priority_fields& fields_value) noexcept {
+tl::expected<void, http_priority_error> parse_priority_members(detail::http_sf_parser parser, http_priority_fields& fields_value) noexcept {
     parser.spaces();
     while (!parser.empty()) {
         const auto key = parser.key();
         if (key.empty()) {
             return tl::unexpected(http_priority_error::invalid_syntax);
         }
-        auto item = item_type::make_boolean(true);
+        auto item = detail::http_sf_value::make_boolean(true);
         if (parser.consume('=')) {
             item = {};
             if (!parser.member(item, false)) {
@@ -62,14 +61,14 @@ tl::expected<void, http_priority_error> parse_priority_members(http_structured_p
 
 tl::expected<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept {
     http_priority_fields fields;
-    if (auto parsed_value = parse_priority_members(http_structured_parser{http_structured_text_input{value}}, fields); !parsed_value) {
+    if (auto parsed_value = parse_priority_members(detail::http_sf_parser{value}, fields); !parsed_value) {
         return tl::unexpected(parsed_value.error());
     }
     return fields;
 }
 tl::expected<http_priority_fields, http_priority_error> parse_http_priority(const http_header_range_view& headers) noexcept {
     http_priority_fields fields;
-    if (auto parsed_value = parse_priority_members(http_structured_parser{http_structured_header_input{headers.begin(), headers.end(), "priority"}}, fields); !parsed_value) {
+    if (auto parsed_value = parse_priority_members(detail::http_sf_parser{headers, "priority"}, fields); !parsed_value) {
         return tl::unexpected(parsed_value.error());
     }
     return fields;

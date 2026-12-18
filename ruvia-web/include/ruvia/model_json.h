@@ -516,8 +516,6 @@ public:
         alt_type staged = detail::make_model_value<alt_type>(std::forward<args_type>(args)...);
         return value_.template emplace<case_index_of<alt_type>()>(std::move(staged));
     }
-    template <typename alt_type, typename... args_type>
-    alt_type& emplace(args_type&&...) && = delete;
 
     template <typename visitor_type>
     decltype(auto) visit(visitor_type&& visitor) & {

@@ -40,7 +40,7 @@
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_frame.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 // Inline buffered-response compression on one worker, whose encoders are
 // reused across responses. Each case runs an isolated standalone server.
@@ -467,7 +467,7 @@ TEST(Ruvia, http2_websocket_handshake_failure_response_is_not_encoded) {
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 1, 0, {});
     std::string block;
     for (const auto& field : std::array<std::pair<std::string_view, std::string_view>, 7>{{{":method", "CONNECT"}, {":protocol", "websocket"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/compression-websocket"}, {"sec-websocket-version", "12"}, {"accept-encoding", "gzip, identity;q=0"}}}) {
-        ruvia::hpack_encoder::encode_header(block, field.first, field.second);
+        ruvia::test::hpack_encoder::encode_header(block, field.first, field.second);
     }
     // END_HEADERS without END_STREAM, on the first client stream.
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, 1, block);
@@ -487,7 +487,7 @@ TEST(Ruvia, http2_websocket_handshake_failure_response_is_not_encoded) {
     std::string status;
     bool version = false;
     bool encoded = false;
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     const auto error = decoder.decode(block, [&](std::string_view name, std::string_view value) {
         if (name == ":status") {
             status = value;
@@ -498,7 +498,7 @@ TEST(Ruvia, http2_websocket_handshake_failure_response_is_not_encoded) {
         }
         return true;
     });
-    EXPECT_EQ(error, ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(error, ruvia::test::hpack_decode_status::accepted);
     EXPECT_EQ(status, "400");
     EXPECT_TRUE(version);
     EXPECT_FALSE(encoded);

@@ -408,45 +408,14 @@ struct redis_column_comparison final {
 }
 
 [[nodiscard]] bool needs_text_escape(unsigned char ch) noexcept {
-    switch (ch) {
-        case ',':
-        case '.':
-        case '<':
-        case '>':
-        case '{':
-        case '}':
-        case '[':
-        case ']':
-        case '"':
-        case '\'':
-        case ':':
-        case ';':
-        case '!':
-        case '@':
-        case '#':
-        case '$':
-        case '%':
-        case '^':
-        case '&':
-        case '*':
-        case '(':
-        case ')':
-        case '-':
-        case '+':
-        case '=':
-        case '~':
-        case '|':
-        case '\\':
-        case '/':
-        case '?':
-        case ' ':
-        case '\t':
-        case '\r':
-        case '\n':
-            return true;
-        default:
-            return false;
-    }
+    static constexpr auto table = []() consteval {
+        std::array<bool, 256> escaped{};
+        for (const char c : std::string_view(",.<>{}[]\"':;!@#$%^&*()-+=~|\\/ ?\t\r\n")) {
+            escaped[static_cast<unsigned char>(c)] = true;
+        }
+        return escaped;
+    }();
+    return table[ch];
 }
 
 // HASH TAG strings split on commas, trim whitespace and stop at NUL.
@@ -653,25 +622,29 @@ void append_null_comparison(std::string& output, std::string_view field, redis_i
     }
 }
 
+template <typename emit_type>
+void append_negated_equality(std::string& output, std::string_view field, redis_index_kind kind, emit_type&& emit_equal) {
+    output.push_back('(');
+    append_presence(output, field, kind);
+    output.append(" -");
+    std::forward<emit_type>(emit_equal)();
+    output.push_back(')');
+}
+
 void append_tag_comparison(std::string& output, std::string_view field, const redis_literal& value, redis_column_kind column_kind, redis_predicate_op operation) {
     if (value.kind() == redis_literal_kind::null) {
         append_null_comparison(output, field, redis_index_kind::tag, operation, "unsupported NULL TAG comparison");
         return;
     }
     const auto raw = raw_tag_value(value, column_kind);
-    switch (operation) {
-        case redis_predicate_op::equal:
+    if (operation == redis_predicate_op::equal) {
+        append_tag_term(output, field, raw);
+    } else if (operation == redis_predicate_op::not_equal) {
+        append_negated_equality(output, field, redis_index_kind::tag, [&] {
             append_tag_term(output, field, raw);
-            return;
-        case redis_predicate_op::not_equal:
-            output.push_back('(');
-            append_presence(output, field, redis_index_kind::tag);
-            output.append(" -");
-            append_tag_term(output, field, raw);
-            output.push_back(')');
-            return;
-        default:
-            throw std::invalid_argument("Redis TAG indexes only support equality predicates");
+        });
+    } else {
+        throw std::invalid_argument("Redis TAG indexes only support equality predicates");
     }
 }
 
@@ -685,11 +658,9 @@ void append_text_comparison(std::string& output, std::string_view field, const r
     }
     const auto raw = value.text();
     if (operation == redis_predicate_op::not_equal) {
-        output.push_back('(');
-        append_presence(output, field, redis_index_kind::text);
-        output.append(" -");
-        append_text_term(output, field, raw, redis_predicate_op::equal);
-        output.push_back(')');
+        append_negated_equality(output, field, redis_index_kind::text, [&] {
+            append_text_term(output, field, raw, redis_predicate_op::equal);
+        });
         return;
     }
     append_text_term(output, field, raw, operation);
@@ -709,30 +680,20 @@ void append_numeric_comparison(std::string& output, std::string_view field, cons
         }
         case redis_predicate_op::not_equal: {
             const auto number = format_canonical_numeric(number_buffer, value);
-            output.push_back('(');
-            append_numeric_range(output, field, "-inf", "+inf");
-            output.append(" -");
-            append_numeric_range(output, field, number, number);
-            output.push_back(')');
+            append_negated_equality(output, field, redis_index_kind::numeric, [&] {
+                append_numeric_range(output, field, number, number);
+            });
             return;
         }
-        case redis_predicate_op::less: {
-            const auto number = format_canonical_numeric(number_buffer, value, true);
-            append_numeric_range(output, field, "-inf", number);
-            return;
-        }
+        case redis_predicate_op::less:
         case redis_predicate_op::less_equal: {
-            const auto number = format_canonical_numeric(number_buffer, value);
+            const auto number = format_canonical_numeric(number_buffer, value, operation == redis_predicate_op::less);
             append_numeric_range(output, field, "-inf", number);
             return;
         }
-        case redis_predicate_op::greater: {
-            const auto number = format_canonical_numeric(number_buffer, value, true);
-            append_numeric_range(output, field, number, "+inf");
-            return;
-        }
+        case redis_predicate_op::greater:
         case redis_predicate_op::greater_equal: {
-            const auto number = format_canonical_numeric(number_buffer, value);
+            const auto number = format_canonical_numeric(number_buffer, value, operation == redis_predicate_op::greater);
             append_numeric_range(output, field, number, "+inf");
             return;
         }
@@ -1370,16 +1331,8 @@ redis_predicate& redis_predicate::and_where(const redis_predicate& other) & {
     return combine(detail::redis_predicate_op::logical_and, other);
 }
 
-redis_predicate&& redis_predicate::and_where(const redis_predicate& other) && {
-    return std::move(and_where(other));
-}
-
 redis_predicate& redis_predicate::or_where(const redis_predicate& other) & {
     return combine(detail::redis_predicate_op::logical_or, other);
-}
-
-redis_predicate&& redis_predicate::or_where(const redis_predicate& other) && {
-    return std::move(or_where(other));
 }
 
 redis_predicate operator&&(redis_predicate left, const redis_predicate& right) {

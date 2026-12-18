@@ -248,17 +248,13 @@ public:
     }
 
     void assign(std::string_view value) &;
-    void assign(std::string_view) && = delete;
 
     template <std::same_as<std::string> string_type>
     void assign(string_type&& value) & noexcept {
         value_ = std::move(value);
     }
-    template <std::same_as<std::string> string_type>
-    void assign(string_type&&) && = delete;
 
     [[nodiscard]] std::string take_string() && noexcept;
-    std::string take_string() & = delete;
 
 private:
     std::string value_;
@@ -308,17 +304,13 @@ public:
     }
 
     void assign(byte_view value) &;
-    void assign(byte_view) && = delete;
 
     template <std::same_as<std::vector<std::byte>> vector_type>
     void assign(vector_type&& value) & noexcept {
         items_ = std::move(value);
     }
-    template <std::same_as<std::vector<std::byte>> vector_type>
-    void assign(vector_type&&) && = delete;
 
     [[nodiscard]] std::vector<std::byte> take_bytes() && noexcept;
-    std::vector<std::byte> take_bytes() & = delete;
 
     friend bool operator==(const model_bytes& left, const model_bytes& right) noexcept {
         return left.equals(right.view());

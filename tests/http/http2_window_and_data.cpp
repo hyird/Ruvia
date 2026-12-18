@@ -16,11 +16,11 @@
 
 #include "http2_fixture.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
+#include "support/http2_hpack_fixture.h"
 
 namespace {
 
@@ -357,7 +357,7 @@ TEST(Ruvia, http2_public_expectation_gate_does_not_consume_or_retain_data) {
         } else {
             auto wire = settings_frame();
             std::string block;
-            ruvia::hpack_encoder::encode_header(block, ":status", "100");
+            ruvia::test::hpack_encoder::encode_header(block, ":status", "100");
             append_frame(wire, ruvia::http2_frame_type::headers, 0x4, id, block);
             EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
             while (client.next_event()) {
@@ -1160,24 +1160,24 @@ TEST(Ruvia, http2_public_websocket_handshake_validates_required_subprotocols_and
     auto wire = client_preface();
 
     std::string block1;
-    ruvia::hpack_encoder::encode_header(block1, ":method", "CONNECT");
-    ruvia::hpack_encoder::encode_header(block1, ":protocol", "websocket");
-    ruvia::hpack_encoder::encode_header(block1, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block1, ":authority", "example.test");
-    ruvia::hpack_encoder::encode_header(block1, ":path", "/ws");
-    ruvia::hpack_encoder::encode_header(block1, "sec-websocket-version", "13");
-    ruvia::hpack_encoder::encode_header(block1, "sec-websocket-protocol", "other, chat.v1");
-    ruvia::hpack_encoder::encode_header(block1, "sec-websocket-extensions", "permessage-deflate; client_no_context_takeover");
+    ruvia::test::hpack_encoder::encode_header(block1, ":method", "CONNECT");
+    ruvia::test::hpack_encoder::encode_header(block1, ":protocol", "websocket");
+    ruvia::test::hpack_encoder::encode_header(block1, ":scheme", "https");
+    ruvia::test::hpack_encoder::encode_header(block1, ":authority", "example.test");
+    ruvia::test::hpack_encoder::encode_header(block1, ":path", "/ws");
+    ruvia::test::hpack_encoder::encode_header(block1, "sec-websocket-version", "13");
+    ruvia::test::hpack_encoder::encode_header(block1, "sec-websocket-protocol", "other, chat.v1");
+    ruvia::test::hpack_encoder::encode_header(block1, "sec-websocket-extensions", "permessage-deflate; client_no_context_takeover");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block1);
 
     std::string block3;
-    ruvia::hpack_encoder::encode_header(block3, ":method", "CONNECT");
-    ruvia::hpack_encoder::encode_header(block3, ":protocol", "websocket");
-    ruvia::hpack_encoder::encode_header(block3, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block3, ":authority", "example.test");
-    ruvia::hpack_encoder::encode_header(block3, ":path", "/ws");
-    ruvia::hpack_encoder::encode_header(block3, "sec-websocket-version", "13");
-    ruvia::hpack_encoder::encode_header(block3, "sec-websocket-extensions", "permessage-deflate");
+    ruvia::test::hpack_encoder::encode_header(block3, ":method", "CONNECT");
+    ruvia::test::hpack_encoder::encode_header(block3, ":protocol", "websocket");
+    ruvia::test::hpack_encoder::encode_header(block3, ":scheme", "https");
+    ruvia::test::hpack_encoder::encode_header(block3, ":authority", "example.test");
+    ruvia::test::hpack_encoder::encode_header(block3, ":path", "/ws");
+    ruvia::test::hpack_encoder::encode_header(block3, "sec-websocket-version", "13");
+    ruvia::test::hpack_encoder::encode_header(block3, "sec-websocket-extensions", "permessage-deflate");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 3, block3);
 
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -1254,13 +1254,13 @@ TEST(Ruvia, http2_public_websocket_handshake_ignores_rfc6455_key_exchange_fields
     std::uint32_t stream_id = 1;
     for (const auto& [name, value] : extra) {
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
-        ruvia::hpack_encoder::encode_header(block, ":protocol", "websocket");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-        ruvia::hpack_encoder::encode_header(block, ":path", "/ws");
-        ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
-        ruvia::hpack_encoder::encode_header(block, name, value);
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+        ruvia::test::hpack_encoder::encode_header(block, ":protocol", "websocket");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "https");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "/ws");
+        ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+        ruvia::test::hpack_encoder::encode_header(block, name, value);
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, stream_id, block);
         stream_id += 2;
     }
@@ -1389,7 +1389,7 @@ TEST(Ruvia, http2_public_rejected_connect_releases_capacity_only_after_deferred_
 
     wire.clear();
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":status", "403");
+    ruvia::test::hpack_encoder::encode_header(block, ":status", "403");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, *request, block);
     ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
     const auto head = client.next_event();
@@ -1425,8 +1425,8 @@ TEST(Ruvia, http2_public_rejected_connect_with_invalid_terminal_length_resets_wi
 
     auto wire = settings_frame();
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":status", "403");
-    ruvia::hpack_encoder::encode_header(block, "content-length", "5");
+    ruvia::test::hpack_encoder::encode_header(block, ":status", "403");
+    ruvia::test::hpack_encoder::encode_header(block, "content-length", "5");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, stream_id, block);
 
     EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -1505,8 +1505,8 @@ TEST(Ruvia, http2_public_client_connect_response_ignores_success_length_and_vali
 
     // Valid Content-Length on 200 CONNECT is retained in response_head.headers()
     std::string rblock1;
-    ruvia::hpack_encoder::encode_header(rblock1, ":status", "200");
-    ruvia::hpack_encoder::encode_header(rblock1, "content-length", "5");
+    ruvia::test::hpack_encoder::encode_header(rblock1, ":status", "200");
+    ruvia::test::hpack_encoder::encode_header(rblock1, "content-length", "5");
     std::string rwire1;
     append_frame(rwire1, ruvia::http2_frame_type::headers, 0x4, sid1, rblock1);
     EXPECT_TRUE(client.feed(rwire1) == ruvia::http2_feed_status::accepted);
@@ -1525,8 +1525,8 @@ TEST(Ruvia, http2_public_client_connect_response_ignores_success_length_and_vali
 
     // 非 2xx CONNECT 的非法 Content-Length 仍触发 PROTOCOL_ERROR。
     std::string rblock2;
-    ruvia::hpack_encoder::encode_header(rblock2, ":status", "400");
-    ruvia::hpack_encoder::encode_header(rblock2, "content-length", "not-a-number");
+    ruvia::test::hpack_encoder::encode_header(rblock2, ":status", "400");
+    ruvia::test::hpack_encoder::encode_header(rblock2, "content-length", "not-a-number");
     std::string rwire2;
     append_frame(rwire2, ruvia::http2_frame_type::headers, 0x4, sid2, rblock2);
     EXPECT_TRUE(client.feed(rwire2) == ruvia::http2_feed_status::accepted);
@@ -1600,7 +1600,7 @@ TEST(Ruvia, http2_public_late_responses_after_many_client_cancellations_keep_con
     (void)ruvia::test::drain_output(client);
 
     std::string response_block;
-    ruvia::hpack_encoder::encode_header(response_block, ":status", "200");
+    ruvia::test::hpack_encoder::encode_header(response_block, ":status", "200");
     std::string late_head;
     append_frame(late_head, ruvia::http2_frame_type::headers, 0x4, first_canceled_stream, response_block);
     const auto late_head_result = client.feed(late_head);
@@ -1663,8 +1663,8 @@ TEST(Ruvia, http2_public_successful_connect_ignores_content_length_semantics) {
             (void)ruvia::test::drain_output(client);
 
             std::string block;
-            ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
-            ruvia::hpack_encoder::encode_header(block, "content-length", length);
+            ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+            ruvia::test::hpack_encoder::encode_header(block, "content-length", length);
             std::string wire;
             append_frame(wire, ruvia::http2_frame_type::headers, 0x4, stream_id, block);
             append_frame(wire, ruvia::http2_frame_type::data, 0x1, stream_id, "tunnel bytes");

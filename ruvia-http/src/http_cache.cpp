@@ -12,11 +12,11 @@
 #include <utility>
 
 #include "http_field_text.h"
+#include "http_sf_parser.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
-#include "ruvia/http_structured_field.h"
 
 namespace ruvia {
 namespace {
@@ -333,7 +333,7 @@ bool cache_control::has_no_cache_field(std::string_view field_name) const noexce
 namespace detail {
 
 struct targeted_cache_control_access final {
-    [[nodiscard]] static std::optional<cache_control> parse(http_structured_parser parser) {
+    [[nodiscard]] static std::optional<cache_control> parse(http_sf_parser parser) {
         parser.spaces();
         if (parser.empty()) {
             return std::nullopt;
@@ -346,7 +346,7 @@ struct targeted_cache_control_access final {
                 return std::nullopt;
             }
             saw_member = true;
-            auto item = http_structured_item::make_boolean(true);
+            auto item = http_sf_value::make_boolean(true);
             if (parser.consume('=')) {
                 item = {};
                 const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() != ':' && parser.peek() != '%';
@@ -385,16 +385,16 @@ struct targeted_cache_control_access final {
                         result.clear_directive(flag_dir);
                         result.clear_directive(unqual_dir);
                     }
-                } else if (item.kind() == http_structured_item::kind_type::string || item.kind() == http_structured_item::kind_type::token) {
+                } else if (item.kind_ == http_sf_value::kind_type::string || item.kind_ == http_sf_value::kind_type::token) {
                     fields.clear();
                     result.clear_directive(unqual_dir);
                     result.set(flag_dir);
                     std::array<char, 256> unescaped{};
                     std::string_view list_text = item.text();
-                    if (item.kind() == http_structured_item::kind_type::string && item.has_escapes()) {
+                    if (item.kind_ == http_sf_value::kind_type::string && item.has_escapes_) {
                         std::size_t out_len = 0;
-                        for (std::size_t i = 0; i < item.text().size(); ++i) {
-                            if (item.text()[i] == '\\' && i + 1U < item.text().size()) {
+                        for (std::size_t i = 0; i < list_text.size(); ++i) {
+                            if (list_text[i] == '\\' && i + 1U < list_text.size()) {
                                 ++i;
                             }
                             if (out_len >= unescaped.size()) {
@@ -402,7 +402,7 @@ struct targeted_cache_control_access final {
                                 fields.clear();
                                 return;
                             }
-                            unescaped[out_len++] = item.text()[i];
+                            unescaped[out_len++] = list_text[i];
                         }
                         list_text = std::string_view(unescaped.data(), out_len);
                     }
@@ -490,14 +490,14 @@ struct targeted_cache_control_access final {
 }  // namespace detail
 
 std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept {
-    return detail::targeted_cache_control_access::parse(http_structured_parser{http_structured_text_input{value}});
+    return detail::targeted_cache_control_access::parse(detail::http_sf_parser{value});
 }
 
 std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name) {
     if (header_name.empty()) {
         return std::nullopt;
     }
-    return detail::targeted_cache_control_access::parse(http_structured_parser{http_structured_header_input{headers.begin(), headers.end(), header_name}});
+    return detail::targeted_cache_control_access::parse(detail::http_sf_parser{headers, header_name});
 }
 
 targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers) {

@@ -852,160 +852,33 @@ template <typename expr_type>
 
 }  // namespace detail
 
-[[nodiscard]] inline db_expr operator+(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::add, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator-(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::subtract, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator*(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::multiply, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator/(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::divide, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator%(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::modulo, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator&(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::bit_and, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator|(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::bit_or, rhs.owned()));
-}
-[[nodiscard]] inline db_expr operator^(const db_expr& lhs, const db_expr& rhs) {
-    return db_expr(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::bit_xor, rhs.owned()));
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator+(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) + db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator+(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) + detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator-(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) - db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator-(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) - detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator*(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) * db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator*(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) * detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator/(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) / db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator/(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) / detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator%(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) % db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator%(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) % detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator&(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) & db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator&(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) & detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator|(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) | db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator|(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) | detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_expr operator^(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) ^ db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_expr operator^(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) ^ detail::as_db_expr(rhs);
-}
-[[nodiscard]] inline db_predicate operator==(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::equal, rhs.owned()));
-}
-[[nodiscard]] inline db_predicate operator!=(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::not_equal, rhs.owned()));
-}
-[[nodiscard]] inline db_predicate operator<(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::less, rhs.owned()));
-}
-[[nodiscard]] inline db_predicate operator<=(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::less_equal, rhs.owned()));
-}
-[[nodiscard]] inline db_predicate operator>(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::greater, rhs.owned()));
-}
-[[nodiscard]] inline db_predicate operator>=(const db_expr& lhs, const db_expr& rhs) {
-    return db_predicate(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::greater_equal, rhs.owned()));
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator==(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) == db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_predicate operator==(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) == detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator!=(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) != db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_predicate operator!=(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) != detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator<(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) < db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_predicate operator<(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) < detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator<=(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) <= db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_predicate operator<=(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) <= detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator>(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) > db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_predicate operator>(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) > detail::as_db_expr(rhs);
-}
-template <db_expr_operand expr_type, db_scalar_operand v_type>
-[[nodiscard]] db_predicate operator>=(const expr_type& lhs, v_type&& rhs) {
-    return detail::as_db_expr(lhs) >= db_expr::value(std::forward<v_type>(rhs));
-}
-template <db_scalar_operand v_type, db_expr_operand expr_type>
-[[nodiscard]] db_predicate operator>=(v_type&& lhs, const expr_type& rhs) {
-    return db_expr::value(std::forward<v_type>(lhs)) >= detail::as_db_expr(rhs);
-}
+#define RUVIA_DETAIL_DB_BINARY_OP(ret, sym, kind)                                                                   \
+    [[nodiscard]] inline ret operator sym(const db_expr& lhs, const db_expr& rhs) {                                 \
+        return ret(detail::db_owned_expression::make_binary(lhs.owned(), detail::db_binary_op::kind, rhs.owned())); \
+    }                                                                                                               \
+    template <db_expr_operand expr_type, db_scalar_operand v_type>                                                  \
+    [[nodiscard]] ret operator sym(const expr_type& lhs, v_type&& rhs) {                                            \
+        return detail::as_db_expr(lhs) sym db_expr::value(std::forward<v_type>(rhs));                               \
+    }                                                                                                               \
+    template <db_scalar_operand v_type, db_expr_operand expr_type>                                                  \
+    [[nodiscard]] ret operator sym(v_type&& lhs, const expr_type& rhs) {                                            \
+        return db_expr::value(std::forward<v_type>(lhs)) sym detail::as_db_expr(rhs);                               \
+    }
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, +, add)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, -, subtract)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, *, multiply)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, /, divide)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, %, modulo)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, &, bit_and)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, |, bit_or)
+RUVIA_DETAIL_DB_BINARY_OP(db_expr, ^, bit_xor)
+RUVIA_DETAIL_DB_BINARY_OP(db_predicate, ==, equal)
+RUVIA_DETAIL_DB_BINARY_OP(db_predicate, !=, not_equal)
+RUVIA_DETAIL_DB_BINARY_OP(db_predicate, <, less)
+RUVIA_DETAIL_DB_BINARY_OP(db_predicate, <=, less_equal)
+RUVIA_DETAIL_DB_BINARY_OP(db_predicate, >, greater)
+RUVIA_DETAIL_DB_BINARY_OP(db_predicate, >=, greater_equal)
+#undef RUVIA_DETAIL_DB_BINARY_OP
 
 struct db_order_term final {
     db_expr expression_{};

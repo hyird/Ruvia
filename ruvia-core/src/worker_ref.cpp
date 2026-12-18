@@ -147,7 +147,7 @@ void detail::worker_ref_access::resume_later_or_inline(const worker_ref& worker_
 
 bool detail::worker_ref_access::timers_stopping(const worker_ref& worker_value) noexcept {
     const auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
-    return dispatcher == nullptr || dispatcher->timers_stopping();
+    return dispatcher == nullptr || dispatcher->timers().stopping();
 }
 
 detail::retained_io_lease::retained_io_lease(const worker_ref& worker) {
@@ -155,19 +155,19 @@ detail::retained_io_lease::retained_io_lease(const worker_ref& worker) {
     if (dispatcher == nullptr) {
         throw std::invalid_argument("retained I/O lease requires a valid worker");
     }
-    if (dispatcher->acquire_retained_io()) {
+    if (dispatcher->timers().acquire_retained_io(*dispatcher)) {
         dispatcher_ = dispatcher->shared_from_this();
     }
 }
 
 void detail::retained_io_lease::reset() noexcept {
     if (auto dispatcher = std::exchange(dispatcher_, nullptr)) {
-        dispatcher->release_retained_io();
+        dispatcher->timers().release_retained_io(*dispatcher);
     }
 }
 
 bool detail::retained_io_token::available() const noexcept {
-    return dispatcher_ != nullptr && dispatcher_->retained_io_available();
+    return dispatcher_ != nullptr && dispatcher_->timers().retained_io_available();
 }
 
 worker_ref detail::retained_io_token::worker() const noexcept {
@@ -186,12 +186,12 @@ worker_ref detail::retained_io_worker(retained_io_token token) noexcept {
 }
 
 void detail::keep_io_timers_until_finalize(const worker_ref& worker) noexcept {
-    detail::worker_dispatcher::of(worker)->keep_io_timers_until_finalize();
+    detail::worker_dispatcher::of(worker)->timers().keep_io_timers_until_finalize();
 }
 
 bool detail::retained_io_available(const worker_ref& worker) noexcept {
     auto* const dispatcher = detail::worker_dispatcher::of(worker);
-    return dispatcher != nullptr && dispatcher->retained_io_available();
+    return dispatcher != nullptr && dispatcher->timers().retained_io_available();
 }
 
 }  // namespace ruvia

@@ -19,32 +19,30 @@ namespace ruvia {
 
 namespace detail {
 
+struct pg_builder_target final {
+    db_query& query_;
+    std::string_view root_table_;
+    std::string_view root_alias_;
+};
+
+void pg_join_table(pg_builder_target target, pg_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on);
+void pg_join_using(db_query& query, pg_join_type type, std::string_view target, std::string_view alias, std::span<const std::string_view> using_columns);
+void pg_join_builder(pg_builder_target target, pg_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const pg_source_options& options);
+void pg_join_query(pg_builder_target target, pg_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const pg_source_options& options);
+void pg_join_cte(pg_builder_target target, pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on);
+void pg_join_function(pg_builder_target target, pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on, const pg_source_options& options);
+void pg_with_query(db_query& query, std::string_view name, const db_query& source, const pg_cte_options& options);
+void pg_with_values(db_query& query, std::string_view name, const db_values_builder& values, pg_materialization materialization);
+
 void pg_qb_from_function(db_query_builder_core& core, const db_expr& function, std::string_view alias, const pg_source_options& options);
-void pg_qb_join_function(db_query_builder_core& core, pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on, const pg_source_options& options);
 void pg_qb_distinct_on(db_query_builder_core& core, std::span<const db_expr> expressions);
-void pg_qb_join_table(db_query_builder_core& core, pg_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on);
-void pg_qb_join_using_table(db_query_builder_core& core, pg_join_type type, std::string_view joined_table, std::string_view alias, std::span<const std::string_view> using_columns);
-void pg_qb_join_builder(db_query_builder_core& core, pg_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const pg_source_options& options);
-void pg_qb_join_query(db_query_builder_core& core, pg_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const pg_source_options& options);
-void pg_qb_join_cte(db_query_builder_core& core, pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on);
-void pg_qb_join_cte_using(db_query_builder_core& core, pg_join_type type, std::string_view name, std::string_view alias, std::span<const std::string_view> using_columns);
 void pg_qb_lock(db_query_builder_core& core, const pg_lock_options& options);
 void pg_qb_with_query(db_query_builder_core& core, std::string_view name, const db_query& source, const pg_cte_options& options);
-void pg_qb_with_values(db_query_builder_core& core, std::string_view name, const db_values_builder& values, pg_materialization materialization);
 void pg_qb_combine(db_query_builder_core& core, pg_set_operation operation, const db_query_builder_core& source);
 
-void pg_wb_update_from_table(db_write_builder_core& core, std::string_view table, std::string_view alias);
-void pg_wb_update_from_builder(db_write_builder_core& core, const db_query_builder_core& source, std::string_view alias);
-void pg_wb_delete_using_table(db_write_builder_core& core, std::string_view table, std::string_view alias);
-void pg_wb_delete_using_builder(db_write_builder_core& core, const db_query_builder_core& source, std::string_view alias);
-void pg_wb_join_table(db_write_builder_core& core, pg_join_type type, std::string_view joined_table, std::string_view alias, const db_predicate& on);
-void pg_wb_join_builder(db_write_builder_core& core, pg_join_type type, const db_query_builder_core& source, std::string_view alias, const db_predicate& on, const pg_source_options& options);
-void pg_wb_join_query(db_write_builder_core& core, pg_join_type type, const db_query& source, std::string_view alias, const db_predicate& on, const pg_source_options& options);
-void pg_wb_join_cte(db_write_builder_core& core, pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on);
-void pg_wb_join_function(db_write_builder_core& core, pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on, const pg_source_options& options);
+void pg_wb_source_table(db_write_builder_core& core, bool is_delete, std::string_view table, std::string_view alias);
+void pg_wb_source_builder(db_write_builder_core& core, bool is_delete, const db_query_builder_core& source, std::string_view alias);
 void pg_wb_on_conflict(db_write_builder_core& core, const pg_conflict_options& options);
-void pg_wb_with_query(db_write_builder_core& core, std::string_view name, const db_query& source, const pg_cte_options& options);
-void pg_wb_with_values(db_write_builder_core& core, std::string_view name, const db_values_builder& values, pg_materialization materialization);
 
 }  // namespace detail
 
@@ -66,7 +64,7 @@ public:
         return *this;
     }
     pg_query_builder join_function(pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
-        detail::pg_qb_join_function(builder_->core_, type, function, alias, on, options);
+        detail::pg_join_function(target(), type, function, alias, on, options);
         return *this;
     }
     pg_query_builder distinct_on(argument_list<db_expr> expressions) const {
@@ -76,33 +74,33 @@ public:
     template <typename joined_type>
     pg_query_builder join(pg_join_type type, std::string_view alias, const db_predicate& on = {}) const {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        detail::pg_qb_join_table(builder_->core_, type, joined_type::table_name(), alias, on);
+        detail::pg_join_table(target(), type, joined_type::table_name(), alias, on);
         return *this;
     }
     template <typename joined_type>
     pg_query_builder join_using(pg_join_type type, std::string_view alias, argument_list<std::string_view> using_columns) const {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        detail::pg_qb_join_using_table(builder_->core_, type, joined_type::table_name(), alias, using_columns.span());
+        detail::pg_join_using(builder_->core_.raw_query(), type, joined_type::table_name(), alias, using_columns.span());
         return *this;
     }
     template <typename source>
     pg_query_builder join(pg_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
-        detail::pg_qb_join_builder(builder_->core_, type, source_value.core_, alias, on, options);
+        detail::pg_join_builder(target(), type, source_value.core_, alias, on, options);
         return *this;
     }
     pg_query_builder join(pg_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
-        detail::pg_qb_join_query(builder_->core_, type, source_value, alias, on, options);
+        detail::pg_join_query(target(), type, source_value, alias, on, options);
         return *this;
     }
     pg_query_builder join(pg_join_type type, const pg_query& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
         return join(type, source_value.query(), alias, on, options);
     }
     pg_query_builder join_cte(pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) const {
-        detail::pg_qb_join_cte(builder_->core_, type, name, alias, on);
+        detail::pg_join_cte(target(), type, name, alias, on);
         return *this;
     }
     pg_query_builder join_cte_using(pg_join_type type, std::string_view name, std::string_view alias, argument_list<std::string_view> using_columns) const {
-        detail::pg_qb_join_cte_using(builder_->core_, type, name, alias, using_columns.span());
+        detail::pg_join_using(builder_->core_.raw_query(), type, name, alias, using_columns.span());
         return *this;
     }
     pg_query_builder lock(const pg_lock_options& options) const {
@@ -121,7 +119,7 @@ public:
         return *this;
     }
     pg_query_builder with(std::string_view name, const db_values_builder& values, pg_materialization materialization = pg_materialization::default_) const {
-        detail::pg_qb_with_values(builder_->core_, name, values, materialization);
+        detail::pg_with_values(builder_->core_.raw_query(), name, values, materialization);
         return *this;
     }
     template <typename source>
@@ -131,6 +129,9 @@ public:
     }
 
 private:
+    [[nodiscard]] detail::pg_builder_target target() const noexcept {
+        return {builder_->core_.raw_query(), builder_->core_.meta().table_name_, builder_->core_.alias()};
+    }
     db_query_builder<entity_type>* builder_;
 };
 
@@ -150,57 +151,57 @@ public:
     template <typename source>
     pg_write_query_builder update_from(std::string_view alias = {}) const {
         static_assert(db_entity<source>, "SQL update sources require a DB entity");
-        detail::pg_wb_update_from_table(builder_->core_, source::table_name(), alias);
+        detail::pg_wb_source_table(builder_->core_, false, source::table_name(), alias);
         return *this;
     }
     template <typename source>
     pg_write_query_builder update_from(const db_query_builder<source>& source_value, std::string_view alias) const {
-        detail::pg_wb_update_from_builder(builder_->core_, source_value.core_, alias);
+        detail::pg_wb_source_builder(builder_->core_, false, source_value.core_, alias);
         return *this;
     }
     pg_write_query_builder update_from_cte(std::string_view name, std::string_view alias = {}) const {
-        detail::pg_wb_update_from_table(builder_->core_, name, alias);
+        detail::pg_wb_source_table(builder_->core_, false, name, alias);
         return *this;
     }
     template <typename source>
     pg_write_query_builder delete_using(std::string_view alias = {}) const {
         static_assert(db_entity<source>, "SQL delete sources require a DB entity");
-        detail::pg_wb_delete_using_table(builder_->core_, source::table_name(), alias);
+        detail::pg_wb_source_table(builder_->core_, true, source::table_name(), alias);
         return *this;
     }
     template <typename source>
     pg_write_query_builder delete_using(const db_query_builder<source>& source_value, std::string_view alias) const {
-        detail::pg_wb_delete_using_builder(builder_->core_, source_value.core_, alias);
+        detail::pg_wb_source_builder(builder_->core_, true, source_value.core_, alias);
         return *this;
     }
     pg_write_query_builder delete_using_cte(std::string_view name, std::string_view alias = {}) const {
-        detail::pg_wb_delete_using_table(builder_->core_, name, alias);
+        detail::pg_wb_source_table(builder_->core_, true, name, alias);
         return *this;
     }
     template <typename joined_type>
     pg_write_query_builder join(pg_join_type type, std::string_view alias, const db_predicate& on = {}) const {
         static_assert(db_entity<joined_type>, "SQL joins require a DB entity");
-        detail::pg_wb_join_table(builder_->core_, type, joined_type::table_name(), alias, on);
+        detail::pg_join_table(target(), type, joined_type::table_name(), alias, on);
         return *this;
     }
     template <typename source>
     pg_write_query_builder join(pg_join_type type, const db_query_builder<source>& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
-        detail::pg_wb_join_builder(builder_->core_, type, source_value.core_, alias, on, options);
+        detail::pg_join_builder(target(), type, source_value.core_, alias, on, options);
         return *this;
     }
     pg_write_query_builder join(pg_join_type type, const db_query& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
-        detail::pg_wb_join_query(builder_->core_, type, source_value, alias, on, options);
+        detail::pg_join_query(target(), type, source_value, alias, on, options);
         return *this;
     }
     pg_write_query_builder join(pg_join_type type, const pg_query& source_value, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
         return join(type, source_value.query(), alias, on, options);
     }
     pg_write_query_builder join_cte(pg_join_type type, std::string_view name, std::string_view alias, const db_predicate& on = {}) const {
-        detail::pg_wb_join_cte(builder_->core_, type, name, alias, on);
+        detail::pg_join_cte(target(), type, name, alias, on);
         return *this;
     }
     pg_write_query_builder join_function(pg_join_type type, const db_expr& function, std::string_view alias, const db_predicate& on = {}, const pg_source_options& options = {}) const {
-        detail::pg_wb_join_function(builder_->core_, type, function, alias, on, options);
+        detail::pg_join_function(target(), type, function, alias, on, options);
         return *this;
     }
     pg_write_query_builder on_conflict(const pg_conflict_options& options) const {
@@ -215,15 +216,18 @@ public:
         return with(name, source.query(), options);
     }
     pg_write_query_builder with(std::string_view name, const db_query& source_value, const pg_cte_options& options = {}) const {
-        detail::pg_wb_with_query(builder_->core_, name, source_value, options);
+        detail::pg_with_query(builder_->core_.raw_query(), name, source_value, options);
         return *this;
     }
     pg_write_query_builder with(std::string_view name, const db_values_builder& values, pg_materialization materialization = pg_materialization::default_) const {
-        detail::pg_wb_with_values(builder_->core_, name, values, materialization);
+        detail::pg_with_values(builder_->core_.raw_query(), name, values, materialization);
         return *this;
     }
 
 private:
+    [[nodiscard]] detail::pg_builder_target target() const noexcept {
+        return {builder_->core_.raw_query(), builder_->core_.meta().table_name_, builder_->core_.alias()};
+    }
     db_write_query_builder<entity_type>* builder_;
 };
 

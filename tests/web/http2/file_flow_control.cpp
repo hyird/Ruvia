@@ -24,13 +24,13 @@
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
+#include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
 
 namespace http2_file_flow_control_test {
@@ -152,10 +152,10 @@ std::string request_wire(bool exhaust_connection) {
         append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, std::string_view("\0\0\xff\xff", 4));
     }
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/http2-file-flow-control");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-file-flow-control");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
     return wire;
 }
@@ -222,7 +222,7 @@ void check_file_end(bool exhaust_connection) {
             if (written.code()) {
                 throw std::system_error(written.code());
             }
-            ruvia::hpack_decoder decoder;
+            ruvia::test::hpack_decoder decoder;
             bool credited = false;
             while (!ended) {
                 const auto frame = co_await read_frame(socket);
@@ -251,7 +251,7 @@ void check_file_end(bool exhaust_connection) {
                         }
                         return true;
                     });
-                    if (decoded != ruvia::hpack_decode_status::accepted) {
+                    if (decoded != ruvia::test::hpack_decode_status::accepted) {
                         throw std::runtime_error("invalid HTTP/2 file response headers");
                     }
                     EXPECT_TRUE((frame.header_.flags_ & 0x1) == 0);
@@ -412,10 +412,10 @@ TEST(Ruvia, http2_buffered_response_resumes_after_stream_window_update) {
             std::string wire(ruvia::http2_client_preface);
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\1", 6));
             std::string block;
-            ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-            ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-            ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-            ruvia::hpack_encoder::encode_header(block, ":path", "/http2-file-ok");
+            ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+            ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+            ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+            ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-file-ok");
             append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
             const auto written = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
                 asio::async_write(socket, asio::buffer(wire), std::move(handler));
@@ -423,7 +423,7 @@ TEST(Ruvia, http2_buffered_response_resumes_after_stream_window_update) {
             if (written.code()) {
                 throw std::system_error(written.code());
             }
-            ruvia::hpack_decoder decoder;
+            ruvia::test::hpack_decoder decoder;
             while (!ended) {
                 const auto frame = co_await read_frame(socket);
                 std::string reply;
@@ -441,7 +441,7 @@ TEST(Ruvia, http2_buffered_response_resumes_after_stream_window_update) {
                             }
                             return true;
                         });
-                        if (decoded != ruvia::hpack_decode_status::accepted) {
+                        if (decoded != ruvia::test::hpack_decode_status::accepted) {
                             throw std::runtime_error("invalid HTTP/2 buffered response headers");
                         }
                         ended = (frame.header_.flags_ & 0x1) != 0;
@@ -529,13 +529,13 @@ TEST(Ruvia, http2_file_body_is_read_only_after_send_window_is_granted) {
             // INITIAL_WINDOW_SIZE = 0: the stream has no send window at all.
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\0", 6));
             std::string block;
-            ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-            ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-            ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-            ruvia::hpack_encoder::encode_header(block, ":path", "/http2-file-flow-control");
+            ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+            ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+            ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+            ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-file-flow-control");
             append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
             co_await send_bytes(wire);
-            ruvia::hpack_decoder decoder;
+            ruvia::test::hpack_decoder decoder;
             while (!reset) {
                 const auto frame = co_await read_frame(socket);
                 if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::settings) && (frame.header_.flags_ & 0x1) == 0) {
@@ -638,16 +638,16 @@ TEST(Ruvia, http2_failed_file_writes_release_output_budget_slots) {
                 }
             };
             co_await send_bytes(wire);
-            ruvia::hpack_decoder decoder;
+            ruvia::test::hpack_decoder decoder;
             // Five failed file responses exceed the 4 connection-wide DATA
             // output budget slots if any reset leaks its slot.
             for (std::uint32_t stream_id = 1; stream_id <= 9; stream_id += 2) {
                 std::string block;
-                ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-                ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-                ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-                ruvia::hpack_encoder::encode_header(block, ":path", "/http2-file-mutated/" + std::to_string(stream_id));
-                ruvia::hpack_encoder::encode_header(block, "range", "bytes=0-3, 10-13");
+                ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+                ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+                ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+                ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-file-mutated/" + std::to_string(stream_id));
+                ruvia::test::hpack_encoder::encode_header(block, "range", "bytes=0-3, 10-13");
                 std::string req{};
                 http2_file_flow_control_test::append_frame(req, ruvia::http2_frame_type::headers, 0x5, stream_id, block);
                 co_await send_bytes(req);
@@ -679,10 +679,10 @@ TEST(Ruvia, http2_failed_file_writes_release_output_budget_slots) {
                 }
             }
             std::string block;
-            ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-            ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-            ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-            ruvia::hpack_encoder::encode_header(block, ":path", "/http2-file-ok");
+            ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+            ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+            ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+            ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-file-ok");
             std::string req{};
             http2_file_flow_control_test::append_frame(req, ruvia::http2_frame_type::headers, 0x5, 11, block);
             co_await send_bytes(req);
@@ -767,7 +767,7 @@ TEST(Ruvia, http2_empty_file_validation_precedes_end_stream_headers) {
                     throw std::system_error(written.code());
                 }
             };
-            ruvia::hpack_decoder decoder;
+            ruvia::test::hpack_decoder decoder;
             std::string preface(ruvia::http2_client_preface);
             append_frame(preface, ruvia::http2_frame_type::settings, 0, 0, {});
             co_await send_bytes(preface);
@@ -794,10 +794,10 @@ TEST(Ruvia, http2_empty_file_validation_precedes_end_stream_headers) {
                     }
                 }
                 std::string block;
-                ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-                ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-                ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-                ruvia::hpack_encoder::encode_header(block, ":path", stream_id == 9 ? "/http2-file-ok" : (stream_id == 7 ? "/http2-empty-mutated" : "/http2-indexed-empty"));
+                ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+                ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+                ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+                ruvia::test::hpack_encoder::encode_header(block, ":path", stream_id == 9 ? "/http2-file-ok" : (stream_id == 7 ? "/http2-empty-mutated" : "/http2-indexed-empty"));
                 std::string request{};
                 append_frame(request, ruvia::http2_frame_type::headers, 0x5, stream_id, block);
                 co_await send_bytes(request);
@@ -988,7 +988,7 @@ private:
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {zero_window.data(), zero_window.size()});
         }
         co_await asio::async_write(socket_, asio::buffer(wire), asio::use_awaitable);
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         std::uint32_t first_stream = 0;
         for (;;) {
             std::array<char, ruvia::http2_frame_header_bytes> bytes;
@@ -1017,7 +1017,7 @@ private:
                     }
                     return true;
                 });
-                if (decoded != ruvia::hpack_decode_status::accepted || (header->flags_ & 4U) == 0) {
+                if (decoded != ruvia::test::hpack_decode_status::accepted || (header->flags_ & 4U) == 0) {
                     throw std::runtime_error("invalid client request fields");
                 }
                 ++requests_;
@@ -1045,7 +1045,7 @@ private:
                     first_stream = header->stream_id_;
                     if (mode_ == response_mode::continued) {
                         std::string interim;
-                        ruvia::hpack_encoder::encode_header(interim, ":status", "100");
+                        ruvia::test::hpack_encoder::encode_header(interim, ":status", "100");
                         append_frame(wire, type, 4, first_stream, interim);
                     }
                 } else if (requests_ == 2) {
@@ -1059,9 +1059,9 @@ private:
                 const std::string_view body = requests_ == 2 || mode_ == response_mode::connection_lost ? "next" : (rejected ? "no" : "ok");
                 std::string fields;
                 const bool empty_final = requests_ == 1 && (mode_ == response_mode::buffered || mode_ == response_mode::streaming);
-                ruvia::hpack_encoder::encode_header(fields, ":status", empty_final ? "204" : (rejected ? "413" : "200"));
+                ruvia::test::hpack_encoder::encode_header(fields, ":status", empty_final ? "204" : (rejected ? "413" : "200"));
                 if (!empty_final) {
-                    ruvia::hpack_encoder::encode_header(fields, "content-length", std::to_string(body.size()));
+                    ruvia::test::hpack_encoder::encode_header(fields, "content-length", std::to_string(body.size()));
                 }
                 append_frame(wire, type, empty_final ? 5 : 4, header->stream_id_, fields);
                 if (!empty_final && (requests_ != 1 || mode_ != response_mode::abandoned_pending)) {

@@ -35,6 +35,9 @@ class db_value;
 
 namespace detail {
 
+template <typename container_type, typename item_type>
+class db_indexed_iterator;
+
 inline void append_db_number(std::string& output, std::int64_t value) {
     append_decimal(output, value);
 }
@@ -351,11 +354,9 @@ public:
     [[nodiscard]] std::string_view text() const& RUVIA_LIFETIMEBOUND;
     std::string_view text() const&& = delete;
     [[nodiscard]] inline std::string take_text() &&;
-    std::string take_text() & = delete;
     [[nodiscard]] byte_view bytes() const& RUVIA_LIFETIMEBOUND;
     byte_view bytes() const&& = delete;
     [[nodiscard]] inline ruvia::model_bytes take_bytes() &&;
-    ruvia::model_bytes take_bytes() & = delete;
     [[nodiscard]] std::int64_t signed_value() const;
     [[nodiscard]] std::uint64_t unsigned_value() const;
     [[nodiscard]] double double_value() const;
@@ -592,6 +593,8 @@ public:
 private:
     friend struct detail::db_result_access;
     friend struct detail::db_field_decoder;
+    template <typename, typename>
+    friend class detail::db_indexed_iterator;
     friend class db_row;
     friend class db_rows;
 
@@ -734,80 +737,103 @@ inline tl::expected<std::optional<t_type>, conversion_error> db_field::try_as() 
 
 using db_field_lookup = unique_lookup<db_field>;
 
+namespace detail {
+
+template <typename container_type, typename item_type>
+class db_indexed_iterator final {
+public:
+    using iterator_category = std::random_access_iterator_tag;
+    using difference_type = std::ptrdiff_t;
+    using value_type = item_type;
+
+    db_indexed_iterator() noexcept = default;
+
+    [[nodiscard]] value_type operator*() const noexcept {
+        return make_item(index_);
+    }
+    [[nodiscard]] value_type operator[](difference_type offset) const noexcept {
+        return make_item(static_cast<std::uint32_t>(static_cast<difference_type>(index_) + offset));
+    }
+    db_indexed_iterator& operator++() noexcept {
+        ++index_;
+        return *this;
+    }
+    db_indexed_iterator operator++(int) noexcept {
+        auto copy = *this;
+        ++index_;
+        return copy;
+    }
+    db_indexed_iterator& operator--() noexcept {
+        --index_;
+        return *this;
+    }
+    db_indexed_iterator operator--(int) noexcept {
+        auto copy = *this;
+        --index_;
+        return copy;
+    }
+    db_indexed_iterator& operator+=(difference_type n) noexcept {
+        index_ = static_cast<std::uint32_t>(static_cast<difference_type>(index_) + n);
+        return *this;
+    }
+    db_indexed_iterator& operator-=(difference_type n) noexcept {
+        index_ = static_cast<std::uint32_t>(static_cast<difference_type>(index_) - n);
+        return *this;
+    }
+    [[nodiscard]] friend db_indexed_iterator operator+(db_indexed_iterator it, difference_type n) noexcept {
+        it += n;
+        return it;
+    }
+    [[nodiscard]] friend db_indexed_iterator operator+(difference_type n, db_indexed_iterator it) noexcept {
+        it += n;
+        return it;
+    }
+    [[nodiscard]] friend db_indexed_iterator operator-(db_indexed_iterator it, difference_type n) noexcept {
+        it -= n;
+        return it;
+    }
+    [[nodiscard]] friend difference_type operator-(const db_indexed_iterator& left, const db_indexed_iterator& right) noexcept {
+        return static_cast<difference_type>(left.index_) - static_cast<difference_type>(right.index_);
+    }
+    [[nodiscard]] friend auto operator<=>(const db_indexed_iterator& left, const db_indexed_iterator& right) noexcept {
+        return left.index_ <=> right.index_;
+    }
+    [[nodiscard]] friend bool operator==(const db_indexed_iterator&, const db_indexed_iterator&) noexcept = default;
+
+private:
+    friend container_type;
+    static constexpr bool has_row_index = std::same_as<value_type, db_field>;
+
+    db_indexed_iterator(const db_rows_storage* storage, std::uint32_t index) noexcept
+        requires(!has_row_index)
+        :
+        storage_(storage),
+        index_(index) {}
+    db_indexed_iterator(const db_rows_storage* storage, std::uint32_t row_index, std::uint32_t column_index) noexcept
+        requires has_row_index
+        :
+        storage_(storage),
+        row_index_(row_index),
+        index_(column_index) {}
+
+    [[nodiscard]] value_type make_item(std::uint32_t index) const noexcept {
+        if constexpr (has_row_index) {
+            return value_type(storage_, row_index_, index);
+        } else {
+            return value_type(storage_, index);
+        }
+    }
+
+    const db_rows_storage* storage_{nullptr};
+    std::uint32_t row_index_{0};
+    std::uint32_t index_{0};
+};
+
+}  // namespace detail
+
 class db_row final {
 public:
-    class const_iterator final {
-    public:
-        using iterator_category = std::random_access_iterator_tag;
-        using difference_type = std::ptrdiff_t;
-        using value_type = db_field;
-
-        const_iterator() noexcept = default;
-
-        [[nodiscard]] db_field operator*() const noexcept {
-            return db_field(storage_, row_index_, column_index_);
-        }
-        [[nodiscard]] db_field operator[](difference_type offset) const noexcept {
-            return db_field(storage_, row_index_, static_cast<std::uint32_t>(static_cast<std::ptrdiff_t>(column_index_) + offset));
-        }
-
-        const_iterator& operator++() noexcept {
-            ++column_index_;
-            return *this;
-        }
-        const_iterator operator++(int) noexcept {
-            auto copy = *this;
-            ++column_index_;
-            return copy;
-        }
-        const_iterator& operator--() noexcept {
-            --column_index_;
-            return *this;
-        }
-        const_iterator operator--(int) noexcept {
-            auto copy = *this;
-            --column_index_;
-            return copy;
-        }
-        const_iterator& operator+=(difference_type n) noexcept {
-            column_index_ = static_cast<std::uint32_t>(static_cast<difference_type>(column_index_) + n);
-            return *this;
-        }
-        const_iterator& operator-=(difference_type n) noexcept {
-            column_index_ = static_cast<std::uint32_t>(static_cast<difference_type>(column_index_) - n);
-            return *this;
-        }
-        [[nodiscard]] friend const_iterator operator+(const_iterator it, difference_type n) noexcept {
-            it += n;
-            return it;
-        }
-        [[nodiscard]] friend const_iterator operator+(difference_type n, const_iterator it) noexcept {
-            it += n;
-            return it;
-        }
-        [[nodiscard]] friend const_iterator operator-(const_iterator it, difference_type n) noexcept {
-            it -= n;
-            return it;
-        }
-        [[nodiscard]] friend difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept {
-            return static_cast<difference_type>(left.column_index_) - static_cast<difference_type>(right.column_index_);
-        }
-        [[nodiscard]] friend auto operator<=>(const const_iterator& left, const const_iterator& right) noexcept {
-            return left.column_index_ <=> right.column_index_;
-        }
-        [[nodiscard]] friend bool operator==(const const_iterator&, const const_iterator&) noexcept = default;
-
-    private:
-        friend class db_row;
-        const_iterator(const detail::db_rows_storage* storage, std::uint32_t row_index, std::uint32_t column_index) noexcept :
-            storage_(storage),
-            row_index_(row_index),
-            column_index_(column_index) {}
-
-        const detail::db_rows_storage* storage_{nullptr};
-        std::uint32_t row_index_{0};
-        std::uint32_t column_index_{0};
-    };
+    using const_iterator = detail::db_indexed_iterator<db_row, db_field>;
 
     db_row() noexcept = default;
     db_row(const db_row&) noexcept = default;
@@ -833,6 +859,8 @@ public:
 
 private:
     friend struct detail::db_result_access;
+    template <typename, typename>
+    friend class detail::db_indexed_iterator;
     friend class db_rows;
     friend class db_stream_result;
 
@@ -871,76 +899,7 @@ private:
 
 class db_rows final {
 public:
-    class const_iterator final {
-    public:
-        using iterator_category = std::random_access_iterator_tag;
-        using difference_type = std::ptrdiff_t;
-        using value_type = db_row;
-
-        const_iterator() noexcept = default;
-
-        [[nodiscard]] db_row operator*() const noexcept {
-            return db_row(storage_, row_index_);
-        }
-        [[nodiscard]] db_row operator[](difference_type offset) const noexcept {
-            return db_row(storage_, static_cast<std::uint32_t>(static_cast<difference_type>(row_index_) + offset));
-        }
-
-        const_iterator& operator++() noexcept {
-            ++row_index_;
-            return *this;
-        }
-        const_iterator operator++(int) noexcept {
-            auto copy = *this;
-            ++row_index_;
-            return copy;
-        }
-        const_iterator& operator--() noexcept {
-            --row_index_;
-            return *this;
-        }
-        const_iterator operator--(int) noexcept {
-            auto copy = *this;
-            --row_index_;
-            return copy;
-        }
-        const_iterator& operator+=(difference_type n) noexcept {
-            row_index_ = static_cast<std::uint32_t>(static_cast<difference_type>(row_index_) + n);
-            return *this;
-        }
-        const_iterator& operator-=(difference_type n) noexcept {
-            row_index_ = static_cast<std::uint32_t>(static_cast<difference_type>(row_index_) - n);
-            return *this;
-        }
-        [[nodiscard]] friend const_iterator operator+(const_iterator it, difference_type n) noexcept {
-            it += n;
-            return it;
-        }
-        [[nodiscard]] friend const_iterator operator+(difference_type n, const_iterator it) noexcept {
-            it += n;
-            return it;
-        }
-        [[nodiscard]] friend const_iterator operator-(const_iterator it, difference_type n) noexcept {
-            it -= n;
-            return it;
-        }
-        [[nodiscard]] friend difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept {
-            return static_cast<difference_type>(left.row_index_) - static_cast<difference_type>(right.row_index_);
-        }
-        [[nodiscard]] friend auto operator<=>(const const_iterator& left, const const_iterator& right) noexcept {
-            return left.row_index_ <=> right.row_index_;
-        }
-        [[nodiscard]] friend bool operator==(const const_iterator&, const const_iterator&) noexcept = default;
-
-    private:
-        friend class db_rows;
-        const_iterator(const detail::db_rows_storage* storage, std::uint32_t row_index) noexcept :
-            storage_(storage),
-            row_index_(row_index) {}
-
-        const detail::db_rows_storage* storage_{nullptr};
-        std::uint32_t row_index_{0};
-    };
+    using const_iterator = detail::db_indexed_iterator<db_rows, db_row>;
 
     db_rows(const db_rows&) = delete;
     db_rows& operator=(const db_rows&) = delete;

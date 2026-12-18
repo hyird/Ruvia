@@ -27,13 +27,13 @@
 #include "http_server_fixture.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_signal.h"
+#include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
 namespace http2_websocket_client_tests {
 void exercise_client(bool reset_peer, bool secure = false) {
@@ -439,7 +439,7 @@ void exercise_handshake_end(handshake_end mode) {
                     if (mode == handshake_end::end_on_headers) {
                         ruvia::test::drain_output(connection, output);
                         std::string block;
-                        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+                        ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
                         std::array<std::byte, ruvia::http2_frame_header_bytes> header{};
                         EXPECT_TRUE(ruvia::encode_http2_frame_header(header, static_cast<std::uint32_t>(block.size()), ruvia::http2_frame_type::headers, 0x5, static_cast<std::uint32_t>(head->stream_id())));
                         output.append(reinterpret_cast<const char*>(header.data()), header.size());

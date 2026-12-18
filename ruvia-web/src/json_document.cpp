@@ -1650,40 +1650,27 @@ void json_wire_sink::append_slow(const char* data, std::size_t count) {
 
 }  // namespace detail
 
-tl::expected<json_value, model_parse_error> json_value::parse(borrowed_text body, model_parse_options options) {
-    auto parsed = detail::json_token_storage::parse_borrowed(body.view(), sizeof(json_value), options, false, "invalid JSON value");
-    if (!parsed) {
-        return tl::unexpected(std::move(parsed).error());
-    }
-    return json_value(std::move(*parsed));
-}
+namespace {
 
-tl::expected<json_object, model_parse_error> json_object::parse(borrowed_text body, model_parse_options options) {
-    auto parsed = detail::json_token_storage::parse_borrowed(body.view(), sizeof(json_object), options, true, "invalid JSON object");
-    if (!parsed) {
-        return tl::unexpected(std::move(parsed).error());
-    }
-    return json_object(std::move(*parsed));
-}
-
-tl::expected<json_value, model_parse_error> json_model_codec<json_value>::parse(std::string_view text) {
+template <typename token_type>
+[[nodiscard]] tl::expected<token_type, model_parse_error> parse_json_token_codec(std::string_view text, const char* error_message) {
     bool had_recorded_issues = false;
     detail::json_parse_budget budget(model_parse_options{}, nullptr);
-    auto parsed = detail::parse_complete_json_value<json_value>(text, budget, had_recorded_issues);
+    auto parsed = detail::parse_complete_json_value<token_type>(text, budget, had_recorded_issues);
     if (!parsed) {
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON value"));
+        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, error_message));
     }
     return std::move(*parsed);
+}
+
+}  // namespace
+
+tl::expected<json_value, model_parse_error> json_model_codec<json_value>::parse(std::string_view text) {
+    return parse_json_token_codec<json_value>(text, "invalid JSON value");
 }
 
 tl::expected<json_object, model_parse_error> json_model_codec<json_object>::parse(std::string_view text) {
-    bool had_recorded_issues = false;
-    detail::json_parse_budget budget(model_parse_options{}, nullptr);
-    auto parsed = detail::parse_complete_json_value<json_object>(text, budget, had_recorded_issues);
-    if (!parsed) {
-        return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, "invalid JSON object"));
-    }
-    return std::move(*parsed);
+    return parse_json_token_codec<json_object>(text, "invalid JSON object");
 }
 
 void append_json(std::string& output, const json_value& value) {

@@ -12,7 +12,7 @@
 #include "ruvia/byte_view.h"
 #endif
 #ifdef RUVIA_ENABLE_HTTP2
-#include "ruvia/http2_hpack.h"
+#include "ruvia/http2_connection.h"
 #endif
 #ifdef RUVIA_ENABLE_HTTP3
 #include "ruvia/http3_connection.h"
@@ -36,15 +36,11 @@ int main() {
     }
 
 #ifdef RUVIA_ENABLE_HTTP2
-    std::string block;
-    ruvia::hpack_encoder::encode_header(block, "x-smoke", "ready");
-    ruvia::hpack_decoder decoder;
-    bool matched = false;
-    const auto result = decoder.decode(block, [&matched](std::string_view name, std::string_view value) {
-        matched = name == "x-smoke" && value == "ready";
-        return matched;
-    });
-    if (result != ruvia::hpack_decode_status::accepted || !matched) {
+    auto client = ruvia::http2_connection::client({});
+    auto server = ruvia::http2_connection::server({});
+    std::string wire;
+    (void)client.drain_output_batch(65536, wire);
+    if (server.feed(wire) != ruvia::http2_feed_status::accepted) {
         return 2;
     }
 #endif

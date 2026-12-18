@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -35,8 +36,11 @@
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
-#include "ruvia/one_shot.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
+#include "ruvia/wait_result.h"
+#include "ruvia/worker_ref.h"
+#include "ruvia/worker_wait.h"
 #include "server_options.h"
 #include "transport_stream_end.h"
 
@@ -103,36 +107,84 @@ public:
         }
     }
 
-    // A subscription lives in the waiting coroutine. Only the completion
-    // crosses workers; cancellation unlinks the node before the frame retires.
-    class subscription final {
+    // Intrusive, allocation-free bounded wait for active() to reach zero.
+    // Lives in the waiting coroutine frame; release() may run on another worker
+    // and wakes this waiter on caller_ via bounded_wait_node.
+    class idle_waiter final {
     public:
-        explicit subscription(one_shot_sender<void> completion) noexcept :
-            completion_(std::move(completion)) {}
-        subscription(const subscription&) = delete;
-        subscription& operator=(const subscription&) = delete;
-        ~subscription() {
-            if (count_ != nullptr) {
-                std::lock_guard lock(count_->mutex_);
-                if (previous_ != nullptr) {
-                    unlink();
-                }
+        idle_waiter(connection_count& count RUVIA_LIFETIMEBOUND, worker_ref caller, operation_options options) noexcept :
+            count_(&count),
+            caller_(std::move(caller)),
+            wait_(std::move(options)) {}
+        idle_waiter(const idle_waiter&) = delete;
+        idle_waiter& operator=(const idle_waiter&) = delete;
+        idle_waiter(idle_waiter&&) = delete;
+        idle_waiter& operator=(idle_waiter&&) = delete;
+        void operator&() const = delete;
+        ~idle_waiter() {
+            wait_.reset_stop();
+            const std::lock_guard lock(count_->mutex_);
+            if (wait_.completion().unconsumed_after_suspend()) {
+                std::terminate();
+            }
+            if (previous_ != nullptr) {
+                unlink();
             }
         }
 
-        [[nodiscard]] bool try_link(connection_count& count) {
-            std::lock_guard lock(count.mutex_);
-            if (count.active() == 0) {
-                return false;
+        [[nodiscard]] bool await_ready() {
+            wait_.bounds().start(caller_, "connection wait must run on its caller worker");
+            const std::lock_guard lock(count_->mutex_);
+            if (count_->active() == 0) {
+                (void)wait_.completion().complete(wait_result<void>::from_value());
+                return true;
             }
-            count_ = &count;
-            previous_ = &count.waiters_;
-            next_ = count.waiters_;
+            if (const auto ended = wait_.bounds().ended()) {
+                (void)wait_.completion().complete(wait_result<void>::from_status(*ended));
+                return true;
+            }
+            if (!caller_.accepting()) {
+                (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
+                return true;
+            }
+            previous_ = &count_->waiters_;
+            next_ = count_->waiters_;
             if (next_ != nullptr) {
                 next_->previous_ = &next_;
             }
-            count.waiters_ = this;
-            return true;
+            count_->waiters_ = this;
+            return false;
+        }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+            return suspend_bounded_wait<idle_waiter, &idle_waiter::on_end>(
+                wait_,
+                *this,
+                continuation,
+                bounded_wait_arm_mode::regular,
+                [this](std::coroutine_handle<>) -> bool {
+                const std::lock_guard lock(count_->mutex_);
+                if (previous_ != nullptr) {
+                    unlink();
+                    throw;
+                }
+                return false;
+            },
+                [this](bool armed, auto&& suspend_here) noexcept -> bool {
+                const std::lock_guard lock(count_->mutex_);
+                if (!armed && previous_ != nullptr) {
+                    unlink();
+                    (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
+                }
+                const bool still_bounded = previous_ != nullptr;
+                suspend_here();
+                return still_bounded;
+            });
+        }
+
+        [[nodiscard]] wait_result<void> await_resume() noexcept {
+            wait_.reset_stop();
+            return wait_.completion().take_value();
         }
 
     private:
@@ -143,12 +195,33 @@ public:
                 next_->previous_ = previous_;
             }
             previous_ = nullptr;
+            next_ = nullptr;
         }
-        connection_count* count_{};
-        subscription** previous_{};
-        subscription* next_{};
-        one_shot_sender<void> completion_;
+        void on_end(wait_status status) noexcept {
+            bool should_wake = false;
+            {
+                const std::lock_guard lock(count_->mutex_);
+                if (previous_ != nullptr) {
+                    unlink();
+                    should_wake = wait_.completion().complete(wait_result<void>::from_status(status));
+                }
+            }
+            if (should_wake) {
+                wait_.wake(caller_);
+            }
+        }
+        connection_count* count_;
+        worker_ref caller_;
+        idle_waiter** previous_{nullptr};
+        idle_waiter* next_{nullptr};
+        // Last so stop callback teardown completes before any state it touches.
+        bounded_wait_node<wait_result<void>> wait_;
     };
+
+    [[nodiscard]] idle_waiter wait_idle(worker_ref caller, operation_options options) & noexcept RUVIA_LIFETIMEBOUND {
+        return idle_waiter(*this, std::move(caller), std::move(options));
+    }
+    idle_waiter wait_idle(worker_ref, operation_options) && = delete;
 
     // Only the owning worker changes the count. Serialize its last release
     // with idle snapshots and registration, not every admission or departure.
@@ -162,17 +235,24 @@ public:
             }
             return;
         }
-        std::unique_lock lock(mutex_);
-        active_.store(0, std::memory_order_release);
-        while (waiters_ != nullptr) {
-            {
-                auto& waiter = *waiters_;
-                waiter.unlink();
-                auto completion = std::move(waiter.completion_);
-                lock.unlock();
-                (void)completion.send();
+        idle_waiter* wake_head = nullptr;
+        {
+            const std::lock_guard lock(mutex_);
+            active_.store(0, std::memory_order_release);
+            while (waiters_ != nullptr) {
+                auto* const waiter = waiters_;
+                waiter->unlink();
+                if (waiter->wait_.completion().complete(wait_result<void>::from_value())) {
+                    waiter->next_ = wake_head;
+                    wake_head = waiter;
+                }
             }
-            lock.lock();
+        }
+        while (wake_head != nullptr) {
+            auto* const waiter = wake_head;
+            wake_head = std::exchange(waiter->next_, nullptr);
+            const auto caller = waiter->caller_;
+            waiter->wait_.wake(caller);
         }
     }
 
@@ -202,7 +282,7 @@ private:
     std::atomic<std::size_t> active_{};
     connection_count* parent_;
     std::mutex mutex_;
-    subscription* waiters_{};
+    idle_waiter* waiters_{};
 };
 
 // One admitted connection's place in its worker's connection_count, as a

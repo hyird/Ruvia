@@ -273,17 +273,14 @@ public:
     [[nodiscard]] duplex_byte_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
         return duplex_byte_transport(detail::duplex_native_transport_ref{std::addressof(stream_), &ops_}, make_traits());
     }
-    duplex_byte_transport transport() && = delete;
 
     [[nodiscard]] explicit operator duplex_byte_transport() & noexcept RUVIA_LIFETIMEBOUND {
         return transport();
     }
-    explicit operator duplex_byte_transport() && = delete;
 
     [[nodiscard]] stream_type& underlying() & noexcept RUVIA_LIFETIMEBOUND {
         return stream_;
     }
-    stream_type& underlying() && = delete;
 
 private:
     static void start_read_some_thunk(void* raw, std::span<char> buffer, asio::cancellation_slot slot, duplex_io_completion completion) {
@@ -371,17 +368,14 @@ public:
     [[nodiscard]] duplex_byte_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
         return duplex_byte_transport(detail::duplex_task_transport_ref{std::addressof(transport_), &ops_}, make_traits());
     }
-    duplex_byte_transport transport() && = delete;
 
     [[nodiscard]] explicit operator duplex_byte_transport() & noexcept RUVIA_LIFETIMEBOUND {
         return transport();
     }
-    explicit operator duplex_byte_transport() && = delete;
 
     [[nodiscard]] transport_type& underlying() & noexcept RUVIA_LIFETIMEBOUND {
         return transport_;
     }
-    transport_type& underlying() && = delete;
 
 private:
     static task<bool> read_more_thunk(void* raw, http_io_buffer& buffer, duplex_read_check check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation) {

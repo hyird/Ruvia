@@ -86,22 +86,16 @@ public:
     // Runs `callback` once the worker is idle, inline if it already is; false,
     // without running it, once the execution context is detached.
     [[nodiscard]] bool when_idle(move_only_function<void()> callback);
-    [[nodiscard]] bool schedule_timer(worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept>&& completion, timer_kind kind);
-    void keep_io_timers_until_finalize() noexcept {
-        timers_.keep_io_timers_until_finalize();
+    [[nodiscard]] worker_timer_queue& timers() noexcept {
+        return timers_;
     }
-    [[nodiscard]] bool acquire_retained_io();
-    void release_retained_io() noexcept;
-    [[nodiscard]] bool retained_io_available() const noexcept {
-        return timers_.retained_io_available();
+    [[nodiscard]] const worker_timer_queue& timers() const noexcept {
+        return timers_;
     }
-    void stop_admission_timers() noexcept;
     // Foreign callers record cancellation under timer_mutex_ and then post a
     // wakeup under mutex_ (never nested). The worker may claim the outcome
     // first in an already running timer turn.
     void request_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) noexcept;
-    // On the worker, or after detachment has serialized its timer activity.
-    void stop_timers(timer_cancel_delivery delivery = timer_cancel_delivery::notify_cancelled) noexcept;
     void run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr) noexcept> failure_handler, move_only_function<void() noexcept> shutdown_handler);
     void close() noexcept;
     // Normal retirement closes the completion lane atomically with observing
@@ -114,7 +108,6 @@ public:
     [[nodiscard]] bool attached() const noexcept;
     [[nodiscard]] asio::io_context& io_context() const noexcept;
     [[nodiscard]] asio::io_context::executor_type executor() const;
-    [[nodiscard]] bool timers_stopping() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
     // Publish the attached worker's external failure route before native Asio
     // handlers run on its context.
@@ -194,10 +187,6 @@ private:
     [[nodiscard]] bool track_defer_for_wakeup_locked() noexcept;
     void post_completion_wakeup_unlocked(bool track_defer) noexcept;
     void drain_completions();
-    [[nodiscard]] bool has_occupied_timer(std::size_t slot, std::uint64_t generation) const noexcept;
-    [[nodiscard]] bool has_occupied_timer_foreign(std::size_t slot, std::uint64_t generation) const noexcept;
-    void complete_timer_cancellation(std::size_t slot, std::uint64_t generation) noexcept;
-    void on_timer_fired(std::uint64_t generation, const std::error_code& error);
 
     // Cache-line domain 1: immutable identity/pointers and mostly-read atomics.
     // Isolated from mutex_-contended fields so lock-free queries stay shared in L1.
@@ -287,10 +276,6 @@ inline void worker_dispatcher::try_post_detached_safe(fn_type&& fn, std::string_
 
 inline asio::io_context& worker_dispatcher::io_context() const noexcept {
     return io_context_;
-}
-
-inline bool worker_dispatcher::timers_stopping() const noexcept {
-    return timers_.stopping();
 }
 
 inline ruvia::blocking_pool* worker_dispatcher::blocking_pool() const noexcept {

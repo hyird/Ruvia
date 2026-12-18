@@ -1,48 +1,73 @@
-// Outbound HTTP client usage from a Ruvia controller.
-// First run ruvia_example_http_features (localhost:8093), then this gateway
-// (localhost:8099). POST /api/forward or GET /api/forward-stream.
-// RUVIA_UPSTREAM_HOST/PORT override the fixed upstream; RUVIA_UPSTREAM_TLS=true
-// enables HTTPS and RUVIA_TLS_CA selects a custom CA file. Verification stays on.
-// One configured pool per worker is reused across requests. The handle borrows
-// that pool and must not escape its worker; retained bytes have their own owner.
+// Outbound HTTP client: controller gateway (default) and standalone HTTP/1 or
+// HTTP/2 client exercising streaming uploads, 100-continue, trailers, interim
+// heads, push, advertisements, manual redirects, and retained result budgets.
+// Run ruvia_example_http_server (localhost:8080 or TLS 8444) first, then:
+//   ruvia_example_http_client          -> gateway on 127.0.0.1:8099 (/api/forward, /api/forward-stream)
+//   ruvia_example_http_client 1 | 2    -> standalone HTTP/1.1 or HTTP/2 exercise
 
 #include "ruvia/http_client.h"
 
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <tl/expected.hpp>
 
 #include "backend_config.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/controller.h"
+#include "ruvia/http1_client_response.h"
+#include "ruvia/http_client_redirect.h"
+#include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
-namespace {
+#include "ruvia/worker_pool.h"
 
-struct upstream_failure final {
-    ruvia::http_status_code status_;
-    std::string_view message_;
-};
+namespace ruvia::examples::http_client_example {
+using namespace ruvia;
 
-// Transport errors can name the upstream host, port, TLS details or OS text,
-// so they stay in the server log and clients get a fixed message. Production
-// code should enqueue the record to a bounded logger instead of blocking here.
-upstream_failure report_upstream_failure(const ruvia::http_client_failure& failure) {
+std::pair<http_status_code, std::string_view> report_upstream_failure(const http_client_failure& failure) {
     std::cerr << "upstream request failed: " << failure.message() << '\n';
     if (failure.code() == std::make_error_code(std::errc::timed_out)) {
-        return {.status_ = ruvia::http_status::gateway_timeout, .message_ = "upstream timeout"};
+        return {http_status::gateway_timeout, "upstream timeout"};
     }
-    return {.status_ = ruvia::http_status::bad_gateway, .message_ = "upstream unavailable"};
+    return {http_status::bad_gateway, "upstream unavailable"};
 }
 
-}  // namespace
+[[noreturn]] void throw_client_error(const http_client_failure& err) {
+    throw http_client_error(err.code(), err.message(), err.status(), err.connection_info(), err.request_written(), err.redirect_hops());
+}
+
+template <typename t_type>
+[[nodiscard]] t_type unwrap_client(tl::expected<t_type, http_client_failure> result) {
+    if (!result) {
+        throw_client_error(result.error());
+    }
+    return std::move(*result);
+}
+
+void check_client(tl::expected<void, http_client_failure> result) {
+    if (!result) {
+        throw_client_error(result.error());
+    }
+}
+
+task<void> write_stream_error(context& c, const http_client_failure& err) {
+    const auto [status, msg] = report_upstream_failure(err);
+    if (co_await c.stream_text({.status_ = status}).commit() == stream_commit_result::body) {
+        co_await c.stream().write(msg);
+    }
+}
 
 class gateway_controller final {
 public:
@@ -54,110 +79,184 @@ public:
     RUVIA_ROUTES_END
 
 private:
-    ruvia::task<ruvia::http_response> forward(ruvia::context& c) {
-        const auto incoming_body = co_await c.read_body_bytes_view();
-        auto client = c.http_client();
-
-        std::array<ruvia::http_header_view, 2> headers{};
-        std::size_t header_count = 0;
-        headers[header_count++] = {
-            "content-type",
-            c.request().header("content-type").value_or("application/octet-stream"),
-        };
-        if (const auto authorization = c.request().header("authorization")) {
-            headers[header_count++] = {"authorization", *authorization};
+    task<http_response> forward(context& c) {
+        const auto incoming = co_await c.read_body_bytes_view();
+        std::array<http_header_view, 2> headers{{{"content-type", c.request().header("content-type").value_or("application/octet-stream")}}};
+        std::size_t n = 1;
+        if (const auto auth = c.request().header("authorization")) {
+            headers[n++] = {"authorization", *auth};
         }
-        auto operation = client
-                             .with_options({.timeout_ = std::chrono::seconds(5)})
-                             .post("/features/upload")
-                             .append_headers(std::span(headers).first(header_count))
-                             .body(incoming_body)
-                             .send();
-        auto response = co_await std::move(operation);
-        if (!response) {
-            const auto failure = report_upstream_failure(response.error());
-            co_return c.error_response({.status_ = failure.status_, .code_ = "upstream_error", .message_ = failure.message_});
+        auto resp = co_await c.http_client().with_options({.timeout_ = std::chrono::seconds(5)}).post("/api/upload/raw").append_headers(std::span(headers).first(n)).body(incoming).send();
+        if (!resp) {
+            const auto [status, msg] = report_upstream_failure(resp.error());
+            co_return c.error_response({.status_ = status, .code_ = "upstream_error", .message_ = msg});
         }
-        // Do not pick one of several upstream Content-Type lines (RFC 9110 section 5.3).
-        const auto content_type = response->unique_header("content-type");
-        if (content_type.status_ == ruvia::unique_lookup_status::repeated) {
-            co_return c.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "upstream_error", .message_ = "upstream sent repeated Content-Type"});
+        const auto ct = resp->unique_header("content-type");
+        if (ct.status_ == unique_lookup_status::repeated) {
+            co_return c.error_response({.status_ = http_status::bad_gateway, .code_ = "upstream_error", .message_ = "repeated Content-Type"});
         }
-        // Forward one validated upstream Content-Type with the upstream status.
-        std::array<ruvia::http_header_view, 1> forwarded{};
-        std::size_t forwarded_count = 0;
-        if (content_type.status_ == ruvia::unique_lookup_status::found) {
-            forwarded[forwarded_count++] = {"content-type", content_type.value_};
+        std::array<http_header_view, 1> out_headers{};
+        std::size_t out_n = 0;
+        if (ct.status_ == unique_lookup_status::found) {
+            out_headers[out_n++] = {"content-type", ct.value_};
         }
-        // bytes() also reserves against this client pool's retained-result budget.
-        auto body = co_await response->bytes();
+        auto body = co_await resp->bytes();
         if (!body) {
-            const auto failure = report_upstream_failure(body.error());
-            co_return c.error_response({.status_ = failure.status_, .code_ = "upstream_error", .message_ = failure.message_});
+            const auto [status, msg] = report_upstream_failure(body.error());
+            co_return c.error_response({.status_ = status, .code_ = "upstream_error", .message_ = msg});
         }
-        co_return c.response_body(body->bytes(), {.status_ = response->status(), .headers_ = std::span(forwarded).first(forwarded_count)});
+        co_return c.response_body(body->bytes(), {.status_ = resp->status(), .headers_ = std::span(out_headers).first(out_n)});
     }
 
-    ruvia::task<void> forward_stream(ruvia::context& c) {
-        auto client = c.http_client();
-        std::array<ruvia::http_header_view, 1> headers{};
-        std::size_t header_count = 0;
-        if (const auto authorization = c.request().header("authorization")) {
-            headers[header_count++] = {"authorization", *authorization};
-        }
-        // Only a failure before the stream starts can still become an error
-        // response. Once pipe_to has sent the head, an upstream failure must
-        // propagate so the server aborts the stream instead of ending a 200
-        // whose body is silently truncated.
-        auto response = co_await client.get("/features/download").append_headers(std::span(headers).first(header_count)).send();
-        if (!response) {
-            const auto failure = report_upstream_failure(response.error());
-            if (co_await c.stream_text({.status_ = failure.status_}).commit() == ruvia::stream_commit_result::body) {
-                co_await c.stream().write(failure.message_);
-            }
+    task<void> forward_stream(context& c) {
+        auto resp = co_await c.http_client().get("/api/stream/chunks").send();
+        if (!resp) {
+            co_await write_stream_error(c, resp.error());
             co_return;
         }
-        const auto piped = co_await response->pipe_to(c);
-        if (!piped) {
-            const auto& error = piped.error();
-            const auto failure = report_upstream_failure(error);
+        if (const auto piped = co_await resp->pipe_to(c); !piped) {
             if (!c.committed()) {
-                if (co_await c.stream_text({.status_ = failure.status_}).commit() == ruvia::stream_commit_result::body) {
-                    co_await c.stream().write(failure.message_);
-                }
+                co_await write_stream_error(c, piped.error());
                 co_return;
             }
-            throw ruvia::http_client_error(error.code(), error.message(), error.status(), error.connection_info(), error.request_written(), error.redirect_hops());
+            throw_client_error(piped.error());
         }
     }
 };
 
-int main() {
+task<void> follow_redirect(const http_executor& origin) {
+    std::string target("/api/redirect");
+    for (unsigned hop = 0; hop != 4; ++hop) {
+        auto resp = unwrap_client(co_await origin.get(target).redirects(0).send());
+        if (!is_http_redirect_status(resp.status())) {
+            const auto bytes = unwrap_client(co_await resp.bytes());
+            std::cout << "redirected bytes=" << bytes.size() << " fields=" << std::move(resp).take_headers().size() << '\n';
+            co_return;
+        }
+        const auto loc = resp.unique_header("location");
+        if (loc.status_ != unique_lookup_status::found) {
+            throw std::runtime_error("redirect needs exactly one Location");
+        }
+        auto dest = resolve_http_client_redirect_target(origin.origin(), {.current_target_ = target, .location_ = loc.value_});
+        if (!dest || dest->cross_origin()) {
+            throw std::runtime_error("same-origin redirect required");
+        }
+        target = std::move(*dest).take_target();
+        while (unwrap_client(co_await resp.body().read())) {
+        }
+    }
+    throw std::runtime_error("redirect hop limit exceeded");
+}
+
+task<http_client_response_bytes> exercise_standalone(event_loop_ref loop, http_client_config config) {
+    http_client client(loop, config, {.result_budget_ = {.max_retained_bytes_ = 1024 * 1024, .max_in_flight_bytes_ = 4 * 1024 * 1024}});
+    std::optional<http_client_response_bytes> retained;
+    std::exception_ptr failure;
+    try {
+        auto origin = client.executor();
+        auto bounded = origin.with_options({.timeout_ = std::chrono::seconds(5)});
+        {
+            const std::array<http_header_view, 1> headers{{{"content-type", "application/octet-stream"}}};
+            auto ex = unwrap_client(co_await bounded.post("/api/upload/raw").append_headers(headers).upload({.expectation_ = http_client_request_expectation::continue_, .max_chunk_bytes_ = 1024}));
+            check_client(co_await ex.body().write("hello "));
+            check_client(co_await ex.body().write("world!"));
+            const std::array<http_header_view, 1> trailers{{{"X-Upload-Complete", "yes"}}};
+            check_client(co_await ex.body().finish(trailers));
+            auto resp = unwrap_client(co_await ex.response());
+            while (const auto text = unwrap_client(co_await resp.body().read_text())) {
+                std::cout << *text;
+            }
+        }
+        {
+            auto resp = unwrap_client(co_await bounded.get("/api/features/info").send());
+            std::cout << "interim heads=" << resp.informational_responses().size() << '\n';
+            if (resp.protocol_version() == http_protocol_version::http2) {
+                check_client(resp.reprioritize({.urgency_ = 1, .incremental_ = true}));
+            }
+            while (unwrap_client(co_await resp.body().read())) {
+            }
+#if defined(RUVIA_ENABLE_HTTP2)
+            while (auto push = origin.next_push()) {
+                auto pushed = unwrap_client(co_await push->response());
+                const auto content = unwrap_client(co_await pushed.bytes(4096));
+                std::cout << "push=" << push->request().target_ << " bytes=" << content.bytes().size() << '\n';
+            }
+#endif
+            while (auto adv = origin.next_advertisement()) {
+                std::cout << "adv origins=" << (adv->origins() != nullptr) << " alt-svc=" << (adv->alternative_service() != nullptr) << '\n';
+            }
+        }
+        co_await follow_redirect(origin);
+        {
+            auto resp = unwrap_client(co_await bounded.get("/api/stream/chunks").send());
+            retained.emplace(unwrap_client(co_await resp.bytes(4096)));
+            if (resp.trailer("X-Example-Complete") != "yes") {
+                throw std::runtime_error("missing response trailer");
+            }
+        }
+        std::cout << "completed=" << origin.stats().completed_requests_ << '\n';
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await client.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    co_return std::move(*retained);
+}
+
+std::string upstream_base_url(const example::environment& env, bool tls) {
+    const std::string_view host = env.get("RUVIA_UPSTREAM_HOST").value_or("localhost");
+    std::string url(tls ? "https://" : "http://");
+    const bool ipv6 = host.find(':') != std::string_view::npos;
+    if (ipv6) {
+        url.push_back('[');
+    }
+    url.append(host);
+    if (ipv6) {
+        url.push_back(']');
+    }
+    url.push_back(':');
+    append_decimal(url, env.get<std::uint16_t>("RUVIA_UPSTREAM_PORT").value_or(tls ? 8444 : 8080));
+    return url;
+}
+
+}  // namespace ruvia::examples::http_client_example
+
+int main(int argc, char** argv) {
+    using namespace ruvia::examples::http_client_example;
     try {
         auto& app = ruvia::app();
         app.load_dotenv();
         const example::environment env(&app.env());
         const bool tls = env.get<bool>("RUVIA_UPSTREAM_TLS").value_or(false);
-        const std::string_view host = env.get("RUVIA_UPSTREAM_HOST").value_or("localhost");
-        std::string base_url(tls ? "https://" : "http://");
-        const bool ipv6 = host.find(':') != std::string_view::npos;
-        if (ipv6) {
-            base_url.push_back('[');
+        const std::string base_url = upstream_base_url(env, tls);
+        if (argc == 1) {
+            app.append_listener({.address_ = "127.0.0.1", .http_ = 8099})
+                .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+                .register_http_client({.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}})
+                .run();
+            return 0;
         }
-        base_url.append(host);
-        if (ipv6) {
-            base_url.push_back(']');
+        const std::string_view proto(argv[1]);
+        if (argc != 2 || (proto != "1" && proto != "2")) {
+            throw std::invalid_argument("usage: ruvia_example_http_client [1|2]");
         }
-        base_url.push_back(':');
-        ruvia::append_decimal(base_url, env.get<std::uint16_t>("RUVIA_UPSTREAM_PORT").value_or(tls ? 8444 : 8093));
-        app.append_listener({.address_ = "0.0.0.0", .http_ = 8099})
-            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .register_http_client({
-                .base_url_ = base_url,
-                .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2},
-                .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},
-            })
-            .run();
+        ruvia::http_client_config config{
+            .base_url_ = base_url,
+            .versions_ = proto == "2" ? ruvia::http_client_versions{.http1_ = false} : ruvia::http_client_versions{.http2_ = false},
+            .advertisements_ = {.receive_origins_ = tls, .receive_alternative_services_ = tls},
+            .push_ = {.enabled_ = true},
+            .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")},
+            .received_cookies_ = ruvia::http_client_received_cookie_policy::retain_and_send,
+        };
+        ruvia::worker_pool loops({.loop_count_ = 1});
+        loops.start();
+        auto body = std::move(loops.loop(0).submit(exercise_standalone(loops.loop(0), std::move(config))).take_value()).take_value();
+        loops.request_stop();
+        loops.join();
+        const auto text = body.text();
+        std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

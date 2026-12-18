@@ -47,6 +47,20 @@
 namespace ruvia::detail {
 namespace {
 
+#ifdef _WIN32
+[[nodiscard]] std::wstring utf8_to_wide_checked(std::string_view text, const char* invalid_message, const char* failed_message) {
+    const int wide_size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (wide_size <= 0) {
+        throw std::invalid_argument(invalid_message);
+    }
+    std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), wide.data(), wide_size) != wide_size) {
+        throw std::invalid_argument(failed_message);
+    }
+    return wide;
+}
+#endif
+
 // Reads OpenSSL trust-path environment overrides (SSL_CERT_FILE / SSL_CERT_DIR)
 // during startup or blocking_pool trust-store preparation while process
 // environment variables are stable. On POSIX, std::getenv assumes no concurrent
@@ -56,14 +70,11 @@ std::optional<std::string> tls_environment_variable(const char* name) {
     if (name == nullptr || *name == '\0') {
         return std::nullopt;
     }
-    const int wide_name_size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
-    if (wide_name_size <= 0) {
-        throw std::invalid_argument("TLS environment variable name is not valid UTF-8");
+    const std::string_view name_view(name);
+    if (!std::in_range<int>(name_view.size())) {
+        throw std::length_error("TLS environment variable name is too large");
     }
-    std::wstring wide_name(static_cast<std::size_t>(wide_name_size - 1), L'\0');
-    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide_name.data(), wide_name_size) != wide_name_size) {
-        throw std::invalid_argument("TLS environment variable name conversion failed");
-    }
+    const auto wide_name = utf8_to_wide_checked(name_view, "TLS environment variable name is not valid UTF-8", "TLS environment variable name conversion failed");
     wchar_t* buffer = nullptr;
     std::size_t size = 0;
     const auto error = ::_wdupenv_s(&buffer, &size, wide_name.c_str());
@@ -104,15 +115,7 @@ std::optional<std::string> tls_environment_variable(const char* name) {
         throw std::invalid_argument("TLS trust directory path must not contain NUL bytes");
     }
 #ifdef _WIN32
-    const int wide_size = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, directory.data(), static_cast<int>(directory.size()), nullptr, 0);
-    if (wide_size <= 0) {
-        throw std::invalid_argument("TLS trust directory path is not valid UTF-8");
-    }
-    std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
-    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, directory.data(), static_cast<int>(directory.size()), wide.data(), wide_size) != wide_size) {
-        throw std::invalid_argument("TLS trust directory path conversion failed");
-    }
-    return std::filesystem::path(std::move(wide));
+    return std::filesystem::path(utf8_to_wide_checked(directory, "TLS trust directory path is not valid UTF-8", "TLS trust directory path conversion failed"));
 #else
     return std::filesystem::path(directory);
 #endif
@@ -236,15 +239,19 @@ long deny_output(BIO* bio, int operation, const char*, std::size_t, int, long, i
     return result;
 }
 
+void block_ssl_write_bio(SSL* ssl) noexcept {
+    if (auto* bio = SSL_get_wbio(ssl)) {
+        BIO_set_callback_ex(bio, deny_output);
+    }
+}
+
 void deny_native_handshake(SSL* ssl, tls_context_policy* policy) noexcept {
     ERR_raise_data(ERR_LIB_SSL, ERR_R_OPERATION_FAIL, "failed to apply client TLS policy");
     if (policy != nullptr) {
         policy->failed_.store(true, std::memory_order_release);
     }
     SSL_set_verify(ssl, SSL_VERIFY_PEER, nullptr);
-    if (auto* bio = SSL_get_wbio(ssl)) {
-        BIO_set_callback_ex(bio, deny_output);
-    }
+    block_ssl_write_bio(ssl);
 }
 
 void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
@@ -279,9 +286,7 @@ void guard_native_handshake(const SSL* ssl, int where, int result) noexcept {
 
 void block_messages(int writing, int, int, const void*, std::size_t, SSL* ssl, void*) noexcept {
     if (writing) {
-        if (auto* bio = SSL_get_wbio(ssl)) {
-            BIO_set_callback_ex(bio, deny_output);
-        }
+        block_ssl_write_bio(ssl);
     }
 }
 
@@ -300,9 +305,7 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
         if (!state) {
             const auto* policy = static_cast<const tls_context_policy*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), tls_context_policy_index()));
             if (!policy) {
-                if (auto* bio = SSL_get_wbio(ssl)) {
-                    BIO_set_callback_ex(bio, deny_output);
-                }
+                block_ssl_write_bio(ssl);
                 return;
             }
             auto owner = std::make_unique<tls_record_state>(tls_record_state{policy->record_limit_});
@@ -316,14 +319,10 @@ void count_tls_records(int writing, int, int content_type, const void*, std::siz
             return;
         }
         state->blocked_ = true;
-        if (auto* bio = SSL_get_wbio(ssl)) {
-            BIO_set_callback_ex(bio, deny_output);
-        }
+        block_ssl_write_bio(ssl);
     } catch (...) {
         ERR_raise(ERR_LIB_SSL, ERR_R_MALLOC_FAILURE);
-        if (auto* bio = SSL_get_wbio(ssl)) {
-            BIO_set_callback_ex(bio, deny_output);
-        }
+        block_ssl_write_bio(ssl);
     }
 }
 
@@ -674,8 +673,9 @@ private:
     return scratch;
 }
 
-void add_trust_store_cert(X509_STORE& target, X509* certificate, const char* operation) {
-    if (X509_STORE_add_cert(&target, certificate) == 1) {
+template <typename add_fn, typename object_type>
+void add_trust_store_object(add_fn add, X509_STORE& target, object_type* object, const char* operation) {
+    if (add(&target, object) == 1) {
         return;
     }
     const auto err = ::ERR_peek_last_error();
@@ -685,16 +685,28 @@ void add_trust_store_cert(X509_STORE& target, X509* certificate, const char* ope
     ::ERR_clear_error();
 }
 
-void add_trust_store_crl(X509_STORE& target, X509_CRL* revocations, const char* operation) {
-    if (X509_STORE_add_crl(&target, revocations) == 1) {
-        return;
+[[nodiscard]] openssl_x509_store_ptr make_x509_store() {
+    ::ERR_clear_error();
+    openssl_x509_store_ptr store(X509_STORE_new());
+    if (store == nullptr) {
+        throw_tls_credential_error("X509_STORE_new");
     }
-    const auto err = ::ERR_peek_last_error();
-    if (ERR_GET_LIB(err) != ERR_LIB_X509 || ERR_GET_REASON(err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+    return store;
+}
+
+void require_tls_credential_ok(int result, const char* operation) {
+    if (result != 1) {
         throw_tls_credential_error(operation);
     }
-    ::ERR_clear_error();
 }
+
+void require_openssl_ref_ok(bool ok) {
+    if (!ok) {
+        ERR_clear_error();
+        throw std::bad_alloc();
+    }
+}
+
 }  // namespace
 
 void throw_tls_credential_error(const char* operation) {
@@ -712,13 +724,9 @@ tls_certificate tls_certificate::load(const char* certificate_chain_file, const 
     {
         const tls_password_scope password_scope(*scratch, private_key_password);
         ::ERR_clear_error();
-        if (::SSL_CTX_use_certificate_chain_file(scratch.get(), certificate_chain_file) != 1) {
-            throw_tls_credential_error("use_certificate_chain_file");
-        }
+        require_tls_credential_ok(::SSL_CTX_use_certificate_chain_file(scratch.get(), certificate_chain_file), "use_certificate_chain_file");
         ::ERR_clear_error();
-        if (::SSL_CTX_use_PrivateKey_file(scratch.get(), private_key_file, SSL_FILETYPE_PEM) != 1) {
-            throw_tls_credential_error("use_private_key_file");
-        }
+        require_tls_credential_ok(::SSL_CTX_use_PrivateKey_file(scratch.get(), private_key_file, SSL_FILETYPE_PEM), "use_private_key_file");
     }
     return adopt_loaded(*scratch);
 }
@@ -737,13 +745,9 @@ tls_certificate tls_certificate::load_pem(std::string_view certificate_chain, st
 tls_certificate tls_certificate::adopt_loaded(SSL_CTX& scratch) {
     using namespace detail;
     ::ERR_clear_error();
-    if (::SSL_CTX_check_private_key(&scratch) != 1) {
-        throw_tls_credential_error("check_private_key");
-    }
+    require_tls_credential_ok(::SSL_CTX_check_private_key(&scratch), "check_private_key");
     STACK_OF(X509)* chain = nullptr;
-    if (SSL_CTX_get0_chain_certs(&scratch, &chain) != 1) {
-        throw_tls_credential_error("get0_chain_certs");
-    }
+    require_tls_credential_ok(SSL_CTX_get0_chain_certs(&scratch, &chain), "get0_chain_certs");
     return tls_certificate(SSL_CTX_get0_certificate(&scratch), chain, SSL_CTX_get0_privatekey(&scratch));
 }
 
@@ -765,20 +769,11 @@ tls_certificate::tls_certificate(X509* certificate, STACK_OF(X509) * chain, EVP_
     }
     if (chain != nullptr) {
         chain_.reset(X509_chain_up_ref(chain));
-        if (chain_ == nullptr) {
-            ERR_clear_error();
-            throw std::bad_alloc();
-        }
+        detail::require_openssl_ref_ok(chain_ != nullptr);
     }
-    if (X509_up_ref(certificate) != 1) {
-        ERR_clear_error();
-        throw std::bad_alloc();
-    }
+    detail::require_openssl_ref_ok(X509_up_ref(certificate) == 1);
     certificate_.reset(certificate);
-    if (EVP_PKEY_up_ref(private_key) != 1) {
-        ERR_clear_error();
-        throw std::bad_alloc();
-    }
+    detail::require_openssl_ref_ok(EVP_PKEY_up_ref(private_key) == 1);
     private_key_.reset(private_key);
 }
 
@@ -794,21 +789,15 @@ tls_certificate::~tls_certificate() = default;
 void tls_certificate::install(SSL_CTX& context) const {
     using namespace detail;
     ::ERR_clear_error();
-    if (::SSL_CTX_use_certificate(&context, certificate_.get()) != 1) {
-        throw_tls_credential_error("use_certificate");
+    require_tls_credential_ok(::SSL_CTX_use_certificate(&context, certificate_.get()), "use_certificate");
+    ::ERR_clear_error();
+    require_tls_credential_ok(::SSL_CTX_use_PrivateKey(&context, private_key_.get()), "use_private_key");
+    ::ERR_clear_error();
+    if (chain_ != nullptr) {
+        require_tls_credential_ok(SSL_CTX_set1_chain(&context, chain_.get()), "set1_chain");
     }
     ::ERR_clear_error();
-    if (::SSL_CTX_use_PrivateKey(&context, private_key_.get()) != 1) {
-        throw_tls_credential_error("use_private_key");
-    }
-    ::ERR_clear_error();
-    if (chain_ != nullptr && SSL_CTX_set1_chain(&context, chain_.get()) != 1) {
-        throw_tls_credential_error("set1_chain");
-    }
-    ::ERR_clear_error();
-    if (::SSL_CTX_check_private_key(&context) != 1) {
-        throw_tls_credential_error("check_private_key");
-    }
+    require_tls_credential_ok(::SSL_CTX_check_private_key(&context), "check_private_key");
 }
 
 bool tls_certificate::present(SSL& connection) const noexcept {
@@ -822,14 +811,8 @@ bool tls_certificate::present(SSL& connection) const noexcept {
 
 tls_trust_store tls_trust_store::load_file(const char* file) {
     using namespace detail;
-    ::ERR_clear_error();
-    openssl_x509_store_ptr store(X509_STORE_new());
-    if (store == nullptr) {
-        throw_tls_credential_error("X509_STORE_new");
-    }
-    if (X509_STORE_load_file(store.get(), file) != 1) {
-        throw_tls_credential_error("load_verify_file");
-    }
+    auto store = make_x509_store();
+    require_tls_credential_ok(X509_STORE_load_file(store.get(), file), "load_verify_file");
     return tls_trust_store(store.release());
 }
 
@@ -841,11 +824,7 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
         }
     };
     const auto input = open_pem_text(pem);
-    ::ERR_clear_error();
-    openssl_x509_store_ptr store(X509_STORE_new());
-    if (store == nullptr) {
-        throw_tls_credential_error("X509_STORE_new");
-    }
+    auto store = make_x509_store();
     char empty_password[] = "";
     const std::unique_ptr<STACK_OF(X509_INFO), x509_info_stack_deleter> infos(
         PEM_X509_INFO_read_bio(input.get(), nullptr, nullptr, empty_password));
@@ -856,11 +835,11 @@ tls_trust_store tls_trust_store::load_pem(std::string_view pem) {
     for (int i = 0; i < sk_X509_INFO_num(infos.get()); ++i) {
         const auto* info = sk_X509_INFO_value(infos.get(), i);
         if (info->x509 != nullptr) {
-            add_trust_store_cert(*store, info->x509, "load_verify_pem");
+            add_trust_store_object(&X509_STORE_add_cert, *store, info->x509, "load_verify_pem");
             ++added;
         }
         if (info->crl != nullptr) {
-            add_trust_store_crl(*store, info->crl, "load_verify_pem");
+            add_trust_store_object(&X509_STORE_add_crl, *store, info->crl, "load_verify_pem");
             ++added;
         }
     }
@@ -972,9 +951,9 @@ void load_hashed_trust_entry(X509_STORE& store, const std::filesystem::path& ent
             continue;
         }
         if (parsed.crl_) {
-            detail::add_trust_store_crl(store, revocations, "copy system TLS trust CRL");
+            detail::add_trust_store_object(&X509_STORE_add_crl, store, revocations, "copy system TLS trust CRL");
         } else {
-            detail::add_trust_store_cert(store, certificate, "copy system TLS trust certificate");
+            detail::add_trust_store_object(&X509_STORE_add_cert, store, certificate, "copy system TLS trust certificate");
         }
     }
 }
@@ -1001,13 +980,8 @@ void materialize_trust_directory(X509_STORE& store, std::string_view directory, 
 }
 
 [[nodiscard]] detail::openssl_x509_store_ptr clone_trust_store_snapshot(X509_STORE& source) {
-    detail::openssl_x509_store_ptr snapshot(X509_STORE_new());
-    if (snapshot == nullptr) {
-        detail::throw_tls_credential_error("X509_STORE_new");
-    }
-    if (X509_VERIFY_PARAM_set1(X509_STORE_get0_param(snapshot.get()), X509_STORE_get0_param(&source)) != 1) {
-        detail::throw_tls_credential_error("copy system TLS trust parameters");
-    }
+    auto snapshot = detail::make_x509_store();
+    detail::require_tls_credential_ok(X509_VERIFY_PARAM_set1(X509_STORE_get0_param(snapshot.get()), X509_STORE_get0_param(&source)), "copy system TLS trust parameters");
     const auto* objects = X509_STORE_get0_objects(&source);
     for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
         const auto* object = sk_X509_OBJECT_value(objects, index);
@@ -1023,18 +997,12 @@ void materialize_trust_directory(X509_STORE& store, std::string_view directory, 
 
 tls_trust_store tls_trust_store::load_default() {
     using namespace detail;
-    ::ERR_clear_error();
-    openssl_x509_store_ptr store(X509_STORE_new());
-    if (store == nullptr) {
-        throw_tls_credential_error("X509_STORE_new");
-    }
-    if (X509_STORE_set_default_paths(store.get()) != 1) {
-        throw_tls_credential_error("set_default_verify_paths");
-    }
+    auto store = make_x509_store();
+    require_tls_credential_ok(X509_STORE_set_default_paths(store.get()), "set_default_verify_paths");
     const bool use_environment = OPENSSL_issetugid() == 0;
     const auto configured_file = use_environment ? tls_environment_variable(X509_get_default_cert_file_env()) : std::nullopt;
-    if (configured_file && X509_STORE_load_file(store.get(), configured_file->c_str()) != 1) {
-        throw_tls_credential_error("load configured system TLS trust file");
+    if (configured_file) {
+        require_tls_credential_ok(X509_STORE_load_file(store.get(), configured_file->c_str()), "load configured system TLS trust file");
     }
     // OpenSSL's default hash-directory lookup otherwise reads certificates
     // during peer verification. Materialize those entries now, then retain
@@ -1067,10 +1035,7 @@ tls_trust_store::tls_trust_store(x509_store_st* store) noexcept :
 
 tls_trust_store::tls_trust_store(const tls_trust_store& other) {
     if (other.store_ != nullptr) {
-        if (X509_STORE_up_ref(other.store_.get()) != 1) {
-            ERR_clear_error();
-            throw std::bad_alloc();
-        }
+        detail::require_openssl_ref_ok(X509_STORE_up_ref(other.store_.get()) == 1);
         store_.reset(other.store_.get());
     }
 }

@@ -78,76 +78,13 @@ document_root_config_storage::document_root_config_storage(static_root_publisher
 }
 
 static_root_publisher::static_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
-    root_(anchor_refresh_root(root)),
-    interval_(interval),
-    precompression_(precompression),
-    resident_(resident),
-    current_(build_initial_snapshot(root_, config, precompression_, resident_)),
-    mailboxes_(worker_count) {}
+    state_(std::make_shared<standalone_document_root_publisher_state>(root, config, interval, precompression, resident, worker_count)) {}
 
 static_root_publisher::~static_root_publisher() = default;
 
-static_root_publisher::mailbox::~mailbox() {
-    // The graph has joined every worker before destroying the mailbox host.
-    const generation_owner superseded(pending_.exchange(nullptr, std::memory_order_acq_rel));
-}
-
-static_root_publisher::mailbox& static_root_publisher::register_worker() noexcept {
-    if (registered_workers_ == mailboxes_.size()) {
-        std::terminate();
-    }
-    return mailboxes_[registered_workers_++];
-}
-
-void static_root_publisher::record_failure(std::exception_ptr failure) noexcept {
-    failures_.fetch_add(1, std::memory_order_relaxed);
-    ruvia::report_unhandled_failure("document root refresh", std::move(failure));
-}
-
-void static_root_publisher::publish(document_root_snapshot snapshot) {
-    std::vector<generation_owner> publication;
-    publication.reserve(mailboxes_.size());
-    for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
-        publication.push_back(std::make_unique<document_root_generation>(snapshot));
-    }
-    // Every allocation has succeeded before any worker can see this snapshot.
-    commit_publication(std::move(snapshot), publication);
-}
-
-void static_root_publisher::commit_publication(document_root_snapshot snapshot, std::vector<generation_owner>& publication) noexcept {
-    current_.swap(snapshot);
-    for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
-        const generation_owner superseded(mailboxes_[i].pending_.exchange(publication[i].release(), std::memory_order_acq_rel));
-    }
-    // Unread nodes are reclaimed by the next publish; adopted snapshots live
-    // only as long as a worker's current generation or request leases need them.
-}
-
-task<void> static_root_publisher::refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop) {
-    try {
-        // The blocking job owns its inputs so it can finish safely even if
-        // cancellation retires the worker before preparation returns.
-        auto rebuilt = co_await ruvia::run_blocking(worker, [previous = current_, root = root_, precompression = precompression_, resident = resident_, stop] {
-            return rebuild_snapshot(root, *previous, precompression, resident, stop);
-        }, {.stop_token_ = stop});
-        if (rebuilt.failed()) {
-            record_failure(rebuilt.error());
-            co_return;
-        }
-        if (!rebuilt.completed() || stop.stop_requested() || !http_server_worker_running(state)) {
-            co_return;
-        }
-        if (auto candidate = std::move(rebuilt).take_value()) {
-            publish(std::move(candidate));
-        }
-    } catch (...) {
-        record_failure(std::current_exception());
-    }
-}
-
 static_root_runtime::static_root_runtime(http_server_options& options, const worker_ref& worker_value, const http_server_worker_state& state_value) :
     options_(options),
-    publisher_(options.document_root_.publisher()),
+    publisher_(options.document_root_.publisher() == nullptr ? nullptr : options.document_root_.publisher()->state_.get()),
     mailbox_(publisher_ == nullptr ? nullptr : &publisher_->register_worker()),
     worker_(worker_value),
     state_(state_value),
@@ -156,9 +93,7 @@ static_root_runtime::static_root_runtime(http_server_options& options, const wor
     retired_(),
     refreshes_(publisher_ != nullptr && mailbox_ == publisher_->mailboxes_.data()) {
     if (publisher_ != nullptr) {
-        // Worker construction is serialized before startup; no publisher can
-        // replace this shared_ptr while its initial reference is copied.
-        current_ = std::make_unique<document_root_generation>(publisher_->current_);
+        current_ = std::make_unique<document_root_generation>(publisher_->snapshot());
         options_.document_root_.publish(*current_);
     }
 }
@@ -189,23 +124,16 @@ task<void> static_root_runtime::refresh(stop_token stop) {
     if (!interval.has_value()) {
         co_return;
     }
+    const auto owner = options_.document_root_.publisher()->state_;
     for (;;) {
-        if (!http_server_worker_running(state_)) {
+        if (!http_server_worker_running(state_) || co_await sleep_for(worker_, *interval, stop) != sleep_status::elapsed || !http_server_worker_running(state_)) {
             co_return;
         }
-        if (co_await sleep_for(worker_, *interval, stop) != sleep_status::elapsed) {
-            co_return;
-        }
-        if (!http_server_worker_running(state_)) {
-            co_return;
-        }
-
         std::erase_if(retired_, [](const generation_owner& generation) {
             return !generation->leased();
         });
-
         if (refreshes_) {
-            co_await publisher_->refresh(worker_, state_, stop);
+            (void)co_await standalone_document_root_publisher_state::refresh_async(owner, worker_, stop, &state_);
             if (!http_server_worker_running(state_)) {
                 co_return;
             }
@@ -277,12 +205,30 @@ private:
     std::shared_ptr<refresh_flight> flight_;
 };
 
+standalone_document_root_publisher_state::mailbox::~mailbox() {
+    // The graph has joined every worker before destroying the mailbox host.
+    const generation_owner superseded(pending_.exchange(nullptr, std::memory_order_acq_rel));
+}
+
 standalone_document_root_publisher_state::standalone_document_root_publisher_state(document_root_config_storage config) :
-    root_(anchor_refresh_root(config.root_)),
-    interval_(config.refresh_interval_),
-    precompression_(config.precompression_),
-    resident_(config.resident_),
-    current_(build_initial_snapshot(root_, std::move(config.static_options_), precompression_, resident_)) {}
+    standalone_document_root_publisher_state(config.root_, std::move(config.static_options_), config.refresh_interval_, config.precompression_, config.resident_, 0) {}
+
+standalone_document_root_publisher_state::standalone_document_root_publisher_state(const std::filesystem::path& root, static_root_config_storage config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count) :
+    root_(anchor_refresh_root(root)),
+    interval_(interval),
+    precompression_(precompression),
+    resident_(resident),
+    current_(build_initial_snapshot(root_, std::move(config), precompression_, resident_)),
+    mailboxes_(worker_count) {}
+
+standalone_document_root_publisher_state::~standalone_document_root_publisher_state() = default;
+
+standalone_document_root_publisher_state::mailbox& standalone_document_root_publisher_state::register_worker() noexcept {
+    if (registered_workers_ == mailboxes_.size()) {
+        std::terminate();
+    }
+    return mailboxes_[registered_workers_++];
+}
 
 document_root_snapshot standalone_document_root_publisher_state::snapshot() const noexcept {
     return current_.load(std::memory_order_acquire);
@@ -293,7 +239,16 @@ void standalone_document_root_publisher_state::record_failure(std::exception_ptr
     ruvia::report_unhandled_failure("document root refresh", std::move(failure));
 }
 
-bool standalone_document_root_publisher_state::try_publish(const document_root_snapshot& previous, document_root_snapshot next) noexcept {
+bool standalone_document_root_publisher_state::try_publish(const document_root_snapshot& previous, document_root_snapshot next) {
+    // Allocate every worker mailbox generation before locking or publishing so
+    // an allocation failure leaves current_ and all mailboxes untouched.
+    std::vector<generation_owner> publication;
+    if (next != nullptr && !mailboxes_.empty()) {
+        publication.reserve(mailboxes_.size());
+        for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
+            publication.push_back(std::make_unique<document_root_generation>(next));
+        }
+    }
     const std::lock_guard lock(publish_mutex_);
     // Sync and async callers can finish out of order. Neither a changed nor
     // an unchanged result computed against a superseded snapshot is current.
@@ -303,6 +258,9 @@ bool standalone_document_root_publisher_state::try_publish(const document_root_s
     if (next != nullptr) {
         current_.store(std::move(next), std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_release);
+        for (std::size_t i = 0; i < mailboxes_.size(); ++i) {
+            const generation_owner superseded(mailboxes_[i].pending_.exchange(publication[i].release(), std::memory_order_acq_rel));
+        }
     }
     return true;
 }
@@ -343,9 +301,12 @@ bool standalone_document_root_publisher_state::refresh_sync() {
     }
 }
 
-task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop) {
+task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop, const http_server_worker_state* server_state) {
+    const auto is_running = [&]() noexcept {
+        return !stop.stop_requested() && (server_state != nullptr ? http_server_worker_running(*server_state) : worker.accepting());
+    };
     try {
-        while (!stop.stop_requested() && worker.accepting()) {
+        while (is_running()) {
             auto [flight, leading] = self->claim_or_join_async_flight();
             if (!leading) {
                 const auto done_token = flight->done_.token();
@@ -364,7 +325,7 @@ task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_p
             }
             flight_lead lead(*self, std::move(flight));
             try {
-                while (!stop.stop_requested() && worker.accepting()) {
+                while (is_running()) {
                     const auto previous = self->snapshot();
                     auto rebuilt = co_await ruvia::run_blocking(worker, [self, previous, stop] {
                         return rebuild_snapshot(self->root_, *previous, self->precompression_, self->resident_, stop);
@@ -378,7 +339,7 @@ task<bool> standalone_document_root_publisher_state::refresh_async(std::shared_p
                         }
                         co_return false;
                     }
-                    if (stop.stop_requested()) {
+                    if (!is_running()) {
                         lead.complete(refresh_flight_outcome::cancelled);
                         co_return false;
                     }
@@ -409,13 +370,7 @@ task<void> standalone_document_root_publisher_state::run_periodic(std::shared_pt
         co_return;
     }
     for (;;) {
-        if (stop.stop_requested() || !worker.accepting()) {
-            co_return;
-        }
-        if (co_await sleep_for(worker, *interval, stop) != sleep_status::elapsed) {
-            co_return;
-        }
-        if (stop.stop_requested() || !worker.accepting()) {
+        if (stop.stop_requested() || !worker.accepting() || co_await sleep_for(worker, *interval, stop) != sleep_status::elapsed || stop.stop_requested() || !worker.accepting()) {
             co_return;
         }
         (void)co_await refresh_async(self, worker, stop);
@@ -433,6 +388,13 @@ namespace {
         throw std::logic_error("static_root_publisher is empty");
     }
     return *state;
+}
+
+void require_publisher_worker(detail::standalone_document_root_publisher_state* state, const worker_ref& worker) {
+    (void)require_publisher_state(state);
+    if (!worker.valid()) {
+        throw std::invalid_argument("document root refresh requires a valid worker");
+    }
 }
 
 }  // namespace
@@ -467,18 +429,12 @@ bool static_root_publisher::refresh_now() {
 }
 
 task<bool> static_root_publisher::refresh_now(const worker_ref& worker, const stop_token& stop) {
-    (void)require_publisher_state(state_.get());
-    if (!worker.valid()) {
-        throw std::invalid_argument("document root refresh requires a valid worker");
-    }
+    require_publisher_worker(state_.get(), worker);
     return detail::standalone_document_root_publisher_state::refresh_async(state_, worker, stop);
 }
 
 task<void> static_root_publisher::run_periodic_refresh(const worker_ref& worker, const stop_token& stop) {
-    (void)require_publisher_state(state_.get());
-    if (!worker.valid()) {
-        throw std::invalid_argument("document root refresh requires a valid worker");
-    }
+    require_publisher_worker(state_.get(), worker);
     return detail::standalone_document_root_publisher_state::run_periodic(state_, worker, stop);
 }
 

@@ -55,7 +55,6 @@
 #endif
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #endif
 #include "request_stream_fixture.h"
 

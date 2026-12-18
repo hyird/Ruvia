@@ -26,10 +26,8 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/channel.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/one_shot.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/slot_pool.h"
@@ -43,238 +41,6 @@
 #include "worker_task_fixture.h"
 
 namespace ruvia::test::worker_wait_tests {
-
-// A worker-bound counting semaphore composed only from public building
-// blocks: the shared state owns the wait slot and its shutdown registration,
-// and each acquire owns a worker_single_wait_awaiter.
-struct semaphore_state final {
-    semaphore_state(worker_ref worker_value, std::size_t permits) noexcept :
-        worker_(std::move(worker_value)),
-        permits_(permits) {}
-
-    [[nodiscard]] const worker_ref& worker() const noexcept {
-        return worker_;
-    }
-
-    [[nodiscard]] std::unique_lock<std::mutex> lock_state() {
-        return std::unique_lock(mutex_);
-    }
-
-    [[nodiscard]] worker_wait_slot<std::monostate, semaphore_state>& wait_slot() noexcept {
-        return wait_slot_;
-    }
-
-    void worker_stopping() noexcept {
-        worker_wait_slot<std::monostate, semaphore_state>::deferred_wake wake;
-        {
-            auto lock = lock_state();
-            stopping_ = true;
-            wake = wait_slot_.complete(wait_status::worker_stopping);
-        }
-        wake.wake();
-    }
-
-    worker_shutdown_registration shutdown_registration_;
-    worker_ref worker_;
-    std::mutex mutex_;
-    std::size_t permits_;
-    bool stopping_{false};
-    worker_wait_slot<std::monostate, semaphore_state> wait_slot_;
-};
-
-static_assert(worker_wait_state<semaphore_state, std::monostate>);
-static_assert(worker_shutdown_observer<semaphore_state>);
-
-template <typename awaiter_type>
-concept borrows_wait_state = requires(awaiter_type&& awaiter) {
-    { std::forward<awaiter_type>(awaiter).state() } -> std::same_as<semaphore_state&>;
-};
-
-using semaphore_awaiter = worker_single_wait_awaiter<std::monostate, semaphore_state>;
-static_assert(borrows_wait_state<semaphore_awaiter&>);
-static_assert(borrows_wait_state<const semaphore_awaiter&>);
-static_assert(!borrows_wait_state<semaphore_awaiter>);
-static_assert(!borrows_wait_state<const semaphore_awaiter>);
-
-// The concept names the shutdown registration member, not just the observer.
-struct unregistered_state final {
-    [[nodiscard]] const worker_ref& worker() const noexcept;
-    [[nodiscard]] std::unique_lock<std::mutex> lock_state();
-    [[nodiscard]] worker_wait_slot<std::monostate, unregistered_state>& wait_slot() noexcept;
-    void worker_stopping() noexcept;
-    worker_shutdown_registration registration_;
-};
-static_assert(!worker_wait_state<unregistered_state, std::monostate>);
-
-class worker_semaphore final {
-public:
-    class acquire_operation final {
-    public:
-        acquire_operation(acquire_operation&&) noexcept = default;
-        acquire_operation(const acquire_operation&) = delete;
-        acquire_operation& operator=(const acquire_operation&) = delete;
-        acquire_operation& operator=(acquire_operation&&) = delete;
-        void operator&() const = delete;
-
-        [[nodiscard]] bool await_ready() {
-            wait_.start("semaphore acquire must run on its worker");
-            auto& state = wait_.state();
-            auto lock = state.lock_state();
-            if (state.stopping_) {
-                wait_.complete_ready(wait_status::worker_stopping);
-                return true;
-            }
-            if (state.permits_ != 0) {
-                --state.permits_;
-                wait_.complete_ready(wait_result<std::monostate>::from_value(std::monostate{}));
-                return true;
-            }
-            return wait_.complete_or_publish("semaphore supports one pending acquire");
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return wait_.suspend(continuation);
-        }
-
-        [[nodiscard]] wait_result<std::monostate> await_resume() {
-            return wait_.take_value();
-        }
-
-    private:
-        friend class worker_semaphore;
-
-        acquire_operation(std::shared_ptr<semaphore_state> state_value, operation_options options) noexcept :
-            wait_(std::move(state_value), std::move(options)) {}
-
-        worker_single_wait_awaiter<std::monostate, semaphore_state> wait_;
-    };
-
-    worker_semaphore(const worker_ref& worker_value, std::size_t permits) :
-        state_(make_worker_wait_state<semaphore_state>(worker_value, permits)) {}
-
-    [[nodiscard]] acquire_operation acquire(operation_options options = {}) {
-        return acquire_operation(state_, std::move(options));
-    }
-
-    // Any thread: hands the permit to the pending acquire, or banks it.
-    void release() {
-        worker_wait_slot<std::monostate, semaphore_state>::deferred_wake wake;
-        {
-            auto lock = state_->lock_state();
-            if (state_->wait_slot().occupied()) {
-                wake = state_->wait_slot().complete(wait_result<std::monostate>::from_value(std::monostate{}));
-            } else {
-                ++state_->permits_;
-            }
-        }
-        wake.wake();
-    }
-
-private:
-    std::shared_ptr<semaphore_state> state_;
-};
-
-task<void> exercise_semaphore(const worker_ref& worker_value, std::binary_semaphore& released) {
-    worker_semaphore semaphore(worker_value, 1);
-    EXPECT_TRUE((co_await semaphore.acquire()).has_value());
-    EXPECT_THROW(static_cast<void>(semaphore.acquire({.timeout_ = std::chrono::milliseconds(0)})), std::invalid_argument);
-    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = std::chrono::milliseconds(5)})).status(), wait_status::timed_out);
-    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = operation_timeout(std::chrono::steady_clock::time_point{})})).status(), wait_status::timed_out);
-
-    stop_source source;
-    static_cast<void>(worker_value.post([&source] {
-        source.request_stop();
-    }));
-    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = std::chrono::seconds(30), .stop_token_ = source.token()})).status(), wait_status::cancelled);
-
-    std::thread releaser([&] {
-        released.acquire();
-        semaphore.release();
-    });
-    static_cast<void>(worker_value.post([&released] {
-        released.release();
-    }));
-    const auto handed_off = co_await semaphore.acquire({.timeout_ = std::chrono::seconds(30)});
-    releaser.join();
-    EXPECT_TRUE(handed_off.has_value());
-}
-
-task<void> wait_through_stop(event_loop_attachment& attachment, worker_semaphore& semaphore) {
-    asio::post(ruvia::asio_executor(attachment.loop()), [&attachment] {
-        attachment.request_stop();
-    });
-    EXPECT_EQ((co_await semaphore.acquire()).status(), wait_status::worker_stopping);
-}
-
-task<void> record_acquire(worker_semaphore& semaphore, stop_token token, std::optional<wait_status>& status) {
-    status = (co_await semaphore.acquire({.stop_token_ = std::move(token)})).status();
-}
-
-task<void> exercise_slot_reuse(const worker_ref& worker) {
-    worker_semaphore semaphore(worker, 0);
-    stop_source first_stop;
-    stop_source second_stop;
-    std::optional<wait_status> first;
-    std::optional<wait_status> second;
-    std::optional<wait_status> third;
-    task_group first_scope(worker);
-    task_group second_scope(worker);
-    task_group third_scope(worker);
-
-    first_scope.spawn(record_acquire(semaphore, first_stop.token(), first));
-    first_stop.request_stop();
-    EXPECT_FALSE(first.has_value());
-
-    // Occupy the same slot before the cancelled awaiter resumes and is destroyed.
-    second_scope.spawn(record_acquire(semaphore, second_stop.token(), second));
-    co_await first_scope.join();
-    EXPECT_EQ(first, wait_status::cancelled);
-    EXPECT_FALSE(second.has_value());
-
-    // The worker cannot resume the second acquire while it joins the releaser.
-    std::thread releaser([&semaphore] {
-        semaphore.release();
-    });
-    releaser.join();
-    EXPECT_FALSE(second.has_value());
-
-    // Reuse the slot before the successful awaiter resumes or unregisters its stop callback.
-    third_scope.spawn(record_acquire(semaphore, third_scope.token(), third));
-    second_stop.request_stop();
-    co_await second_scope.join();
-    EXPECT_EQ(second, wait_status::value);
-    EXPECT_FALSE(third.has_value());
-
-    semaphore.release();
-    third_scope.request_stop();
-    co_await third_scope.join();
-    EXPECT_EQ(third, wait_status::value);
-
-    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
-    semaphore.release();
-    const auto expired = operation_timeout(std::chrono::steady_clock::time_point::min());
-    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = expired, .stop_token_ = second_stop.token()})).status(), wait_status::value);
-    EXPECT_EQ((co_await semaphore.acquire({.timeout_ = expired})).status(), wait_status::timed_out);
-}
-
-TEST(Ruvia, public_worker_wait_blocks_compose_bound_semaphore) {
-    handoff_worker host;
-    std::binary_semaphore released{0};
-    run_worker_tasks(host.attachment_, exercise_semaphore(host.loop_.worker(), released));
-}
-
-TEST(Ruvia, public_worker_wait_slot_reuses_before_completed_awaiter_retires) {
-    handoff_worker host;
-    run_worker_tasks(host.attachment_, exercise_slot_reuse(host.loop_.worker()));
-}
-
-TEST(Ruvia, public_worker_wait_blocks_observe_worker_stopping) {
-    handoff_worker host;
-    const auto worker = host.loop_.worker();
-    worker_semaphore semaphore(worker, 0);
-    run_worker_tasks(host.attachment_, wait_through_stop(host.attachment_, semaphore));
-    EXPECT_THROW(worker_semaphore(worker, 0), std::runtime_error);
-}
 
 struct counting_observer final {
     void worker_stopping() noexcept {
@@ -470,52 +236,12 @@ concept binds_leave_callback = requires(acquire_type& acquire, target_type&& tar
 
 }  // namespace ruvia::test::worker_wait_tests
 
-namespace ruvia::test::one_shot_tests {
-
-struct recursive_payload;
-
-struct recursive_endpoints final {
-    one_shot_sender<recursive_payload> completion_;
-    one_shot_receiver<recursive_payload> receiver_;
-};
-
-recursive_endpoints move_forward_endpoints(recursive_endpoints endpoints) {
-    return endpoints;
-}
-
-struct recursive_payload final {
-    std::unique_ptr<int> value_;
-    one_shot_sender<recursive_payload> completion_;
-    one_shot_receiver<recursive_payload> receiver_;
-};
-
-task<void> verify_recursive_delivery(const worker_ref& worker) {
-    auto [completion, receiver] = make_one_shot<recursive_payload>(worker);
-    auto endpoints = move_forward_endpoints({std::move(completion), std::move(receiver)});
-    auto [nested_completion, nested_receiver] = make_one_shot<recursive_payload>(worker);
-    const auto sent = endpoints.completion_.send(recursive_payload{
-        std::make_unique<int>(42),
-        std::move(nested_completion),
-        std::move(nested_receiver),
-    });
-    if (!sent.accepted()) {
-        ADD_FAILURE() << "recursive payload was rejected";
-        co_return;
-    }
-    const auto received = co_await endpoints.receiver_.wait();
-    EXPECT_TRUE(received.has_value() && received.value().value_ && *received.value().value_ == 42);
-    if (received.has_value()) {
-        EXPECT_TRUE(received.value().completion_.valid());
-        EXPECT_TRUE(received.value().receiver_.valid());
-    }
-}
+namespace ruvia::test::delivery_result_tests {
 
 struct payload_state final {
     ruvia::move_only_function<void()> reenter_;
     int destroyed_{};
-    bool query_on_move_{};
     bool throw_on_move_{};
-    int moves_until_failure_{-1};
 };
 
 struct payload final {
@@ -527,16 +253,8 @@ struct payload final {
     payload& operator=(const payload&) = delete;
     payload(payload&& other) :
         state_(other.state_) {
-        if (state_ != nullptr) {
-            if (state_->query_on_move_) {
-                state_->reenter_();
-            }
-            if (state_->throw_on_move_ || state_->moves_until_failure_ == 0) {
-                throw std::runtime_error("payload move failed");
-            }
-            if (state_->moves_until_failure_ > 0) {
-                --state_->moves_until_failure_;
-            }
+        if (state_ != nullptr && state_->throw_on_move_) {
+            throw std::runtime_error("payload move failed");
         }
         value_ = std::move(other.value_);
     }
@@ -552,702 +270,26 @@ struct payload final {
     payload_state* state_{};
 };
 
-task<void> exercise_payload_retirement(worker_ref worker) {
-    for (const auto consume : {false, true}) {
-        payload_state state;
-        auto [completion, receiver] = make_one_shot<payload>(worker);
-        auto observed = one_shot_send_status::sent;
-        state.reenter_ = [&] {
-            receiver.close();
-            observed = completion.send(payload{}).status();
-        };
-        if (!completion.send(payload(state)).accepted()) {
-            ADD_FAILURE() << "initial completion rejected";
-            co_return;
-        }
-        if (consume) {
-            state.query_on_move_ = true;
-            const auto result = co_await receiver.wait();
-            EXPECT_EQ(result.has_value() && result.value().value_ ? *result.value().value_ : -1, 42);
-            EXPECT_EQ(observed, one_shot_send_status::already_sent);
-        } else {
-            receiver.close();
-            EXPECT_EQ(observed, one_shot_send_status::receiver_closed);
-        }
-        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
-        EXPECT_EQ(state.destroyed_, 1);
-    }
-    {
-        payload_state state;
-        auto [completion, receiver] = make_one_shot<payload>(worker);
-        state.reenter_ = [&receiver] {
-            receiver.close();
-        };
-        if (!completion.send(payload(state)).accepted()) {
-            ADD_FAILURE() << "initial completion rejected";
-            co_return;
-        }
-        state.throw_on_move_ = true;
-        EXPECT_THROW(static_cast<void>(co_await receiver.wait()), std::runtime_error);
-        state.throw_on_move_ = false;
-        EXPECT_EQ(state.destroyed_, 1);
-        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
-    }
-    {
-        payload_state state;
-        auto [completion, receiver] = make_one_shot<payload>(worker);
-        state.reenter_ = [&receiver] {
-            receiver.close();
-        };
-        receiver.close();
-        state.query_on_move_ = true;
-        {
-            auto rejected = completion.send(payload(state));
-            EXPECT_FALSE(rejected != one_shot_send_status::receiver_closed);
-            EXPECT_FALSE(rejected == one_shot_send_status::sent);
-            EXPECT_TRUE(rejected.rejected() && rejected.rejected()->value_);
-            auto taken = std::move(rejected).take_rejected();
-            EXPECT_EQ(rejected.rejected(), nullptr);
-            EXPECT_EQ(taken.value_ ? *taken.value_ : -1, 42);
-        }
-        EXPECT_EQ(state.destroyed_, 1);
-    }
-}
-
-void test_completion_move_can_close_receiver(one_shot_send_status expected) {
-    handoff_worker host;
-    payload_state state;
-    auto [completion, receiver] = make_one_shot<payload>(host.loop_.worker());
-    bounded_reentrant_close close([&host, &receiver, expected] {
-        if (expected == one_shot_send_status::worker_stopping) {
-            host.attachment_.request_stop();
-        } else {
-            receiver.close();
-        }
+template <typename value_type>
+[[nodiscard]] auto make_rejected_delivery(value_type&& value) {
+    return ruvia::worker_ref{}.post_payload(std::forward<value_type>(value), [](value_type&&) -> ruvia::move_only_function<void()> {
+        return {};
     });
-    state.query_on_move_ = true;
-    state.reenter_ = [&close] {
-        close.invoke();
-    };
-    {
-        const auto result = completion.send(payload(state));
-        EXPECT_TRUE(close.join());
-        EXPECT_EQ(result.status(), expected);
-        ASSERT_NE(result.rejected(), nullptr);
-        ASSERT_NE(result.rejected()->value_, nullptr);
-        EXPECT_EQ(*result.rejected()->value_, 42);
-    }
-    receiver.close();
-    EXPECT_EQ(state.destroyed_, 1);
 }
 
-task<void> verify_payload_value(one_shot_receiver<payload>& receiver) {
-    const auto result = co_await receiver.wait();
-    EXPECT_EQ(result.has_value() && result.value().value_ ? *result.value().value_ : -1, 42);
-}
-
-task<void> exercise_direct_payload_delivery(worker_ref worker) {
-    for (const bool buffered : {false, true}) {
-        payload_state state;
-        state.reenter_ = [] {};
-        auto [completion, receiver] = make_one_shot<payload>(worker);
-        task_group scope(worker);
-        if (!buffered) {
-            scope.spawn(verify_payload_value(receiver));
-            state.moves_until_failure_ = 2;
-        }
-        if (!completion.send(payload(state)).accepted()) {
-            ADD_FAILURE() << "completion rejected, buffered: " << buffered;
-            receiver.close();
-            co_await scope.join();
-            co_return;
-        }
-        if (buffered) {
-            state.moves_until_failure_ = 1;
-            co_await verify_payload_value(receiver);
-        }
-        co_await scope.join();
-        EXPECT_EQ(state.destroyed_, 1);
-        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
-    }
-    {
-        payload_state state;
-        auto [completion, receiver] = make_one_shot<payload>(worker);
-        state.reenter_ = [&] {
-            receiver.close();
-        };
-        state.query_on_move_ = true;
-        state.moves_until_failure_ = 2;
-        {
-            const auto rejected = completion.send(payload(state));
-            EXPECT_EQ(rejected.status(), one_shot_send_status::receiver_closed);
-            EXPECT_EQ(rejected.rejected() && rejected.rejected()->value_ ? *rejected.rejected()->value_ : -1, 42);
-        }
-        EXPECT_EQ(state.destroyed_, 1);
-    }
-}
-
-void test_concurrent_completion_reservation(bool throw_first) {
-    handoff_worker host;
-    payload_state first_state;
-    payload_state retry_state;
-    auto [completion, receiver] = make_one_shot<payload>(host.loop_.worker());
-    std::binary_semaphore entered{0};
-    std::binary_semaphore proceed{0};
-    std::binary_semaphore second_finished{0};
-    bool observe = true;
-    first_state.query_on_move_ = true;
-    first_state.throw_on_move_ = throw_first;
-    first_state.reenter_ = [&] {
-        if (std::exchange(observe, false)) {
-            entered.release();
-            proceed.acquire();
-        }
-    };
-    retry_state.reenter_ = [] {};
-    bool first_completed = false;
-    bool first_failed = false;
-    std::thread first([&] {
-        try {
-            first_completed = completion.send(payload(first_state)).accepted();
-        } catch (const std::runtime_error&) {
-            first_failed = true;
-        }
-    });
-    entered.acquire();
-    one_shot_send_status second_status = one_shot_send_status::sent;
-    std::thread second([&] {
-        second_status = completion.send(payload{}).status();
-        second_finished.release();
-    });
-    const bool concurrent = second_finished.try_acquire_for(std::chrono::milliseconds(300));
-    proceed.release();
-    first.join();
-    second.join();
-    const bool retried = throw_first && completion.send(payload(retry_state)).accepted();
-    if (!first_completed && !retried) {
-        receiver.close();
-    }
-    run_worker_tasks(host.attachment_, verify_payload_value(receiver));
-    EXPECT_TRUE(concurrent);
-    EXPECT_EQ(second_status, one_shot_send_status::in_progress);
-    EXPECT_EQ(first_completed, !throw_first);
-    EXPECT_EQ(first_failed, throw_first);
-    EXPECT_EQ(retried, throw_first);
-}
-
-task<void> wait_for_cancellation(one_shot_receiver<payload>& receiver, stop_token token) {
-    EXPECT_EQ((co_await receiver.wait({.stop_token_ = std::move(token)})).status(), wait_status::cancelled);
-}
-
-task<void> exercise_cancellation_during_completion(worker_ref worker) {
-    payload_state state;
-    auto [completion, receiver] = make_one_shot<payload>(worker);
-    std::binary_semaphore entered{0};
-    std::binary_semaphore proceed{0};
-    std::binary_semaphore cancelled_before_release{0};
-    bool observe = true;
-    state.query_on_move_ = true;
-    state.reenter_ = [&] {
-        if (std::exchange(observe, false)) {
-            entered.release();
-            proceed.acquire();
-        }
-    };
-    bool completed = false;
-    std::thread producer([&] {
-        completed = completion.send(payload(state)).accepted();
-    });
-    entered.acquire();
-    bool cancellation_won = false;
-    std::thread release([&] {
-        cancellation_won = cancelled_before_release.try_acquire_for(std::chrono::milliseconds(300));
-        proceed.release();
-    });
-    stop_source source;
-    task_group scope(worker);
-    scope.spawn(wait_for_cancellation(receiver, source.token()));
-    source.request_stop();
-    cancelled_before_release.release();
-    release.join();
-    producer.join();
-    if (!completed) {
-        receiver.close();
-    }
-    co_await scope.join();
-    const auto result = co_await receiver.wait();
-    EXPECT_TRUE(cancellation_won);
-    EXPECT_TRUE(completed);
-    EXPECT_EQ(result.has_value() && result.value().value_ ? *result.value().value_ : -1, 42);
-}
-
-task<void> verify_completion_after_wait_deadline(const worker_ref& worker) {
-    auto [completion, receiver] = make_one_shot<std::unique_ptr<int>>(worker);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    const operation_options options{.timeout_ = operation_timeout(deadline)};
-    std::optional<wait_status> first_wait;
-    task_group scope(worker);
-    scope.spawn([](auto& rx, const operation_options& wait_options, auto& result) -> task<void> {
-        result = (co_await rx.wait(wait_options)).status();
-    }(receiver, options, first_wait));
-    EXPECT_FALSE(first_wait.has_value());
-
-    // Complete on this worker after the deadline, before it can dispatch the timer.
-    std::this_thread::sleep_until(deadline);
-    EXPECT_EQ(completion.send(std::make_unique<int>(42)).status(), one_shot_send_status::sent);
-    EXPECT_FALSE(first_wait.has_value());
-    co_await scope.join();
-
-    EXPECT_EQ(first_wait, wait_status::timed_out);
-    stop_source stop;
-    stop.request_stop();
-    const auto received = co_await receiver.wait({.timeout_ = options.timeout_, .stop_token_ = stop.token()});
-    EXPECT_EQ(received.status(), wait_status::value);
-    EXPECT_EQ(received.has_value() && received.value() ? *received.value() : -1, 42);
-    EXPECT_EQ((co_await receiver.wait(options)).status(), wait_status::closed);
-}
-
-task<void> verify_close_preserves_ended_wait(const worker_ref& worker) {
-    {
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        stop_source stop;
-        auto pending = receiver.wait({.stop_token_ = stop.token()});
-        EXPECT_FALSE(pending.await_ready());
-
-        // Publish the stop before the wait has registered its stop callback.
-        stop.request_stop();
-        receiver.close();
-        EXPECT_FALSE(pending.await_suspend(std::noop_coroutine()));
-        EXPECT_EQ(pending.await_resume().status(), wait_status::cancelled);
-        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
-    }
-    {
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
-        std::optional<wait_status> outcome;
-        task_group scope(worker);
-        scope.spawn([](one_shot_receiver<int>& rx, auto expiry, std::optional<wait_status>& status) -> task<void> {
-            status = (co_await rx.wait({.timeout_ = operation_timeout(expiry)})).status();
-        }(receiver, deadline, outcome));
-
-        // Close on this worker after expiry, before its timer can run.
-        std::this_thread::sleep_until(deadline);
-        receiver.close();
-        co_await scope.join();
-        EXPECT_EQ(outcome, wait_status::timed_out);
-        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
-        EXPECT_EQ(completion.send(42).status(), one_shot_send_status::receiver_closed);
-    }
-}
-
-task<void> record_delivery(one_shot_receiver<std::unique_ptr<int>>& receiver, stop_token token, std::unique_ptr<int>& value, std::optional<wait_status>& status) {
-    auto result = co_await receiver.wait({.timeout_ = operation_timeout(std::chrono::steady_clock::time_point::max()), .stop_token_ = std::move(token)});
-    status = result.status();
-    if (result.has_value()) {
-        value = std::move(result).take_value();
-    }
-}
-
-task<void> verify_committed_move_only_delivery(const worker_ref& worker) {
-    auto value = std::make_unique<int>(42);
-    const auto* original = value.get();
-    std::unique_ptr<int> delivered;
-    {
-        auto [completion, receiver] = make_one_shot<std::unique_ptr<int>>(worker);
-        EXPECT_EQ((co_await receiver.wait({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
-
-        stop_source stop;
-        std::optional<wait_status> outcome;
-        task_group scope(worker);
-        scope.spawn(record_delivery(receiver, stop.token(), delivered, outcome));
-        EXPECT_EQ(completion.send(std::move(value)).status(), one_shot_send_status::sent);
-        EXPECT_EQ(value, nullptr);
-        EXPECT_FALSE(outcome.has_value());
-
-        stop.request_stop();
-        receiver.close();
-        EXPECT_EQ((co_await receiver.wait()).status(), wait_status::closed);
-        co_await scope.join();
-        EXPECT_EQ(outcome, wait_status::value);
-    }
-    EXPECT_EQ(delivered.get(), original);
-    EXPECT_EQ(delivered ? *delivered : -1, 42);
-}
-
-}  // namespace ruvia::test::one_shot_tests
-
-namespace ruvia::test::worker_wait_one_shot_tests {
-
-task<void> wait_for_value(one_shot_receiver<int>& receiver, int expected) {
-    const auto result = co_await receiver.wait({.timeout_ = std::chrono::seconds(1)});
-    EXPECT_TRUE(result.ok());
-    EXPECT_EQ(result.status(), wait_status::value);
-    EXPECT_EQ(result.has_value() ? result.value() : -1, expected);
-}
-
-task<void> wait_for_worker_stopping(event_loop_attachment& attachment, one_shot_receiver<int>& receiver) {
-    asio::post(asio_executor(attachment.loop()), [&attachment] {
-        attachment.request_stop();
-    });
-    const auto result = co_await receiver.wait();
-    EXPECT_FALSE(result.ok());
-    EXPECT_EQ(result.status(), wait_status::worker_stopping);
-    EXPECT_FALSE(result.has_value());
-}
-
-task<void> settled_outcomes_survive_worker_stopping(event_loop_attachment& attachment, one_shot_sender<int> delivered_completion, one_shot_receiver<int>& delivered_receiver, one_shot_sender<int> closed_completion, one_shot_receiver<int>& closed_receiver) {
-    EXPECT_TRUE(delivered_completion.send(1).accepted());
-    const auto delivered = co_await delivered_receiver.wait();
-    closed_receiver.close();
-    attachment.request_stop();
-    const auto duplicate = delivered_completion.send(2);
-    const auto after_consumed = co_await delivered_receiver.wait();
-    const auto after_close = closed_completion.send(3);
-    EXPECT_EQ(delivered.has_value() ? delivered.value() : -1, 1);
-    EXPECT_EQ(duplicate.status(), one_shot_send_status::already_sent);
-    EXPECT_EQ(after_consumed.status(), wait_status::closed);
-    EXPECT_EQ(after_close.status(), one_shot_send_status::receiver_closed);
-}
-
-task<void> wait_for_status(one_shot_receiver<int>& receiver, operation_options options, wait_status expected) {
-    EXPECT_EQ((co_await receiver.wait(std::move(options))).status(), expected);
-}
-
-one_shot_receiver<int>::wait_operation cold_wait(const worker_ref& worker, bool completed, operation_options options = {}) {
-    auto [completion, receiver] = make_one_shot<int>(worker);
-    if (completed) {
-        EXPECT_TRUE(completion.send(7).accepted());
-    }
-    return receiver.wait(std::move(options));
-}
-
-task<void> exercise(worker_ref worker) {
-    {
-        bool fail = true;
-        auto [completion, receiver] = make_one_shot<throwing_move>(worker);
-        EXPECT_THROW(static_cast<void>(completion.send(throwing_move(5, fail))), std::runtime_error);
-        fail = false;
-        if (!completion.send(throwing_move(6, fail)).accepted()) {
-            ADD_FAILURE() << "retry after failed move rejected";
-            co_return;
-        }
-        const auto result = co_await receiver.wait();
-        EXPECT_EQ(result.has_value() ? result.value().value_ : -1, 6);
-    }
-    {
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        const auto completed = completion.send(7);
-        const auto duplicate = completion.send(8);
-        EXPECT_EQ(duplicate.status(), one_shot_send_status::already_sent);
-        EXPECT_EQ(duplicate.rejected() ? *duplicate.rejected() : -1, 8);
-        if (!completed.accepted()) {
-            ADD_FAILURE() << "first completion rejected";
-            co_return;
-        }
-        const auto result = co_await receiver.wait();
-        EXPECT_EQ(result.has_value() ? result.value() : -1, 7);
-    }
-
-    {
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        EXPECT_EQ((co_await receiver.wait({.timeout_ = std::chrono::milliseconds(1)})).status(), wait_status::timed_out);
-        if (!completion.send(9).accepted()) {
-            ADD_FAILURE() << "completion after timeout rejected";
-            co_return;
-        }
-        const auto late = co_await receiver.wait();
-        EXPECT_EQ(late.has_value() ? late.value() : -1, 9);
-    }
-
-    {
-        stop_source source;
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        static_cast<void>(worker.post([&source] {
-            source.request_stop();
-        }));
-        EXPECT_EQ((co_await receiver.wait({.timeout_ = std::chrono::seconds(1), .stop_token_ = source.token()})).status(), wait_status::cancelled);
-        if (!completion.send(11).accepted()) {
-            ADD_FAILURE() << "completion after cancellation rejected";
-            co_return;
-        }
-        const auto late = co_await receiver.wait();
-        EXPECT_EQ(late.has_value() ? late.value() : -1, 11);
-    }
-    {
-        stop_source source;
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        task_group scope(worker);
-        scope.spawn(wait_for_status(receiver, {.stop_token_ = source.token()}, wait_status::cancelled));
-        source.request_stop();
-        if (!completion.send(88).accepted()) {
-            ADD_FAILURE() << "same-stack completion rejected";
-            receiver.close();
-            co_await scope.join();
-            co_return;
-        }
-        co_await scope.join();
-        const auto preserved = co_await receiver.wait();
-        EXPECT_EQ(preserved.has_value() ? preserved.value() : -1, 88);
-    }
-    {
-        stop_source source;
-        source.request_stop();
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        EXPECT_EQ((co_await receiver.wait({.timeout_ = std::chrono::seconds(1), .stop_token_ = source.token()})).status(), wait_status::cancelled);
-        if (!completion.send(12).accepted()) {
-            ADD_FAILURE() << "completion after pre-cancelled wait rejected";
-            co_return;
-        }
-        const auto late = co_await receiver.wait();
-        EXPECT_EQ(late.has_value() ? late.value() : -1, 12);
-    }
-    {
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        receiver.close();
-        const auto closed = co_await receiver.wait();
-        const auto rejected = completion.send(10);
-        EXPECT_EQ(closed.status(), wait_status::closed);
-        EXPECT_EQ(rejected.status(), one_shot_send_status::receiver_closed);
-        EXPECT_EQ(rejected.rejected() ? *rejected.rejected() : -1, 10);
-    }
-    {
-        auto [completion, receiver] = make_one_shot<std::shared_ptr<int>>(worker);
-        auto value = std::make_shared<int>(14);
-        const std::weak_ptr<int> value_lifetime(value);
-        auto wait = receiver.wait();
-        EXPECT_TRUE(completion.send(std::move(value)).accepted());
-        receiver.close();
-        EXPECT_TRUE(value_lifetime.expired());
-        const auto closed = co_await std::move(wait);
-        const auto rejected = completion.send(std::make_shared<int>(15));
-        EXPECT_EQ(closed.status(), wait_status::closed);
-        EXPECT_FALSE(closed.has_value());
-        EXPECT_EQ(rejected.status(), one_shot_send_status::receiver_closed);
-        EXPECT_EQ(rejected.rejected() && *rejected.rejected() ? **rejected.rejected() : -1, 15);
-    }
-    {
-        auto [completion, receiver] = make_one_shot<int>(worker);
-        task_group scope(worker);
-        scope.spawn(wait_for_status(receiver, {.timeout_ = std::chrono::seconds(1)}, wait_status::closed));
-        EXPECT_THROW(static_cast<void>(co_await receiver.wait()), std::logic_error);
-        receiver.close();
-        co_await scope.join();
-        EXPECT_EQ(completion.send(13).status(), one_shot_send_status::receiver_closed);
-    }
-
-    auto [completion, receiver] = make_one_shot<int>(worker);
-    auto active_receiver = std::move(receiver);
-    one_shot_sender<int> empty_completion;
-    EXPECT_FALSE(empty_completion.valid());
-    EXPECT_TRUE(completion.valid());
-    EXPECT_FALSE(receiver.valid());
-    EXPECT_TRUE(active_receiver.valid());
-    task_group scope(worker);
-    scope.spawn(wait_for_value(active_receiver, 42));
-    if (!completion.send(42).accepted()) {
-        ADD_FAILURE() << "completion on moved receiver rejected";
-        active_receiver.close();
-    }
-    co_await scope.join();
-}
-
-TEST(Ruvia, one_shot_lifecycle) {
-    {
-        handoff_worker host;
-        const auto worker = host.loop_.worker();
-        const operation_options timed{.timeout_ = std::chrono::seconds(1)};
-        std::array waits{cold_wait(worker, false), cold_wait(worker, false, timed), cold_wait(worker, true), cold_wait(worker, true, timed)};
-        run_worker_tasks(host.attachment_, exercise(worker), verify_cold_waits(std::move(waits)),
-            one_shot_tests::exercise_payload_retirement(worker), one_shot_tests::exercise_cancellation_during_completion(worker));
-    }
-    {
-        handoff_worker host;
-        auto [completion, receiver] = make_one_shot<int>(host.loop_.worker());
-        run_worker_tasks(host.attachment_, wait_for_worker_stopping(host.attachment_, receiver));
-    }
-    {
-        handoff_worker host;
-        const auto worker = host.loop_.worker();
-        auto [delivered_completion, delivered_receiver] = make_one_shot<int>(worker);
-        auto [closed_completion, closed_receiver] = make_one_shot<int>(worker);
-        run_worker_tasks(host.attachment_, settled_outcomes_survive_worker_stopping(host.attachment_, std::move(delivered_completion), delivered_receiver, std::move(closed_completion), closed_receiver));
-    }
-    {
-        handoff_worker host;
-        bool completed = false;
-        auto [completion, receiver] = make_one_shot<int>(host.loop_.worker());
-        std::binary_semaphore receiver_scheduled{0};
-        asio::post(host.io_, [&receiver_scheduled] {
-            receiver_scheduled.release();
-        });
-        std::jthread completer([&] {
-            receiver_scheduled.acquire();
-            completed = completion.send(77).accepted();
-        });
-        run_worker_tasks(host.attachment_, wait_for_value(receiver, 77));
-        completer.join();
-        EXPECT_TRUE(completed);
-    }
-}
-
-}  // namespace ruvia::test::worker_wait_one_shot_tests
-
-TEST(Ruvia, one_shot_wait_expires_before_new_completion) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_completion_after_wait_deadline(loop.worker()));
-}
-
-TEST(Ruvia, one_shot_close_preserves_ended_wait) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_close_preserves_ended_wait(loop.worker()));
-}
-
-TEST(Ruvia, one_shot_delivers_forward_declared_recursive_move_only_payload) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_recursive_delivery(worker));
-}
-
-TEST(Ruvia, one_shot_committed_move_only_value_survives_stop_and_close_before_resume) {
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    ruvia::test::run_worker_tasks(attachment, ruvia::test::one_shot_tests::verify_committed_move_only_delivery(loop.worker()));
-}
-
-TEST(Ruvia, one_shot_completion_pins_state_during_reentrant_rebinding) {
-    static_assert(!std::is_copy_constructible_v<ruvia::one_shot_sender<int>> && !std::is_copy_assignable_v<ruvia::one_shot_sender<int>>);
-    static_assert(std::is_nothrow_move_constructible_v<ruvia::one_shot_sender<int>> && std::is_nothrow_move_assignable_v<ruvia::one_shot_sender<int>>);
-    using namespace ruvia::test::one_shot_tests;
-    for (const bool fail_move : {false, true}) {
-        SCOPED_TRACE(fail_move);
-        asio::io_context io;
-        auto attachment = ruvia::event_loop_attachment(io, {.queue_capacity_ = 8});
-        payload_state state;
-        const auto worker_loop_2 = attachment.loop();
-        auto [completion, receiver] = ruvia::make_one_shot<payload>(worker_loop_2.worker());
-        std::optional<ruvia::one_shot_receiver<payload>> owner(std::move(receiver));
-        owner->close();
-        bool first_move = true;
-        bool state_pinned = false;
-        state.query_on_move_ = true;
-        state.throw_on_move_ = fail_move;
-        state.reenter_ = [&] {
-            if (std::exchange(first_move, false)) {
-                owner.reset();
-                completion = {};
-                state_pinned = !completion.valid();
-            }
-        };
-
-        if (fail_move) {
-            EXPECT_THROW(static_cast<void>(completion.send(payload(state))), std::runtime_error);
-        } else {
-            const auto result = completion.send(payload(state));
-            EXPECT_EQ(result.status(), ruvia::one_shot_send_status::receiver_closed);
-            ASSERT_NE(result.rejected(), nullptr);
-            ASSERT_NE(result.rejected()->value_, nullptr);
-            EXPECT_EQ(*result.rejected()->value_, 42);
-        }
-        EXPECT_TRUE(state_pinned);
-        EXPECT_FALSE(completion.valid());
-        EXPECT_EQ(state.destroyed_, 1);
-    }
-}
-
-TEST(Ruvia, receive_keeps_claimed_payload_alive_when_move_destroys_last_awaiter) {
-    using namespace ruvia::test::one_shot_tests;
-    asio::io_context io;
-    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
-    const auto loop = attachment.loop();
-    asio::post(io, [&loop] {
-        const auto consume = [](auto& pending, payload_state& state, bool fail_move) {
-            state.query_on_move_ = true;
-            state.throw_on_move_ = fail_move;
-            state.reenter_ = [&pending, &state] {
-                if (state.destroyed_ == 0) {
-                    pending.reset();
-                    EXPECT_EQ(state.destroyed_, 0);
-                }
-            };
-            if (fail_move) {
-                EXPECT_THROW(static_cast<void>(pending->await_resume()), std::runtime_error);
-            } else {
-                const auto result = pending->await_resume();
-                ASSERT_TRUE(result.has_value());
-                ASSERT_NE(result.value().value_, nullptr);
-                EXPECT_EQ(*result.value().value_, 42);
-            }
-            EXPECT_FALSE(pending.has_value());
-            EXPECT_EQ(state.destroyed_, 1);
-        };
-        for (const bool fail_move : {false, true}) {
-            SCOPED_TRACE(fail_move);
-            payload_state single;
-            std::optional<ruvia::one_shot_receiver<payload>::wait_operation> wait;
-            {
-                auto [completion, receiver] = ruvia::make_one_shot<payload>(loop.worker());
-                ASSERT_TRUE(completion.send(payload(single)).accepted());
-                wait.emplace(receiver.wait());
-                ASSERT_TRUE(wait->await_ready());
-            }
-            consume(wait, single, fail_move);
-
-            payload_state buffered;
-            std::optional<ruvia::channel_receive_operation<payload>> receive;
-            {
-                auto [sender, receiver] = ruvia::make_channel<payload>(loop.worker(), {.capacity_ = 1});
-                ASSERT_TRUE(sender.send(payload(buffered)).accepted());
-                receive.emplace(receiver.receive());
-                ASSERT_TRUE(receive->await_ready());
-            }
-            consume(receive, buffered, fail_move);
-        }
-    });
-    asio::post(io, [&attachment] {
-        attachment.request_stop();
-    });
-    attachment.run();
-}
-
-TEST(Ruvia, one_shot_delivers_payload_without_intermediate_moves) {
-    ruvia::test::handoff_worker host;
-    ruvia::test::run_worker_tasks(host.attachment_, ruvia::test::one_shot_tests::exercise_direct_payload_delivery(host.loop_.worker()));
-}
-
-TEST(Ruvia, one_shot_completion_move_can_close_receiver) {
-    ruvia::test::one_shot_tests::test_completion_move_can_close_receiver(ruvia::one_shot_send_status::receiver_closed);
-}
-
-TEST(Ruvia, one_shot_completion_move_can_stop_worker) {
-    ruvia::test::one_shot_tests::test_completion_move_can_close_receiver(ruvia::one_shot_send_status::worker_stopping);
-}
-
-TEST(Ruvia, one_shot_concurrent_completion_reservation) {
-    ruvia::test::one_shot_tests::test_concurrent_completion_reservation(false);
-}
-
-TEST(Ruvia, one_shot_concurrent_completion_reservation_after_throw) {
-    ruvia::test::one_shot_tests::test_concurrent_completion_reservation(true);
-}
+}  // namespace ruvia::test::delivery_result_tests
 
 TEST(Ruvia, worker_delivery_failed_extraction_retains_rejected_payload) {
-    using namespace ruvia::test::one_shot_tests;
+    using namespace ruvia::test::delivery_result_tests;
     payload_state state;
     state.reenter_ = [] {};
     {
-        auto result = ruvia::one_shot_sender<payload>{}.send(payload(state));
+        auto result = make_rejected_delivery(payload(state));
         state.throw_on_move_ = true;
         EXPECT_THROW(static_cast<void>(std::move(result).take_rejected()), std::runtime_error);
         state.throw_on_move_ = false;
         EXPECT_EQ(state.destroyed_, 0);
-        EXPECT_EQ(result.status(), ruvia::one_shot_send_status::receiver_closed);
+        EXPECT_EQ(result.status(), ruvia::post_status::stopping);
         ASSERT_NE(result.rejected(), nullptr);
         ASSERT_NE(result.rejected()->value_, nullptr);
         EXPECT_EQ(*result.rejected()->value_, 42);
@@ -1255,15 +297,15 @@ TEST(Ruvia, worker_delivery_failed_extraction_retains_rejected_payload) {
         ASSERT_NE(extracted.value_, nullptr);
         EXPECT_EQ(*extracted.value_, 42);
         EXPECT_EQ(result.rejected(), nullptr);
-        EXPECT_EQ(result.status(), ruvia::one_shot_send_status::receiver_closed);
+        EXPECT_EQ(result.status(), ruvia::post_status::stopping);
         EXPECT_THROW(static_cast<void>(std::move(result).take_rejected()), std::logic_error);
     }
     EXPECT_EQ(state.destroyed_, 1);
 }
 
 TEST(Ruvia, worker_delivery_extraction_during_unwind_commits_only_on_success) {
-    using namespace ruvia::test::one_shot_tests;
-    using result_type = ruvia::one_shot_send_result<payload>;
+    using namespace ruvia::test::delivery_result_tests;
+    using result_type = ruvia::delivery_result<payload, ruvia::post_status, ruvia::post_status::accepted>;
     struct extract_on_unwind final {
         result_type& result_;
         bool& succeeded_;
@@ -1282,7 +324,7 @@ TEST(Ruvia, worker_delivery_extraction_during_unwind_commits_only_on_success) {
         payload_state state;
         state.reenter_ = [] {};
         {
-            auto result = ruvia::one_shot_sender<payload>{}.send(payload(state));
+            auto result = make_rejected_delivery(payload(state));
             state.throw_on_move_ = fail_move;
             bool succeeded = false;
             bool failed = false;
@@ -1302,7 +344,7 @@ TEST(Ruvia, worker_delivery_extraction_during_unwind_commits_only_on_success) {
                 EXPECT_EQ(*retry.value_, 42);
             }
             EXPECT_EQ(result.rejected(), nullptr);
-            EXPECT_EQ(result.status(), ruvia::one_shot_send_status::receiver_closed);
+            EXPECT_EQ(result.status(), ruvia::post_status::stopping);
         }
         EXPECT_EQ(state.destroyed_, 1);
     }
@@ -1314,7 +356,7 @@ TEST(Ruvia, worker_delivery_rejected_access_bypasses_payload_address_operator) {
         non_addressable* operator&() = delete;
         const non_addressable* operator&() const = delete;
     };
-    auto result = ruvia::one_shot_sender<non_addressable>{}.send(non_addressable{17});
+    auto result = ruvia::test::delivery_result_tests::make_rejected_delivery(non_addressable{17});
     const auto& constant = result;
     ASSERT_NE(result.rejected(), nullptr);
     ASSERT_NE(constant.rejected(), nullptr);
@@ -2041,28 +1083,6 @@ TEST(Ruvia, pool_lease_scheduler_try_acquire) {
     EXPECT_TRUE(ok);
 }
 
-TEST(Ruvia, one_shot_wait_awaiter_destroys_ready_value_when_destroyed_before_resume) {
-    using ruvia::test::destroyed_probe;
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
-    int destroyed = 0;
-    asio::post(io_context, [&] {
-        auto [completion, receiver] = ruvia::make_one_shot<destroyed_probe>(worker);
-        EXPECT_TRUE(completion.send(destroyed_probe(destroyed)).accepted());
-        EXPECT_EQ(destroyed, 0);
-        {
-            auto op = receiver.wait();
-            EXPECT_TRUE(op.await_ready());
-        }
-        EXPECT_EQ(destroyed, 1);
-        attachment.request_stop();
-    });
-    attachment.run();
-    EXPECT_EQ(destroyed, 1);
-}
-
 TEST(Ruvia, pool_lease_acquire_awaiter_releases_slot_when_destroyed_before_resume) {
     asio::io_context io_context;
     auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
@@ -2137,131 +1157,9 @@ TEST(Ruvia, pool_lease_handoff_skips_cancelled_head) {
     EXPECT_TRUE(verified);
 }
 
-namespace worker_wait_contract_checks {
-
-struct move_only_token final {
-    move_only_token() = default;
-    move_only_token(move_only_token&&) = default;
-    int slot_{0};
-};
-
-struct custom_copy final {
-    custom_copy(const custom_copy&) noexcept {}
-    custom_copy(custom_copy&&) = default;
-};
-
-struct custom_destruction final {
-    custom_destruction(custom_destruction&&) = default;
-    ~custom_destruction() {}
-};
-
-template <typename value_type>
-concept can_store_wait_token = requires { typename ruvia::worker_wait_slot<value_type, ruvia::test::worker_wait_tests::semaphore_state>; };
-
-template <typename value_type>
-concept can_await_wait_token = requires { typename ruvia::worker_single_wait_awaiter<value_type, ruvia::test::worker_wait_tests::semaphore_state>; };
-
-static_assert(can_store_wait_token<void> && can_await_wait_token<void>);
-static_assert(can_store_wait_token<int*> && can_await_wait_token<int*>);
-static_assert(can_store_wait_token<std::monostate> && can_await_wait_token<std::monostate>);
-static_assert(can_store_wait_token<move_only_token> && can_await_wait_token<move_only_token>);
-static_assert(!can_store_wait_token<std::string> && !can_await_wait_token<std::string>);
-static_assert(!can_store_wait_token<custom_copy> && !can_await_wait_token<custom_copy>);
-static_assert(!can_store_wait_token<custom_destruction> && !can_await_wait_token<custom_destruction>);
-static_assert(!can_store_wait_token<const void> && !can_await_wait_token<const void>);
-
-template <typename value_type>
-concept unary_addressable = requires(value_type& value) { &value; };
-
-}  // namespace worker_wait_contract_checks
-
-TEST(Ruvia, one_shot_void_and_moved_receiver_worker_contract) {
-    static_assert(ruvia::one_shot_payload<void>);
-    static_assert(ruvia::one_shot_value<void>);
-    static_assert(ruvia::one_shot_value<std::unique_ptr<int>>);
-    static_assert(!ruvia::one_shot_payload<const int>);
-    static_assert(!ruvia::one_shot_payload<int&>);
-    static_assert(!noexcept(std::declval<const ruvia::one_shot_receiver<void>&>().worker()));
-    static_assert(!noexcept(std::declval<const ruvia::one_shot_receiver<int>&>().worker()));
-
-    asio::io_context io_context;
-    auto attachment = ruvia::event_loop_attachment(io_context, {.queue_capacity_ = 8});
-    const auto loop = attachment.loop();
-    const auto worker = loop.worker();
-
-    // Moved-from receivers throw std::logic_error on worker().
-    {
-        auto [completion, receiver] = ruvia::make_one_shot<void>(worker);
-        EXPECT_EQ(receiver.worker().id(), worker.id());
-        auto moved = std::move(receiver);
-        EXPECT_FALSE(receiver.valid());
-        EXPECT_THROW((void)receiver.worker(), std::logic_error);
-        moved.close();
-        EXPECT_EQ(completion.send().status(), ruvia::one_shot_send_status::receiver_closed);
-    }
-
-    bool ready_delivered = false;
-    bool async_delivered = false;
-    const auto exercise = [&]() -> ruvia::task<void> {
-        // Ready before wait + duplicate complete rejected.
-        {
-            auto [completion, receiver] = ruvia::make_one_shot<void>(worker);
-            const auto first = completion.send();
-            EXPECT_TRUE(first.accepted());
-            EXPECT_EQ(completion.send().status(), ruvia::one_shot_send_status::already_sent);
-            auto waited = co_await receiver.wait();
-            EXPECT_TRUE(waited.ok());
-            waited.value();
-            std::move(waited).take_value();
-            ready_delivered = true;
-        }
-
-        // Suspended wait woken by foreign thread complete().
-        {
-            auto [completion, receiver] = ruvia::make_one_shot<void>(worker);
-            std::jthread producer([comp = std::move(completion)] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                EXPECT_TRUE(comp.send().accepted());
-            });
-            auto waited = co_await receiver.wait();
-            async_delivered = waited.ok();
-        }
-    };
-    ruvia::test::run_worker_tasks(attachment, exercise());
-    EXPECT_TRUE(ready_delivered);
-    EXPECT_TRUE(async_delivered);
-
-    // Owner worker stopping rejects one_shot<void>::complete() with worker_stopping.
-    {
-        asio::io_context stopping_io;
-        auto stopping_attachment = ruvia::event_loop_attachment(stopping_io, {.queue_capacity_ = 4});
-        const auto stopping_loop = stopping_attachment.loop();
-        auto [completion, receiver] = ruvia::make_one_shot<void>(stopping_loop.worker());
-        stopping_attachment.request_stop();
-        stopping_attachment.run();
-        EXPECT_EQ(completion.send().status(), ruvia::one_shot_send_status::worker_stopping);
-        static_cast<void>(receiver);
-    }
-}
-
-TEST(Ruvia, deferred_wake_linear_move_status_validation_and_typed_on_leave) {
-    using ruvia::test::worker_wait_tests::semaphore_state;
-    using slot_type = ruvia::worker_wait_slot<std::monostate, semaphore_state>;
-    using wake_type = slot_type::deferred_wake;
-    using awaiter_type = ruvia::worker_single_wait_awaiter<std::monostate, semaphore_state>;
-
-    static_assert(!std::is_copy_constructible_v<wake_type>);
-    static_assert(!std::is_copy_assignable_v<wake_type>);
-    static_assert(std::is_nothrow_move_constructible_v<wake_type>);
-    static_assert(std::is_nothrow_move_assignable_v<wake_type>);
-    static_assert(!std::is_move_constructible_v<slot_type>);
-    static_assert(!std::is_move_assignable_v<slot_type>);
+TEST(Ruvia, intrusive_waiter_fifo_suspend_race_and_typed_on_leave) {
     static_assert(!std::is_copy_constructible_v<ruvia::intrusive_waiter_fifo<ruvia::pool_lease_acquire_operation>>);
     static_assert(!std::is_move_constructible_v<ruvia::intrusive_waiter_fifo<ruvia::pool_lease_acquire_operation>>);
-    static_assert(!worker_wait_contract_checks::unary_addressable<awaiter_type>);
-    static_assert(!noexcept(std::declval<slot_type&>().complete(ruvia::wait_status::value)));
-    static_assert(!noexcept(std::declval<awaiter_type&>().complete_ready(ruvia::wait_status::value)));
-
     static_assert(ruvia::suspend_race_value<void>);
     static_assert(ruvia::suspend_race_value<int>);
     static_assert(!ruvia::suspend_race_value<const int>);
@@ -2271,17 +1169,7 @@ TEST(Ruvia, deferred_wake_linear_move_status_validation_and_typed_on_leave) {
     const auto loop = attachment.loop();
     const auto worker = loop.worker();
 
-    // Null affinity message off-worker throws std::logic_error cleanly without UB.
-    {
-        auto state = ruvia::make_worker_wait_state<semaphore_state>(worker, 0);
-        awaiter_type off_worker_wait(state, {});
-        EXPECT_THROW(off_worker_wait.start(nullptr), std::logic_error);
-    }
-
     int left_count = 0;
-    bool slot_preserved_on_invalid_status = false;
-    ruvia::wait_status delivered_after_move = ruvia::wait_status::closed;
-
     struct leave_probe final {
         int* count_{};
         void on_leave() noexcept {
@@ -2290,70 +1178,6 @@ TEST(Ruvia, deferred_wake_linear_move_status_validation_and_typed_on_leave) {
     };
 
     const auto exercise = [&]() -> ruvia::task<void> {
-        auto state = ruvia::make_worker_wait_state<semaphore_state>(worker, 0);
-
-        // An invalid completion must leave a published wait available for delivery.
-        {
-            awaiter_type direct_wait(state, {});
-            direct_wait.start(nullptr);
-            EXPECT_THROW(direct_wait.complete_ready(ruvia::wait_status::value), std::invalid_argument);
-            auto lock = state->lock_state();
-            EXPECT_FALSE(direct_wait.complete_or_publish(nullptr));
-            EXPECT_THROW((void)state->wait_slot().complete(ruvia::wait_status{255}), std::invalid_argument);
-            EXPECT_TRUE(state->wait_slot().occupied());
-        }
-
-        struct custom_awaiter final {
-            explicit custom_awaiter(std::shared_ptr<semaphore_state> st) noexcept :
-                wait_(std::move(st), {}) {}
-            [[nodiscard]] bool await_ready() {
-                wait_.start(nullptr);
-                auto lock = wait_.state().lock_state();
-                return wait_.complete_or_publish(nullptr);
-            }
-            [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-                return wait_.suspend(continuation);
-            }
-            [[nodiscard]] ruvia::wait_result<std::monostate> await_resume() {
-                return wait_.take_value();
-            }
-            awaiter_type wait_;
-        };
-
-        ruvia::task_group scope(worker);
-        scope.spawn([](std::shared_ptr<semaphore_state> st, ruvia::wait_status& status_out) -> ruvia::task<void> {
-            const auto res = co_await custom_awaiter(std::move(st));
-            status_out = res.status();
-        }(state, delivered_after_move));
-
-        // Occupied slot rejects a second complete_or_publish(nullptr) cleanly,
-        // and slot.complete(wait_status::value) throws without detaching the waiter.
-        {
-            awaiter_type second_wait(state, {});
-            second_wait.start(nullptr);
-            auto lock = state->lock_state();
-            EXPECT_THROW((void)second_wait.complete_or_publish(nullptr), std::logic_error);
-            EXPECT_THROW((void)state->wait_slot().complete(ruvia::wait_status::value), std::invalid_argument);
-            slot_preserved_on_invalid_status = state->wait_slot().occupied();
-        }
-
-        // Linear move construction, move assignment, and self-move assignment of deferred_wake.
-        wake_type first_wake;
-        {
-            auto lock = state->lock_state();
-            first_wake = state->wait_slot().complete(ruvia::wait_result<std::monostate>::from_value(std::monostate{}));
-        }
-        wake_type moved_constructed(std::move(first_wake));
-        first_wake.wake();  // Moved-from wake is a no-op.
-        wake_type assigned_wake;
-        assigned_wake = std::move(moved_constructed);
-        moved_constructed.wake();  // Moved-from wake is a no-op.
-        auto* self_alias = &assigned_wake;
-        assigned_wake = std::move(*self_alias);
-        assigned_wake.wake();
-        co_await scope.join();
-
-        // Compile-time member binding set_on_leave<&leave_probe::on_leave>(probe).
         ruvia::pool_lease_scheduler scheduler(1, worker);
         EXPECT_EQ(scheduler.worker().id(), worker.id());
         const auto held = scheduler.try_acquire();
@@ -2372,8 +1196,6 @@ TEST(Ruvia, deferred_wake_linear_move_status_validation_and_typed_on_leave) {
         scheduler.release(*held);
     };
     ruvia::test::run_worker_tasks(attachment, exercise());
-    EXPECT_TRUE(slot_preserved_on_invalid_status);
-    EXPECT_EQ(delivered_after_move, ruvia::wait_status::value);
     EXPECT_EQ(left_count, 1);
 }
 

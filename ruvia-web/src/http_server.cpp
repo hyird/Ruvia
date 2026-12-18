@@ -15,8 +15,15 @@ namespace {
 
 // The one add chain of every host: inputs are owned before the cold task
 // exists, so a dropped task still closes inherited sockets and cleanses secrets.
-template <typename backend_type>
-task<prepared_listener> prepare_owned(backend_type& backend, worker_ref caller, detail::owned_listen_configs input) {
+template <typename backend_type, typename config_arg>
+task<prepared_listener> prepare_owned(backend_type& backend, worker_ref caller, config_arg&& configs) {
+    auto input = [&] {
+        if constexpr (std::same_as<backend_type, detail::http_server_group_state>) {
+            return backend.own_listener_configs(std::forward<config_arg>(configs));
+        } else {
+            return backend.own(std::forward<config_arg>(configs));
+        }
+    }();
     auto transaction = detail::prepared_listener_access::make(caller);
     return detail::prepared_listener_access::launch(transaction, backend.add(std::move(caller), std::move(input), transaction));
 }
@@ -76,12 +83,10 @@ http_server::~http_server() {
     state_->close();
 }
 task<prepared_listener> http_server::prepare_listeners(argument_list<listen_config> configs) & {
-    auto input = state_->own_listener_configs(configs.span());
-    return prepare_owned(*state_, worker(), std::move(input));
+    return prepare_owned(*state_, worker(), configs.span());
 }
 task<void> http_server::add_listener(listen_config config) & {
-    auto input = state_->own_listener_configs(std::ref(config));
-    return detail::prepared_listener_access::add(prepare_owned(*state_, worker(), std::move(input)));
+    return detail::prepared_listener_access::add(prepare_owned(*state_, worker(), std::ref(config)));
 }
 task<void> http_server::add_connection_service(listen_config config) & {
     const auto state = state_;
@@ -105,8 +110,7 @@ task<void> http_server::wait_connections_closed(const listener_endpoint& endpoin
     return state_->wait_connections(worker(), detail::listener_target(endpoint), std::move(options));
 }
 task<void> http_server::replace_tls_identities(const listener_endpoint& endpoint, tls_config config) & {
-    detail::owned_tls_config input(std::move(config));
-    return state_->replace_tls(worker(), detail::listener_target(endpoint), std::move(input));
+    return state_->replace_tls(worker(), detail::listener_target(endpoint), detail::owned_tls_config(std::move(config)));
 }
 #ifndef _WIN32
 task<listener_sockets> http_server::duplicate_listener_sockets(const listener_endpoint& endpoint) const& {
@@ -128,12 +132,10 @@ listener_controls::listener_controls(std::shared_ptr<detail::listener_backend> b
     backend_(std::move(backend)) {}
 listener_controls::~listener_controls() = default;
 task<prepared_listener> listener_controls::prepare_listeners(worker_ref caller, argument_list<listen_config> configs) & {
-    auto input = backend_->own(configs.span());
-    return prepare_owned(*backend_, std::move(caller), std::move(input));
+    return prepare_owned(*backend_, std::move(caller), configs.span());
 }
 task<void> listener_controls::add_listener(worker_ref caller, listen_config config) & {
-    auto input = backend_->own(std::ref(config));
-    return detail::prepared_listener_access::add(prepare_owned(*backend_, std::move(caller), std::move(input)));
+    return detail::prepared_listener_access::add(prepare_owned(*backend_, std::move(caller), std::ref(config)));
 }
 task<void> listener_controls::remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options) & {
     return backend_->remove(std::move(caller), detail::listener_target(endpoint), options);
@@ -142,8 +144,7 @@ task<void> listener_controls::wait_connections_closed(worker_ref caller, const l
     return backend_->wait_connections(std::move(caller), detail::listener_target(endpoint), std::move(options));
 }
 task<void> listener_controls::replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) & {
-    detail::owned_tls_config input(std::move(config));
-    return backend_->replace_tls(std::move(caller), detail::listener_target(endpoint), std::move(input));
+    return backend_->replace_tls(std::move(caller), detail::listener_target(endpoint), detail::owned_tls_config(std::move(config)));
 }
 task<bool> listener_controls::close_connection(worker_ref caller, std::uint64_t connection_id) & {
     return backend_->close_connection(std::move(caller), connection_id);

@@ -1,30 +1,8 @@
 #pragma once
 
-// Offloading blocking work off a worker thread.
-//
-// A Ruvia worker is one thread driving one io_context, and every connection it
-// accepted is dispatched on that thread. A handler that blocks -- hashing a
-// password, calling a synchronous third-party SDK, rendering a template,
-// touching a slow file -- freezes every other connection on that worker for as
-// long as it blocks. Nothing about the coroutine machinery can hide that: the
-// thread is simply not running the event loop any more.
-//
-// A blocking_pool is the escape hatch: a fixed set of ordinary threads with a
-// bounded queue. run_blocking() hands the callable to that pool, suspends the
-// calling coroutine, and resumes it on its own worker once the result comes
-// back -- so the worker keeps serving other connections meanwhile.
-//
-// The callable runs on a foreign thread and outlives nothing: it must own
-// everything it touches (capture by value or move), and it must not touch the
-// context or any other worker-owned state. Nothing in C++
-// enforces that -- the pool cannot see through a lambda's captures -- and a
-// worker that stops while a task is still running does not wait for it, so a
-// captured reference into a request is a use-after-free waiting to happen.
-//
-// A pool task must not wait on the same pool. The threads are a fixed set, so
-// tasks that block until other tasks finish can occupy every one of them at
-// once and deadlock -- the queue would drain only once a running task returns,
-// and none can. Submitting without waiting is fine; waiting is not.
+// Offloading blocking work off worker threads onto a fixed-size thread pool.
+// Callables run on a foreign thread (must own all state, never touch worker
+// state, and must not synchronously wait on the same pool).
 
 #include <concepts>
 #include <coroutine>
@@ -73,27 +51,19 @@ template <blocking_result_value t_type>
 }  // namespace detail
 
 struct blocking_pool_stats final {
-    // Tasks waiting for a free thread, and tasks a thread is running right now.
     std::size_t queued_{0};
     std::size_t running_{0};
-    // Tasks that ran to completion, whether or not the callable threw.
     std::uint64_t completed_{0};
-    // Tasks refused because no thread and no queue slot were free. This is the
-    // sizing signal: a growing count means thread_count or queue_capacity is too
-    // small for the offered load.
+    // Refused because no thread and no queue slot were free.
     std::uint64_t rejected_{0};
-    // Tasks that never ran because the pool was stopping -- dropped from the
-    // queue by request_stop(), or posted after it. Shutdown accounting, kept apart
-    // from `rejected` so it cannot be mistaken for overload.
+    // Dropped or rejected because the pool was stopping.
     std::uint64_t discarded_{0};
 };
 
-// Fixed threads, bounded queue. Construction starts the threads. Destruction
-// and join() stop accepting work, discard queued tasks, and wait for every
-// thread to finish. Self-locking join() throws std::logic_error when called on
-// a pool thread, during a reserved post, or on a worker currently bound to
-// this pool; destroying the pool from those contexts terminates.
-// A cold offload observes the original pool state without retaining its queue.
+// Fixed threads, bounded queue. Construction starts the threads; join() and
+// destruction stop accepting, discard queued tasks, and join all threads.
+// Self-join from a pool thread, reserved post, or bound worker throws
+// std::logic_error (destruction terminates).
 class blocking_pool final {
 public:
     explicit blocking_pool(blocking_pool_options options = {});
@@ -108,23 +78,13 @@ public:
     [[nodiscard]] std::size_t queue_capacity() const noexcept;
     [[nodiscard]] blocking_pool_stats stats() const noexcept;
 
-    // Safe from any thread. Admission is reserved before the callable moves
-    // into the queue; a rejection (queue_full, or stopping, including a
-    // stop that lands during that move) returns the callable untouched in the
-    // result, so the caller decides where it is destroyed. Callable moves and
-    // destruction may query stats(), post(), or request_stop(). Admission
-    // includes posts whose callable move has not finished.
+    // Thread-safe. Reserves admission before moving work; rejection returns
+    // work untouched. Callable moves/destruction may reenter stats/post/stop.
     [[nodiscard]] post_result<> post(move_only_function<void()> work);
 
-    // Stops accepting, discards tasks that have not started, and wakes the
-    // threads. Tasks already running are not interrupted -- a blocking call
-    // cannot be -- but nothing waits for their queued successors. Idempotent
-    // and safe from any thread.
+    // Idempotent, thread-safe. Discards queued tasks; running tasks finish.
     void request_stop() noexcept;
-    // Stops the pool and waits for its threads to leave their loops. Throws
-    // std::logic_error before changing the pool's state if called on a pool
-    // thread, during a reserved post, or on a worker currently bound to this
-    // pool.
+    // Stops and joins threads; throws std::logic_error on self-join contexts.
     void join();
 
 private:
@@ -683,71 +643,44 @@ template <blocking_callable fn_type>
         std::static_pointer_cast<blocking_offload_state<result_type>>(std::move(admission.state_)));
 }
 
-}  // namespace detail
-
-// Runs `fn` on the blocking pool the worker's event loop borrows and resumes
-// the caller on `worker` with a typed result. Queue pressure, a worker without
-// a pool, shutdown, cancellation and timeout remain inspectable statuses; the
-// callable's own exception is retained in the result.
-//
-// The returned task must be awaited on `worker` -- that is the thread the
-// coroutine resumes on and the only thread the result is touched from;
-// awaiting it elsewhere throws std::logic_error before `fn` is posted. `fn`
-// is moved into the pool and runs on a foreign thread: it must own everything
-// it uses (see the file header).
-//
-// options.timeout_ bounds the caller, not a started callable: a blocking call
-// cannot be interrupted, so an already-started pool thread stays occupied until
-// `fn` returns. A queued callable whose wait ends before a pool thread picks it
-// up is skipped without running. A relative timeout starts when the task
-// starts; an absolute one shares a deadline with the caller's other phases.
-// options.stop_token_ cancels the wait the same way.
-//
-// Never throws for a rejection; the status says what happened. A worker
-// without a pool, a stop token that is already stopped, or a deadline that has
-// passed rejects without posting `fn`. Use std::move(result).take_value()
-// to turn a rejection into an exception and to rethrow the callable's own
-// exception.
 template <blocking_callable fn_type>
-[[nodiscard]] auto run_blocking(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    if (detail::is_null_callable(fn)) {
+[[nodiscard]] auto launch_blocking(worker_ref worker_value, fn_type&& fn, operation_options options, blocking_wait_mode mode, std::optional<std::weak_ptr<blocking_pool_access::state_type>> explicit_pool = std::nullopt) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    if (is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach);
+    return run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), mode, std::move(explicit_pool));
+}
+
+}  // namespace detail
+
+// Runs `fn` on the worker's blocking pool (or explicit `pool`) and resumes on
+// `worker_value`. Must be awaited on `worker_value` (else throws
+// std::logic_error before posting). Rejections return a blocking_status without
+// throwing; callable exceptions are retained in blocking_result.
+// Timeout/stop_token bound waiting (a started callable runs to completion and
+// its result is discarded); empty callables throw std::invalid_argument eagerly.
+template <blocking_callable fn_type>
+[[nodiscard]] auto run_blocking(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach);
 }
 
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking(blocking_pool& pool, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    if (detail::is_null_callable(fn)) {
-        throw std::invalid_argument("blocking operation requires a callable");
-    }
     // Snapshot before moving fn: its move constructor may retire the pool.
-    std::weak_ptr target = detail::blocking_pool_access::state(pool);
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach, std::move(target));
+    return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::detach, std::weak_ptr(detail::blocking_pool_access::state(pool)));
 }
 
-// Like run_blocking(), except options.timeout_, options.stop_token_, and
-// `worker_value` stopping only end the call before a pool thread starts
-// executing `fn`. Once a pool thread has claimed `fn`, the caller stays
-// suspended until `fn` finishes executing and its captures are destroyed
-// (even if `worker_value` stops in the meantime), so exclusive files,
-// buffers, or leases touched by `fn` are not accessed concurrently by the
-// caller's cleanup path.
+// Like run_blocking(), except once a pool thread claims `fn`, timeout/stop/
+// worker_stopping do not detach: the caller stays suspended until `fn` returns
+// and destroys its captures.
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking_joined(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    if (detail::is_null_callable(fn)) {
-        throw std::invalid_argument("blocking operation requires a callable");
-    }
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join);
+    return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join);
 }
 
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking_joined(blocking_pool& pool, worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
-    if (detail::is_null_callable(fn)) {
-        throw std::invalid_argument("blocking operation requires a callable");
-    }
-    std::weak_ptr target = detail::blocking_pool_access::state(pool);
-    return detail::run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join, std::move(target));
+    return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_wait_mode::join, std::weak_ptr(detail::blocking_pool_access::state(pool)));
 }
 
 }  // namespace ruvia

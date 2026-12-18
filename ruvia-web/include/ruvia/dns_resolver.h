@@ -188,10 +188,6 @@ public:
     [[nodiscard]] dns_resolve_operation resolve(host_type&& host, port_number port, const operation_deadline& timeout, dns_resolve_options resolve_options, stop_token stop = {}) & RUVIA_LIFETIMEBOUND {
         return resolve_impl(std::forward<host_type>(host), port, timeout, resolve_options, std::move(stop), false);
     }
-    template <typename host_type>
-    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, stop_token = {}) && = delete;
-    template <typename host_type>
-    dns_resolve_operation resolve(host_type&&, port_number, const operation_deadline&, dns_resolve_options, stop_token = {}) && = delete;
 
     void invalidate_cache(std::string_view host, std::optional<port_number> port = std::nullopt, std::optional<dns_address_family> family = std::nullopt);
     void clear_cache();
@@ -320,7 +316,6 @@ public:
     happy_eyeballs_dialer& operator=(const happy_eyeballs_dialer&) = delete;
 
     [[nodiscard]] task<happy_eyeballs_result> connect() & RUVIA_LIFETIMEBOUND;
-    task<happy_eyeballs_result> connect() && = delete;
     void cancel() noexcept;
 
 private:

@@ -58,14 +58,12 @@ public:
     // operations throw std::logic_error and its accessors return none and
     // zero. A second call throws std::logic_error.
     [[nodiscard]] websocket open() & RUVIA_LIFETIMEBOUND;
-    websocket open() && = delete;
 
     // Ends the session gracefully: sends a Close with `options` unless one
     // was sent or the session ended, then waits for the peer's Close within
     // the close-handshake timeout. Throws like websocket::close(), and
     // std::logic_error while a websocket output operation is running.
     [[nodiscard]] task<void> close(websocket_close_options options = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> close(websocket_close_options = {}) && = delete;
 
     // Ends a session that is still open by aborting the transport, then waits
     // for every websocket operation and heartbeat write to finish, and
@@ -73,7 +71,6 @@ public:
     // completed close handshake leaves the transport to its owner: a server
     // closes the TCP connection first (RFC 6455 section 7.1.1).
     [[nodiscard]] task<void> join() & RUVIA_LIFETIMEBOUND;
-    task<void> join() && = delete;
 
 private:
     friend struct detail::websocket_runtime_access;

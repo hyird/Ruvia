@@ -20,10 +20,10 @@
 #include <gtest/gtest.h>
 
 #include "http2_fixture.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_codec_memory.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
+#include "support/http2_hpack_fixture.h"
 
 namespace {
 
@@ -182,7 +182,7 @@ TEST(Ruvia, http2_public_server_request_joins_cookie_crumbs_without_empty_member
         auto server = server_without_preface();
         auto block = request_block("GET", "/");
         for (const auto crumb : test_case.crumbs_) {
-            ruvia::hpack_encoder::encode_header(block, "cookie", crumb);
+            ruvia::test::hpack_encoder::encode_header(block, "cookie", crumb);
         }
         auto wire = client_preface();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
@@ -197,17 +197,17 @@ TEST(Ruvia, http2_public_server_request_joins_cookie_crumbs_without_empty_member
 TEST(Ruvia, http2_interleaved_cookies_preserve_host_fallback_and_regular_field_order) {
     auto server = ruvia::http2_connection::server({});
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/items?q=1");
-    ruvia::hpack_encoder::encode_header(block, "x-tag", "before");
-    ruvia::hpack_encoder::encode_header(block, "cookie", "a=1");
-    ruvia::hpack_encoder::encode_header(block, "cookie", "b=2");
-    ruvia::hpack_encoder::encode_header(block, "host", "example.test");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "https");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", "/items?q=1");
+    ruvia::test::hpack_encoder::encode_header(block, "x-tag", "before");
+    ruvia::test::hpack_encoder::encode_header(block, "cookie", "a=1");
+    ruvia::test::hpack_encoder::encode_header(block, "cookie", "b=2");
+    ruvia::test::hpack_encoder::encode_header(block, "host", "example.test");
     const std::string session = "session=" + std::string(256, 'x');
-    ruvia::hpack_encoder::encode_header(block, "cookie", session);
-    ruvia::hpack_encoder::encode_header(block, "x-tag", "after");
-    ruvia::hpack_encoder::encode_header(block, "cookie", "c=3");
+    ruvia::test::hpack_encoder::encode_header(block, "cookie", session);
+    ruvia::test::hpack_encoder::encode_header(block, "x-tag", "after");
+    ruvia::test::hpack_encoder::encode_header(block, "cookie", "c=3");
     auto wire = client_preface();
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
     ASSERT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
@@ -474,7 +474,7 @@ TEST(Ruvia, http2_public_queued_request_reset_preserves_later_compressed_fields)
 TEST(Ruvia, http2_public_outbound_table_changes_keep_bounded_decoder_state) {
     ruvia::test::output_relay relay;
     auto [client, server] = connected_peers(relay);
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     unsigned generation = 0;
     for (const std::uint32_t capacity : {4096U, 0U, 65536U, 0U, 4096U}) {
         const auto settings = settings_frame(setting_payload(ruvia::http2_setting_id::header_table_size, capacity));
@@ -505,7 +505,7 @@ TEST(Ruvia, http2_public_outbound_table_changes_keep_bounded_decoder_state) {
                 }
                 return true;
             });
-            EXPECT_EQ(failure, ruvia::hpack_decode_status::accepted);
+            EXPECT_EQ(failure, ruvia::test::hpack_decode_status::accepted);
             EXPECT_EQ(matched, 2U);
         }
     }
@@ -515,6 +515,8 @@ TEST(Ruvia, http2_public_outbound_table_changes_keep_bounded_decoder_state) {
 TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed) {
     ruvia::test::output_relay relay;
     auto [client, server] = connected_peers(relay);
+    ruvia::test::hpack_decoder request_decoder;
+    ruvia::test::hpack_decoder response_decoder;
     const std::array credentials{ruvia::http_header_view{"Authorization", "Bearer test-only"}, ruvia::http_header_view{"Proxy-Authorization", "Basic dGVzdC1vbmx5"}, ruvia::http_header_view{"Cookie", "test-only=value"}};
     constexpr std::array<std::string_view, 3> wire_names{"authorization", "proxy-authorization", "cookie"};
     for (unsigned round = 0; round != 2; ++round) {
@@ -522,10 +524,19 @@ TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed)
         ASSERT_TRUE(submitted.has_value());
         const auto request_wire = ruvia::test::drain_output(client);
         const auto request_block = single_header_block(request_wire);
-        for (std::size_t i = 0; i < credentials.size(); ++i) {
-            std::string never_indexed;
-            ruvia::hpack_encoder::encode_header(never_indexed, wire_names[i], credentials[i].value());
-            EXPECT_NE(request_block.find(never_indexed), std::string_view::npos);
+        std::array<bool, 3> matched{};
+        ASSERT_EQ(request_decoder.decode(request_block, [&](std::string_view name, std::string_view value, bool never_indexed) {
+            for (std::size_t i = 0; i < wire_names.size(); ++i) {
+                if (name == wire_names[i] && value == credentials[i].value()) {
+                    EXPECT_TRUE(never_indexed);
+                    matched[i] = true;
+                }
+            }
+            return true;
+        }),
+            ruvia::test::hpack_decode_status::accepted);
+        for (const bool seen : matched) {
+            EXPECT_TRUE(seen);
         }
         ASSERT_TRUE(server.feed(request_wire) == ruvia::http2_feed_status::accepted);
         auto request_event = server.next_event();
@@ -543,9 +554,16 @@ TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed)
         response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
         ASSERT_TRUE(submit_buffered_response(server, head->stream_id(), response) == ruvia::http_submit_status::accepted);
         const auto response_wire = ruvia::test::drain_output(server);
-        std::string never_indexed;
-        ruvia::hpack_encoder::encode_header(never_indexed, "set-cookie", "test-only=value; Path=/");
-        EXPECT_NE(single_header_block(response_wire).find(never_indexed), std::string_view::npos);
+        bool saw_set_cookie = false;
+        ASSERT_EQ(response_decoder.decode(single_header_block(response_wire), [&](std::string_view name, std::string_view value, bool never_indexed) {
+            if (name == "set-cookie" && value == "test-only=value; Path=/") {
+                EXPECT_TRUE(never_indexed);
+                saw_set_cookie = true;
+            }
+            return true;
+        }),
+            ruvia::test::hpack_decode_status::accepted);
+        EXPECT_TRUE(saw_set_cookie);
         ASSERT_TRUE(client.feed(response_wire) == ruvia::http2_feed_status::accepted);
         auto response_event = client.next_event();
         ASSERT_TRUE(response_event && response_event->response_head() != nullptr);
@@ -640,7 +658,7 @@ TEST(Ruvia, http2_public_retried_data_and_trailers_keep_hpack_state_across_windo
             EXPECT_EQ(header_runs, 1u);
             EXPECT_TRUE(headers_complete);
             EXPECT_TRUE(encoded.starts_with('\x20'));
-            ruvia::hpack_decoder decoder;
+            ruvia::test::hpack_decoder decoder;
             decoder.set_max_dynamic_table_size(0);
             unsigned field_count = 0;
             const auto decoded = decoder.decode(encoded, [&](std::string_view name, std::string_view field_value) {
@@ -649,7 +667,7 @@ TEST(Ruvia, http2_public_retried_data_and_trailers_keep_hpack_state_across_windo
                 EXPECT_EQ(field_value, expected);
                 return true;
             });
-            EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
+            EXPECT_EQ(decoded, ruvia::test::hpack_decode_status::accepted);
             EXPECT_EQ(field_count, 1u);
             EXPECT_TRUE(!server.send_window_state(1));
         }
@@ -793,13 +811,13 @@ TEST(Ruvia, http2_public_exact_length_response_keeps_trailers_with_its_own_strea
 
     auto wire = settings_frame();
     std::string block;
-    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
-    ruvia::hpack_encoder::encode_header(block, "content-length", "3");
-    ruvia::hpack_encoder::encode_header(block, "trailer", "Content-Digest, ETag");
+    ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+    ruvia::test::hpack_encoder::encode_header(block, "content-length", "3");
+    ruvia::test::hpack_encoder::encode_header(block, "trailer", "Content-Digest, ETag");
     append_header_section(wire, 1, block, false, false);
     block.clear();
-    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
-    ruvia::hpack_encoder::encode_header(block, "content-length", "4");
+    ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+    ruvia::test::hpack_encoder::encode_header(block, "content-length", "4");
     append_header_section(wire, sibling_id, block, false, false);
     append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "ab");
     append_frame(wire, ruvia::http2_frame_type::data, 0x1, sibling_id, "next");
@@ -837,8 +855,8 @@ TEST(Ruvia, http2_public_exact_length_response_keeps_trailers_with_its_own_strea
     constexpr std::string_view digest = "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:";
     wire.clear();
     block.clear();
-    ruvia::hpack_encoder::encode_header(block, "content-digest", digest);
-    ruvia::hpack_encoder::encode_header(block, "etag", "\"v1\"");
+    ruvia::test::hpack_encoder::encode_header(block, "content-digest", digest);
+    ruvia::test::hpack_encoder::encode_header(block, "etag", "\"v1\"");
     append_header_section(wire, 1, block, true, true);
     ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
     const auto end = client.next_event();
@@ -1354,7 +1372,7 @@ TEST(Ruvia, http2_public_encoded_header_budget_applies_to_each_frame_of_a_block)
     constexpr std::uint8_t end_headers = 0x4;
     constexpr std::uint8_t padded = 0x8;
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":status", "299");
+    ruvia::test::hpack_encoder::encode_header(block, ":status", "299");
     ASSERT_GT(block.size(), 1U);
 
     for (const bool fragmented : {false, true}) {
@@ -1688,11 +1706,11 @@ TEST(Ruvia, http2_received_response_trailer_count_is_bounded) {
         auto client = prepared_client();
         auto wire = settings_frame();
         std::string block;
-        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
         append_header_section(wire, 1, block, false, false);
         block.clear();
         for (std::size_t i = 0; i < count; ++i) {
-            ruvia::hpack_encoder::encode_header(block, "server-timing", "db;dur=5");
+            ruvia::test::hpack_encoder::encode_header(block, "server-timing", "db;dur=5");
         }
         append_header_section(wire, 1, block, true, false);
         ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);

@@ -57,7 +57,11 @@
 namespace ruvia {
 namespace detail {
 
-void append_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
+void set_client_request_header(std::vector<http_header>& headers, std::string_view name, std::string_view value) {
+    editable_http_headers(headers).set(name, value);
+}
+
+void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
     const auto old_size = headers.size();
     const auto available = headers.max_size() - old_size;
     if (fields.size() > available) {
@@ -77,6 +81,14 @@ void append_request_headers(std::vector<http_header>& headers, std::span<const h
         }
         throw;
     }
+}
+
+void configure_client_request_options(http_client_request_options& target, std::shared_ptr<http_client_informational_callback>* informational_callback, http_client_request_options&& options) {
+    validate_http_client_request_options(options);
+    if (informational_callback != nullptr) {
+        *informational_callback = share_http_client_informational(std::move(options.informational_));
+    }
+    target = std::move(options);
 }
 
 http_client_request_storage::http_client_request_storage(std::string method, std::string target) noexcept :
@@ -170,6 +182,33 @@ void validate_non_authority_route_overrides(const std::optional<std::string>& di
     }
 }
 
+template <typename options_type>
+void assign_stored_request_options(http_client_stored_request_options& target, options_type&& options) {
+    // Binding every member keeps this conversion exhaustive: a new option fails to compile here.
+    auto&& [decode_content, field_source, fresh_connection, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
+    (void)informational;
+    validate_non_authority_route_overrides(dial_host, dial_port, server_name, versions);
+    target.decode_content_ = decode_content;
+    target.field_source_ = field_source;
+    target.fresh_connection_ = fresh_connection;
+    target.timeouts_ = timeouts;
+    if constexpr (!std::is_lvalue_reference_v<options_type>) {
+        if (authority) {
+            target.authority_.emplace(std::move(*authority));
+        }
+        target.dial_host_ = std::move(dial_host);
+        target.server_name_ = std::move(server_name);
+    } else {
+        if (authority) {
+            target.authority_.emplace(*authority);
+        }
+        target.dial_host_ = dial_host;
+        target.server_name_ = server_name;
+    }
+    target.dial_port_ = dial_port;
+    target.versions_ = versions;
+}
+
 }  // namespace
 
 void validate_http_client_request_options(const http_client_request_options& options) {
@@ -199,38 +238,11 @@ void validate_http_client_route_options(const http_client_request_options& optio
 }
 
 http_client_stored_request_options::http_client_stored_request_options(const http_client_request_options& options) {
-    // Binding every member keeps this conversion exhaustive: a new option fails to compile here.
-    const auto& [decode_content, field_source, fresh_connection, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
-    (void)informational;
-    validate_non_authority_route_overrides(dial_host, dial_port, server_name, versions);
-    decode_content_ = decode_content;
-    field_source_ = field_source;
-    fresh_connection_ = fresh_connection;
-    timeouts_ = timeouts;
-    if (authority) {
-        authority_.emplace(*authority);
-    }
-    dial_host_ = dial_host;
-    dial_port_ = dial_port;
-    server_name_ = server_name;
-    versions_ = versions;
+    assign_stored_request_options(*this, options);
 }
 
 http_client_stored_request_options::http_client_stored_request_options(http_client_request_options&& options) {
-    auto& [decode_content, field_source, fresh_connection, timeouts, informational, authority, dial_host, dial_port, server_name, versions] = options;
-    (void)informational;
-    validate_non_authority_route_overrides(dial_host, dial_port, server_name, versions);
-    decode_content_ = decode_content;
-    field_source_ = field_source;
-    fresh_connection_ = fresh_connection;
-    timeouts_ = timeouts;
-    if (authority) {
-        authority_.emplace(std::move(*authority));
-    }
-    dial_host_ = std::move(dial_host);
-    dial_port_ = dial_port;
-    server_name_ = std::move(server_name);
-    versions_ = versions;
+    assign_stored_request_options(*this, std::move(options));
 }
 
 void http_client_request_storage::resolve_route(const http_client_config_storage& config) {
@@ -463,10 +475,9 @@ void validate_tunnel_policy(const http_client_tunnel_config& config, const char*
 }  // namespace
 
 http_client_request::http_client_request(const http_executor& client, std::string_view method, std::string_view path) :
-    client_(client),
+    http_client_request_builder(client),
     method_(method),
     target_(path),
-    headers_(),
     body_() {
     client_.registration_.require_active();
     const auto target_policy = client_.pool_->config().request_target_policy_;
@@ -501,18 +512,6 @@ http_client_request http_executor::options(std::string_view path) const {
     return request("OPTIONS", path);
 }
 
-http_client_request& http_client_request::set_header(std::string_view name, std::string_view value) & {
-    editable_http_headers(headers_).set(name, value);
-    return *this;
-}
-http_client_request& http_client_request::append_header(std::string_view name, std::string_view value) & {
-    headers_.emplace_back(name, value);
-    return *this;
-}
-http_client_request& http_client_request::append_headers(argument_list<http_header_view> fields) & {
-    detail::append_request_headers(headers_, fields.span());
-    return *this;
-}
 http_client_request& http_client_request::query(std::string_view name, std::string_view value) & {
     if (target_ == "*") {
         throw std::invalid_argument("asterisk target cannot contain query parameters");
@@ -533,12 +532,6 @@ http_client_request& http_client_request::query(std::string_view name, std::stri
 http_client_request& http_client_request::body(outbound_bytes value) & {
     body_ = std::move(value).take_text();
     has_body_ = true;
-    return *this;
-}
-http_client_request& http_client_request::configure(http_client_request_options options) & {
-    detail::validate_http_client_request_options(options);
-    informational_callback_ = detail::share_http_client_informational(std::move(options.informational_));
-    request_options_ = std::move(options);
     return *this;
 }
 http_client_request& http_client_request::on_redirect(http_client_redirect_observer observer) & {
@@ -842,11 +835,10 @@ task<tl::expected<http_client_exchange, http_client_failure>> http_client_reques
 }
 
 http_client_tunnel_request::http_client_tunnel_request(const http_executor& client, std::string_view authority, std::string_view target, bool udp) :
-    client_(client),
+    http_client_request_builder(client),
     authority_(authority),
     protocol_(),
     target_(target),
-    headers_(),
     udp_(udp) {}
 http_client_tunnel_request http_executor::connect(std::string_view authority) const {
     registration_.require_active();
@@ -855,24 +847,6 @@ http_client_tunnel_request http_executor::connect(std::string_view authority) co
 http_client_tunnel_request http_executor::connect_udp(std::string_view path) const {
     registration_.require_active();
     return http_client_tunnel_request(*this, pool_->config().authority_, path, true);
-}
-http_client_tunnel_request& http_client_tunnel_request::set_header(std::string_view name, std::string_view value) & {
-    editable_http_headers(headers_).set(name, value);
-    return *this;
-}
-http_client_tunnel_request& http_client_tunnel_request::append_header(std::string_view name, std::string_view value) & {
-    headers_.emplace_back(name, value);
-    return *this;
-}
-http_client_tunnel_request& http_client_tunnel_request::append_headers(argument_list<http_header_view> fields) & {
-    detail::append_request_headers(headers_, fields.span());
-    return *this;
-}
-http_client_tunnel_request& http_client_tunnel_request::configure(http_client_request_options options) & {
-    detail::validate_http_client_request_options(options);
-    informational_callback_ = detail::share_http_client_informational(std::move(options.informational_));
-    request_options_ = std::move(options);
-    return *this;
 }
 http_client_tunnel_request& http_client_tunnel_request::protocol(std::string_view value) & {
     if (udp_) {

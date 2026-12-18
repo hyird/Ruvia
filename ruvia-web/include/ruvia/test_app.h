@@ -192,20 +192,12 @@ public:
         const std::array<detail::controller_registrar, sizeof...(controller_types)> registrars{detail::controller_registrar_of<controller_types>()...};
         return add_controllers(registrars);
     }
-    template <typename... controller_types>
-        requires(sizeof...(controller_types) > 0)
-    test_app& controllers() && = delete;
 
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& set_server_config(server_config) && = delete;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& set_trusted_proxies(trusted_proxy_config) && = delete;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    test_app& clear_trusted_proxies() && = delete;
     test_app& register_http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
-    test_app& register_http_client(http_client_config) && = delete;
     test_app& clear_http_clients() & RUVIA_LIFETIMEBOUND;
-    test_app& clear_http_clients() && = delete;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
     template <typename edit_type>
         requires std::invocable<edit_type&, std::vector<worker_capability_extension>&>
@@ -215,8 +207,6 @@ public:
         };
         return edit_capability_extensions(fn, running_message);
     }
-    template <typename edit_type>
-    test_app& edit_capability_extension(edit_type&&, const char* = "test_app must be configured before its first dispatch()") && = delete;
 
     // The worker event loop and handle this test_app executes on (its private
     // loop for the default constructor, or the borrowed external loop), so
@@ -229,14 +219,11 @@ public:
     const worker_ref& worker() const&& = delete;
 
     test_app& bind_http_client(std::string_view alias, const ruvia::http_client& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
-    test_app& bind_http_client(std::string_view, const ruvia::http_client&) && = delete;
     test_app& bind_http_client(std::string_view, const ruvia::http_client&&) = delete;
     template <typename client_type>
     test_app& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));
     }
-    template <typename client_type>
-    test_app& bind_client_extension(const worker_ref&, borrowed_text, const client_type&) && = delete;
     template <typename client_type>
     test_app& bind_client_extension(const worker_ref&, borrowed_text, const client_type&&) = delete;
 
@@ -244,15 +231,12 @@ public:
     test_app& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
-    template <typename state_type>
-    test_app& bind_worker_state(state_type&) && = delete;
 
     // Dispatches one request through the production route table and returns
     // an independently owned response. Request-level failures become the same error
     // responses a server would send. Handlers execute on one real Ruvia worker,
     // including per-worker state semantics.
     [[nodiscard]] dispatch_response dispatch(const test_request& request) &;
-    dispatch_response dispatch(const test_request&) && = delete;
 
 private:
     friend class dispatch_configuration<test_app>;

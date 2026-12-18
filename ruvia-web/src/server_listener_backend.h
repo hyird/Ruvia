@@ -22,7 +22,6 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/one_shot.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -178,6 +177,15 @@ template <typename post_type>
 struct always_dispatch_control final {
     [[nodiscard]] constexpr bool operator()() const noexcept {
         return true;
+    }
+};
+
+struct caller_shutdown_stop final {
+    worker_shutdown_registration shutdown_registration_;
+    stop_source source_;
+
+    void worker_stopping() noexcept {
+        (void)source_.request_stop();
     }
 };
 
@@ -546,6 +554,10 @@ private:
             pin.emplace(self->pin_running_runtime("connections can be awaited only while the host is running"));
             self->collect_connection_waiters(*pin, target, counts, stops);
         }
+        auto caller_stop = std::make_shared<caller_shutdown_stop>();
+        if (caller.register_shutdown(caller_stop, &caller_shutdown_stop::shutdown_registration_)) {
+            stops.push_back(caller_stop->source_.token());
+        }
         stops.push_back(std::move(options.stop_token_));
         const stop_group stopping(stops);
         std::vector<stop_token>{}.swap(stops);
@@ -561,12 +573,7 @@ private:
             if (busy == nullptr) {
                 co_return;
             }
-            auto [completion, receiver] = make_one_shot<void>(caller);
-            connection_count::subscription registration(std::move(completion));
-            if (!registration.try_link(*busy)) {
-                continue;
-            }
-            const auto result = co_await receiver.wait(wait_options);
+            const auto result = co_await busy->wait_idle(caller, wait_options);
             if (!result.has_value()) {
                 operation_abort_guard::throw_cause(result.status() == wait_status::timed_out ? operation_abort_cause::timed_out : operation_abort_cause::cancelled, "wait_connections_closed");
             }

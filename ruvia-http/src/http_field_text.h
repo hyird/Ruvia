@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -304,30 +303,8 @@ private:
     std::size_t capacity_{inline_capacity};
 };
 
-// The first input byte occupies the low byte, independent of native byte order.
-// The caller must provide at least eight readable bytes.
-[[nodiscard]] inline std::uint64_t load_http_field_value_word(const char* data) noexcept {
-    std::uint64_t bytes;
-    std::memcpy(&bytes, data, sizeof(bytes));
-    if constexpr (std::endian::native == std::endian::big) {
-        bytes = 0;
-        for (std::size_t index = 0; index < sizeof(bytes); ++index) {
-            bytes |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[index])) << (index * 8);
-        }
-    }
-    return bytes;
-}
-
-// invalid_http_field_value_mask is shared with <ruvia/http_field_syntax.h>.
-[[nodiscard]] inline std::size_t http_field_value_prefix_size(std::string_view value) noexcept {
+[[nodiscard]] constexpr std::size_t http_field_value_prefix_size(std::string_view value) noexcept {
     std::size_t index = 0;
-    while (value.size() - index >= sizeof(std::uint64_t)) {
-        const auto bytes_value = load_http_field_value_word(value.data() + index);
-        if (const auto invalid = invalid_http_field_value_mask(bytes_value); invalid != 0) {
-            return index + static_cast<std::size_t>(std::countr_zero(invalid)) / 8;
-        }
-        index += sizeof(bytes_value);
-    }
     while (index < value.size() && is_http_field_value_char(static_cast<unsigned char>(value[index]))) {
         ++index;
     }

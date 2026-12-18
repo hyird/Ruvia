@@ -505,29 +505,17 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
 
 // The command surface shared by db_executor and db_transaction.
 
-template <typename surface_type>
-task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
-    receiver.registration_.require_active();
-    return receiver.start_query(detail::prepare_db_statement(sql, params), policy);
-}
-
-template <typename surface_type>
-task<db_rows> db_command_set<surface_type>::query_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy) {
-    receiver.registration_.require_active();
-    return receiver.start_query(detail::prepare_db_statement(sql, params), policy);
-}
-
-template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<const db_value> params, db_statement_policy policy) {
-    receiver.registration_.require_active();
-    return receiver.start_execute(detail::prepare_db_statement(sql, params), policy);
-}
-
-template <typename surface_type>
-task<db_exec_result> db_command_set<surface_type>::execute_statement(surface_reference receiver, std::string_view sql, std::span<db_value> params, db_statement_policy policy) {
-    receiver.registration_.require_active();
-    return receiver.start_execute(detail::prepare_db_statement(sql, params), policy);
-}
+#define RUVIA_DETAIL_DB_COMMAND_STATEMENT(ret, method, start_fn, param_type)                                                                                     \
+    template <typename surface_type>                                                                                                                             \
+    task<ret> db_command_set<surface_type>::method(surface_reference receiver, std::string_view sql, std::span<param_type> params, db_statement_policy policy) { \
+        receiver.registration_.require_active();                                                                                                                 \
+        return receiver.start_fn(detail::prepare_db_statement(sql, params), policy);                                                                             \
+    }
+RUVIA_DETAIL_DB_COMMAND_STATEMENT(db_rows, query_statement, start_query, const db_value)
+RUVIA_DETAIL_DB_COMMAND_STATEMENT(db_rows, query_statement, start_query, db_value)
+RUVIA_DETAIL_DB_COMMAND_STATEMENT(db_exec_result, execute_statement, start_execute, const db_value)
+RUVIA_DETAIL_DB_COMMAND_STATEMENT(db_exec_result, execute_statement, start_execute, db_value)
+#undef RUVIA_DETAIL_DB_COMMAND_STATEMENT
 
 template <typename surface_type>
 task<db_exec_result> db_command_set<surface_type>::execute_query(surface_reference receiver, const db_query& query, std::optional<db_statement_policy> policy) {

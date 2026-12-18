@@ -55,44 +55,11 @@ struct worker_group::impl_type final {
         sealed_ = true;
     }
 
-    [[nodiscard]] bool stop_requested() const noexcept {
-        const std::lock_guard lock(mutex_);
-        return stopping_;
-    }
-
-    void request_stop() noexcept {
-        bool dispatch = false;
-        {
-            const std::lock_guard lock(mutex_);
-            if (stopping_ && !stop_dispatching_) {
-                return;
-            }
-            if (!stopping_) {
-                stopping_ = true;
-                stop_dispatching_ = true;
-                dispatch = true;
-            }
-        }
-        // Publish group stop before notifying members, which can reenter it.
-        // Every caller closes admission on all members; repeats are nonwaiting
-        // even while the winning dispatch is notifying an earlier member.
-        for (auto* member : members_) {
-            member->request_stop();
-        }
-        if (!dispatch) {
-            return;
-        }
-        const std::lock_guard lock(mutex_);
-        stop_dispatching_ = false;
-        // Notify before releasing the mutex: a waking join may retire this owner.
-        stop_changed_.notify_all();
-    }
-
-    [[nodiscard]] bool launch_members() {
+    [[nodiscard]] bool launch_members(const worker_group& group) {
         for (auto* member : members_) {
             // A concurrent stop can still win the runtime's launch transition
             // after the group check; start() then returns false.
-            if (stop_requested() || !member->start()) {
+            if (group.stop_requested() || !member->start()) {
                 return false;
             }
         }
@@ -115,31 +82,30 @@ struct worker_group::impl_type final {
             member = failed_member_;
         }
         if (member != nullptr) {
-            // A phase waiter may be on a different, healthy member. Observe only
-            // the exception actually delivered, preserving other failure reports.
+            // Observe only the exception actually delivered, preserving other reports.
             static_cast<void>(member->observe_failure());
         }
         return failure;
     }
 
-    [[noreturn]] void rethrow_phase_failure(std::exception_ptr fallback) {
-        request_stop();
+    [[noreturn]] void rethrow_phase_failure(worker_group& group, std::exception_ptr fallback) {
+        group.request_stop();
         wait_for_stop_dispatch();
         auto failure = observe_phase_failure();
         std::rethrow_exception(failure ? failure : std::move(fallback));
     }
 
-    [[nodiscard]] bool wait_for_members(startup_phase phase) {
+    [[nodiscard]] bool wait_for_members(worker_group& group, startup_phase phase) {
         const auto wait = phase == startup_phase::ready ? &worker_runtime::wait_until_ready : &worker_runtime::wait_until_serving;
         for (auto* member : members_) {
-            if (!settle((member->*wait)(), phase)) {
+            if (!settle(group, (member->*wait)(), phase)) {
                 return false;
             }
         }
-        return settle(true, phase);
+        return settle(group, true, phase);
     }
 
-    [[nodiscard]] bool settle(bool reached, startup_phase phase) {
+    [[nodiscard]] bool settle(worker_group& group, bool reached, startup_phase phase) {
         bool was_stopping = false;
         {
             const std::lock_guard lock(mutex_);
@@ -148,7 +114,7 @@ struct worker_group::impl_type final {
                 return true;
             }
         }
-        request_stop();
+        group.request_stop();
         wait_for_stop_dispatch();
         auto failure = observe_phase_failure();
         bool member_stopped = false;
@@ -163,131 +129,6 @@ struct worker_group::impl_type final {
             throw std::runtime_error(phase == startup_phase::ready ? "worker stopped before the group was ready" : "worker stopped before the group was serving");
         }
         return false;
-    }
-
-    [[nodiscard]] const char* join_rejection() const noexcept {
-        const std::lock_guard lock(mutex_);
-        for (const auto* member : members_) {
-            const auto& worker = member->worker();
-            if (worker.is_current()) {
-                return "cannot join a worker group from one of its members";
-            }
-            const auto* dispatcher = detail::worker_dispatcher::of(worker);
-            if (dispatcher->notifying_shutdown_on_current_thread()) {
-                return "cannot join a worker group while notifying one of its members to stop";
-            }
-            if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher)) {
-                return "cannot join a worker group while posting to one of its members";
-            }
-        }
-        // Exception diagnostics can run user code before the join result is published.
-        return joining_thread_ == std::this_thread::get_id() ? "cannot reenter a worker group join on its joining thread" : nullptr;
-    }
-
-    [[nodiscard]] std::exception_ptr join_members(std::exception_ptr primary) noexcept {
-        request_stop();
-        {
-            std::unique_lock lock(mutex_);
-            stop_changed_.wait(lock, [this] {
-                return !stop_dispatching_ && joining_thread_ == std::thread::id{};
-            });
-            if (joined_) {
-                return join_failure_;
-            }
-            joining_thread_ = std::this_thread::get_id();
-        }
-        for (auto* member : members_) {
-            try {
-                member->join();
-            } catch (...) {
-                // The lifecycle caller cannot recover a partially joined group.
-                std::terminate();
-            }
-        }
-        // Freeze the member failures before selecting or describing any. A
-        // concurrent report that passed this gate holds its member's lifecycle
-        // mutex, so recorded_failure() below cannot miss its publication.
-        failure_admission_closed_.store(true, std::memory_order_release);
-        // The returned failure is settled before any report, so it is never also
-        // reported here: the caller's primary, else the first member failure in
-        // registration order.
-        if (primary == nullptr) {
-            for (auto* member : members_) {
-                if (auto failure = member->recorded_failure(); failure != nullptr) {
-                    primary = std::move(failure);
-                    break;
-                }
-            }
-        }
-        // Workers commonly fail for one shared cause (an unreachable dependency),
-        // so equivalent failures collapse into a single line with their count.
-        // Each member's failure is read once with ownership: it is returned as the
-        // primary, collapsed into it, or reported here.
-        std::size_t index = 0;
-        // Even constructing an empty unordered_map can allocate on MSVC.
-        std::optional<std::unordered_map<detail::failure_description, std::size_t, failure_description_hash>> keyed_groups;
-        std::vector<failure_summary_group> groups;
-        try {
-            // A sole primary belongs to the caller; don't invoke its what().
-            std::optional<detail::failure_description> primary_key;
-            bool primary_classified = false;
-            std::vector<std::size_t> unkeyed_groups;
-            for (; index != members_.size(); ++index) {
-                const auto failure = members_[index]->observe_failure();
-                if (failure == nullptr || failure == primary) {
-                    continue;
-                }
-                if (!primary_classified) {
-                    primary_key = detail::classify_failure(primary);
-                    primary_classified = true;
-                }
-                if (auto key = detail::classify_failure(failure)) {
-                    if (primary_key && *key == *primary_key) {
-                        continue;
-                    }
-                    if (!keyed_groups) {
-                        keyed_groups.emplace();
-                    }
-                    const auto [it, inserted] = keyed_groups->try_emplace(std::move(*key), groups.size());
-                    if (inserted) {
-                        groups.push_back({nullptr, it->first.text()});
-                    } else {
-                        ++groups[it->second].count_;
-                    }
-                } else {
-                    bool matched = false;
-                    for (const auto group_index : unkeyed_groups) {
-                        if (groups[group_index].nonstandard_ == failure) {
-                            ++groups[group_index].count_;
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched) {
-                        unkeyed_groups.push_back(groups.size());
-                        groups.push_back({failure, "unknown exception"});
-                    }
-                }
-            }
-        } catch (...) {
-            // Allocation failed. The descriptions already grouped remain valid;
-            // report the current and remaining members individually below.
-        }
-        for (const auto& group : groups) {
-            detail::report_unhandled_failure_detail("additional worker", group.detail_, group.count_);
-        }
-        for (; index != members_.size(); ++index) {
-            const auto failure = members_[index]->observe_failure();
-            if (failure != nullptr && !equivalent_failures(failure, primary)) {
-                report_unhandled_failure("additional worker", failure);
-            }
-        }
-        const std::lock_guard lock(mutex_);
-        join_failure_ = std::move(primary);
-        joining_thread_ = {};
-        joined_ = true;
-        stop_changed_.notify_all();
-        return join_failure_;
     }
 
     // Borrowed members in registration order.
@@ -334,7 +175,7 @@ void worker_group::add(worker_runtime& member) {
 void worker_group::launch() {
     impl_->seal();
     try {
-        (void)impl_->launch_members();
+        (void)impl_->launch_members(*this);
     } catch (...) {
         const auto launch_failure = std::current_exception();
         (void)join(launch_failure);
@@ -345,17 +186,17 @@ void worker_group::launch() {
 bool worker_group::start() {
     impl_->seal();
     try {
-        if (!impl_->launch_members()) {
-            return impl_->settle(false, impl_type::startup_phase::ready);
+        if (!impl_->launch_members(*this)) {
+            return impl_->settle(*this, false, impl_type::startup_phase::ready);
         }
-        if (!impl_->wait_for_members(impl_type::startup_phase::ready)) {
+        if (!impl_->wait_for_members(*this, impl_type::startup_phase::ready)) {
             return false;
         }
         const std::lock_guard lock(impl_->mutex_);
         impl_->ready_ = true;
         return true;
     } catch (...) {
-        impl_->rethrow_phase_failure(std::current_exception());
+        impl_->rethrow_phase_failure(*this, std::current_exception());
     }
 }
 
@@ -372,14 +213,14 @@ bool worker_group::serve() {
     }
     try {
         for (auto* member : impl_->members_) {
-            if (impl_->stop_requested()) {
-                return impl_->settle(false, impl_type::startup_phase::serving);
+            if (stop_requested()) {
+                return impl_->settle(*this, false, impl_type::startup_phase::serving);
             }
             member->request_serve();
         }
-        return impl_->wait_for_members(impl_type::startup_phase::serving);
+        return impl_->wait_for_members(*this, impl_type::startup_phase::serving);
     } catch (...) {
-        impl_->rethrow_phase_failure(std::current_exception());
+        impl_->rethrow_phase_failure(*this, std::current_exception());
     }
 }
 
@@ -391,7 +232,7 @@ void worker_group::member_failed(worker_runtime& member, std::exception_ptr fail
             impl_->failed_member_ = &member;
         }
     }
-    impl_->request_stop();
+    request_stop();
 }
 
 void worker_group::member_stopping() noexcept {
@@ -403,19 +244,59 @@ void worker_group::member_stopping() noexcept {
         }
         impl_->member_stopped_ = true;
     }
-    impl_->request_stop();
+    request_stop();
 }
 
 void worker_group::request_stop() noexcept {
-    impl_->request_stop();
+    bool dispatch = false;
+    {
+        const std::lock_guard lock(impl_->mutex_);
+        if (impl_->stopping_ && !impl_->stop_dispatching_) {
+            return;
+        }
+        if (!impl_->stopping_) {
+            impl_->stopping_ = true;
+            impl_->stop_dispatching_ = true;
+            dispatch = true;
+        }
+    }
+    // Publish group stop before notifying members, which can reenter it.
+    // Every caller closes admission on all members; repeats are nonwaiting
+    // even while the winning dispatch is notifying an earlier member.
+    for (auto* member : impl_->members_) {
+        member->request_stop();
+    }
+    if (!dispatch) {
+        return;
+    }
+    const std::lock_guard lock(impl_->mutex_);
+    impl_->stop_dispatching_ = false;
+    // Notify before releasing the mutex: a waking join may retire this owner.
+    impl_->stop_changed_.notify_all();
 }
 
 bool worker_group::stop_requested() const noexcept {
-    return impl_->stop_requested();
+    const std::lock_guard lock(impl_->mutex_);
+    return impl_->stopping_;
 }
 
 const char* worker_group::join_rejection() const noexcept {
-    return impl_->join_rejection();
+    const std::lock_guard lock(impl_->mutex_);
+    for (const auto* member : impl_->members_) {
+        const auto& worker = member->worker();
+        if (worker.is_current()) {
+            return "cannot join a worker group from one of its members";
+        }
+        const auto* dispatcher = detail::worker_dispatcher::of(worker);
+        if (dispatcher->notifying_shutdown_on_current_thread()) {
+            return "cannot join a worker group while notifying one of its members to stop";
+        }
+        if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher)) {
+            return "cannot join a worker group while posting to one of its members";
+        }
+    }
+    // Exception diagnostics can run user code before the join result is published.
+    return impl_->joining_thread_ == std::this_thread::get_id() ? "cannot reenter a worker group join on its joining thread" : nullptr;
 }
 
 bool worker_group::failure_admission_closed() const noexcept {
@@ -423,18 +304,111 @@ bool worker_group::failure_admission_closed() const noexcept {
 }
 
 std::exception_ptr worker_group::join(std::exception_ptr primary) noexcept {
-    if (const auto* self_join_message = impl_->join_rejection()) {
+    if (const auto* self_join_message = join_rejection()) {
         try {
             return std::make_exception_ptr(std::logic_error(self_join_message));
         } catch (...) {
             return std::current_exception();
         }
     }
-    return impl_->join_members(std::move(primary));
+    return join_members(std::move(primary));
 }
 
 std::exception_ptr worker_group::join_members(std::exception_ptr primary) noexcept {
-    return impl_->join_members(std::move(primary));
+    request_stop();
+    {
+        std::unique_lock lock(impl_->mutex_);
+        impl_->stop_changed_.wait(lock, [this] {
+            return !impl_->stop_dispatching_ && impl_->joining_thread_ == std::thread::id{};
+        });
+        if (impl_->joined_) {
+            return impl_->join_failure_;
+        }
+        impl_->joining_thread_ = std::this_thread::get_id();
+    }
+    for (auto* member : impl_->members_) {
+        try {
+            member->join();
+        } catch (...) {
+            // The lifecycle caller cannot recover a partially joined group.
+            std::terminate();
+        }
+    }
+    // Freeze the member failures before selecting or describing any.
+    impl_->failure_admission_closed_.store(true, std::memory_order_release);
+    if (primary == nullptr) {
+        for (auto* member : impl_->members_) {
+            if (auto failure = member->recorded_failure(); failure != nullptr) {
+                primary = std::move(failure);
+                break;
+            }
+        }
+    }
+    // Collapse equivalent failures from additional workers into one summary line.
+    std::size_t index = 0;
+    // Even constructing an empty unordered_map can allocate on MSVC.
+    std::optional<std::unordered_map<detail::failure_description, std::size_t, failure_description_hash>> keyed_groups;
+    std::vector<failure_summary_group> groups;
+    try {
+        // A sole primary belongs to the caller; don't invoke its what().
+        std::optional<detail::failure_description> primary_key;
+        bool primary_classified = false;
+        std::vector<std::size_t> unkeyed_groups;
+        for (; index != impl_->members_.size(); ++index) {
+            const auto failure = impl_->members_[index]->observe_failure();
+            if (failure == nullptr || failure == primary) {
+                continue;
+            }
+            if (!primary_classified) {
+                primary_key = detail::classify_failure(primary);
+                primary_classified = true;
+            }
+            if (auto key = detail::classify_failure(failure)) {
+                if (primary_key && *key == *primary_key) {
+                    continue;
+                }
+                if (!keyed_groups) {
+                    keyed_groups.emplace();
+                }
+                const auto [it, inserted] = keyed_groups->try_emplace(std::move(*key), groups.size());
+                if (inserted) {
+                    groups.push_back({nullptr, it->first.text()});
+                } else {
+                    ++groups[it->second].count_;
+                }
+            } else {
+                bool matched = false;
+                for (const auto group_index : unkeyed_groups) {
+                    if (groups[group_index].nonstandard_ == failure) {
+                        ++groups[group_index].count_;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    unkeyed_groups.push_back(groups.size());
+                    groups.push_back({failure, "unknown exception"});
+                }
+            }
+        }
+    } catch (...) {
+        // Allocation failed; report remaining members individually below.
+    }
+    for (const auto& group : groups) {
+        detail::report_unhandled_failure_detail("additional worker", group.detail_, group.count_);
+    }
+    for (; index != impl_->members_.size(); ++index) {
+        const auto failure = impl_->members_[index]->observe_failure();
+        if (failure != nullptr && !equivalent_failures(failure, primary)) {
+            report_unhandled_failure("additional worker", failure);
+        }
+    }
+    const std::lock_guard lock(impl_->mutex_);
+    impl_->join_failure_ = std::move(primary);
+    impl_->joining_thread_ = {};
+    impl_->joined_ = true;
+    impl_->stop_changed_.notify_all();
+    return impl_->join_failure_;
 }
 
 }  // namespace ruvia

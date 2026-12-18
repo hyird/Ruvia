@@ -65,7 +65,6 @@ public:
     tcp_client& operator=(tcp_client&&) = delete;
 
     [[nodiscard]] task<void> connect(operation_options operation = {}) &;
-    task<void> connect(operation_options = {}) && = delete;
     // Owner loop, after connect(). Empty for TCP or if the peer skipped ALPN.
     // The view borrows this connection until request_stop, shutdown or I/O failure.
     [[nodiscard]] std::string_view alpn() const& RUVIA_LIFETIMEBOUND;
@@ -79,30 +78,23 @@ public:
     // Borrowed bytes remain valid until the next read starts or shutdown joins;
     // retain this owner while using the view. EOF does not end the write lane.
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
     [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
-    task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
     // Owns the bytes before returning the cold task (exact std::string rvalues
     // move without copying); completes after all bytes are written. Failure may
     // have sent a prefix and always retires the stream.
     [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
-    task<void> write(outbound_bytes, operation_options = {}) && = delete;
     [[nodiscard]] task<void> write(argument_list<byte_view> chunks, operation_options operation = {}) &;
-    task<void> write(argument_list<byte_view>, operation_options = {}) && = delete;
     // Ends the send direction (TCP FIN or TLS outbound close_notify) while
     // keeping read() available until peer EOF. Idempotent once completed;
     // subsequent write() calls throw std::logic_error.
     [[nodiscard]] task<void> finish(operation_options operation = {}) &;
-    task<void> finish(operation_options = {}) && = delete;
 
     // Immediate whole-connection teardown, not a send half-close. TLS uses
     // the shared transport's bounded best-effort close_notify before closing.
     void request_stop() & noexcept;
-    void request_stop() && = delete;
     // Aborts and waits for operation and socket retirement. This
     // is not a TLS graceful shutdown or a send half-close. Run on worker().
     [[nodiscard]] task<void> shutdown() &;
-    task<void> shutdown() && = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 

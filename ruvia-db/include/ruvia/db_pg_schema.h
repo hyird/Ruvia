@@ -262,7 +262,6 @@ public:
     [[nodiscard]] pg_timescale timescale() & noexcept RUVIA_LIFETIMEBOUND {
         return pg_timescale(*this);
     }
-    pg_timescale timescale() && = delete;
 
     using base_type::add_column;
     using base_type::add_constraint;
@@ -321,7 +320,6 @@ private:
 
     void append_pg_column(std::string& sql, const pg_schema_column& column) const;
     void append_pg_constraint(std::string& sql, const pg_schema_constraint& constraint) const;
-    void append_drop_behavior(std::string& sql, pg_drop_behavior behavior) const;
 
     db_schema schema_;
 };

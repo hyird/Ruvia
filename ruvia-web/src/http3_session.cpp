@@ -1124,9 +1124,9 @@ void http3_session::drain_timer_expired() noexcept {
         }
         return true;
     };
+    // The writer sends the final GOAWAY before the drain may close the
+    // connection: its flush re-checks once nothing is left to write.
     const auto wake = [this]() noexcept {
-        // The writer sends the final GOAWAY before the drain may close the
-        // connection: its flush re-checks once nothing is left to write.
         wake_writer();
     };
     const auto finish = [this]() noexcept {
@@ -1142,10 +1142,9 @@ void http3_session::finish_drain_if_ready() noexcept {
         connection_->close(http3_error_code::no_error);
         wake_writer();
     };
-    const auto on_timeout = [this]() noexcept {
+    const auto on_timeout = [this, on_clean]() noexcept {
         terminate(std::make_error_code(std::errc::timed_out));
-        connection_->close(http3_error_code::no_error);
-        wake_writer();
+        on_clean();
     };
     drain_timer_.finish_if_ready(lifecycle_ == lifecycle_type::open && drain_begun_ && !connection_->closed() && codec().drain_final() && final_goaway_flushed_, streams_.empty() && active_handler_tasks_ == 0 && codec().drained(), on_clean, on_timeout);
 }

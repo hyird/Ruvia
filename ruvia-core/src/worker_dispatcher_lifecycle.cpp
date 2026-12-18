@@ -196,7 +196,7 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
             // Only the first failure is delivered; later ones would vanish.
             report_unhandled_failure("additional worker failure", failure);
         }
-        stop_timers();
+        timers_.stop();
     };
 
     try {
@@ -343,7 +343,7 @@ void worker_dispatcher::finish_detaching_context() noexcept {
 
     // Worker timer activity is serialized with detachment. Destroy any
     // remaining closures outside the mutex without invoking them.
-    stop_timers(timer_cancel_delivery::discard);
+    timers_.stop(timer_cancel_delivery::discard);
     disable_external_runner();
     abandon_queued();
     std::vector<dispatcher_node> retired_nodes;

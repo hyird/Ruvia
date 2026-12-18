@@ -320,7 +320,7 @@ struct http_stream_request_head_access final {
     }
 
     [[nodiscard]] static std::string_view raw_authority(const http_stream_request_head_event& event) noexcept {
-        return event.has_authority_ ? event.slice(event.authority_) : std::string_view{};
+        return event.has_authority_ ? std::string_view(event.authority_) : std::string_view{};
     }
 
     [[nodiscard]] static http_stream_request_head_event build_outbound_push(http_stream_id stream_id, const binary_request_plan& plan);
@@ -353,13 +353,11 @@ public:
     }
 
 private:
-    [[nodiscard]] bool append_storage_text(std::string_view text, http_stream_request_head_event::text_slice& slice);
     [[nodiscard]] bool append_cookie(std::string_view value);
 
     http_stream_request_head_event event_;
     request_field_state request_fields_{request_field_framing::binary, http_field_list_role::recipient};
     http_content_length_state content_length_;
-    std::string cookie_suffix_;
     bool authority_is_host_{false};
     // Non-HTTP schemes can carry a present but empty :path.
     bool has_path_{false};

@@ -80,24 +80,6 @@ struct blocking_pool::impl_type final {
         }
     }
 
-    void start(const std::shared_ptr<impl_type>& self) {
-        threads_.reserve(thread_count_);
-        try {
-            for (std::size_t i = 0; i < thread_count_; ++i) {
-                threads_.emplace_back([owner = self]() noexcept {
-                    owner->run();
-                });
-            }
-        } catch (...) {
-            // A pool that could not start all of its threads is not a pool the
-            // caller asked for. Unwind the ones that did start before the
-            // exception leaves construction.
-            request_stop();
-            join_threads(threads_);
-            throw;
-        }
-    }
-
     void run() noexcept {
         // Native thread-local destructors run after this entry point returns.
         // Keep the marker set until then so a TLS destructor still sees a
@@ -181,16 +163,6 @@ struct blocking_pool::impl_type final {
         }
     }
 
-    [[nodiscard]] const char* join_rejection() const noexcept {
-        if (g_current_blocking_pool == this) {
-            return "cannot join a blocking pool from one of its threads";
-        }
-        if (reserved_post_scope::contains(*this)) {
-            return "cannot join a blocking pool while posting to it";
-        }
-        return nullptr;
-    }
-
     void join() noexcept {
         request_stop();
         std::vector<detail::runtime_thread> joining_threads;
@@ -261,7 +233,18 @@ struct blocking_pool::impl_type final {
 
 blocking_pool::blocking_pool(blocking_pool_options options) :
     impl_(std::make_shared<impl_type>(detail::resolve_blocking_pool_options(options))) {
-    impl_->start(impl_);
+    impl_->threads_.reserve(impl_->thread_count_);
+    try {
+        for (std::size_t i = 0; i < impl_->thread_count_; ++i) {
+            impl_->threads_.emplace_back([owner = impl_]() noexcept {
+                owner->run();
+            });
+        }
+    } catch (...) {
+        impl_->request_stop();
+        impl_type::join_threads(impl_->threads_);
+        throw;
+    }
 }
 
 blocking_pool::~blocking_pool() {
@@ -377,8 +360,11 @@ post_status detail::blocking_pool_access::post_factory(std::shared_ptr<state_typ
 }
 
 const char* detail::blocking_pool_access::join_rejection(const blocking_pool& pool) noexcept {
-    if (const auto* rejection = pool.impl_->join_rejection()) {
-        return rejection;
+    if (g_current_blocking_pool == pool.impl_.get()) {
+        return "cannot join a blocking pool from one of its threads";
+    }
+    if (blocking_pool::impl_type::reserved_post_scope::contains(*pool.impl_)) {
+        return "cannot join a blocking pool while posting to it";
     }
     if (worker_ref::current().blocking_pool() == &pool) {
         return "cannot join a blocking pool from a worker bound to it";

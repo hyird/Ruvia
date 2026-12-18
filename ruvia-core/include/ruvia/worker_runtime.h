@@ -43,33 +43,22 @@ struct worker_runtime_options final {
 };
 
 struct worker_runtime_hooks final {
-    // Owner thread, once, at launch. Begins startup; the owner publishes
-    // readiness with mark_ready() once its (possibly asynchronous) startup work
-    // has completed.
+    // Owner thread, once, at launch; publish readiness via mark_ready().
     move_only_function<void()> startup_{};
-    // Owner thread, once, after request_serve() follows readiness. Serving is
-    // published when it returns; a throw fails the runtime.
+    // Owner thread, once, after request_serve() follows readiness; throwing fails runtime.
     move_only_function<void()> serve_{};
-    // Runs on the owner after dispatcher admission and shutdown notifications
-    // close. A custom policy must eventually call finalize(), after its external
-    // producers are quiescent. Without a policy, stopping finalizes immediately.
+    // Owner thread after admission/shutdown close; custom policy must call finalize().
     move_only_function<void() noexcept> stop_admission_{};
-    // Owner thread, once, when finalization releases the work guard. Retires
-    // domain resources; pending I/O and continuations still drain afterwards.
-    // During finalization, its target's move and destruction may reenter finalize().
+    // Owner thread, once, before releasing the work guard; move/dtor may reenter finalize().
     move_only_function<void() noexcept> finalize_{};
-    // Runs once, for the first failure only, on the thread that reported it:
-    // the owner for escaped failures, the caller for fail().
+    // First failure only, on the reporting thread.
     move_only_function<void(std::exception_ptr) noexcept> failure_{};
-    // Terminal cleanup on the owner thread, after I/O and accepted
-    // completions drain and the worker endpoint detaches. No new work.
+    // Terminal owner-thread cleanup after I/O/completions drain and endpoint detaches.
     move_only_function<void() noexcept> shutdown_{};
 };
 
-// The unique owner of a worker's thread, io_context, dispatcher, and generic
-// startup/serve/stop/drain/join lifecycle, including its first failure.
-// Protocol/application state is composed via hooks; it must remain alive
-// through join(). No hook may throw except startup_ and serve_.
+// Unique owner of a worker thread, io_context, dispatcher, and startup/serve/
+// stop/drain/join lifecycle. Hook targets must remain alive through join().
 class worker_runtime final {
     class impl_type;
 
@@ -82,64 +71,36 @@ public:
     worker_runtime(worker_runtime&&) = delete;
     worker_runtime& operator=(worker_runtime&&) = delete;
 
-    // Configure once, before publishing the runtime or starting/stopping it.
-    // Hook target moves may call observe_failure() during configuration.
+    // Configure once before launch/stop.
     void configure(worker_runtime_hooks hooks);
-    // Launches the owner thread. Returns false when a stop already closed the
-    // runtime before launch; a second start throws std::logic_error.
+    // Launches owner thread; false if already stopped, throws logic_error if called twice.
     [[nodiscard]] bool start();
-    // Two-phase startup barrier. Owner-published readiness; a stop first aborts
-    // it. wait_until_ready() returns false once stopped before readiness and
-    // rethrows the first failure. request_serve() requires readiness and runs
-    // serve_ on the owner; wait_until_serving() mirrors wait_until_ready().
-    // Neither wait may block the owner thread: a pending phase throws
-    // std::logic_error there instead of waiting for the owner to advance it.
+    // Two-phase startup barrier. wait_* returns false if stopped first, rethrows
+    // first failure, and throws logic_error on a pending phase from the owner thread.
     void mark_ready() noexcept;
     [[nodiscard]] bool wait_until_ready();
     void request_serve();
     [[nodiscard]] bool wait_until_serving();
-    // Pending phases abort before stop notifications run.
-    // Every call closes dispatcher admission before returning. Repeated or
-    // reentrant requests do not wait for the winning stop dispatch to finish.
+    // Aborts pending phases and closes dispatcher admission before returning.
     void request_stop() noexcept;
-    // Records the first failure, wakes phase waiters, and requests stop. Only
-    // the winning failure reaches the failure_ hook. Returns true for it.
-    // A group that has begun collecting its join result refuses late failures.
+    // Records first failure (returns true for winner), wakes waiters, requests stop.
     bool fail(std::exception_ptr failure) noexcept;
-    // Cold-path lifecycle control, serialized with finalization. Returns false
-    // once stopping starts; it cannot strand a control after the thread barrier.
+    // Cold-path control serialized with finalization; false once stopping.
     [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;
-    // A reliable owner-thread phase-two control; the first call wins. The
-    // finalize_ hook retires domain resources before the work guard is
-    // released. Pending I/O/continuations still drain; the io_context is never
-    // stopped.
+    // Phase-two owner-thread finalization; first call wins and releases work guard.
     void finalize() noexcept;
-    // Establishes the thread barrier, including owner-affine draining when
-    // stopped before start. Concurrent joins wait for the same barrier. This
-    // does not rethrow run failures: inspect/rethrow them after all owners join.
-    // Waits for any external stop dispatch before draining a cold owner. Joining
-    // from its owner, a stop notification, or the stack holding an unfinished
-    // admission for this worker throws logic_error instead of waiting on itself.
+    // Joins owner thread (draining cold owner if needed); does not rethrow run failures.
+    // Throws logic_error on self-join, shutdown-observer, or unfinished-admission stacks.
     void join();
-    // Snapshots the target and caller before returning the cold task. Starting
-    // it after target destruction observes the completed join. Otherwise requests
-    // stop and joins the owner thread (draining a cold runtime if needed) without
-    // blocking caller's event loop. Wrong caller or join dependencies throw
-    // std::logic_error at task start.
+    // Snapshots target and caller; joins asynchronously without blocking caller's loop.
     [[nodiscard]] task<void> async_join(const worker_ref& caller) &;
     task<void> async_join(const worker_ref&) && = delete;
-    // Takes reporting ownership of the first failure, if any: destruction no
-    // longer reports a failure observed here. Later calls return the same failure.
+    // Takes reporting ownership of the first failure; repeated calls return it.
     [[nodiscard]] std::exception_ptr observe_failure() noexcept;
     [[nodiscard]] worker_runtime_state state() const noexcept;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
-    // The event loop over this runtime's worker, created on first use, for
-    // submit(), on_stop(), defer_cleanup() and report_failure()
-    // (which fails this runtime). Once a loop exists, the runtime's stop
-    // admission waits for the loop's root tasks, stop callbacks, and cleanup
-    // to drain before stop_admission_ (or the default finalize) runs. The loop
-    // borrows this runtime: no copy of it may outlive the runtime.
+    // Lazily created event_loop_ref borrowing this runtime (must not outlive it).
     [[nodiscard]] event_loop_ref loop() & RUVIA_LIFETIMEBOUND;
     event_loop_ref loop() && = delete;
 
@@ -151,30 +112,16 @@ private:
     static void request_stop(const std::shared_ptr<impl_type>& impl) noexcept;
     static void finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept;
     [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
-    // The first failure without taking ownership of it, for comparisons.
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
     void bind_group(worker_group& group);
     void unbind_group(worker_group& group) noexcept;
-    // Owner thread: the loop's retirement gate has drained; continue the stop
-    // admission the gate deferred.
-    void finish_loop_stop_admission() noexcept;
 
     std::shared_ptr<impl_type> impl_;
 };
 
-// Sequences a set of worker_runtime owners through one lifecycle:
-// - start(): launches every member and waits until all are ready;
-// - serve(): requests serving on every member and waits until all are serving;
-// - request_stop(): closes admission on every member at once; lifecycle hooks
-//   may query stop_requested() or repeat request_stop();
-// - join(): requests stop, waits for stop dispatch, and joins every member.
-// Member failure closes admission on the entire group and wakes pending phase
-// waits, preserving the original exception. An independently stopped member
-// aborts the group; a group stop instead makes its phase calls return false.
-// The group borrows its members, which must outlive it. Its destruction removes
-// and synchronizes member observations; callers still join the group explicitly
-// to retire its members. All calls except request_stop() and stop_requested()
-// belong to one lifecycle thread.
+// Sequences borrowed worker_runtime members through one start/serve/stop/join
+// lifecycle (members must outlive the group; call join() explicitly to retire).
+// All calls except request_stop() and stop_requested() belong to one thread.
 class worker_group final {
     struct impl_type;
 
@@ -187,29 +134,15 @@ public:
     worker_group(worker_group&&) = delete;
     worker_group& operator=(worker_group&&) = delete;
 
-    // Cold setup before start() or stop. Each member belongs to one group and
-    // may be added once.
     void add(worker_runtime& member RUVIA_LIFETIME_CAPTURE_BY_THIS);
-    // Launches every member without waiting for readiness; a thread creation
-    // failure stops and joins the group before rethrowing.
     void launch();
-    // Phase one. Returns false when the group was stopped first; rethrows the
-    // first member failure; throws std::runtime_error when a member stopped on
-    // its own before readiness.
     [[nodiscard]] bool start();
-    // Phase two, after start() succeeded. Same outcome rules as start().
     [[nodiscard]] bool serve();
     void request_stop() noexcept;
     [[nodiscard]] bool stop_requested() const noexcept;
-    // Rejects calls from a member worker, its stop notifications, an unfinished
-    // member admission, or reentrantly on the joining thread with a logic_error
-    // without requesting stop. Otherwise, stops and joins all members, then returns:
-    // `primary` when given (a failure the caller already holds, such as one
-    // start() or serve() threw), else the first member failure in registration
-    // order. It is chosen before any report, so it is never reported here;
-    // every other member failure is reported as unhandled ("additional worker"),
-    // equivalent ones collapsed into one line with their count. Repeated joins
-    // return the first result without repeating retirement or diagnostics.
+    // Rejects self-join / observer / posting / reentrant stacks with logic_error
+    // without stopping. Otherwise stops and joins all members, returning `primary`
+    // or the first member failure and reporting distinct additional failures once.
     [[nodiscard]] std::exception_ptr join(std::exception_ptr primary = nullptr) noexcept;
 
 private:

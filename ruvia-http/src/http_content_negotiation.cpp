@@ -291,69 +291,62 @@ enum class http_accept_token_match : int {
     exact = 2,
 };
 
-// Only offsets survive constant evaluation. No string_view relocations or
-// runtime construction for the IANA aliases shared by both Accept parsers.
-constexpr auto http_charset_registry = [] {
-    struct alias final {
-        std::string_view label_;
-        std::uint16_t mib_;
-        bool parameter_only_{false};
-    };
-    constexpr auto aliases = std::to_array<alias>({
-#include "http_charset_registry.inc"
-    });
-    constexpr auto bounds = [](std::span<const alias> entries) {
-        struct sizes final {
-            std::size_t total_{};
-            std::size_t longest_{};
-        } result;
-        for (const auto& entry : entries) {
-            result.total_ += entry.label_.size();
-            result.longest_ = (std::max)(result.longest_, entry.label_.size());
-        }
-        return result;
-    }(aliases);
-    static_assert(bounds.total_ <= (std::numeric_limits<std::uint16_t>::max)());
-    static_assert(bounds.longest_ <= (std::numeric_limits<std::uint8_t>::max)());
+struct charset_alias final {
+    std::string_view label_;
+    std::uint16_t mib_;
+    bool parameter_only_{false};
+};
 
-    struct slot final {
-        std::uint16_t offset_;
-        std::uint16_t mib_;
-        std::uint8_t size_;
-        bool parameter_only_;
-    };
-    constexpr auto slot_count = std::bit_ceil(2 * aliases.size());
-    struct registry final {
-        std::array<char, bounds.total_> text_;
-        std::array<slot, slot_count> slots_;
-        std::size_t longest_;
-    } result{{}, {}, bounds.longest_};
-    std::size_t offset = 0;
-    for (const auto& entry : aliases) {
-        auto index = http_ascii_case_insensitive_hash(entry.label_) % result.slots_.size();
-        while (result.slots_[index].size_ != 0) {
-            index = (index + 1) % result.slots_.size();
-        }
-        result.slots_[index] = {static_cast<std::uint16_t>(offset), entry.mib_, static_cast<std::uint8_t>(entry.label_.size()), entry.parameter_only_};
-        for (const char byte : entry.label_) {
-            result.text_[offset++] = byte;
-        }
-    }
-    return result;
-}();
+// Standard modern Web charset identities and IANA aliases for US-ASCII, ISO-8859-1, and UTF-8.
+inline constexpr std::array<charset_alias, 36> http_charset_aliases{{
+    {"utf-8", 106},
+    {"utf8", 106},
+    {"csutf8", 106},
+    {"us-ascii", 3},
+    {"ascii", 3},
+    {"ansi_x3.4-1968", 3},
+    {"ansi_x3.4-1986", 3},
+    {"cp367", 3},
+    {"csascii", 3},
+    {"ibm367", 3},
+    {"iso-ir-6", 3},
+    {"iso646-us", 3},
+    {"iso_646.irv:1991", 3, true},
+    {"us", 3},
+    {"iso-8859-1", 4},
+    {"iso_8859-1", 4},
+    {"iso_8859-1:1987", 4, true},
+    {"iso-ir-100", 4},
+    {"csisolatin1", 4},
+    {"latin1", 4},
+    {"l1", 4},
+    {"cp819", 4},
+    {"ibm819", 4},
+    {"windows-1252", 2252},
+    {"cp1252", 2252},
+    {"utf-16", 1015},
+    {"utf-16le", 1014},
+    {"utf-16be", 1013},
+    {"gbk", 113},
+    {"gb18030", 114},
+    {"gb2312", 2025},
+    {"shift_jis", 17},
+    {"sjis", 17},
+    {"euc-jp", 18},
+    {"euc-kr", 38},
+    {"big5", 2026},
+}};
+
+inline constexpr std::size_t max_charset_alias_size = 16;
 
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
-    if (label.size() > http_charset_registry.longest_) {
+    if (label.size() > max_charset_alias_size) {
         return 0;
     }
-    const auto& slots = http_charset_registry.slots_;
-    auto index = http_ascii_case_insensitive_hash(label) % slots.size();
-    while (slots[index].size_ != 0) {
-        const auto& entry = slots[index];
-        if ((allow_parameter_only || !entry.parameter_only_) && http_ascii_equals_ignore_case({http_charset_registry.text_.data() + entry.offset_, entry.size_}, label)) {
+    for (const auto& entry : http_charset_aliases) {
+        if ((allow_parameter_only || !entry.parameter_only_) && http_ascii_equals_ignore_case(entry.label_, label)) {
             return entry.mib_;
         }
-        index = (index + 1) % slots.size();
     }
     return 0;
 }
@@ -365,13 +358,13 @@ constexpr auto http_charset_registry = [] {
         return http_charset_mib(value);
     }
     const auto label = value.substr(1, value.size() - 2);
-    if (label.size() > 2 * http_charset_registry.longest_) {
+    if (label.size() > 2 * max_charset_alias_size) {
         return 0;
     }
     if (label.find('\\') == std::string_view::npos) {
         return http_charset_mib(label, true);
     }
-    std::array<char, http_charset_registry.longest_> decoded;
+    std::array<char, max_charset_alias_size> decoded;
     std::size_t size = 0;
     http_quoted_string_cursor cursor(value);
     unsigned char byte = 0;

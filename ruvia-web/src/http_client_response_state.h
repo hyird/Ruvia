@@ -199,28 +199,6 @@ private:
     friend class http_client_response_state;
 };
 
-class http_client_in_flight_reservation final {
-public:
-    http_client_in_flight_reservation() noexcept = default;
-    explicit http_client_in_flight_reservation(http_client_response_memory_domain* domain) noexcept :
-        domain_(domain) {}
-    ~http_client_in_flight_reservation();
-    http_client_in_flight_reservation(const http_client_in_flight_reservation&) = delete;
-    http_client_in_flight_reservation& operator=(const http_client_in_flight_reservation&) = delete;
-    http_client_in_flight_reservation(http_client_in_flight_reservation&& other) noexcept;
-    http_client_in_flight_reservation& operator=(http_client_in_flight_reservation&& other) noexcept;
-
-    [[nodiscard]] bool try_resize_to(std::size_t target_bytes) noexcept;
-    void resize_to(std::size_t target_bytes);
-    void shrink_to(std::size_t target_bytes) noexcept;
-    void clear() noexcept;
-    void swap(http_client_in_flight_reservation& other) noexcept;
-
-private:
-    http_client_response_memory_domain* domain_{nullptr};
-    std::size_t bytes_{0};
-};
-
 // Domain-less in-flight byte counter for fields resident inside
 // http_client_response_state, sharing its single memory_domain_ reference.
 class http_client_in_flight_charge final {
@@ -229,12 +207,65 @@ public:
     http_client_in_flight_charge(const http_client_in_flight_charge&) = delete;
     http_client_in_flight_charge& operator=(const http_client_in_flight_charge&) = delete;
 
+    [[nodiscard]] bool try_resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept;
     void resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes);
     void shrink_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept;
     void clear(http_client_response_memory_domain& domain) noexcept;
 
 private:
+    friend class http_client_in_flight_reservation;
     std::size_t bytes_{0};
+};
+
+class http_client_in_flight_reservation final {
+public:
+    http_client_in_flight_reservation() noexcept = default;
+    explicit http_client_in_flight_reservation(http_client_response_memory_domain* domain) noexcept :
+        domain_(domain) {}
+    ~http_client_in_flight_reservation() {
+        clear();
+    }
+    http_client_in_flight_reservation(const http_client_in_flight_reservation&) = delete;
+    http_client_in_flight_reservation& operator=(const http_client_in_flight_reservation&) = delete;
+    http_client_in_flight_reservation(http_client_in_flight_reservation&& other) noexcept :
+        domain_(std::exchange(other.domain_, nullptr)) {
+        charge_.bytes_ = std::exchange(other.charge_.bytes_, 0);
+    }
+    http_client_in_flight_reservation& operator=(http_client_in_flight_reservation&& other) noexcept {
+        if (this != &other) {
+            clear();
+            domain_ = std::exchange(other.domain_, nullptr);
+            charge_.bytes_ = std::exchange(other.charge_.bytes_, 0);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool try_resize_to(std::size_t target_bytes) noexcept {
+        return domain_ == nullptr || charge_.try_resize_to(*domain_, target_bytes);
+    }
+    void resize_to(std::size_t target_bytes) {
+        if (domain_ != nullptr) {
+            charge_.resize_to(*domain_, target_bytes);
+        }
+    }
+    void shrink_to(std::size_t target_bytes) noexcept {
+        if (domain_ != nullptr) {
+            charge_.shrink_to(*domain_, target_bytes);
+        }
+    }
+    void clear() noexcept {
+        if (domain_ != nullptr) {
+            charge_.clear(*domain_);
+        }
+    }
+    void swap(http_client_in_flight_reservation& other) noexcept {
+        std::swap(domain_, other.domain_);
+        std::swap(charge_.bytes_, other.charge_.bytes_);
+    }
+
+private:
+    http_client_response_memory_domain* domain_{nullptr};
+    http_client_in_flight_charge charge_{};
 };
 
 // Heap-allocated optional mode or transient state charged to the response memory domain.
@@ -569,7 +600,9 @@ struct response_body_buffer final {
     void adopt_pending(http_client_response_memory_domain& domain, std::vector<std::byte>&& owned);
     void recycle(http_client_response_memory_domain& domain, http_client_body_buffer& buffer, http_protocol_version protocol_version) noexcept;
     void discard(http_client_response_memory_domain& domain) noexcept;
-    void release_charges(http_client_response_memory_domain& domain) noexcept;
+    void release_charges(http_client_response_memory_domain& domain) noexcept {
+        charge_.clear(domain);
+    }
 };
 
 // Cohesive response lifecycle and transport flags. Addressable flags used as
@@ -663,29 +696,51 @@ public:
     [[nodiscard]] const http_client_exchange_control_state* exchange_control() const noexcept {
         return exchange_.get();
     }
-    void finish_exchange_control() noexcept;
+    void finish_exchange_control() noexcept {
+        exchange_.reset();
+    }
 
     [[nodiscard]] http_client_tunnel_state& emplace_tunnel_mode(http_client_tunnel_config config, bool udp);
     [[nodiscard]] http_client_upload_state& emplace_upload_mode(http_client_upload_config config);
 #ifdef RUVIA_ENABLE_HTTP2
     [[nodiscard]] http_client_push_state& emplace_push_mode(http2_push_request&& request);
-    [[nodiscard]] http_client_push_state* push() noexcept;
-    [[nodiscard]] const http_client_push_state* push() const noexcept;
+    [[nodiscard]] http_client_push_state* push() noexcept {
+        return mode_ptr<http_client_push_state, http_client_push_state_deleter>();
+    }
+    [[nodiscard]] const http_client_push_state* push() const noexcept {
+        return mode_ptr<http_client_push_state, http_client_push_state_deleter>();
+    }
 #endif
 
-    [[nodiscard]] bool has_informational_callback() const noexcept;
-    [[nodiscard]] bool informational_active() const noexcept;
-    [[nodiscard]] bool read_inactivity_suppressed() const noexcept;
+    [[nodiscard]] bool has_informational_callback() const noexcept {
+        const auto* ex = exchange_control();
+        return ex != nullptr && static_cast<bool>(ex->informational_callback_);
+    }
+    [[nodiscard]] bool informational_active() const noexcept {
+        const auto* ex = exchange_control();
+        return ex != nullptr && ex->informational_phase_ == http_client_informational_delivery_phase::active;
+    }
+    [[nodiscard]] bool read_inactivity_suppressed() const noexcept {
+        return informational_active() || (body_.data_credit_.has_value() && accepted_tunnel() == nullptr);
+    }
     void request_informational_stop() noexcept;
 
     [[nodiscard]] static constexpr std::size_t saturating_mul(std::size_t left, std::size_t right) noexcept {
         return right != 0 && left > (std::numeric_limits<std::size_t>::max)() / right ? (std::numeric_limits<std::size_t>::max)() : left * right;
     }
 
-    void shrink_body_in_flight() noexcept;
-    void append_in_flight_body(std::string_view chunk);
-    void set_headers(http_header_block&& fields);
-    void set_trailers(http_header_block&& fields);
+    void shrink_body_in_flight() noexcept {
+        body_.shrink_charge(memory_domain_);
+    }
+    void append_in_flight_body(std::string_view chunk) {
+        body_.append_in_flight(memory_domain_, chunk, head_.content_length_);
+    }
+    void set_headers(http_header_block&& fields) {
+        head_.set_headers(memory_domain_, std::move(fields));
+    }
+    void set_trailers(http_header_block&& fields) {
+        head_.set_trailers(memory_domain_, std::move(fields));
+    }
     void reset_for_retry() noexcept;
 #ifdef RUVIA_ENABLE_HTTP3
     void note_alt_svc_request_start() noexcept;
@@ -706,10 +761,18 @@ public:
     [[nodiscard]] std::size_t unread_pending_bytes() const noexcept {
         return body_.unread_pending_bytes();
     }
-    [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept;
-    [[nodiscard]] bool collecting_body() const noexcept;
-    [[nodiscard]] bool collecting_wire_body() const noexcept;
-    [[nodiscard]] bool awaiting_body_space() const noexcept;
+    [[nodiscard]] bool exceeds_body_limit(std::size_t limit) const noexcept {
+        return body_.exceeds_limit(limit);
+    }
+    [[nodiscard]] bool collecting_body() const noexcept {
+        return body_.collecting();
+    }
+    [[nodiscard]] bool collecting_wire_body() const noexcept {
+        return body_.collecting_wire();
+    }
+    [[nodiscard]] bool awaiting_body_space() const noexcept {
+        return body_.awaiting_space();
+    }
     [[nodiscard]] bool awaiting_body_delivery() const noexcept;
     [[nodiscard]] bool admit_body_bytes(std::size_t count, std::size_t max_response_bytes);
     [[nodiscard]] bool append_received_body(std::string_view chunk, std::size_t max_response_bytes);
@@ -725,17 +788,40 @@ public:
     std::span<const http_header> request_headers() const&& = delete;
     [[nodiscard]] std::vector<http_header> take_redirect_headers() noexcept;
 
-    [[nodiscard]] http_client_upload_state* upload() noexcept;
-    [[nodiscard]] const http_client_upload_state* upload() const noexcept;
-    [[nodiscard]] http_client_tunnel_state* tunnel() noexcept;
-    [[nodiscard]] const http_client_tunnel_state* tunnel() const noexcept;
-    [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept;
-    [[nodiscard]] const http_client_tunnel_state* accepted_tunnel() const noexcept;
-    [[nodiscard]] bool has_output() const noexcept;
-    [[nodiscard]] http_client_output_queue* output() noexcept;
-    [[nodiscard]] const http_client_output_queue* output() const noexcept;
-    [[nodiscard]] bool tunnel_receive_ended() const noexcept;
-    [[nodiscard]] bool receive_complete() const noexcept;
+    [[nodiscard]] http_client_upload_state* upload() noexcept {
+        return mode_ptr<http_client_upload_state>();
+    }
+    [[nodiscard]] const http_client_upload_state* upload() const noexcept {
+        return mode_ptr<http_client_upload_state>();
+    }
+    [[nodiscard]] http_client_tunnel_state* tunnel() noexcept {
+        return mode_ptr<http_client_tunnel_state>();
+    }
+    [[nodiscard]] const http_client_tunnel_state* tunnel() const noexcept {
+        return mode_ptr<http_client_tunnel_state>();
+    }
+    [[nodiscard]] http_client_tunnel_state* accepted_tunnel() noexcept {
+        return find_accepted_tunnel();
+    }
+    [[nodiscard]] const http_client_tunnel_state* accepted_tunnel() const noexcept {
+        return find_accepted_tunnel();
+    }
+    [[nodiscard]] bool has_output() const noexcept {
+        return tunnel() != nullptr || upload() != nullptr;
+    }
+    [[nodiscard]] http_client_output_queue* output() noexcept {
+        return find_output();
+    }
+    [[nodiscard]] const http_client_output_queue* output() const noexcept {
+        return find_output();
+    }
+    [[nodiscard]] bool tunnel_receive_ended() const noexcept {
+        const auto* value = tunnel();
+        return value && value->accepted_ && value->receive_ended_;
+    }
+    [[nodiscard]] bool receive_complete() const noexcept {
+        return flags_.complete_ || tunnel_receive_ended();
+    }
 
     worker_signal head_signal_;
     worker_signal body_signal_;
@@ -754,6 +840,22 @@ public:
     capability_scope body_operation_scope_;
 
 private:
+    template <typename mode_type, typename deleter_type = std::default_delete<mode_type>>
+    [[nodiscard]] mode_type* mode_ptr() const noexcept {
+        const auto* box = std::get_if<http_client_charged_box<mode_type, deleter_type>>(&mode_);
+        return box != nullptr ? box->get() : nullptr;
+    }
+    [[nodiscard]] http_client_tunnel_state* find_accepted_tunnel() const noexcept {
+        auto* value = mode_ptr<http_client_tunnel_state>();
+        return value && value->accepted_ ? value : nullptr;
+    }
+    [[nodiscard]] http_client_output_queue* find_output() const noexcept {
+        if (auto* value = mode_ptr<http_client_tunnel_state>()) {
+            return &value->output_;
+        }
+        auto* value = mode_ptr<http_client_upload_state>();
+        return value ? &value->output_ : nullptr;
+    }
     void detach_transport_bindings() noexcept;
 
     http_client_response_memory_domain& memory_domain_;

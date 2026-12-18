@@ -35,40 +35,12 @@ struct document_root_config_storage final {
     static_root_resident_options resident_;
 };
 
-// The application's one document-root refresher. The first registered worker
-// walks the root, reads small files into the snapshot and precompresses changed files
-// once per interval; every worker adopts the published immutable snapshot on
-// its own thread. The runtime graph owns this object, so it outlives every
-// worker and their joined refresh tasks.
-class static_root_publisher final {
+// Shared state backing both the public ruvia::static_root_publisher handle and
+// application's per-worker document-root publisher. Supports lock-free
+// snapshot() reads, monotonic try_publish(), synchronous/async singleflight
+// refresh, periodic refresh, and optional per-worker mailbox fan-out.
+class standalone_document_root_publisher_state final {
 public:
-    // Builds the initial snapshot; a failure here fails application startup.
-    static_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
-    ~static_root_publisher();
-
-    static_root_publisher(const static_root_publisher&) = delete;
-    static_root_publisher& operator=(const static_root_publisher&) = delete;
-
-    [[nodiscard]] std::optional<timeout_duration> interval() const noexcept {
-        return interval_;
-    }
-
-    [[nodiscard]] std::size_t failures() const noexcept {
-        return failures_.load(std::memory_order_relaxed);
-    }
-
-    // Counts a failed refresh pass or adoption and reports its cause through
-    // the rate-limited unhandled-failure sink; the last complete snapshot
-    // stays published.
-    void record_failure(std::exception_ptr failure) noexcept;
-
-    // One rebuild pass on the refresher. A changed tree is published; a
-    // failed pass is counted and the last complete snapshot stays published.
-    [[nodiscard]] task<void> refresh(const worker_ref& worker, const http_server_worker_state& state, stop_token stop = {});
-
-private:
-    friend class static_root_runtime;
-
     using generation_owner = std::unique_ptr<document_root_generation>;
 
     struct mailbox final {
@@ -81,13 +53,47 @@ private:
 
     static_assert(std::atomic<document_root_generation*>::is_always_lock_free);
 
-    // The coordinator registers every worker before starting any of them.
-    // The fixed mailbox storage then outlives all workers and joined tasks.
-    // The first mailbox identifies the one refresher.
-    [[nodiscard]] mailbox& register_worker() noexcept;
+    explicit standalone_document_root_publisher_state(document_root_config_storage config);
+    standalone_document_root_publisher_state(const std::filesystem::path& root, static_root_config_storage config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
+    ~standalone_document_root_publisher_state();
 
-    void publish(document_root_snapshot snapshot);
-    void commit_publication(document_root_snapshot snapshot, std::vector<generation_owner>& publication) noexcept;
+    standalone_document_root_publisher_state(const standalone_document_root_publisher_state&) = delete;
+    standalone_document_root_publisher_state& operator=(const standalone_document_root_publisher_state&) = delete;
+
+    [[nodiscard]] std::filesystem::path path() const {
+        return root_;
+    }
+
+    [[nodiscard]] std::optional<timeout_duration> interval() const noexcept {
+        return interval_;
+    }
+
+    [[nodiscard]] std::size_t failures() const noexcept {
+        return failures_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t generation() const noexcept {
+        return generation_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] document_root_snapshot snapshot() const noexcept;
+
+    void record_failure(std::exception_ptr failure) noexcept;
+
+    [[nodiscard]] bool refresh_sync();
+
+    [[nodiscard]] static task<bool> refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop, const http_server_worker_state* server_state = nullptr);
+
+    [[nodiscard]] static task<void> run_periodic(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop);
+
+private:
+    friend class static_root_runtime;
+    struct refresh_flight;
+    class flight_lead;
+
+    [[nodiscard]] mailbox& register_worker() noexcept;
+    [[nodiscard]] bool try_publish(const document_root_snapshot& previous, document_root_snapshot next);
+    [[nodiscard]] std::pair<std::shared_ptr<refresh_flight>, bool> claim_or_join_async_flight();
 
     // The configured path, not the snapshot's canonical one: a refresh must
     // re-resolve symlinks so a retargeted root (atomic deploy) is followed.
@@ -95,11 +101,34 @@ private:
     std::optional<timeout_duration> interval_;
     static_root_precompression_options precompression_;
     static_root_resident_options resident_;
-    // Only the first registered worker reads or replaces current_ after startup.
-    document_root_snapshot current_;
+    std::atomic<document_root_snapshot> current_;
     std::vector<mailbox> mailboxes_;
     std::size_t registered_workers_{0};
+    std::mutex publish_mutex_;
+    std::mutex flight_mutex_;
+    std::shared_ptr<refresh_flight> active_async_flight_;
+    std::atomic<std::uint64_t> generation_{1};
     std::atomic<std::size_t> failures_{0};
+};
+
+// Application-owned document-root refresher handle backed by the unified
+// publisher state with per-worker mailbox fan-out.
+class static_root_publisher final {
+public:
+    static_root_publisher(const std::filesystem::path& root, const static_root_config_storage& config, std::optional<timeout_duration> interval, static_root_precompression_options precompression, static_root_resident_options resident, std::size_t worker_count);
+    ~static_root_publisher();
+
+    static_root_publisher(const static_root_publisher&) = delete;
+    static_root_publisher& operator=(const static_root_publisher&) = delete;
+
+    [[nodiscard]] std::size_t failures() const noexcept {
+        return state_->failures();
+    }
+
+private:
+    friend class static_root_runtime;
+
+    std::shared_ptr<standalone_document_root_publisher_state> state_;
 };
 
 // One worker's adopted document-root generations. Request bindings lease the
@@ -123,13 +152,13 @@ public:
     [[nodiscard]] task<void> refresh(stop_token stop = {});
 
 private:
-    using generation_owner = static_root_publisher::generation_owner;
+    using generation_owner = standalone_document_root_publisher_state::generation_owner;
 
     void adopt_published();
 
     http_server_options& options_;
-    static_root_publisher* publisher_;
-    static_root_publisher::mailbox* mailbox_;
+    standalone_document_root_publisher_state* publisher_;
+    standalone_document_root_publisher_state::mailbox* mailbox_;
     const worker_ref& worker_;
     const http_server_worker_state& state_;
     // Retained if retirement cannot reserve space for the leased generation;
@@ -138,61 +167,6 @@ private:
     generation_owner current_;
     std::vector<generation_owner> retired_;
     const bool refreshes_;
-};
-
-// Shared state backing the public ruvia::static_root_publisher handle.
-// Decoupled from application(), supporting on-demand refresh without polling,
-// synchronous/async refresh_now(), direct snapshot() consumption and
-// standalone router mounting.
-class standalone_document_root_publisher_state final {
-public:
-    explicit standalone_document_root_publisher_state(document_root_config_storage config);
-
-    standalone_document_root_publisher_state(const standalone_document_root_publisher_state&) = delete;
-    standalone_document_root_publisher_state& operator=(const standalone_document_root_publisher_state&) = delete;
-
-    [[nodiscard]] std::filesystem::path path() const {
-        return root_;
-    }
-
-    [[nodiscard]] std::optional<timeout_duration> interval() const noexcept {
-        return interval_;
-    }
-
-    [[nodiscard]] std::size_t failures() const noexcept {
-        return failures_.load(std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] std::uint64_t generation() const noexcept {
-        return generation_.load(std::memory_order_acquire);
-    }
-
-    [[nodiscard]] document_root_snapshot snapshot() const noexcept;
-
-    [[nodiscard]] bool refresh_sync();
-
-    [[nodiscard]] static task<bool> refresh_async(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop);
-
-    [[nodiscard]] static task<void> run_periodic(std::shared_ptr<standalone_document_root_publisher_state> self, worker_ref worker, stop_token stop);
-
-private:
-    struct refresh_flight;
-    class flight_lead;
-
-    void record_failure(std::exception_ptr failure) noexcept;
-    [[nodiscard]] bool try_publish(const document_root_snapshot& previous, document_root_snapshot next) noexcept;
-    [[nodiscard]] std::pair<std::shared_ptr<refresh_flight>, bool> claim_or_join_async_flight();
-
-    std::filesystem::path root_;
-    std::optional<timeout_duration> interval_;
-    static_root_precompression_options precompression_;
-    static_root_resident_options resident_;
-    std::atomic<document_root_snapshot> current_;
-    std::mutex publish_mutex_;
-    std::mutex flight_mutex_;
-    std::shared_ptr<refresh_flight> active_async_flight_;
-    std::atomic<std::uint64_t> generation_{1};
-    std::atomic<std::size_t> failures_{0};
 };
 
 struct document_root_publisher_access final {

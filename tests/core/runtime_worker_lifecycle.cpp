@@ -1645,7 +1645,7 @@ TEST(Ruvia, event_loop_on_stop_distinguishes_draining_from_retired_before_checki
     }
 }
 
-TEST(Ruvia, root_task_await_resumes_on_caller_worker_and_rejects_sync_wait_on_workers) {
+TEST(Ruvia, root_task_rejects_sync_wait_on_workers_and_allows_ready_take_value) {
     ruvia::worker_pool loops({.loop_count_ = 2, .queue_capacity_ = 8});
     loops.start();
     const auto caller = loops.loop(0);
@@ -1666,35 +1666,14 @@ TEST(Ruvia, root_task_await_resumes_on_caller_worker_and_rejects_sync_wait_on_wo
         EXPECT_THROW(other_worker_root.wait(), std::logic_error);
         EXPECT_THROW(static_cast<void>(other_worker_root.wait_for(std::chrono::milliseconds(1))), std::logic_error);
 
-        const int value = co_await std::move(other_worker_root).await(caller_loop.worker());
-        EXPECT_EQ(value, 34);
-        EXPECT_TRUE(caller_loop.worker().is_current());
-
-        const int first_value = co_await std::move(same_worker_root).await(caller_loop.worker());
-        EXPECT_EQ(first_value, 12);
-
-        auto ready_root = caller_loop.submit([]() -> ruvia::task<int> {
-            co_return 56;
-        }())
-                              .take_value();
-        while (!ready_root.ready()) {
+        while (!same_worker_root.ready() || !other_worker_root.ready()) {
             static_cast<void>(co_await ruvia::sleep_for(caller_loop.worker(), std::chrono::milliseconds(1)));
         }
-        EXPECT_EQ(std::move(ready_root).take_value(), 56);
+        EXPECT_EQ(std::move(same_worker_root).take_value(), 12);
+        EXPECT_EQ(std::move(other_worker_root).take_value(), 34);
     };
     auto sync_wait_rejected = caller.submit(sync_wait_coro(caller, worker_loop)).take_value();
     std::move(sync_wait_rejected).take_value();
-
-    const auto failing_coro = [](const ruvia::event_loop_ref& caller_loop, const ruvia::event_loop_ref& other_loop) -> ruvia::task<void> {
-        auto remote = other_loop.submit([]() -> ruvia::task<int> {
-            throw std::runtime_error("remote failure");
-            co_return 0;
-        }())
-                          .take_value();
-        EXPECT_THROW(static_cast<void>(co_await std::move(remote).await(caller_loop.worker())), std::runtime_error);
-    };
-    auto failing = caller.submit(failing_coro(caller, worker_loop)).take_value();
-    std::move(failing).take_value();
 
     loops.join();
 }

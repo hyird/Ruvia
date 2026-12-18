@@ -1,0 +1,294 @@
+// Consolidated HTTP server tour: routes/groups, middleware & policies, cookies,
+// negotiation, subrequest dispatch, streaming uploads/downloads, SSE, and
+// HTTP/2 + HTTP/3 features (Early Hints, priorities, advertisements, push).
+// Run ruvia_example_http_server on 127.0.0.1:8080 (RUVIA_TLS_CERT/KEY enables HTTPS/H3 on 8444).
+// /api/admin/status requires X-Admin-Token matching RUVIA_ADMIN_TOKEN.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "backend_config.h"
+#include "credentials.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/connection_info.h"
+#include "ruvia/context.h"
+#include "ruvia/controller.h"
+#include "ruvia/http_multipart.h"
+#include "ruvia/middleware.h"
+#include "ruvia/model_json.h"
+#include "ruvia/security_middleware.h"
+#include "ruvia/streaming.h"
+#include "ruvia/task_group.h"
+
+namespace ruvia::examples::http_server_example {
+using namespace ruvia;
+
+struct request_label final {
+    std::string_view name_;
+};
+
+RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, model_string), RUVIA_OPTIONAL_FIELD(name, model_string), RUVIA_OPTIONAL_FIELD(active, bool));
+
+class request_trace_middleware final {
+public:
+    task<void> invoke(context& c, next& next_value) {
+        c.response_overrides().header("X-Before", "set");
+        const request_label label{c.request().header("X-Demo-Name").value_or("guest")};
+        auto binding = c.state().bind(label);
+        co_await next_value();
+        if (c.committed()) {
+            co_return;
+        }
+        if (c.exception()) {
+            const auto* downstream = c.response();
+            const std::array headers{http_header_view{"X-Caught-By-Middleware", "true"}};
+            c.respond(c.text("caught by middleware\n", {.status_ = downstream ? downstream->status() : http_status::internal_server_error, .headers_ = headers}));
+            co_return;
+        }
+        c.edit_response().header("X-Example", "http-server");
+    }
+};
+
+class admin_auth_middleware final {
+public:
+    task<void> invoke(context& c, next& next_value) {
+        if (!token_.matches(c.request().unique_header("X-Admin-Token"))) {
+            const std::array headers{http_header_view{"WWW-Authenticate", R"(AdminToken realm="http-server")"}};
+            c.respond(c.error_response({.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}, {.headers_ = headers}));
+            co_return;
+        }
+        co_await next_value();
+    }
+
+private:
+    example::header_token token_{"RUVIA_ADMIN_TOKEN"};
+};
+
+task<http_response> app_error_handler(context& c, http_error_view error) {
+    co_return c.error_response(error);
+}
+task<http_response> api_not_found(context& c) {
+    co_return c.error_response({.status_ = http_status::not_found, .code_ = "api_not_found", .message_ = "no such API endpoint"});
+}
+task<http_response> api_error(context& c, http_error_view error) {
+    c.response_overrides().header("X-Api-Error", "true");
+    co_return c.error_response(error);
+}
+
+class http_server_controller final {
+public:
+    RUVIA_CONTROLLER_GROUP("/api", request_trace_middleware)
+
+    RUVIA_ROUTES_BEGIN(http_server_controller)
+    RUVIA_GET("/hello", hello);
+    RUVIA_GET("/users/:id", user);
+    RUVIA_GET("/files/*", inputs);
+    RUVIA_POST("/echo", echo, body_limit<1024>);
+    RUVIA_GET("/cookies", cookies);
+    RUVIA_GET("/redirect", redirect);
+    RUVIA_GET("/label", label);
+    RUVIA_GET("/dispatch", dispatch);
+    RUVIA_GET("/csrf", csrf, csrf_middleware);
+    RUVIA_POST("/csrf", csrf, csrf_middleware);
+    RUVIA_ALL("/any", on_item);
+    RUVIA_ON((::ruvia::http_known_method::put, ::ruvia::http_known_method::delete_), ("/items/:id", "/legacy/:id"), on_item);
+    RUVIA_POST("/upload/raw", upload_raw, body_limit<1024 * 1024>);
+    RUVIA_POST("/upload/multipart", upload_multipart);
+    RUVIA_GET("/stream/chunks", stream_chunks);
+    RUVIA_GET("/stream/events", stream_events);
+    RUVIA_GET("/features/info", features_info);
+    RUVIA_GET("/features/asset", features_asset);
+    RUVIA_GROUP_BEGIN("/admin", admin_auth_middleware)
+    RUVIA_GET("/status", admin_status);
+    RUVIA_GROUP_END
+    RUVIA_ROUTES_END
+
+private:
+    task<http_response> hello(context& c) {
+        co_return c.text(static_text("hello from ruvia\n"));
+    }
+
+    task<http_response> user(context& c) {
+        user_response resp;
+        resp.set<"id">(c.request().param("id").value_or("unknown")).set<"name">("example-user").set<"active">(true);
+        co_return c.json(resp);
+    }
+
+    task<http_response> inputs(context& c) {
+        const auto& req = c.request();
+        const auto page = req.query<std::uint32_t>("page");
+        if (!page) {
+            co_return c.error_response(page.error());
+        }
+        std::string body("remote=");
+        body.append(c.connection().remote().address().to_string()).append("\nwildcard=").append(req.param("*").value_or("")).append("\nlink=").append(c.url_for("/api/users/:id", {"42"})).append("\npage=");
+        append_decimal(body, (std::max)(std::uint32_t{1}, page->value_or(1)));
+        body.append("\njson=").append(req.negotiate(context_request::negotiable_field::media_type, {"application/json"}) ? "true\n" : "false\n");
+        co_return c.text(std::move(body));
+    }
+
+    task<http_response> echo(context& c) {
+        const std::array headers{http_header_view{"X-Echo", "true"}};
+        co_return c.text(co_await c.read_body(), {.status_ = http_status::created, .headers_ = headers});
+    }
+
+    task<http_response> cookies(context& c) {
+        const auto secret = example::signing_key();
+        const std::array outgoing{
+            set_cookie_options{.name_ = "session", .value_ = "example", .attributes_ = {.same_site_ = cookie_same_site::lax, .max_age_ = std::chrono::seconds(3600), .http_only_ = cookie_attribute_policy::emit}},
+            set_cookie_options{.name_ = "signed", .value_ = "verified", .secret_ = secret},
+        };
+        co_return c.text(c.request().signed_cookie({.name_ = "signed", .secret_ = secret}).value_or("missing"), {.cookies_ = outgoing});
+    }
+
+    task<http_response> redirect(context& c) {
+        co_return c.redirect({.location_ = "/api/hello", .status_ = http_status::see_other});
+    }
+    task<http_response> csrf(context& c) {
+        co_return c.text("CSRF check passed\n");
+    }
+    task<http_response> admin_status(context& c) {
+        co_return c.text("admin ok\n");
+    }
+    task<http_response> features_asset(context& c) {
+        const std::array headers{http_header_view{"content-type", "text/css"}};
+        co_return c.response_body(static_text("body { color: #234; }\n"), {.headers_ = headers});
+    }
+
+    task<http_response> label(context& c) {
+        std::string text(c.state().get<request_label>().name_);
+        text.append(c.is_subrequest() ? " (subrequest)\n" : " (network request)\n");
+        co_return c.text(std::move(text));
+    }
+
+    task<http_response> dispatch(context& c) {
+        const std::array<http_header_view, 1> headers{{{"X-Demo-Name", c.state().get<request_label>().name_}}};
+        auto resp = co_await c.dispatch({.method_ = "GET", .target_ = "/api/label", .headers_ = headers});
+        co_return c.text(std::move(resp).take_body(), {.status_ = resp.status()});
+    }
+
+    task<http_response> on_item(context& c) {
+        std::string body(c.request().method());
+        body.append(" id=").append(c.request().param("id").value_or("")).push_back('\n');
+        co_return c.text(std::move(body));
+    }
+
+    task<http_response> upload_raw(context& c) {
+        std::size_t bytes = 0;
+        auto& reader = c.body_stream();
+        while (const auto chunk = co_await reader.read({.timeout_ = std::chrono::seconds(30)})) {
+            bytes += chunk->size();
+        }
+        std::string body("uploaded=");
+        append_decimal(body, bytes);
+        body.append(" trailers=");
+        append_decimal(body, c.trailers().size());
+        body.push_back('\n');
+        co_return c.text(std::move(body));
+    }
+
+    task<http_response> upload_multipart(context& c) {
+        std::size_t parts = 0;
+        std::size_t bytes = 0;
+        auto reader = c.multipart_stream();
+        while (const auto part = co_await reader.read()) {
+            if (part->phase() == multipart_chunk_phase::first || part->phase() == multipart_chunk_phase::complete) {
+                ++parts;
+            }
+            bytes += part->body().size();
+        }
+        std::string body("multipart parts=");
+        append_decimal(body, parts);
+        body.append(" bytes=");
+        append_decimal(body, bytes);
+        body.push_back('\n');
+        co_return c.text(std::move(body));
+    }
+
+    task<void> stream_chunks(context& c) {
+        const std::array headers{http_header_view{"Trailer", "X-Example-Complete"}};
+        auto& stream = c.stream_text({.headers_ = headers});
+        if (co_await stream.commit() == stream_commit_result::completed) {
+            co_return;
+        }
+        co_await stream.write("part 1\n");
+        if (co_await stream.sleep(std::chrono::milliseconds(20)) != sleep_status::elapsed || stream.aborted()) {
+            co_return;
+        }
+        co_await stream.writeln("part 2");
+        const std::array<http_header_view, 1> trailers{{{"X-Example-Complete", "yes"}}};
+        co_await stream.finish(trailers);
+    }
+
+    task<void> stream_events(context& c) {
+        auto events = c.stream_sse();
+        if (co_await events.commit() == stream_commit_result::completed) {
+            co_return;
+        }
+        co_await events.write({.data_ = "connected", .event_ = "open", .id_ = "1"});
+        if (co_await sleep_for(c.worker(), std::chrono::milliseconds(20), c.stop_token()) == sleep_status::elapsed && !events.aborted()) {
+            co_await events.write({.data_ = "heartbeat", .event_ = "tick", .id_ = "2", .retry_ = std::chrono::milliseconds{3000}});
+        }
+    }
+
+    task<http_response> features_info(context& c) {
+        const auto conn = c.connection();
+        const std::array<http_header_view, 1> hints{{{"link", "</api/features/asset>; rel=preload; as=style"}}};
+        co_await c.inform(http_interim_response_head(http_status::early_hints, hints));
+        const auto proto = c.request().protocol_version();
+        if ((proto == http_protocol_version::http2 || proto == http_protocol_version::http3) && conn.tls()) {
+            const std::array<std::string_view, 1> origins{"https://localhost:8444"};
+            (void)c.advertise_origins(origins);
+            if (proto == http_protocol_version::http2) {
+                (void)c.advertise_alternative_service("h2=\":8444\"; ma=60");
+            }
+        }
+        std::array<http_header_view, 1> push_hdr{};
+        std::size_t n = 0;
+        if (proto == http_protocol_version::http2) {
+            const bool pushed = c.push({.scheme_ = conn.tls() ? "https" : "http", .authority_ = c.request().header("host").value_or(conn.tls() ? "localhost:8444" : "localhost:8080"), .target_ = "/api/features/asset"});
+            push_hdr[n++] = {"X-Push-Accepted", pushed ? "yes" : "no"};
+        }
+        co_return c.text("interim, priorities, advertisements, and push\n", {.headers_ = std::span(push_hdr).first(n), .priority_ = http_priority_fields{.urgency_ = 2, .incremental_ = true}});
+    }
+};
+
+}  // namespace ruvia::examples::http_server_example
+
+int main() {
+    using namespace ruvia::examples::http_server_example;
+    try {
+        (void)example::signing_key();
+        auto& app = ruvia::app();
+        app.load_dotenv();
+        const example::environment env(&app.env());
+        ruvia::listen_config listener{.address_ = "127.0.0.1", .http_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8080)};
+        if (auto identity = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
+            listener.https_ = env.get<std::uint16_t>("RUVIA_HTTPS_PORT").value_or(8444);
+#if defined(RUVIA_ENABLE_HTTP3)
+            listener.http3_ = listener.https_;
+#endif
+            listener.tls_.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)};
+        }
+        app.append_listener(std::move(listener))
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .set_server_config({.max_buffered_body_bytes_ = 16 * 1024 * 1024, .max_stream_body_bytes_ = std::nullopt, .compression_ = ruvia::compression_config{.min_bytes_ = 16}})
+            .on_error(&app_error_handler)
+            .on_error_at({.prefix_ = "/api", .handler_ = &api_error})
+            .on_not_found_at({.prefix_ = "/api", .handler_ = &api_not_found})
+            .run();
+    } catch (...) {
+        std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
+        return 1;
+    }
+}

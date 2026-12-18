@@ -775,8 +775,6 @@ public:
         storage_.template set<name>(std::forward<value_type>(value));
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string name, typename value_type>
-    derived_type& set(value_type&&) && = delete;
     template <fixed_string name>
     derived_type& set_null() & noexcept(noexcept(std::declval<storage_type&>().template set_null<name>())) RUVIA_LIFETIMEBOUND
         requires requires(storage_type& owned) { owned.template set_null<name>(); }
@@ -785,16 +783,10 @@ public:
         return static_cast<derived_type&>(*this);
     }
     template <fixed_string name>
-    derived_type& set_null() &&
-        requires requires(storage_type& owned) { owned.template set_null<name>(); }
-    = delete;
-    template <fixed_string name>
     derived_type& reset() & noexcept(noexcept(std::declval<storage_type&>().template reset<name>())) RUVIA_LIFETIMEBOUND {
         storage_.template reset<name>();
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string name>
-    derived_type& reset() && = delete;
     template <fixed_string name>
     [[nodiscard]] bool is_set() const noexcept {
         return storage_.template is_set<name>();
@@ -826,20 +818,15 @@ public:
         storage_.template mark_dirty<name>();
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string name>
-    derived_type& mark_dirty() && = delete;
     derived_type& clear_dirty() & noexcept RUVIA_LIFETIMEBOUND {
         storage_.clear_dirty();
         return static_cast<derived_type&>(*this);
     }
-    derived_type& clear_dirty() && = delete;
     template <fixed_string name>
     derived_type& clear_dirty() & noexcept RUVIA_LIFETIMEBOUND {
         storage_.template clear_dirty<name>();
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string name>
-    derived_type& clear_dirty() && = delete;
 
 protected:
     [[nodiscard]] storage_type& storage() & noexcept {
@@ -935,11 +922,9 @@ public:
     void reserve(std::size_t count) & {
         rows_.reserve(count);
     }
-    void reserve(std::size_t) && = delete;
     void push_back(entity_type&& entity) & {
         rows_.push_back(std::move(entity));
     }
-    void push_back(entity_type&&) && = delete;
     [[nodiscard]] entity_rows clone() const {
         entity_rows copy;
         copy.rows_.reserve(rows_.size());

@@ -32,7 +32,7 @@
 #include "ruvia/worker_pool.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "ruvia/http3_connection.h"
@@ -217,10 +217,10 @@ tls_exchange https_connection_id(asio::io_context& io, const asio::ip::tcp::endp
 // The client connection preface, its SETTINGS and GET /id on stream 1.
 std::string http2_opening(std::string_view scheme) {
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", scheme);
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/id");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", scheme);
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", "/id");
     std::string wire(ruvia::http2_client_preface);
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
     // END_STREAM | END_HEADERS.

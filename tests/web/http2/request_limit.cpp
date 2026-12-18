@@ -21,11 +21,11 @@
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/router.h"
 #include "ruvia/streaming.h"
 #include "ruvia/websocket.h"
+#include "support/http2_hpack_fixture.h"
 namespace http2_request_limit_test {
 using namespace std::chrono_literals;
 
@@ -49,7 +49,7 @@ struct stream_outcome final {
     std::string answer_{};
     std::optional<std::uint32_t> goaway_last_stream_id_;
 };
-stream_outcome first_outcome(asio::ip::tcp::socket& socket, ruvia::hpack_decoder& decoder) {
+stream_outcome first_outcome(asio::ip::tcp::socket& socket, ruvia::test::hpack_decoder& decoder) {
     stream_outcome outcome;
     for (;;) {
         const auto value = read_frame(socket);
@@ -71,7 +71,7 @@ stream_outcome first_outcome(asio::ip::tcp::socket& socket, ruvia::hpack_decoder
                 }
                 return true;
             });
-            if (decoded != ruvia::hpack_decode_status::accepted) {
+            if (decoded != ruvia::test::hpack_decode_status::accepted) {
                 throw std::runtime_error("invalid HPACK response block");
             }
             return outcome;
@@ -85,21 +85,21 @@ enum class upgrade_kind : std::uint8_t {
 };
 stream_outcome open_upgrade(const asio::ip::tcp::endpoint& endpoint, upgrade_kind kind) {
     asio::io_context io;
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     asio::ip::tcp::socket socket(io);
     socket.connect(endpoint);
     std::string wire(ruvia::http2_client_preface);
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
     if (kind == upgrade_kind::websocket) {
-        ruvia::hpack_encoder::encode_header(block, ":protocol", "websocket");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-        ruvia::hpack_encoder::encode_header(block, ":path", "/socket");
-        ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+        ruvia::test::hpack_encoder::encode_header(block, ":protocol", "websocket");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "/socket");
+        ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
     } else {
-        ruvia::hpack_encoder::encode_header(block, ":authority", "target.test:443");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "target.test:443");
     }
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     asio::write(socket, asio::buffer(wire));

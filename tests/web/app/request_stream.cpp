@@ -56,7 +56,7 @@
 #endif
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 #include "request_stream_fixture.h"
 
@@ -941,12 +941,12 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
         std::uint32_t id = 1;
         for (const auto path : {"/state-none", "/state-zero", "/state-unknown"}) {
             std::string block;
-            ruvia::hpack_encoder::encode_header(block, ":method", "POST");
-            ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-            ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-            ruvia::hpack_encoder::encode_header(block, ":path", path);
+            ruvia::test::hpack_encoder::encode_header(block, ":method", "POST");
+            ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+            ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+            ruvia::test::hpack_encoder::encode_header(block, ":path", path);
             if (std::string_view(path) == "/state-zero") {
-                ruvia::hpack_encoder::encode_header(block, "content-length", "0");
+                ruvia::test::hpack_encoder::encode_header(block, "content-length", "0");
             }
             const bool ended = std::string_view(path) == "/state-none";
             ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, ended ? 5 : 4, id, block);

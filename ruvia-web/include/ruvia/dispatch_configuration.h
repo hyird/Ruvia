@@ -196,8 +196,6 @@ public:
         std::invoke(std::forward<installer_type>(installer), self);
         return self;
     }
-    template <typename installer_type>
-    host_type& install(installer_type&&) && = delete;
 
     // Registers per-worker middleware instances in order before the matched
     // route's controller and route middleware. Arguments are retained at
@@ -207,8 +205,6 @@ public:
         require_editable();
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>({}, std::forward<args_types>(args)...));
     }
-    template <middleware middleware_type, typename... args_types>
-    host_type& use(args_types&&...) && = delete;
 
     // Registers a constructed middleware value instance directly (copyable
     // stateful middleware such as `rate_limit({.rps_ = 5})`).
@@ -218,8 +214,6 @@ public:
         require_editable();
         return add_middleware(detail::make_owned_value_middleware_descriptor({}, std::forward<modifier_type>(modifier)));
     }
-    template <int = 0, typename modifier_type>
-    host_type& use(modifier_type&&) && = delete;
 
     // Runs the middleware exactly on requests whose path is under the prefix:
     // whole path segments, compared percent-decoded, with trailing slashes
@@ -236,8 +230,6 @@ public:
         require_editable();
         return add_middleware(detail::make_owned_middleware_descriptor<middleware_type>(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<args_types>(args)...));
     }
-    template <detail::scoped_middleware middleware_type, typename... args_types>
-    host_type& use_at(const middleware_scope_options&, args_types&&...) && = delete;
 
     template <int = 0, typename modifier_type>
         requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>)
@@ -245,8 +237,6 @@ public:
         require_editable();
         return add_middleware(detail::make_owned_value_middleware_descriptor(std::string(detail::normalize_fallback_prefix(options.prefix_.view())), std::forward<modifier_type>(modifier)));
     }
-    template <int = 0, typename modifier_type>
-    host_type& use_at(const middleware_scope_options&, modifier_type&&) && = delete;
 
     // The host retains one factory per type. Each worker invokes it once per
     // startup, possibly concurrently. Only the resulting state is worker-local.
@@ -255,27 +245,19 @@ public:
         require_editable();
         return add_worker_state(detail::worker_state_definition::make<state_type>(std::forward<factory_type>(factory)));
     }
-    template <typename state_type, typename factory_type>
-    host_type& use_worker_state(factory_type&&) && = delete;
 
     template <typename state_type>
     host_type& use_worker_state() & RUVIA_LIFETIMEBOUND {
         require_editable();
         return add_worker_state(detail::worker_state_definition::make<state_type>());
     }
-    template <typename state_type>
-    host_type& use_worker_state() && = delete;
 
     // The host-wide fallbacks; registering one a second time throws
     // std::invalid_argument instead of silently replacing the first.
     host_type& on_error(http_error_handler handler) & RUVIA_LIFETIMEBOUND;
-    host_type& on_error(http_error_handler handler) && = delete;
     host_type& on_not_found(http_not_found_handler handler) & RUVIA_LIFETIMEBOUND;
-    host_type& on_not_found(http_not_found_handler handler) && = delete;
     host_type& clear_error_handler() & RUVIA_LIFETIMEBOUND;
-    host_type& clear_error_handler() && = delete;
     host_type& clear_not_found_handler() & RUVIA_LIFETIMEBOUND;
-    host_type& clear_not_found_handler() && = delete;
     // Path-prefix-scoped fallbacks, the Hono sub-app scoping analog: the
     // deepest matching registered prefix wins, matching on whole path
     // segments ("/api" scopes "/api" and "/api/x", never "/apix") compared
@@ -285,9 +267,7 @@ public:
     // of silently choosing by call order, and so does the prefix "/", which
     // would shadow the prefix-less form.
     host_type& on_error_at(scoped_error_handler_options options) & RUVIA_LIFETIMEBOUND;
-    host_type& on_error_at(scoped_error_handler_options options) && = delete;
     host_type& on_not_found_at(scoped_not_found_handler_options options) & RUVIA_LIFETIMEBOUND;
-    host_type& on_not_found_at(scoped_not_found_handler_options options) && = delete;
 
     // The rate limit every request of the host passes, matched or not, keyed
     // on the client address; replaces an earlier rule. A route may add its own
@@ -298,9 +278,7 @@ public:
     // Worker-local: each worker counts independently, so an application with
     // N workers admits up to N times this rule. Size it accordingly.
     host_type& set_rate_limit(rate_limit_config config) & RUVIA_LIFETIMEBOUND;
-    host_type& set_rate_limit(rate_limit_config config) && = delete;
     host_type& clear_rate_limit() & RUVIA_LIFETIMEBOUND;
-    host_type& clear_rate_limit() && = delete;
 
 private:
     friend host_type;

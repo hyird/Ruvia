@@ -68,6 +68,22 @@ struct push_target final {
     return runtime.select_route(resolve_multiplexed_stream_route(routes_value, request_stream, request.method_, request.path_, request.authority_, request.protocol_)) ? &runtime : nullptr;
 }
 
+template <typename fn_type>
+[[nodiscard]] bool run_http2_protocol_no_throw(http2_sans_io_session_engine& engine, const http_server_options& options, std::string_view remote_address, fn_type&& fn) noexcept {
+    try {
+        fn();
+        return true;
+    } catch (const std::bad_alloc&) {
+        options.connection_failure_.invoke(remote_address, std::current_exception());
+        engine.terminate(std::make_error_code(std::errc::not_enough_memory));
+        return false;
+    } catch (...) {
+        options.connection_failure_.invoke(remote_address, std::current_exception());
+        engine.terminate(std::make_error_code(std::errc::io_error));
+        return false;
+    }
+}
+
 template <typename stream_type>
 task<void> run_http2_sans_io_writer(stream_type& stream, http2_sans_io_session_engine& engine) {
     std::string write_scratch;
@@ -311,16 +327,10 @@ void http2_sans_io_session_engine::request_drain() noexcept {
 }
 
 void http2_sans_io_session_engine::begin_drain() noexcept {
-    try {
-        // closed: the connection already failed and its termination path runs.
+    // closed: the connection already failed and its termination path runs.
+    if (!run_http2_protocol_no_throw(*this, session_.options(), remote_address_, [this] {
         (void)connection_.begin_drain();
-    } catch (const std::bad_alloc&) {
-        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
-        terminate(std::make_error_code(std::errc::not_enough_memory));
-        return;
-    } catch (...) {
-        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
-        terminate(std::make_error_code(std::errc::io_error));
+    })) {
         return;
     }
     wake_writer();
@@ -346,19 +356,10 @@ void http2_sans_io_session_engine::arm_drain_timer() noexcept {
 
 void http2_sans_io_session_engine::drain_timer_expired() noexcept {
     const auto finish_protocol = [this]() noexcept {
-        try {
-            // closed: the connection already failed and its termination path runs.
+        // closed: the connection already failed and its termination path runs.
+        return run_http2_protocol_no_throw(*this, session_.options(), remote_address_, [this] {
             (void)connection_.finish_drain();
-            return true;
-        } catch (const std::bad_alloc&) {
-            session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
-            terminate(std::make_error_code(std::errc::not_enough_memory));
-            return false;
-        } catch (...) {
-            session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
-            terminate(std::make_error_code(std::errc::io_error));
-            return false;
-        }
+        });
     };
     const auto wake = [this]() noexcept {
         wake_writer();
@@ -485,20 +486,14 @@ void http2_sans_io_session_engine::reset_stream_no_throw(http_stream_id stream_i
     if (runtime != nullptr) {
         runtime->discard_unread_body();
     }
-    try {
+    (void)run_http2_protocol_no_throw(*this, session_.options(), remote_address_, [this, stream_id, error, runtime] {
         (void)connection_.submit_reset(stream_id, error);
         if (runtime != nullptr) {
             if (auto* signal = runtime->signal()) {
                 signal->stop();
             }
         }
-    } catch (const std::bad_alloc&) {
-        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
-        terminate(std::make_error_code(std::errc::not_enough_memory));
-    } catch (...) {
-        session_.options().connection_failure_.invoke(remote_address_, std::current_exception());
-        terminate(std::make_error_code(std::errc::io_error));
-    }
+    });
     output_budget_.release_and_reconcile(stream_id, connection_);
     output_budget_.wake();
     wake_writer();

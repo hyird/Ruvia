@@ -13,10 +13,10 @@
 
 #include "http2_fixture.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
+#include "support/http2_hpack_fixture.h"
 
 namespace {
 

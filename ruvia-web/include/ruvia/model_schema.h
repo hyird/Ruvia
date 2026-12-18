@@ -1764,8 +1764,6 @@ public:
         fields_.template set<field>(std::forward<value_type>(value));
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string field, typename value_type>
-    derived_type& set(value_type&&) && = delete;
 
     template <fixed_string field>
         requires requires(storage_type& storage) { storage.template set_null<field>(); }
@@ -1773,18 +1771,12 @@ public:
         fields_.template set_null<field>();
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string field>
-        requires requires(storage_type& storage) { storage.template set_null<field>(); }
-    derived_type& set_null() && = delete;
 
     template <fixed_string field>
         requires requires(storage_type& storage) { storage.template ensure<field>(); }
     [[nodiscard]] decltype(auto) ensure() & RUVIA_LIFETIMEBOUND {
         return fields_.template ensure<field>();
     }
-    template <fixed_string field>
-        requires requires(storage_type& storage) { storage.template ensure<field>(); }
-    [[nodiscard]] decltype(auto) ensure() && = delete;
 
     template <fixed_string field>
         requires requires(storage_type& storage) { storage.template reset<field>(); }
@@ -1792,9 +1784,6 @@ public:
         fields_.template reset<field>();
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string field>
-        requires requires(storage_type& storage) { storage.template reset<field>(); }
-    derived_type& reset() && = delete;
 
 private:
     friend struct detail::model::model_access;

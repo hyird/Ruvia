@@ -485,15 +485,7 @@ public:
     }
 
     void push_back(t_type value) {
-        if (!using_heap_) {
-            if (inline_size_ < inline_capacity) {
-                inline_[inline_size_++] = value;
-                return;
-            }
-            heap_.assign(inline_.begin(), inline_.begin() + inline_size_);
-            using_heap_ = true;
-        }
-        heap_.push_back(value);
+        emplace_back(std::move(value));
     }
 
     template <typename... arg_types>
@@ -692,13 +684,20 @@ prepared_http_server_session prepare_http_server_session_config(const http_serve
     return session;
 }
 
-void bind_tls_local_address(SSL& tls, const asio::ip::address& local_address) {
-    const auto index = local_address_index();
-    // OpenSSL's ex_data stores a mutable pointer; selection only reads it.
-    if (index < 0 || SSL_set_ex_data(&tls, index, const_cast<asio::ip::address*>(&local_address)) != 1) {
+namespace {
+
+void attach_ssl_ex_data(SSL& tls, int index, const void* value, const char* error_message) {
+    // OpenSSL's ex_data stores a mutable pointer; callbacks only read it.
+    if (index < 0 || SSL_set_ex_data(&tls, index, const_cast<void*>(value)) != 1) {
         ERR_clear_error();
-        throw std::runtime_error("failed to attach the TLS connection's local address");
+        throw std::runtime_error(error_message);
     }
+}
+
+}  // namespace
+
+void bind_tls_local_address(SSL& tls, const asio::ip::address& local_address) {
+    attach_ssl_ex_data(tls, local_address_index(), &local_address, "failed to attach the TLS connection's local address");
 }
 
 bool tls_certificate_selection_enabled(const http_server_session_config& session) noexcept {
@@ -707,12 +706,7 @@ bool tls_certificate_selection_enabled(const http_server_session_config& session
 }
 
 void observe_tls_client_hello(SSL& tls, const tls_client_hello_observation& observation) {
-    const auto index = client_hello_observation_index();
-    // OpenSSL's ex_data stores a mutable pointer; the observer only reads it.
-    if (index < 0 || SSL_set_ex_data(&tls, index, const_cast<tls_client_hello_observation*>(&observation)) != 1) {
-        ERR_clear_error();
-        throw std::runtime_error("failed to attach the TLS ClientHello observer");
-    }
+    attach_ssl_ex_data(tls, client_hello_observation_index(), &observation, "failed to attach the TLS ClientHello observer");
 }
 
 namespace {

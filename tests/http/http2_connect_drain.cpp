@@ -19,9 +19,9 @@
 
 #include "http2_fixture.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_response.h"
 #include "ruvia/websocket_client_handshake.h"
+#include "support/http2_hpack_fixture.h"
 
 namespace {
 
@@ -82,20 +82,20 @@ std::vector<std::uint32_t> goaway_last_stream_ids(const std::vector<owned_frame>
 
 std::string connect_block(std::string_view protocol) {
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
     if (protocol.empty()) {
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test:443");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test:443");
         return block;
     }
-    ruvia::hpack_encoder::encode_header(block, ":protocol", protocol);
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "proxy.test");
+    ruvia::test::hpack_encoder::encode_header(block, ":protocol", protocol);
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "https");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "proxy.test");
     if (protocol == "websocket") {
-        ruvia::hpack_encoder::encode_header(block, ":path", "/chat");
-        ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "/chat");
+        ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
     } else {
-        ruvia::hpack_encoder::encode_header(block, ":path", "/.well-known/masque/udp/192.0.2.6/443/");
-        ruvia::hpack_encoder::encode_header(block, "capsule-protocol", "?1");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "/.well-known/masque/udp/192.0.2.6/443/");
+        ruvia::test::hpack_encoder::encode_header(block, "capsule-protocol", "?1");
     }
     return block;
 }
@@ -486,7 +486,7 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
         EXPECT_FALSE(client.drained());
 
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":status", "200");
+        ruvia::test::hpack_encoder::encode_header(block, ":status", "200");
         std::string response;
         append_frame(response, ruvia::http2_frame_type::headers, end_headers_flag, kept, block);
         ASSERT_EQ(client.feed(response), ruvia::http2_feed_status::accepted);
@@ -719,7 +719,7 @@ TEST(Ruvia, http2_connect_accepts_zero_content_length_and_resets_nonzero) {
             auto server = server_without_preface();
             auto wire = opening_wire();
             auto block = connect_block(protocol);
-            ruvia::hpack_encoder::encode_header(block, "content-length", length);
+            ruvia::test::hpack_encoder::encode_header(block, "content-length", length);
             append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, block);
             EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
             const auto head = take_request_head(server);
@@ -739,7 +739,7 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
         auto server = server_without_preface();
         auto wire = opening_wire();
         auto block = connect_block("websocket");
-        ruvia::hpack_encoder::encode_header(block, "content-length", "0");
+        ruvia::test::hpack_encoder::encode_header(block, "content-length", "0");
         append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, block);
         EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
         auto head = take_request_head(server);
@@ -815,622 +815,6 @@ TEST(Ruvia, http2_websocket_connect_accepts_zero_content_length_and_early_data_w
 
 namespace {
 
-// RFC 7541 section 5.1 prefix integer, used to craft wire input.
-void append_prefixed_integer(std::string& output, std::uint8_t flags, unsigned prefix_bits, std::uint32_t value) {
-    const std::uint32_t prefix_limit = (1U << prefix_bits) - 1U;
-    if (value < prefix_limit) {
-        output.push_back(static_cast<char>(flags | value));
-        return;
-    }
-    output.push_back(static_cast<char>(flags | prefix_limit));
-    value -= prefix_limit;
-    while (value >= 128) {
-        output.push_back(static_cast<char>((value & 0x7fU) | 0x80U));
-        value >>= 7;
-    }
-    output.push_back(static_cast<char>(value));
-}
-
-[[nodiscard]] std::string table_size_update(std::uint32_t bytes) {
-    std::string output;
-    append_prefixed_integer(output, 0x20, 5, bytes);
-    return output;
-}
-
-[[nodiscard]] std::string indexed_field(std::uint32_t index) {
-    std::string output;
-    append_prefixed_integer(output, 0x80, 7, index);
-    return output;
-}
-
-// Literal with incremental indexing and a new name (RFC 7541 section 6.2.1),
-// without Huffman coding.
-[[nodiscard]] std::string indexed_literal(std::string_view name, std::string_view value) {
-    std::string output(1, static_cast<char>(0x40));
-    append_prefixed_integer(output, 0x00, 7, static_cast<std::uint32_t>(name.size()));
-    output.append(name);
-    append_prefixed_integer(output, 0x00, 7, static_cast<std::uint32_t>(value.size()));
-    output.append(value);
-    return output;
-}
-
-void prepare_alias_output(std::string& output, bool grow) {
-    output = "content-type|authorization|x-alias-name|abcdefghijklmnopqrstuvwxyz";
-    output.append(192, 'v');
-    if (grow) {
-        output.resize(output.capacity(), '#');
-    } else {
-        output.reserve(output.size() * 4 + 128);
-    }
-}
-
-void check_encoded_field(std::string_view output, std::string_view prefix, std::string_view expected_name, std::string_view expected_value) {
-    EXPECT_EQ(output.substr(0, prefix.size()), prefix);
-    ruvia::hpack_decoder decoder;
-    std::size_t fields = 0;
-    const auto result = decoder.decode(output.substr(prefix.size()), [&](std::string_view name, std::string_view value) {
-        ++fields;
-        EXPECT_EQ(name, expected_name);
-        EXPECT_EQ(value, expected_value);
-        return true;
-    });
-    EXPECT_EQ(result, ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(fields, std::size_t{1});
-}
-
-void check_newest(ruvia::hpack_decoder& decoder, std::uint32_t index, std::string_view expected_name, std::string_view expected_value) {
-    std::size_t fields = 0;
-    const auto result = decoder.decode(indexed_field(index), [&](std::string_view name, std::string_view value) {
-        EXPECT_EQ(name, expected_name);
-        EXPECT_EQ(value, expected_value);
-        ++fields;
-        return true;
-    });
-    EXPECT_EQ(result, ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(fields, std::size_t{1});
-}
-
-[[nodiscard]] bool decoder_is_poisoned(ruvia::hpack_decoder& decoder) {
-    std::size_t fields = 0;
-    const auto result = decoder.decode(std::string_view("\x82", 1), [&](auto, auto) {
-        ++fields;
-        return true;
-    });
-    return result == ruvia::hpack_decode_status::compression_error && fields == 0;
-}
-
-}  // namespace
-
-TEST(Ruvia, hpack_public_encoder_accepts_fields_borrowed_from_output) {
-    enum class alias_kind : std::uint8_t { name,
-        value,
-        disjoint,
-        overlapping,
-        identical,
-        static_name,
-        sensitive_name };
-    for (const bool grow : {false, true}) {
-        for (const auto kind : {alias_kind::name, alias_kind::value, alias_kind::disjoint, alias_kind::overlapping, alias_kind::identical, alias_kind::static_name, alias_kind::sensitive_name}) {
-            {
-                std::string output;
-                prepare_alias_output(output, grow);
-                const std::string prefix(output);
-                const auto contents = std::string_view(output);
-                const auto payload = contents.find("abcdefghijklmnopqrstuvwxyz");
-                std::string_view name = "x-outside";
-                std::string_view value = "outside-value";
-                switch (kind) {
-                    case alias_kind::name:
-                        name = contents.substr(contents.find("x-alias-name"), 12);
-                        break;
-                    case alias_kind::value:
-                        value = contents.substr(payload, 100);
-                        break;
-                    case alias_kind::disjoint:
-                        name = contents.substr(contents.find("x-alias-name"), 12);
-                        value = contents.substr(payload, 100);
-                        break;
-                    case alias_kind::overlapping:
-                        name = contents.substr(payload, 40);
-                        value = contents.substr(payload + 11, 80);
-                        break;
-                    case alias_kind::identical:
-                        name = contents.substr(payload, 60);
-                        value = name;
-                        break;
-                    case alias_kind::static_name:
-                        name = contents.substr(0, 12);
-                        value = contents.substr(payload, 100);
-                        break;
-                    case alias_kind::sensitive_name:
-                        name = contents.substr(contents.find("authorization"), 13);
-                        value = contents.substr(payload, 100);
-                        break;
-                }
-                const std::string expected_name(name);
-                const std::string expected_value(value);
-                ruvia::hpack_encoder::encode_header(output, name, value);
-                check_encoded_field(output, prefix, expected_name, expected_value);
-            }
-        }
-    }
-}
-
-TEST(Ruvia, hpack_public_bulk_encoder_preserves_borrowed_fields_when_output_grows) {
-    for (const std::size_t count : {3U, 40U}) {
-        SCOPED_TRACE(count);
-        std::string output;
-        prepare_alias_output(output, true);
-        const std::string prefix(output);
-        const auto alias_offset = prefix.find("x-alias-name");
-        const auto value_offset = prefix.find("abcdefghijklmnopqrstuvwxyz");
-        const auto view = std::string_view(output);
-        std::vector<ruvia::http_header_view> fields(count, {"x-outside", "outside-value"});
-        fields.front() = {view.substr(alias_offset, 12), "first"};
-        fields[1] = {"authorization", view.substr(value_offset, 100)};
-        fields.back() = {"x-terminator", std::string_view(output.data() + output.size(), 1)};
-
-        ruvia::hpack_encoder encoder(4096);
-        encoder.encode_headers(output, fields);
-        EXPECT_TRUE(output.starts_with(prefix));
-        fields.front() = {std::string_view(prefix).substr(alias_offset, 12), "first"};
-        fields[1] = {"authorization", std::string_view(prefix).substr(value_offset, 100)};
-        fields.back() = {"x-terminator", std::string_view("\0", 1)};
-
-        ruvia::hpack_decoder decoder;
-        std::size_t received = 0;
-        EXPECT_EQ(decoder.decode(std::string_view(output).substr(prefix.size()), [&](std::string_view name, std::string_view value, ruvia::hpack_indexing_policy indexing) {
-            if (received >= fields.size()) {
-                ADD_FAILURE() << "unexpected extra header";
-                return false;
-            }
-            EXPECT_EQ(name, fields[received].name());
-            EXPECT_EQ(value, fields[received].value());
-            EXPECT_EQ(indexing == ruvia::hpack_indexing_policy::never_indexed, received == 1);
-            ++received;
-            return true;
-        }),
-            ruvia::hpack_decode_status::accepted);
-        EXPECT_EQ(received, count);
-    }
-}
-
-TEST(Ruvia, hpack_public_encoder_never_indexes_sensitive_fields) {
-    // RFC 7541 section 7.1.3: credentials use the never-indexed literal form,
-    // even when the static table holds an exact name/value match.
-    for (const std::string_view name : {"authorization", "proxy-authorization", "cookie", "set-cookie"}) {
-        std::string output;
-        ruvia::hpack_encoder::encode_header(output, name, "");
-        EXPECT_TRUE(!output.empty());
-        EXPECT_EQ(static_cast<unsigned char>(output[0]) & 0xf0U, 0x10U);
-        check_encoded_field(output, {}, name, "");
-    }
-}
-
-TEST(Ruvia, hpack_public_table_size_rejects_out_of_range_integers_and_excess_updates) {
-    for (const auto invalid : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-1}, static_cast<std::int64_t>((std::numeric_limits<std::uint32_t>::max)()) + 1}) {
-        EXPECT_TRUE(!ruvia::hpack_table_size::try_from_value(invalid).has_value());
-        ruvia::hpack_decoder decoder;
-        bool rejected_limit = false;
-        try {
-            decoder.set_max_dynamic_table_size(invalid);
-        } catch (const std::invalid_argument&) {
-            rejected_limit = true;
-        }
-        EXPECT_TRUE(rejected_limit);
-    }
-    EXPECT_TRUE(!ruvia::hpack_table_size::try_from_value((std::numeric_limits<std::uint64_t>::max)()).has_value());
-
-    ruvia::hpack_decoder decoder;
-    decoder.set_max_dynamic_table_size(64);
-    EXPECT_EQ(decoder.decode(table_size_update(64), [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(decoder.decode(table_size_update(65), [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::compression_error);
-    EXPECT_TRUE(decoder_is_poisoned(decoder));
-}
-
-TEST(Ruvia, hpack_public_lowered_capacity_requires_a_leading_update) {
-    // RFC 7541 section 4.2: the first block after the decoder's maximum shrinks
-    // must begin with a dynamic table size update.
-    for (const bool signaled : {false, true}) {
-        ruvia::hpack_decoder decoder;
-        EXPECT_EQ(decoder.decode(indexed_literal("a", "b"), [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::accepted);
-        decoder.set_max_dynamic_table_size(0);
-        std::string block = signaled ? table_size_update(0) : std::string();
-        block.push_back(static_cast<char>(0x82));
-        std::size_t fields = 0;
-        const auto result = decoder.decode(block, [&](auto, auto) {
-            ++fields;
-            return true;
-        });
-        if (signaled) {
-            EXPECT_EQ(result, ruvia::hpack_decode_status::accepted);
-            EXPECT_EQ(fields, std::size_t{1});
-            EXPECT_EQ(decoder.decode(indexed_field(62), [](auto, auto) {
-                return true;
-            }),
-                ruvia::hpack_decode_status::compression_error);
-        } else {
-            EXPECT_EQ(result, ruvia::hpack_decode_status::compression_error);
-            EXPECT_EQ(fields, std::size_t{0});
-        }
-    }
-}
-
-TEST(Ruvia, hpack_public_encoder_preserves_the_output_terminator_as_input) {
-    for (const bool empty_output : {false, true}) {
-        std::string output(empty_output ? "" : "prefix");
-        const std::string prefix(output);
-        const std::string_view value(output.data() + output.size(), 1);
-        ruvia::hpack_encoder::encode_header(output, "content-type", value);
-        check_encoded_field(output, prefix, "content-type", std::string_view("\0", 1));
-    }
-}
-
-TEST(Ruvia, hpack_public_dynamic_entries_own_fields_after_input_changes) {
-    {
-        ruvia::hpack_decoder decoder;
-        {
-            std::string block = indexed_literal(std::string(24, 'n'), std::string(24, 'v'));
-            EXPECT_EQ(decoder.decode(block, [](auto, auto) {
-                return true;
-            }),
-                ruvia::hpack_decode_status::accepted);
-            block.assign(block.size(), '#');
-        }
-        {
-            // Huffman-coded literal: the decoded bytes cannot borrow the input.
-            std::string block;
-            ruvia::hpack_encoder::encode_header(block, std::string(24, 'a'), std::string(25, 'b'));
-            block[0] = static_cast<char>(0x40);
-            EXPECT_EQ(decoder.decode(std::string_view(block), [](auto, auto) {
-                return true;
-            }),
-                ruvia::hpack_decode_status::accepted);
-            std::fill(block.begin(), block.end(), '#');
-        }
-        check_newest(decoder, 62, std::string(24, 'a'), std::string(25, 'b'));
-        check_newest(decoder, 63, std::string(24, 'n'), std::string(24, 'v'));
-        // RFC 7541 Appendix C.4.1: ":authority: www.example.com" as a Huffman literal.
-        constexpr std::string_view huffman_authority("\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff", 14);
-        EXPECT_EQ(decoder.decode(huffman_authority, [](std::string_view name, std::string_view value) {
-            return name == ":authority" && value == "www.example.com";
-        }),
-            ruvia::hpack_decode_status::accepted);
-    }
-}
-
-TEST(Ruvia, hpack_public_empty_and_one_sided_fields_are_indexable) {
-    ruvia::hpack_decoder decoder;
-    const std::string long_bytes(49, 'x');
-    const std::string block = indexed_literal("", "") + indexed_literal("", long_bytes) + indexed_literal(long_bytes, "");
-    EXPECT_EQ(decoder.decode(block, [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    check_newest(decoder, 62, long_bytes, "");
-    check_newest(decoder, 63, "", long_bytes);
-    check_newest(decoder, 64, "", "");
-}
-
-TEST(Ruvia, hpack_public_dynamic_entries_remain_indexable_across_evictions) {
-    ruvia::hpack_decoder decoder;
-    EXPECT_EQ(decoder.decode(table_size_update(120), [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    const std::string name(40, 'n');
-    const std::string value(40, 'v');
-    const std::string insertion = indexed_literal(name, value);
-    for (std::size_t i = 0; i < 200; ++i) {
-        EXPECT_EQ(decoder.decode(insertion, [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::accepted);
-        check_newest(decoder, 62, name, value);
-    }
-}
-
-TEST(Ruvia, hpack_public_leading_capacity_updates_apply_in_wire_order) {
-    const std::array<std::array<std::uint32_t, 3>, 3> sequences{{{512, 64, 64}, {512, 64, 512}, {0, 0, 512}}};
-    for (const auto& updates : sequences) {
-        ruvia::hpack_decoder decoder;
-        const std::string seed_value(64, 's');
-        EXPECT_EQ(decoder.decode(indexed_literal("x-seed", seed_value), [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::accepted);
-        std::string block;
-        for (const auto size : updates) {
-            block += table_size_update(size);
-        }
-        block += indexed_literal("x", "fresh");
-        std::size_t fields = 0;
-        const auto decoded = decoder.decode(block, [&](std::string_view name, std::string_view value) {
-            EXPECT_EQ(name, std::string_view("x"));
-            EXPECT_EQ(value, std::string_view("fresh"));
-            ++fields;
-            return true;
-        });
-        EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
-        EXPECT_EQ(fields, std::size_t{1});
-        check_newest(decoder, 62, "x", "fresh");
-        // Restoring capacity cannot restore an entry evicted at an intermediate minimum.
-        EXPECT_EQ(decoder.decode(indexed_field(63), [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::compression_error);
-    }
-}
-
-TEST(Ruvia, hpack_public_capacity_updates_reject_excess_and_late_positions) {
-    for (const bool late : {false, true}) {
-        ruvia::hpack_decoder decoder;
-        EXPECT_EQ(decoder.decode(indexed_literal("x-seed", "kept"), [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::accepted);
-        const std::string invalid = late ? indexed_field(62) + table_size_update(0) : table_size_update(4097);
-        EXPECT_EQ(decoder.decode(invalid, [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::compression_error);
-        EXPECT_TRUE(decoder_is_poisoned(decoder));
-    }
-}
-
-TEST(Ruvia, hpack_public_callback_rejection_keeps_dynamic_table_consistent) {
-    ruvia::hpack_decoder decoder;
-    const auto rejected = decoder.decode(indexed_literal("a", "b"), [](auto, auto) {
-        return false;
-    });
-    EXPECT_EQ(rejected, ruvia::hpack_decode_status::callback_rejected);
-    check_newest(decoder, 62, "a", "b");
-}
-
-TEST(Ruvia, hpack_public_compression_error_poisons_the_decoder) {
-    for (const std::string_view failing : {std::string_view("\x80", 1), std::string_view("\x40\x05\x61", 3)}) {
-        ruvia::hpack_decoder decoder;
-        EXPECT_EQ(decoder.decode(indexed_literal("a", "b"), [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::accepted);
-        std::string block = indexed_literal("c", "d");
-        block.append(failing);
-        EXPECT_EQ(decoder.decode(block, [](auto, auto) {
-            return true;
-        }),
-            ruvia::hpack_decode_status::compression_error);
-        EXPECT_TRUE(decoder_is_poisoned(decoder));
-    }
-}
-
-TEST(Ruvia, hpack_public_long_dynamic_name_and_value_are_preserved) {
-    ruvia::hpack_decoder decoder;
-    const std::string name(300, 'n');
-    const std::string value(300, 'v');
-    EXPECT_EQ(decoder.decode(indexed_literal(name, value), [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    check_newest(decoder, 62, name, value);
-}
-
-TEST(Ruvia, hpack_public_eviction_preserves_relative_indices) {
-    ruvia::hpack_decoder decoder;
-    const std::string long_name(48, 'n');
-    std::string initial = table_size_update(1150);
-    for (int i = 0; i < 36; ++i) {
-        const char value = static_cast<char>('A' + i);
-        initial += indexed_literal(i % 2 == 0 ? std::string_view("a") : std::string_view(long_name), std::string_view(&value, 1));
-    }
-    initial.push_back(static_cast<char>(0x82));
-    EXPECT_EQ(decoder.decode(initial, [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    std::string indices;
-    for (std::uint32_t index = 62; index < 82; ++index) {
-        indices += indexed_field(index);
-    }
-    int expected = 35;
-    const auto result = decoder.decode(indices, [&](std::string_view name, std::string_view value) {
-        const auto expected_name = expected % 2 == 0 ? std::string_view("a") : std::string_view(long_name);
-        const bool matches = name == expected_name && value.size() == 1 && value[0] == 'A' + expected;
-        --expected;
-        return matches;
-    });
-    EXPECT_EQ(result, ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(expected, 15);
-    // An indexed name survives the eviction its own insertion causes.
-    EXPECT_EQ(decoder.decode(std::string_view("\x7e\x01z", 3), [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    check_newest(decoder, 62, long_name, "z");
-}
-
-TEST(Ruvia, hpack_public_decoder_move_preserves_dynamic_entries) {
-    ruvia::hpack_decoder source_value;
-    EXPECT_EQ(source_value.decode(indexed_literal("a", "b"), [](auto, auto) {
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    ruvia::hpack_decoder moved(std::move(source_value));
-    ruvia::hpack_decoder destination;
-    destination = std::move(moved);
-    check_newest(destination, 62, "a", "b");
-}
-
-#if !defined(_MSC_VER)
-TEST(Ruvia, hpack_public_callback_exception_propagates_across_remaining_fields) {
-    ruvia::hpack_decoder decoder;
-
-    std::string block(1, static_cast<char>(0x82));  // indexed :method: GET
-    block += indexed_literal(std::string(100, 'x'), "y");
-
-    bool saw_original = false;
-    try {
-        (void)decoder.decode(block, [&](std::string_view, std::string_view) -> bool {
-            throw std::runtime_error("original callback failure");
-        });
-    } catch (const std::runtime_error& error) {
-        saw_original = std::string_view(error.what()) == "original callback failure";
-    }
-    EXPECT_TRUE(saw_original);
-    EXPECT_TRUE(decoder_is_poisoned(decoder));
-    decoder.reset();
-    std::size_t decoded_after_reset = 0;
-    EXPECT_EQ(decoder.decode(std::string_view("\x82", 1), [&](std::string_view name, std::string_view value) {
-        ++decoded_after_reset;
-        EXPECT_EQ(name, ":method");
-        EXPECT_EQ(value, "GET");
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(decoded_after_reset, std::size_t{1});
-}
-#endif
-
-TEST(Ruvia, hpack_callback_failure_poisons_the_moved_implementation_not_its_replacement) {
-    using end = ruvia::hpack_header_block_end;
-    for (const auto block_end : {end::more_fragments, end::end_headers}) {
-        ruvia::hpack_decoder source;
-        ruvia::hpack_decoder active;
-        ruvia::hpack_decoder replacement;
-        const auto accept = [](auto, auto) {
-            return true;
-        };
-        ASSERT_EQ(replacement.decode(indexed_literal("x-kept", "value"), accept), ruvia::hpack_decode_status::accepted);
-        struct callback_failure final {};
-        std::size_t calls = 0;
-        const auto transfer = [&](auto, auto) -> bool {
-            ++calls;
-            active = std::move(source);
-            source = std::move(replacement);
-            throw callback_failure{};
-        };
-        EXPECT_THROW((void)source.decode("\x82\x84", block_end, transfer), callback_failure);
-        EXPECT_EQ(calls, 1U);
-        EXPECT_TRUE(decoder_is_poisoned(active));
-        EXPECT_THROW(active.set_max_dynamic_table_size(0), std::logic_error);
-        check_newest(source, 62, "x-kept", "value");
-        active.reset();
-        EXPECT_EQ(active.decode("\x82", accept), ruvia::hpack_decode_status::accepted);
-    }
-}
-
-TEST(Ruvia, hpack_public_callback_cannot_replace_the_active_block_or_its_capacity) {
-    for (const bool resize : {false, true}) {
-        ruvia::hpack_decoder decoder;
-        ruvia::hpack_decoder independent;
-        std::size_t callbacks = 0;
-        std::size_t rejected = 0;
-        const auto result = decoder.decode(indexed_literal("a", "b"), [&](std::string_view name, std::string_view value) {
-            ++callbacks;
-            try {
-                if (resize) {
-                    decoder.set_max_dynamic_table_size(0);
-                } else {
-                    (void)decoder.decode({}, [](auto, auto) {
-                        return true;
-                    });
-                }
-            } catch (const std::logic_error&) {
-                ++rejected;
-            }
-            EXPECT_EQ(name, "a");
-            EXPECT_EQ(value, "b");
-            std::size_t independent_fields = 0;
-            EXPECT_EQ(independent.decode(std::string_view("\x82", 1), [&](auto inner_name, auto inner_value) {
-                ++independent_fields;
-                EXPECT_EQ(inner_name, ":method");
-                EXPECT_EQ(inner_value, "GET");
-                return true;
-            }),
-                ruvia::hpack_decode_status::accepted);
-            EXPECT_EQ(independent_fields, std::size_t{1});
-            return true;
-        });
-        EXPECT_EQ(result, ruvia::hpack_decode_status::accepted);
-        EXPECT_EQ(callbacks, std::size_t{1});
-        EXPECT_EQ(rejected, std::size_t{1});
-        check_newest(decoder, 62, "a", "b");
-    }
-}
-
-TEST(Ruvia, hpack_public_callback_state_error_is_rethrown_after_the_block) {
-    for (const bool resize : {false, true}) {
-        for (const bool malformed : {false, true}) {
-            ruvia::hpack_decoder decoder;
-            const auto accept = [](auto, auto) {
-                return true;
-            };
-            EXPECT_EQ(decoder.decode(indexed_literal("s", "t"), accept), ruvia::hpack_decode_status::accepted);
-            std::string block = indexed_literal("a", "b") + indexed_literal("c", "d");
-            if (malformed) {
-                block.push_back(static_cast<char>(0x80));
-            }
-            std::size_t callbacks = 0;
-            bool state_error = false;
-            try {
-                (void)decoder.decode(block, [&](auto, auto) {
-                    ++callbacks;
-                    if (resize) {
-                        decoder.set_max_dynamic_table_size(0);
-                    } else {
-                        (void)decoder.decode({}, accept);
-                    }
-                    return true;
-                });
-            } catch (const std::logic_error&) {
-                state_error = true;
-            }
-            EXPECT_TRUE(state_error);
-            EXPECT_EQ(callbacks, std::size_t{1});
-            EXPECT_TRUE(decoder_is_poisoned(decoder));
-            decoder.reset();
-            EXPECT_EQ(decoder.decode(indexed_literal("s", "t"), accept), ruvia::hpack_decode_status::accepted);
-            check_newest(decoder, 62, "s", "t");
-        }
-    }
-}
-
-TEST(Ruvia, hpack_encoder_uses_canonical_wire_indices_for_every_static_entry) {
-    ruvia::hpack_decoder decoder;
-    // RFC 7541 Appendix A defines the 61 one-based static table indices.
-    for (std::uint32_t index = 1; index <= 61; ++index) {
-        const char wire_byte = static_cast<char>(0x80U | index);
-        std::string encoded;
-        std::string name;
-        std::size_t fields_value = 0;
-        const auto decoded = decoder.decode(std::string_view(&wire_byte, 1), [&](std::string_view field_name, std::string_view value) {
-            ++fields_value;
-            name.assign(field_name);
-            ruvia::hpack_encoder::encode_header(encoded, field_name, value);
-            return true;
-        });
-        EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
-        EXPECT_EQ(fields_value, std::size_t{1});
-        // Credentials are never indexed (RFC 7541 section 7.1.3), so their
-        // static entries are referenced by name only.
-        if (name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie") {
-            continue;
-        }
-        EXPECT_EQ(encoded, std::string_view(&wire_byte, 1));
-    }
-}
-
-namespace {
-
 std::size_t advertised_receive_window(std::string_view output) {
     output.remove_prefix(ruvia::http2_client_preface.size());
     std::uint32_t connection_window = 65535;
@@ -1479,7 +863,7 @@ TEST(Ruvia, http2_public_receive_credit_restores_exact_window) {
     // The client's advertised stream window applies once the peer ACKs it.
     append_frame(wire, ruvia::http2_frame_type::settings, 0x1, 0, {});
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":status", "200");
+    ruvia::test::hpack_encoder::encode_header(block, ":status", "200");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     append_body(wire, receive_window);
     EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -1538,19 +922,19 @@ using pseudo_header = ruvia::http2_request_pseudo_header;
 void encode_pseudo_header(std::string& block, pseudo_header header) {
     switch (header) {
         case pseudo_header::method:
-            ruvia::hpack_encoder::encode_header(block, ":method", "GET");
+            ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
             break;
         case pseudo_header::scheme:
-            ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
+            ruvia::test::hpack_encoder::encode_header(block, ":scheme", "https");
             break;
         case pseudo_header::authority:
-            ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+            ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test");
             break;
         case pseudo_header::path:
-            ruvia::hpack_encoder::encode_header(block, ":path", "/");
+            ruvia::test::hpack_encoder::encode_header(block, ":path", "/");
             break;
         case pseudo_header::protocol:
-            ruvia::hpack_encoder::encode_header(block, ":protocol", "websocket");
+            ruvia::test::hpack_encoder::encode_header(block, ":protocol", "websocket");
             break;
     }
 }
@@ -1589,7 +973,7 @@ TEST(Ruvia, http2_request_pseudo_headers_do_not_synthesize_authority_from_host) 
     for (const auto header : order) {
         encode_pseudo_header(block, header);
     }
-    ruvia::hpack_encoder::encode_header(block, "host", "example.test");
+    ruvia::test::hpack_encoder::encode_header(block, "host", "example.test");
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -1643,10 +1027,10 @@ TEST(Ruvia, http2_request_pseudo_headers_preserve_both_connect_forms) {
             encode_pseudo_header(block, pseudo_header::path);
             encode_pseudo_header(block, pseudo_header::scheme);
         }
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test:443");
-        ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test:443");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
         if (extended) {
-            ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+            ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
         }
         auto wire = opening_wire();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
@@ -1698,7 +1082,7 @@ TEST(Ruvia, http2_request_head_reacquires_views_after_move_and_outlives_connecti
         for (const auto header : expected) {
             encode_pseudo_header(block, header);
         }
-        ruvia::hpack_encoder::encode_header(block, "accept", "text/html");
+        ruvia::test::hpack_encoder::encode_header(block, "accept", "text/html");
         auto wire = opening_wire();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
         append_frame(wire, ruvia::http2_frame_type::rst_stream, 0, 1, std::string_view("\0\0\0\x08", 4));
@@ -1745,10 +1129,10 @@ TEST(Ruvia, http2_non_http_request_path_accepts_opaque_and_empty_values) {
     {
         auto server = ruvia::http2_connection::server();
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "custom");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-        ruvia::hpack_encoder::encode_header(block, ":path", "opaque-path");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "custom");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "opaque-path");
         auto wire = opening_wire();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
         EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
@@ -1795,15 +1179,15 @@ TEST(Ruvia, http2_extended_connect_empty_path_round_trips_only_for_non_http_sche
         auto peer = server_without_preface();
         auto wire = opening_wire();
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
-        ruvia::hpack_encoder::encode_header(block, ":protocol", protocol);
-        ruvia::hpack_encoder::encode_header(block, ":scheme", scheme);
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+        ruvia::test::hpack_encoder::encode_header(block, ":protocol", protocol);
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", scheme);
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test");
         if (path) {
-            ruvia::hpack_encoder::encode_header(block, ":path", *path);
+            ruvia::test::hpack_encoder::encode_header(block, ":path", *path);
         }
         if (protocol == "websocket") {
-            ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+            ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
         }
         append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, 1, block);
         EXPECT_EQ(peer.feed(wire), ruvia::http2_feed_status::accepted);
@@ -1816,12 +1200,12 @@ TEST(Ruvia, http2_request_path_validates_syntax_and_honors_target_policy) {
     const auto feed_request = [](ruvia::http_request_target_policy policy, std::string_view method, std::string_view scheme, std::string_view path) {
         auto server = ruvia::http2_connection::server({.request_target_policy_ = policy});
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", method);
-        ruvia::hpack_encoder::encode_header(block, ":scheme", scheme);
+        ruvia::test::hpack_encoder::encode_header(block, ":method", method);
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", scheme);
         if (path != "*") {
-            ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
+            ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test");
         }
-        ruvia::hpack_encoder::encode_header(block, ":path", path);
+        ruvia::test::hpack_encoder::encode_header(block, ":path", path);
         auto wire = opening_wire();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
         EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
@@ -2321,12 +1705,12 @@ TEST(Ruvia, http2_header_observer_sees_extended_connect_order_before_semantic_re
         auto server = ruvia::http2_connection::server({.header_observer_ = &wire_observation_log::header, .observer_context_ = &observed});
         std::string block;
         for (const auto& field : std::array{std::pair{":protocol", "websocket"}, std::pair{":path", "/chat"}, std::pair{":scheme", "https"}, std::pair{":authority", "example.test:443"}, std::pair{":method", "CONNECT"}}) {
-            ruvia::hpack_encoder::encode_header(block, field.first, field.second);
+            ruvia::test::hpack_encoder::encode_header(block, field.first, field.second);
         }
         if (malformed) {
-            ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
+            ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
         }
-        ruvia::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+        ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
         auto wire = client_preface();
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
         ASSERT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -2530,11 +1914,11 @@ TEST(Ruvia, http2_server_rejects_extended_connect_when_enable_connect_protocol_i
     auto server = ruvia::http2_connection::server({.enable_connect_protocol_ = false});
     (void)ruvia::test::drain_output(server);
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
-    ruvia::hpack_encoder::encode_header(block, ":protocol", "websocket");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "example.test");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/ws");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    ruvia::test::hpack_encoder::encode_header(block, ":protocol", "websocket");
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "https");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", "/ws");
     auto wire = opening_wire();
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::accepted);
@@ -2556,8 +1940,8 @@ TEST(Ruvia, websocket_h2_client_negotiation_ignores_rfc6455_key_exchange_fields)
         ASSERT_TRUE(submitted.has_value());
 
         std::string block;
-        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
-        ruvia::hpack_encoder::encode_header(block, name, value);
+        ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        ruvia::test::hpack_encoder::encode_header(block, name, value);
         std::string wire;
         append_frame(wire, ruvia::http2_frame_type::headers, end_headers_flag, *submitted, block);
         ASSERT_EQ(client.feed(wire), ruvia::http2_feed_status::accepted);
@@ -2579,7 +1963,7 @@ TEST(Ruvia, websocket_h2_client_response_head_reports_end_stream_only_from_heade
         const auto stream_id = *submitted;
 
         std::string block;
-        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
         std::string wire;
         append_frame(wire, ruvia::http2_frame_type::headers, end_on_headers ? end_headers_flag | end_stream_flag : end_headers_flag, stream_id, block);
         if (!end_on_headers) {

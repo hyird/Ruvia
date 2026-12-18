@@ -151,9 +151,7 @@ public:
     std::span<const std::string> column_names() const&& = delete;
     // Each read returns a lightweight view valid until the next read() or close().
     [[nodiscard]] task<std::optional<db_row>> read(operation_options operation = {}) & RUVIA_LIFETIMEBOUND;
-    task<std::optional<db_row>> read(operation_options = {}) && = delete;
     [[nodiscard]] task<void> close(operation_options operation = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> close(operation_options = {}) && = delete;
 
 private:
     friend class db_executor;
@@ -214,107 +212,47 @@ using db_transaction_result_t = typename detail::db_task_result_traits<std::invo
 template <typename surface_type>
 class db_command_set {
 public:
+#define RUVIA_DETAIL_DB_EXPAND(...) __VA_ARGS__
+#define RUVIA_DETAIL_DB_CMD(result, name, params, ...)                           \
+    [[nodiscard]] RUVIA_DETAIL_DB_EXPAND result name params const&               \
+        requires db_copyable_surface<surface_type>                               \
+    {                                                                            \
+        __VA_ARGS__                                                              \
+    }                                                                            \
+    [[nodiscard]] RUVIA_DETAIL_DB_EXPAND result name params& RUVIA_LIFETIMEBOUND \
+        requires(!db_copyable_surface<surface_type>)                             \
+    {                                                                            \
+        __VA_ARGS__                                                              \
+    }
+#define RUVIA_DETAIL_DB_CMD_T(tparams, extra_req, result, name, params, ...)               \
+    template <RUVIA_DETAIL_DB_EXPAND tparams>                                              \
+        requires db_copyable_surface<surface_type> && (RUVIA_DETAIL_DB_EXPAND extra_req)   \
+    [[nodiscard]] RUVIA_DETAIL_DB_EXPAND result name params const& {                       \
+        __VA_ARGS__                                                                        \
+    }                                                                                      \
+    template <RUVIA_DETAIL_DB_EXPAND tparams>                                              \
+        requires(!db_copyable_surface<surface_type>) && (RUVIA_DETAIL_DB_EXPAND extra_req) \
+    [[nodiscard]] RUVIA_DETAIL_DB_EXPAND result name params& RUVIA_LIFETIMEBOUND {         \
+        __VA_ARGS__                                                                        \
+    }
+
     // Compiles and owns SQL and bound values before returning the cold task.
     // Pooled reads honor query cache policy; transactions reject cached queries.
-    [[nodiscard]] task<db_rows> query(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return surface().registration_.attach(surface().query_task(query, policy));
-    }
-    [[nodiscard]] task<db_rows> query(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return surface().registration_.attach(surface().query_task(query, {}, policy));
-    }
-    task<db_rows> query(const db_query&, std::optional<db_statement_policy> = std::nullopt) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
-    [[nodiscard]] task<db_exec_result> execute(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return execute_query(surface(), query, policy);
-    }
-    [[nodiscard]] task<db_exec_result> execute(const db_query& query, std::optional<db_statement_policy> policy = std::nullopt) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return execute_query(surface(), query, policy);
-    }
-    task<db_exec_result> execute(const db_query&, std::optional<db_statement_policy> = std::nullopt) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
+    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (const db_query& query, std::optional<db_statement_policy> policy = std::nullopt), if constexpr (db_copyable_surface<surface_type>) { return surface().registration_.attach(surface().query_task(query, policy)); } else { return surface().registration_.attach(surface().query_task(query, {}, policy)); })
+    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (const db_query& query, std::optional<db_statement_policy> policy = std::nullopt), return execute_query(surface(), query, policy);)
     // The count statement returns one non-NULL uint64-compatible "count" column.
     // Both statements share the operation deadline and transaction lease.
-    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return surface().registration_.attach(surface().query_and_count_task(query, count));
-    }
-    [[nodiscard]] task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query& query, const db_query& count) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return surface().registration_.attach(surface().query_and_count_task(query, count));
-    }
-    task<std::pair<db_rows, std::uint64_t>> query_and_count(const db_query&, const db_query&) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
+    RUVIA_DETAIL_DB_CMD((task<std::pair<db_rows, std::uint64_t>>), query_and_count, (const db_query& query, const db_query& count), return surface().registration_.attach(surface().query_and_count_task(query, count));)
 
-    [[nodiscard]] task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return query_statement(surface(), sql, params, surface().statement_policy_);
-    }
-    [[nodiscard]] task<db_rows> query(std::string_view sql, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return query_statement(surface(), sql, params, surface().statement_policy_);
-    }
-    task<db_rows> query(std::string_view, std::span<const db_value> = {}) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
-    [[nodiscard]] task<db_rows> query(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return query_statement(surface(), sql, params, policy);
-    }
-    [[nodiscard]] task<db_rows> query(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return query_statement(surface(), sql, params, policy);
-    }
-    task<db_rows> query(std::string_view, db_statement_policy, std::span<const db_value> = {}) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
+    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (std::string_view sql, std::span<const db_value> params = {}), return query_statement(surface(), sql, params, surface().statement_policy_);)
+    RUVIA_DETAIL_DB_CMD((task<db_rows>), query, (std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}), return query_statement(surface(), sql, params, policy);)
     task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
     task<db_rows> query(std::string_view sql, std::initializer_list<db_value> params) & = delete;
     task<db_rows> query(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) const& = delete;
     task<db_rows> query(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) & = delete;
 
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return execute_statement(surface(), sql, params, surface().statement_policy_);
-    }
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return execute_statement(surface(), sql, params, surface().statement_policy_);
-    }
-    task<db_exec_result> execute(std::string_view, std::span<const db_value> = {}) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) const&
-        requires db_copyable_surface<surface_type>
-    {
-        return execute_statement(surface(), sql, params, policy);
-    }
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND
-        requires(!db_copyable_surface<surface_type>)
-    {
-        return execute_statement(surface(), sql, params, policy);
-    }
-    task<db_exec_result> execute(std::string_view, db_statement_policy, std::span<const db_value> = {}) &&
-        requires(!db_copyable_surface<surface_type>)
-    = delete;
+    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (std::string_view sql, std::span<const db_value> params = {}), return execute_statement(surface(), sql, params, surface().statement_policy_);)
+    RUVIA_DETAIL_DB_CMD((task<db_exec_result>), execute, (std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}), return execute_statement(surface(), sql, params, policy);)
     task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) const& = delete;
     task<db_exec_result> execute(std::string_view sql, std::initializer_list<db_value> params) & = delete;
     task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) const& = delete;
@@ -323,104 +261,21 @@ public:
     // Bound parameters as ordinary arguments: query(sql, id, name). A caller
     // that already holds a contiguous parameter sequence passes it as a span
     // instead; a span cannot construct a db_value, so it never reaches here.
-    template <typename... params_type>
-        requires db_copyable_surface<surface_type> && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_rows> query(std::string_view sql, params_type&&... params) const& {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return query_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_rows> query(std::string_view sql, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return query_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    task<db_rows> query(std::string_view, params_type&&...) && = delete;
-    template <typename... params_type>
-        requires db_copyable_surface<surface_type> && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_rows> query(std::string_view sql, db_statement_policy policy, params_type&&... params) const& {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return query_statement(surface(), sql, std::span<db_value>(values), policy);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_rows> query(std::string_view sql, db_statement_policy policy, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return query_statement(surface(), sql, std::span<db_value>(values), policy);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    task<db_rows> query(std::string_view, db_statement_policy, params_type&&...) && = delete;
-
-    template <typename... params_type>
-        requires db_copyable_surface<surface_type> && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, params_type&&... params) const& {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return execute_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return execute_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    task<db_exec_result> execute(std::string_view, params_type&&...) && = delete;
-    template <typename... params_type>
-        requires db_copyable_surface<surface_type> && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, params_type&&... params) const& {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return execute_statement(surface(), sql, std::span<db_value>(values), policy);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    [[nodiscard]] task<db_exec_result> execute(std::string_view sql, db_statement_policy policy, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return execute_statement(surface(), sql, std::span<db_value>(values), policy);
-    }
-    template <typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && db_parameter_pack<params_type...>
-    task<db_exec_result> execute(std::string_view, db_statement_policy, params_type&&...) && = delete;
+    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_rows>), query, (std::string_view sql, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return query_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);)
+    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_rows>), query, (std::string_view sql, db_statement_policy policy, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return query_statement(surface(), sql, std::span<db_value>(values), policy);)
+    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_exec_result>), execute, (std::string_view sql, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return execute_statement(surface(), sql, std::span<db_value>(values), surface().statement_policy_);)
+    RUVIA_DETAIL_DB_CMD_T((typename... params_type), (db_parameter_pack<params_type...>), (task<db_exec_result>), execute, (std::string_view sql, db_statement_policy policy, params_type&&... params), db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...}; return execute_statement(surface(), sql, std::span<db_value>(values), policy);)
 
     // SQL literal checked at compile time: query<"SELECT ... WHERE id = ?">(id).
     // The placeholder count must equal the argument count. With the default
     // db_driver::unspecified the dialect follows the placeholders ('?' is
     // MariaDB, '$n' PostgreSQL) and a literal mixing both needs an explicit
     // driver. A dialect other than the connection's throws std::invalid_argument.
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires db_copyable_surface<surface_type> && (db_parameter<params_type> && ...)
-    [[nodiscard]] task<db_rows> query(params_type&&... params) const& {
-        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
-        return query(sql.view(), std::forward<params_type>(params)...);
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && (db_parameter<params_type> && ...)
-    [[nodiscard]] task<db_rows> query(params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
-        return query(sql.view(), std::forward<params_type>(params)...);
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && (db_parameter<params_type> && ...)
-    task<db_rows> query(params_type&&...) && = delete;
-
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires db_copyable_surface<surface_type> && (db_parameter<params_type> && ...)
-    [[nodiscard]] task<db_exec_result> execute(params_type&&... params) const& {
-        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
-        return execute(sql.view(), std::forward<params_type>(params)...);
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && (db_parameter<params_type> && ...)
-    [[nodiscard]] task<db_exec_result> execute(params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver());
-        return execute(sql.view(), std::forward<params_type>(params)...);
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(!db_copyable_surface<surface_type>) && (db_parameter<params_type> && ...)
-    task<db_exec_result> execute(params_type&&...) && = delete;
+    RUVIA_DETAIL_DB_CMD_T((fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type), (db_parameter<params_type> && ...), (task<db_rows>), query, (params_type && ... params), detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver()); return query(sql.view(), std::forward<params_type>(params)...);)
+    RUVIA_DETAIL_DB_CMD_T((fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type), (db_parameter<params_type> && ...), (task<db_exec_result>), execute, (params_type && ... params), detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(surface().query_driver()); return execute(sql.view(), std::forward<params_type>(params)...);)
+#undef RUVIA_DETAIL_DB_CMD_T
+#undef RUVIA_DETAIL_DB_CMD
+#undef RUVIA_DETAIL_DB_EXPAND
 
 protected:
     db_command_set() noexcept = default;
@@ -509,29 +364,17 @@ public:
 
     // 仅借用事务；视图、repository 和冷任务都不得超过此对象的生命周期。
     [[nodiscard]] db_transaction_operations with_options(operation_options options) & RUVIA_LIFETIMEBOUND;
-    db_transaction_operations with_options(operation_options) && = delete;
-
     [[nodiscard]] db_transaction_operations with_statement_policy(db_statement_policy policy) & RUVIA_LIFETIMEBOUND;
-    db_transaction_operations with_statement_policy(db_statement_policy) && = delete;
-
     [[nodiscard]] db_pipeline pipeline(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    db_pipeline pipeline(operation_options = {}) && = delete;
 
     template <typename entity_type>
     [[nodiscard]] db_repository<entity_type> repository() & RUVIA_LIFETIMEBOUND;
-    template <typename entity_type>
-    db_repository<entity_type> repository() && = delete;
 
     [[nodiscard]] task<void> commit(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> commit(operation_options = {}) && = delete;
     [[nodiscard]] task<void> rollback(operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> rollback(operation_options = {}) && = delete;
     [[nodiscard]] task<void> savepoint(std::string_view name, operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> savepoint(std::string_view, operation_options = {}) && = delete;
     [[nodiscard]] task<void> rollback_to_savepoint(std::string_view name, operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> rollback_to_savepoint(std::string_view, operation_options = {}) && = delete;
     [[nodiscard]] task<void> release_savepoint(std::string_view name, operation_options options = {}) & RUVIA_LIFETIMEBOUND;
-    task<void> release_savepoint(std::string_view, operation_options = {}) && = delete;
 
     // Runs `fn()` inside a named savepoint under a single deadline resolved at
     // entry. On failure, if the connection remains active, rollback and release
@@ -542,8 +385,6 @@ public:
         auto pending = prepare_savepoint(name);
         return registration_.attach(run_in_savepoint<fn_type, db_savepoint_result_t<fn_type>>(std::move(pending), std::string(name), std::move(fn), std::move(options)));
     }
-    template <db_savepoint_callback fn_type>
-    task<db_savepoint_result_t<fn_type>> in_savepoint(std::string_view, fn_type, operation_options = {}) && = delete;
 
 private:
     friend class db_executor;
@@ -968,113 +809,63 @@ public:
         commands_.clear();
     }
 
-    db_pipeline& query(std::string_view sql, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND {
-        return add_command(sql, params, true, statement_policy_);
+#define RUVIA_DETAIL_DB_PIPELINE_CMD(name, returns_rows)                                                                                               \
+    db_pipeline& name(std::string_view sql, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND {                                             \
+        return add_command(sql, params, returns_rows, statement_policy_);                                                                              \
+    }                                                                                                                                                  \
+    [[nodiscard]] db_pipeline&& name(std::string_view sql, std::span<const db_value> params = {}) && RUVIA_LIFETIMEBOUND {                             \
+        return std::move(name(sql, params));                                                                                                           \
+    }                                                                                                                                                  \
+    db_pipeline& name(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND {                 \
+        return add_command(sql, params, returns_rows, policy);                                                                                         \
+    }                                                                                                                                                  \
+    [[nodiscard]] db_pipeline&& name(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) && RUVIA_LIFETIMEBOUND { \
+        return std::move(name(sql, policy, params));                                                                                                   \
+    }                                                                                                                                                  \
+    db_pipeline& name(std::string_view sql, std::initializer_list<db_value> params) & = delete;                                                        \
+    db_pipeline&& name(std::string_view sql, std::initializer_list<db_value> params) && = delete;                                                      \
+    db_pipeline& name(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) & = delete;                            \
+    db_pipeline&& name(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) && = delete;                          \
+    db_pipeline& name(const db_query& q, std::optional<db_statement_policy> policy = std::nullopt) & RUVIA_LIFETIMEBOUND;                              \
+    [[nodiscard]] db_pipeline&& name(const db_query& q, std::optional<db_statement_policy> policy = std::nullopt) && RUVIA_LIFETIMEBOUND {             \
+        return std::move(name(q, policy));                                                                                                             \
+    }                                                                                                                                                  \
+    template <typename... params_type>                                                                                                                 \
+        requires db_parameter_pack<params_type...>                                                                                                     \
+    db_pipeline& name(std::string_view sql, params_type&&... params) & RUVIA_LIFETIMEBOUND {                                                           \
+        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};                                                  \
+        return add_command_owned(sql, std::span<db_value>(values), returns_rows, statement_policy_);                                                   \
+    }                                                                                                                                                  \
+    template <typename... params_type>                                                                                                                 \
+        requires db_parameter_pack<params_type...>                                                                                                     \
+    [[nodiscard]] db_pipeline&& name(std::string_view sql, params_type&&... params) && RUVIA_LIFETIMEBOUND {                                           \
+        return std::move(name(sql, std::forward<params_type>(params)...));                                                                             \
+    }                                                                                                                                                  \
+    template <typename... params_type>                                                                                                                 \
+        requires db_parameter_pack<params_type...>                                                                                                     \
+    db_pipeline& name(std::string_view sql, db_statement_policy policy, params_type&&... params) & RUVIA_LIFETIMEBOUND {                               \
+        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};                                                  \
+        return add_command_owned(sql, std::span<db_value>(values), returns_rows, policy);                                                              \
+    }                                                                                                                                                  \
+    template <typename... params_type>                                                                                                                 \
+        requires db_parameter_pack<params_type...>                                                                                                     \
+    [[nodiscard]] db_pipeline&& name(std::string_view sql, db_statement_policy policy, params_type&&... params) && RUVIA_LIFETIMEBOUND {               \
+        return std::move(name(sql, policy, std::forward<params_type>(params)...));                                                                     \
+    }                                                                                                                                                  \
+    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>                                                    \
+        requires(db_parameter<params_type> && ...)                                                                                                     \
+    db_pipeline& name(params_type&&... params) & RUVIA_LIFETIMEBOUND {                                                                                 \
+        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(driver_);                                                                 \
+        return name(sql.view(), std::forward<params_type>(params)...);                                                                                 \
+    }                                                                                                                                                  \
+    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>                                                    \
+        requires(db_parameter<params_type> && ...)                                                                                                     \
+    [[nodiscard]] db_pipeline&& name(params_type&&... params) && RUVIA_LIFETIMEBOUND {                                                                 \
+        return std::move(name<sql, driver>(std::forward<params_type>(params)...));                                                                     \
     }
-    [[nodiscard]] db_pipeline&& query(std::string_view sql, std::span<const db_value> params = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(query(sql, params));
-    }
-    db_pipeline& query(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND {
-        return add_command(sql, params, true, policy);
-    }
-    [[nodiscard]] db_pipeline&& query(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(query(sql, policy, params));
-    }
-    db_pipeline& query(std::string_view sql, std::initializer_list<db_value> params) & = delete;
-    db_pipeline&& query(std::string_view sql, std::initializer_list<db_value> params) && = delete;
-    db_pipeline& query(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) & = delete;
-    db_pipeline&& query(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) && = delete;
-    db_pipeline& query(const db_query& q, std::optional<db_statement_policy> policy = std::nullopt) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] db_pipeline&& query(const db_query& q, std::optional<db_statement_policy> policy = std::nullopt) && RUVIA_LIFETIMEBOUND {
-        return std::move(query(q, policy));
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    db_pipeline& query(std::string_view sql, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return add_command_owned(sql, std::span<db_value>(values), true, statement_policy_);
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    [[nodiscard]] db_pipeline&& query(std::string_view sql, params_type&&... params) && RUVIA_LIFETIMEBOUND {
-        return std::move(query(sql, std::forward<params_type>(params)...));
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    db_pipeline& query(std::string_view sql, db_statement_policy policy, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return add_command_owned(sql, std::span<db_value>(values), true, policy);
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    [[nodiscard]] db_pipeline&& query(std::string_view sql, db_statement_policy policy, params_type&&... params) && RUVIA_LIFETIMEBOUND {
-        return std::move(query(sql, policy, std::forward<params_type>(params)...));
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(db_parameter<params_type> && ...)
-    db_pipeline& query(params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(driver_);
-        return query(sql.view(), std::forward<params_type>(params)...);
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(db_parameter<params_type> && ...)
-    [[nodiscard]] db_pipeline&& query(params_type&&... params) && RUVIA_LIFETIMEBOUND {
-        return std::move(query<sql, driver>(std::forward<params_type>(params)...));
-    }
-
-    db_pipeline& execute(std::string_view sql, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND {
-        return add_command(sql, params, false, statement_policy_);
-    }
-    [[nodiscard]] db_pipeline&& execute(std::string_view sql, std::span<const db_value> params = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(execute(sql, params));
-    }
-    db_pipeline& execute(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) & RUVIA_LIFETIMEBOUND {
-        return add_command(sql, params, false, policy);
-    }
-    [[nodiscard]] db_pipeline&& execute(std::string_view sql, db_statement_policy policy, std::span<const db_value> params = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(execute(sql, policy, params));
-    }
-    db_pipeline& execute(std::string_view sql, std::initializer_list<db_value> params) & = delete;
-    db_pipeline&& execute(std::string_view sql, std::initializer_list<db_value> params) && = delete;
-    db_pipeline& execute(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) & = delete;
-    db_pipeline&& execute(std::string_view sql, db_statement_policy policy, std::initializer_list<db_value> params) && = delete;
-    db_pipeline& execute(const db_query& q, std::optional<db_statement_policy> policy = std::nullopt) & RUVIA_LIFETIMEBOUND;
-    [[nodiscard]] db_pipeline&& execute(const db_query& q, std::optional<db_statement_policy> policy = std::nullopt) && RUVIA_LIFETIMEBOUND {
-        return std::move(execute(q, policy));
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    db_pipeline& execute(std::string_view sql, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return add_command_owned(sql, std::span<db_value>(values), false, statement_policy_);
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    [[nodiscard]] db_pipeline&& execute(std::string_view sql, params_type&&... params) && RUVIA_LIFETIMEBOUND {
-        return std::move(execute(sql, std::forward<params_type>(params)...));
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    db_pipeline& execute(std::string_view sql, db_statement_policy policy, params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        db_value values[]{detail::make_immediate_db_parameter(std::forward<params_type>(params))...};
-        return add_command_owned(sql, std::span<db_value>(values), false, policy);
-    }
-    template <typename... params_type>
-        requires db_parameter_pack<params_type...>
-    [[nodiscard]] db_pipeline&& execute(std::string_view sql, db_statement_policy policy, params_type&&... params) && RUVIA_LIFETIMEBOUND {
-        return std::move(execute(sql, policy, std::forward<params_type>(params)...));
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(db_parameter<params_type> && ...)
-    db_pipeline& execute(params_type&&... params) & RUVIA_LIFETIMEBOUND {
-        detail::validate_db_sql_literal<sql, driver, sizeof...(params_type)>(driver_);
-        return execute(sql.view(), std::forward<params_type>(params)...);
-    }
-    template <fixed_string sql, db_driver driver = db_driver::unspecified, typename... params_type>
-        requires(db_parameter<params_type> && ...)
-    [[nodiscard]] db_pipeline&& execute(params_type&&... params) && RUVIA_LIFETIMEBOUND {
-        return std::move(execute<sql, driver>(std::forward<params_type>(params)...));
-    }
+    RUVIA_DETAIL_DB_PIPELINE_CMD(query, true)
+    RUVIA_DETAIL_DB_PIPELINE_CMD(execute, false)
+#undef RUVIA_DETAIL_DB_PIPELINE_CMD
 
     [[nodiscard]] task<std::vector<db_pipeline_result>> flush(operation_options options = {}) &;
     [[nodiscard]] task<std::vector<db_pipeline_result>> flush(operation_options options = {}) &&;
@@ -1184,7 +975,6 @@ public:
     // starts with the task and covers DNS, connection and initialization.
     // It may only tighten configuration. Only the first starter may connect.
     [[nodiscard]] task<void> connect(operation_options options = {}) &;
-    task<void> connect(operation_options = {}) && = delete;
 
     // Handles and operations borrow this client's open lifecycle. A temporary
     // client would begin pool shutdown at the end of the full expression.
@@ -1203,7 +993,6 @@ public:
     // Requests cancellation, joins worker-owned operations, and completes on
     // the bound event loop after the client teardown is finished.
     [[nodiscard]] task<void> shutdown() &;
-    task<void> shutdown() && = delete;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
@@ -1219,8 +1008,6 @@ class db_installer final {
 public:
     void operator()(application& app) &&;
     void operator()(test_app& app) &&;
-    void operator()(application&) & = delete;
-    void operator()(test_app&) & = delete;
     void operator&() const = delete;
 
 private:
@@ -1239,8 +1026,6 @@ class borrowed_db_installer final {
 public:
     void operator()(::ruvia::router& target) &&;
     void operator()(test_app& target) &&;
-    void operator()(::ruvia::router&) & = delete;
-    void operator()(test_app&) & = delete;
     void operator&() const = delete;
 
 private:

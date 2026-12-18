@@ -18,67 +18,19 @@
 
 namespace ruvia::detail {
 
-http_client_in_flight_reservation::~http_client_in_flight_reservation() {
-    clear();
-}
-
-http_client_in_flight_reservation::http_client_in_flight_reservation(http_client_in_flight_reservation&& other) noexcept :
-    domain_(std::exchange(other.domain_, nullptr)),
-    bytes_(std::exchange(other.bytes_, 0)) {}
-
-http_client_in_flight_reservation& http_client_in_flight_reservation::operator=(http_client_in_flight_reservation&& other) noexcept {
-    if (this != &other) {
-        clear();
-        domain_ = std::exchange(other.domain_, nullptr);
-        bytes_ = std::exchange(other.bytes_, 0);
-    }
-    return *this;
-}
-
-bool http_client_in_flight_reservation::try_resize_to(std::size_t target_bytes) noexcept {
-    if (domain_ == nullptr || target_bytes == bytes_) {
+bool http_client_in_flight_charge::try_resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes) noexcept {
+    if (target_bytes == bytes_) {
         return true;
     }
     if (target_bytes > bytes_) {
-        if (!domain_->try_charge_in_flight(target_bytes - bytes_)) {
+        if (!domain.try_charge_in_flight(target_bytes - bytes_)) {
             return false;
         }
     } else {
-        domain_->release_in_flight(bytes_ - target_bytes);
+        domain.release_in_flight(bytes_ - target_bytes);
     }
     bytes_ = target_bytes;
     return true;
-}
-
-void http_client_in_flight_reservation::resize_to(std::size_t target_bytes) {
-    if (domain_ == nullptr || target_bytes == bytes_) {
-        return;
-    }
-    if (target_bytes > bytes_) {
-        domain_->charge_in_flight(target_bytes - bytes_);
-    } else {
-        domain_->release_in_flight(bytes_ - target_bytes);
-    }
-    bytes_ = target_bytes;
-}
-
-void http_client_in_flight_reservation::shrink_to(std::size_t target_bytes) noexcept {
-    if (domain_ != nullptr && target_bytes < bytes_) {
-        domain_->release_in_flight(bytes_ - target_bytes);
-        bytes_ = target_bytes;
-    }
-}
-
-void http_client_in_flight_reservation::clear() noexcept {
-    if (domain_ != nullptr && bytes_ != 0) {
-        domain_->release_in_flight(bytes_);
-        bytes_ = 0;
-    }
-}
-
-void http_client_in_flight_reservation::swap(http_client_in_flight_reservation& other) noexcept {
-    std::swap(domain_, other.domain_);
-    std::swap(bytes_, other.bytes_);
 }
 
 void http_client_in_flight_charge::resize_to(http_client_response_memory_domain& domain, std::size_t target_bytes) {
@@ -406,10 +358,6 @@ bool response_body_buffer::awaiting_space() const noexcept {
     return !pending_.empty() || !buffered_view().empty();
 }
 
-void response_body_buffer::release_charges(http_client_response_memory_domain& domain) noexcept {
-    charge_.clear(domain);
-}
-
 http_client_error http_client_response_state::make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status) const {
     return http_client_error(code, message, status, bound_connection_info(), flags_.request_written_);
 }
@@ -419,10 +367,6 @@ http_client_exchange_control_state& http_client_response_state::ensure_exchange_
         exchange_ = http_client_charged_box<http_client_exchange_control_state>(memory_domain_);
     }
     return *exchange_;
-}
-
-void http_client_response_state::finish_exchange_control() noexcept {
-    exchange_.reset();
 }
 
 http_client_tunnel_state& http_client_response_state::emplace_tunnel_mode(http_client_tunnel_config config, bool udp) {
@@ -435,20 +379,6 @@ http_client_upload_state& http_client_response_state::emplace_upload_mode(http_c
     return *box;
 }
 
-bool http_client_response_state::has_informational_callback() const noexcept {
-    const auto* ex = exchange_control();
-    return ex != nullptr && static_cast<bool>(ex->informational_callback_);
-}
-
-bool http_client_response_state::informational_active() const noexcept {
-    const auto* ex = exchange_control();
-    return ex != nullptr && ex->informational_phase_ == http_client_informational_delivery_phase::active;
-}
-
-bool http_client_response_state::read_inactivity_suppressed() const noexcept {
-    return informational_active() || (body_.data_credit_.has_value() && accepted_tunnel() == nullptr);
-}
-
 void http_client_response_state::request_informational_stop() noexcept {
     if (auto* ex = exchange_control()) {
         ex->informational_stop_requested_ = ex->informational_stop_requested_ || informational_active();
@@ -456,22 +386,6 @@ void http_client_response_state::request_informational_stop() noexcept {
             ex->informational_abort_->request_stop();
         }
     }
-}
-
-void http_client_response_state::shrink_body_in_flight() noexcept {
-    body_.shrink_charge(memory_domain_);
-}
-
-void http_client_response_state::append_in_flight_body(std::string_view chunk) {
-    body_.append_in_flight(memory_domain_, chunk, head_.content_length_);
-}
-
-void http_client_response_state::set_headers(http_header_block&& fields) {
-    head_.set_headers(memory_domain_, std::move(fields));
-}
-
-void http_client_response_state::set_trailers(http_header_block&& fields) {
-    head_.set_trailers(memory_domain_, std::move(fields));
 }
 
 void http_client_response_state::reset_for_retry() noexcept {
@@ -487,22 +401,6 @@ void http_client_response_state::reset_for_retry() noexcept {
         ex->informational_abort_.reset();
     }
     flags_.reset_for_retry();
-}
-
-bool http_client_response_state::exceeds_body_limit(std::size_t limit) const noexcept {
-    return body_.exceeds_limit(limit);
-}
-
-bool http_client_response_state::collecting_body() const noexcept {
-    return body_.collecting();
-}
-
-bool http_client_response_state::collecting_wire_body() const noexcept {
-    return body_.collecting_wire();
-}
-
-bool http_client_response_state::awaiting_body_space() const noexcept {
-    return body_.awaiting_space();
 }
 
 bool http_client_response_state::awaiting_body_delivery() const noexcept {
@@ -580,65 +478,6 @@ std::vector<http_header> http_client_response_state::take_redirect_headers() noe
         return std::move(sending->request_headers_);
     }
     return std::move(std::get<std::vector<http_header>>(mode_));
-}
-
-http_client_upload_state* http_client_response_state::upload() noexcept {
-    auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-const http_client_upload_state* http_client_response_state::upload() const noexcept {
-    const auto* box = std::get_if<http_client_charged_box<http_client_upload_state>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-http_client_tunnel_state* http_client_response_state::tunnel() noexcept {
-    auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-const http_client_tunnel_state* http_client_response_state::tunnel() const noexcept {
-    const auto* box = std::get_if<http_client_charged_box<http_client_tunnel_state>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-http_client_tunnel_state* http_client_response_state::accepted_tunnel() noexcept {
-    auto* value = tunnel();
-    return value && value->accepted_ ? value : nullptr;
-}
-
-const http_client_tunnel_state* http_client_response_state::accepted_tunnel() const noexcept {
-    const auto* value = tunnel();
-    return value && value->accepted_ ? value : nullptr;
-}
-
-bool http_client_response_state::has_output() const noexcept {
-    return tunnel() != nullptr || upload() != nullptr;
-}
-
-http_client_output_queue* http_client_response_state::output() noexcept {
-    if (auto* value = tunnel()) {
-        return &value->output_;
-    }
-    auto* value = upload();
-    return value ? &value->output_ : nullptr;
-}
-
-const http_client_output_queue* http_client_response_state::output() const noexcept {
-    if (const auto* value = tunnel()) {
-        return &value->output_;
-    }
-    const auto* value = upload();
-    return value ? &value->output_ : nullptr;
-}
-
-bool http_client_response_state::tunnel_receive_ended() const noexcept {
-    const auto* value = tunnel();
-    return value && value->accepted_ && value->receive_ended_;
-}
-
-bool http_client_response_state::receive_complete() const noexcept {
-    return flags_.complete_ || tunnel_receive_ended();
 }
 
 }  // namespace ruvia::detail

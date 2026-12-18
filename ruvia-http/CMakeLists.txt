@@ -43,11 +43,9 @@ set(ruvia_http_sources
     src/http_response.cpp
     src/http_response_head_buffer.cpp
     src/http_response_headers.cpp
-    src/http_response_headers_batch.cpp
-    src/http_response_headers_stage.cpp
     src/http_response_stream.cpp
     src/http_server_sent_events.cpp
-    src/http_structured_field.cpp
+    src/http_sf_parser.cpp
     src/http_target_origin.cpp
     src/http_transfer_coding.cpp
     src/http_uri_syntax.cpp
@@ -58,7 +56,6 @@ set(ruvia_http_sources
     src/url_encoding.cpp
     src/websocket_client_handshake.cpp
     src/websocket_protocol.cpp
-    src/websocket_protocol_outbound.cpp
     src/websocket_deflate.cpp
     src/websocket_frame.cpp
     src/websocket_handshake.cpp
@@ -69,7 +66,6 @@ if(RUVIA_ENABLE_HTTP2)
         src/http2_control_and_flow.cpp
         src/http2_fingerprint.cpp
         src/http2_frame_dispatch.cpp
-        src/http2_hpack.cpp
         src/http2_inbound_message.cpp
         src/http2_submit.cpp
     )
@@ -173,7 +169,6 @@ set(ruvia_http_headers
     include/ruvia/http_response_stream.h
     include/ruvia/http_server_sent_events.h
     include/ruvia/http_status.h
-    include/ruvia/http_structured_field.h
     include/ruvia/http_uri.h
     include/ruvia/http_target_origin.h
     include/ruvia/http_transfer_coding.h
@@ -192,7 +187,6 @@ set(ruvia_http_headers
 if(RUVIA_ENABLE_HTTP2)
     list(APPEND ruvia_http_headers
         include/ruvia/http2_connection.h
-        include/ruvia/http2_hpack.h
         include/ruvia/http2_observation.h
         include/ruvia/http2_push.h
     )

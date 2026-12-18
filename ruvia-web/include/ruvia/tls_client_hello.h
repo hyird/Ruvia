@@ -41,7 +41,6 @@ public:
     [[nodiscard]] std::vector<std::uint16_t> take_cipher_suites() && noexcept {
         return std::exchange(cipher_suites_, {});
     }
-    std::vector<std::uint16_t> take_cipher_suites() & = delete;
     [[nodiscard]] std::span<const std::uint16_t> extensions() const& noexcept RUVIA_LIFETIMEBOUND {
         return extensions_;
     }
@@ -49,7 +48,6 @@ public:
     [[nodiscard]] std::vector<std::uint16_t> take_extensions() && noexcept {
         return std::exchange(extensions_, {});
     }
-    std::vector<std::uint16_t> take_extensions() & = delete;
     [[nodiscard]] std::span<const std::uint16_t> supported_groups() const& noexcept RUVIA_LIFETIMEBOUND {
         return supported_groups_;
     }
@@ -57,7 +55,6 @@ public:
     [[nodiscard]] std::vector<std::uint16_t> take_supported_groups() && noexcept {
         return std::exchange(supported_groups_, {});
     }
-    std::vector<std::uint16_t> take_supported_groups() & = delete;
     [[nodiscard]] std::span<const std::uint8_t> ec_point_formats() const& noexcept RUVIA_LIFETIMEBOUND {
         return ec_point_formats_;
     }
@@ -65,7 +62,6 @@ public:
     [[nodiscard]] std::vector<std::uint8_t> take_ec_point_formats() && noexcept {
         return std::exchange(ec_point_formats_, {});
     }
-    std::vector<std::uint8_t> take_ec_point_formats() & = delete;
     [[nodiscard]] std::span<const std::string> alpn() const& noexcept RUVIA_LIFETIMEBOUND {
         return alpn_;
     }
@@ -73,7 +69,6 @@ public:
     [[nodiscard]] std::vector<std::string> take_alpn() && noexcept {
         return std::exchange(alpn_, {});
     }
-    std::vector<std::string> take_alpn() & = delete;
     [[nodiscard]] std::span<const std::uint16_t> signature_algorithms() const& noexcept RUVIA_LIFETIMEBOUND {
         return signature_algorithms_;
     }
@@ -81,7 +76,6 @@ public:
     [[nodiscard]] std::vector<std::uint16_t> take_signature_algorithms() && noexcept {
         return std::exchange(signature_algorithms_, {});
     }
-    std::vector<std::uint16_t> take_signature_algorithms() & = delete;
     [[nodiscard]] std::span<const std::uint16_t> supported_versions() const& noexcept RUVIA_LIFETIMEBOUND {
         return supported_versions_;
     }
@@ -89,7 +83,6 @@ public:
     [[nodiscard]] std::vector<std::uint16_t> take_supported_versions() && noexcept {
         return std::exchange(supported_versions_, {});
     }
-    std::vector<std::uint16_t> take_supported_versions() & = delete;
     [[nodiscard]] std::string_view server_name() const& noexcept RUVIA_LIFETIMEBOUND {
         return server_name_;
     }
@@ -97,7 +90,6 @@ public:
     [[nodiscard]] std::string take_server_name() && noexcept {
         return std::exchange(server_name_, {});
     }
-    std::string take_server_name() & = delete;
 
     [[nodiscard]] std::string ja3_raw() const;
     [[nodiscard]] std::string ja3() const;

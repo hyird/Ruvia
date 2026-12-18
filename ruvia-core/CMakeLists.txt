@@ -5,11 +5,9 @@ set(ruvia_core_sources
     src/blocking_offload.cpp
     src/blocking_pool.cpp
     src/capability_scope.cpp
-    src/channel.cpp
     src/client_lifecycle.cpp
     src/event_loop.cpp
     src/failure_report.cpp
-    src/one_shot.cpp
     src/operation_abort.cpp
     src/pool_lease.cpp
     src/slot_pool.cpp
@@ -37,9 +35,7 @@ set_source_files_properties(
     src/blocking_offload.cpp
     src/blocking_pool.cpp
     src/capability_scope.cpp
-    src/channel.cpp
     src/client_lifecycle.cpp
-    src/one_shot.cpp
     src/operation_abort.cpp
     src/slot_pool.cpp
     src/stop_token.cpp
@@ -118,7 +114,6 @@ ruvia_install_public_headers(core
     include/ruvia/blocking_pool.h
     include/ruvia/blocking_pool_options.h
     include/ruvia/capability_scope.h
-    include/ruvia/channel.h
     include/ruvia/client_lifecycle.h
     include/ruvia/delivery_result.h
     include/ruvia/event_loop_ref.h
@@ -127,7 +122,6 @@ ruvia_install_public_headers(core
     include/ruvia/lane_lease.h
     include/ruvia/lifetimebound.h
     include/ruvia/move_only_function.h
-    include/ruvia/one_shot.h
     include/ruvia/operation_abort.h
     include/ruvia/operation_options.h
     include/ruvia/pool_lease.h

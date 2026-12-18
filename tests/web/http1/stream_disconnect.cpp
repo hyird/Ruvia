@@ -31,7 +31,7 @@
 #include "ruvia/controller.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -217,14 +217,14 @@ std::string http2_request_without_reading(bool tunnel) {
     append_frame(wire, ruvia::http2_frame_type::window_update, 0, 0, increment);
     std::string block;
     if (tunnel) {
-        ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "stall.test:443");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "stall.test:443");
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     } else {
-        ruvia::hpack_encoder::encode_header(block, ":method", "GET");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-        ruvia::hpack_encoder::encode_header(block, ":path", "/disconnect/h2-bulk");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "GET");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "/disconnect/h2-bulk");
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
     }
     return wire;

@@ -175,125 +175,47 @@ struct db_column_options final {
 namespace detail {
 
 template <typename t_type>
+consteval db_data_type infer_db_entity_data_type() noexcept {
+    if constexpr (std::same_as<t_type, bool>) {
+        return db_data_type::boolean;
+    } else if constexpr (std::same_as<t_type, std::int8_t> || std::same_as<t_type, std::uint8_t> || std::same_as<t_type, std::int16_t>) {
+        return db_data_type::small_int;
+    } else if constexpr (std::same_as<t_type, std::uint16_t> || std::same_as<t_type, std::int32_t>) {
+        return db_data_type::integer;
+    } else if constexpr (std::same_as<t_type, std::uint32_t> || std::same_as<t_type, std::int64_t>) {
+        return db_data_type::big_int;
+    } else if constexpr (std::same_as<t_type, std::uint64_t> || std::same_as<t_type, decimal>) {
+        return db_data_type::numeric;
+    } else if constexpr (std::same_as<t_type, float>) {
+        return db_data_type::real;
+    } else if constexpr (std::same_as<t_type, double>) {
+        return db_data_type::double_;
+    } else if constexpr (std::same_as<t_type, std::string> || std::same_as<t_type, model_string> || enum_model<t_type>) {
+        return db_data_type::text;
+    } else if constexpr (std::same_as<t_type, model_bytes>) {
+        return db_data_type::bytea;
+    } else if constexpr (std::same_as<t_type, uuid>) {
+        return db_data_type::uuid;
+    } else if constexpr (std::same_as<t_type, civil_date>) {
+        return db_data_type::date;
+    } else if constexpr (std::same_as<t_type, utc_seconds> || std::same_as<t_type, utc_milliseconds> || std::same_as<t_type, utc_microseconds>) {
+        return db_data_type::timestamp_tz;
+    } else if constexpr (is_std_vector<t_type>::value) {
+        return db_data_type::array;
+    } else {
+        return db_data_type::inferred;
+    }
+}
+
+template <typename t_type>
 struct db_entity_type_traits {
     using value_type = t_type;
-    static constexpr db_data_type data_type = db_data_type::inferred;
-};
-template <>
-struct db_entity_type_traits<bool> {
-    using value_type = bool;
-    static constexpr db_data_type data_type = db_data_type::boolean;
-};
-template <>
-struct db_entity_type_traits<std::int8_t> {
-    using value_type = std::int8_t;
-    static constexpr db_data_type data_type = db_data_type::small_int;
-};
-template <>
-struct db_entity_type_traits<std::uint8_t> {
-    using value_type = std::uint8_t;
-    static constexpr db_data_type data_type = db_data_type::small_int;
-};
-template <>
-struct db_entity_type_traits<std::int16_t> {
-    using value_type = std::int16_t;
-    static constexpr db_data_type data_type = db_data_type::small_int;
-};
-template <>
-struct db_entity_type_traits<std::uint16_t> {
-    using value_type = std::uint16_t;
-    static constexpr db_data_type data_type = db_data_type::integer;
-};
-template <>
-struct db_entity_type_traits<std::int32_t> {
-    using value_type = std::int32_t;
-    static constexpr db_data_type data_type = db_data_type::integer;
-};
-template <>
-struct db_entity_type_traits<std::uint32_t> {
-    using value_type = std::uint32_t;
-    static constexpr db_data_type data_type = db_data_type::big_int;
-};
-template <>
-struct db_entity_type_traits<std::int64_t> {
-    using value_type = std::int64_t;
-    static constexpr db_data_type data_type = db_data_type::big_int;
-};
-template <>
-struct db_entity_type_traits<std::uint64_t> {
-    using value_type = std::uint64_t;
-    static constexpr db_data_type data_type = db_data_type::numeric;
-};
-template <>
-struct db_entity_type_traits<float> {
-    using value_type = float;
-    static constexpr db_data_type data_type = db_data_type::real;
-};
-template <>
-struct db_entity_type_traits<double> {
-    using value_type = double;
-    static constexpr db_data_type data_type = db_data_type::double_;
-};
-template <>
-struct db_entity_type_traits<std::string> {
-    using value_type = std::string;
-    static constexpr db_data_type data_type = db_data_type::text;
-};
-template <>
-struct db_entity_type_traits<model_string> {
-    using value_type = model_string;
-    static constexpr db_data_type data_type = db_data_type::text;
-};
-template <>
-struct db_entity_type_traits<model_bytes> {
-    using value_type = model_bytes;
-    static constexpr db_data_type data_type = db_data_type::bytea;
-};
-template <>
-struct db_entity_type_traits<uuid> {
-    using value_type = uuid;
-    static constexpr db_data_type data_type = db_data_type::uuid;
-};
-template <>
-struct db_entity_type_traits<decimal> {
-    using value_type = decimal;
-    static constexpr db_data_type data_type = db_data_type::numeric;
-};
-template <>
-struct db_entity_type_traits<civil_date> {
-    using value_type = civil_date;
-    static constexpr db_data_type data_type = db_data_type::date;
-};
-template <>
-struct db_entity_type_traits<utc_seconds> {
-    using value_type = utc_seconds;
-    static constexpr db_data_type data_type = db_data_type::timestamp_tz;
-};
-template <>
-struct db_entity_type_traits<utc_milliseconds> {
-    using value_type = utc_milliseconds;
-    static constexpr db_data_type data_type = db_data_type::timestamp_tz;
-};
-template <>
-struct db_entity_type_traits<utc_microseconds> {
-    using value_type = utc_microseconds;
-    static constexpr db_data_type data_type = db_data_type::timestamp_tz;
-};
-template <typename enum_type>
-    requires enum_model<enum_type>
-struct db_entity_type_traits<enum_type> {
-    using value_type = enum_type;
-    static constexpr db_data_type data_type = db_data_type::text;
+    static constexpr db_data_type data_type = infer_db_entity_data_type<t_type>();
 };
 template <typename t_type>
 struct db_entity_type_traits<std::optional<t_type>> {
     using value_type = typename db_entity_type_traits<t_type>::value_type;
     static constexpr db_data_type data_type = db_entity_type_traits<t_type>::data_type;
-};
-template <typename t_type>
-struct db_entity_type_traits<std::vector<t_type>> {
-    using value_type = std::vector<t_type>;
-    static constexpr db_data_type data_type = db_data_type::array;
 };
 
 // Column descriptor predicates shared by typed field references and the
@@ -662,9 +584,6 @@ public:
         return *slot.value_;
     }
     template <fixed_string name>
-        requires(is_relation<name>() && !relation_value_traits<name>::descriptor_type::is_collection)
-    relation_value_type<name>& emplace_relation() && = delete;
-    template <fixed_string name>
         requires(is_relation<name>() && relation_value_traits<name>::descriptor_type::is_collection)
     [[nodiscard]] relation_value_type<name>& ensure_relation_collection() & RUVIA_LIFETIMEBOUND {
         auto& slot = relation_slot<name>();
@@ -675,9 +594,6 @@ public:
         }
         return *slot.value_;
     }
-    template <fixed_string name>
-        requires(is_relation<name>() && relation_value_traits<name>::descriptor_type::is_collection)
-    relation_value_type<name>& ensure_relation_collection() && = delete;
     // Mutable access to a loaded relation: the to-one target or the
     // entity_rows collection. Throws std::logic_error when not loaded.
     template <fixed_string name>
@@ -689,9 +605,6 @@ public:
         }
         return *slot.value_;
     }
-    template <fixed_string name>
-        requires(is_relation<name>())
-    relation_value_type<name>& mutable_relation() && = delete;
     template <fixed_string name>
     void set_relation_null() noexcept
         requires(is_relation<name>() && !std::tuple_element_t<relation_index<name>(), relations_type>::is_collection)
@@ -1110,24 +1023,15 @@ public:
         return this->storage().template emplace_relation<relation_name>();
     }
     template <fixed_string relation_name>
-        requires requires(storage_type& owned) { owned.template emplace_relation<relation_name>(); }
-    relation_value_type<relation_name>& emplace_relation() && = delete;
-    template <fixed_string relation_name>
         requires requires(storage_type& owned) { owned.template ensure_relation_collection<relation_name>(); }
     [[nodiscard]] relation_value_type<relation_name>& ensure_relation_collection() & RUVIA_LIFETIMEBOUND {
         return this->storage().template ensure_relation_collection<relation_name>();
     }
     template <fixed_string relation_name>
-        requires requires(storage_type& owned) { owned.template ensure_relation_collection<relation_name>(); }
-    relation_value_type<relation_name>& ensure_relation_collection() && = delete;
-    template <fixed_string relation_name>
         requires requires(storage_type& owned) { owned.template mutable_relation<relation_name>(); }
     [[nodiscard]] relation_value_type<relation_name>& mutable_relation() & RUVIA_LIFETIMEBOUND {
         return this->storage().template mutable_relation<relation_name>();
     }
-    template <fixed_string relation_name>
-        requires requires(storage_type& owned) { owned.template mutable_relation<relation_name>(); }
-    relation_value_type<relation_name>& mutable_relation() && = delete;
     template <fixed_string relation_name>
     derived_type& set_relation_null() & noexcept RUVIA_LIFETIMEBOUND
         requires requires(storage_type& owned) { owned.template set_relation_null<relation_name>(); }
@@ -1135,8 +1039,6 @@ public:
         this->storage().template set_relation_null<relation_name>();
         return static_cast<derived_type&>(*this);
     }
-    template <fixed_string relation_name>
-    derived_type& set_relation_null() && = delete;
 };
 
 // Zero-overhead CRTP host of a SQL projection: `struct summary final :

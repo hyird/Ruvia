@@ -45,7 +45,6 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_client.h"
-#include "ruvia/one_shot.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -1154,9 +1153,14 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
     config.tls_.ca_file_ = identity.ca_file_.parent_path() / "absent-after-rejection-ca.pem";
     ruvia::http_client client(attachment.loop(), config);
     const auto run = [&]() -> ruvia::task<void> {
-        auto [completion, receiver] = ruvia::make_one_shot<bool>(worker);
-        EXPECT_EQ(blocking.post([completion = std::move(completion)] {
-            (void)completion.send(true);
+        auto drained_signal = std::make_shared<ruvia::worker_signal>(worker);
+        std::weak_ptr<ruvia::worker_signal> weak_signal = drained_signal;
+        EXPECT_EQ(blocking.post([worker, weak_signal = std::move(weak_signal)] {
+            (void)worker.post([weak_signal] {
+                if (const auto signal = weak_signal.lock()) {
+                    signal->notify();
+                }
+            });
         }),
             ruvia::post_status::accepted);
         std::exception_ptr unexpected;
@@ -1169,8 +1173,7 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
             unexpected = std::current_exception();
         }
         release.set_value();
-        const auto drained = co_await receiver.wait({.timeout_ = std::chrono::seconds(2)});
-        EXPECT_TRUE(drained.has_value());
+        co_await drained_signal->wait();
         // A rejected attempt did not read the file. A later admitted attempt
         // must now report the missing CA, not replay the old queue rejection.
         try {

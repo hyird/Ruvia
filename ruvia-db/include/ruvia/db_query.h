@@ -174,252 +174,108 @@ private:
 template <typename derived_type>
 class db_query_clauses {
 public:
-    [[nodiscard]] bool returns_rows() const;
-    [[nodiscard]] bool has_where() const;
+    [[nodiscard]] bool returns_rows() const {
+        return derived().target_query().do_returns_rows();
+    }
+    [[nodiscard]] bool has_where() const {
+        return derived().target_query().do_has_where();
+    }
     // Classifies the current statement and its active CTE/set-operation graph,
     // never snapshots retained after a source replacement or failed append.
-    [[nodiscard]] bool has_writes() const;
-    [[nodiscard]] bool has_grouping() const;
-    derived_type& cache(const db_cache_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& cache(const db_cache_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(cache(options));
+    [[nodiscard]] bool has_writes() const {
+        return derived().target_query().do_has_writes();
     }
+    [[nodiscard]] bool has_grouping() const {
+        return derived().target_query().do_has_grouping();
+    }
+
+#define RUVIA_DETAIL_DB_EXPAND(...) __VA_ARGS__
+#define RUVIA_DETAIL_DB_QUERY_FLUENT(name, params, ...) \
+    derived_type& name params& RUVIA_LIFETIMEBOUND {    \
+        __VA_ARGS__;                                    \
+        return derived();                               \
+    }                                                   \
+    derived_type&& name params&& RUVIA_LIFETIMEBOUND {  \
+        __VA_ARGS__;                                    \
+        return std::move(derived());                    \
+    }
+#define RUVIA_DETAIL_DB_QUERY_FLUENT_T(header, name, params, ...)                    \
+    RUVIA_DETAIL_DB_EXPAND header derived_type& name params& RUVIA_LIFETIMEBOUND {   \
+        __VA_ARGS__;                                                                 \
+        return derived();                                                            \
+    }                                                                                \
+    RUVIA_DETAIL_DB_EXPAND header derived_type&& name params&& RUVIA_LIFETIMEBOUND { \
+        __VA_ARGS__;                                                                 \
+        return std::move(derived());                                                 \
+    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(cache, (const db_cache_options& options = {}), derived().target_query().do_cache(options))
 
     // Replacing SELECT, GROUP BY, DISTINCT ON or RETURNING lists preserves
     // the previous clause on validation or allocation failure.
-    derived_type& select(argument_list<db_selection> projections) & RUVIA_LIFETIMEBOUND;
-    derived_type&& select(argument_list<db_selection> projections) && RUVIA_LIFETIMEBOUND {
-        return std::move(select(projections.span()));
-    }
-    template <typename selection_type>
-        requires(std::convertible_to<selection_type&&, db_selection> && !std::constructible_from<argument_list<db_selection>, selection_type&&>)
-    derived_type& select(selection_type&& projection) & RUVIA_LIFETIMEBOUND {
-        const db_selection single(std::forward<selection_type>(projection));
-        return select(std::span<const db_selection>(&single, 1));
-    }
-    template <typename selection_type>
-        requires(std::convertible_to<selection_type&&, db_selection> && !std::constructible_from<argument_list<db_selection>, selection_type&&>)
-    derived_type&& select(selection_type&& projection) && RUVIA_LIFETIMEBOUND {
-        return std::move(select(std::forward<selection_type>(projection)));
-    }
-    derived_type& add_select(const db_selection& projection) & RUVIA_LIFETIMEBOUND;
-    derived_type&& add_select(const db_selection& projection) && RUVIA_LIFETIMEBOUND {
-        return std::move(add_select(projection));
-    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(select, (argument_list<db_selection> projections), derived().target_query().do_select(projections.span()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename selection_type> requires(std::convertible_to<selection_type&&, db_selection> && !std::constructible_from<argument_list<db_selection>, selection_type&&>)), select, (selection_type && projection), const db_selection single(std::forward<selection_type>(projection)); derived().target_query().do_select(std::span<const db_selection>(&single, 1)))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(add_select, (const db_selection& projection), derived().target_query().do_add_select(projection))
     // FROM, JOIN, UPDATE/DELETE/INSERT target aliases and CTE names are single
     // unqualified identifiers: a dotted name could never be referenced.
-    derived_type& from(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& from(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from(table, alias));
-    }
-    template <typename source_type>
-    derived_type& from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from(query, alias, options));
-    }
-    template <typename source_type>
-    derived_type& from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from(std::move(query), alias, options));
-    }
-    derived_type& clear_source() & RUVIA_LIFETIMEBOUND;
-    derived_type&& clear_source() && RUVIA_LIFETIMEBOUND {
-        return std::move(clear_source());
-    }
-    derived_type& join(db_join_type type, std::string_view table, const db_expr& on = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& join(db_join_type type, std::string_view table, const db_expr& on = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, table, on));
-    }
-    derived_type& join(db_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& join(db_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, table, alias, on));
-    }
-    derived_type& join_using(db_join_type type, std::string_view table, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND;
-    derived_type&& join_using(db_join_type type, std::string_view table, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_using(type, table, using_columns.span()));
-    }
-    derived_type& join_using(db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND;
-    derived_type&& join_using(db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_using(type, table, alias, using_columns.span()));
-    }
-    template <typename source_type>
-    derived_type& join(db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& join(db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, query, alias, on, options));
-    }
-    template <typename source_type>
-    derived_type& join(db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& join(db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, std::move(query), alias, on, options));
-    }
-    derived_type& where(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
-    derived_type&& where(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
-        return std::move(where(predicate));
-    }
-    derived_type& and_where(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
-    derived_type&& and_where(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
-        return std::move(and_where(predicate));
-    }
-    derived_type& or_where(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
-    derived_type&& or_where(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
-        return std::move(or_where(predicate));
-    }
-    derived_type& clear_where() & RUVIA_LIFETIMEBOUND;
-    derived_type&& clear_where() && RUVIA_LIFETIMEBOUND {
-        return std::move(clear_where());
-    }
-    derived_type& group_by(argument_list<db_expr> expressions) & RUVIA_LIFETIMEBOUND;
-    derived_type&& group_by(argument_list<db_expr> expressions) && RUVIA_LIFETIMEBOUND {
-        return std::move(group_by(expressions.span()));
-    }
-    derived_type& add_group_by(const db_expr& expression) & RUVIA_LIFETIMEBOUND;
-    derived_type&& add_group_by(const db_expr& expression) && RUVIA_LIFETIMEBOUND {
-        return std::move(add_group_by(expression));
-    }
-    derived_type& having(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
-    derived_type&& having(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
-        return std::move(having(predicate));
-    }
-    derived_type& and_having(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
-    derived_type&& and_having(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
-        return std::move(and_having(predicate));
-    }
-    derived_type& or_having(const db_expr& predicate) & RUVIA_LIFETIMEBOUND;
-    derived_type&& or_having(const db_expr& predicate) && RUVIA_LIFETIMEBOUND {
-        return std::move(or_having(predicate));
-    }
-    derived_type& clear_having() & RUVIA_LIFETIMEBOUND;
-    derived_type&& clear_having() && RUVIA_LIFETIMEBOUND {
-        return std::move(clear_having());
-    }
-    derived_type& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) & RUVIA_LIFETIMEBOUND;
-    derived_type&& order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) && RUVIA_LIFETIMEBOUND {
-        return std::move(order_by(expression, direction, nulls));
-    }
-    derived_type& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) & RUVIA_LIFETIMEBOUND;
-    derived_type&& add_order_by(const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_) && RUVIA_LIFETIMEBOUND {
-        return std::move(add_order_by(expression, direction, nulls));
-    }
-    derived_type& clear_order() & RUVIA_LIFETIMEBOUND;
-    derived_type&& clear_order() && RUVIA_LIFETIMEBOUND {
-        return std::move(clear_order());
-    }
-    derived_type& limit(std::optional<query_row_count> count) & RUVIA_LIFETIMEBOUND;
-    derived_type&& limit(std::optional<query_row_count> count) && RUVIA_LIFETIMEBOUND {
-        return std::move(limit(count));
-    }
-    derived_type& offset(std::optional<query_row_count> count) & RUVIA_LIFETIMEBOUND;
-    derived_type&& offset(std::optional<query_row_count> count) && RUVIA_LIFETIMEBOUND {
-        return std::move(offset(count));
-    }
-    derived_type& distinct(db_set_quantifier quantifier = db_set_quantifier::distinct) & RUVIA_LIFETIMEBOUND;
-    derived_type&& distinct(db_set_quantifier quantifier = db_set_quantifier::distinct) && RUVIA_LIFETIMEBOUND {
-        return std::move(distinct(quantifier));
-    }
-    derived_type& returning(argument_list<db_selection> expressions) & RUVIA_LIFETIMEBOUND;
-    derived_type&& returning(argument_list<db_selection> expressions) && RUVIA_LIFETIMEBOUND {
-        return std::move(returning(expressions.span()));
-    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(from, (std::string_view table, std::string_view alias = {}), derived().target_query().do_from(table, alias))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), from, (const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options = {}), derived().target_query().do_from(query.target_query(), alias, detail::db_source_spec{.column_names_ = options.columns_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), from, (db_query_clauses<source_type> && query, std::string_view alias, const db_source_options& options = {}), derived().target_query().do_from(std::move(query.target_query()), alias, detail::db_source_spec{.column_names_ = options.columns_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(clear_source, (), derived().target_query().do_clear_source())
+    RUVIA_DETAIL_DB_QUERY_FLUENT(join, (db_join_type type, std::string_view table, const db_expr& on = {}), derived().target_query().do_join(detail::to_join_kind(type), table, on, {}, {}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(join, (db_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}), derived().target_query().do_join(detail::to_join_kind(type), table, on, alias, {}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(join_using, (db_join_type type, std::string_view table, argument_list<std::string_view> using_columns), derived().target_query().do_join(detail::to_join_kind(type), table, {}, {}, using_columns.span()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(join_using, (db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns), derived().target_query().do_join(detail::to_join_kind(type), table, {}, alias, using_columns.span()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), join, (db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}), derived().target_query().do_join(detail::to_join_kind(type), query.target_query(), on, alias, detail::db_source_spec{.column_names_ = options.columns_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), join, (db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const db_source_options& options = {}), derived().target_query().do_join(detail::to_join_kind(type), std::move(query.target_query()), on, alias, detail::db_source_spec{.column_names_ = options.columns_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(where, (const db_expr& predicate), derived().target_query().do_where(predicate))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(and_where, (const db_expr& predicate), derived().target_query().do_and_where(predicate))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(or_where, (const db_expr& predicate), derived().target_query().do_or_where(predicate))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(clear_where, (), derived().target_query().do_clear_where())
+    RUVIA_DETAIL_DB_QUERY_FLUENT(group_by, (argument_list<db_expr> expressions), derived().target_query().do_group_by(expressions.span()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(add_group_by, (const db_expr& expression), derived().target_query().do_add_group_by(expression))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(having, (const db_expr& predicate), derived().target_query().do_having(predicate))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(and_having, (const db_expr& predicate), derived().target_query().do_and_having(predicate))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(or_having, (const db_expr& predicate), derived().target_query().do_or_having(predicate))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(clear_having, (), derived().target_query().do_clear_having())
+    RUVIA_DETAIL_DB_QUERY_FLUENT(order_by, (const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_), derived().target_query().do_order_by(expression, direction, nulls))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(add_order_by, (const db_expr& expression, order_direction direction = order_direction::asc, db_nulls_order nulls = db_nulls_order::default_), derived().target_query().do_add_order_by(expression, direction, nulls))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(clear_order, (), derived().target_query().do_clear_order())
+    RUVIA_DETAIL_DB_QUERY_FLUENT(limit, (std::optional<query_row_count> count), derived().target_query().do_limit(count))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(offset, (std::optional<query_row_count> count), derived().target_query().do_offset(count))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(distinct, (db_set_quantifier quantifier = db_set_quantifier::distinct), derived().target_query().do_distinct(quantifier == db_set_quantifier::distinct))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(returning, (argument_list<db_selection> expressions), derived().target_query().do_returning(expressions.span()))
     // Existing positional rows cannot be reinterpreted with a different column
     // list. Use insert_rows() to append named rows and grow the column union.
     // insert_into(), update() and delete_from() switch the statement kind only
     // while the query holds no clause beyond WHERE and WITH: a retained FROM
     // would otherwise widen the target (use update_from / delete_using).
-    derived_type& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& insert_into(std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(insert_into(table, columns.span(), alias));
-    }
-    derived_type& values(argument_list<db_expr> row) & RUVIA_LIFETIMEBOUND;
-    derived_type&& values(argument_list<db_expr> row) && RUVIA_LIFETIMEBOUND {
-        return std::move(values(row.span()));
-    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(insert_into, (std::string_view table, argument_list<std::string_view> columns = {}, std::string_view alias = {}), derived().target_query().do_insert_into(table, columns.span(), alias))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(values, (argument_list<db_expr> row), derived().target_query().do_values(row.span()))
     // Appends a row-major batch to an INSERT, matching fields by column name.
     // Missing fields in old/new rows become DEFAULT. values.size() must equal
     // columns.size() * row_count. One explicit default-only row is supported;
     // multiple all-default rows require at least one named column. A rejected
     // batch preserves SQL semantics.
-    derived_type& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) & RUVIA_LIFETIMEBOUND;
-    derived_type&& insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) && RUVIA_LIFETIMEBOUND {
-        return std::move(insert_rows(columns, values, row_count));
-    }
-    template <typename source_type>
-    derived_type& insert_from(const db_query_clauses<source_type>& query) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& insert_from(const db_query_clauses<source_type>& query) && RUVIA_LIFETIMEBOUND {
-        return std::move(insert_from(query));
-    }
-    template <typename source_type>
-    derived_type& insert_from(db_query_clauses<source_type>&& query) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& insert_from(db_query_clauses<source_type>&& query) && RUVIA_LIFETIMEBOUND {
-        return std::move(insert_from(std::move(query)));
-    }
-    derived_type& update(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& update(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(update(table, alias));
-    }
-    derived_type& set(std::string_view column, const db_expr& value) & RUVIA_LIFETIMEBOUND;
-    derived_type&& set(std::string_view column, const db_expr& value) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(column, value));
-    }
-    template <typename assignment_type>
-        requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>
-    derived_type& set(assignment_type&& assignment) & RUVIA_LIFETIMEBOUND {
-        target_query().do_set(assignment);
-        return derived();
-    }
-    template <typename assignment_type>
-        requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>
-    derived_type&& set(assignment_type&& assignment) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(assignment));
-    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(insert_rows, (std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count), derived().target_query().do_insert_rows(columns, values, row_count))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), insert_from, (const db_query_clauses<source_type>& query), derived().target_query().do_insert_from(query.target_query()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), insert_from, (db_query_clauses<source_type> && query), derived().target_query().do_insert_from(std::move(query.target_query())))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(update, (std::string_view table, std::string_view alias = {}), derived().target_query().do_update(table, alias))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(set, (std::string_view column, const db_expr& value), derived().target_query().do_set(column, value))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename assignment_type> requires std::same_as<std::remove_cvref_t<assignment_type>, db_assignment>), set, (assignment_type && assignment), derived().target_query().do_set(assignment))
     // A batch is published only after every assignment is prepared. Failure
     // preserves the previous assignments; duplicate columns use the last value.
-    derived_type& set(argument_list<db_assignment> assignments) & RUVIA_LIFETIMEBOUND;
-    derived_type&& set(argument_list<db_assignment> assignments) && RUVIA_LIFETIMEBOUND {
-        return std::move(set(assignments.span()));
-    }
-    derived_type& delete_from(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    derived_type&& delete_from(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(delete_from(table, alias));
-    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(set, (argument_list<db_assignment> assignments), derived().target_query().do_set(assignments.span()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(delete_from, (std::string_view table, std::string_view alias = {}), derived().target_query().do_delete_from(table, alias))
     // Lock target names are the unqualified FROM names or aliases they lock.
-    derived_type& lock(const db_lock_options& options) & RUVIA_LIFETIMEBOUND;
-    derived_type&& lock(const db_lock_options& options) && RUVIA_LIFETIMEBOUND {
-        return std::move(lock(options));
-    }
-    derived_type& clear_lock() & RUVIA_LIFETIMEBOUND;
-    derived_type&& clear_lock() && RUVIA_LIFETIMEBOUND {
-        return std::move(clear_lock());
-    }
-    template <typename source_type>
-    derived_type& with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(with(name, query, options));
-    }
-    template <typename source_type>
-    derived_type& with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(with(name, std::move(query), options));
-    }
-    template <typename source_type>
-    derived_type& combine(db_set_operation operation, const db_query_clauses<source_type>& query) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& combine(db_set_operation operation, const db_query_clauses<source_type>& query) && RUVIA_LIFETIMEBOUND {
-        return std::move(combine(operation, query));
-    }
-    template <typename source_type>
-    derived_type& combine(db_set_operation operation, db_query_clauses<source_type>&& query) & RUVIA_LIFETIMEBOUND;
-    template <typename source_type>
-    derived_type&& combine(db_set_operation operation, db_query_clauses<source_type>&& query) && RUVIA_LIFETIMEBOUND {
-        return std::move(combine(operation, std::move(query)));
-    }
+    RUVIA_DETAIL_DB_QUERY_FLUENT(lock, (const db_lock_options& options), derived().target_query().do_lock(detail::db_lock_spec{.mode_ = detail::to_row_lock_mode(options.mode_), .nowait_ = options.nowait_, .skip_locked_ = options.skip_locked_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT(clear_lock, (), derived().target_query().do_clear_lock())
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), with, (std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options = {}), derived().target_query().do_with(name, query.target_query(), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), with, (std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options = {}), derived().target_query().do_with(name, std::move(query.target_query()), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_}))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), combine, (db_set_operation operation, const db_query_clauses<source_type>& query), derived().target_query().do_combine(detail::to_set_op(operation), query.target_query()))
+    RUVIA_DETAIL_DB_QUERY_FLUENT_T((template <typename source_type>), combine, (db_set_operation operation, db_query_clauses<source_type>&& query), derived().target_query().do_combine(detail::to_set_op(operation), std::move(query.target_query())))
+#undef RUVIA_DETAIL_DB_QUERY_FLUENT_T
+#undef RUVIA_DETAIL_DB_QUERY_FLUENT
+#undef RUVIA_DETAIL_DB_EXPAND
 
 protected:
     db_query_clauses() noexcept = default;
@@ -650,258 +506,6 @@ private:
     storage_owner_type storage_;
 };
 
-template <typename derived_type>
-bool db_query_clauses<derived_type>::returns_rows() const {
-    return target_query().do_returns_rows();
-}
-template <typename derived_type>
-bool db_query_clauses<derived_type>::has_where() const {
-    return target_query().do_has_where();
-}
-template <typename derived_type>
-bool db_query_clauses<derived_type>::has_writes() const {
-    return target_query().do_has_writes();
-}
-template <typename derived_type>
-bool db_query_clauses<derived_type>::has_grouping() const {
-    return target_query().do_has_grouping();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::cache(const db_cache_options& options) & {
-    target_query().do_cache(options);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::select(argument_list<db_selection> projections) & {
-    target_query().do_select(projections.span());
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::add_select(const db_selection& projection) & {
-    target_query().do_add_select(projection);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::from(std::string_view table, std::string_view alias) & {
-    target_query().do_from(table, alias);
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::from(const db_query_clauses<source_type>& query, std::string_view alias, const db_source_options& options) & {
-    target_query().do_from(query.target_query(), alias, detail::db_source_spec{.column_names_ = options.columns_});
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::from(db_query_clauses<source_type>&& query, std::string_view alias, const db_source_options& options) & {
-    target_query().do_from(std::move(query.target_query()), alias, detail::db_source_spec{.column_names_ = options.columns_});
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::clear_source() & {
-    target_query().do_clear_source();
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, std::string_view table, const db_expr& on) & {
-    target_query().do_join(detail::to_join_kind(type), table, on, {}, {});
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, std::string_view table, std::string_view alias, const db_expr& on) & {
-    target_query().do_join(detail::to_join_kind(type), table, on, alias, {});
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::join_using(db_join_type type, std::string_view table, argument_list<std::string_view> using_columns) & {
-    target_query().do_join(detail::to_join_kind(type), table, {}, {}, using_columns.span());
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::join_using(db_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) & {
-    target_query().do_join(detail::to_join_kind(type), table, {}, alias, using_columns.span());
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on, const db_source_options& options) & {
-    target_query().do_join(detail::to_join_kind(type), query.target_query(), on, alias, detail::db_source_spec{.column_names_ = options.columns_});
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::join(db_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on, const db_source_options& options) & {
-    target_query().do_join(detail::to_join_kind(type), std::move(query.target_query()), on, alias, detail::db_source_spec{.column_names_ = options.columns_});
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::where(const db_expr& predicate) & {
-    target_query().do_where(predicate);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::and_where(const db_expr& predicate) & {
-    target_query().do_and_where(predicate);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::or_where(const db_expr& predicate) & {
-    target_query().do_or_where(predicate);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::clear_where() & {
-    target_query().do_clear_where();
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::group_by(argument_list<db_expr> expressions) & {
-    target_query().do_group_by(expressions.span());
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::add_group_by(const db_expr& expression) & {
-    target_query().do_add_group_by(expression);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::having(const db_expr& predicate) & {
-    target_query().do_having(predicate);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::and_having(const db_expr& predicate) & {
-    target_query().do_and_having(predicate);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::or_having(const db_expr& predicate) & {
-    target_query().do_or_having(predicate);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::clear_having() & {
-    target_query().do_clear_having();
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) & {
-    target_query().do_order_by(expression, direction, nulls);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::add_order_by(const db_expr& expression, order_direction direction, db_nulls_order nulls) & {
-    target_query().do_add_order_by(expression, direction, nulls);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::clear_order() & {
-    target_query().do_clear_order();
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::limit(std::optional<query_row_count> count) & {
-    target_query().do_limit(count);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::offset(std::optional<query_row_count> count) & {
-    target_query().do_offset(count);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::distinct(db_set_quantifier quantifier) & {
-    target_query().do_distinct(quantifier == db_set_quantifier::distinct);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::returning(argument_list<db_selection> expressions) & {
-    target_query().do_returning(expressions.span());
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::insert_into(std::string_view table, argument_list<std::string_view> columns, std::string_view alias) & {
-    target_query().do_insert_into(table, columns.span(), alias);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::values(argument_list<db_expr> row) & {
-    target_query().do_values(row.span());
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::insert_rows(std::span<const std::string_view> columns, std::span<const db_expr> values, std::size_t row_count) & {
-    target_query().do_insert_rows(columns, values, row_count);
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::insert_from(const db_query_clauses<source_type>& query) & {
-    target_query().do_insert_from(query.target_query());
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::insert_from(db_query_clauses<source_type>&& query) & {
-    target_query().do_insert_from(std::move(query.target_query()));
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::update(std::string_view table, std::string_view alias) & {
-    target_query().do_update(table, alias);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::set(std::string_view column, const db_expr& value) & {
-    target_query().do_set(column, value);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::set(argument_list<db_assignment> assignments) & {
-    target_query().do_set(assignments.span());
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::delete_from(std::string_view table, std::string_view alias) & {
-    target_query().do_delete_from(table, alias);
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::lock(const db_lock_options& options) & {
-    target_query().do_lock(detail::db_lock_spec{.mode_ = detail::to_row_lock_mode(options.mode_), .nowait_ = options.nowait_, .skip_locked_ = options.skip_locked_});
-    return derived();
-}
-template <typename derived_type>
-derived_type& db_query_clauses<derived_type>::clear_lock() & {
-    target_query().do_clear_lock();
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::with(std::string_view name, const db_query_clauses<source_type>& query, const db_cte_options& options) & {
-    target_query().do_with(name, query.target_query(), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_});
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::with(std::string_view name, db_query_clauses<source_type>&& query, const db_cte_options& options) & {
-    target_query().do_with(name, std::move(query.target_query()), detail::db_cte_spec{.recursive_ = options.recursive_, .columns_ = options.columns_});
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::combine(db_set_operation operation, const db_query_clauses<source_type>& query) & {
-    target_query().do_combine(detail::to_set_op(operation), query.target_query());
-    return derived();
-}
-template <typename derived_type>
-template <typename source_type>
-derived_type& db_query_clauses<derived_type>::combine(db_set_operation operation, db_query_clauses<source_type>&& query) & {
-    target_query().do_combine(detail::to_set_op(operation), std::move(query.target_query()));
-    return derived();
-}
-
 class db_values_builder final {
 public:
     explicit db_values_builder(argument_list<std::string_view> column_list);
@@ -918,7 +522,6 @@ public:
     [[nodiscard]] db_query take_query() && noexcept {
         return std::move(query_);
     }
-    db_query take_query() & = delete;
     [[nodiscard]] std::span<const std::string> columns() const& noexcept RUVIA_LIFETIMEBOUND {
         return columns_;
     }
@@ -926,7 +529,6 @@ public:
     [[nodiscard]] std::vector<std::string> take_columns() && noexcept {
         return std::exchange(columns_, {});
     }
-    std::vector<std::string> take_columns() & = delete;
 
 private:
     db_query query_;

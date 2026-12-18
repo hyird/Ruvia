@@ -122,7 +122,6 @@ public:
     }
     const client_tcp_endpoint& endpoint() const&& = delete;
     [[nodiscard]] task<client_transport_result> connect(operation_deadline timeout) &;
-    task<client_transport_result> connect(operation_deadline) && = delete;
     void offer_alpn(client_alpn alpn) noexcept {
         endpoint_.alpn_ = client_alpn_bytes(alpn);
     }
@@ -141,15 +140,10 @@ public:
         return tls_duration_;
     }
     [[nodiscard]] std::string_view alpn() & noexcept RUVIA_LIFETIMEBOUND;
-    std::string_view alpn() && = delete;
     [[nodiscard]] task<client_transport_result> read_some(std::span<char> bytes, operation_deadline timeout) &;
-    task<client_transport_result> read_some(std::span<char>, operation_deadline) && = delete;
     [[nodiscard]] task<client_transport_result> write(std::string_view bytes, operation_deadline timeout) &;
-    task<client_transport_result> write(std::string_view, operation_deadline) && = delete;
     [[nodiscard]] task<client_transport_result> write(std::span<const asio::const_buffer> buffers, operation_deadline timeout) &;
-    task<client_transport_result> write(std::span<const asio::const_buffer>, operation_deadline) && = delete;
     [[nodiscard]] task<client_transport_result> finish_send(operation_deadline timeout) &;
-    task<client_transport_result> finish_send(operation_deadline) && = delete;
 
     [[nodiscard]] client_abort_reason abort_reason() const noexcept {
         return abort_reason_;
@@ -206,7 +200,6 @@ public:
     [[nodiscard]] readable_wait_awaiter wait_readable() & {
         return async_asio(read_wait(*this));
     }
-    readable_wait_awaiter wait_readable() && = delete;
     void cancel_wait() noexcept;
 
 private:

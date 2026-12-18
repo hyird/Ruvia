@@ -10,7 +10,7 @@
 #include <string_view>
 #include <variant>
 
-#include "ruvia/http_structured_field.h"
+#include "http_sf_parser.h"
 #include "ruvia/quic_varint.h"
 
 namespace ruvia {
@@ -41,9 +41,9 @@ tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_sessio
 }
 
 std::optional<bool> parse_http_capsule_protocol(std::string_view value) noexcept {
-    http_structured_parser parser{http_structured_text_input{value}};
+    detail::http_sf_parser parser{value};
     parser.spaces();
-    http_structured_item item;
+    detail::http_sf_value item;
     if (!parser.item(item, false) || !parser.parameters()) {
         return std::nullopt;
     }

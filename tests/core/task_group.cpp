@@ -24,8 +24,8 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/one_shot.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_pool.h"
@@ -140,9 +140,9 @@ ruvia::task<void> consume_child_result(ruvia::task<std::unique_ptr<int>> child, 
     result = co_await std::move(child);
 }
 
-ruvia::task<ruvia::wait_status> wait_for_deadline_after_wake(ruvia::worker_signal& gate, ruvia::one_shot_receiver<int>& receiver, ruvia::stop_token stop) {
+ruvia::task<ruvia::wait_status> wait_for_deadline_after_wake(ruvia::worker_signal& gate, ruvia::pool_lease_scheduler& pool, ruvia::stop_token stop) {
     co_await gate.wait();
-    const auto outcome = co_await receiver.wait({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min()), .stop_token_ = std::move(stop)});
+    const auto outcome = co_await pool.acquire({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min()), .stop_token_ = std::move(stop)});
     co_return outcome.status();
 }
 
@@ -153,7 +153,9 @@ ruvia::task<void> observe_deadline_join(ruvia::task_group& children, const std::
 }
 
 ruvia::task<void> verify_join_waits_for_deadline_result(ruvia::worker_ref worker) {
-    auto [completion, receiver] = ruvia::make_one_shot<int>(worker);
+    ruvia::pool_lease_scheduler pool(1, worker);
+    const auto held = pool.try_acquire();
+    EXPECT_TRUE(held.has_value());
     ruvia::worker_signal gate(worker);
     std::optional<ruvia::wait_status> result;
     bool joined = false;
@@ -162,13 +164,16 @@ ruvia::task<void> verify_join_waits_for_deadline_result(ruvia::worker_ref worker
     auto consume = [](ruvia::task<ruvia::wait_status> pending, std::optional<ruvia::wait_status>& outcome) -> ruvia::task<void> {
         outcome = co_await std::move(pending);
     };
-    children.spawn(consume(wait_for_deadline_after_wake(gate, receiver, children.token()), result));
+    children.spawn(consume(wait_for_deadline_after_wake(gate, pool, children.token()), result));
     observer.spawn(observe_deadline_join(children, result, joined));
 
     EXPECT_FALSE(joined);
     EXPECT_FALSE(result.has_value());
     gate.notify();
     co_await observer.join();
+    if (held.has_value()) {
+        pool.release(*held);
+    }
 
     EXPECT_TRUE(joined);
     EXPECT_TRUE(children.empty());

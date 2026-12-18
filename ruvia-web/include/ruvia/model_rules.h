@@ -811,7 +811,6 @@ public:
     ~model_issue_sink() = default;
 
     model_issue_sink& add(std::string_view field, std::string_view code, std::string_view message) & RUVIA_LIFETIMEBOUND;
-    model_issue_sink& add(std::string_view, std::string_view, std::string_view) && = delete;
 
     template <typename optional_type>
     model_issue_sink& required(const optional_type& value, std::string_view field, std::string_view message = "is required") & RUVIA_LIFETIMEBOUND {
@@ -820,8 +819,6 @@ public:
         }
         return *this;
     }
-    template <typename optional_type>
-    model_issue_sink& required(const optional_type&, std::string_view, std::string_view = "is required") && = delete;
 
     template <typename value_or_optional_type, typename min_type, typename max_type>
     model_issue_sink& range(const value_or_optional_type& value, std::string_view field, min_type min_value, max_type max_value, std::string_view message = "is out of range") & RUVIA_LIFETIMEBOUND {
@@ -834,8 +831,6 @@ public:
         }
         return *this;
     }
-    template <typename value_or_optional_type, typename min_type, typename max_type>
-    model_issue_sink& range(const value_or_optional_type&, std::string_view, min_type, max_type, std::string_view = "is out of range") && = delete;
 
     template <typename value_or_optional_type>
     model_issue_sink& one_of(const value_or_optional_type& value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message = "is not allowed") & RUVIA_LIFETIMEBOUND {
@@ -848,8 +843,6 @@ public:
         }
         return *this;
     }
-    template <typename value_or_optional_type>
-    model_issue_sink& one_of(const value_or_optional_type&, std::string_view, std::initializer_list<std::string_view>, std::string_view = "is not allowed") && = delete;
 
     template <typename value_or_optional_type, validation_rule... rule_types>
     model_issue_sink& check(const value_or_optional_type& value, std::string_view field, rule_types...) & RUVIA_LIFETIMEBOUND {
@@ -864,8 +857,6 @@ public:
         }
         return *this;
     }
-    template <typename value_or_optional_type, validation_rule... rule_types>
-    model_issue_sink& check(const value_or_optional_type&, std::string_view, rule_types...) && = delete;
 
 private:
     friend class validator;
@@ -924,7 +915,6 @@ public:
     ~validator() = default;
 
     validator& add(std::string_view field, std::string_view code, std::string_view message) & RUVIA_LIFETIMEBOUND;
-    validator& add(std::string_view, std::string_view, std::string_view) && = delete;
 
     template <typename optional_type>
     validator& required(const optional_type& value, std::string_view field, std::string_view message = "is required") & RUVIA_LIFETIMEBOUND {
@@ -933,8 +923,6 @@ public:
         }
         return *this;
     }
-    template <typename optional_type>
-    validator& required(const optional_type&, std::string_view, std::string_view = "is required") && = delete;
 
     template <typename value_or_optional_type, typename min_type, typename max_type>
     validator& range(const value_or_optional_type& value, std::string_view field, min_type min_value, max_type max_value, std::string_view message = "is out of range") & RUVIA_LIFETIMEBOUND {
@@ -942,8 +930,6 @@ public:
         sink.range(value, field, min_value, max_value, message);
         return *this;
     }
-    template <typename value_or_optional_type, typename min_type, typename max_type>
-    validator& range(const value_or_optional_type&, std::string_view, min_type, max_type, std::string_view = "is out of range") && = delete;
 
     template <typename value_or_optional_type>
     validator& one_of(const value_or_optional_type& value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message = "is not allowed") & RUVIA_LIFETIMEBOUND {
@@ -951,8 +937,6 @@ public:
         sink.one_of(value, field, allowed, message);
         return *this;
     }
-    template <typename value_or_optional_type>
-    validator& one_of(const value_or_optional_type&, std::string_view, std::initializer_list<std::string_view>, std::string_view = "is not allowed") && = delete;
 
     // Applies the same rule types as model field descriptors; each_rule issues use `field[i]` / `field.key` paths.
     template <typename value_or_optional_type, validation_rule... rule_types>
@@ -961,8 +945,6 @@ public:
         sink.check(value, field, rules_value...);
         return *this;
     }
-    template <typename value_or_optional_type, validation_rule... rule_types>
-    validator& check(const value_or_optional_type&, std::string_view, rule_types...) && = delete;
 
     [[nodiscard]] bool ok() const noexcept {
         return issues_.empty();

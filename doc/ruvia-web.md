@@ -152,7 +152,7 @@ int main() {
 - **注册**：控制器类内宏在静态初始化期注册路由，无需在 `main()` 中引用控制器（宏契约见 [6.1](#api-controller-h)）。
 - **配置**：`ruvia::app()` 的 setter 只接受左值宿主并在停止态生效，`run()` 阻塞到 `request_stop()` 后全部 Worker 退役（[4.1](#api-app-h)）。
 - **监听**：`listen_config` 的字段与 TLS / HTTP/3 监听见 [5.1](#api-http-server-h)。
-- **完整示例**：[basic_http.cpp](../examples/basic_http.cpp)（路由组、中间件、错误处理器）、[api_surface.cpp](../examples/api_surface.cpp)（`context` 全接口）、[runtime_config.cpp](../examples/runtime_config.cpp)（`.env`、压缩、CORS、TLS）、[testing.cpp](../examples/testing.cpp)（内存测试）；全部示例索引见 [README.md](README.md)。
+- **完整示例**：[http_server.cpp](../examples/http_server.cpp)（路由组、中间件、错误处理器、`context` 全接口、流式与 HTTP/2/3 特性）、[runtime_ops.cpp](../examples/runtime_ops.cpp)（`.env`、压缩、CORS、TLS、运维探针与回调）、[testing.cpp](../examples/testing.cpp)（内存测试）；全部示例索引见 [README.md](README.md)。
 
 <a id="web-lifecycle"></a>
 
@@ -180,7 +180,7 @@ flowchart LR
 - **生产单例**：生产应用是进程单例 `ruvia::app()`，按 `application_worker_config::worker_count_` 启动同构 Worker（[4.1](#api-app-h)）。
 - **连接亲和**：连接一经某 Worker 接纳，其 I/O、协议状态机、路由执行与定时器全程留在该 Worker；Worker 局部对象无需加锁。
 - **Per-Worker 实例**：控制器、中间件、`use_worker_state<T>()` 状态、已注册的 HTTP 客户端与 DB / Redis 连接池每个 Worker 各一份（[6.1](#api-controller-h)、[4.4](#api-worker-services-h)）。
-- **跨 Worker 通信**：经 `web_worker_ref::post`（[4.3](#api-web-worker-h)）或 core 的 [`worker_ref`](ruvia-core.md#api-worker-ref-h) / [有界通道](ruvia-core.md#api-channel-h)；只传独立所有权数据或不可变快照。
+- **跨 Worker 通信**：经 `web_worker_ref::post`（[4.3](#api-web-worker-h)）或 core 的 [`worker_ref`](ruvia-core.md#api-worker-ref-h)；只传独立所有权数据或不可变快照。
 - **阻塞卸载**：阻塞或 CPU 密集工作经 `run_blocking(...)` 卸载到进程级阻塞池（`application::set_blocking_pool()` 配置）；闭包必须按值 / 移动持有全部数据，严禁在池线程访问 `context` 或任何 Worker 局部对象。
 - **独立宿主**：不使用 `application` 时，[`http_server`](#api-http-server-h) 系列宿主运行在调用方提供的 core 事件循环上，没有 `application_worker_config` 对应物。
 
@@ -197,7 +197,7 @@ flowchart LR
 
 - **左值宿主**：配置 setter、执行器 / 客户端入口均 `&` 限定并 `= delete` 右值重载，防止在临时宿主上配置或借出句柄。
 - **宿主异步入口返回 `task<T>`**：请求上下文、请求流、流式读写、WebSocket、HTTP 隧道、原始连接、`router::dispatch` 与出站客户端的宿主绑定异步操作统一通过 [`capability_scope::attach`](ruvia-core.md#api-capability-scope-h) 注册到宿主操作域，返回单指针 `task<T>` 并在宿主退役时汇合。
-- **可选数据后端与能力扩展**：链接 [`ruvia::db`](ruvia-db.md) 后，可通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 在 `application` / `test_app` 上注册 Worker 本地连接池，并在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器句柄；脱离应用时用 `db_client` / `redis_client` 并经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 借用挂载（示例 [event_loop_backends.cpp](../examples/event_loop_backends.cpp)）。下游自定义 Worker 能力同样可基于 [`worker_capability_extension`](#api-worker-capability-h) 零侵入接入。
+- **可选数据后端与能力扩展**：链接 [`ruvia::db`](ruvia-db.md) 后，可通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 在 `application` / `test_app` 上注册 Worker 本地连接池，并在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器句柄；脱离应用时用 `db_client` / `redis_client` 并经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 借用挂载（示例 [sql_core.cpp](../examples/sql_core.cpp)）。下游自定义 Worker 能力同样可基于 [`worker_capability_extension`](#api-worker-capability-h) 零侵入接入。
 - **钩子**：`on_start` / `on_stop` 的运行时机与失败语义见 [4.1](#api-app-h)。
 - **配置值**：配置结构体字段以 `_` 结尾、支持指定初始化器；`borrowed_text` / `borrowed_span` 字段借用调用方存储，各入口复制所借内容的时机在其所有者小节注明。
 - **配置交接**：HTTP/Redis 已拥有的内部配置在注册项与连接池之间移动；跨 Worker 所需的独立副本保留。
@@ -291,7 +291,7 @@ int main() {
 - **注册别名位置**：`http_client()` 直接取 `http_client_config`，其 `alias_` 也是独立多 origin `http_client` 的选择键；SQL 数据库与 Redis 连接池注册位于 `ruvia::db`，经 `app.install(ruvia::use_db(...))`（[ruvia-db.md](ruvia-db.md#api-db-executor-h)）/ `app.install(ruvia::use_redis(...))`（[ruvia-db.md](ruvia-db.md#api-redis-executor-h)）挂载。
 - **回调整体替换**：`callbacks()` 每次替换整组 [`http_server_callbacks`](#api-http-server-h)，未列出的成员随之清除；旧集合在释放应用配置锁后析构，目标析构函数可调用 `request_stop()` 或查询应用状态。`on_start(nullptr)` / `on_stop(nullptr)` 同样在解锁后析构旧钩子。
 - **错误处理器**：全局与前缀作用域 `on_error` / `on_not_found` 来自 `dispatch_configuration`（[`"ruvia/controller.h"`](#api-controller-h)），处理器类型与 `http_error_view` / `http_error_value` 契约见 [`"ruvia/http_error.h"`](#api-http-error-h)。
-- 示例：[../examples/runtime_config.cpp](../examples/runtime_config.cpp)、[../examples/workers_blocking.cpp](../examples/workers_blocking.cpp)。
+- 示例：[../examples/runtime_ops.cpp](../examples/runtime_ops.cpp)、[../examples/workers_blocking.cpp](../examples/workers_blocking.cpp)。
 
 #### 4.1.1 配置类型
 
@@ -666,7 +666,7 @@ ruvia::app()
 - **HTTP/3**：需要 `https_` 与 `RUVIA_ENABLE_HTTP3` 构建；可与 `https_` 同号（UDP 与 TCP 端口独立）。HTTPS 监听的每个 HTTP/1.1、HTTP/2 响应自动带 `Alt-Svc: h3=":<port>"; ma=<http3_alt_svc_max_age_>`，除非应用自设 `Alt-Svc`。
 - **PROXY 协议**：`proxy_protocol_ = true` 要求每条 TCP 连接以 HAProxy PROXY v1/v2 头开始，缺失或非法头在 TLS/HTTP 前关闭连接，仅在只有可信前置代理可达该端口时启用。
 - **热交接**：POSIX 上旧进程以 `duplicate_listener_sockets()` 复制句柄，经 exec 传给新进程的 `listen_config::inherited_sockets_`。
-- 示例：[../examples/ops.cpp](../examples/ops.cpp)、[../examples/runtime_config.cpp](../examples/runtime_config.cpp)、[../examples/tunnels.cpp](../examples/tunnels.cpp)。
+- 示例：[../examples/runtime_ops.cpp](../examples/runtime_ops.cpp)、[../examples/realtime_tunnels.cpp](../examples/realtime_tunnels.cpp)。
 
 #### 5.1.1 `compression_config`
 
@@ -1562,7 +1562,7 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 
 源码：[../ruvia-web/include/ruvia/controller.h](../ruvia-web/include/ruvia/controller.h)
 
-示例：[../examples/basic_http.cpp](../examples/basic_http.cpp)、[../examples/request_policies.cpp](../examples/request_policies.cpp)
+示例：[../examples/http_server.cpp](../examples/http_server.cpp)
 
 #### 6.1.1 定位要点
 
@@ -1768,7 +1768,7 @@ ruvia::http_server server(loop,
 
 源码：[../ruvia-web/include/ruvia/context.h](../ruvia-web/include/ruvia/context.h)
 
-示例：[../examples/basic_http.cpp](../examples/basic_http.cpp)、[../examples/http_features.cpp](../examples/http_features.cpp)、[../examples/middleware_next.cpp](../examples/middleware_next.cpp)
+示例：[../examples/http_server.cpp](../examples/http_server.cpp)
 
 #### 7.1.1 定位要点
 
@@ -2284,7 +2284,7 @@ app.on_error({.prefix_ = "/api", .handler_ = &api_error});
 
 源码：[../ruvia-web/include/ruvia/middleware.h](../ruvia-web/include/ruvia/middleware.h)
 
-示例：[../examples/middleware_next.cpp](../examples/middleware_next.cpp)
+示例：[../examples/http_server.cpp](../examples/http_server.cpp)
 
 #### 8.1.1 定位要点
 
@@ -2383,7 +2383,7 @@ public:
 
 源码：[../ruvia-web/include/ruvia/security_middleware.h](../ruvia-web/include/ruvia/security_middleware.h)
 
-示例：[../examples/request_policies.cpp](../examples/request_policies.cpp)
+示例：[../examples/http_server.cpp](../examples/http_server.cpp)
 
 #### 8.2.1 `csrf_middleware`
 
@@ -2456,7 +2456,7 @@ public:
 
 源码：[../ruvia-web/include/ruvia/rate_limiting.h](../ruvia-web/include/ruvia/rate_limiting.h)
 
-示例：[../examples/request_policies.cpp](../examples/request_policies.cpp)
+示例：[../examples/http_server.cpp](../examples/http_server.cpp)
 
 #### 8.3.1 定位要点
 
@@ -2568,7 +2568,7 @@ if (const auto decision = limiter.decide(c.connection().client().address()); !de
 
 编译门槛：无条件安装，**零 Redis 依赖**（Redis 会话后端 `redis_session_config` / `make_redis_session_store` / `redis_session_middleware` 位于 [`ruvia-db` 的 `"ruvia/redis_session.h"`](ruvia-db.md#api-redis-session-h)）。
 
-示例：[../examples/sessions.cpp](../examples/sessions.cpp)
+示例：[../examples/redis_core.cpp](../examples/redis_core.cpp)
 
 #### 8.4.1 定位要点
 
@@ -2825,7 +2825,7 @@ ruvia::task<void> stream_events(ruvia::context& c) {
 - **写出调度**：明文余量与 TLS 共用有界即时完成；可立即完成者在 worker 内联继续，未就绪或达到合作、嵌套上界时排队让出执行权。
 - **TLS 分帧**：有界分块帧及较大的定长首块合并写出，小首块不新增拼接，大块保留 gather write；拼接空间只随当前流式响应存活，不随空闲连接保留。
 - **出站转发**：上游 `http_client_response` 的正文可经 `pipe_to(writer)` 写入已提交的 writer（见 [`"ruvia/http_client.h"`](#api-http-client-h)）。
-- **SSE 订阅**：把 `c.stop_token()` 传给订阅接收等待，取消后返回并释放订阅；不要停止整个 worker 来取消单个 SSE。示例见 [../examples/streaming.cpp](../examples/streaming.cpp)、[../examples/redis_pubsub.cpp](../examples/redis_pubsub.cpp)。
+- **SSE 订阅**：把 `c.stop_token()` 传给订阅接收等待，取消后返回并释放订阅；不要停止整个 worker 来取消单个 SSE。示例见 [../examples/http_server.cpp](../examples/http_server.cpp)、[../examples/redis_core.cpp](../examples/redis_core.cpp)。
 
 #### 9.2.3 `class body_reader final`
 
@@ -2951,7 +2951,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 - **入站预算**：服务端读缓冲、分片重组与解压输出计入 `server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`。
 - **分片发送**：`begin_text()` / `begin_binary()` 返回 `websocket_message_writer`，适合按外部带宽预算发送大消息。
 - **计数口径**：`bytes_received()` / `bytes_sent()` 为 RFC 6455 帧线上字节（帧头、掩码键、负载，`permessage-deflate` 后），不含 HTTP 升级握手与 HTTP/2、HTTP/3 承载帧。
-- **访问期限与移后空态**：服务端会话在处理器结束后失效，访问器返回 `none` 与 `0`；**移动后的源 `websocket` 对象**上 `connected()` 返回 `false`、`subprotocol()` 与 `peer_close_reason()` 返回空视图、`peer_close_code()` 返回 `std::nullopt`、`termination()` 返回 `none`、`bytes_received()` 与 `bytes_sent()` 返回 `0`、`abort()` 为空操作（均 `noexcept`），而调用 `worker()`、`read()`、`text()`、`binary()`、`ping()`、`pong()`、`send()`、`close()`、`begin_text()`、`begin_binary()` **一律同步抛 `std::logic_error("websocket owner was moved")`**；在非所属 Worker 线程上调用非空 `websocket` 的 `noexcept` 观察器直接触发 `std::terminate()`。示例见 [../examples/websocket.cpp](../examples/websocket.cpp)、[../examples/websocket_client.cpp](../examples/websocket_client.cpp)。
+- **访问期限与移后空态**：服务端会话在处理器结束后失效，访问器返回 `none` 与 `0`；**移动后的源 `websocket` 对象**上 `connected()` 返回 `false`、`subprotocol()` 与 `peer_close_reason()` 返回空视图、`peer_close_code()` 返回 `std::nullopt`、`termination()` 返回 `none`、`bytes_received()` 与 `bytes_sent()` 返回 `0`、`abort()` 为空操作（均 `noexcept`），而调用 `worker()`、`read()`、`text()`、`binary()`、`ping()`、`pong()`、`send()`、`close()`、`begin_text()`、`begin_binary()` **一律同步抛 `std::logic_error("websocket owner was moved")`**；在非所属 Worker 线程上调用非空 `websocket` 的 `noexcept` 观察器直接触发 `std::terminate()`。示例见 [../examples/realtime_tunnels.cpp](../examples/realtime_tunnels.cpp)。
 
 #### 9.3.3 配置类型
 
@@ -3119,7 +3119,7 @@ ruvia::task<void> handle_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunne
 - **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。
 - **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule；成功 `write()` 不代表对端已收到（原生数据报不重传）。
 - **畸形输入**：读取方不使用的 Capsule 类型被静默跳过；保留的 Capsule 超过上限、流在 Capsule 中途结束或 DATAGRAM 格式错误按畸形消息处理（RFC 9297 §3.3），只终止本隧道。
-- **借用顺序**：适配器借用 `http_tunnel`，须先于路由处理器返回或客户端 `http_client_tunnel` 销毁而销毁；客户端适配器晚于拥有者存活即视为已关闭（操作抛 `std::logic_error`，`abort()` 无操作），已返回的 `http_capsule` / `http_datagram` 仍有效。`abort()` 唤醒挂起 I/O，销毁前须收束已启动操作。示例见 [../examples/tunnels.cpp](../examples/tunnels.cpp)。
+- **借用顺序**：适配器借用 `http_tunnel`，须先于路由处理器返回或客户端 `http_client_tunnel` 销毁而销毁；客户端适配器晚于拥有者存活即视为已关闭（操作抛 `std::logic_error`，`abort()` 无操作），已返回的 `http_capsule` / `http_datagram` 仍有效。`abort()` 唤醒挂起 I/O，销毁前须收束已启动操作。示例见 [../examples/realtime_tunnels.cpp](../examples/realtime_tunnels.cpp)。
 
 #### 9.4.3 `struct http_tunnel_route_config final`
 
@@ -3941,7 +3941,7 @@ co_return c.text(std::move(*body).take_text());
 - **放弃上传**：`exchange.body().abandon()` 只停止发送；HTTP/1 读完响应后关闭连接，HTTP/2 / HTTP/3 只结束发送方向。据 `writable()` 停止泵送正文。
 - **WebSocket 客户端**：origin、TLS 与协议选择沿用所属 alias；握手失败返回 `http_client_failure`（`handshake_rejected` 时 `status()` 为拒绝状态）；会话契约见 [`"ruvia/websocket.h"`](#api-websocket-h)。
 - **独立拥有者收尾**：结束前 `co_await owner.shutdown()`，并在事件循环退役前收束所有已启动任务、销毁响应。
-- 示例：[../examples/http_client.cpp](../examples/http_client.cpp)、[../examples/http_client_advanced.cpp](../examples/http_client_advanced.cpp)、[../examples/websocket_client.cpp](../examples/websocket_client.cpp)、[../examples/tunnels.cpp](../examples/tunnels.cpp)。
+- 示例：[../examples/http_client.cpp](../examples/http_client.cpp)、[../examples/realtime_tunnels.cpp](../examples/realtime_tunnels.cpp)。
 
 #### 11.3.3 `class http_client final`
 
@@ -4445,7 +4445,7 @@ co_await client.shutdown();
 ## 12. 声明式模型、JSON/Form 编解码、校验与请求绑定
 
 本章覆盖声明式模型 `RUVIA_MODEL`（编译期字段名 NTTP [`fixed_string.h`](ruvia-http.md#api-fixed-string-h) 位于 `ruvia::http`）、富字段值类型、RFC 8259 JSON 词法编解码、动态 JSON 视图、表单编解码、校验诊断与按 HTTP 请求来源（JSON 正文、表单正文、查询串、路径参数、请求头、Cookie）自动解析、校验并绑定至 `context` 的路由中间件（ORM 实体互操作见 [ruvia-db `"ruvia/entity_interop.h"`](ruvia-db.md#api-entity-interop-h)）。
-可运行示例：[../examples/models_validation.cpp](../examples/models_validation.cpp)、[../examples/model_values.cpp](../examples/model_values.cpp)。
+可运行示例：[../examples/models.cpp](../examples/models.cpp)。
 
 <a id="api-model-scalars-h"></a>
 

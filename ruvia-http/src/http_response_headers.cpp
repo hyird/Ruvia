@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -22,7 +21,6 @@
 #include "http_field_text.h"
 #include "http_field_validation.h"
 #include "http_message_access.h"
-#include "http_response_headers_ops.h"
 #include "http_wire_writer.h"
 #include "response_header_batch.h"
 #include "ruvia/borrowed_text.h"
@@ -30,6 +28,7 @@
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_representation.h"
@@ -57,18 +56,55 @@ template <std::size_t... sizes>
     return std::array{static_response_header(name, bytes_values, known_bit)...};
 }
 
-[[nodiscard]] inline std::optional<http_response_header> find_static_response_header(std::span<const http_response_header> headers, std::string_view value) noexcept {
-    for (const auto& header_value : headers) {
-        if (header_value.value() == value) {
-            return header_value;
-        }
-    }
-    return std::nullopt;
-}
+inline constexpr auto content_type_headers = static_response_headers(
+    "Content-Type", response_header_content_type, "Content-Typetext/plain; charset=UTF-8", "Content-Typeapplication/json", "Content-Typetext/html; charset=UTF-8", "Content-Typetext/plain; charset=utf-8", "Content-Typeapplication/json; charset=utf-8", "Content-Typetext/html; charset=utf-8", "Content-Typetext/css; charset=utf-8", "Content-Typetext/javascript; charset=utf-8", "Content-Typetext/event-stream", "Content-Typeimage/png", "Content-Typeimage/jpeg", "Content-Typeimage/gif", "Content-Typeimage/svg+xml", "Content-Typeapplication/wasm", "Content-Typeapplication/octet-stream", "Content-Typeapplication/problem+json", "Content-Typeimage/apng", "Content-Typeimage/avif", "Content-Typeimage/webp", "Content-Typeimage/bmp", "Content-Typeimage/vnd.microsoft.icon", "Content-Typefont/woff", "Content-Typefont/woff2", "Content-Typefont/ttf", "Content-Typefont/otf", "Content-Typeapplication/vnd.ms-fontobject", "Content-Typetext/xml; charset=utf-8", "Content-Typeapplication/manifest+json; charset=utf-8");
 
-inline constexpr auto content_type_headers = static_response_headers("Content-Type", response_header_content_type, "Content-Typetext/plain; charset=UTF-8", "Content-Typeapplication/json", "Content-Typetext/html; charset=UTF-8", "Content-Typetext/plain; charset=utf-8", "Content-Typeapplication/json; charset=utf-8", "Content-Typetext/html; charset=utf-8", "Content-Typetext/css; charset=utf-8", "Content-Typetext/javascript; charset=utf-8", "Content-Typetext/event-stream", "Content-Typeimage/png", "Content-Typeimage/jpeg", "Content-Typeimage/gif", "Content-Typeimage/svg+xml", "Content-Typeapplication/wasm", "Content-Typeapplication/octet-stream", "Content-Typeapplication/problem+json", "Content-Typeimage/apng", "Content-Typeimage/avif", "Content-Typeimage/webp", "Content-Typeimage/bmp", "Content-Typeimage/vnd.microsoft.icon", "Content-Typefont/woff", "Content-Typefont/woff2", "Content-Typefont/ttf", "Content-Typefont/otf", "Content-Typeapplication/vnd.ms-fontobject", "Content-Typetext/xml; charset=utf-8", "Content-Typeapplication/manifest+json; charset=utf-8");
+inline constexpr std::array builtin_known_headers{
+    static_response_header("Connection", "Connectionclose", response_header_connection),
+    static_response_header("Connection", "Connectionkeep-alive", response_header_connection),
+    static_response_header("Connection", "ConnectionUpgrade", response_header_connection),
+    static_response_header("Accept-Ranges", "Accept-Rangesbytes", response_header_accept_ranges),
+    static_response_header("Content-Encoding", "Content-Encodinggzip", response_header_content_encoding),
+    static_response_header("Content-Encoding", "Content-Encodingbr", response_header_content_encoding),
+    static_response_header("Content-Encoding", "Content-Encodingzstd", response_header_content_encoding),
+    static_response_header("Content-Encoding", "Content-Encodingdeflate", response_header_content_encoding),
+    static_response_header("Transfer-Encoding", "Transfer-Encodingchunked", response_header_transfer_encoding),
+    static_response_header("Cache-Control", "Cache-Controlno-store", response_header_cache_control),
+    static_response_header("Cache-Control", "Cache-Controlno-cache", response_header_cache_control),
+    static_response_header("Cache-Control", "Cache-Controlprivate", response_header_cache_control),
+    static_response_header("Vary", "Vary*", response_header_vary),
+    static_response_header("Vary", "VaryAccept-Encoding", response_header_vary),
+    static_response_header("Vary", "VaryOrigin", response_header_vary),
+    static_response_header("Vary", "VaryAccess-Control-Request-Headers", response_header_vary),
+    static_response_header("Vary", "VaryAccess-Control-Request-Method", response_header_vary),
+    static_response_header("Vary", http_response_header_access::preflight_vary_bytes, response_header_vary),
+    static_response_header("Access-Control-Allow-Origin", "Access-Control-Allow-Origin*", response_header_access_control_allow_origin),
+    static_response_header("Access-Control-Allow-Credentials", "Access-Control-Allow-Credentialstrue", response_header_access_control_allow_credentials),
+    static_response_header("Access-Control-Allow-Methods", "Access-Control-Allow-MethodsGET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS", response_header_access_control_allow_methods),
+    static_response_header("Upgrade", "Upgradewebsocket", response_header_upgrade),
+    static_response_header("Upgrade", "Upgradeconnect-udp", response_header_upgrade),
+};
 
-[[nodiscard]] inline http_response_header static_content_type_header(http_content_type type) {
+inline constexpr std::array builtin_custom_headers{
+    static_response_header("Retry-After", "Retry-After1", 0),
+    static_response_header("X-Frame-Options", "X-Frame-OptionsDENY", 0),
+    static_response_header("X-Frame-Options", "X-Frame-OptionsSAMEORIGIN", 0),
+    static_response_header("Referrer-Policy", "Referrer-Policystrict-origin-when-cross-origin", 0),
+    static_response_header("Referrer-Policy", "Referrer-Policyno-referrer", 0),
+    static_response_header("Accept-Encoding", "Accept-Encodinggzip, deflate, br, zstd", 0),
+    static_response_header("Accept-Encoding", "Accept-Encodingidentity", 0),
+    static_response_header("X-XSS-Protection", "X-XSS-Protection0", 0),
+    static_response_header("Capsule-Protocol", "Capsule-Protocol?1", 0),
+    static_response_header("X-RateLimit-Reset", "X-RateLimit-Reset1", 0),
+    static_response_header("Permissions-Policy", "Permissions-Policygeolocation=(), microphone=(), camera=()", 0),
+    static_response_header("X-RateLimit-Remaining", "X-RateLimit-Remaining0", 0),
+    static_response_header("X-Content-Type-Options", "X-Content-Type-Optionsnosniff", 0),
+    static_response_header("Content-Security-Policy", "Content-Security-Policydefault-src 'self'", 0),
+    static_response_header("Content-Security-Policy", "Content-Security-Policydefault-src 'none'", 0),
+    static_response_header("Strict-Transport-Security", "Strict-Transport-Securitymax-age=31536000; includeSubDomains", 0),
+};
+
+[[nodiscard]] http_response_header static_content_type_header(http_content_type type) {
     switch (type) {
         case http_content_type::text_plain_utf8:
             return content_type_headers[0];
@@ -80,125 +116,45 @@ inline constexpr auto content_type_headers = static_response_headers("Content-Ty
     throw std::invalid_argument("invalid HTTP content type");
 }
 
-[[nodiscard]] inline std::optional<http_response_header> builtin_static_response_header(std::uint32_t known_bit, std::string_view value) noexcept {
-    switch (known_bit) {
-        case response_header_content_type:
-            return find_static_response_header(content_type_headers, value);
-        case response_header_connection: {
-            static constexpr auto headers = static_response_headers("Connection", response_header_connection, "Connectionclose", "Connectionkeep-alive", "ConnectionUpgrade");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_accept_ranges: {
-            static constexpr auto headers = static_response_headers("Accept-Ranges", response_header_accept_ranges, "Accept-Rangesbytes");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_content_encoding: {
-            static constexpr auto headers = static_response_headers("Content-Encoding", response_header_content_encoding, "Content-Encodinggzip", "Content-Encodingbr", "Content-Encodingzstd", "Content-Encodingdeflate");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_transfer_encoding: {
-            static constexpr auto headers = static_response_headers("Transfer-Encoding", response_header_transfer_encoding, "Transfer-Encodingchunked");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_cache_control: {
-            static constexpr auto headers = static_response_headers("Cache-Control", response_header_cache_control, "Cache-Controlno-store", "Cache-Controlno-cache", "Cache-Controlprivate");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_vary: {
-            static constexpr auto headers = static_response_headers("Vary", response_header_vary, "Vary*", "VaryAccept-Encoding", "VaryOrigin", "VaryAccess-Control-Request-Headers", "VaryAccess-Control-Request-Method", http_response_header_access::preflight_vary_bytes);
-            return find_static_response_header(headers, value);
-        }
-        case response_header_access_control_allow_origin: {
-            static constexpr auto headers = static_response_headers("Access-Control-Allow-Origin", response_header_access_control_allow_origin, "Access-Control-Allow-Origin*");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_access_control_allow_credentials: {
-            static constexpr auto headers = static_response_headers("Access-Control-Allow-Credentials", response_header_access_control_allow_credentials, "Access-Control-Allow-Credentialstrue");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_access_control_allow_methods: {
-            static constexpr auto headers = static_response_headers("Access-Control-Allow-Methods", response_header_access_control_allow_methods, "Access-Control-Allow-MethodsGET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
-            return find_static_response_header(headers, value);
-        }
-        case response_header_upgrade: {
-            static constexpr auto headers = static_response_headers("Upgrade", response_header_upgrade, "Upgradewebsocket", "Upgradeconnect-udp");
-            return find_static_response_header(headers, value);
-        }
-        default:
-            return std::nullopt;
+[[nodiscard]] const http_field_classification& classify_response_header(std::string_view key, std::string_view value) {
+    validate_response_header_storage_size(key.size(), value.size());
+    return classify_http_field_name(key);
+}
+
+void validate_response_header_syntax(const http_field_classification& field, std::string_view key, std::string_view value) {
+    if (!field.valid_name(key)) {
+        throw std::invalid_argument("invalid HTTP header name");
+    }
+    if (!is_valid_http_header_value(value)) {
+        throw std::invalid_argument("invalid HTTP header value");
     }
 }
 
-[[nodiscard]] inline std::optional<http_response_header> builtin_static_custom_response_header(std::string_view name, std::string_view value) noexcept {
-    switch (name.size()) {
-        case std::string_view("Retry-After").size():
-            if (name == "Retry-After") {
-                static constexpr auto headers = static_response_headers("Retry-After", 0, "Retry-After1");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("X-Frame-Options").size():
-            if (name == "X-Frame-Options") {
-                static constexpr auto headers = static_response_headers("X-Frame-Options", 0, "X-Frame-OptionsDENY", "X-Frame-OptionsSAMEORIGIN");
-                return find_static_response_header(headers, value);
-            }
-            if (name == "Referrer-Policy") {
-                static constexpr auto headers = static_response_headers("Referrer-Policy", 0, "Referrer-Policystrict-origin-when-cross-origin", "Referrer-Policyno-referrer");
-                return find_static_response_header(headers, value);
-            }
-            if (name == "Accept-Encoding") {
-                static constexpr auto headers = static_response_headers("Accept-Encoding", 0, "Accept-Encodinggzip, deflate, br, zstd", "Accept-Encodingidentity");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("X-XSS-Protection").size():
-            if (name == "X-XSS-Protection") {
-                static constexpr auto headers = static_response_headers("X-XSS-Protection", 0, "X-XSS-Protection0");
-                return find_static_response_header(headers, value);
-            }
-            if (name == "Capsule-Protocol") {
-                static constexpr auto headers = static_response_headers("Capsule-Protocol", 0, "Capsule-Protocol?1");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("X-RateLimit-Reset").size():
-            if (name == "X-RateLimit-Reset") {
-                static constexpr auto headers = static_response_headers("X-RateLimit-Reset", 0, "X-RateLimit-Reset1");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("Permissions-Policy").size():
-            if (name == "Permissions-Policy") {
-                static constexpr auto headers = static_response_headers("Permissions-Policy", 0, "Permissions-Policygeolocation=(), microphone=(), camera=()");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("X-RateLimit-Remaining").size():
-            if (name == "X-RateLimit-Remaining") {
-                static constexpr auto headers = static_response_headers("X-RateLimit-Remaining", 0, "X-RateLimit-Remaining0");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("X-Content-Type-Options").size():
-            if (name == "X-Content-Type-Options") {
-                static constexpr auto headers = static_response_headers("X-Content-Type-Options", 0, "X-Content-Type-Optionsnosniff");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("Content-Security-Policy").size():
-            if (name == "Content-Security-Policy") {
-                static constexpr auto headers = static_response_headers("Content-Security-Policy", 0, "Content-Security-Policydefault-src 'self'", "Content-Security-Policydefault-src 'none'");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        case std::string_view("Strict-Transport-Security").size():
-            if (name == "Strict-Transport-Security") {
-                static constexpr auto headers = static_response_headers("Strict-Transport-Security", 0, "Strict-Transport-Securitymax-age=31536000; includeSubDomains");
-                return find_static_response_header(headers, value);
-            }
-            return std::nullopt;
-        default:
-            return std::nullopt;
+void validate_response_header_value(http_field_kind kind, std::string_view value) {
+    if (kind == http_field_kind::other) {
+        return;
+    }
+    http_connection_options connection_options;
+    http_upgrade_protocols upgrade_protocols;
+    switch (parse_http_response_control_field(kind, value, connection_options, upgrade_protocols)) {
+        case http_response_control_field_status::invalid_connection:
+            throw std::invalid_argument("invalid HTTP Connection header");
+        case http_response_control_field_status::invalid_upgrade:
+            throw std::invalid_argument("invalid HTTP Upgrade header");
+        case http_response_control_field_status::te_forbidden:
+            throw std::invalid_argument("TE is not a response field");
+        case http_response_control_field_status::ok:
+            break;
+    }
+    response_field_state fields;
+    if (validate_response_field(kind, value, fields) != response_field_status::ok) {
+        throw std::invalid_argument("invalid HTTP response field value");
+    }
+}
+
+void require_appendable_header(std::uint32_t bit) {
+    if (response_header_append_forbidden(bit)) {
+        throw std::invalid_argument("HTTP response header cannot be appended");
     }
 }
 
@@ -207,12 +163,75 @@ inline constexpr auto content_type_headers = static_response_headers("Content-Ty
 
 namespace ruvia {
 
-http_response_headers::http_response_headers() noexcept = default;
+struct http_response_headers::set_cookie_storage_key final {
+    std::string_view wire_prefix_{};
+    std::string_view name_;
+    std::string_view path_;
+    std::string_view domain_;
+    bool partitioned_;
 
+    [[nodiscard]] static std::optional<set_cookie_storage_key> parse(std::string_view value) noexcept {
+        const auto parsed = parse_set_cookie(value);
+        if (!parsed || !is_valid_http_header_name(parsed->name())) {
+            return std::nullopt;
+        }
+        return set_cookie_storage_key{
+            .name_ = parsed->name(),
+            .path_ = parsed->path(),
+            .domain_ = parsed->domain(),
+            .partitioned_ = parsed->has(http_set_cookie_attribute::partitioned),
+        };
+    }
+
+    [[nodiscard]] bool matches(std::string_view value) const noexcept {
+        if (!value.starts_with(wire_prefix_) || !value.substr(wire_prefix_.size()).starts_with(name_)) {
+            return false;
+        }
+        const auto parsed = parse_set_cookie(value);
+        return parsed && parsed->name().size() == wire_prefix_.size() + name_.size() && parsed->has(http_set_cookie_attribute::partitioned) == partitioned_ && parsed->path() == path_ && http_ascii_equals_ignore_case(parsed->domain(), domain_);
+    }
+};
+
+template <typename predicate_type>
+bool http_response_headers::erase_headers_if(iterator first, predicate_type matches) noexcept {
+    auto* const last = mutable_end();
+    auto* write = first;
+    for (auto* read = first; read != last; ++read) {
+        if (matches(*read)) {
+            release_header(*read);
+            continue;
+        }
+        if (write != read) {
+            *write = *read;
+        }
+        ++write;
+    }
+    if (write == last) {
+        return false;
+    }
+    truncate(write);
+    rebuild_known_header_index();
+    return true;
+}
+
+template <typename mutation_type>
+http_response_header& http_response_headers::upsert_header(std::string_view key, std::uint32_t known_bit, mutation_type&& mutate) {
+    if (const auto index = find_header_index(key, known_bit)) {
+        auto* const existing = data() + *index;
+        const bool was_appended = existing->append_;
+        auto& header_value = mutate(existing);
+        return was_appended ? collapse_response_headers(header_value, known_bit) : header_value;
+    }
+    const auto index = size();
+    auto& header_value = mutate(nullptr);
+    record_known_header_index(known_bit, index);
+    return header_value;
+}
+
+http_response_headers::http_response_headers() noexcept = default;
 http_response_headers::~http_response_headers() {
     clear();
 }
-
 http_response_headers::http_response_headers(http_response_headers&& other) noexcept {
     move_from(std::move(other));
 }
@@ -221,7 +240,6 @@ void http_response_headers::reserve(std::size_t count) {
     if (count <= inline_capacity) {
         return;
     }
-
     if (spilled_) {
         detail::reserve_geometric(heap_, count);
         return;
@@ -240,7 +258,6 @@ http_response_header& http_response_headers::append_prepared_header(http_respons
         inline_[size_] = header_value;
         return inline_[size_++];
     }
-
     if (heap_.size() == heap_.capacity()) {
         std::terminate();
     }
@@ -258,21 +275,16 @@ const http_response_header* http_response_headers::data() const noexcept {
 
 void http_response_headers::clear() noexcept {
     auto* items = data();
-    const auto count = size();
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t i = 0, count = size(); i < count; ++i) {
         release_header(items[i]);
     }
     if (spilled_) {
         heap_.clear();
     }
-    bulk_.reset();
-    bulk_live_count_ = 0;
     size_ = 0;
 }
 
 void http_response_headers::move_from(http_response_headers&& other) noexcept {
-    bulk_ = std::move(other.bulk_);
-    bulk_live_count_ = std::exchange(other.bulk_live_count_, std::size_t{0});
     known_header_bits_ = std::exchange(other.known_header_bits_, 0U);
     if (known_header_bits_ != 0) {
         known_header_indexes_ = other.known_header_indexes_;
@@ -285,7 +297,6 @@ void http_response_headers::move_from(http_response_headers&& other) noexcept {
         other.size_ = 0;
         return;
     }
-
     std::copy_n(other.inline_.begin(), other.size_, inline_.begin());
     size_ = other.size_;
     other.size_ = 0;
@@ -320,29 +331,39 @@ http_response_header http_response_headers::make_uninitialized_header(std::strin
 
 std::optional<http_response_header> http_response_headers::make_static_header(std::string_view name, std::string_view value, std::uint32_t known_bit) noexcept {
     if (known_bit == 0) {
-        return detail::builtin_static_custom_response_header(name, value);
-    }
-    auto header_value = detail::builtin_static_response_header(known_bit, value);
-    if (!header_value || header_value->name() != name) {
+        for (const auto& entry : detail::builtin_custom_headers) {
+            if (entry.name() == name && entry.value() == value) {
+                return entry;
+            }
+        }
         return std::nullopt;
     }
-    return header_value;
+    if (known_bit == detail::response_header_content_type) {
+        if (name != "Content-Type") {
+            return std::nullopt;
+        }
+        for (const auto& entry : detail::content_type_headers) {
+            if (entry.value() == value) {
+                return entry;
+            }
+        }
+        return std::nullopt;
+    }
+    for (const auto& entry : detail::builtin_known_headers) {
+        if (entry.known_bit_ == known_bit && entry.name() == name && entry.value() == value) {
+            return entry;
+        }
+    }
+    return std::nullopt;
 }
 
 void http_response_headers::release_header(http_response_header& header_value) noexcept {
     const char* const bytes = std::exchange(header_value.bytes_, nullptr);
     const bool owned = std::exchange(header_value.owned_, false);
-    const bool block_owned = std::exchange(header_value.block_owned_, false);
     header_value.name_size_ = 0;
     header_value.value_size_ = 0;
     header_value.known_bit_ = 0;
     header_value.append_ = false;
-    if (block_owned) {
-        if (bulk_live_count_ != 0 && --bulk_live_count_ == 0) {
-            bulk_.reset();
-        }
-        return;
-    }
     if (owned && bytes != nullptr) {
         const std::unique_ptr<const char[]> retired(bytes);
     }
@@ -357,8 +378,7 @@ void http_response_headers::truncate(iterator new_end) noexcept {
 }
 
 http_response_header& http_response_headers::append_header(http_response_header header_value) {
-    // Keep freshly allocated text owned until its descriptor is published.
-    std::unique_ptr<const char[]> pending(header_value.owned_ && !header_value.block_owned_ ? header_value.bytes_ : nullptr);
+    std::unique_ptr<const char[]> pending(header_value.owned_ ? header_value.bytes_ : nullptr);
     reserve(size() + 1);
     auto& appended = append_prepared_header(header_value);
     (void)pending.release();
@@ -368,15 +388,13 @@ http_response_header& http_response_headers::append_header(http_response_header 
 http_response_header& http_response_headers::assign_uninitialized_value(http_response_header& header_value, std::string_view name, std::size_t value_size, std::uint32_t known_bit) {
     const auto stored_size = static_cast<std::size_t>(header_value.name_size_) + header_value.value_size_;
     if (header_value.owned_ && header_value.bytes_ != nullptr && name.size() <= stored_size && value_size == stored_size - name.size() && !detail::response_header_storage_overlaps(header_value, name)) {
-        auto* const bytes_value = const_cast<char*>(header_value.bytes_);
-        std::memcpy(bytes_value, name.data(), name.size());
+        std::memcpy(const_cast<char*>(header_value.bytes_), name.data(), name.size());
         header_value.name_size_ = static_cast<std::uint32_t>(name.size());
         header_value.value_size_ = static_cast<std::uint32_t>(value_size);
         header_value.known_bit_ = known_bit;
         header_value.append_ = false;
         return header_value;
     }
-
     const auto replacement = make_uninitialized_header(name, value_size, known_bit);
     release_header(header_value);
     header_value = replacement;
@@ -409,18 +427,17 @@ inline constexpr std::size_t allow_header_method_slots = static_cast<std::size_t
     std::size_t size = 0;
     std::size_t count = 0;
     const auto add_method = [&](std::size_t token_size) {
-        const auto separator_size = count == 0 ? std::size_t{0} : std::size_t{2};
-        detail::validate_response_header_storage_size(std::string_view("Allow").size() + size, separator_size);
-        size += separator_size;
+        const auto sep = count == 0 ? std::size_t{0} : std::size_t{2};
+        detail::validate_response_header_storage_size(std::string_view("Allow").size() + size, sep);
+        size += sep;
         detail::validate_response_header_storage_size(std::string_view("Allow").size() + size, token_size);
         size += token_size;
         ++count;
     };
     for (std::size_t i = 0; i < allow_header_method_slots; ++i) {
-        if ((method_mask & (1U << i)) == 0) {
-            continue;
+        if ((method_mask & (1U << i)) != 0) {
+            add_method(known_http_method_token(static_cast<http_known_method>(i)).size());
         }
-        add_method(known_http_method_token(static_cast<http_known_method>(i)).size());
     }
     for (const auto token : extension_methods) {
         add_method(token.size());
@@ -431,26 +448,34 @@ inline constexpr std::size_t allow_header_method_slots = static_cast<std::size_t
 void write_allow_header_value(http_response_header& header_value, std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
     detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
     bool first = true;
-    for (std::size_t i = 0; i < allow_header_method_slots; ++i) {
-        if ((method_mask & (1U << i)) == 0) {
-            continue;
-        }
-        if (!first) {
-            sink.append(", ");
-        }
-        first = false;
-        sink.append(known_http_method_token(static_cast<http_known_method>(i)));
-    }
-    for (const auto token : extension_methods) {
+    const auto append = [&](std::string_view token) {
         if (!first) {
             sink.append(", ");
         }
         first = false;
         sink.append(token);
+    };
+    for (std::size_t i = 0; i < allow_header_method_slots; ++i) {
+        if ((method_mask & (1U << i)) != 0) {
+            append(known_http_method_token(static_cast<http_known_method>(i)));
+        }
+    }
+    for (const auto token : extension_methods) {
+        append(token);
     }
     if (sink.position() != detail::http_response_header_access::value_end(header_value)) {
         throw std::logic_error("failed to format HTTP Allow header");
     }
+}
+
+[[nodiscard]] bool response_header_mode_appends(http_response_header_mode mode) {
+    if (mode == http_response_header_mode::replace) {
+        return false;
+    }
+    if (mode == http_response_header_mode::append) {
+        return true;
+    }
+    throw std::invalid_argument("invalid HTTP response header mode");
 }
 
 }  // namespace
@@ -466,25 +491,15 @@ void http_response_headers::allow_methods(std::uint32_t method_mask, argument_li
     if (!extension_methods.empty()) {
         if (const auto index = find_header_index("Allow", detail::response_header_allow)) {
             auto& retained = data()[*index];
-            bool borrows_allow = false;
-            const auto overlaps_retained = [&](std::string_view token) noexcept {
+            const auto borrows = std::ranges::any_of(extension_methods, [&](std::string_view token) noexcept {
                 if (!retained.append_) {
                     return detail::response_header_storage_overlaps(retained, token);
                 }
-                for (const auto& existing : *this) {
-                    if (detail::http_response_header_access::known_bit(existing) == detail::response_header_allow && detail::response_header_storage_overlaps(existing, token)) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            for (const auto token : extension_methods) {
-                if (overlaps_retained(token)) {
-                    borrows_allow = true;
-                    break;
-                }
-            }
-            if (borrows_allow) {
+                return std::ranges::any_of(*this, [token](const http_response_header& existing) noexcept {
+                    return existing.known_bit_ == detail::response_header_allow && detail::response_header_storage_overlaps(existing, token);
+                });
+            });
+            if (borrows) {
                 auto prepared = make_uninitialized_header("Allow", value_size, detail::response_header_allow);
                 try {
                     write_allow_header_value(prepared, method_mask, extension_methods);
@@ -535,13 +550,9 @@ void http_response_headers::record_known_header_index(std::uint32_t known_bit, s
         return;
     }
     known_header_bits_ |= known_bit;
-    const auto slot = detail::response_known_header_slot(known_bit);
-    if (slot >= known_header_indexes_.size()) {
-        return;
+    if (const auto slot = detail::response_known_header_slot(known_bit); slot < known_header_indexes_.size()) {
+        known_header_indexes_[slot] = index < static_cast<std::size_t>((std::numeric_limits<std::int16_t>::max)()) ? static_cast<std::int16_t>(index + 1) : std::int16_t{-1};
     }
-    // A slot holds the first occurrence's index + 1; 0 (unset) and -1 (index
-    // beyond int16) both fall back to a scan.
-    known_header_indexes_[slot] = index < static_cast<std::size_t>((std::numeric_limits<std::int16_t>::max)()) ? static_cast<std::int16_t>(index + 1) : std::int16_t{-1};
 }
 
 std::optional<std::size_t> http_response_headers::find_header_index(std::string_view key, std::uint32_t known_bit) const noexcept {
@@ -576,17 +587,542 @@ std::optional<std::string_view> http_response_headers::header(std::string_view n
 void http_response_headers::rebuild_known_header_index() noexcept {
     known_header_bits_ = 0;
     const auto* const first = data();
-    const auto* const last = first + size();
-    for (auto* cursor_value = first; cursor_value != last; ++cursor_value) {
-        const auto known_bit = detail::http_response_header_access::known_bit(*cursor_value);
-        if (known_bit != 0) {
-            record_known_header_index(known_bit, static_cast<std::size_t>(cursor_value - first));
+    for (std::size_t i = 0, count = size(); i < count; ++i) {
+        if (first[i].known_bit_ != 0) {
+            record_known_header_index(first[i].known_bit_, i);
         }
     }
 }
 
 void http_response_headers::content_type(http_content_type type) {
     publish_header(detail::static_content_type_header(type));
+}
+
+void http_response_headers::set_cookie(const set_cookie_plan& plan) {
+    const bool has_path = plan.path().starts_with('/');
+    auto* retained = find_set_cookie_header({
+        .wire_prefix_ = plan.wire_prefix(),
+        .name_ = plan.name(),
+        .path_ = has_path ? plan.path() : std::string_view{},
+        .domain_ = plan.domain(),
+        .partitioned_ = plan.partitioned_,
+    });
+    if (retained == nullptr || detail::response_header_storage_overlaps(*retained, plan.name_) || detail::response_header_storage_overlaps(*retained, plan.value_) || detail::response_header_storage_overlaps(*retained, plan.path_) || detail::response_header_storage_overlaps(*retained, plan.domain_)) {
+        auto prepared = make_uninitialized_header("Set-Cookie", plan.size(), detail::response_header_set_cookie);
+        plan.write_fields(detail::http_response_header_access::value_begin(prepared));
+        if (retained == nullptr) {
+            append_occurrence(prepared);
+            return;
+        }
+        release_header(*retained);
+        *retained = prepared;
+    } else {
+        assign_uninitialized_value(*retained, "Set-Cookie", plan.size(), detail::response_header_set_cookie);
+        plan.write_fields(detail::http_response_header_access::value_begin(*retained));
+    }
+    retained->append_ = true;
+}
+
+http_response_header* http_response_headers::find_set_cookie_header(std::string_view value) noexcept {
+    if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
+        return nullptr;
+    }
+    const auto key = set_cookie_storage_key::parse(value);
+    return key ? find_set_cookie_header(*key) : nullptr;
+}
+
+http_response_header* http_response_headers::find_set_cookie_header(const set_cookie_storage_key& key) noexcept {
+    if ((known_header_bits_ & detail::response_header_set_cookie) == 0) {
+        return nullptr;
+    }
+    const auto slot = detail::response_known_header_slot(detail::response_header_set_cookie);
+    const auto start = slot < known_header_indexes_.size() && known_header_indexes_[slot] > 0 ? static_cast<std::size_t>(known_header_indexes_[slot] - 1) : std::size_t{0};
+    for (auto* ptr = mutable_begin() + start; ptr != mutable_end(); ++ptr) {
+        if (ptr->known_bit_ == detail::response_header_set_cookie && key.matches(ptr->value())) {
+            return ptr;
+        }
+    }
+    return nullptr;
+}
+
+http_response_header& http_response_headers::replace_header(http_response_header& existing, http_response_header prepared) noexcept {
+    const bool was_appended = existing.append_;
+    release_header(existing);
+    existing = prepared;
+    return was_appended ? collapse_response_headers(existing, prepared.known_bit_) : existing;
+}
+
+void http_response_headers::publish_header(http_response_header prepared) {
+    (void)upsert_header(prepared.name(), prepared.known_bit_, [&](http_response_header* existing) -> http_response_header& {
+        if (existing != nullptr) {
+            release_header(*existing);
+            *existing = prepared;
+            return *existing;
+        }
+        return append_header(prepared);
+    });
+}
+
+void http_response_headers::write_field(std::string_view key, std::string_view value, std::uint32_t known_bit, bool append) {
+    if (append) {
+        detail::require_appendable_header(known_bit);
+        if (known_bit == detail::response_header_set_cookie) {
+            key = "Set-Cookie";
+            if (auto* retained = find_set_cookie_header(value)) {
+                assign(*retained, key, value, known_bit);
+                retained->append_ = true;
+                return;
+            }
+        }
+        append_occurrence(make_header(key, value, known_bit));
+        return;
+    }
+    (void)upsert_header(key, known_bit, [&](http_response_header* existing) -> http_response_header& {
+        if (existing != nullptr) {
+            assign(*existing, key, value, known_bit);
+            return *existing;
+        }
+        return append_header(make_header(key, value, known_bit));
+    });
+}
+
+void http_response_headers::header(std::string_view key, std::string_view value, http_response_header_mode mode) {
+    const auto& field = detail::classify_response_header(key, value);
+    detail::validate_response_header_syntax(field, key, value);
+    detail::validate_response_header_value(field.kind_, value);
+    write_field(key, value, field.response_bit_, response_header_mode_appends(mode));
+}
+
+void http_response_headers::remove_header(std::string_view key) {
+    detail::validate_response_header_storage_size(key.size(), 0);
+    if (!is_valid_http_header_name(key)) {
+        throw std::invalid_argument("invalid HTTP header name");
+    }
+    (void)remove_header_validated(key, detail::classify_http_field_name(key).response_bit_);
+}
+
+void http_response_headers::append_occurrence(http_response_header prepared) {
+    const auto first = find_header_index(prepared.name(), prepared.known_bit_);
+    const auto index = size();
+    prepared.append_ = true;
+    (void)append_header(prepared);
+    if (first) {
+        data()[*first].append_ = true;
+    } else {
+        record_known_header_index(prepared.known_bit_, index);
+    }
+}
+
+http_response_header& http_response_headers::collapse_response_headers(http_response_header& retained, std::uint32_t known_bit) noexcept {
+    const auto key = retained.name();
+    erase_headers_if(&retained + 1, [key, known_bit](const http_response_header& field) noexcept {
+        return detail::response_header_matches(field, key, known_bit);
+    });
+    return retained;
+}
+
+bool http_response_headers::remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept {
+    if (known_bit != 0) {
+        return remove_known_headers(known_bit);
+    }
+    http_response_header retired_key_header;
+    const bool removed = erase_headers_if(mutable_begin(), [&key, &retired_key_header](http_response_header& field) noexcept {
+        if (!http_ascii_equals_ignore_case(field.name(), key)) {
+            return false;
+        }
+        if (retired_key_header.bytes_ == nullptr) {
+            retired_key_header = std::exchange(field, http_response_header{});
+            key = retired_key_header.name();
+        }
+        return true;
+    });
+    if (removed) {
+        release_header(retired_key_header);
+    }
+    return removed;
+}
+
+bool http_response_headers::remove_known_headers(std::uint32_t bits) noexcept {
+    return (known_header_bits_ & bits) != 0 && erase_headers_if(mutable_begin(), [bits](const http_response_header& field) noexcept {
+        return (field.known_bit_ & bits) != 0;
+    });
+}
+
+void http_response_headers::remove_headers_if(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept {
+    erase_headers_if(mutable_begin(), [context, matches](const http_response_header& field) noexcept {
+        return matches(context, field.name());
+    });
+}
+
+http_response_headers http_response_headers::clone(std::size_t additional_headers) const {
+    const auto existing = size();
+    if (additional_headers > heap_.max_size() - existing) {
+        throw std::length_error("HTTP response header table is too large");
+    }
+    http_response_headers copy;
+    copy.reserve(existing + additional_headers);
+    for (const auto& field : *this) {
+        auto cloned = field.owned_ ? copy.make_owned_header(field.name(), field.value(), field.known_bit_) : field;
+        cloned.append_ = field.append_;
+        (void)copy.append_prepared_header(cloned);
+    }
+    copy.known_header_bits_ = known_header_bits_;
+    if (known_header_bits_ != 0) {
+        copy.known_header_indexes_ = known_header_indexes_;
+    }
+    return copy;
+}
+
+void http_response_headers::commit(http_response_headers&& staged) noexcept {
+    if (this == &staged) {
+        return;
+    }
+    std::destroy_at(this);
+    std::construct_at(this, std::move(staged));
+}
+
+struct http_response_headers::batch_builder final {
+    enum class mode : std::uint8_t { apply,
+        forward,
+        freshen };
+
+    static void commit_prepared(http_response_headers& dst, http_response_headers& prepared, std::uint32_t removed_bits = 0) {
+        std::size_t removed = 0;
+        if (removed_bits != 0) {
+            for (const auto& field : dst) {
+                if ((field.known_bit_ & removed_bits) != 0) {
+                    ++removed;
+                }
+            }
+        }
+        std::size_t additions = 0;
+        for (const auto& item : prepared) {
+            if (!dst.find_header_index(item.name(), item.known_bit_)) {
+                ++additions;
+            }
+        }
+        dst.reserve(dst.size() - removed + additions);
+        if (removed_bits != 0) {
+            (void)dst.remove_known_headers(removed_bits);
+        }
+        for (const auto& item : prepared) {
+            if (const auto index = dst.find_header_index(item.name(), item.known_bit_)) {
+                (void)dst.replace_header(dst.data()[*index], item);
+            } else {
+                const auto pos = dst.size();
+                (void)dst.append_prepared_header(item);
+                dst.record_known_header_index(item.known_bit_, pos);
+            }
+        }
+        prepared.truncate(prepared.mutable_begin());
+    }
+
+    static void set_known(http_response_headers& headers, std::span<const detail::http_response_header_batch_access::known_field> fields) {
+        if (fields.empty()) {
+            return;
+        }
+        if (fields.size() == 1) {
+            const auto& [line, bit] = fields.front();
+            detail::validate_response_header_storage_size(line.name().size(), line.value().size());
+            headers.write_field(line.name(), line.value(), bit, false);
+            return;
+        }
+        http_response_headers prepared;
+        for (const auto& field : fields) {
+            detail::validate_response_header_storage_size(field.line_.name().size(), field.line_.value().size());
+            (void)prepared.append_header(prepared.make_header(field.line_.name(), field.line_.value(), field.bit_));
+        }
+        commit_prepared(headers, prepared);
+    }
+
+    [[nodiscard]] static http_response_headers build(const http_response_headers* original, const detail::http_response_header_batch_access::field_update& update, mode batch_mode, std::size_t additional_fields = 0) {
+        const auto fields = update.fields_;
+        const auto original_size = original != nullptr ? original->size() : std::size_t{0};
+        http_response_headers incoming;
+        const auto available = incoming.heap_.max_size() - original_size;
+        if (fields.size() > available || additional_fields > available - fields.size()) {
+            throw std::length_error("HTTP response header table is too large");
+        }
+        if (fields.size() > inline_capacity) {
+            incoming.reserve(fields.size());
+        }
+        for (const auto& field : fields) {
+            const auto& classification = detail::classify_response_header(field.name(), field.value());
+            const auto bit = classification.response_bit_;
+            const auto builtin = make_static_header(field.name(), field.value(), bit);
+            if (!builtin) {
+                if (batch_mode != mode::freshen) {
+                    detail::validate_response_header_syntax(classification, field.name(), field.value());
+                }
+                detail::validate_response_header_value(classification.kind_, field.value());
+            }
+            const auto first = incoming.find_header_index(field.name(), bit);
+            if (!first) {
+                auto prepared = builtin ? *builtin : incoming.make_owned_header(field.name(), field.value(), bit);
+                const auto pos = incoming.size();
+                (void)incoming.append_header(prepared);
+                incoming.record_known_header_index(bit, pos);
+                continue;
+            }
+            detail::require_appendable_header(bit);
+            auto& retained = incoming.data()[*first];
+            const auto name = bit == detail::response_header_set_cookie ? std::string_view("Set-Cookie") : field.name();
+            auto prepared = builtin && builtin->name() == name ? *builtin : incoming.make_owned_header(name, field.value(), bit);
+            prepared.append_ = true;
+            retained.append_ = true;
+            if (bit == detail::response_header_set_cookie) {
+                if (auto* match = incoming.find_set_cookie_header(field.value())) {
+                    release_header(*match);
+                    *match = prepared;
+                    continue;
+                }
+            }
+            (void)incoming.append_header(prepared);
+        }
+
+        if (original_size == 0) {
+            if (incoming.size() > inline_capacity && additional_fields != 0) {
+                incoming.reserve(incoming.size() + additional_fields);
+            }
+            return incoming;
+        }
+
+        const auto discard_bits = batch_mode == mode::forward ? detail::response_header_content_length | detail::response_header_transfer_encoding : 0U;
+        detail::http_header_descriptor_storage<bool, 64> placed;
+        if (batch_mode != mode::freshen) {
+            placed.reserve(incoming.size());
+            for (std::size_t i = 0; i < incoming.size(); ++i) {
+                placed.append(false);
+            }
+        }
+        http_response_headers staged;
+        const auto emit = [&](http_response_header field) noexcept {
+            const auto pos = staged.size();
+            (void)staged.append_prepared_header(field);
+            staged.record_known_header_index(field.known_bit_, pos);
+        };
+        for (std::size_t i = 0; i < original_size; ++i) {
+            const auto& field = original->data()[i];
+            if ((field.known_bit_ & discard_bits) != 0 || update.discards(field.name())) {
+                continue;
+            }
+            if (const auto first = incoming.find_header_index(field.name(), field.known_bit_)) {
+                if (batch_mode != mode::freshen && !placed.mutable_view()[*first]) {
+                    staged.reserve(staged.size() + 1);
+                    auto& src = incoming.data()[*first];
+                    const auto transferred = src;
+                    src.owned_ = false;
+                    placed.mutable_view()[*first] = true;
+                    emit(transferred);
+                }
+                continue;
+            }
+            auto copy = field.owned_ ? staged.make_owned_header(field.name(), field.value(), field.known_bit_) : field;
+            copy.append_ = field.append_;
+            const auto pos = staged.size();
+            (void)staged.append_header(copy);
+            staged.record_known_header_index(copy.known_bit_, pos);
+        }
+        std::size_t trailing = 0;
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
+            if (batch_mode == mode::freshen || !placed.view()[i]) {
+                ++trailing;
+            }
+        }
+        if (const auto count = staged.size() + trailing; count > inline_capacity) {
+            staged.reserve(count + additional_fields);
+        }
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
+            if (batch_mode == mode::freshen || !placed.view()[i]) {
+                auto& src = incoming.data()[i];
+                const auto transferred = src;
+                src.owned_ = false;
+                emit(transferred);
+            }
+        }
+        return staged;
+    }
+};
+
+void http_response_headers::apply_content_encoding_headers(std::string_view content_encoding, std::optional<std::size_t> encoded_body_size) {
+    detail::validate_response_header_storage_size(std::string_view("Content-Encoding").size(), content_encoding.size());
+    content_encoding = http_trim_ows(content_encoding);
+    detail::response_field_state fields;
+    if (detail::validate_response_field(detail::http_field_kind::content_encoding, content_encoding, fields) != detail::response_field_status::ok) {
+        throw std::invalid_argument("invalid HTTP Content-Encoding header");
+    }
+    const auto current_etag = detail::http_response_header_state_access::known_header_value(*this, detail::response_header_etag);
+    const bool etag_well_formed = is_valid_http_entity_tag(current_etag);
+    auto removed_bits = detail::response_header_accept_ranges;
+    if (!encoded_body_size) {
+        removed_bits |= detail::response_header_content_length;
+    }
+    if (!etag_well_formed) {
+        removed_bits |= detail::response_header_etag;
+    }
+
+    http_response_headers prepared;
+    (void)prepared.append_prepared_header(make_header("Content-Encoding", content_encoding, detail::response_header_content_encoding));
+    if (etag_well_formed && !detail::http_is_weak_etag(current_etag)) {
+        auto weak = make_uninitialized_header("ETag", current_etag.size() + 2U, detail::response_header_etag);
+        auto* const out = detail::http_response_header_access::value_begin(weak);
+        out[0] = 'W';
+        out[1] = '/';
+        std::memcpy(out + 2, current_etag.data(), current_etag.size());
+        (void)prepared.append_prepared_header(weak);
+    }
+    if (encoded_body_size) {
+        std::array<char, max_decimal_size> digits;
+        (void)prepared.append_prepared_header(make_header("Content-Length", format_decimal(digits, *encoded_body_size), detail::response_header_content_length));
+    }
+    batch_builder::commit_prepared(*this, prepared, removed_bits);
+}
+
+void http_response_headers::transfer_from_impl(const http_response_headers& source, http_response_header_transfer mode, http_response_headers* donor) {
+    struct slot_mark final {
+        bool consumed_{false};
+        bool plural_{false};
+        bool remove_{false};
+    };
+    const auto original_size = size();
+    http_response_headers prepared;
+    detail::http_header_descriptor_storage<std::size_t, inline_capacity> target_slots;
+    detail::http_header_descriptor_storage<slot_mark> marks;
+    std::size_t removed = 0;
+    std::size_t additions = 0;
+    const auto ensure_marks = [&]() -> std::span<slot_mark> {
+        if (marks.size() == 0 && original_size != 0) {
+            marks.reserve(original_size);
+            for (std::size_t i = 0; i < original_size; ++i) {
+                marks.append({});
+            }
+        }
+        return marks.mutable_view();
+    };
+    if (mode == http_response_header_transfer::assign && (source.known_header_bits_ & detail::response_header_set_cookie) != 0 && (known_header_bits_ & detail::response_header_set_cookie) != 0) {
+        const auto m = ensure_marks();
+        for (std::size_t i = 0; i < original_size; ++i) {
+            if (data()[i].known_bit_ == detail::response_header_set_cookie && !m[i].remove_) {
+                m[i].remove_ = true;
+                ++removed;
+            }
+        }
+    }
+
+    const auto* const original = data();
+    for (std::size_t src_idx = 0; src_idx < source.size(); ++src_idx) {
+        const auto& src = source.data()[src_idx];
+        const auto bit = src.known_bit_;
+        if (mode == http_response_header_transfer::assign && bit == detail::response_header_content_type) {
+            continue;
+        }
+        std::size_t target_slot = original_size;
+        if (const auto first = find_header_index(src.name(), bit)) {
+            if (bit == detail::response_header_set_cookie) {
+                if (mode != http_response_header_transfer::assign) {
+                    if (const auto* match = find_set_cookie_header(src.value())) {
+                        target_slot = static_cast<std::size_t>(match - original);
+                    } else {
+                        ensure_marks()[*first].plural_ = true;
+                    }
+                }
+            } else if (!src.append_) {
+                if (mode == http_response_header_transfer::merge) {
+                    continue;
+                }
+                if (original[*first].append_) {
+                    const auto m = ensure_marks();
+                    for (std::size_t i = *first + 1; i < original_size; ++i) {
+                        if (!m[i].remove_ && detail::response_header_matches(original[i], src.name(), bit)) {
+                            m[i].remove_ = true;
+                            ++removed;
+                        }
+                    }
+                }
+                target_slot = *first;
+            } else {
+                const auto m = ensure_marks();
+                const auto limit = original[*first].append_ ? original_size : *first + 1;
+                bool paired = false;
+                for (std::size_t i = *first; i < limit; ++i) {
+                    if (!m[i].consumed_ && original[i].value() == src.value() && detail::response_header_matches(original[i], src.name(), bit)) {
+                        m[i].consumed_ = true;
+                        paired = true;
+                        break;
+                    }
+                }
+                if (paired) {
+                    continue;
+                }
+                m[*first].plural_ = true;
+            }
+        }
+
+        target_slots.append(target_slot);
+        http_response_header field = donor != nullptr ? std::exchange(donor->data()[src_idx], http_response_header{}) : (src.owned_ ? make_owned_header(src.name(), src.value(), bit) : src);
+        field.append_ |= bit == detail::response_header_set_cookie;
+        (void)prepared.append_header(field);
+        if (target_slot == original_size) {
+            ++additions;
+        }
+    }
+
+    if (prepared.empty() && removed == 0) {
+        return;
+    }
+    const auto kept = original_size - removed;
+    if (additions > heap_.max_size() - kept) {
+        throw std::length_error("HTTP response header table is too large");
+    }
+    reserve(kept + additions);
+
+    // Non-throwing publication.
+    const auto slots = target_slots.view();
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+        if (slots[i] < original_size) {
+            auto& current = data()[slots[i]];
+            release_header(current);
+            current = prepared.data()[i];
+        }
+    }
+    if (marks.size() != 0) {
+        const auto m = marks.view();
+        auto* const first = data();
+        erase_headers_if(first, [first, m](http_response_header& field) noexcept {
+            const auto& mark = m[static_cast<std::size_t>(&field - first)];
+            field.append_ |= mark.plural_;
+            return mark.remove_;
+        });
+    }
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+        if (slots[i] == original_size) {
+            const auto pos = size();
+            (void)append_prepared_header(prepared.data()[i]);
+            record_known_header_index(prepared.data()[i].known_bit_, pos);
+        }
+    }
+    prepared.truncate(prepared.mutable_begin());
+}
+
+void http_response_headers::transfer_from(const http_response_headers& source, http_response_header_transfer mode) {
+    switch (mode) {
+        case http_response_header_transfer::merge:
+        case http_response_header_transfer::assign:
+        case http_response_header_transfer::apply:
+            break;
+        default:
+            throw std::invalid_argument("invalid HTTP response header transfer mode");
+    }
+    if (this == &source || source.empty()) {
+        return;
+    }
+    transfer_from_impl(source, mode, nullptr);
+}
+
+bool detail::http_response_header_batch_access::field_update::discards(std::string_view name) const noexcept {
+    return std::ranges::any_of(discard_names_, [name](std::string_view discarded) noexcept {
+        return http_ascii_equals_ignore_case(name, discarded);
+    });
 }
 
 void detail::http_response_header_batch_access::set_content_type(http_response& response, http_content_type content_type) {
@@ -617,88 +1153,78 @@ void detail::http_response_header_batch_access::set_plain_text(http_response& re
     }
 }
 
-http_response_header& http_response_headers::replace_header(http_response_header& existing, http_response_header prepared) noexcept {
-    const bool was_appended = existing.append_;
-    release_header(existing);
-    existing = prepared;
-    return was_appended ? collapse_response_headers(existing, prepared.known_bit_) : existing;
+void detail::http_response_header_batch_access::set_known(http_response& response, std::span<const known_field> fields) {
+    http_response_headers::batch_builder::set_known(response.headers_, fields);
 }
 
-void http_response_headers::publish_header(http_response_header prepared) {
-    (void)upsert_header(prepared.name(), prepared.known_bit_, [&](http_response_header* existing) -> http_response_header& {
-        if (existing != nullptr) {
-            release_header(*existing);
-            *existing = prepared;
-            return *existing;
+void detail::http_response_header_batch_access::apply_owned(http_response& response, http_response_headers source) {
+    auto& headers = response.headers_;
+    if (headers.empty()) {
+        headers.commit(std::move(source));
+        return;
+    }
+    if (!source.empty()) {
+        headers.transfer_from_impl(source, http_response_header_transfer::apply, &source);
+    }
+}
+
+void detail::http_response_header_batch_access::apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields) {
+    using builder = http_response_headers::batch_builder;
+    auto& headers = response.headers_;
+    if (fields.size() == 1) {
+        headers.header(fields.front().name(), fields.front().value());
+        return;
+    }
+    auto staged = builder::build(headers.empty() ? nullptr : &headers, {fields}, builder::mode::apply, additional_fields);
+    headers.commit(std::move(staged));
+}
+
+http_response_headers detail::http_response_header_batch_access::forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields) {
+    using builder = http_response_headers::batch_builder;
+    return builder::build(&downstream, {fields}, builder::mode::forward);
+}
+
+void detail::http_response_header_batch_access::freshen(editable_http_headers target, const field_update& update) {
+    if (update.fields_.empty()) {
+        target.remove_if([&update](std::string_view name) noexcept {
+            return update.discards(name);
+        });
+        return;
+    }
+    using builder = http_response_headers::batch_builder;
+    if (auto* const block = std::get_if<http_response_headers*>(&target.target_)) {
+        auto staged = builder::build(*block, update, builder::mode::freshen);
+        (*block)->commit(std::move(staged));
+        return;
+    }
+
+    auto& stored = *std::get<std::vector<http_header>*>(target.target_);
+    std::vector<http_header> incoming;
+    incoming.reserve(update.fields_.size());
+    for (const auto& field : update.fields_) {
+        incoming.emplace_back(field.name(), field.value());
+    }
+    const auto displaced = [&](const http_header& field) noexcept {
+        const auto name = field.name();
+        return update.discards(name) || std::ranges::any_of(incoming, [name](const http_header& replacement) noexcept {
+            return http_ascii_equals_ignore_case(name, replacement.name());
+        });
+    };
+    if (incoming.size() > stored.capacity() - stored.size()) {
+        const auto keep = stored.size() - static_cast<std::size_t>(std::ranges::count_if(stored, displaced));
+        if (keep == 0) {
+            stored.swap(incoming);
+            return;
         }
-        return append_header(prepared);
-    });
-}
-
-void http_response_headers::remove_header(std::string_view key) {
-    detail::validate_response_header_storage_size(key.size(), 0);
-    if (!is_valid_http_header_name(key)) {
-        throw std::invalid_argument("invalid HTTP header name");
-    }
-    (void)remove_header_validated(key, detail::classify_http_field_name(key).response_bit_);
-}
-
-void http_response_headers::append_occurrence(http_response_header prepared) {
-    const auto first = find_header_index(prepared.name(), prepared.known_bit_);
-    const auto index = size();
-    prepared.append_ = true;
-    (void)append_header(prepared);
-    // Mark the retained line only after publication. A failed append cannot
-    // change its merge rule, and table growth cannot invalidate an index.
-    if (first) {
-        data()[*first].append_ = true;
-    } else {
-        record_known_header_index(prepared.known_bit_, index);
-    }
-}
-
-http_response_header& http_response_headers::collapse_response_headers(http_response_header& retained, std::uint32_t known_bit) noexcept {
-    const auto key = retained.name();
-    // Upsert always retains the first matching line.
-    erase_headers_if(&retained + 1, [key, known_bit](const http_response_header& header) noexcept {
-        return detail::response_header_matches(header, key, known_bit);
-    });
-    return retained;
-}
-
-bool http_response_headers::remove_header_validated(std::string_view key, std::uint32_t known_bit) noexcept {
-    if (known_bit != 0) {
-        return remove_known_headers(known_bit);
-    }
-    http_response_header retired_key_header;
-    const bool removed = erase_headers_if(mutable_begin(), [&key, &retired_key_header](http_response_header& header) noexcept {
-        if (!http_ascii_equals_ignore_case(header.name(), key)) {
-            return false;
+        if (incoming.size() > stored.max_size() - keep) {
+            throw std::length_error("HTTP header vector transaction exceeds max_size");
         }
-        if (retired_key_header.bytes_ == nullptr) {
-            // Keep the first matching name alive even if key borrowed a line
-            // that will be removed or moved during compaction.
-            retired_key_header = std::exchange(header, http_response_header{});
-            key = retired_key_header.name();
-        }
-        return true;
-    });
-    if (removed) {
-        release_header(retired_key_header);
+        stored.reserve(keep + incoming.size());
     }
-    return removed;
-}
-
-bool http_response_headers::remove_known_headers(std::uint32_t bits) noexcept {
-    return (known_header_bits_ & bits) != 0 && erase_headers_if(mutable_begin(), [bits](const http_response_header& header) noexcept {
-        return (header.known_bit_ & bits) != 0;
-    });
-}
-
-void http_response_headers::remove_headers_if(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept {
-    erase_headers_if(mutable_begin(), [context, matches](const http_response_header& header) noexcept {
-        return matches(context, header.name());
-    });
+    std::erase_if(stored, displaced);
+    for (auto& field : incoming) {
+        stored.push_back(std::move(field));
+    }
 }
 
 void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::string_view> tokens) {
@@ -712,7 +1238,6 @@ void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::st
         if (!is_valid_http_header_name(trimmed)) {
             throw std::invalid_argument("Vary token must be a valid HTTP field name");
         }
-        // A wildcard supersedes the other names, not their validation.
         if (trimmed == "*") {
             wildcard = true;
         } else if (!wildcard && std::ranges::none_of(requested.view(), [trimmed](std::string_view name) noexcept {
@@ -734,8 +1259,6 @@ void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::st
         return;
     }
 
-    // Mark matches in place so missing names keep their first spelling and
-    // order. A single unchanged line needs neither a copy nor a rewrite.
     std::size_t remaining = missing.size();
     std::optional<std::string_view> first;
     bool repeated = false;

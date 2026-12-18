@@ -45,20 +45,13 @@ class http2_engine;
 class http2_stream_state;
 }  // namespace detail
 
-// Read-only receive-side state for one stream; never exposes stream storage.
 enum class http2_stream_receive_status : std::uint8_t {
     open,
     ended,
     closed,
 };
 
-// Decoded entries of an applied non-ACK SETTINGS frame. nghttp2 coalesces
-// repeated known IDs to their last value (at first occurrence) and preserves
-// unknown IDs in wire order; if HEADER_TABLE_SIZE decreases then rises within
-// one frame, a trailing entry records the minimum (RFC 7541 §4.2). Frames
-// exceeding max_frame_entries terminate the connection with
-// GOAWAY(ENHANCE_YOUR_CALM), so entries fit in a fixed inline array without
-// borrowing feed() input; http2_event boxes this type to keep events compact.
+// Applied non-ACK SETTINGS entries (boxed in http2_event).
 class http2_received_settings final {
 public:
     static constexpr std::size_t max_frame_entries = http2_max_frame_settings_entries;
@@ -72,41 +65,33 @@ public:
     [[nodiscard]] http2_setting_entry at(std::size_t index) const;
 
 private:
+    friend class http2_connection;
     friend class detail::http2_engine;
     std::array<http2_setting_entry, max_entries> entries_{};
     std::size_t size_{0};
 };
 
-// Applied WINDOW_UPDATE frame metadata (stream 0 or an active stream).
 struct http2_received_window_update final {
     http_stream_id stream_id_{0};
     std::uint32_t increment_{0};
 };
 
-// The SETTINGS the peer sent (RFC 9113 §6.5.2) that bound what this endpoint
-// may submit: the values in force after its latest SETTINGS frame.
+// Peer SETTINGS values currently in force (RFC 9113 §6.5.2).
 struct http2_peer_settings final {
-    // SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
     bool enable_connect_protocol_{false};
-    // SETTINGS_ENABLE_PUSH; only a client's value binds a server.
     bool enable_push_{true};
-    // SETTINGS_NO_RFC7540_PRIORITIES (RFC 9218 §2.1).
     bool no_rfc7540_priorities_{false};
     std::uint32_t max_concurrent_streams_{0xffffffffU};
     std::uint32_t max_frame_size_{16384};
 };
 
-// Read-only send-flow-control observation for a live stream. The available
-// amount is the minimum of the connection and stream windows, clamped at zero.
 struct http2_send_window_state final {
     std::int32_t connection_window_{0};
     std::int32_t stream_window_{0};
     std::uint32_t available_{0};
 };
 
-// feed() has all-or-nothing ownership for each supplied span: events_pending
-// consumes nothing, every other result consumed the whole span. nghttp2 buffers
-// an incomplete trailing frame itself, so accepted also covers partial input.
+// All-or-nothing span consumption: events_pending consumes nothing; others consume all.
 enum class http2_feed_status : std::uint8_t {
     events_pending,
     accepted,
@@ -122,9 +107,6 @@ struct http2_output_batch_result final {
 };
 using http2_data_output_observer = void (*)(void*, http_stream_id, std::size_t) noexcept;
 
-// The peer's GOAWAY (RFC 9113 §6.8): the last stream identifier it processed
-// or may still process, and its error code. Request streams above it are
-// reported as request-unprocessed after this event.
 class http2_goaway_event final {
 public:
     [[nodiscard]] http_stream_id last_stream_id() const noexcept {
@@ -135,6 +117,7 @@ public:
     }
 
 private:
+    friend class http2_connection;
     friend class detail::http2_engine;
     constexpr http2_goaway_event(http_stream_id last_stream_id, http2_error_code error) noexcept :
         last_stream_id_(last_stream_id),
@@ -143,71 +126,18 @@ private:
     http2_error_code error_;
 };
 
-class http2_event final {
+class http2_event final : public detail::http_stream_event_accessors<http2_event> {
 public:
     http2_event(const http2_event&) = delete;
     http2_event& operator=(const http2_event&) = delete;
     http2_event(http2_event&&) noexcept = default;
     http2_event& operator=(http2_event&&) = delete;
-    [[nodiscard]] http_stream_informational_head_event* informational_head() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_informational_head_event>(&value_);
-    }
-    [[nodiscard]] const http_stream_informational_head_event* informational_head() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_informational_head_event>(&value_);
-    }
-    const http_stream_informational_head_event* informational_head() const&& = delete;
-    [[nodiscard]] http_stream_request_head_event* request_head() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_request_head_event>(&value_);
-    }
-    [[nodiscard]] const http_stream_request_head_event* request_head() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_request_head_event>(&value_);
-    }
-    const http_stream_request_head_event* request_head() const&& = delete;
-    [[nodiscard]] const http_stream_response_head_event* response_head() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_response_head_event>(&value_);
-    }
-    [[nodiscard]] http_stream_response_head_event* response_head() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_response_head_event>(&value_);
-    }
-    const http_stream_response_head_event* response_head() const&& = delete;
-    [[nodiscard]] http_stream_data_event* data() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_data_event>(&value_);
-    }
-    [[nodiscard]] const http_stream_data_event* data() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_data_event>(&value_);
-    }
-    const http_stream_data_event* data() const&& = delete;
-    [[nodiscard]] const http_stream_message_end_event* message_end() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_message_end_event>(&value_);
-    }
-    [[nodiscard]] http_stream_message_end_event* message_end() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_message_end_event>(&value_);
-    }
-    const http_stream_message_end_event* message_end() const&& = delete;
-    [[nodiscard]] const http_stream_tunnel_end_event* tunnel_end() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_tunnel_end_event>(&value_);
-    }
-    const http_stream_tunnel_end_event* tunnel_end() const&& = delete;
-    [[nodiscard]] const http_stream_closed_event* stream_closed() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_closed_event>(&value_);
-    }
-    const http_stream_closed_event* stream_closed() const&& = delete;
-    [[nodiscard]] const http_stream_request_unprocessed_event* request_unprocessed() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_stream_request_unprocessed_event>(&value_);
-    }
-    const http_stream_request_unprocessed_event* request_unprocessed() const&& = delete;
+
     [[nodiscard]] const http2_goaway_event* goaway() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http2_goaway_event>(&value_);
     }
     const http2_goaway_event* goaway() const&& = delete;
 
-    [[nodiscard]] http_origin_advertisement* origin_advertisement() & noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_origin_advertisement>(&value_);
-    }
-    [[nodiscard]] const http_origin_advertisement* origin_advertisement() const& noexcept RUVIA_LIFETIMEBOUND {
-        return std::get_if<http_origin_advertisement>(&value_);
-    }
-    const http_origin_advertisement* origin_advertisement() const&& = delete;
     [[nodiscard]] http_alternative_service_advertisement* alternative_service_advertisement() & noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_alternative_service_advertisement>(&value_);
     }
@@ -215,22 +145,13 @@ public:
         return std::get_if<http_alternative_service_advertisement>(&value_);
     }
     const http_alternative_service_advertisement* alternative_service_advertisement() const&& = delete;
+
     [[nodiscard]] const http_priority_update* priority_update() const& noexcept RUVIA_LIFETIMEBOUND {
         return std::get_if<http_priority_update>(&value_);
     }
     const http_priority_update* priority_update() const&& = delete;
 
-    // Peer frame metadata, produced only with
-    // receive_frame_metadata_. Each committed frame
-    // yields at most one such event, queued in wire order with the others; a
-    // frame rejected with a connection error yields none.
-    // - received_settings: each applied non-ACK SETTINGS (an ACK yields none).
-    // - received_window_update: each applied WINDOW_UPDATE; an overflowing
-    //   increment, or one on a closed or unknown stream, yields none. A zero
-    //   increment, on any stream, is a PROTOCOL_ERROR connection error.
-    // - received_priority: the priority fields of an accepted HEADERS frame,
-    //   ahead of every event that frame produces (such as its request head).
-    //   A PRIORITY frame yields none.
+    // Peer frame metadata (produced only when receive_frame_metadata_ is enabled).
     [[nodiscard]] const http2_received_settings* received_settings() const& noexcept RUVIA_LIFETIMEBOUND {
         const auto* boxed = std::get_if<std::unique_ptr<http2_received_settings>>(&value_);
         return boxed != nullptr ? boxed->get() : nullptr;
@@ -256,6 +177,8 @@ public:
     const http2_push_promise_event* push_promise() const&& = delete;
 
 private:
+    friend class detail::http_stream_event_accessors<http2_event>;
+    friend class http2_connection;
     friend class detail::http2_engine;
     using value_type = std::variant<http_stream_informational_head_event, http_stream_request_head_event, http_stream_response_head_event, http_stream_data_event, http_stream_message_end_event, http_stream_tunnel_end_event, http_stream_closed_event, http_stream_request_unprocessed_event, http2_goaway_event, std::unique_ptr<http2_push_promise_event>, http_priority_update, http_origin_advertisement, http_alternative_service_advertisement, std::unique_ptr<http2_received_settings>, http2_received_window_update, http2_received_priority>;
     template <typename event_type>
@@ -266,29 +189,12 @@ private:
 };
 
 struct http2_server_options final {
-    // Deliver the peer's frame metadata as received_settings,
-    // received_window_update and received_priority (HEADERS priority fields
-    // only) events, interleaved with the other events in wire order (see
-    // http2_event). Off, none is produced and no metadata work is done.
-    // Request pseudo-header order is always in the request-head event's
-    // request_view().
     bool receive_frame_metadata_{false};
-    // Independent synchronous, allocation-free wire/HPACK observations. These
-    // include raw facts the normalized received_* events intentionally omit.
     http2_frame_observer frame_observer_{nullptr};
     http2_header_observer header_observer_{nullptr};
     void* observer_context_{nullptr};
-    // Received frames that cannot advance a stream each cost one unit: PING and
-    // SETTINGS (non-ACK), a PING ACK answering nothing this endpoint sent,
-    // WINDOW_UPDATE, PRIORITY, PRIORITY_UPDATE, GOAWAY, empty DATA without
-    // END_STREAM, and every extension frame. Each completed received header
-    // block, received DATA carrying content or END_STREAM, and sent HEADERS or
-    // DATA frame refunds 16 units plus one per KiB of DATA payload, never below
-    // zero. A frame past this many outstanding units fails the connection with
-    // GOAWAY(ENHANCE_YOUR_CALM). Count-based like nghttp2's glitch burst, as the
-    // core has no clock. Zero throws std::invalid_argument from server().
+    // Deterministic abuse budget for non-progress frames; 0 throws std::invalid_argument.
     std::uint32_t max_non_progress_frames_{1000};
-    // Local HTTP/2 SETTINGS advertised in the connection preface (RFC 9113 §6.5.2).
     std::uint32_t header_table_size_{4096};
     std::uint32_t max_concurrent_streams_{128};
     std::uint32_t initial_window_size_{1024 * 1024};
@@ -302,16 +208,13 @@ struct http2_server_options final {
 
 struct http2_client_options final {
     bool enable_push_{false};
-    // Enable only for an authenticated h2 connection to an origin server.
-    // RFC 8336 forbids using ORIGIN over h2c or through an explicit proxy.
+    // Enable only on authenticated h2 origin connections (RFC 8336).
     bool receive_origin_advertisements_{false};
     bool receive_frame_metadata_{false};
     http2_frame_observer frame_observer_{nullptr};
     http2_header_observer header_observer_{nullptr};
     void* observer_context_{nullptr};
     std::uint32_t max_non_progress_frames_{1000};
-    // Local HTTP/2 SETTINGS advertised in the connection preface (RFC 9113 §6.5.2).
-    // Clients do not send SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
     std::uint32_t header_table_size_{4096};
     std::uint32_t max_concurrent_streams_{128};
     std::uint32_t initial_window_size_{1024 * 1024};
@@ -322,66 +225,10 @@ struct http2_client_options final {
     std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
 };
 
-// Stable HTTP/2 sans-I/O driver backed by one nghttp2 session per connection.
-// Feed transport bytes, drain typed events, and write out drain_output_batch().
-// nghttp2 owns framing, HPACK, stream states, flow control and SETTINGS/PING/
-// GOAWAY handling; this class owns HTTP message semantics, receive credits and
-// the abuse budgets. nghttp2 buffers an incomplete trailing frame itself.
-// The storage behind an accepted feed() input must remain alive and unchanged
-// until every event produced by that call has been taken and every byte view
-// borrowing the input has expired. Calling feed() again may invalidate those
-// views; owning string temporaries are rejected at compile time.
-// The event queue capacity grows geometrically and is retained for reuse.
-// Receive-field text growth reserves the whole name/value pair before copying.
-// Request field capacity includes synthesized Host and coalesced Cookie. A head
-// that cannot fit the public request view resets its stream before publication.
-// Outbound HPACK never uses the dynamic table; credentials (authorization,
-// proxy-authorization, cookie, set-cookie) are sent never-indexed.
-// An allocation failure inside nghttp2 or while buffering its output, and an
-// exception thrown while nghttp2 runs a callback, fail the connection (with
-// GOAWAY(INTERNAL_ERROR) when it can still be queued) and propagate; nothing
-// is rolled back for a retry.
-// A fatal connection error rejects new stream output. Outstanding DATA credits
-// remain safely destructible without generating more frames. Graceful local or
-// peer GOAWAY still permits output on established streams that remain open.
-// Streams retire automatically once both halves close (or the stream aborts)
-// and every delivered DATA credit has been returned; const queries never mutate.
-// For a streaming client request, response END_STREAM closes only the receive
-// half. Finish or explicitly reset the request send half even after message_end.
-// Informational heads do not end the receive half and have no fixed count limit;
-// each header section remains subject to the configured decoding limits.
-// Received 1xx fields remain ordered metadata; Content-Length and Trailer do
-// not frame the interim or final response. END_STREAM on a 1xx remains malformed.
-// Received Trailer declarations remain opaque metadata in requests and responses;
-// they never authorize forbidden actual trailer fields or select message framing.
-// Generic-byte-valid Expect members are classified for the owner's existing
-// 417/ignore policy, not rejected as malformed merely for member syntax.
-// Received request TE permits empty lists and ignores empty members; every
-// nonempty member must be "trailers" (case-insensitive).
-// Response TE remains malformed even when empty.
-// An incoming OPTIONS body does not require Content-Type at admission; RFC 9110
-// section 9.3.7 places that media-description requirement on senders.
-// TRACE accepts zero Content-Length and empty DATA endings but rejects content.
-// nghttp2 enforces the wire rules, so these error classes are its own:
-// - A zero WINDOW_UPDATE increment on any stream, a HEADERS frame too short for
-//   its padding or priority fields, a self-dependent HEADERS priority, a
-//   SETTINGS_ENABLE_CONNECT_PROTOCOL value other than 0 or 1 (either role), and
-//   a peer stream beyond our acknowledged SETTINGS_MAX_CONCURRENT_STREAMS are
-//   PROTOCOL_ERROR connection errors. Before the peer acknowledges our
-//   SETTINGS, a stream beyond the advertised limit is refused with
-//   RST_STREAM(REFUSED_STREAM), and the peer may only use the RFC default
-//   65535-byte stream window (RFC 9113 section 6.9.2).
-// - A bad client preface is a PROTOCOL_ERROR; a SETTINGS frame with more than
-//   32 entries or a header block with more than 1024 CONTINUATION frames ends
-//   in GOAWAY(ENHANCE_YOUR_CALM).
-// - Closed streams are not remembered: frames for a stream nghttp2 already
-//   retired, like a PRIORITY_UPDATE too long for nghttp2 to parse, are ignored
-//   before any callback, so they neither count toward
-//   max_non_progress_frames_ nor advance received_stream_progress(); the
-//   owner's inactivity clock bounds a flood of them. A PUSH_PROMISE whose
-//   associated stream is gone has its promised stream reset with CANCEL, and
-//   one arriving after our GOAWAY is discarded. PRIORITY frames are read and
-//   dropped (RFC 9113 section 5.3.2 deprecates them).
+// Sans-I/O HTTP/2 connection backed by nghttp2.
+// Accepted feed() storage must stay alive until all its events and borrowed DATA
+// views expire; a subsequent feed() may invalidate them. Allocation/callback
+// failures poison the connection and rethrow without rollback.
 class http2_connection final {
 public:
     [[nodiscard]] static http2_connection server(http2_server_options options = {});
@@ -393,19 +240,11 @@ public:
     http2_connection& operator=(http2_connection&&) noexcept;
 
     [[nodiscard]] http_connection_role role() const noexcept;
-    // nullopt until the peer's first SETTINGS frame arrived; afterwards the
-    // values in force, refreshed by every later SETTINGS frame. A server
-    // ignores a received SETTINGS_ENABLE_CONNECT_PROTOCOL of 0 or 1 (RFC 8441
-    // section 3: receipt by a server "does not have any impact").
+    // nullopt until the peer's first SETTINGS frame arrives.
     [[nodiscard]] const std::optional<http2_peer_settings>& peer_settings() const& noexcept RUVIA_LIFETIMEBOUND;
     const std::optional<http2_peer_settings>& peer_settings() const&& = delete;
-    // Read-only observation for transport timeouts while a wire header block
-    // is incomplete, even if its decoded fields are being discarded.
     [[nodiscard]] bool header_block_in_progress() const noexcept;
-    // Monotonic count of receive steps that advanced a stream: a completed
-    // header block, a DATA content chunk, or END_STREAM. Owners renew their
-    // inactivity clocks only when it changes, so frames the non-progress budget
-    // counts cannot keep an otherwise idle connection open.
+    // Monotonic count of receive steps that advanced a stream.
     [[nodiscard]] std::uint64_t received_stream_progress() const noexcept;
     [[nodiscard]] http2_feed_status feed(borrowed_text input) &;
     http2_feed_status feed(borrowed_text) && = delete;
@@ -417,203 +256,54 @@ public:
     template <typename bytes_type>
         requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
     http2_feed_status feed(bytes_type&&) && = delete;
-    // Transfers the event and any DATA credit; DATA views still borrow feed() input.
+    // Transfers the next event and any DATA credit; DATA views borrow feed() input.
     [[nodiscard]] std::optional<http2_event> next_event() &;
     std::optional<http2_event> next_event() && = delete;
     // Appends whole frame boundaries (the first frame may exceed max_bytes).
-    // On copy failure the output cursor and observer are untouched. The cursor
-    // always rests on a frame boundary; an unbounded max_bytes drains every pending frame.
-    // The cursor is committed before DATA observations. An observer may
-    // submit or drain more output; those frames remain independent of this batch.
-    // A client preface is treated as one indivisible segment.
     [[nodiscard]] http2_output_batch_result drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer = nullptr, void* observer_context = nullptr);
     [[nodiscard]] bool wants_write() const noexcept;
 
-    // Point-in-time client request-stream capacity. This does not reserve a
-    // stream; it clamps local_limit to the protocol core and peer SETTINGS
-    // limits, and returns zero for a server or unavailable client connection.
     [[nodiscard]] std::size_t available_request_streams(std::size_t local_limit) const noexcept;
-
-    // Opens a request stream: HTTP/2 allocates the stream identifier and
-    // returns it. The head's kind() selects the request (RFC 9113 §8.3, §8.5,
-    // RFC 8441): a regular request needs scheme_ and target_ (authority_ may
-    // be absent), CONNECT only authority_, Extended CONNECT protocol_,
-    // scheme_, authority_ and target_; content_ and expectation_ belong to a
-    // regular request. Submitted fields are encoded/owned before returning; the
-    // stream stays tracked until both halves close (or submit_reset()) and any
-    // delivered DATA credits return. The failure alternative is never accepted:
-    // invalid_state for a server, closed when the connection admits no further
-    // request, peer_stream_limit_reached / local_stream_capacity_reached when
-    // no stream slot is free, peer_capability_unavailable for an Extended
-    // CONNECT the peer's SETTINGS do not enable, invalid_message for a head
-    // HTTP/2 cannot carry.
     [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_request_head(const http_request_head_view& request);
-    // RFC 8441 Extended CONNECT with :protocol websocket: submit_request_head()
-    // for the negotiation's Sec-WebSocket-* request fields followed by the
-    // application headers. Validate the final head with
-    // validate_extended_connect_websocket_client_response().
     [[nodiscard]] tl::expected<http_stream_id, http_submit_status> submit_websocket_request_head(const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
-    // Serializes at most min(bytes.size(), max_payload_bytes, available send window).
-    // Only the returned consumed_bytes_ advance Content-Length; no input view or
-    // unconsumed suffix is retained. Retry the suffix after obtaining output credit
-    // and/or a WINDOW_UPDATE/SETTINGS change. complete means this input was consumed,
-    // not that its frames reached the socket. Frame headers are additional overhead.
-    // Validate the complete input's length/terminal intent before consuming
-    // anything: input beyond the declared Content-Length, or a terminal input
-    // short of it, returns {0, invalid_message}. A missing or reset stream, or
-    // an upload abandoned by a final response before 100 (Continue), returns
-    // {0, closed}. Other attempts without open content throw std::logic_error.
-    // END_STREAM is emitted only after consuming this entire input. An empty
-    // terminal input is still a DATA frame. The nghttp2 backend defers it until
-    // both connection and stream send windows are positive; otherwise
-    // it returns {0, backpressured} without changing anything, and the caller
-    // retries once send_window_state() reports available window.
+    // Serializes up to min(bytes.size(), max_payload_bytes, available window).
+    // Throws std::logic_error if the stream is not open for content.
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream = http_stream_end::keep_open, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)());
     template <typename bytes_type>
         requires(!std::convertible_to<bytes_type&&, std::string_view> && std::convertible_to<bytes_type&&, byte_view>)
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open, std::size_t max_payload_bytes = (std::numeric_limits<std::size_t>::max)()) {
         return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream, max_payload_bytes);
     }
-    // Finish only after all source bytes were consumed. Trailer fields are encoded
-    // before returning. Without trailers the END_STREAM rides an empty DATA frame
-    // and returns backpressured, changing nothing, under the same window rule as
-    // submit_data(). Content short of the declared Content-Length, or a trailer
-    // field that is invalid, not permitted in request trailers (RFC 9110
-    // section 6.5.1) or over the header list limit, returns invalid_message and
-    // changes nothing. An upload abandoned by a final response before 100
-    // (Continue) returns closed, as does a missing or reset stream. Other
-    // attempts without open request content throw std::logic_error.
     [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
-    // Server push (RFC 9113 section 8.4): `request` is a regular GET or HEAD
-    // head with an authority and no content.
-    // stream_limit means the local promise capacity is exhausted. A reserved
-    // stream does not consume the peer's SETTINGS_MAX_CONCURRENT_STREAMS
-    // quota (section 5.1.2); the first response HEADERS, including interim,
-    // needs a slot under that quota.
-    // Commits a promise and returns the standalone server request head used to
-    // produce its response. Cancel an unanswered promise with submit_reset().
     [[nodiscard]] tl::expected<http_stream_request_head_event, http2_push_submit_error> submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request);
 
     [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
-    // Server CONNECT: DATA received before the accept/reject decision (RFC 9113
-    // section 8.5; optimistic per RFC 9298 section 5 as updated by RFC 9931) is
-    // published as http_stream_data_event with kind() == tunnel whose credit the
-    // owner holds until it consumes the bytes after accepting; a 2xx accept (via
-    // submit_connect_response_head or submit_websocket_handshake) publishes
-    // tunnel_end only after them.
-    // After a non-2xx response, further DATA is discarded and its credit returned.
-    // RFC 8441 :protocol websocket is handled the same way (RFC 6455 section 4.1
-    // binds only the client). Unknown extension frame types on an established tunnel
-    // are discarded (RFC 9113 section 5.5); ALTSVC and ORIGIN are ignored there too
-    // (RFC 7838 section 4, RFC 8336 section 2.1).
     [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
-    // Validates an RFC 8441 Extended CONNECT WebSocket bootstrap against the
-    // decoded stream state and its semantic request, which must remain alive
-    // for the duration of the call.
     [[nodiscard]] websocket_handshake_validation_result validate_websocket_handshake(http_stream_id stream_id, const http_request& request, websocket_handshake_validation_options options = {}) const noexcept;
     [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
-    // Submit only the final buffered-response head. The committed plan tells the
-    // caller whether/how much representation remains for DATA or file output.
-    // Both final-head submissions reject connection-specific fields as
-    // invalid_message (RFC 9113 section 8.2.2) except a Transfer-Encoding of
-    // exactly `chunked` (OWS and ASCII case aside): that is the framing hint
-    // HTTP/1 also replaces, and the HTTP/2 writer omits it.
-    // Repeated Priority fields form one Structured Field dictionary. Valid
-    // response parameters override the corresponding request scheduling values.
     [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
-    // Submit a final generic response head and leave an eligible response body
-    // open for subsequent submit_data() calls. Content-Length is not generated
-    // automatically; an explicit value, when present, constrains the total
-    // submitted DATA bytes.
     [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
-    // Call after all body bytes have been consumed. Encodes trailers before returning;
-    // field storage may then be released. Incomplete Content-Length or a trailer
-    // section over the HTTP/2 header list limit returns invalid_message without
-    // ending the stream. Without trailers it returns backpressured under the same
-    // window rule as finish_request().
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
-    // Ends the open send half of either role without trailers: request
-    // content, response content or an established tunnel. Same outcomes as
-    // finish_request() without trailers, including closed for an abandoned
-    // upload. Other attempts without an open send half throw std::logic_error.
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
-    // ORIGIN and ALTSVC payloads are limited to the smaller of the peer's
-    // SETTINGS_MAX_FRAME_SIZE and 16384 bytes (nghttp2's extension frame buffer);
-    // larger ones return invalid_message.
     [[nodiscard]] http_submit_status submit_origin_advertisement(argument_list<std::string_view> origins);
     [[nodiscard]] http_submit_status submit_alternative_service_advertisement(http_stream_id stream_id, std::string_view origin, std::string_view field_value);
-    // Client only. Returns peer_capability_unavailable unless the server sent
-    // SETTINGS_NO_RFC7540_PRIORITIES=1 (RFC 9218 section 2.1).
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
 
-    // Resetting a stream does not return connection send credit or reopen other
-    // streams' send windows.
-    // Resetting an associated request cancels any PUSH_PROMISE block still in
-    // progress on it: the promised stream is reset with CANCEL and publishes no event.
-    // A stream nghttp2 no longer tracks (it keeps no closed-stream history,
-    // RFC 9113 section 5.1) returns closed. Once both END_STREAM flags closed a
-    // stream, only a PROTOCOL_ERROR reset for a malformed message is accepted;
-    // it retires the stream locally and sends no frame.
     [[nodiscard]] http_submit_status submit_reset(http_stream_id stream_id, http2_error_code error);
-    // Queues one PING (non-ACK) carrying an opaque payload distinct from the
-    // graceful-drain PING. Liveness is any received frame (the peer's ACK
-    // included); the ACK raises no event. While one is unacknowledged, further
-    // calls return accepted without queueing another frame. Returns closed after
-    // a connection error.
     [[nodiscard]] http_submit_status submit_ping();
-    // Queues SETTINGS_MAX_CONCURRENT_STREAMS through the protocol session so
-    // its acknowledgement and admission limits stay synchronized. The limit
-    // may tighten or restore the fixed local capacity (128); a larger value
-    // returns invalid_message, and a failed connection returns closed.
     [[nodiscard]] http_submit_status submit_max_concurrent_streams(std::uint32_t limit);
-    // Payload bytes in serialized DATA frames still owned by the core output buffer.
     [[nodiscard]] std::size_t pending_data_output_bytes(http_stream_id stream_id) const noexcept;
-    // Read-only state used by a response writer to decide whether a send-window
-    // wait can make progress. Missing/closed streams have no window snapshot.
     [[nodiscard]] std::optional<http2_send_window_state> send_window_state(http_stream_id stream_id) const noexcept;
-    // Missing streams are considered aborted, making the query safe during teardown.
     [[nodiscard]] bool stream_aborted(http_stream_id stream_id) const noexcept;
-    // Reports the protocol receive state without exposing internal stream storage.
     [[nodiscard]] http2_stream_receive_status stream_receive_status(http_stream_id stream_id) const noexcept;
-    // Graceful drain (RFC 9113 section 6.8). A server first sends GOAWAY(2^31-1,
-    // NO_ERROR) and a PING, and keeps admitting peer streams until the PING ACK or
-    // finish_drain(); then it sends GOAWAY(NO_ERROR) with the last peer stream id.
-    // Streams above that boundary are discarded without a reply (the peer learns of
-    // them from the GOAWAY). A peer stream that exceeds the round-trip bound (128
-    // further streams before the ACK, a product bound) gets RST_STREAM(REFUSED_STREAM)
-    // and the final GOAWAY follows at once. The ACK itself is not required: the
-    // owner bounds the wait in time with finish_drain(). A client sends its final
-    // GOAWAY immediately. Idempotent: returns accepted, or closed after a
-    // connection error (the termination already queued its GOAWAY).
     [[nodiscard]] http_submit_status begin_drain();
-    // Makes the drain final now: sends GOAWAY(NO_ERROR) with the last peer stream id
-    // and refuses later peer streams, entering the drain without the round trip when
-    // none is in progress. For a server whose round-trip wait reached the owner's
-    // time bound, or whose peer can open no further streams (its input ended). A
-    // valid peer GOAWAY does this itself: its sender opens no further streams.
-    // Accepted without effect once the drain is final; closed after a
-    // connection error.
     [[nodiscard]] http_submit_status finish_drain();
-    // Immediate shutdown (RFC 9113 section 6.8): queues GOAWAY(error) naming
-    // the last peer stream processed, discards every later inbound frame and
-    // makes connection_error() report `error`, even no_error. Streams still
-    // open get no further protocol progress; the owner closes the transport
-    // after flushing the output. Ends a graceful drain too. No-op after a
-    // connection error, whose code is kept.
     void terminate(http2_error_code error);
-    // True once this endpoint began its own drain (begin_drain() / finish_drain()).
     [[nodiscard]] bool local_draining() const noexcept;
-    // True once a valid peer GOAWAY arrived.
     [[nodiscard]] bool peer_draining() const noexcept;
-    // True from local_draining() or peer_draining() on.
     [[nodiscard]] bool draining() const noexcept;
-    // True once the final GOAWAY is queued or a valid peer GOAWAY arrived; no
-    // later peer stream will be admitted, so the owner may close after the
-    // remaining streams finish.
     [[nodiscard]] bool drain_final() const noexcept;
-    // drain_final() and the connection tracks no stream: every stream of
-    // either direction has closed and its delivered DATA credits have returned.
     [[nodiscard]] bool drained() const noexcept;
     [[nodiscard]] std::optional<http2_error_code> connection_error() const noexcept;
     [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;

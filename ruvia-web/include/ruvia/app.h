@@ -86,29 +86,20 @@ public:
     [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND;
     const ruvia::env& env() const&& = delete;
     application& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
-    application& load_dotenv(dotenv_options options = {}) && = delete;
     application& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
-    application& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) && = delete;
     // Validated as one unit; a stopped app only, like every setter below.
     application& set_workers(application_worker_config config) & RUVIA_LIFETIMEBOUND;
-    application& set_workers(application_worker_config config) && = delete;
     application& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
-    application& set_server_config(server_config config) && = delete;
     // Owns configuration without reading credential files. run() loads and
     // validates TLS credentials before starting workers; loading failure
     // propagates there. append_listener(config) appends one staged listener;
     // set_listeners() atomically replaces all staged/loaded listeners;
     // clear_listeners() clears them (cleansing secrets and closing unconsumed inherited sockets).
     application& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
-    application& append_listener(listen_config config) && = delete;
     application& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
-    application& set_listeners(argument_list<listen_config> configs) && = delete;
     application& clear_listeners() & RUVIA_LIFETIMEBOUND;
-    application& clear_listeners() && = delete;
     application& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
-    application& set_static_root(static_root_publisher_config config) && = delete;
     application& clear_static_root() & RUVIA_LIFETIMEBOUND;
-    application& clear_static_root() && = delete;
     // Configures the process-wide ordinary-thread pool every worker's event
     // loop borrows for worker_services_access::run_blocking(), file reads, large
     // buffered-response compression, static-root refreshes and the DNS
@@ -124,9 +115,7 @@ public:
     // first request; after workers stop, running callables are not awaited and
     // may finish on the pool's detached state.
     application& set_blocking_pool(blocking_pool_options config) & RUVIA_LIFETIMEBOUND;
-    application& set_blocking_pool(blocking_pool_options config) && = delete;
     application& disable_blocking_pool() & RUVIA_LIFETIMEBOUND;
-    application& disable_blocking_pool() && = delete;
     // Peers whose forwarding headers name the real client. Accepts addresses
     // and CIDR blocks ("10.0.0.0/8", "2001:db8::/32", "127.0.0.1"); a malformed
     // entry throws std::invalid_argument at configuration time rather than
@@ -141,9 +130,7 @@ public:
     // `unknown`, an obfuscated name) ends the walk without naming a client:
     // client() is then the nearest trusted address after it, or remote().
     application& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    application& set_trusted_proxies(trusted_proxy_config config) && = delete;
     application& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    application& clear_trusted_proxies() && = delete;
     // Replaces the whole host callback set (see http_server_callbacks); empty
     // members clear. Stopped app only (std::logic_error while running). The
     // previous set is destroyed after releasing the application configuration
@@ -151,29 +138,22 @@ public:
     // listener whose dispatch_ needs an absent request_stream_ or connection_
     // fails run() with std::invalid_argument.
     application& set_callbacks(http_server_callbacks callbacks) & RUVIA_LIFETIMEBOUND;
-    application& set_callbacks(http_server_callbacks callbacks) && = delete;
     // Runs on the run() caller after worker capabilities are ready, before
     // TCP admission. All hooks must succeed before serving; failure or a
     // stop request rolls back startup. Ready workers can execute posted jobs.
     application& add_start_hook(app_hook hook) & RUVIA_LIFETIMEBOUND;
-    application& add_start_hook(app_hook hook) && = delete;
     // Runs on the run() caller once every worker was told to stop -- admission
     // closed and its connections closing, with handlers possibly still
     // unwinding -- before runtime join. Also runs when published startup is
     // cancelled or a start hook fails. A hook must not throw: a failure is
     // reported, not rethrown.
     application& add_stop_hook(app_hook hook) & RUVIA_LIFETIMEBOUND;
-    application& add_stop_hook(app_hook hook) && = delete;
     // Clearing retires the old hooks after releasing the application
     // configuration lock, as set_callbacks() does.
     application& clear_start_hooks() & RUVIA_LIFETIMEBOUND;
-    application& clear_start_hooks() && = delete;
     application& clear_stop_hooks() & RUVIA_LIFETIMEBOUND;
-    application& clear_stop_hooks() && = delete;
     application& register_http_client(http_client_config config) & RUVIA_LIFETIMEBOUND;
-    application& register_http_client(http_client_config config) && = delete;
     application& clear_http_clients() & RUVIA_LIFETIMEBOUND;
-    application& clear_http_clients() && = delete;
     // Throws std::logic_error with `running_message` when the application is
     // running, so capability extensions can validate and construct configuration
     // outside the application lock before committing through edit_capability_extension().
@@ -186,8 +166,6 @@ public:
         };
         return edit_capability_extensions(fn, running_message);
     }
-    template <typename edit_type>
-    application& edit_capability_extension(edit_type&&, const char* = "cannot configure capability while app is running") && = delete;
     // The app's start + wait: binds and serves until request_stop(), then returns
     // after every worker retired (a host's start() then shutdown()). May run again
     // after it returns. The first preparation, startup, or worker failure is
@@ -195,7 +173,6 @@ public:
     // not report it. Failures it supersedes are reported to stderr, with
     // equivalent worker failures collapsed into one line with their count.
     void run() &;
-    void run() && = delete;
     // Safe from any thread. A request_stop() issued while the app is not running is
     // kept for the next run(), which then returns without serving. A stop
     // during startup rolls it back at once. A serving app stops by direct
@@ -207,7 +184,6 @@ public:
     // (context::stop_token()); then worker I/O stops before background
     // operations are joined.
     void request_stop() & noexcept;
-    void request_stop() && = delete;
     // The blocking pool's counters, or all zero when no pool is configured or
     // the app is not running. Queue depth and the rejected count are what a
     // deployment sizes thread_count/queue_capacity from. Safe from any thread.

@@ -117,9 +117,7 @@ public:
     }
     const std::vector<validation_issue>& issues() const&& = delete;
     [[nodiscard]] std::string take_message() && noexcept;
-    std::string take_message() & = delete;
     [[nodiscard]] std::vector<validation_issue> take_issues() && noexcept;
-    std::vector<validation_issue> take_issues() & = delete;
 
 private:
     code_type code_;

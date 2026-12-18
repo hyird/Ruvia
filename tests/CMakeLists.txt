@@ -175,7 +175,6 @@ if(RUVIA_BUILD_CORE)
 
     set(_ruvia_core_unit_sources
         core/blocking_pool.cpp
-        core/channel.cpp
         core/runtime_worker.cpp
         core/runtime_worker_lifecycle.cpp
         core/scoped_operation.cpp

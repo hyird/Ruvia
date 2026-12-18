@@ -480,25 +480,21 @@ public:
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
     [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &;
-    task<prepared_listener> prepare_listeners(worker_ref, argument_list<listen_config>) && = delete;
     // prepare_listeners() of one configuration, then activate(). The host
     // keeps the listener for later runs.
     [[nodiscard]] task<void> add_listener(worker_ref caller, listen_config config) &;
-    task<void> add_listener(worker_ref, listen_config) && = delete;
     // Completes once every worker stopped admitting the TCP service
     // `endpoint` names (and its HTTP/3 service), closed its sockets and its
     // accept loop exited. Established connections are served until they end
     // or the host stops; close_connections_ closes them now, their sessions
     // retiring independently (a connection's own handler may remove it).
     [[nodiscard]] task<void> remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options = {}) &;
-    task<void> remove_listener(worker_ref, const listener_endpoint&, listener_remove_options = {}) && = delete;
     // Completes once the serving or latest removed listener `endpoint` names
     // has no live TCP/TLS or QUIC connection (at once when it has none). A
     // timeout or stop in `options`, or the host stopping, throws
     // std::system_error (timed_out or operation_canceled) and leaves the
     // connections alone.
     [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &;
-    task<void> wait_connections_closed(worker_ref, const listener_endpoint&, operation_options = {}) && = delete;
     // Replaces the identity source (tls_config::identities_) of the
     // HTTPS listener `endpoint` names, for TLS over TCP and its HTTP/3
     // service; client_certificates_ and max_outgoing_records_ must equal the
@@ -507,11 +503,9 @@ public:
     // afterwards select from the new set; established connections keep their
     // identity, and session caches and ticket keys stay.
     [[nodiscard]] task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) &;
-    task<void> replace_tls_identities(worker_ref, const listener_endpoint&, tls_config) && = delete;
     // Closes every protocol stream of the connection; false means no live
     // connection has this ID. IDs never name another connection.
     [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) &;
-    task<bool> close_connection(worker_ref, std::uint64_t) && = delete;
 #ifndef _WIN32
     // Duplicates (dup()) every worker's socket of the TCP service `endpoint`
     // names, and of its HTTP/3 service, into http_ or https_ and http3_ in
@@ -587,19 +581,14 @@ public:
     // replaces staged listeners; clear_listeners() clears staged listeners.
     // Runtime additions use add_listener().
     derived_type& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
-    derived_type& append_listener(listen_config) && = delete;
     derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
-    derived_type& set_listeners(argument_list<listen_config>) && = delete;
     derived_type& clear_listeners() & RUVIA_LIFETIMEBOUND;
-    derived_type& clear_listeners() && = delete;
 
     // Before start only. Replaces the complete trusted set atomically on every
     // worker; invalid CIDRs leave it unchanged. An empty config or
     // clear_trusted_proxies() trusts no forwarded headers.
     derived_type& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
-    derived_type& set_trusted_proxies(trusted_proxy_config) && = delete;
     derived_type& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-    derived_type& clear_trusted_proxies() && = delete;
 
     // Any thread; requests the stop of this host only, not of unrelated work
     // on the loop(s). Destruction requests the same stop. Caller loops must
@@ -607,7 +596,6 @@ public:
     // joined the stop callback. shutdown() also requests it, then waits for
     // retirement.
     void request_stop() & noexcept;
-    void request_stop() && = delete;
 
 private:
     friend derived_type;
@@ -640,14 +628,11 @@ public:
     // 整批准备并共享一次提交/回滚；所有配置均就绪后才返回。单个配置用单元素列表。
     // 地址/TLS 配置在调用时复制，继承 socket 的所有权同时转入，包括冷任务。
     [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
-    task<prepared_listener> prepare_listeners(argument_list<listen_config>) && = delete;
     [[nodiscard]] task<void> add_listener(listen_config config) &;
-    task<void> add_listener(listen_config) && = delete;
     // Stages or adds a TCP/TLS service without binding a listening socket.
     // http_/https_ identify it for adopt(); HTTP/3, inherited listeners and
     // automatic redirects require append_listener() / set_listeners() instead.
     [[nodiscard]] task<void> add_connection_service(listen_config config) &;
-    task<void> add_connection_service(listen_config) && = delete;
     // Takes ownership even on failure. The socket must be connected and not
     // associated with another Windows IOCP; it is first bound to this loop.
     // Serves any running TCP service `service` names -- a connection service
@@ -655,19 +640,16 @@ public:
     // budgets, timeouts and session drivers as a connection it accepted
     // itself. Owner loop, after start().
     void adopt(const listener_endpoint& service, native_socket socket, adopt_options options = {}) &;
-    void adopt(const listener_endpoint&, native_socket, adopt_options = {}) && = delete;
 
     // Owner loop only. Starts every staged service once; a failure closes and
     // joins all prepared resources before propagating. An empty host may start
     // and have services added later.
     [[nodiscard]] task<void> start() &;
-    task<void> start() && = delete;
     // Owner loop, while running. Completes after admission stopped, listening
     // sockets closed and the accept loop exited, as listener_controls does.
     // Existing sessions continue unless close_connections_ is set; their
     // retirement is independent, so a handler may remove its own listener.
     [[nodiscard]] task<void> remove_listener(const listener_endpoint& endpoint, listener_remove_options options = {}) &;
-    task<void> remove_listener(const listener_endpoint&, listener_remove_options = {}) && = delete;
     // Owner loop, while running. Completes once the listener `endpoint` names
     // -- serving, or the latest removed one still holding connections -- has
     // no live connection (listener_stats::active_connections_ reached zero),
@@ -678,9 +660,7 @@ public:
     // host's shutdown (operation_canceled). An unknown endpoint throws
     // std::invalid_argument.
     [[nodiscard]] task<void> wait_connections_closed(const listener_endpoint& endpoint, operation_options options = {}) &;
-    task<void> wait_connections_closed(const listener_endpoint&, operation_options = {}) && = delete;
     [[nodiscard]] task<void> replace_tls_identities(const listener_endpoint& endpoint, tls_config config) &;
-    task<void> replace_tls_identities(const listener_endpoint&, tls_config) && = delete;
 #ifndef _WIN32
     [[nodiscard]] task<listener_sockets> duplicate_listener_sockets(const listener_endpoint& endpoint) const&;
     task<listener_sockets> duplicate_listener_sockets(const listener_endpoint&) const&& = delete;
@@ -689,10 +669,8 @@ public:
     // Owner loop, while running. Requests whole-connection termination, not
     // merely a stream reset. False means no live connection has this ID.
     [[nodiscard]] task<bool> close_connection(std::uint64_t connection_id) &;
-    task<bool> close_connection(std::uint64_t) && = delete;
 
     [[nodiscard]] task<void> shutdown() &;
-    task<void> shutdown() && = delete;
     // Any thread.
     [[nodiscard]] http_server_stats stats() const;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -735,18 +713,14 @@ public:
     http_server_group& operator=(http_server_group&&) = delete;
 
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
-    task<void> add_connection_service(worker_ref, listen_config) && = delete;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without
     // cancelling unrelated caller work.
     [[nodiscard]] task<void> start(worker_ref caller) &;
-    task<void> start(worker_ref) && = delete;
     // Explicit target worker; takes socket ownership even when rejected.
     // As http_server::adopt() otherwise.
     [[nodiscard]] task<void> adopt(worker_ref caller, std::size_t worker_index, const listener_endpoint& service, native_socket socket, adopt_options options = {}) &;
-    task<void> adopt(worker_ref, std::size_t, const listener_endpoint&, native_socket, adopt_options = {}) && = delete;
     [[nodiscard]] task<void> shutdown(worker_ref caller) &;
-    task<void> shutdown(worker_ref) && = delete;
     [[nodiscard]] std::size_t worker_count() const noexcept;
     [[nodiscard]] const worker_ref& worker(std::size_t index) const& RUVIA_LIFETIMEBOUND;
     const worker_ref& worker(std::size_t) const&& = delete;

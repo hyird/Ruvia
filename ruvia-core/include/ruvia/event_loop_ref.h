@@ -3,9 +3,6 @@
 #include <chrono>
 #include <concepts>
 #include <condition_variable>
-#include <coroutine>
-#include <cstddef>
-#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -19,9 +16,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
-#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_wait.h"
 
 namespace ruvia {
 
@@ -57,8 +52,6 @@ private:
 // retired loop falls back to the unhandled-failure diagnostic.
 void report_root_task_failure(const std::weak_ptr<event_loop_state>& loop, std::exception_ptr failure) noexcept;
 
-class root_task_waiter;
-
 class root_task_completion final {
 public:
     root_task_completion(worker_ref worker_value, std::weak_ptr<event_loop_state> loop_value) noexcept;
@@ -78,63 +71,25 @@ public:
     void abandon() noexcept;
     void stage_failure(std::exception_ptr failure, bool report_failure = true) noexcept;
 
-    // Publish only after the delivery owner has destroyed all intermediate
-    // result objects and reclaimed their moved-from storage.
+    // Publish only after intermediate result objects are destroyed.
     // Returns whether the root owner was still present at publication.
     [[nodiscard]] bool publish_completion() noexcept;
 
     void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept;
     [[nodiscard]] std::exception_ptr take_failure();
-    void worker_stopping() noexcept;
 
 private:
-    friend class root_task_waiter;
-
     void require_foreign_thread() const;
     void report(std::exception_ptr failure) const noexcept;
 
-    // First member: unlinks from the caller worker's shutdown registry after
-    // every other member (including derived result storage) is gone.
-    worker_shutdown_registration caller_shutdown_registration_;
     worker_ref worker_;
     std::weak_ptr<event_loop_state> loop_;
     mutable std::mutex mutex_;
     mutable std::condition_variable completed_;
     std::exception_ptr failure_;
-    root_task_waiter* async_waiter_{nullptr};
     bool complete_{false};
     bool owner_alive_{true};
     bool report_failure_{true};
-    bool caller_stopping_{false};
-};
-
-class root_task_waiter final {
-public:
-    root_task_waiter(std::shared_ptr<root_task_completion> completion_value, worker_ref caller_value, operation_options options) noexcept;
-    ~root_task_waiter();
-
-    root_task_waiter(const root_task_waiter&) = delete;
-    root_task_waiter& operator=(const root_task_waiter&) = delete;
-    root_task_waiter(root_task_waiter&&) = delete;
-    root_task_waiter& operator=(root_task_waiter&&) = delete;
-    void operator&() const = delete;
-
-    [[nodiscard]] bool await_ready();
-    [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-    void await_resume();
-
-private:
-    friend class root_task_completion;
-
-    [[nodiscard]] bool complete_result(wait_result<void>&& result_value) noexcept;
-    void wake() noexcept;
-    void on_end(wait_status status) noexcept;
-
-    std::shared_ptr<root_task_completion> completion_;
-    worker_ref caller_;
-    // Declared last so stop callback unregistration completes before
-    // completion_, caller_, and timer teardown.
-    bounded_wait_node<wait_result<void>> wait_;
 };
 
 struct root_task_void_result final {};
@@ -339,18 +294,8 @@ public:
         return require_state().completion().wait_until(timeout.deadline_from(std::chrono::steady_clock::now()));
     }
 
-    // Consumes the result, so only an rvalue extracts it:
-    // std::move(root).take_value(). User result moves run without the state
-    // mutex and may re-enter this root_task. The object must remain alive for
-    // the entire synchronous call; replacing its owned state during a move is
-    // supported.
-    [[nodiscard]] task<t_type> await(const worker_ref& caller, operation_options options = {}) && {
-        return await_impl(std::move(*this), caller, std::move(options));
-    }
-    void await(const worker_ref&, operation_options = {}) & = delete;
-    void await(const worker_ref&, operation_options = {}) const& = delete;
-    void await(const worker_ref&, operation_options = {}) const&& = delete;
-
+    // Consumes the result via std::move(root).take_value(). Result moves run
+    // outside the state mutex and may replace this root_task's owned state.
     [[nodiscard]] t_type take_value() &&
         requires(!std::is_void_v<t_type>)
     {
@@ -368,25 +313,6 @@ public:
 private:
     explicit root_task(std::shared_ptr<detail::root_result_state<t_type>> state_value) noexcept :
         state_(std::move(state_value)) {}
-
-    [[nodiscard]] static task<t_type> await_impl(root_task owner, worker_ref caller, operation_options options) {
-        if (!caller.is_current()) {
-            throw std::logic_error("root task await must run on its caller worker");
-        }
-        if (!owner.valid()) {
-            throw std::logic_error("root task has no state");
-        }
-        if (!owner.ready()) {
-            std::shared_ptr<detail::root_task_completion> completion_owner(owner.state_, &owner.state_->completion());
-            co_await detail::root_task_waiter(std::move(completion_owner), caller, std::move(options));
-        }
-        if constexpr (std::is_void_v<t_type>) {
-            std::move(owner).take_value();
-            co_return;
-        } else {
-            co_return std::move(owner).take_value();
-        }
-    }
 
     t_type take_result() {
         if (!state_) {
@@ -547,20 +473,11 @@ public:
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
-    // Reports a terminal runtime failure without throwing on the caller's
-    // thread. Pool owners retain the first failure for join(); attachments
-    // route it to their configured failure callback or the unhandled-failure
-    // diagnostic, then retire without throwing from the host's run().
+    // Reports a terminal runtime failure without throwing on the caller thread.
     void report_failure(std::exception_ptr failure) const noexcept;
 
-    // Loop-level cold-path cleanup of an already owned resource; it belongs
-    // to no admitted operation and is not new business work. Bypasses bounded
-    // admission but takes retirement protection, so it can still return false
-    // after retirement has begun. Accepted callbacks and their owned inputs
-    // retire before the loop can release its execution context. Contrast
-    // worker_ref::defer_completion(), the completion, cancellation, and
-    // resume lane of an operation the worker already admitted.
-    // Does not move or copy fn if retirement protection cannot be acquired.
+    // Cold-path cleanup bypassing bounded admission under retirement protection;
+    // returns false once retirement begins without moving fn.
     template <typename fn_type>
         requires std::constructible_from<std::decay_t<fn_type>, fn_type&&> && move_only_function_target<void(), fn_type>
     [[nodiscard]] bool defer_cleanup(fn_type&& fn) const {
@@ -574,15 +491,9 @@ public:
         return snapshot.defer_cleanup_task(prepare);
     }
 
-    // Submits one lazy task on this loop. Accepted: the loop owns the started
-    // coroutine until completion and the result holds its structured
-    // completion owner; abandoning that root_task never destroys a suspended
-    // frame, and an abandoned failure is routed to the loop failure sink.
-    // Rejected: a full admission queue (queue_full) or a stopping or retired
-    // loop (stopping) returns the unconsumed cold task without allocating.
-    // A live scoped task requires its bound worker at submission and as
-    // the admitted destination; an affinity error throws without moving it.
-    // Allocation for an admitted task may throw.
+    // Submits one lazy task on this loop. Accepted returns a root_task owner
+    // (abandoned failures route to the loop sink); rejection (queue_full or
+    // stopping) returns the unconsumed cold task without allocating.
     template <typename t_type>
     [[nodiscard]] event_loop_submit_result<t_type> submit(task<t_type>&& task_value) const {
         using result_type = event_loop_submit_result<t_type>;

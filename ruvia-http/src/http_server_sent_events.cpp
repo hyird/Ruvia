@@ -27,9 +27,6 @@ enum class sse_field {
     data,
 };
 
-constexpr std::uint64_t above_cr = 0x0e0e0e0e0e0e0e0eULL;
-constexpr std::uint64_t high_bits = 0x8080808080808080ULL;
-
 struct sse_field_size final {
     std::size_t lines_;
     std::size_t content_bytes_;
@@ -59,16 +56,8 @@ sse_field_size validate_sse_field(std::string_view value, sse_field field) {
                 throw std::invalid_argument("SSE id must not contain a NUL character");
             }
             ++index;
-            // Skip ASCII runs above CR, not the start of every UTF-8 sequence.
-            // A borrow can only mark bytes after the first match.
-            while (value.size() - index >= sizeof(std::uint64_t)) {
-                const auto word = detail::load_http_field_value_word(value.data() + index);
-                const auto special = (word | (word - above_cr)) & high_bits;
-                if (special != 0) {
-                    index += static_cast<std::size_t>(std::countr_zero(special)) / 8;
-                    break;
-                }
-                index += sizeof(word);
+            while (index < value.size() && static_cast<unsigned char>(value[index]) > 0x0dU && static_cast<unsigned char>(value[index]) < 0x80U) {
+                ++index;
             }
         } else {
             const auto sequence = scan_utf8_sequence(value, index);
@@ -116,30 +105,16 @@ struct sse_prefix final {
 // Only CR, LF and (for id) NUL can end a run. Collect high bytes in
 // the same pass so ASCII values need no UTF-8 scan at line end or dispatch.
 [[nodiscard]] inline sse_prefix scan_sse_value(std::string_view input, char extra) noexcept {
-    std::uint64_t seen = 0;
+    unsigned char seen = 0;
     std::size_t index = 0;
-    while (index < input.size()) {
-        if (input.size() - index >= sizeof(std::uint64_t)) {
-            const auto word = detail::load_http_field_value_word(input.data() + index);
-            const auto low = (word - above_cr) & ~word & high_bits;
-            if (low == 0) {
-                seen |= word;
-                index += sizeof(word);
-                continue;
-            }
-            // A borrow may mark later bytes, never the first low byte.
-            const auto count = static_cast<std::size_t>(std::countr_zero(low)) / 8;
-            seen |= word & ((std::uint64_t{1} << (count * 8)) - 1);
-            index += count;
-        }
+    for (; index < input.size(); ++index) {
         const auto byte = input[index];
-        if (static_cast<unsigned char>(byte) <= 0x0dU && (byte == '\r' || byte == '\n' || byte == extra)) {
+        if (byte == '\r' || byte == '\n' || byte == extra) {
             break;
         }
         seen |= static_cast<unsigned char>(byte);
-        ++index;
     }
-    return {index, (seen & high_bits) != 0};
+    return {index, (seen & 0x80U) != 0};
 }
 
 // The event stream is decoded with WHATWG UTF-8 decode, which replaces each

@@ -27,12 +27,12 @@
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
+#include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
 namespace http2_connect_tests {
 struct connect_observation final {
@@ -253,10 +253,10 @@ struct frame_view final {
 
 [[nodiscard]] std::string request_block(std::string_view method, std::string_view path) {
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", method);
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", path);
+    ruvia::test::hpack_encoder::encode_header(block, ":method", method);
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", path);
     return block;
 }
 
@@ -580,7 +580,7 @@ TEST(Ruvia, http2_rejected_expectation_discards_request_content_received_during_
         // The client API generates Expect only for 100-continue, so frame the
         // request directly with DATA that keeps arriving after dispatch.
         auto block = request_block("POST", "/expect-rejected");
-        ruvia::hpack_encoder::encode_header(block, "expect", "x-unknown");
+        ruvia::test::hpack_encoder::encode_header(block, "expect", "x-unknown");
         std::string wire(ruvia::http2_client_preface);
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);

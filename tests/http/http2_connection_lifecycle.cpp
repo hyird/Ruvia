@@ -18,10 +18,10 @@
 
 #include "http2_fixture.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_codec_memory.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
+#include "support/http2_hpack_fixture.h"
 
 namespace {
 
@@ -47,11 +47,11 @@ using ruvia::test::http2::u32_bytes;
 std::string client_response_with_trailers_wire() {
     auto wire = settings_frame();
     std::string block;
-    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
-    ruvia::hpack_encoder::encode_header(block, "x-test", "owned");
+    ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+    ruvia::test::hpack_encoder::encode_header(block, "x-test", "owned");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     block.clear();
-    ruvia::hpack_encoder::encode_header(block, "x-trace", "done");
+    ruvia::test::hpack_encoder::encode_header(block, "x-trace", "done");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
     return wire;
 }
@@ -160,7 +160,7 @@ TEST(Ruvia, http2_public_peer_induced_stream_errors_end_in_enhance_your_calm) {
         auto server = started_server();
         const std::size_t admitted_resets = drain_each_round ? 1024 : 1000;
         std::string trailer;
-        ruvia::hpack_encoder::encode_header(trailer, "x-trailer", "1");
+        ruvia::test::hpack_encoder::encode_header(trailer, "x-trailer", "1");
         std::uint32_t stream_id = 1;
         for (std::size_t round = 0; round <= admitted_resets; ++round, stream_id += 2) {
             std::string wire;
@@ -397,9 +397,9 @@ TEST(Ruvia, http2_public_bounds_malformed_request_stream_resets_per_connection) 
     (void)ruvia::test::drain_output(server);
 
     std::string malformed;
-    ruvia::hpack_encoder::encode_header(malformed, ":method", "GET");
-    ruvia::hpack_encoder::encode_header(malformed, ":scheme", "https");
-    ruvia::hpack_encoder::encode_header(malformed, ":authority", "example.test");
+    ruvia::test::hpack_encoder::encode_header(malformed, ":method", "GET");
+    ruvia::test::hpack_encoder::encode_header(malformed, ":scheme", "https");
+    ruvia::test::hpack_encoder::encode_header(malformed, ":authority", "example.test");
     std::uint32_t next_stream_id = 1;
     for (std::uint32_t index = 0; index != 32; ++index) {
         std::string frame;
@@ -419,7 +419,7 @@ TEST(Ruvia, http2_public_bounds_malformed_request_stream_resets_per_connection) 
 
         if (index == 15) {
             std::string valid(malformed);
-            ruvia::hpack_encoder::encode_header(valid, ":path", "/");
+            ruvia::test::hpack_encoder::encode_header(valid, ":path", "/");
             std::string valid_frame;
             append_frame(valid_frame, ruvia::http2_frame_type::headers, 0x5, next_stream_id, valid);
             const auto valid_stream_id = next_stream_id;
@@ -456,7 +456,7 @@ TEST(Ruvia, http2_public_malformed_response_streams_do_not_consume_server_abuse_
     (void)ruvia::test::drain_output(client);
 
     std::string malformed;
-    ruvia::hpack_encoder::encode_header(malformed, "content-type", "text/plain");
+    ruvia::test::hpack_encoder::encode_header(malformed, "content-type", "text/plain");
     for (const auto stream_id : stream_ids) {
         std::string frame;
         append_frame(frame, ruvia::http2_frame_type::headers, 0x5, stream_id, malformed);
@@ -631,7 +631,7 @@ TEST(Ruvia, http2_public_failed_connection_retires_peer_finished_tunnel) {
         const auto stream_id = *submitted;
         auto wire = settings_frame();
         std::string block;
-        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::ok);
+        ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::ok);
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, stream_id, block);
         append_frame(wire, ruvia::http2_frame_type::data, 0x1, stream_id, {});
         EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -659,8 +659,8 @@ TEST(Ruvia, http2_public_client_accepts_long_informational_sequence_before_final
     auto client = prepared_client();
     auto wire = settings_frame();
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":status", "103");
-    ruvia::hpack_encoder::encode_header(block, "link", "</asset>; rel=preload");
+    ruvia::test::hpack_encoder::encode_header(block, ":status", "103");
+    ruvia::test::hpack_encoder::encode_header(block, "link", "</asset>; rel=preload");
     constexpr std::size_t informational_count = 300;
     for (std::size_t index = 0; index < informational_count; ++index) {
         append_header_section(wire, 1, block, false, false);
@@ -713,11 +713,11 @@ TEST(Ruvia, http2_public_informational_metadata_does_not_frame_or_leak_into_fina
         EXPECT_TRUE(following && *following == 3);
         auto wire = settings_frame();
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":status", "103");
-        ruvia::hpack_encoder::encode_header(block, "content-length", length);
-        ruvia::hpack_encoder::encode_header(block, "trailer", "x-checksum");
-        ruvia::hpack_encoder::encode_header(block, "date", "Sun, 06 Nov 1994 08:49:37 GMT");
-        ruvia::hpack_encoder::encode_header(block, "date", "Mon, 07 Nov 1994 08:49:37 GMT");
+        ruvia::test::hpack_encoder::encode_header(block, ":status", "103");
+        ruvia::test::hpack_encoder::encode_header(block, "content-length", length);
+        ruvia::test::hpack_encoder::encode_header(block, "trailer", "x-checksum");
+        ruvia::test::hpack_encoder::encode_header(block, "date", "Sun, 06 Nov 1994 08:49:37 GMT");
+        ruvia::test::hpack_encoder::encode_header(block, "date", "Mon, 07 Nov 1994 08:49:37 GMT");
         append_header_section(wire, 1, block, false, true);
         append_response(wire, 1, "200", "abc");
         append_response(wire, 3, "200", "next");
@@ -777,7 +777,7 @@ TEST(Ruvia, http2_public_client_rejects_goaway_excluding_informational_response)
         auto client = prepared_client();
         auto wire = settings_frame();
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":status", "103");
+        ruvia::test::hpack_encoder::encode_header(block, ":status", "103");
         for (std::size_t index = 0; index < informational_count; ++index) {
             append_header_section(wire, 1, block, false, false);
         }
@@ -813,7 +813,7 @@ TEST(Ruvia, http2_public_client_rejects_informational_response_with_end_stream) 
         auto client = prepared_client();
         auto wire = settings_frame();
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":status", status);
+        ruvia::test::hpack_encoder::encode_header(block, ":status", status);
         append_header_section(wire, 1, block, true, false);
         EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
         const auto event = client.next_event();
@@ -915,10 +915,10 @@ TEST(Ruvia, http2_public_single_and_fragmented_request_fields_are_owned_and_keep
         auto server = ruvia::http2_connection::server({});
         auto head = request_block("GET", "/owned");
         const auto field_offset = head.size();
-        ruvia::hpack_encoder::encode_header(head, head_name, head_value);
+        ruvia::test::hpack_encoder::encode_header(head, head_name, head_value);
         head[field_offset] = static_cast<char>(0x40);  // Literal with incremental indexing.
         std::string trailer;
-        ruvia::hpack_encoder::encode_header(trailer, trailer_name, trailer_value);
+        ruvia::test::hpack_encoder::encode_header(trailer, trailer_name, trailer_value);
         trailer[0] = static_cast<char>(0x40);
         auto wire = client_preface();
         append_header_section(wire, 1, head, false, fragmented);
@@ -978,12 +978,12 @@ TEST(Ruvia, http2_public_single_and_fragmented_response_fields_are_owned_and_kee
         const auto submitted = client.submit_request_head(ruvia::http_request_head_view{.method_ = "GET", .scheme_ = "https", .authority_ = "example.test", .target_ = "/two"});
         EXPECT_TRUE(submitted.has_value());
         std::string head;
-        ruvia::hpack_encoder::encode_status(head, ruvia::http_status::ok);
+        ruvia::test::hpack_encoder::encode_status(head, ruvia::http_status::ok);
         const auto field_offset = head.size();
-        ruvia::hpack_encoder::encode_header(head, head_name, head_value);
+        ruvia::test::hpack_encoder::encode_header(head, head_name, head_value);
         head[field_offset] = static_cast<char>(0x40);
         std::string trailer;
-        ruvia::hpack_encoder::encode_header(trailer, trailer_name, trailer_value);
+        ruvia::test::hpack_encoder::encode_header(trailer, trailer_name, trailer_value);
         trailer[0] = static_cast<char>(0x40);
         auto wire = settings_frame();
         append_header_section(wire, 1, head, false, fragmented);
@@ -1041,8 +1041,8 @@ TEST(Ruvia, http2_public_single_and_fragmented_response_fields_are_owned_and_kee
 TEST(Ruvia, http2_public_head_205_keeps_nonzero_content_length_as_metadata) {
     auto client = prepared_client("HEAD");
     std::string block;
-    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::reset_content);
-    ruvia::hpack_encoder::encode_header(block, "content-length", "7");
+    ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::reset_content);
+    ruvia::test::hpack_encoder::encode_header(block, "content-length", "7");
     auto wire = settings_frame();
     append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, block);
     EXPECT_TRUE(client.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -1071,12 +1071,12 @@ TEST(Ruvia, http2_public_205_content_is_discarded_with_flow_control_credit_retur
     for (const bool declared : {false, true}) {
         auto client = prepared_client();
         std::string block;
-        ruvia::hpack_encoder::encode_status(block, ruvia::http_status::reset_content);
+        ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::reset_content);
         // Enough discarded bytes to cross the half-window WINDOW_UPDATE threshold.
         const std::string bulk(16384, 'e');
         constexpr int bulk_frames = 33;
         if (declared) {
-            ruvia::hpack_encoder::encode_header(block, "content-length", std::to_string(bulk.size() * bulk_frames));
+            ruvia::test::hpack_encoder::encode_header(block, "content-length", std::to_string(bulk.size() * bulk_frames));
         }
         auto wire = settings_frame();
         // Acknowledged SETTINGS put the advertised 1 MiB stream window in force.
@@ -1101,8 +1101,8 @@ TEST(Ruvia, http2_public_205_content_is_discarded_with_flow_control_credit_retur
     // Content-Length still binds the DATA sum (RFC 9113 section 8.1.1).
     auto client = prepared_client();
     std::string block;
-    ruvia::hpack_encoder::encode_status(block, ruvia::http_status::reset_content);
-    ruvia::hpack_encoder::encode_header(block, "content-length", "2");
+    ruvia::test::hpack_encoder::encode_status(block, ruvia::http_status::reset_content);
+    ruvia::test::hpack_encoder::encode_header(block, "content-length", "2");
     auto wire = settings_frame();
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     append_frame(wire, ruvia::http2_frame_type::data, 0x1, 1, "hello");
@@ -1260,7 +1260,7 @@ TEST(Ruvia, http2_public_request_headers_remain_valid_while_trailers_arrive) {
     const std::string initial_value(700, 'a');
     const std::string trailer_value(3000, 'b');
     auto block = request_block("POST", "/");
-    ruvia::hpack_encoder::encode_header(block, "x-initial", initial_value);
+    ruvia::test::hpack_encoder::encode_header(block, "x-initial", initial_value);
     auto wire = client_preface();
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     EXPECT_TRUE(server.feed(wire) == ruvia::http2_feed_status::accepted);
@@ -1271,7 +1271,7 @@ TEST(Ruvia, http2_public_request_headers_remain_valid_while_trailers_arrive) {
     EXPECT_TRUE(borrowed && *borrowed == initial_value);
 
     block.clear();
-    ruvia::hpack_encoder::encode_header(block, "x-trailer", trailer_value);
+    ruvia::test::hpack_encoder::encode_header(block, "x-trailer", trailer_value);
     std::string trailers;
     append_frame(trailers, ruvia::http2_frame_type::headers, 0x5, 1, block);
     EXPECT_TRUE(server.feed(trailers) == ruvia::http2_feed_status::accepted);
@@ -1296,13 +1296,13 @@ TEST(Ruvia, http2_public_trailer_declaration_does_not_authorize_forbidden_actual
         const bool malformed = forbidden == "connection";
         auto wire = client_preface();
         auto block = request_block("POST", "/");
-        ruvia::hpack_encoder::encode_header(block, "content-length", "3");
-        ruvia::hpack_encoder::encode_header(block, "trailer", "Content-Length, Host, bad field");
+        ruvia::test::hpack_encoder::encode_header(block, "content-length", "3");
+        ruvia::test::hpack_encoder::encode_header(block, "trailer", "Content-Length, Host, bad field");
         append_header_section(wire, 1, block, false, true);
         append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "abc");
         block.clear();
-        ruvia::hpack_encoder::encode_header(block, "x-checksum", "kept");
-        ruvia::hpack_encoder::encode_header(block, forbidden, forbidden == "host" ? "other.test" : "99");
+        ruvia::test::hpack_encoder::encode_header(block, "x-checksum", "kept");
+        ruvia::test::hpack_encoder::encode_header(block, forbidden, forbidden == "host" ? "other.test" : "99");
         append_header_section(wire, 1, block, true, true);
         block.clear();
         append_request_fields(block, "GET", "/next");
@@ -1487,7 +1487,7 @@ TEST(Ruvia, http2_header_fragment_budget_yields_to_frame_size_and_frame_sequence
         auto server = ruvia::http2_connection::server({.max_header_list_size_ = 1024});
         auto wire = client_preface();
         std::string partial;
-        ruvia::hpack_encoder::encode_header(partial, ":method", "GET");
+        ruvia::test::hpack_encoder::encode_header(partial, ":method", "GET");
         append_frame(wire, ruvia::http2_frame_type::headers, 0x0, 1, partial);
         append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, std::string(5000, '\0'));
         EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
@@ -1603,8 +1603,8 @@ TEST(Ruvia, http2_stream_window_update_and_received_trailers_filtering) {
 
     // Received trailers retain permitted fields and discard prohibited fields.
     std::string trailer_block;
-    ruvia::hpack_encoder::encode_header(trailer_block, "x-checksum", "abc123");
-    ruvia::hpack_encoder::encode_header(trailer_block, "content-length", "0");
+    ruvia::test::hpack_encoder::encode_header(trailer_block, "x-checksum", "abc123");
+    ruvia::test::hpack_encoder::encode_header(trailer_block, "content-length", "0");
     std::string trailer_wire;
     append_frame(trailer_wire, ruvia::http2_frame_type::headers, 0x5, *stream_id, trailer_block);
     ASSERT_EQ(server.feed(trailer_wire), ruvia::http2_feed_status::accepted);

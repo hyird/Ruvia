@@ -39,7 +39,7 @@
 #include "worker_task_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_frame.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 // Inbound buffer budgets exercised through HTTP/1 routes and raw clients.
 
@@ -649,8 +649,8 @@ TEST(Ruvia, http2_tunnel_read_transfers_the_queued_input_budget) {
     wire.clear();
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 1, 0, {});
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "inbound-budget.test:443");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "inbound-budget.test:443");
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, 1, block);
     asio::write(socket, asio::buffer(wire));
     for (;;) {
@@ -752,7 +752,7 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 1, 0, {});
     std::string block;
     for (const auto& field : std::array<std::pair<std::string_view, std::string_view>, 4>{{{":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/inbound-held-view"}}}) {
-        ruvia::hpack_encoder::encode_header(block, field.first, field.second);
+        ruvia::test::hpack_encoder::encode_header(block, field.first, field.second);
     }
     // END_HEADERS, then the chunk the handler reads and keeps.
     ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, 1, block);
@@ -792,14 +792,14 @@ TEST(Ruvia, http2_inbound_budget_exhaustion_keeps_the_last_body_view_valid) {
         complete = (frame.header_.flags_ & 4U) != 0;
     }
     std::string status;
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     const auto error = decoder.decode(block, [&status](std::string_view name, std::string_view value) {
         if (name == ":status") {
             status = value;
         }
         return true;
     });
-    EXPECT_EQ(error, ruvia::hpack_decode_status::accepted);
+    EXPECT_EQ(error, ruvia::test::hpack_decode_status::accepted);
     EXPECT_EQ(status, "503");
     EXPECT_TRUE(state.intact_.load());
     std::error_code ignored;

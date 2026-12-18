@@ -227,7 +227,7 @@ bool pool_lease_acquire_operation::try_complete() noexcept {
         (void)completion_.complete(result_type::from_status(wait_status::cancelled));
     } else if (const auto slot = owner_->take_free_slot()) {
         (void)completion_.complete(result_type::from_value(*slot));
-    } else if (!owner_->worker_.accepting() || detail::worker_dispatcher::of(owner_->worker_)->timers_stopping()) {
+    } else if (!owner_->worker_.accepting() || detail::worker_dispatcher::of(owner_->worker_)->timers().stopping()) {
         (void)completion_.complete(result_type::from_status(wait_status::worker_stopping));
     } else if (bounds_.deadline_passed()) {
         (void)completion_.complete(result_type::from_status(wait_status::timed_out));

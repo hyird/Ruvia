@@ -74,7 +74,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 2. **冷任务的输入与宿主寿命**：
    - 分别核对**实参**是否在返回前被复制、编码或接管，以及任务是否仍**借用宿主**。例如 `context::file()` / `context::static_file()` 在调用时拥有化选项，后者还固定不可变目录索引快照；两者仍绑定请求作用域。
    - 只在入口明确使用 `capability_scope` 时依赖该域的收尾保证；域失效后启动已撤销的冷任务会抛 `std::logic_error`。左值限定不能保证宿主跨挂起存活。在途操作何时必须完成、哪些误用会终止进程，见具体宿主或等待物的契约。
-3. **Core 冷操作等待物**（如 `sleep_operation`、作用域 `join_operation`、通道操作和 `asio_completion_awaiter`）：
+3. **Core 冷操作等待物**（如 `sleep_operation`、作用域 `join_operation`、`pool_lease_acquire_operation` 和 `asio_completion_awaiter`）：
    - 只能等待一次；重复等待的操作抛 `std::logic_error`，一元 `operator&` 被删除。
    - 支持移动的等待物只能在启动前移动；`asio_completion_awaiter` 不可移动。
    - 真正挂起后，在进入 `await_resume()` 前销毁等待物会触发 `std::terminate()`；通知已排队但尚未恢复仍属于该窗口。具体等待物见 [Core 手册](ruvia-core.md)。
@@ -117,7 +117,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 ### 6.3 失败原子性与状态机置毒恢复
 
 - **失败原子性**：若接口承诺强异常保证，先完成可失败的校验与分配，再提交；例如 `editable_http_headers::transact()`。不要从类型或操作名称推断所有修改都有同样的回滚保证。
-- **不可回滚协议状态**：HPACK、`http2_connection`、`http3_connection` 的错误要按压缩块、流和连接区分。只在 API 明确标记状态机失败或置毒后停止继续使用；按接口约定 `reset()` 或关闭连接。可恢复的流级错误不等同于整条连接失败。
+- **不可回滚协议状态**：`http2_connection`、`http3_connection` 及流式编解码器的错误要按流和连接区分。只在 API 明确标记状态机失败或置毒后停止继续使用；按接口约定 `reset()` 或关闭连接。可恢复的流级错误不等同于整条连接失败。
 
 ---
 

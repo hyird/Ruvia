@@ -48,16 +48,6 @@ http_client_push_state& http_client_response_state::emplace_push_mode(http2_push
     return *box;
 }
 
-http_client_push_state* http_client_response_state::push() noexcept {
-    auto* box = std::get_if<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
-const http_client_push_state* http_client_response_state::push() const noexcept {
-    const auto* box = std::get_if<http_client_charged_box<http_client_push_state, http_client_push_state_deleter>>(&mode_);
-    return box != nullptr ? box->get() : nullptr;
-}
-
 struct http2_push_inbox::driver final {
     driver(http2_push_inbox& inbox, http_client_pool& pool, http_client_connection& connection, http_client_response response, http_client_response_state& state_value) :
         inbox_(inbox),

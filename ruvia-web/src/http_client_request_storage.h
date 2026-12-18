@@ -28,9 +28,6 @@ namespace ruvia::detail {
 class http_client_pool;
 struct http_client_config_storage;
 
-// A builder either owns the entire batch in input order or keeps its old fields.
-void append_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields);
-
 // Parsed authority component offsets relative to owned override text so moving
 // the text never invalidates the parsed slices or triggers reparsing.
 struct parsed_client_route_authority final {

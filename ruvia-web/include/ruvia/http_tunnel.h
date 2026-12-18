@@ -63,7 +63,6 @@ public:
     }
     std::string_view text() const&& = delete;
     [[nodiscard]] std::string take_text() && noexcept;
-    std::string take_text() & = delete;
 
 private:
     friend class http_capsule_stream;
@@ -100,16 +99,12 @@ public:
     http_capsule_stream& operator=(http_capsule_stream&& other) noexcept;
     ~http_capsule_stream();
     [[nodiscard]] task<std::optional<http_capsule>> read(operation_options operation = {}) &;
-    task<std::optional<http_capsule>> read(operation_options = {}) && = delete;
     // Owns input before returning its cold operation (exact std::string rvalues
     // move without copying). Unknown capsule types are delivered to the protocol
     // consumer, which must ignore types it does not understand.
     [[nodiscard]] task<void> write(std::uint64_t type, outbound_bytes payload, operation_options operation = {}) &;
-    task<void> write(std::uint64_t, outbound_bytes, operation_options = {}) && = delete;
     [[nodiscard]] task<void> finish(operation_options operation = {}) &;
-    task<void> finish(operation_options = {}) && = delete;
     void abort() & noexcept;
-    void abort() && = delete;
 
 private:
     friend class http_tunnel;
@@ -171,17 +166,13 @@ public:
     http_datagram_stream(http_datagram_stream&&) noexcept = default;
     http_datagram_stream& operator=(http_datagram_stream&&) noexcept = default;
     [[nodiscard]] task<std::optional<http_datagram>> read(operation_options operation = {}) &;
-    task<std::optional<http_datagram>> read(operation_options = {}) && = delete;
     [[nodiscard]] task<void> write(outbound_bytes payload, operation_options operation = {}) &;
-    task<void> write(outbound_bytes, operation_options = {}) && = delete;
     [[nodiscard]] task<void> finish(operation_options operation = {}) & {
         return stream_.finish(std::move(operation));
     }
-    task<void> finish(operation_options = {}) && = delete;
     void abort() & noexcept {
         stream_.abort();
     }
-    void abort() && = delete;
 
 private:
     friend class http_tunnel;
@@ -233,21 +224,16 @@ public:
     // The view borrows this tunnel until the next read starts; nullopt is EOF
     // and an empty chunk is never returned.
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) &;
-    task<std::optional<std::span<const std::byte>>> read(operation_options = {}) && = delete;
     // The same read lane, with the chunk viewed as characters: no decoding or
     // charset validation, and encoded characters may straddle chunks.
     [[nodiscard]] task<std::optional<std::string_view>> read_text(operation_options operation = {}) &;
-    task<std::optional<std::string_view>> read_text(operation_options = {}) && = delete;
     // Owns `bytes` before returning; exact std::string rvalues move without copying.
     [[nodiscard]] task<void> write(outbound_bytes bytes, operation_options operation = {}) &;
-    task<void> write(outbound_bytes, operation_options = {}) && = delete;
 
     // Half-close the send direction; reading remains available until peer EOF.
     // Idempotent after successful completion.
     [[nodiscard]] task<void> finish(operation_options operation = {}) &;
-    task<void> finish(operation_options = {}) && = delete;
     void abort() & noexcept;
-    void abort() && = delete;
     // Borrow the established tunnel for the Capsule Protocol or HTTP Datagrams,
     // exclusively: afterwards read() and write() throw std::logic_error. The
     // tunnel's protocol owns negotiation, and without it these throw
@@ -257,11 +243,8 @@ public:
     // require an accepted CONNECT-UDP tunnel. Capsule Protocol payload limits
     // apply to both native datagrams and reliable DATAGRAM capsules.
     [[nodiscard]] http_capsule_stream capsules(http_capsule_options config = {}) &;
-    http_capsule_stream capsules(http_capsule_options = {}) && = delete;
     [[nodiscard]] http_datagram_stream datagrams(http_capsule_options config = {}) &;
-    http_datagram_stream datagrams(http_capsule_options = {}) && = delete;
     [[nodiscard]] http_datagram_stream udp(http_capsule_options config = {}) &;
-    http_datagram_stream udp(http_capsule_options = {}) && = delete;
 
 private:
     template <typename stream_type>

@@ -1,12 +1,10 @@
 #include <chrono>
 #include <condition_variable>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -21,13 +19,10 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/operation_options.h"
 #include "ruvia/task.h"
-#include "ruvia/wait_result.h"
 #include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
-#include "ruvia/worker_wait.h"
 #include "worker_capacity.h"
 #include "worker_dispatcher.h"
 
@@ -49,9 +44,9 @@ blocking_pool* observe_blocking_pool(const event_loop_blocking_pool& pool) noexc
     return std::get<blocking_pool*>(pool);
 }
 
-// The callback owner is kept alive by the embedded completion node until both
-// the returned task frame and its completion chain have retired.
-class event_loop_stop_listener final : public std::enable_shared_from_this<event_loop_stop_listener>, private worker_completion_node {
+// The callback owner stays address-stable until both its returned task and
+// completion handler finish (via root_task_state<void>::launch_worker_task).
+class event_loop_stop_listener final : public std::enable_shared_from_this<event_loop_stop_listener> {
 public:
     event_loop_stop_listener(worker_ref worker_value, move_only_function<task<void>()> callback_value, std::weak_ptr<event_loop_state> loop) :
         worker_(std::move(worker_value)),
@@ -121,23 +116,6 @@ private:
         cancelled,
     };
 
-    static void on_task_complete(void* raw) noexcept {
-        auto* const self = static_cast<event_loop_stop_listener*>(raw);
-        const worker_ref bound_worker = self->worker_;
-        self->run_ = &event_loop_stop_listener::deliver_task_completion;
-        bound_worker.enqueue_completion_or_terminate(*self);
-    }
-
-    static void deliver_task_completion(worker_completion_node* node) noexcept {
-        auto* const self_raw = static_cast<event_loop_stop_listener*>(node);
-        auto self = std::move(self_raw->self_pin_);
-        self->task_->prepare_direct_completion();
-        auto failure = self->task_->coroutine().promise().take_failure();
-        self->task_->finish_direct_completion();
-        self->task_.reset();
-        self->finish_callback(std::move(failure));
-    }
-
     void finish_callback(std::exception_ptr failure) noexcept {
         auto active_loop = std::move(active_loop_);
         {
@@ -161,14 +139,10 @@ private:
         }
         try {
             auto task_value = callback_();
-            task_start_access::check_worker(task_value, &worker_);
-            task_value.prepare_direct_start();
-            task_.emplace(std::move(task_value));
-            self_pin_ = std::move(self);
-            task_->set_completion(this, &event_loop_stop_listener::on_task_complete);
-            task_->start();
+            root_task_state<void>::launch_worker_task(worker_, std::move(task_value), [self](std::exception_ptr failure) noexcept {
+                self->finish_callback(std::move(failure));
+            });
         } catch (...) {
-            task_.reset();
             finish_callback(std::current_exception());
         }
     }
@@ -182,8 +156,6 @@ private:
     move_only_function<task<void>()> callback_;
     std::weak_ptr<event_loop_state> loop_;
     std::shared_ptr<event_loop_state> active_loop_;
-    std::optional<task<void>> task_;
-    std::shared_ptr<event_loop_stop_listener> self_pin_;
 };
 
 event_loop_state::event_loop_state(std::size_t queue_capacity, worker_io_policy io_policy, event_loop_blocking_pool pool) :
@@ -496,22 +468,15 @@ bool root_task_completion::wait_until(std::chrono::steady_clock::time_point dead
 
 void root_task_completion::abandon() noexcept {
     std::exception_ptr unobserved;
-    root_task_waiter* wake_target = nullptr;
     {
         const std::lock_guard lock(mutex_);
         if (!owner_alive_) {
             return;
         }
         owner_alive_ = false;
-        if (auto* const waiter = std::exchange(async_waiter_, nullptr)) {
-            wake_target = waiter->complete_result(wait_result<void>::from_status(wait_status::closed)) ? waiter : nullptr;
-        }
         if (complete_ && report_failure_) {
             unobserved = failure_;
         }
-    }
-    if (wake_target != nullptr) {
-        wake_target->wake();
     }
     report(std::move(unobserved));
 }
@@ -528,7 +493,6 @@ void root_task_completion::stage_failure(std::exception_ptr failure, bool report
 bool root_task_completion::publish_completion() noexcept {
     std::exception_ptr unobserved;
     bool owner_alive;
-    root_task_waiter* wake_target = nullptr;
     {
         const std::lock_guard lock(mutex_);
         if (complete_) {
@@ -536,17 +500,11 @@ bool root_task_completion::publish_completion() noexcept {
         }
         complete_ = true;
         owner_alive = owner_alive_;
-        if (auto* const waiter = std::exchange(async_waiter_, nullptr)) {
-            wake_target = waiter->complete_result(wait_result<void>::from_value()) ? waiter : nullptr;
-        }
         if (!owner_alive && report_failure_) {
             unobserved = failure_;
         }
     }
     completed_.notify_all();
-    if (wake_target != nullptr) {
-        wake_target->wake();
-    }
     report(std::move(unobserved));
     return owner_alive;
 }
@@ -569,136 +527,6 @@ std::exception_ptr root_task_completion::take_failure() {
     }
     owner_alive_ = false;
     return failure_;
-}
-
-void root_task_completion::worker_stopping() noexcept {
-    root_task_waiter* wake_target = nullptr;
-    {
-        const std::lock_guard lock(mutex_);
-        caller_stopping_ = true;
-        if (auto* const waiter = std::exchange(async_waiter_, nullptr)) {
-            wake_target = waiter->complete_result(wait_result<void>::from_status(wait_status::worker_stopping)) ? waiter : nullptr;
-        }
-    }
-    if (wake_target != nullptr) {
-        wake_target->wake();
-    }
-}
-
-root_task_waiter::root_task_waiter(std::shared_ptr<root_task_completion> completion_value, worker_ref caller_value, operation_options options) noexcept :
-    completion_(std::move(completion_value)),
-    caller_(std::move(caller_value)),
-    wait_(std::move(options)) {}
-
-root_task_waiter::~root_task_waiter() {
-    wait_.reset_stop();
-    if (!completion_) {
-        return;
-    }
-    const std::lock_guard lock(completion_->mutex_);
-    if (wait_.completion().unconsumed_after_suspend()) {
-        std::terminate();
-    }
-    if (completion_->async_waiter_ == this) {
-        completion_->async_waiter_ = nullptr;
-    }
-}
-
-bool root_task_waiter::await_ready() {
-    wait_.bounds().start(caller_, "root task await must run on its caller worker");
-    {
-        const std::lock_guard lock(completion_->mutex_);
-        if (completion_->complete_ || !completion_->owner_alive_) {
-            (void)complete_result(wait_result<void>::from_value());
-            return true;
-        }
-        if (const auto ended = wait_.bounds().ended()) {
-            (void)complete_result(wait_result<void>::from_status(*ended));
-            return true;
-        }
-    }
-    if (!caller_.register_shutdown(completion_, &root_task_completion::caller_shutdown_registration_)) {
-        (void)complete_result(wait_result<void>::from_status(wait_status::worker_stopping));
-        return true;
-    }
-    const std::lock_guard lock(completion_->mutex_);
-    if (completion_->complete_ || !completion_->owner_alive_) {
-        (void)complete_result(wait_result<void>::from_value());
-        return true;
-    }
-    if (completion_->caller_stopping_) {
-        (void)complete_result(wait_result<void>::from_status(wait_status::worker_stopping));
-        return true;
-    }
-    if (const auto ended = wait_.bounds().ended()) {
-        (void)complete_result(wait_result<void>::from_status(*ended));
-        return true;
-    }
-    completion_->async_waiter_ = this;
-    return false;
-}
-
-bool root_task_waiter::await_suspend(std::coroutine_handle<> continuation) {
-    return suspend_bounded_wait<root_task_waiter, &root_task_waiter::on_end>(
-        wait_,
-        *this,
-        continuation,
-        bounded_wait_arm_mode::regular,
-        [this](std::coroutine_handle<>) -> bool {
-        const std::lock_guard lock(completion_->mutex_);
-        if (completion_->async_waiter_ == this) {
-            completion_->async_waiter_ = nullptr;
-            throw;
-        }
-        // A completion or stop already detached this waiter and owns the outcome.
-        return false;
-    },
-        [this](bool armed, auto&& suspend_here) noexcept -> bool {
-        const std::lock_guard lock(completion_->mutex_);
-        if (!armed && completion_->async_waiter_ == this) {
-            completion_->async_waiter_ = nullptr;
-            (void)complete_result(wait_result<void>::from_status(wait_status::worker_stopping));
-        }
-        const bool still_bounded = completion_->async_waiter_ == this;
-        suspend_here();
-        return still_bounded;
-    });
-}
-
-void root_task_waiter::await_resume() {
-    wait_.reset_stop();
-    const auto waited = wait_.completion().take_value();
-    if (!waited.has_value()) {
-        if (waited.status() == wait_status::timed_out) {
-            throw std::runtime_error("root task await timed out");
-        }
-        if (waited.status() == wait_status::cancelled) {
-            throw std::runtime_error("root task await was cancelled");
-        }
-        throw std::runtime_error("caller worker is stopping while awaiting root task");
-    }
-}
-
-bool root_task_waiter::complete_result(wait_result<void>&& result_value) noexcept {
-    return wait_.completion().complete(std::move(result_value));
-}
-
-void root_task_waiter::wake() noexcept {
-    wait_.wake(caller_);
-}
-
-void root_task_waiter::on_end(wait_status status) noexcept {
-    root_task_waiter* wake_target = nullptr;
-    {
-        const std::lock_guard lock(completion_->mutex_);
-        if (completion_->async_waiter_ == this) {
-            completion_->async_waiter_ = nullptr;
-            wake_target = complete_result(wait_result<void>::from_status(status)) ? this : nullptr;
-        }
-    }
-    if (wake_target != nullptr) {
-        wake_target->wake();
-    }
 }
 
 root_task_retirement::root_task_retirement(std::shared_ptr<event_loop_state> state) noexcept {

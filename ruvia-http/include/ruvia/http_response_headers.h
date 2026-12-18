@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -73,7 +72,6 @@ private:
     std::uint32_t known_bit_{0};
     bool owned_{false};
     bool append_{false};
-    bool block_owned_{false};
 };
 
 static_assert(std::is_trivially_copyable_v<http_response_header>);
@@ -159,10 +157,6 @@ private:
     static constexpr std::size_t known_header_count = 22;
     static constexpr std::size_t inline_capacity = 8;
 
-    // Stages batch removals, replacements, and additions against the current
-    // table before reserving and publishing without failure.
-    class descriptor_stage;
-
     // Mutable iteration for the owning block and its friends. Named apart from
     // the public const begin()/end() so a non-const block still iterates
     // through the public overloads.
@@ -188,8 +182,6 @@ private:
     void record_known_header_index(std::uint32_t known_bit, std::size_t index) noexcept;
     void rebuild_known_header_index() noexcept;
     [[nodiscard]] std::optional<std::size_t> find_header_index(std::string_view key, std::uint32_t known_bit) const noexcept;
-    // Owns lookup, duplicate collapse, and index publication for every upsert.
-    // Mutation receives the retained slot, or nullptr when it must append.
     template <typename mutation_type>
     http_response_header& upsert_header(std::string_view key, std::uint32_t known_bit, mutation_type&& mutate);
     http_response_header& prepare_header_value_storage(std::string_view key, std::size_t value_size, std::uint32_t known_bit);
@@ -200,7 +192,10 @@ private:
     void remove_headers_if(void* context, bool (*matches)(void*, std::string_view) noexcept) noexcept;
     template <typename predicate_type>
     bool erase_headers_if(iterator first, predicate_type matches) noexcept;
+    void write_field(std::string_view key, std::string_view value, std::uint32_t known_bit, bool append);
+    void transfer_from_impl(const http_response_headers& source, http_response_header_transfer mode, http_response_headers* donor);
     struct set_cookie_storage_key;
+    struct batch_builder;
     [[nodiscard]] http_response_header* find_set_cookie_header(const set_cookie_storage_key& key) noexcept;
     [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view value) noexcept;
     // Descriptor storage.
@@ -213,7 +208,7 @@ private:
     http_response_header& append_header(http_response_header header);
     void assign(http_response_header& header, std::string_view name, std::string_view value, std::uint32_t known_bit);
     http_response_header& assign_uninitialized_value(http_response_header& header, std::string_view name, std::size_t value_size, std::uint32_t known_bit);
-    void release_header(http_response_header& header) noexcept;
+    static void release_header(http_response_header& header) noexcept;
     // Drops every header from new_end onward; the dropped headers must
     // already be released.
     void truncate(iterator new_end) noexcept;
@@ -223,8 +218,6 @@ private:
 
     std::vector<http_response_header> heap_;
     std::array<http_response_header, inline_capacity> inline_{};
-    std::unique_ptr<char[]> bulk_;
-    std::size_t bulk_live_count_{0};
     std::size_t size_{0};
     bool spilled_{false};
     std::uint32_t known_header_bits_{0};

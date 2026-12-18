@@ -363,65 +363,6 @@ void http2_engine::begin_connection() {
     flush_session();
 }
 
-http2_output_batch_result http2_engine::drain_output_batch(std::size_t max_bytes, std::string& into, http2_data_output_observer observer, void* observer_context) {
-    const auto result_value = output_.drain_batch(max_bytes, into, observer, observer_context);
-    if (result_value.status_ == http2_output_batch_status::drained && !output_.wants_write()) {
-        abuse_budgets_.reset_undrained_control_frames();
-    }
-    return result_value;
-}
-
-std::optional<http2_event> http2_engine::next_event() & {
-    auto& credit_target = *credit_target_;
-    auto event = events_.next([&credit_target]<typename record_type>(record_type&& record) {
-        if constexpr (std::is_same_v<record_type, http2_data_record>) {
-            return http2_event(http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, byte_view{record.bytes_, record.size_}, false, credit_target));
-        } else {
-            return http2_event(std::move(record));
-        }
-    });
-    // DATA in the same feed can satisfy the upload before the owner sees HEADERS.
-    auto* head = event ? event->request_head() : nullptr;
-    if (head != nullptr && head->content() == http_request_content_indication::will_follow) {
-        const auto* stream = streams_.find(static_cast<std::uint32_t>(head->stream_id()));
-        if (stream == nullptr || !stream->request_content_pending()) {
-            http_stream_request_head_access::mark_content_complete(*head);
-        }
-    }
-    return event;
-}
-
-http2_feed_status http2_engine::feed(std::string_view in) {
-    if (!started_) {
-        std::terminate();
-    }
-    // An unread event may carry a zero-copy view into the previous input, so
-    // accepting another span here would invalidate its bytes.
-    if (!events_.empty()) {
-        return http2_feed_status::events_pending;
-    }
-    progress_.clear();
-    if (local_connection_state_.fatal_failure() != nullptr) {
-        progress_.mark_wake_all();
-        return http2_feed_status::protocol_failure;
-    }
-    const auto error = receive_input(in);
-    if (error < 0) {
-        try {
-            fail_on_nghttp2_error(error);
-        } catch (...) {
-            try {
-                flush_session();
-                // NOLINTNEXTLINE(bugprone-empty-catch): the original failure wins.
-            } catch (...) {
-            }
-            throw;
-        }
-    }
-    flush_session();
-    return local_connection_state_.fatal_failure() != nullptr ? http2_feed_status::protocol_failure : http2_feed_status::accepted;
-}
-
 int http2_engine::receive_input(std::string_view input) {
     while (!input.empty()) {
         const auto preface_bytes = (std::min)(input.size(), inbound_preface_remaining_);
@@ -511,12 +452,12 @@ bool http2_engine::account_inbound_header_fragment(const http2_frame_header& hea
 }
 
 http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_connection& connection) noexcept {
-    const auto& tracker = connection.impl_->progress();
+    const auto& tracker = connection.impl_->progress_;
     return {.dirty_streams_ = tracker.dirty_streams(), .wake_all_ = tracker.wake_all()};
 }
 
 void http_multiplex_progress_access::clear(http2_connection& connection) noexcept {
-    connection.impl_->clear_progress();
+    connection.impl_->progress_.clear();
 }
 
 }  // namespace ruvia::detail
@@ -577,39 +518,86 @@ http2_connection::http2_connection(http2_connection&&) noexcept = default;
 http2_connection& http2_connection::operator=(http2_connection&&) noexcept = default;
 
 http_connection_role http2_connection::role() const noexcept {
-    return impl_->role();
+    return impl_->role_;
 }
 
 bool http2_connection::header_block_in_progress() const noexcept {
-    return impl_->header_block_in_progress();
+    return impl_->inbound_header_block_bytes_.has_value();
 }
 
 const std::optional<http2_peer_settings>& http2_connection::peer_settings() const& noexcept {
-    return impl_->peer_settings();
+    return impl_->peer_settings_;
 }
 
 std::uint64_t http2_connection::received_stream_progress() const noexcept {
-    return impl_->received_stream_progress();
+    return impl_->received_stream_progress_;
 }
 
 http2_feed_status http2_connection::feed(borrowed_text input) & {
-    return impl_->feed(input.view());
+    auto& engine = *impl_;
+    if (!engine.started_) {
+        std::terminate();
+    }
+    if (!engine.events_.empty()) {
+        return http2_feed_status::events_pending;
+    }
+    engine.progress_.clear();
+    if (engine.local_connection_state_.fatal_failure() != nullptr) {
+        engine.progress_.mark_wake_all();
+        return http2_feed_status::protocol_failure;
+    }
+    const auto error = engine.receive_input(input.view());
+    if (error < 0) {
+        try {
+            engine.fail_on_nghttp2_error(error);
+        } catch (...) {
+            try {
+                engine.flush_session();
+                // NOLINTNEXTLINE(bugprone-empty-catch): the original failure wins.
+            } catch (...) {
+            }
+            throw;
+        }
+    }
+    engine.flush_session();
+    return engine.local_connection_state_.fatal_failure() != nullptr ? http2_feed_status::protocol_failure : http2_feed_status::accepted;
 }
 
 std::optional<http2_event> http2_connection::next_event() & {
-    return impl_->next_event();
+    auto& engine = *impl_;
+    auto& credit_target = *engine.credit_target_;
+    auto event = engine.events_.next([&credit_target]<typename record_type>(record_type&& record) {
+        if constexpr (std::is_same_v<record_type, detail::http2_data_record>) {
+            return http2_event(detail::http_stream_event_access::make<http_stream_data_event>(record.stream_id_, record.kind_, byte_view{record.bytes_, record.size_}, false, credit_target));
+        } else {
+            return http2_event(std::move(record));
+        }
+    });
+    auto* head = event ? event->request_head() : nullptr;
+    if (head != nullptr && head->content() == http_request_content_indication::will_follow) {
+        const auto* stream = engine.streams_.find(static_cast<std::uint32_t>(head->stream_id()));
+        if (stream == nullptr || !stream->request_content_pending()) {
+            detail::http_stream_request_head_access::mark_content_complete(*head);
+        }
+    }
+    return event;
 }
 
 http2_output_batch_result http2_connection::drain_output_batch(std::size_t max_bytes, std::string& output, http2_data_output_observer observer, void* observer_context) {
-    return impl_->drain_output_batch(max_bytes, output, observer, observer_context);
+    auto& engine = *impl_;
+    const auto result_value = engine.output_.drain_batch(max_bytes, output, observer, observer_context);
+    if (result_value.status_ == http2_output_batch_status::drained && !engine.output_.wants_write()) {
+        engine.abuse_budgets_.reset_undrained_control_frames();
+    }
+    return result_value;
 }
 
 bool http2_connection::wants_write() const noexcept {
-    return impl_->wants_write();
+    return impl_->output_.wants_write();
 }
 
 std::size_t http2_connection::live_native_memory_bytes() const noexcept {
-    return impl_->live_native_memory_bytes();
+    return impl_->memory_.live_bytes();
 }
 
 }  // namespace ruvia

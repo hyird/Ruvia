@@ -27,9 +27,9 @@
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
+#include "support/http2_hpack_fixture.h"
 namespace http2_goaway_test {
 using namespace std::chrono_literals;
 
@@ -97,10 +97,10 @@ using ruvia::test::app_run;
 using ruvia::test::append_frame;
 std::string request(std::uint32_t stream, std::string_view path, std::string_view method = "GET") {
     std::string block{};
-    ruvia::hpack_encoder::encode_header(block, ":method", method);
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", path);
+    ruvia::test::hpack_encoder::encode_header(block, ":method", method);
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", path);
     std::string wire{};
     // END_HEADERS, and END_STREAM unless a request body follows.
     append_frame(wire, ruvia::http2_frame_type::headers, method == "GET" ? 0x5 : 0x4, stream, block);

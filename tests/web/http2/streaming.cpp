@@ -25,11 +25,11 @@
 #include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_client.h"
 #include "ruvia/model_json.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
 
 namespace http2_streaming_test {
@@ -246,15 +246,15 @@ std::string request_wire(std::string_view method, std::string_view path, std::st
     std::string wire(ruvia::http2_client_preface);
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", method);
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", path);
+    ruvia::test::hpack_encoder::encode_header(block, ":method", method);
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", path);
     if (!body.empty()) {
-        ruvia::hpack_encoder::encode_header(block, "content-length", std::to_string(body.size()));
+        ruvia::test::hpack_encoder::encode_header(block, "content-length", std::to_string(body.size()));
     }
     if (expect_continue) {
-        ruvia::hpack_encoder::encode_header(block, "expect", "100-continue");
+        ruvia::test::hpack_encoder::encode_header(block, "expect", "100-continue");
     }
     append_frame(wire, ruvia::http2_frame_type::headers, static_cast<std::uint8_t>(body.empty() ? 0x5 : 0x4), 1, block);
     if (!body.empty() && !expect_continue) {
@@ -267,7 +267,7 @@ using ruvia::test::read_frame;
 
 // Reads frames until the first HEADERS frame on stream 1 and returns the
 // decoded :status; connection-level frames before it are skipped.
-std::string read_first_status(asio::ip::tcp::socket& client, ruvia::hpack_decoder& decoder) {
+std::string read_first_status(asio::ip::tcp::socket& client, ruvia::test::hpack_decoder& decoder) {
     for (;;) {
         const auto frame = read_frame(client);
         if (frame.header_.type_ != static_cast<std::uint8_t>(ruvia::http2_frame_type::headers) || frame.header_.stream_id_ != 1) {
@@ -280,7 +280,7 @@ std::string read_first_status(asio::ip::tcp::socket& client, ruvia::hpack_decode
             }
             return true;
         });
-        if (decoded != ruvia::hpack_decode_status::accepted) {
+        if (decoded != ruvia::test::hpack_decode_status::accepted) {
             throw std::logic_error("invalid HPACK block");
         }
         return status;
@@ -372,7 +372,7 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
     sleeping_stream_observed->sse_wait_failed_ = false;
     sleeping_stream_observed->sse_wait_finished_ = false;
     const auto stats_before = ruvia::app().stats();
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     const auto wire = request_wire("GET", "/http2-quiet-sse", {});
@@ -388,7 +388,7 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
             const auto decoded = decoder.decode(frame.payload_, [](std::string_view, std::string_view) {
                 return true;
             });
-            EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
+            EXPECT_EQ(decoded, ruvia::test::hpack_decode_status::accepted);
         }
         if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data) && frame.header_.stream_id_ == 1) {
             event.append(frame.payload_);
@@ -401,11 +401,11 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
     // Keep a sibling upload open across the reset, rather than merely opening
     // a new stream after cancellation has already finished.
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "POST");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/http2-count-upload");
-    ruvia::hpack_encoder::encode_header(block, "content-length", "1");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "POST");
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-count-upload");
+    ruvia::test::hpack_encoder::encode_header(block, "content-length", "1");
     std::string sibling_request{};
     append_frame(sibling_request, ruvia::http2_frame_type::headers, 0x4, 3, block);
     asio::write(client, asio::buffer(sibling_request));
@@ -439,7 +439,7 @@ TEST(Ruvia, http2_quiet_sse_peer_reset_cancels_wait_and_preserves_connection) {
                 }
                 return true;
             });
-            EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
+            EXPECT_EQ(decoded, ruvia::test::hpack_decode_status::accepted);
         }
         if (frame.header_.stream_id_ == 3) {
             if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data)) {
@@ -509,10 +509,10 @@ TEST(Ruvia, http2_streaming_handler_reads_upload_after_response_end_stream) {
     std::string wire(ruvia::http2_client_preface);
     append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
     std::string block;
-    ruvia::hpack_encoder::encode_header(block, ":method", "POST");
-    ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-    ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-    ruvia::hpack_encoder::encode_header(block, ":path", "/http2-late-upload");
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "POST");
+    ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+    ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+    ruvia::test::hpack_encoder::encode_header(block, ":path", "/http2-late-upload");
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
     asio::write(client, asio::buffer(wire));
 
@@ -548,7 +548,7 @@ TEST(Ruvia, http2_expect_continue_is_answered_when_the_content_is_consumed) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server;
     {
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         const std::string body(40, 'x');
@@ -562,7 +562,7 @@ TEST(Ruvia, http2_expect_continue_is_answered_when_the_content_is_consumed) {
         client.close();
     }
     {
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         asio::write(client, asio::buffer(request_wire("POST", "/http2-missing-upload", std::string(40, 'x'), true)));
@@ -577,7 +577,7 @@ TEST(Ruvia, http2_expect_continue_is_answered_when_the_content_is_consumed) {
 TEST(Ruvia, http2_head_falls_back_to_sse_get_route_without_content) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::http_server_fixture server;
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     asio::write(client, asio::buffer(request_wire("HEAD", "/http2-paced-sse", {})));
@@ -675,7 +675,7 @@ TEST(Ruvia, http2_sse_response_is_not_killed_by_request_body_completion_timeout)
             .request_body_timeout_ = std::chrono::milliseconds(60),
             .body_completion_timeout_ = std::chrono::milliseconds(80),
         });
-    ruvia::hpack_decoder decoder;
+    ruvia::test::hpack_decoder decoder;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
     asio::write(client, asio::buffer(request_wire("GET", "/http2-paced-sse", {})));
@@ -722,7 +722,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
     const std::string oversized(64, 'x');
     // Read through END_STREAM: a valid head alone cannot prove that the
     // rejection's borrowed diagnostic survived until its response was sent.
-    const auto check_body_limit_response = [&](asio::ip::tcp::socket& client, ruvia::hpack_decoder& decoder) {
+    const auto check_body_limit_response = [&](asio::ip::tcp::socket& client, ruvia::test::hpack_decoder& decoder) {
         client.non_blocking(true);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         std::string body{};
@@ -751,7 +751,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
                     }
                     return true;
                 });
-                EXPECT_EQ(decoded, ruvia::hpack_decode_status::accepted);
+                EXPECT_EQ(decoded, ruvia::test::hpack_decode_status::accepted);
                 EXPECT_EQ(status, std::string("413"));
                 ended = (frame.header_.flags_ & 0x1) != 0;
             } else if (frame.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::data)) {
@@ -774,7 +774,7 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
     // 1. Declared Content-Length exceeding route body_limit<16> with Expect: 100-continue
     //    must answer 413 immediately without sending 100 Continue first.
     for (const std::string_view path : {"/http2-bounded-buffered", "/http2-bounded-stream"}) {
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         asio::write(client, asio::buffer(request_wire("POST", path, oversized, true)));
@@ -785,16 +785,16 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
     // 2. Unannounced (no Content-Length) DATA exceeding route body_limit<16> on both
     //    buffered-read and streaming-read routes must answer 413 rather than RST_STREAM(CANCEL).
     for (const std::string_view path : {"/http2-bounded-buffered", "/http2-bounded-stream"}) {
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         std::string wire(ruvia::http2_client_preface);
         append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "POST");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-        ruvia::hpack_encoder::encode_header(block, ":path", path);
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "POST");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", path);
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
         // Each frame fits independently; only their sum exceeds the limit.
         append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "0123456789abcdef");
@@ -812,18 +812,18 @@ TEST(Ruvia, http2_oversized_request_body_answers_413_without_100_continue) {
     //      the handler performs its first read after oversized DATA arrived, 100 Continue
     //      is skipped and 413 is returned directly.
     for (const bool read_after_wait : {false, true}) {
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         std::string wire(ruvia::http2_client_preface);
         append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "POST");
-        ruvia::hpack_encoder::encode_header(block, ":scheme", "http");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "localhost");
-        ruvia::hpack_encoder::encode_header(block, ":path", read_after_wait ? "/http2-bounded-delayed-stream?read=1" : "/http2-bounded-delayed-stream");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "POST");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", read_after_wait ? "/http2-bounded-delayed-stream?read=1" : "/http2-bounded-delayed-stream");
         if (read_after_wait) {
-            ruvia::hpack_encoder::encode_header(block, "expect", "100-continue");
+            ruvia::test::hpack_encoder::encode_header(block, "expect", "100-continue");
         }
         append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
         append_frame(wire, ruvia::http2_frame_type::data, 0x1, 1, oversized);
@@ -844,7 +844,7 @@ TEST(Ruvia, http2_head_stream_with_trailers_strips_trailer_header_and_stops_eof_
     observed.head_trailer_done_ = false;
 
     for (const std::string_view path : {"/http2-head-trailer-write", "/http2-head-trailer-only"}) {
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         asio::ip::tcp::socket client(io);
         client.connect(server.endpoint());
         asio::write(client, asio::buffer(request_wire("HEAD", path, {})));

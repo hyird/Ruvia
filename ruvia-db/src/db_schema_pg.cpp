@@ -45,104 +45,83 @@ using detail::validate_schema_table_structure;
 
 constexpr auto pg_driver = db_driver::postgresql;
 
-[[nodiscard]] schema_column_identity to_schema_column_identity(pg_identity identity) noexcept {
-    switch (identity) {
-        case pg_identity::none:
-            return schema_column_identity::none;
-        case pg_identity::by_default:
-            return schema_column_identity::by_default;
-        case pg_identity::always:
-            return schema_column_identity::always;
+template <typename enum_type, std::size_t count>
+std::string_view lookup_pg_enum(enum_type value, const std::array<std::string_view, count>& names, const char* error_message) {
+    const auto index = static_cast<std::size_t>(value);
+    if (index >= count) {
+        throw std::invalid_argument(error_message);
     }
-    return schema_column_identity::none;
+    return names[index];
+}
+
+[[nodiscard]] schema_column_identity to_schema_column_identity(pg_identity identity) noexcept {
+    constexpr std::array identities{schema_column_identity::none, schema_column_identity::by_default, schema_column_identity::always};
+    const auto index = static_cast<std::size_t>(identity);
+    return index < identities.size() ? identities[index] : schema_column_identity::none;
 }
 
 std::string_view pg_index_method_name(pg_index_method method) {
-    switch (method) {
-        case pg_index_method::btree:
-            return "btree";
-        case pg_index_method::hash:
-            return "hash";
-        case pg_index_method::gin:
-            return "gin";
-        case pg_index_method::gist:
-            return "gist";
-        case pg_index_method::sp_gist:
-            return "spgist";
-        case pg_index_method::brin:
-            return "brin";
-    }
-    throw std::invalid_argument("unknown index method");
+    constexpr std::array<std::string_view, 6> names{"btree", "hash", "gin", "gist", "spgist", "brin"};
+    return lookup_pg_enum(method, names, "unknown index method");
 }
 
 std::string_view pg_table_lock_mode_name(pg_table_lock_mode mode) {
-    switch (mode) {
-        case pg_table_lock_mode::access_share:
-            return "ACCESS SHARE";
-        case pg_table_lock_mode::row_share:
-            return "ROW SHARE";
-        case pg_table_lock_mode::row_exclusive:
-            return "ROW EXCLUSIVE";
-        case pg_table_lock_mode::share_update_exclusive:
-            return "SHARE UPDATE EXCLUSIVE";
-        case pg_table_lock_mode::share:
-            return "SHARE";
-        case pg_table_lock_mode::share_row_exclusive:
-            return "SHARE ROW EXCLUSIVE";
-        case pg_table_lock_mode::exclusive:
-            return "EXCLUSIVE";
-        case pg_table_lock_mode::access_exclusive:
-            return "ACCESS EXCLUSIVE";
-    }
-    throw std::invalid_argument("unknown table lock mode");
+    constexpr std::array<std::string_view, 8> names{
+        "ACCESS SHARE",
+        "ROW SHARE",
+        "ROW EXCLUSIVE",
+        "SHARE UPDATE EXCLUSIVE",
+        "SHARE",
+        "SHARE ROW EXCLUSIVE",
+        "EXCLUSIVE",
+        "ACCESS EXCLUSIVE",
+    };
+    return lookup_pg_enum(mode, names, "unknown table lock mode");
 }
 
 std::string_view pg_function_language_name(pg_function_language language) {
-    switch (language) {
-        case pg_function_language::plpgsql:
-            return "plpgsql";
-        case pg_function_language::sql:
-            return "sql";
-    }
-    throw std::invalid_argument("unknown function language");
+    constexpr std::array<std::string_view, 2> names{"plpgsql", "sql"};
+    return lookup_pg_enum(language, names, "unknown function language");
 }
 
 std::string_view pg_function_volatility_clause(pg_function_volatility volatility) {
-    switch (volatility) {
-        case pg_function_volatility::volatile_:
-            return {};
-        case pg_function_volatility::stable:
-            return " STABLE";
-        case pg_function_volatility::immutable:
-            return " IMMUTABLE";
-    }
-    throw std::invalid_argument("unknown function volatility");
+    constexpr std::array<std::string_view, 3> names{"", " STABLE", " IMMUTABLE"};
+    return lookup_pg_enum(volatility, names, "unknown function volatility");
 }
 
 std::string_view pg_trigger_timing_clause(pg_trigger_timing timing) {
-    switch (timing) {
-        case pg_trigger_timing::before:
-            return " BEFORE ";
-        case pg_trigger_timing::after:
-            return " AFTER ";
-        case pg_trigger_timing::instead_of:
-            return " INSTEAD OF ";
-    }
-    throw std::invalid_argument("unknown trigger timing");
+    constexpr std::array<std::string_view, 3> names{" BEFORE ", " AFTER ", " INSTEAD OF "};
+    return lookup_pg_enum(timing, names, "unknown trigger timing");
 }
 
 std::string_view pg_trigger_event_name(pg_trigger_event event) {
-    switch (event) {
-        case pg_trigger_event::insert:
-            return "INSERT";
-        case pg_trigger_event::update:
-            return "UPDATE";
-        case pg_trigger_event::delete_:
-            return "DELETE";
-        case pg_trigger_event::truncate:
-            return "TRUNCATE";
+    constexpr std::array<std::string_view, 4> names{"INSERT", "UPDATE", "DELETE", "TRUNCATE"};
+    return lookup_pg_enum(event, names, "unknown trigger event");
+}
+
+void append_drop_behavior(std::string& sql, pg_drop_behavior behavior) {
+    if (behavior == pg_drop_behavior::cascade) {
+        sql += " CASCADE";
+    } else if (behavior != pg_drop_behavior::restrict) {
+        throw std::invalid_argument("unknown drop behavior");
     }
-    throw std::invalid_argument("unknown trigger event");
+}
+
+std::string make_pg_drop_object_sql(schema_drop_object_kind kind, std::string_view name, const pg_drop_options& options) {
+    auto sql = make_schema_drop_object_sql(pg_driver, kind, name, options.if_exists_);
+    append_drop_behavior(sql, options.behavior_);
+    return sql;
+}
+
+std::string make_pg_drop_table_member_sql(std::string_view table, std::string_view clause, std::string_view member, const pg_drop_options& options) {
+    auto sql = begin_schema_alter_table(pg_driver, table, 56U + member.size());
+    sql += clause;
+    if (options.if_exists_) {
+        sql += "IF EXISTS ";
+    }
+    append_db_identifier(sql, member, pg_driver);
+    append_drop_behavior(sql, options.behavior_);
+    return sql;
 }
 
 void append_pg_dollar_body(std::string& output, std::string_view body) {
@@ -289,23 +268,37 @@ private:
     bool committed_{false};
 };
 
+template <typename fn_type>
+void append_guarded(std::string& target, std::size_t extra_reserve, fn_type&& write) {
+    procedure_append_guard guard(target, extra_reserve);
+    std::forward<fn_type>(write)();
+    guard.commit();
+}
+
+template <typename fn_type>
+void append_declaration(std::string& declarations, std::vector<std::string>& variables, std::string_view name, std::size_t extra_reserve, fn_type&& write) {
+    append_guarded(declarations, extra_reserve, [&] {
+        append_db_identifier(declarations, name, pg_driver);
+        std::forward<fn_type>(write)();
+        declarations += ";\n";
+        variables.emplace_back(name);
+    });
+}
+
+template <typename fn_type>
+void append_statement_line(std::string& statements, std::size_t extra_reserve, fn_type&& write) {
+    append_guarded(statements, extra_reserve, [&] {
+        std::forward<fn_type>(write)();
+        statements += ";\n";
+    });
+}
+
 }  // namespace
 
 // PostgreSQL pg_schema implementation.
 
 pg_schema::pg_schema() :
     schema_(db_schema_options{.driver_ = pg_driver}) {}
-
-void pg_schema::append_drop_behavior(std::string& sql, pg_drop_behavior behavior) const {
-    switch (behavior) {
-        case pg_drop_behavior::restrict:
-            return;
-        case pg_drop_behavior::cascade:
-            sql += " CASCADE";
-            return;
-    }
-    throw std::invalid_argument("unknown drop behavior");
-}
 
 void pg_schema::append_pg_column(std::string& sql, const pg_schema_column& column) const {
     const schema_column_render_input input{
@@ -355,9 +348,7 @@ void pg_schema::append_pg_constraint(std::string& sql, const pg_schema_constrain
 }
 
 void pg_schema::drop_schema(std::string_view name, const pg_drop_options& options) {
-    auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::schema, name, options.if_exists_);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_object_sql(schema_drop_object_kind::schema, name, options));
 }
 
 void pg_schema::create_table(const pg_table_definition& table) {
@@ -395,9 +386,7 @@ void pg_schema::create_table(const pg_table_definition& table) {
 }
 
 void pg_schema::drop_table(std::string_view table, const pg_drop_options& options) {
-    auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::table, table, options.if_exists_);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_object_sql(schema_drop_object_kind::table, table, options));
 }
 
 void pg_schema::add_column(std::string_view table, const pg_schema_column& column, const db_create_options& options) {
@@ -411,14 +400,7 @@ void pg_schema::add_column(std::string_view table, const pg_schema_column& colum
 }
 
 void pg_schema::drop_column(std::string_view table, std::string_view column, const pg_drop_options& options) {
-    auto sql = begin_schema_alter_table(pg_driver, table, 48U + column.size());
-    sql += " DROP COLUMN ";
-    if (options.if_exists_) {
-        sql += "IF EXISTS ";
-    }
-    append_db_identifier(sql, column, pg_driver);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_table_member_sql(table, " DROP COLUMN ", column, options));
 }
 
 void pg_schema::alter_column_type(std::string_view table, std::string_view column, const db_type_definition& type, const db_expr& using_value) {
@@ -449,14 +431,7 @@ void pg_schema::add_constraint(std::string_view table, const pg_schema_constrain
 }
 
 void pg_schema::drop_constraint(std::string_view table, std::string_view name, const pg_drop_options& options) {
-    auto sql = begin_schema_alter_table(pg_driver, table, 56U + name.size());
-    sql += " DROP CONSTRAINT ";
-    if (options.if_exists_) {
-        sql += "IF EXISTS ";
-    }
-    append_db_identifier(sql, name, pg_driver);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_table_member_sql(table, " DROP CONSTRAINT ", name, options));
 }
 
 void pg_schema::validate_constraint(std::string_view table, std::string_view name) {
@@ -585,9 +560,7 @@ void pg_schema::add_enum_value(std::string_view name, std::string_view value, co
 }
 
 void pg_schema::drop_enum(std::string_view name, const pg_drop_options& options) {
-    auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::type, name, options.if_exists_);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_object_sql(schema_drop_object_kind::type, name, options));
 }
 
 void pg_schema::create_extension(std::string_view name, const db_create_options& options) {
@@ -602,9 +575,7 @@ void pg_schema::create_extension(std::string_view name, const db_create_options&
 }
 
 void pg_schema::drop_view(std::string_view name, const pg_drop_options& options) {
-    auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::view, name, options.if_exists_);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_object_sql(schema_drop_object_kind::view, name, options));
 }
 
 void pg_schema::create_materialized_view(std::string_view name, const db_query& query) {
@@ -623,9 +594,7 @@ void pg_schema::create_materialized_view(std::string_view name, const pg_query& 
 }
 
 void pg_schema::drop_materialized_view(std::string_view name, const pg_drop_options& options) {
-    auto sql = make_schema_drop_object_sql(pg_driver, schema_drop_object_kind::materialized_view, name, options.if_exists_);
-    append_drop_behavior(sql, options.behavior_);
-    schema_.append(std::move(sql));
+    schema_.append(make_pg_drop_object_sql(schema_drop_object_kind::materialized_view, name, options));
 }
 
 void pg_schema::perform(const db_expr& expression) {
@@ -969,46 +938,38 @@ void pg_procedure::require_unique_variable(std::string_view name) const {
 
 void pg_procedure::declare_variable(const pg_variable_definition& variable) {
     require_unique_variable(variable.name_);
-    procedure_append_guard guard(declarations_, 32U + variable.name_.size());
-    append_db_identifier(declarations_, variable.name_, pg_driver);
-    declarations_ += ' ';
-    append_schema_column_type(declarations_, variable.type_, postgresql_dialect_policy);
-    if (!variable.default_value_.empty()) {
-        declarations_ += " := ";
-        append_expression(declarations_, variable.default_value_);
-    }
-    declarations_ += ";\n";
-    variables_.emplace_back(variable.name_);
-    guard.commit();
+    append_declaration(declarations_, variables_, variable.name_, 32U + variable.name_.size(), [&] {
+        declarations_ += ' ';
+        append_schema_column_type(declarations_, variable.type_, postgresql_dialect_policy);
+        if (!variable.default_value_.empty()) {
+            declarations_ += " := ";
+            append_expression(declarations_, variable.default_value_);
+        }
+    });
 }
 
 void pg_procedure::declare_row(std::string_view name, std::string_view table_value) {
     require_unique_variable(name);
-    procedure_append_guard guard(declarations_, 16U + name.size() + table_value.size());
-    append_db_identifier(declarations_, name, pg_driver);
-    declarations_ += ' ';
-    append_db_qualified_identifier(declarations_, table_value, pg_driver);
-    declarations_ += "%ROWTYPE;\n";
-    variables_.emplace_back(name);
-    guard.commit();
+    append_declaration(declarations_, variables_, name, 16U + name.size() + table_value.size(), [&] {
+        declarations_ += ' ';
+        append_db_qualified_identifier(declarations_, table_value, pg_driver);
+        declarations_ += "%ROWTYPE";
+    });
 }
 
 void pg_procedure::declare_record(std::string_view name) {
     require_unique_variable(name);
-    procedure_append_guard guard(declarations_, name.size() + 11U);
-    append_db_identifier(declarations_, name, pg_driver);
-    declarations_ += " RECORD;\n";
-    variables_.emplace_back(name);
-    guard.commit();
+    append_declaration(declarations_, variables_, name, name.size() + 11U, [&] {
+        declarations_ += " RECORD";
+    });
 }
 
 void pg_procedure::assign(std::string_view target, const db_expr& value) {
-    procedure_append_guard guard(statements_, 32U + target.size());
-    append_db_qualified_identifier(statements_, target, pg_driver);
-    statements_ += " := ";
-    append_expression(statements_, value);
-    statements_ += ";\n";
-    guard.commit();
+    append_statement_line(statements_, 32U + target.size(), [&] {
+        append_db_qualified_identifier(statements_, target, pg_driver);
+        statements_ += " := ";
+        append_expression(statements_, value);
+    });
 }
 
 void pg_procedure::select_into(const db_query& query, argument_list<std::string_view> target_list, pg_select_into_mode mode) {
@@ -1019,19 +980,18 @@ void pg_procedure::select_into(const db_query& query, argument_list<std::string_
     if (targets.empty() || !query.returns_rows()) {
         throw std::invalid_argument("SELECT INTO requires returned rows and target variables");
     }
-    procedure_append_guard guard(statements_, 0);
-    detail::append_db_literal_query(statements_, query, pg_driver);
-    statements_ += mode == pg_select_into_mode::strict ? " INTO STRICT " : " INTO ";
-    bool first = true;
-    for (const auto target : targets) {
-        if (!first) {
-            statements_ += ", ";
+    append_statement_line(statements_, 0, [&] {
+        detail::append_db_literal_query(statements_, query, pg_driver);
+        statements_ += mode == pg_select_into_mode::strict ? " INTO STRICT " : " INTO ";
+        bool first = true;
+        for (const auto target : targets) {
+            if (!first) {
+                statements_ += ", ";
+            }
+            first = false;
+            append_db_qualified_identifier(statements_, target, pg_driver);
         }
-        first = false;
-        append_db_qualified_identifier(statements_, target, pg_driver);
-    }
-    statements_ += ";\n";
-    guard.commit();
+    });
 }
 
 void pg_procedure::select_into(const pg_query& query, argument_list<std::string_view> target_list, pg_select_into_mode mode) {
@@ -1042,10 +1002,9 @@ void pg_procedure::execute(const db_query& query) {
     if (query.returns_rows()) {
         throw std::invalid_argument("procedure execute requires a command; consume returned rows with select_into");
     }
-    procedure_append_guard guard(statements_, 0);
-    detail::append_db_literal_query(statements_, query, pg_driver);
-    statements_ += ";\n";
-    guard.commit();
+    append_statement_line(statements_, 0, [&] {
+        detail::append_db_literal_query(statements_, query, pg_driver);
+    });
 }
 
 void pg_procedure::execute(const pg_query& query) {
@@ -1053,10 +1012,9 @@ void pg_procedure::execute(const pg_query& query) {
 }
 
 void pg_procedure::perform(const db_expr& expression) {
-    procedure_append_guard guard(statements_, 48U);
-    append_pg_perform_statement(statements_, expression);
-    statements_ += ";\n";
-    guard.commit();
+    append_statement_line(statements_, 48U, [&] {
+        append_pg_perform_statement(statements_, expression);
+    });
 }
 
 void pg_procedure::apply(const pg_schema& schema) {
@@ -1066,32 +1024,32 @@ void pg_procedure::apply(const pg_schema& schema) {
             throw std::invalid_argument("nontransactional schema operations cannot run in a procedure");
         }
     }
-    procedure_append_guard guard(statements_, 0);
-    for (const auto& statement : statements) {
-        statements_ += statement.sql_;
-        statements_ += ";\n";
-    }
-    guard.commit();
+    append_guarded(statements_, 0, [&] {
+        for (const auto& statement : statements) {
+            statements_ += statement.sql_;
+            statements_ += ";\n";
+        }
+    });
 }
 
 void pg_procedure::begin_if(const db_expr& condition) {
-    procedure_append_guard guard(statements_, 48U);
-    statements_ += "IF ";
-    append_expression(statements_, condition);
-    statements_ += " THEN\n";
-    blocks_.push_back(block_type::if_);
-    guard.commit();
+    append_guarded(statements_, 48U, [&] {
+        statements_ += "IF ";
+        append_expression(statements_, condition);
+        statements_ += " THEN\n";
+        blocks_.push_back(block_type::if_);
+    });
 }
 
 void pg_procedure::else_if(const db_expr& condition) {
     if (blocks_.empty() || blocks_.back() != block_type::if_) {
         throw std::invalid_argument("ELSEIF requires an open IF without ELSE");
     }
-    procedure_append_guard guard(statements_, 48U);
-    statements_ += "ELSIF ";
-    append_expression(statements_, condition);
-    statements_ += " THEN\n";
-    guard.commit();
+    append_guarded(statements_, 48U, [&] {
+        statements_ += "ELSIF ";
+        append_expression(statements_, condition);
+        statements_ += " THEN\n";
+    });
 }
 
 void pg_procedure::otherwise() {
@@ -1111,10 +1069,10 @@ void pg_procedure::end_if() {
 }
 
 void pg_procedure::begin_block() {
-    procedure_append_guard guard(statements_, 6U);
-    statements_ += "BEGIN\n";
-    blocks_.push_back(block_type::begin);
-    guard.commit();
+    append_guarded(statements_, 6U, [&] {
+        statements_ += "BEGIN\n";
+        blocks_.push_back(block_type::begin);
+    });
 }
 
 void pg_procedure::catch_sql_state(std::string_view state_value) {
@@ -1123,12 +1081,12 @@ void pg_procedure::catch_sql_state(std::string_view state_value) {
     }
     require_sql_state(state_value);
     const std::string_view prefix = blocks_.back() == block_type::begin ? "EXCEPTION\nWHEN SQLSTATE " : "WHEN SQLSTATE ";
-    procedure_append_guard guard(statements_, prefix.size() + 20U);
-    statements_.append(prefix);
-    append_db_string_literal(statements_, state_value, postgresql_dialect_policy);
-    statements_ += " THEN\nNULL;\n";
-    blocks_.back() = block_type::exception;
-    guard.commit();
+    append_guarded(statements_, prefix.size() + 20U, [&] {
+        statements_.append(prefix);
+        append_db_string_literal(statements_, state_value, postgresql_dialect_policy);
+        statements_ += " THEN\nNULL;\n";
+        blocks_.back() = block_type::exception;
+    });
 }
 
 void pg_procedure::end_block() {
@@ -1143,14 +1101,14 @@ void pg_procedure::begin_for_query(std::string_view target, const db_query& quer
     if (!query.returns_rows()) {
         throw std::invalid_argument("FOR IN query loop requires a row-returning query");
     }
-    procedure_append_guard guard(statements_, 0);
-    statements_.append("FOR ");
-    append_db_identifier(statements_, target, pg_driver);
-    statements_.append(" IN ");
-    detail::append_db_literal_query(statements_, query, pg_driver);
-    statements_.append(" LOOP\n");
-    blocks_.push_back(block_type::loop);
-    guard.commit();
+    append_guarded(statements_, 0, [&] {
+        statements_.append("FOR ");
+        append_db_identifier(statements_, target, pg_driver);
+        statements_.append(" IN ");
+        detail::append_db_literal_query(statements_, query, pg_driver);
+        statements_.append(" LOOP\n");
+        blocks_.push_back(block_type::loop);
+    });
 }
 
 void pg_procedure::begin_for_query(std::string_view target, const pg_query& query) {
@@ -1158,18 +1116,18 @@ void pg_procedure::begin_for_query(std::string_view target, const pg_query& quer
 }
 
 void pg_procedure::begin_foreach(std::string_view target, const db_expr& array, unsigned slice) {
-    procedure_append_guard guard(statements_, 48U + target.size());
-    statements_ += "FOREACH ";
-    append_db_identifier(statements_, target, pg_driver);
-    if (slice > 0) {
-        statements_ += " SLICE ";
-        detail::append_db_number(statements_, static_cast<std::uint64_t>(slice));
-    }
-    statements_ += " IN ARRAY ";
-    append_expression(statements_, array);
-    statements_ += " LOOP\n";
-    blocks_.push_back(block_type::loop);
-    guard.commit();
+    append_guarded(statements_, 48U + target.size(), [&] {
+        statements_ += "FOREACH ";
+        append_db_identifier(statements_, target, pg_driver);
+        if (slice > 0) {
+            statements_ += " SLICE ";
+            detail::append_db_number(statements_, static_cast<std::uint64_t>(slice));
+        }
+        statements_ += " IN ARRAY ";
+        append_expression(statements_, array);
+        statements_ += " LOOP\n";
+        blocks_.push_back(block_type::loop);
+    });
 }
 
 void pg_procedure::end_loop() {
@@ -1182,49 +1140,45 @@ void pg_procedure::end_loop() {
 
 void pg_procedure::execute_dynamic(const db_expr& command, argument_list<db_expr> using_arg_list) {
     const auto using_args = using_arg_list.span();
-    procedure_append_guard guard(statements_, 48U + using_args.size() * 24U);
-    statements_ += "EXECUTE ";
-    append_expression(statements_, command);
-    if (!using_args.empty()) {
-        statements_ += " USING ";
-        for (std::size_t i = 0; i < using_args.size(); ++i) {
-            if (i != 0) {
-                statements_ += ", ";
+    append_statement_line(statements_, 48U + using_args.size() * 24U, [&] {
+        statements_ += "EXECUTE ";
+        append_expression(statements_, command);
+        if (!using_args.empty()) {
+            statements_ += " USING ";
+            for (std::size_t i = 0; i < using_args.size(); ++i) {
+                if (i != 0) {
+                    statements_ += ", ";
+                }
+                append_expression(statements_, using_args[i]);
             }
-            append_expression(statements_, using_args[i]);
         }
-    }
-    statements_ += ";\n";
-    guard.commit();
+    });
 }
 
 void pg_procedure::lock_table(std::string_view table, pg_table_lock_mode mode, pg_lock_wait wait) {
-    procedure_append_guard guard(statements_, 48U + table.size());
-    append_pg_lock_table_statement(statements_, table, mode, wait);
-    statements_.append(";\n");
-    guard.commit();
+    append_statement_line(statements_, 48U + table.size(), [&] {
+        append_pg_lock_table_statement(statements_, table, mode, wait);
+    });
 }
 
 void pg_procedure::return_value(const db_expr& expression) {
-    procedure_append_guard guard(statements_, 32U);
-    statements_ += "RETURN";
-    if (!expression.empty()) {
-        statements_ += ' ';
-        append_expression(statements_, expression);
-    }
-    statements_ += ";\n";
-    guard.commit();
+    append_statement_line(statements_, 32U, [&] {
+        statements_ += "RETURN";
+        if (!expression.empty()) {
+            statements_ += ' ';
+            append_expression(statements_, expression);
+        }
+    });
 }
 
 void pg_procedure::raise_exception(std::string_view message, std::string_view sql_state) {
     require_sql_state(sql_state);
-    procedure_append_guard guard(statements_, 56U + message.size() + sql_state.size());
-    statements_ += "RAISE EXCEPTION USING MESSAGE = ";
-    append_db_string_literal(statements_, message, postgresql_dialect_policy);
-    statements_ += ", ERRCODE = ";
-    append_db_string_literal(statements_, sql_state, postgresql_dialect_policy);
-    statements_ += ";\n";
-    guard.commit();
+    append_statement_line(statements_, 56U + message.size() + sql_state.size(), [&] {
+        statements_ += "RAISE EXCEPTION USING MESSAGE = ";
+        append_db_string_literal(statements_, message, postgresql_dialect_policy);
+        statements_ += ", ERRCODE = ";
+        append_db_string_literal(statements_, sql_state, postgresql_dialect_policy);
+    });
 }
 
 std::string pg_procedure::body() const {

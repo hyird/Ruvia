@@ -40,7 +40,7 @@
 #include "ruvia/websocket_protocol.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "http3_test_client.h"
@@ -656,12 +656,12 @@ void reject_invalid_extended_connect([[maybe_unused]] const target& destination,
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 1, 0, {});
         std::string block;
         for (const auto& field : std::array<std::pair<std::string_view, std::string_view>, 7>{{{":method", "CONNECT"}, {":protocol", "websocket"}, {":scheme", "https"}, {":authority", destination.authority_}, {":path", "/invalid-version"}, {"sec-websocket-version", "12"}, {"sec-websocket-protocol", "standalone.v1"}}}) {
-            ruvia::hpack_encoder::encode_header(block, field.first, field.second);
+            ruvia::test::hpack_encoder::encode_header(block, field.first, field.second);
         }
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, 1, block);
         asio::write(stream, asio::buffer(wire));
         block.clear();
-        ruvia::hpack_decoder decoder;
+        ruvia::test::hpack_decoder decoder;
         bool ended = false;
         for (;;) {
             const auto frame = ruvia::test::read_frame(stream, deadline);
@@ -691,7 +691,7 @@ void reject_invalid_extended_connect([[maybe_unused]] const target& destination,
                 }
                 return true;
             });
-            EXPECT_EQ(error, ruvia::hpack_decode_status::accepted);
+            EXPECT_EQ(error, ruvia::test::hpack_decode_status::accepted);
             EXPECT_TRUE(status);
             EXPECT_TRUE(version);
             while (!ended) {

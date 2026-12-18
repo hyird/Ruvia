@@ -156,45 +156,24 @@ public:
         return pg_expr::iregex(to_expr(), pattern);
     }
 
-    [[nodiscard]] db_predicate array_contains(argument_list<std::conditional_t<is_array, array_in_value_type, int>> values) const
-        requires is_array
-    {
-        return compare_array(detail::db_binary_op::array_contains, values.span());
+#define RUVIA_DETAIL_PG_ARRAY_OP(name, op)                                                                                                   \
+    [[nodiscard]] db_predicate name(argument_list<std::conditional_t<is_array, array_in_value_type, int>> values) const                      \
+        requires is_array                                                                                                                    \
+    {                                                                                                                                        \
+        return compare_array(detail::db_binary_op::op, values.span());                                                                       \
+    }                                                                                                                                        \
+    template <std::ranges::contiguous_range range_type>                                                                                      \
+        requires is_array && std::ranges::sized_range<range_type> &&                                                                         \
+        (!std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, array_in_value_type>) &&                                    \
+        db_parameter<const std::ranges::range_value_t<range_type>&>                                                                          \
+    [[nodiscard]] db_predicate name(range_type&& values) const {                                                                             \
+        using element_type = std::remove_cv_t<std::ranges::range_value_t<range_type>>;                                                       \
+        return compare_array(detail::db_binary_op::op, std::span<const element_type>(std::ranges::data(values), std::ranges::size(values))); \
     }
-    template <std::ranges::contiguous_range range_type>
-        requires is_array && std::ranges::sized_range<range_type> &&
-        (!std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, array_in_value_type>) &&
-        db_parameter<const std::ranges::range_value_t<range_type>&>
-    [[nodiscard]] db_predicate array_contains(range_type&& values) const {
-        using element_type = std::remove_cv_t<std::ranges::range_value_t<range_type>>;
-        return compare_array(detail::db_binary_op::array_contains, std::span<const element_type>(std::ranges::data(values), std::ranges::size(values)));
-    }
-    [[nodiscard]] db_predicate array_contained_by(argument_list<std::conditional_t<is_array, array_in_value_type, int>> values) const
-        requires is_array
-    {
-        return compare_array(detail::db_binary_op::array_contained_by, values.span());
-    }
-    template <std::ranges::contiguous_range range_type>
-        requires is_array && std::ranges::sized_range<range_type> &&
-        (!std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, array_in_value_type>) &&
-        db_parameter<const std::ranges::range_value_t<range_type>&>
-    [[nodiscard]] db_predicate array_contained_by(range_type&& values) const {
-        using element_type = std::remove_cv_t<std::ranges::range_value_t<range_type>>;
-        return compare_array(detail::db_binary_op::array_contained_by, std::span<const element_type>(std::ranges::data(values), std::ranges::size(values)));
-    }
-    [[nodiscard]] db_predicate array_overlap(argument_list<std::conditional_t<is_array, array_in_value_type, int>> values) const
-        requires is_array
-    {
-        return compare_array(detail::db_binary_op::array_overlap, values.span());
-    }
-    template <std::ranges::contiguous_range range_type>
-        requires is_array && std::ranges::sized_range<range_type> &&
-        (!std::same_as<std::remove_cv_t<std::ranges::range_value_t<range_type>>, array_in_value_type>) &&
-        db_parameter<const std::ranges::range_value_t<range_type>&>
-    [[nodiscard]] db_predicate array_overlap(range_type&& values) const {
-        using element_type = std::remove_cv_t<std::ranges::range_value_t<range_type>>;
-        return compare_array(detail::db_binary_op::array_overlap, std::span<const element_type>(std::ranges::data(values), std::ranges::size(values)));
-    }
+    RUVIA_DETAIL_PG_ARRAY_OP(array_contains, array_contains)
+    RUVIA_DETAIL_PG_ARRAY_OP(array_contained_by, array_contained_by)
+    RUVIA_DETAIL_PG_ARRAY_OP(array_overlap, array_overlap)
+#undef RUVIA_DETAIL_PG_ARRAY_OP
 
     [[nodiscard]] db_predicate json_contains(std::string_view json_text) const {
         return pg_expr::json_contains(to_expr(), json_text);
@@ -301,134 +280,52 @@ public:
     using base_type::join;
     using base_type::join_using;
 
-    pg_query& from(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& from(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from(table, alias));
+#define RUVIA_DETAIL_PG_FLUENT_DECL(name, params, args) \
+    pg_query& name params& RUVIA_LIFETIMEBOUND;         \
+    pg_query&& name params&& RUVIA_LIFETIMEBOUND {      \
+        return std::move(name args);                    \
     }
-    template <typename source_type>
-    pg_query& from(const db_query_clauses<source_type>& query, std::string_view alias, const pg_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        return from_query(query.target_query(), alias, options);
+#define RUVIA_DETAIL_PG_FLUENT_INLINE(name, params, ...) \
+    pg_query& name params& RUVIA_LIFETIMEBOUND {         \
+        return __VA_ARGS__;                              \
+    }                                                    \
+    pg_query&& name params&& RUVIA_LIFETIMEBOUND {       \
+        return std::move(__VA_ARGS__);                   \
     }
-    template <typename source_type>
-    pg_query&& from(const db_query_clauses<source_type>& query, std::string_view alias, const pg_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from(query, alias, options));
+#define RUVIA_DETAIL_PG_FLUENT_T(name, params, ...) \
+    template <typename source_type>                 \
+    pg_query& name params& RUVIA_LIFETIMEBOUND {    \
+        return __VA_ARGS__;                         \
+    }                                               \
+    template <typename source_type>                 \
+    pg_query&& name params&& RUVIA_LIFETIMEBOUND {  \
+        return std::move(__VA_ARGS__);              \
     }
-    template <typename source_type>
-    pg_query& from(db_query_clauses<source_type>&& query, std::string_view alias, const pg_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        return from_query(std::move(query.target_query()), alias, options);
-    }
-    template <typename source_type>
-    pg_query&& from(db_query_clauses<source_type>&& query, std::string_view alias, const pg_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from(std::move(query), alias, options));
-    }
-    pg_query& from_function(const db_expr& function, std::string_view alias, const pg_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& from_function(const db_expr& function, std::string_view alias, const pg_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(from_function(function, alias, options));
-    }
-    pg_query& join(pg_join_type type, std::string_view table, const db_expr& on = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& join(pg_join_type type, std::string_view table, const db_expr& on = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, table, on));
-    }
-    pg_query& join(pg_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& join(pg_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, table, alias, on));
-    }
-    pg_query& join_using(pg_join_type type, std::string_view table, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND;
-    pg_query&& join_using(pg_join_type type, std::string_view table, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_using(type, table, using_columns.span()));
-    }
-    pg_query& join_using(pg_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) & RUVIA_LIFETIMEBOUND;
-    pg_query&& join_using(pg_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_using(type, table, alias, using_columns.span()));
-    }
-    template <typename source_type>
-    pg_query& join(pg_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        return join_query(type, query.target_query(), alias, on, options);
-    }
-    template <typename source_type>
-    pg_query&& join(pg_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, query, alias, on, options));
-    }
-    template <typename source_type>
-    pg_query& join(pg_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        return join_query(type, std::move(query.target_query()), alias, on, options);
-    }
-    template <typename source_type>
-    pg_query&& join(pg_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join(type, std::move(query), alias, on, options));
-    }
-    pg_query& join_function(pg_join_type type, const db_expr& function, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& join_function(pg_join_type type, const db_expr& function, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(join_function(type, function, alias, on, options));
-    }
-    pg_query& distinct_on(argument_list<db_expr> expressions) & RUVIA_LIFETIMEBOUND;
-    pg_query&& distinct_on(argument_list<db_expr> expressions) && RUVIA_LIFETIMEBOUND {
-        return std::move(distinct_on(expressions.span()));
-    }
-    pg_query& lock(const pg_lock_options& options) & RUVIA_LIFETIMEBOUND;
-    pg_query&& lock(const pg_lock_options& options) && RUVIA_LIFETIMEBOUND {
-        return std::move(lock(options));
-    }
-    template <typename source_type>
-    pg_query& with(std::string_view name, const db_query_clauses<source_type>& query, const pg_cte_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        return with_query(name, query.target_query(), options);
-    }
-    template <typename source_type>
-    pg_query&& with(std::string_view name, const db_query_clauses<source_type>& query, const pg_cte_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(with(name, query, options));
-    }
-    template <typename source_type>
-    pg_query& with(std::string_view name, db_query_clauses<source_type>&& query, const pg_cte_options& options = {}) & RUVIA_LIFETIMEBOUND {
-        return with_query(name, std::move(query.target_query()), options);
-    }
-    template <typename source_type>
-    pg_query&& with(std::string_view name, db_query_clauses<source_type>&& query, const pg_cte_options& options = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(with(name, std::move(query), options));
-    }
-    template <typename source_type>
-    pg_query& combine(pg_set_operation operation, const db_query_clauses<source_type>& query) & RUVIA_LIFETIMEBOUND {
-        return combine_query(operation, query.target_query());
-    }
-    template <typename source_type>
-    pg_query&& combine(pg_set_operation operation, const db_query_clauses<source_type>& query) && RUVIA_LIFETIMEBOUND {
-        return std::move(combine(operation, query));
-    }
-    template <typename source_type>
-    pg_query& combine(pg_set_operation operation, db_query_clauses<source_type>&& query) & RUVIA_LIFETIMEBOUND {
-        return combine_query(operation, std::move(query.target_query()));
-    }
-    template <typename source_type>
-    pg_query&& combine(pg_set_operation operation, db_query_clauses<source_type>&& query) && RUVIA_LIFETIMEBOUND {
-        return std::move(combine(operation, std::move(query)));
-    }
-    pg_query& on_conflict(const pg_conflict_options& conflict) & RUVIA_LIFETIMEBOUND;
-    pg_query&& on_conflict(const pg_conflict_options& conflict) && RUVIA_LIFETIMEBOUND {
-        return std::move(on_conflict(conflict));
-    }
-    pg_query& update_from(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& update_from(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(update_from(table, alias));
-    }
-    template <typename source_type>
-    pg_query& update_from(const db_query_clauses<source_type>& query, std::string_view alias) & RUVIA_LIFETIMEBOUND {
-        return update_from_query(query.target_query(), alias);
-    }
-    template <typename source_type>
-    pg_query&& update_from(const db_query_clauses<source_type>& query, std::string_view alias) && RUVIA_LIFETIMEBOUND {
-        return std::move(update_from(query, alias));
-    }
-    pg_query& delete_using(std::string_view table, std::string_view alias = {}) & RUVIA_LIFETIMEBOUND;
-    pg_query&& delete_using(std::string_view table, std::string_view alias = {}) && RUVIA_LIFETIMEBOUND {
-        return std::move(delete_using(table, alias));
-    }
-    template <typename source_type>
-    pg_query& delete_using(const db_query_clauses<source_type>& query, std::string_view alias) & RUVIA_LIFETIMEBOUND {
-        return delete_using_query(query.target_query(), alias);
-    }
-    template <typename source_type>
-    pg_query&& delete_using(const db_query_clauses<source_type>& query, std::string_view alias) && RUVIA_LIFETIMEBOUND {
-        return std::move(delete_using(query, alias));
-    }
+    RUVIA_DETAIL_PG_FLUENT_INLINE(from, (std::string_view table, std::string_view alias = {}), base_type::from(table, alias))
+    RUVIA_DETAIL_PG_FLUENT_T(from, (const db_query_clauses<source_type>& query, std::string_view alias, const pg_source_options& options = {}), from_query(query.target_query(), alias, options))
+    RUVIA_DETAIL_PG_FLUENT_T(from, (db_query_clauses<source_type> && query, std::string_view alias, const pg_source_options& options = {}), from_query(std::move(query.target_query()), alias, options))
+    RUVIA_DETAIL_PG_FLUENT_DECL(from_function, (const db_expr& function, std::string_view alias, const pg_source_options& options = {}), (function, alias, options))
+    RUVIA_DETAIL_PG_FLUENT_DECL(join, (pg_join_type type, std::string_view table, const db_expr& on = {}), (type, table, on))
+    RUVIA_DETAIL_PG_FLUENT_DECL(join, (pg_join_type type, std::string_view table, std::string_view alias, const db_expr& on = {}), (type, table, alias, on))
+    RUVIA_DETAIL_PG_FLUENT_DECL(join_using, (pg_join_type type, std::string_view table, argument_list<std::string_view> using_columns), (type, table, using_columns.span()))
+    RUVIA_DETAIL_PG_FLUENT_DECL(join_using, (pg_join_type type, std::string_view table, std::string_view alias, argument_list<std::string_view> using_columns), (type, table, alias, using_columns.span()))
+    RUVIA_DETAIL_PG_FLUENT_T(join, (pg_join_type type, const db_query_clauses<source_type>& query, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}), join_query(type, query.target_query(), alias, on, options))
+    RUVIA_DETAIL_PG_FLUENT_T(join, (pg_join_type type, db_query_clauses<source_type>&& query, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}), join_query(type, std::move(query.target_query()), alias, on, options))
+    RUVIA_DETAIL_PG_FLUENT_DECL(join_function, (pg_join_type type, const db_expr& function, std::string_view alias, const db_expr& on = {}, const pg_source_options& options = {}), (type, function, alias, on, options))
+    RUVIA_DETAIL_PG_FLUENT_DECL(distinct_on, (argument_list<db_expr> expressions), (expressions.span()))
+    RUVIA_DETAIL_PG_FLUENT_DECL(lock, (const pg_lock_options& options), (options))
+    RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, const db_query_clauses<source_type>& query, const pg_cte_options& options = {}), with_query(name, query.target_query(), options))
+    RUVIA_DETAIL_PG_FLUENT_T(with, (std::string_view name, db_query_clauses<source_type>&& query, const pg_cte_options& options = {}), with_query(name, std::move(query.target_query()), options))
+    RUVIA_DETAIL_PG_FLUENT_T(combine, (pg_set_operation operation, const db_query_clauses<source_type>& query), combine_query(operation, query.target_query()))
+    RUVIA_DETAIL_PG_FLUENT_T(combine, (pg_set_operation operation, db_query_clauses<source_type>&& query), combine_query(operation, std::move(query.target_query())))
+    RUVIA_DETAIL_PG_FLUENT_DECL(on_conflict, (const pg_conflict_options& conflict), (conflict))
+    RUVIA_DETAIL_PG_FLUENT_DECL(update_from, (std::string_view table, std::string_view alias = {}), (table, alias))
+    RUVIA_DETAIL_PG_FLUENT_T(update_from, (const db_query_clauses<source_type>& query, std::string_view alias), update_from_query(query.target_query(), alias))
+    RUVIA_DETAIL_PG_FLUENT_DECL(delete_using, (std::string_view table, std::string_view alias = {}), (table, alias))
+    RUVIA_DETAIL_PG_FLUENT_T(delete_using, (const db_query_clauses<source_type>& query, std::string_view alias), delete_using_query(query.target_query(), alias))
+#undef RUVIA_DETAIL_PG_FLUENT_T
+#undef RUVIA_DETAIL_PG_FLUENT_INLINE
+#undef RUVIA_DETAIL_PG_FLUENT_DECL
 
     [[nodiscard]] db_statement compile(db_parameter_mode mode = db_parameter_mode::bound) const;
 

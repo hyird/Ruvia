@@ -16,10 +16,10 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
-#include "ruvia/http2_hpack.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
+#include "support/http2_hpack_fixture.h"
 
 namespace ruvia::test::http2 {
 

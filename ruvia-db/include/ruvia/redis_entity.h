@@ -516,9 +516,13 @@ public:
     ~redis_predicate() = default;
     [[nodiscard]] bool empty() const noexcept;
     redis_predicate& and_where(const redis_predicate& other) & RUVIA_LIFETIMEBOUND;
-    redis_predicate&& and_where(const redis_predicate& other) && RUVIA_LIFETIMEBOUND;
+    redis_predicate&& and_where(const redis_predicate& other) && RUVIA_LIFETIMEBOUND {
+        return std::move(and_where(other));
+    }
     redis_predicate& or_where(const redis_predicate& other) & RUVIA_LIFETIMEBOUND;
-    redis_predicate&& or_where(const redis_predicate& other) && RUVIA_LIFETIMEBOUND;
+    redis_predicate&& or_where(const redis_predicate& other) && RUVIA_LIFETIMEBOUND {
+        return std::move(or_where(other));
+    }
     friend redis_predicate operator&&(redis_predicate left, const redis_predicate& right);
     friend redis_predicate operator||(redis_predicate left, const redis_predicate& right);
     [[nodiscard]] redis_predicate operator!() const;

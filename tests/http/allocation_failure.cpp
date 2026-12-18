@@ -32,7 +32,7 @@
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "http2_fixture.h"
 #include "ruvia/http2_connection.h"
-#include "ruvia/http2_hpack.h"
+#include "support/http2_hpack_fixture.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "quic_fixture.h"
@@ -434,8 +434,8 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         constexpr auto stream_id = 1U;
         constexpr auto end_headers_and_stream = 0x5;
         std::string block;
-        ruvia::hpack_encoder::encode_header(block, ":method", "CONNECT");
-        ruvia::hpack_encoder::encode_header(block, ":authority", "example.test:443");
+        ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "example.test:443");
         std::string wire;
         ruvia::test::http2::append_frame(wire, ruvia::http2_frame_type::headers, end_headers_and_stream, stream_id, block);
         // Acceptance appends a FIN behind another request's still-queued DATA and end.
@@ -529,72 +529,6 @@ TEST(Ruvia, http2_omitted_framing_hint_does_not_grow_warmed_response_fields) {
     const auto hinted = exercise_warmed_outbound_compression(reference.allocations_, "chunked");
     EXPECT_FALSE(hinted.failed_);
     EXPECT_FALSE(hinted.terminal_);
-}
-
-TEST(Ruvia, hpack_decoder_preserves_callback_failure_when_draining_runs_out_of_memory) {
-    constexpr std::string_view block = "\x82\x40\x01x\x01y";
-    struct callback_failure final {};
-    for (const bool fail_callback : {false, true}) {
-        ruvia::hpack_decoder decoder;
-        const auto decode = [&] {
-            // Only the second field needs literal storage. Arm the fault
-            // after the static index has reached the application.
-            std::optional<allocation_scope> fault;
-            (void)decoder.decode(block, [&](auto, auto) {
-                fault.emplace(0);
-                if (fail_callback) {
-                    throw callback_failure{};
-                }
-                return true;
-            });
-        };
-        if (fail_callback) {
-            EXPECT_THROW(decode(), callback_failure);
-        } else {
-            EXPECT_THROW(decode(), std::bad_alloc);
-        }
-        const auto accept = [](auto, auto) {
-            return true;
-        };
-        EXPECT_EQ(decoder.decode("\x82", accept), ruvia::hpack_decode_status::compression_error);
-        decoder.reset();
-        EXPECT_EQ(decoder.decode(block, accept), ruvia::hpack_decode_status::accepted);
-    }
-}
-
-TEST(Ruvia, hpack_bulk_encoding_of_one_field_needs_no_extra_allocation) {
-    const std::array fields{ruvia::http_header_view{":method", "GET"}};
-    ruvia::hpack_encoder single_field;
-    std::string reference;
-    reference.reserve(256);
-    std::size_t allocation_budget = 0;
-    {
-        // Account for allocations inside nghttp2 without pinning their count.
-        const allocation_scope scope((std::numeric_limits<std::size_t>::max)());
-        single_field.encode_field(reference, fields.front().name(), fields.front().value());
-        allocation_budget = allocation_index;
-    }
-
-    ruvia::hpack_encoder encoder;
-    std::string output;
-    output.reserve(256);
-    {
-        const allocation_scope scope(allocation_budget);
-        encoder.encode_headers(output, fields);
-    }
-    ruvia::hpack_decoder decoder;
-    std::size_t received = 0;
-    EXPECT_EQ(decoder.decode(output, [&](std::string_view name, std::string_view value) {
-        if (received == fields.size()) {
-            return false;
-        }
-        EXPECT_EQ(name, fields[received].name());
-        EXPECT_EQ(value, fields[received].value());
-        ++received;
-        return true;
-    }),
-        ruvia::hpack_decode_status::accepted);
-    EXPECT_EQ(received, fields.size());
 }
 #endif
 

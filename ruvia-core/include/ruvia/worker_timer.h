@@ -54,13 +54,9 @@ enum class worker_timer_status : std::uint8_t {
     cancelled,
 };
 
-// Borrowed timer token. A registration is bound to the worker of its most
-// recent schedule() until that timer expires, is cancelled, or is
-// released by cancel()/cancel_and_notify(). Rescheduling while registration
-// is in progress or the timer is still pending throws std::logic_error. Once
-// it has expired or been cancelled, it may be scheduled on another worker;
-// that worker observes the release with acquire/release ordering, so a caller
-// that learned of the expiry through its completion may reuse it.
+// Address-stable timer token bound to the worker of its most recent schedule()
+// until expiry, cancellation, or release. Rescheduling while pending throws
+// std::logic_error; destruction quietly cancels.
 class worker_timer_registration final {
 public:
     worker_timer_registration() noexcept = default;
@@ -71,29 +67,18 @@ public:
     worker_timer_registration(worker_timer_registration&&) = delete;
     worker_timer_registration& operator=(worker_timer_registration&&) = delete;
 
-    // Destruction quietly cancels a still-pending timer. Shutdown is a normal
-    // state, not a failure: once that worker's timer queue has stopped (even
-    // while the completion is being moved in), returns false and stores
-    // nothing. Destroying the registration during that move also withdraws
-    // the attempt; a replacement at the same address is independent.
-    // Rescheduling a still-pending registration throws std::logic_error;
-    // an empty worker_ref or empty completion throws std::invalid_argument.
+    // Must run on `worker`. Returns false once the timer queue stopped; throws
+    // logic_error if already active, invalid_argument on empty worker/completion.
     [[nodiscard]] bool schedule(const worker_ref& worker, std::chrono::steady_clock::time_point deadline, move_only_function<void(worker_timer_status) noexcept> completion) &;
     bool schedule(const worker_ref&, std::chrono::steady_clock::time_point, move_only_function<void(worker_timer_status) noexcept>) && = delete;
 
-    // Suppresses a completion not yet claimed by the worker. Remote quiet
-    // cancellation is not a barrier for an already claimed callback: any
-    // borrowed captures must outlive it. Destruction does the same.
+    // Quietly suppresses an unclaimed completion (not a barrier for remote runs).
     void cancel() noexcept;
-    // Removes the registration and delivers worker_timer_status::cancelled,
-    // for a completion that must run to resume or release its waiter. On the
-    // worker's own thread the completion is posted rather than re-entered.
+    // Removes registration and delivers cancelled (posted on worker to avoid reentry).
     void cancel_and_notify() noexcept;
-    // Gets a handle to an active timer; throws std::logic_error after it retires.
+    // Active handle; throws std::logic_error once retired.
     [[nodiscard]] worker_timer_cancellation cancellation() const&;
     worker_timer_cancellation cancellation() const&& = delete;
-    // Expiry consumes the queue entry without writing through this borrowed
-    // registration; its stable owner releases or reuses the token afterwards.
     [[nodiscard]] bool registered() const noexcept;
 
 private:
@@ -112,17 +97,9 @@ private:
     friend class detail::worker_timer_queue;
 };
 
-// The deadline half of one worker-bound wait: the operation_options it was
-// started with, the deadline resolved when it starts, and the timer that ends
-// it there. Stop delivery stays with the owner -- inline under its lock, or
-// hopped to the worker by id -- because that is where waits differ.
-//
-// Declare it before the owner's stop_registration, which must be the last
-// member. cancel_deadline() belongs to the bound worker thread (run_completion,
-// await_suspend rollback, or worker-side cleanup), never cross-thread wake
-// paths; never call stop-registration reset while holding a lock the stop
-// callback also takes. A cold wait_bounds may move; a started one is
-// referenced by its timer and must stay address-stable.
+// Deadline/stop bounds for one worker-bound wait. Declare before the owner's
+// stop_registration; call cancel_deadline() only on the bound worker.
+// Cold wait_bounds may move; a started one must stay address-stable.
 class wait_bounds final {
 public:
     explicit wait_bounds(operation_options options) noexcept :
@@ -215,30 +192,9 @@ enum class sleep_status : std::uint8_t {
 
 class sleep_operation;
 
-// Suspend the current coroutine on its bound worker for `duration`, or until
-// `deadline`. The result distinguishes a normal elapsed delay from
-// cancellation via `stop_token_value` (`cancelled`) and worker timer-queue
-// shutdown (`worker_stopping`): a sleep pending at shutdown, or started after
-// the worker's timer queue stopped, returns worker_stopping without throwing
-// (if stop_token_value was already cancelled first, it returns cancelled). The
-// duration is the sleep's target, not an operation bound (operation_timeout):
-// sleep_for(d) is sleep_until(now + d), so a non-positive duration, like a
-// deadline that has passed, elapses without suspending. Durations saturate, so
-// an effectively unbounded delay such as hours::max() waits until stopped.
-//
-// The sleep is also cut short when `stop_token_value` is stopped. A
-// framework-provided wait that ignores the caller's stop token is a hole in
-// every deadline built on that token, so anything a request can await takes
-// one. The stop callback may run on a thread that is not this worker, and
-// cancelling a worker timer is worker-owned state, so cancellation is deferred
-// onto the worker and validated there -- a stop that arrives after the sleep
-// already finished is a no-op rather than a use-after-free.
-//
-// The worker is borrowed for the lifetime of the returned operation: the
-// caller must keep its address-stable worker_ref alive until the operation
-// completes or is dropped cold. This is the same borrow-only boundary the
-// request hot path applies everywhere else; a temporary worker_ref would dangle in
-// the cold operation.
+// Suspend on the borrowed `worker_value` (must outlive the operation) until
+// elapsed, cancelled via stop_token, or worker_stopping. Non-positive durations
+// and past deadlines elapse immediately (unless stopped); durations saturate.
 [[nodiscard]] sleep_operation sleep_for(const worker_ref& worker_value RUVIA_LIFETIMEBOUND, timeout_duration duration, stop_token stop_token_value = {}) noexcept;
 sleep_operation sleep_for(worker_ref&&, timeout_duration, stop_token = {}) = delete;
 sleep_operation sleep_for(const worker_ref&&, timeout_duration, stop_token = {}) = delete;

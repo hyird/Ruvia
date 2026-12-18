@@ -38,12 +38,75 @@ std::size_t default_loop_count() noexcept {
 #pragma warning(disable : 4324)
 #endif
 struct worker_pool::impl_type final {
-    explicit impl_type(worker_pool_options options);
-    void bind_callbacks(const std::shared_ptr<impl_type>& self);
-    void report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept;
-    void request_stop() noexcept;
-    [[nodiscard]] std::exception_ptr join() noexcept;
-    [[nodiscard]] const char* join_rejection() const noexcept;
+    explicit impl_type(worker_pool_options options) {
+        const auto count = options.loop_count_ == 0 ? default_loop_count() : options.loop_count_;
+        const detail::worker_queue_capacity capacity(options.queue_capacity_);
+        const auto pool = detail::resolve_blocking_pool(options.blocking_pool_);
+        if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
+            owned_blocking_pool_ = *owner;
+        }
+        loops_.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            loops_.push_back(std::make_shared<detail::event_loop_state>(capacity.value(), options.io_policy_, pool));
+            loops_.back()->install_shutdown_registration();
+        }
+    }
+
+    void report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept {
+        if (!failure) {
+            return;
+        }
+        if (group_.failure_admission_closed()) {
+            report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
+            return;
+        }
+        if (!loop.owned_runtime().fail(failure)) {
+            if (group_.failure_admission_closed()) {
+                report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
+            } else if (!equivalent_failures(failure, loop.recorded_failure())) {
+                report_unhandled_failure("additional event loop failure", std::move(failure));
+            }
+        }
+        request_stop();
+    }
+
+    void request_stop() noexcept {
+        if (all_loops_stopped_.load(std::memory_order_acquire)) {
+            return;
+        }
+        group_.request_stop();
+        for (const auto& loop : loops_) {
+            loop->stop();
+        }
+        all_loops_stopped_.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::exception_ptr stop_and_join() noexcept {
+        request_stop();
+        auto failure = group_.join_members(nullptr);
+        for (const auto& loop : loops_) {
+            loop->dispatcher_.wait_for_reservations();
+        }
+        {
+            const std::lock_guard lock(failure_mutex_);
+            if (joined_) {
+                failure = nullptr;
+            } else {
+                joined_ = true;
+            }
+        }
+        if (owned_blocking_pool_) {
+            owned_blocking_pool_->join();
+        }
+        return failure;
+    }
+
+    [[nodiscard]] const char* join_rejection() const noexcept {
+        if (const auto* rejection = group_.join_rejection()) {
+            return rejection;
+        }
+        return owned_blocking_pool_ ? detail::blocking_pool_access::join_rejection(*owned_blocking_pool_) : nullptr;
+    }
 
     std::shared_ptr<blocking_pool> owned_blocking_pool_;
     std::vector<std::shared_ptr<detail::event_loop_state>> loops_;
@@ -57,23 +120,10 @@ struct worker_pool::impl_type final {
 #pragma warning(pop)
 #endif
 
-worker_pool::impl_type::impl_type(worker_pool_options options) {
-    const auto count = options.loop_count_ == 0 ? default_loop_count() : options.loop_count_;
-    const detail::worker_queue_capacity capacity(options.queue_capacity_);
-    const auto pool = detail::resolve_blocking_pool(options.blocking_pool_);
-    if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
-        owned_blocking_pool_ = *owner;
-    }
-    loops_.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        loops_.push_back(std::make_shared<detail::event_loop_state>(capacity.value(), options.io_policy_, pool));
-        loops_.back()->install_shutdown_registration();
-    }
-}
-
-void worker_pool::impl_type::bind_callbacks(const std::shared_ptr<impl_type>& self) {
-    const std::weak_ptr<impl_type> weak_owner = self;
-    for (const auto& loop : loops_) {
+worker_pool::worker_pool(worker_pool_options options) :
+    impl_(std::make_shared<impl_type>(options)) {
+    const std::weak_ptr<impl_type> weak_owner = impl_;
+    for (const auto& loop : impl_->loops_) {
         const std::weak_ptr<detail::event_loop_state> weak_loop = loop;
         loop->failure_sink_ = [weak_owner, weak_loop](std::exception_ptr failure) noexcept {
             if (const auto owner = weak_owner.lock()) {
@@ -96,77 +146,16 @@ void worker_pool::impl_type::bind_callbacks(const std::shared_ptr<impl_type>& se
             }
         },
         });
-        group_.add(*stable_runtime);
+        impl_->group_.add(*stable_runtime);
     }
-}
-
-void worker_pool::impl_type::report_failure(detail::event_loop_state& loop, std::exception_ptr failure) noexcept {
-    if (!failure) {
-        return;
-    }
-    if (group_.failure_admission_closed()) {
-        report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
-        return;
-    }
-    if (!loop.owned_runtime().fail(failure)) {
-        if (group_.failure_admission_closed()) {
-            report_unhandled_failure("event loop failure after pool retirement", std::move(failure));
-        } else if (!equivalent_failures(failure, loop.recorded_failure())) {
-            report_unhandled_failure("additional event loop failure", std::move(failure));
-        }
-    }
-    request_stop();
-}
-
-void worker_pool::impl_type::request_stop() noexcept {
-    if (all_loops_stopped_.load(std::memory_order_acquire)) {
-        return;
-    }
-    group_.request_stop();
-    for (const auto& loop : loops_) {
-        loop->stop();
-    }
-    all_loops_stopped_.store(true, std::memory_order_release);
-}
-
-std::exception_ptr worker_pool::impl_type::join() noexcept {
-    auto failure = group_.join_members(nullptr);
-    for (const auto& loop : loops_) {
-        loop->dispatcher_.wait_for_reservations();
-    }
-    const std::lock_guard lock(failure_mutex_);
-    if (joined_) {
-        return nullptr;
-    }
-    joined_ = true;
-    return failure;
-}
-
-const char* worker_pool::impl_type::join_rejection() const noexcept {
-    if (const auto* rejection = group_.join_rejection()) {
-        return rejection;
-    }
-    return owned_blocking_pool_ ? detail::blocking_pool_access::join_rejection(*owned_blocking_pool_) : nullptr;
-}
-
-worker_pool::worker_pool(worker_pool_options options) :
-    impl_(std::make_shared<impl_type>(options)) {
-    impl_->bind_callbacks(impl_);
 }
 
 worker_pool::~worker_pool() {
     if (impl_->join_rejection() != nullptr) {
         std::terminate();
     }
-    impl_->request_stop();
-    const auto failure = impl_->join();
-    if (impl_->owned_blocking_pool_) {
-        impl_->owned_blocking_pool_->join();
-    }
-    if (failure) {
-        // Destroying a pool that was never joined explicitly makes this the
-        // only place its first failure is ever observed, and a destructor
-        // cannot rethrow it further. Report rather than end here.
+    if (const auto failure = impl_->stop_and_join()) {
+        // Unjoined pool destruction is the last place to observe its first failure.
         report_unhandled_failure("event loop pool", failure);
     }
 }
@@ -183,12 +172,7 @@ void worker_pool::join() {
     if (const auto* rejection = impl_->join_rejection()) {
         throw std::logic_error(rejection);
     }
-    impl_->request_stop();
-    const auto failure = impl_->join();
-    if (impl_->owned_blocking_pool_) {
-        impl_->owned_blocking_pool_->join();
-    }
-    if (failure) {
+    if (const auto failure = impl_->stop_and_join()) {
         std::rethrow_exception(failure);
     }
 }

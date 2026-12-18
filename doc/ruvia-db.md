@@ -509,7 +509,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 本章覆盖 MariaDB / PostgreSQL 连接池、直接 SQL 命令面、事务与流式结果、启动期迁移、跨方言 SQL AST / DDL 构建器与编译期隔离的 PostgreSQL 专有方言 / PL/pgSQL / TimescaleDB 生成器。13 个可移植 SQL/ORM 公开头在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装（`ruvia::db` 随之 `PUBLIC` 定义 `RUVIA_ENABLE_DATABASE`），4 个 PostgreSQL 专有公开头（`"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"`）在 `RUVIA_ENABLE_POSTGRESQL` 开启时安装。应用注册与宿主绑定入口见 [`ruvia::use_db` / `bind_db` / `db(host)`](#api-db-executor-h)，共享错误码与行数类型见 [第 3 章](#api-entity-storage-h)，实体 ORM 见 [第 5 章](#db-orm)。
 
-示例：[../examples/database.cpp](../examples/database.cpp)、[../examples/event_loop_backends.cpp](../examples/event_loop_backends.cpp)、[../examples/sql_queries.cpp](../examples/sql_queries.cpp)。
+示例：[../examples/sql_core.cpp](../examples/sql_core.cpp)。
 
 <a id="api-db-executor-h"></a>
 
@@ -1985,7 +1985,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 
 以宏（或等价的 CRTP 宿主基类）声明 SQL 实体、列、关系与投影，用 `Entity::column<"name">()` 构造类型安全的条件、排序与赋值，再经 `db_repository<entity_type>` 与读写 Builder 执行。本章三个头均仅在 `RUVIA_ENABLE_MARIADB` 或 `RUVIA_ENABLE_POSTGRESQL` 开启时安装可用（`ruvia::db` 随之 PUBLIC 定义 `RUVIA_ENABLE_DATABASE`）。连接、执行器、事务与 `db_statement_runner` 见 [`"ruvia/db_executor.h"`](#api-db-executor-h)，表达式与 SQL AST 见 [`"ruvia/db_query.h"`](#api-db-query-h)，DDL 生成见 [`"ruvia/db_schema.h"`](#api-db-schema-h)。
 
-示例：[../examples/orm.cpp](../examples/orm.cpp)、[../examples/orm_columns.cpp](../examples/orm_columns.cpp)、[../examples/orm_relations.cpp](../examples/orm_relations.cpp)。
+示例：[../examples/sql_orm.cpp](../examples/sql_orm.cpp)。
 
 <a id="api-db-entity-h"></a>
 
@@ -2650,7 +2650,7 @@ auto changed = co_await w.get_first<employee_summary>();
 
 源码：[../ruvia-db/include/ruvia/redis_executor.h](../ruvia-db/include/ruvia/redis_executor.h)
 编译门槛：仅 `RUVIA_ENABLE_REDIS`（整头受 `#ifdef RUVIA_ENABLE_REDIS` 保护，公开包含 [`"ruvia/redis_config.h"`](#api-redis-config-h) 与 [`"ruvia/redis_value.h"`](#api-redis-value-h)；仅前向声明 `redis_subscription`，非 Pub/Sub 调用方无需解析 [`"ruvia/redis_subscription.h"`](#api-redis-subscription-h)）。
-示例：[../examples/redis.cpp](../examples/redis.cpp)、[../examples/redis_streams.cpp](../examples/redis_streams.cpp)。
+示例：[../examples/redis_core.cpp](../examples/redis_core.cpp)。
 
 #### 6.1.1 定位要点
 
@@ -3430,7 +3430,7 @@ for (;;) {
 
 源码：[../ruvia-db/include/ruvia/redis_subscription.h](../ruvia-db/include/ruvia/redis_subscription.h)
 编译门槛：仅 `RUVIA_ENABLE_REDIS`（公开包含 [`"ruvia/redis_value.h"`](#api-redis-value-h)，不反向依赖 [`"ruvia/redis_executor.h"`](#api-redis-executor-h)；创建会话仍经 `redis_executor::subscription()`）。
-示例：[../examples/redis_pubsub.cpp](../examples/redis_pubsub.cpp)。
+示例：[../examples/redis_core.cpp](../examples/redis_core.cpp)。
 
 #### 6.3.1 定位与使用指引
 
@@ -3920,7 +3920,7 @@ auto reply = co_await redis.command(std::move(command));
 
 源码：[../ruvia-db/include/ruvia/redis_session.h](../ruvia-db/include/ruvia/redis_session.h)
 编译门槛：仅 `RUVIA_ENABLE_REDIS`（公开包含 [`"ruvia/session.h"`](ruvia-web.md#api-session-h)）。
-示例：[../examples/sessions.cpp](../examples/sessions.cpp)。
+示例：[../examples/redis_core.cpp](../examples/redis_core.cpp)。
 
 #### 6.7.1 定位要点
 

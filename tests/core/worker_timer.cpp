@@ -24,11 +24,9 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/asio_bridge.h"
-#include "ruvia/channel.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/move_only_function.h"
-#include "ruvia/one_shot.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
@@ -368,8 +366,8 @@ TEST(Ruvia, timer_stoppable_sleep_works) {
     ruvia::test::run_worker_tasks(attachment, exercise_stoppable_sleep(worker_value));
 }
 
-ruvia::task<void> receive_through_timer_stop(ruvia::channel_receiver<int>& receiver, ruvia::wait_status& status) {
-    const auto result_value = co_await receiver.receive({.timeout_ = std::chrono::hours(1)});
+ruvia::task<void> acquire_through_timer_stop(ruvia::pool_lease_scheduler& pool, ruvia::wait_status& status) {
+    const auto result_value = co_await pool.acquire({.timeout_ = std::chrono::hours(1)});
     status = result_value.status();
 }
 
@@ -383,18 +381,23 @@ ruvia::task<void> exercise_after_timer_stop(ruvia::event_loop_attachment& attach
     const auto loop = attachment.loop();
     const auto& worker_value = loop.worker();
     EXPECT_EQ(co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds::zero()), ruvia::sleep_status::elapsed);
-    auto [sender, receiver] = ruvia::make_channel<int>(worker_value, {.capacity_ = 1});
-    auto [completion, one_shot_receiver] = ruvia::make_one_shot<int>(worker_value);
+    ruvia::pool_lease_scheduler pending_pool(1, worker_value);
+    const auto pending_held = co_await pending_pool.acquire();
+    if (!pending_held.has_value()) {
+        ADD_FAILURE() << "the pending pool slot was not leased";
+        co_return;
+    }
 
     auto pending_status = ruvia::wait_status::value;
     {
         ruvia::task_group scope(worker_value);
-        scope.spawn(receive_through_timer_stop(receiver, pending_status));
-        // Let the receive park on its deadline before the worker stops.
+        scope.spawn(acquire_through_timer_stop(pending_pool, pending_status));
+        // Let the acquire park on its deadline before the worker stops.
         static_cast<void>(co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds(1)));
         attachment.request_stop();
         co_await scope.join();
     }
+    pending_pool.release(pending_held.value());
     EXPECT_EQ(pending_status, ruvia::wait_status::worker_stopping);
 
     EXPECT_EQ(co_await ruvia::sleep_for(worker_value, std::chrono::hours(1)), ruvia::sleep_status::worker_stopping);
@@ -402,8 +405,6 @@ ruvia::task<void> exercise_after_timer_stop(ruvia::event_loop_attachment& attach
     EXPECT_EQ(co_await ruvia::sleep_for(worker_value, std::chrono::hours(1), idle.token()), ruvia::sleep_status::worker_stopping);
     EXPECT_EQ(co_await ruvia::sleep_for(worker_value, std::chrono::milliseconds::zero()), ruvia::sleep_status::worker_stopping);
     EXPECT_EQ(co_await ruvia::sleep_until(worker_value, std::chrono::steady_clock::time_point::min()), ruvia::sleep_status::worker_stopping);
-    EXPECT_EQ((co_await receiver.receive({.timeout_ = std::chrono::hours(1)})).status(), ruvia::wait_status::worker_stopping);
-    EXPECT_EQ((co_await one_shot_receiver.wait({.timeout_ = std::chrono::hours(1)})).status(), ruvia::wait_status::worker_stopping);
 
     ruvia::worker_timer_registration registration;
     bool invoked = false;
@@ -740,42 +741,6 @@ TEST(Ruvia, timer_fractional_duration_conversion_avoids_intermediate_overflow) {
     EXPECT_EQ(ruvia::saturating_duration_cast(unsigned_type::max()), target_type::max());
 }
 
-TEST(Ruvia, timer_duration_conversion_with_oversized_ratio_numerator) {
-    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
-    using input_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
-    using target_type = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
-    // At this count, 4 * max / (max - 2) yields max - 1 - 2 / (max - 2).
-    constexpr auto input = (max - 3) / 4;
-    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{input}) == target_type{max - 1});
-    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{-input}) == target_type{-(max - 2)});
-    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{input + 1}), (target_type::max)());
-    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{-input - 1}), (target_type::min)());
-}
-
-TEST(Ruvia, timer_duration_conversion_with_oversized_ratio_denominator) {
-    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
-    using input_type = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
-    using target_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
-    // (max - 1) * (max - 2) / (4 * max) is strictly above (max - 3) / 4.
-    constexpr auto whole = (max - 3) / 4;
-    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{max - 1}) == target_type{whole + 1});
-    static_assert(ruvia::saturating_duration_cast<target_type>(input_type{-(max - 1)}) == target_type{-whole});
-    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{1}), target_type{1});
-    EXPECT_EQ(ruvia::saturating_duration_cast<target_type>(input_type{-1}), target_type::zero());
-}
-
-TEST(Ruvia, timer_duration_conversion_with_both_ratio_products_oversized) {
-    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
-    using smaller_ticks = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
-    using larger_ticks = std::chrono::duration<std::intmax_t, std::ratio<max - 1, max - 2>>;
-    // The reduced factors are the ratio of consecutive products that differ by one.
-    static_assert(ruvia::saturating_duration_cast<smaller_ticks>(larger_ticks{max - 2}) == smaller_ticks{max - 1});
-    static_assert(ruvia::saturating_duration_cast<larger_ticks>((smaller_ticks::min)()) == larger_ticks{-max});
-    EXPECT_EQ(ruvia::saturating_duration_cast<smaller_ticks>(larger_ticks{1}), smaller_ticks{2});
-    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(smaller_ticks{-1}), larger_ticks::zero());
-    EXPECT_EQ(ruvia::saturating_duration_cast<smaller_ticks>((larger_ticks::max)()), (smaller_ticks::max)());
-}
-
 TEST(Ruvia, timer_whole_floating_counts_preserve_the_last_fractional_tick) {
     using clock_type = std::chrono::steady_clock;
     using ticks = clock_type::duration;
@@ -791,42 +756,6 @@ TEST(Ruvia, timer_whole_floating_counts_preserve_the_last_fractional_tick) {
     using quarters = std::chrono::duration<double, std::ratio<1, 4>>;
     static_assert(ruvia::saturating_duration_cast<std::chrono::seconds>(quarters{0x1p64}) == std::chrono::seconds{1LL << 62});
     static_assert(ruvia::saturating_duration_cast<std::chrono::seconds>(quarters{-0x1p64}) == std::chrono::seconds{-(1LL << 62)});
-}
-
-TEST(Ruvia, timer_floating_duration_conversion_with_oversized_ratio) {
-    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
-    using quarters = std::chrono::duration<std::intmax_t, std::ratio<1, 4>>;
-    using floating_quarters = std::chrono::duration<long double, quarters::period>;
-    using larger_ticks = std::chrono::duration<std::intmax_t, std::ratio<max, max - 2>>;
-    using floating_ticks = std::chrono::duration<long double, larger_ticks::period>;
-    using floating_near_seconds = std::chrono::duration<long double, std::ratio<max - 1, max - 3>>;
-    using smaller = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
-    using larger = std::chrono::duration<std::intmax_t, std::ratio<max - 1, max - 2>>;
-    // The two products in the reduced ratio differ by exactly one.
-    static_assert(ruvia::saturating_duration_cast<smaller>(std::chrono::duration<double, larger::period>{1}) == smaller{2});
-    static_assert(ruvia::saturating_duration_cast<larger>(std::chrono::duration<double, smaller::period>{-1}) == larger{0});
-    static_assert(ruvia::saturating_duration_cast<quarters>((floating_ticks::max)()) == (quarters::max)());
-    static_assert(ruvia::saturating_duration_cast<quarters>((floating_ticks::min)()) == (quarters::min)());
-    static_assert(ruvia::saturating_duration_cast<larger_ticks>(floating_near_seconds{1.25L}) == larger_ticks{2});
-    static_assert(ruvia::saturating_duration_cast<larger_ticks>(floating_near_seconds{std::numeric_limits<long double>::quiet_NaN()}) == larger_ticks::zero());
-
-    const auto tiny = (std::numeric_limits<long double>::denorm_min)();
-    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{tiny}), larger_ticks{1});
-    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{-tiny}), larger_ticks::zero());
-    const auto infinity = std::numeric_limits<long double>::infinity();
-    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{infinity}), (larger_ticks::max)());
-    EXPECT_EQ(ruvia::saturating_duration_cast<larger_ticks>(floating_quarters{-infinity}), (larger_ticks::min)());
-}
-
-TEST(Ruvia, ceil_milliseconds_rounds_and_saturates_with_oversized_ratio) {
-    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
-    using input_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
-    using std::chrono::milliseconds;
-    constexpr auto whole_seconds = (milliseconds::max)().count() / 1000 - 1;
-    static_assert(ruvia::ceil_milliseconds(input_type{whole_seconds}) == milliseconds{whole_seconds * 1000 + 1});
-    EXPECT_EQ(ruvia::ceil_milliseconds(input_type{1}), milliseconds{1001});
-    EXPECT_EQ(ruvia::ceil_milliseconds((input_type::max)()), (milliseconds::max)());
-    EXPECT_EQ(ruvia::ceil_milliseconds((input_type::min)()), milliseconds::zero());
 }
 
 TEST(Ruvia, timer_floating_duration_rounds_in_cxx20_constant_expressions) {
@@ -899,20 +828,6 @@ TEST(Ruvia, deadline_after_rounds_unsigned_division_and_saturates_unsigned_scali
     EXPECT_EQ(ruvia::deadline_after(start, fine_delay{3}), start + duration{2});
     EXPECT_EQ(ruvia::deadline_after(start, coarse_delay{3}), start + duration{6});
     EXPECT_EQ(ruvia::deadline_after(start, (coarse_delay::max)()), (clock_type::time_point::max)());
-}
-
-TEST(Ruvia, deadline_after_rounds_and_saturates_with_oversized_ratio) {
-    constexpr auto max = (std::numeric_limits<std::intmax_t>::max)();
-    using delay_type = std::chrono::duration<std::intmax_t, std::ratio<max, max - 1>>;
-    using clock_type = std::chrono::steady_clock;
-    using duration = clock_type::duration;
-    constexpr auto second = std::chrono::duration_cast<duration>(std::chrono::seconds{1});
-    constexpr auto maximum = (clock_type::time_point::max)();
-    constexpr auto start = maximum - second - duration{2};
-
-    EXPECT_EQ(ruvia::deadline_after(start, delay_type{1}), maximum - duration{1});
-    EXPECT_EQ(ruvia::deadline_after(start, delay_type{2}), maximum);
-    EXPECT_EQ(ruvia::deadline_after(start, delay_type{-1}), start);
 }
 
 TEST(Ruvia, timer_callback_move_can_clear_the_supplied_worker) {
@@ -1904,12 +1819,6 @@ ruvia::task<void> verify_sleep_preserves_submillisecond_duration(ruvia::event_lo
     EXPECT_GE(elapsed, requested);
 }
 
-ruvia::task<void> wait_for_send_timeout(ruvia::channel_sender<int>& sender, ruvia::operation_options options, const bool& marker_ran) {
-    const auto result = co_await sender.send_wait(2, options);
-    EXPECT_EQ(result.status(), ruvia::channel_send_status::timed_out);
-    EXPECT_TRUE(marker_ran) << "channel send";
-}
-
 ruvia::task<void> wait_for_acquire_timeout(ruvia::pool_lease_scheduler& pool, ruvia::operation_options options, const bool& marker_ran) {
     const auto result = co_await pool.acquire(options);
     EXPECT_EQ(result.status(), ruvia::wait_status::timed_out);
@@ -1917,14 +1826,12 @@ ruvia::task<void> wait_for_acquire_timeout(ruvia::pool_lease_scheduler& pool, ru
 }
 
 ruvia::task<void> verify_wait_timeouts_resume_after_timer_turn(const ruvia::worker_ref& worker) {
-    auto [sender, receiver] = ruvia::make_channel<int>(worker, {.capacity_ = 1});
     ruvia::pool_lease_scheduler pool(1, worker);
     auto held = co_await pool.acquire();
-    if (!sender.send(1).accepted() || !held.has_value()) {
-        ADD_FAILURE() << "could not fill the channel and lease pool";
+    if (!held.has_value()) {
+        ADD_FAILURE() << "could not fill the lease pool";
         co_return;
     }
-    auto [completion, one_shot] = ruvia::make_one_shot<int>(worker);
 
     bool marker_ran = false;
     ruvia::worker_timer_registration marker;
@@ -1939,11 +1846,7 @@ ruvia::task<void> verify_wait_timeouts_resume_after_timer_turn(const ruvia::work
         }));
     }));
     ruvia::task_group scope(worker);
-    scope.spawn(wait_for_send_timeout(sender, options, marker_ran));
     scope.spawn(wait_for_acquire_timeout(pool, options, marker_ran));
-    const auto result = co_await one_shot.wait(options);
-    EXPECT_EQ(result.status(), ruvia::wait_status::timed_out);
-    EXPECT_TRUE(marker_ran) << "one-shot receive";
     co_await scope.join();
     pool.release(held.value());
 }

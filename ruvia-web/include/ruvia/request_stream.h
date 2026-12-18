@@ -88,11 +88,8 @@ public:
     // 默认分别使用 CANCEL / H3_REQUEST_CANCELLED。正常返回不再自动生成响应；
     // 后续异常仍上报。显式协议错误码与当前协议不匹配时抛 invalid_argument。
     void reset_stream() &;
-    void reset_stream() && = delete;
     void reset_stream(http2_error_code error) &;
-    void reset_stream(http2_error_code) && = delete;
     void reset_stream(http3_error_code error) &;
-    void reset_stream(http3_error_code) && = delete;
 
     [[nodiscard]] request_body_state body_state() const noexcept;
 
@@ -100,7 +97,6 @@ public:
     // 100 Continue. Throws std::logic_error for a tunnel request, whose bytes
     // after the head belong to the tunnel.
     [[nodiscard]] body_reader& body_stream() & RUVIA_LIFETIMEBOUND;
-    body_reader& body_stream() && = delete;
 
     // Transfers all response metadata and body ownership without sending yet.
     // The existing final-response driver sends buffers, files and multipart
@@ -108,7 +104,6 @@ public:
     // is selected or output committed. Failure before wire commitment still
     // replaces it with an error response, releasing its file/body resources.
     void respond(http_response&& response) &;
-    void respond(http_response&&) && = delete;
 
     // Whether accept_tunnel() can establish a tunnel: a CONNECT or extended
     // CONNECT (RFC 9110 §9.3.6, RFC 8441, RFC 9220), or an HTTP/1.1 request
@@ -128,7 +123,6 @@ public:
     // for an upgrade protocol; plain CONNECT rejects it. CONNECT-UDP enables
     // them automatically and uses the protocol's existing handshake checks.
     [[nodiscard]] task<http_tunnel*> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
-    task<http_tunnel*> accept_tunnel(http_status_code = http_status::ok, http_tunnel_route_config = {}) && = delete;
 
     // Negotiates a WebSocket on an offered HTTP/1.1 Upgrade or extended
     // CONNECT through the server's normal handshake and session driver.
@@ -137,7 +131,6 @@ public:
     // the callback returns. Any response/acceptance already selected throws
     // logic_error. The returned session is borrowed until the callback ends.
     [[nodiscard]] task<websocket_accept_result> accept_websocket(websocket_route_config config = {}) &;
-    task<websocket_accept_result> accept_websocket(websocket_route_config = {}) && = delete;
 
 private:
     friend struct detail::request_stream_access;

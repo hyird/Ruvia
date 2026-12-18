@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -23,7 +24,6 @@
 #include "content_decoding_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
-#include "ruvia/channel.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
@@ -724,6 +724,29 @@ struct held_tunnel_read final {
     bool limited_{};
 };
 
+template <typename value_type>
+struct worker_fifo final {
+    explicit worker_fifo(const ruvia::worker_ref& worker) :
+        signal_(worker) {}
+
+    void push(value_type value) {
+        items_.push_back(std::move(value));
+        signal_.notify();
+    }
+
+    [[nodiscard]] ruvia::task<value_type> pop() {
+        while (items_.empty()) {
+            co_await signal_.wait();
+        }
+        auto value = std::move(items_.front());
+        items_.pop_front();
+        co_return value;
+    }
+
+    std::deque<value_type> items_;
+    ruvia::worker_signal signal_;
+};
+
 void exercise_http2_held_tunnel_budget(bool worker_budget) {
     asio::io_context io;
     auto attachment = ruvia::event_loop_attachment(io);
@@ -731,8 +754,8 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
     const auto run = [&]() -> ruvia::task<void> {
         const auto loop_for_worker = attachment.loop();
         const auto& worker = loop_for_worker.worker();
-        auto [read_sender, reads] = ruvia::make_channel<held_tunnel_read>(worker, {.capacity_ = 7});
-        auto [exit_sender, exits] = ruvia::make_channel<unsigned>(worker, {.capacity_ = 7});
+        worker_fifo<held_tunnel_read> reads(worker);
+        worker_fifo<unsigned> exits(worker);
         ruvia::worker_signal permit_read(worker), release_views(worker);
         bool releasing = false;
         bool stopping = false;
@@ -779,7 +802,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
                         }
                         limited = true;
                     }
-                    EXPECT_TRUE(read_sender.send({view ? view->size() : 0, limited}).accepted());
+                    reads.push({view ? view->size() : 0, limited});
                     if (limited) {
                         request.reset_stream();
                     } else if (view) {
@@ -800,7 +823,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
                 request.reset_stream();
             }
             ++retired;
-            EXPECT_TRUE(exit_sender.send(retired).accepted());
+            exits.push(retired);
         }},
             {.connection_scan_interval_ = std::chrono::milliseconds(5),
                 .max_inbound_buffer_bytes_per_worker_ = worker_budget ? budget : 1024 * 1024,
@@ -833,11 +856,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
                 const auto barrier_body = (co_await barrier.bytes()).value();
                 EXPECT_EQ(barrier_body.text(), std::string_view("barrier"));
                 permit_read.notify();
-                const auto read = co_await reads.receive({.timeout_ = std::chrono::seconds(5)});
-                if (!read.has_value()) {
-                    throw std::runtime_error("held-view read did not report its result");
-                }
-                co_return read.value();
+                co_return co_await reads.pop();
             };
             const auto acknowledge = [&](ruvia::http_client_tunnel& tunnel) -> ruvia::task<void> {
                 const auto bytes = co_await tunnel.stream().read_text({.timeout_ = std::chrono::seconds(5)});
@@ -880,10 +899,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
             releasing = true;
             release_views.notify();
             for (std::size_t index = 0; index != tunnels.size(); ++index) {
-                const auto exited = co_await exits.receive({.timeout_ = std::chrono::seconds(5)});
-                if (!exited.has_value()) {
-                    throw std::runtime_error("held-view handler did not retire");
-                }
+                (void)co_await exits.pop();
             }
             EXPECT_EQ(intact, held);
             for (unsigned index = 0; index != held; ++index) {
@@ -896,8 +912,7 @@ void exercise_http2_held_tunnel_budget(bool worker_budget) {
             co_await acknowledge(tunnels.back());
             co_await tunnels.back().stream().finish({.timeout_ = std::chrono::seconds(5)});
             EXPECT_FALSE(co_await tunnels.back().stream().read({.timeout_ = std::chrono::seconds(5)}));
-            const auto exited = co_await exits.receive({.timeout_ = std::chrono::seconds(5)});
-            EXPECT_TRUE(exited.has_value());
+            (void)co_await exits.pop();
             EXPECT_EQ(intact, held + 1);
         } catch (...) {
             failure = std::current_exception();

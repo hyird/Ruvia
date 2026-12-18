@@ -144,7 +144,6 @@ public:
     [[nodiscard]] std::string take_body() && noexcept {
         return std::exchange(body_, {});
     }
-    std::string take_body() & = delete;
     [[nodiscard]] const http_response_headers& headers() const& noexcept RUVIA_LIFETIMEBOUND {
         return headers_;
     }
@@ -180,8 +179,6 @@ public:
     template <typename t_type>
         requires(!std::is_lvalue_reference_v<t_type>)
     request_state_binding<std::remove_cvref_t<t_type>> bind(t_type&&) & = delete;
-    template <typename t_type>
-    request_state_binding<std::remove_cvref_t<t_type>> bind(const t_type&) && = delete;
 
     template <typename t_type>
     [[nodiscard]] const std::remove_cvref_t<t_type>* try_get() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -503,7 +500,6 @@ public:
     // throws std::system_error (timed_out or operation_canceled); a stop
     // requested before the operation starts sends nothing.
     [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation = {}) &;
-    task<void> inform(const http_interim_response_head&, operation_options = {}) && = delete;
 
     // Queues a promised request on this HTTP/2 connection. False means the
     // peer disabled push or its stream capacity cannot admit the promise.
@@ -566,7 +562,6 @@ public:
     // coding: a coded body is refused with 415 and an invalid
     // Content-Encoding field with 400.
     [[nodiscard]] multipart_reader multipart_stream() &;
-    multipart_reader multipart_stream() && = delete;
 
     // 显式跨替换策略，只在最终交付/stream commit/升级握手时应用一次，也覆盖
     // error_response() / respond_error() 与抛出的错误；builder 不继承它。在 next() 前写入的 header 覆盖
@@ -576,7 +571,6 @@ public:
     // context::response() 观察的是尚未应用 response_overrides 的选定响应，不是最终 wire head。
     // 提交后任何修改均抛 logic_error。
     [[nodiscard]] context_response_editor response_overrides() & noexcept;
-    context_response_editor response_overrides() && = delete;
 
     // 流式响应的 writer。流头选项应用到待提交的流响应头；默认选项不做任何事。
     // 提交后传入非默认选项抛 logic_error。先构造候选头再整体应用，失败不改动
@@ -584,17 +578,14 @@ public:
     // 被拒绝的隧道请求用同一个 writer 作答；成功的 CONNECT 或 101 必须改用
     // accept 操作。
     [[nodiscard]] response_stream_writer& stream(response_options head = {}) & RUVIA_LIFETIMEBOUND;
-    response_stream_writer& stream(response_options = {}) && = delete;
 
     // Sends text/plain; charset=UTF-8 and X-Content-Type-Options: nosniff,
     // like text(): a Content-Type or X-Content-Type-Options in `head` is kept.
     [[nodiscard]] response_stream_writer& stream_text(response_options head = {}) & RUVIA_LIFETIMEBOUND;
-    response_stream_writer& stream_text(response_options = {}) && = delete;
 
     // Content-Type is text/event-stream; one in `head` throws
     // std::invalid_argument. Cache-Control defaults to no-cache.
     [[nodiscard]] sse_writer stream_sse(response_options head = {}) &;
-    sse_writer stream_sse(response_options = {}) && = delete;
 
     // Body builders copy their input into response-owned storage, except
     // static_text, which explicitly borrows static bytes without copying, and
@@ -634,8 +625,6 @@ public:
     // context, ready for the caller to return / co_return directly.
     [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) &;
     [[nodiscard]] task<void> respond_error(http_error_view info, response_options extra = {}) &;
-    task<void> respond_error(http_status_code, response_options = {}) && = delete;
-    task<void> respond_error(http_error_view, response_options = {}) && = delete;
 
     // File helpers honor If-Range only for matching strong ETags. Last-Modified
     // dates are weak and do not authorize a partial response. Conditional
@@ -666,7 +655,6 @@ public:
     // Conditional and range responses keep their settled status. File
     // metadata in head does not apply to an error response.
     [[nodiscard]] task<http_response> file(file_response_options options, response_options head = {}) &;
-    task<http_response> file(file_response_options, response_options = {}) && = delete;
 
     // relative_path_ is a decoded file path below the root, such as
     // request().param("*") of a wildcard route; it is never percent-decoded again.
@@ -675,7 +663,6 @@ public:
     // for the root without a directory index, returns 403. An unindexed name
     // returns 404; a file no longer matching the index returns 500.
     [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) &;
-    task<http_response> static_file(const static_root_snapshot&, static_file_response_options, response_options = {}) && = delete;
     // The public overload requires an lvalue even though the task pins the index.
     task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) = delete;
 
@@ -734,19 +721,14 @@ public:
     // Pull-based request body stream with on-demand flow control, lazy
     // 100-continue emission, and incremental Content-Encoding decoding.
     [[nodiscard]] body_reader& body_stream() & RUVIA_LIFETIMEBOUND;
-    body_reader& body_stream() && = delete;
 
     // Pulls remaining request body bytes through body_stream(), decoding
     // Content-Encoding incrementally and caching the decoded body on the
     // context. read_body() returns an owning copy while retaining the cache.
     [[nodiscard]] task<std::string_view> read_body_text_view(operation_options operation = {}) &;
-    task<std::string_view> read_body_text_view(operation_options = {}) && = delete;
     [[nodiscard]] task<std::span<const std::byte>> read_body_bytes_view(operation_options operation = {}) &;
-    task<std::span<const std::byte>> read_body_bytes_view(operation_options = {}) && = delete;
     [[nodiscard]] task<std::string> read_body(operation_options operation = {}) &;
-    task<std::string> read_body(operation_options = {}) && = delete;
     [[nodiscard]] task<void> discard_body(operation_options operation = {}) &;
-    task<void> discard_body(operation_options = {}) && = delete;
 
     // Non-throwing typed payload parsing with schema and field-rule validation,
     // pulling incrementally from body_stream(). read_json()/read_form() fail
@@ -756,24 +738,15 @@ public:
     template <typename t_type>
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_json(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
     template <typename t_type>
-    task<tl::expected<t_type, request_bind_error>> read_json(operation_options = {}, request_model_parse_options = {}) && = delete;
-    template <typename t_type>
     [[nodiscard]] task<tl::expected<t_type, request_bind_error>> read_form(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <typename t_type>
-    task<tl::expected<t_type, request_bind_error>> read_form(operation_options = {}, request_model_parse_options = {}) && = delete;
     template <typename t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
     template <typename t_type>
-    task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(operation_options = {}, request_model_parse_options = {}) && = delete;
-    template <typename t_type>
     [[nodiscard]] task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options operation = {}, request_model_parse_options parse_options = {}) &;
-    template <typename t_type>
-    task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(operation_options = {}, request_model_parse_options = {}) && = delete;
 
     // Buffered multipart body reader; decodes supported Content-Encoding.
     // Streamed alternatives are body_stream() and multipart_stream().
     [[nodiscard]] task<std::vector<multipart_part>> read_multipart(operation_options operation = {}) &;
-    task<std::vector<multipart_part>> read_multipart(operation_options = {}) && = delete;
 
     // The exception that failed the current middleware/handler dispatch, or
     // null. Distinct from error_response(status) / error_response(http_error_view)
@@ -798,7 +771,6 @@ public:
     // Re-enter the immutable route table on this worker. Authentication,
     // validation and middleware run in a fresh request context.
     [[nodiscard]] task<dispatch_response> dispatch(dispatch_options options) &;
-    task<dispatch_response> dispatch(dispatch_options) && = delete;
     [[nodiscard]] bool is_subrequest() const noexcept;
 
     // Builds a request path from a registered route pattern; the pattern is
@@ -818,7 +790,6 @@ public:
     [[nodiscard]] context_response_editor edit_response() & noexcept {
         return context_response_editor(*this, context_response_editor::target_type::selected);
     }
-    context_response_editor edit_response() && = delete;
 
     // 只读观察已选择的缓冲响应（不包含尚待应用的 response_overrides）；没有响应则为 nullptr。
     [[nodiscard]] const http_response* response() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -828,10 +799,8 @@ public:
     // 将独立响应移入 context；替换丢弃旧响应全部字段。
     // next() 在 respond() 后启动是控制流错误；已提交后不得替换。
     void respond(http_response&& response) &;
-    void respond(http_response&&) && = delete;
 
     [[nodiscard]] task<http_response> invoke_not_found() &;
-    task<http_response> invoke_not_found() && = delete;
 
 private:
     [[nodiscard]] ruvia::worker_services services() const noexcept;

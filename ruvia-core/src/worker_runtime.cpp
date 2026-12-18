@@ -170,27 +170,6 @@ public:
         return true;
     }
 
-    void bind_group(worker_group& group, worker_runtime& member) {
-        const std::lock_guard lock(mutex_);
-        if (group_.group_ != nullptr || group_.active_notifications_ != 0 || failure_.error_ || state_locked() != worker_runtime_state::ready) {
-            throw std::logic_error("worker group member must be cold and belong to one group");
-        }
-        group_.group_ = &group;
-        group_.member_ = &member;
-    }
-
-    void unbind_group(worker_group& group) noexcept {
-        std::unique_lock lock(mutex_);
-        if (group_.group_ != &group) {
-            std::terminate();
-        }
-        group_.group_ = nullptr;
-        group_.member_ = nullptr;
-        condition_.wait(lock, [this] {
-            return group_.active_notifications_ == 0;
-        });
-    }
-
     void notify_group(std::exception_ptr failure = {}) noexcept {
         worker_group* group = nullptr;
         worker_runtime* member = nullptr;
@@ -290,21 +269,8 @@ public:
         return state_.load(std::memory_order_relaxed);
     }
 
-    void configure(worker_runtime_hooks hooks) {
-        {
-            const std::lock_guard lock(mutex_);
-            if (startup_.configured_ || state_locked() != worker_runtime_state::ready) {
-                throw std::logic_error("worker runtime hooks must be configured once before launch");
-            }
-            startup_.configured_ = true;
-        }
-        // Configuration precedes publication and launch. The reservation
-        // rejects reentry; callable moves run without the runtime mutex.
-        hooks_ = std::move(hooks);
-    }
-
     // Owner thread, once, from the stop chain. A runtime with a loop first
-    // drains the loop's retirement gate, which then resumes here through
+    // drains the loop's retirement gate, which then resumes via
     // finish_loop_stop_admission().
     void begin_stop_admission() noexcept {
         std::shared_ptr<detail::event_loop_state> loop;
@@ -320,73 +286,13 @@ public:
         run_stop_admission();
     }
 
-    void finish_loop_stop_admission() noexcept {
-        const auto self = shared_from_this();
-        {
-            const std::lock_guard lock(mutex_);
-            if (!std::exchange(stop_coord_.admission_delegated_, false)) {
-                return;
-            }
-        }
-        run_stop_admission();
-    }
-
     void run_stop_admission() noexcept {
         if (auto hook = std::move(hooks_.stop_admission_)) {
             hook();
         } else {
-            finalize();
-        }
-    }
-
-    [[nodiscard]] std::shared_ptr<detail::event_loop_state> loop(worker_runtime& owner) {
-        {
-            const std::lock_guard lock(mutex_);
-            if (stop_coord_.loop_) {
-                return stop_coord_.loop_;
-            }
-        }
-        auto created = std::make_shared<detail::event_loop_state>(owner);
-        created->failure_sink_ = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
-            if (const auto self = weak.lock()) {
-                (void)self->fail(std::move(failure));
-            }
-        };
-        {
-            const std::lock_guard lock(mutex_);
-            if (stop_coord_.loop_) {
-                return stop_coord_.loop_;
-            }
-            stop_coord_.loop_ = created;
-        }
-        // A worker that already stops never notifies the loop; retire its
-        // admission directly.
-        if (!worker_.register_shutdown(created, &detail::event_loop_state::shutdown_registration_)) {
-            created->stop();
-        }
-        return created;
-    }
-
-    [[nodiscard]] bool start() {
-        std::unique_lock lock(mutex_);
-        if (startup_.start_called_) {
-            throw std::logic_error("worker runtime can only be started once");
-        }
-        startup_.start_called_ = true;
-        if (state_locked() != worker_runtime_state::ready) {
-            return false;
-        }
-        state_.store(worker_runtime_state::running, std::memory_order_release);
-        try {
-            join_.thread_ = detail::runtime_thread(run_on_thread<true>, this);
-        } catch (...) {
-            const auto failure = std::current_exception();
-            lock.unlock();
-            (void)record_failure(failure, failure_delivery::rethrown);
             request_stop();
-            throw;
+            stop_.finalize(weak_from_this());
         }
-        return true;
     }
 
     void publish_phase(phase_type phase) noexcept {
@@ -421,27 +327,6 @@ public:
             std::rethrow_exception(failure);
         }
         return startup_.phase_ >= phase;
-    }
-
-    void request_serve() {
-        {
-            const std::lock_guard lock(mutex_);
-            const auto current = state_locked();
-            if (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) {
-                return;
-            }
-            if (startup_.phase_ == phase_type::pending) {
-                throw std::logic_error("worker runtime must be ready before it serves");
-            }
-            if (startup_.phase_ != phase_type::ready) {
-                return;
-            }
-            startup_.phase_ = phase_type::serve_requested;
-        }
-        // A refused control means stopping already aborted the serving phase.
-        (void)post_control([this] {
-            apply_serve();
-        });
     }
 
     void apply_serve() noexcept {
@@ -499,18 +384,6 @@ public:
             stop_coord_.dispatch_thread_ = {};
         }
         condition_.notify_all();
-    }
-
-    [[nodiscard]] bool post_control(move_only_function<void()>&& control) noexcept {
-        if (state() != worker_runtime_state::running) {
-            return false;
-        }
-        return stop_.post_control(std::move(control));
-    }
-
-    void finalize() noexcept {
-        request_stop();
-        stop_.finalize(weak_from_this());
     }
 
     void run(bool launch_startup) noexcept {
@@ -800,22 +673,61 @@ worker_runtime::~worker_runtime() {
 
 void worker_runtime::configure(worker_runtime_hooks hooks) {
     const auto impl = impl_;
-    impl->configure(std::move(hooks));
+    {
+        const std::lock_guard lock(impl->mutex_);
+        if (impl->startup_.configured_ || impl->state_locked() != worker_runtime_state::ready) {
+            throw std::logic_error("worker runtime hooks must be configured once before launch");
+        }
+        impl->startup_.configured_ = true;
+    }
+    // Configuration precedes publication and launch; callable moves run unlocked.
+    impl->hooks_ = std::move(hooks);
 }
 
 void worker_runtime::bind_group(worker_group& group) {
     const auto impl = impl_;
-    impl->bind_group(group, *this);
+    const std::lock_guard lock(impl->mutex_);
+    if (impl->group_.group_ != nullptr || impl->group_.active_notifications_ != 0 || impl->failure_.error_ || impl->state_locked() != worker_runtime_state::ready) {
+        throw std::logic_error("worker group member must be cold and belong to one group");
+    }
+    impl->group_.group_ = &group;
+    impl->group_.member_ = this;
 }
 
 void worker_runtime::unbind_group(worker_group& group) noexcept {
     const auto impl = impl_;
-    impl->unbind_group(group);
+    std::unique_lock lock(impl->mutex_);
+    if (impl->group_.group_ != &group) {
+        std::terminate();
+    }
+    impl->group_.group_ = nullptr;
+    impl->group_.member_ = nullptr;
+    impl->condition_.wait(lock, [&impl] {
+        return impl->group_.active_notifications_ == 0;
+    });
 }
 
 bool worker_runtime::start() {
     const auto impl = impl_;
-    return impl->start();
+    std::unique_lock lock(impl->mutex_);
+    if (impl->startup_.start_called_) {
+        throw std::logic_error("worker runtime can only be started once");
+    }
+    impl->startup_.start_called_ = true;
+    if (impl->state_locked() != worker_runtime_state::ready) {
+        return false;
+    }
+    impl->state_.store(worker_runtime_state::running, std::memory_order_release);
+    try {
+        impl->join_.thread_ = detail::runtime_thread(impl_type::run_on_thread<true>, impl.get());
+    } catch (...) {
+        const auto failure = std::current_exception();
+        lock.unlock();
+        (void)impl->record_failure(failure, impl_type::failure_delivery::rethrown);
+        impl->request_stop();
+        throw;
+    }
+    return true;
 }
 
 void worker_runtime::mark_ready() noexcept {
@@ -830,7 +742,26 @@ bool worker_runtime::wait_until_ready() {
 
 void worker_runtime::request_serve() {
     const auto impl = impl_;
-    impl->request_serve();
+    {
+        const std::lock_guard lock(impl->mutex_);
+        const auto current = impl->state_locked();
+        if (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) {
+            return;
+        }
+        if (impl->startup_.phase_ == impl_type::phase_type::pending) {
+            throw std::logic_error("worker runtime must be ready before it serves");
+        }
+        if (impl->startup_.phase_ != impl_type::phase_type::ready) {
+            return;
+        }
+        impl->startup_.phase_ = impl_type::phase_type::serve_requested;
+    }
+    // A refused control means stopping already aborted the serving phase.
+    if (impl->state() == worker_runtime_state::running) {
+        (void)impl->stop_.post_control([raw = impl.get()] {
+            raw->apply_serve();
+        });
+    }
 }
 
 bool worker_runtime::wait_until_serving() {
@@ -850,12 +781,16 @@ bool worker_runtime::fail(std::exception_ptr failure) noexcept {
 
 bool worker_runtime::post_control(move_only_function<void()> control) noexcept {
     const auto impl = impl_;
-    return impl->post_control(std::move(control));
+    if (impl->state() != worker_runtime_state::running) {
+        return false;
+    }
+    return impl->stop_.post_control(std::move(control));
 }
 
 void worker_runtime::finalize() noexcept {
     const auto impl = impl_;
-    impl->finalize();
+    impl->request_stop();
+    impl->stop_.finalize(impl);
 }
 
 void worker_runtime::join() {
@@ -881,8 +816,7 @@ std::exception_ptr worker_runtime::recorded_failure() const noexcept {
 }
 
 worker_runtime_state worker_runtime::state() const noexcept {
-    const auto impl = impl_;
-    return impl->state();
+    return impl_->state();
 }
 
 namespace detail {
@@ -905,12 +839,30 @@ const worker_ref& worker_runtime::worker() const& noexcept {
 
 event_loop_ref worker_runtime::loop() & {
     const auto impl = impl_;
-    return event_loop_ref(impl->loop(*this));
-}
-
-void worker_runtime::finish_loop_stop_admission() noexcept {
-    const auto impl = impl_;
-    impl->finish_loop_stop_admission();
+    {
+        const std::lock_guard lock(impl->mutex_);
+        if (impl->stop_coord_.loop_) {
+            return event_loop_ref(impl->stop_coord_.loop_);
+        }
+    }
+    auto created = std::make_shared<detail::event_loop_state>(*this);
+    created->failure_sink_ = [weak = impl->weak_from_this()](std::exception_ptr failure) noexcept {
+        if (const auto self = weak.lock()) {
+            (void)self->fail(std::move(failure));
+        }
+    };
+    {
+        const std::lock_guard lock(impl->mutex_);
+        if (impl->stop_coord_.loop_) {
+            return event_loop_ref(impl->stop_coord_.loop_);
+        }
+        impl->stop_coord_.loop_ = created;
+    }
+    // A worker that already stops never notifies the loop; retire directly.
+    if (!impl->worker_.register_shutdown(created, &detail::event_loop_state::shutdown_registration_)) {
+        created->stop();
+    }
+    return event_loop_ref(std::move(created));
 }
 
 void worker_runtime::request_stop(const std::shared_ptr<impl_type>& impl) noexcept {
@@ -918,7 +870,14 @@ void worker_runtime::request_stop(const std::shared_ptr<impl_type>& impl) noexce
 }
 
 void worker_runtime::finish_loop_stop_admission(const std::shared_ptr<impl_type>& impl) noexcept {
-    impl->finish_loop_stop_admission();
+    const auto self = impl;
+    {
+        const std::lock_guard lock(self->mutex_);
+        if (!std::exchange(self->stop_coord_.admission_delegated_, false)) {
+            return;
+        }
+    }
+    self->run_stop_admission();
 }
 
 detail::worker_dispatcher& worker_runtime::dispatcher() & noexcept {

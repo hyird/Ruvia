@@ -286,22 +286,46 @@ void populate_entity_table(table_type& table_value, const options_type& options,
 template <typename derived_type>
 class db_schema_clauses {
 public:
-    void create_schema(std::string_view name, const db_create_options& options = {});
-    void create_table(const db_table_definition& table);
+    void create_schema(std::string_view name, const db_create_options& options = {}) {
+        derived().target_schema().do_create_schema(name, options.if_not_exists_);
+    }
+    void create_table(const db_table_definition& table) {
+        derived().target_schema().do_create_table(table);
+    }
     template <typename entity_type>
     void create_relation_tables();
-    void rename_table(std::string_view table, std::string_view new_name);
-    void add_column(std::string_view table, const db_schema_column& column, const db_create_options& options = {});
-    void rename_column(std::string_view table, const db_column_rename& rename);
-    void set_column_default(std::string_view table, std::string_view column, const db_expr& expression);
-    void drop_column_default(std::string_view table, std::string_view column);
-    void add_constraint(std::string_view table, const db_schema_constraint& constraint);
-    void create_index(const db_index_definition& index);
+    void rename_table(std::string_view table, std::string_view new_name) {
+        derived().target_schema().do_rename_table(table, new_name);
+    }
+    void add_column(std::string_view table, const db_schema_column& column, const db_create_options& options = {}) {
+        derived().target_schema().do_add_column(table, column, options.if_not_exists_);
+    }
+    void rename_column(std::string_view table, const db_column_rename& rename) {
+        derived().target_schema().do_rename_column(table, rename.from_, rename.to_);
+    }
+    void set_column_default(std::string_view table, std::string_view column, const db_expr& expression) {
+        derived().target_schema().do_set_column_default(table, column, expression);
+    }
+    void drop_column_default(std::string_view table, std::string_view column) {
+        derived().target_schema().do_drop_column_default(table, column);
+    }
+    void add_constraint(std::string_view table, const db_schema_constraint& constraint) {
+        derived().target_schema().do_add_constraint(table, constraint);
+    }
+    void create_index(const db_index_definition& index) {
+        derived().target_schema().do_create_index(index);
+    }
     template <typename query_type>
-    void create_view(std::string_view name, const db_query_clauses<query_type>& query, const db_replace_options& options = {});
+    void create_view(std::string_view name, const db_query_clauses<query_type>& query, const db_replace_options& options = {}) {
+        derived().target_schema().do_create_view(name, query.target_query(), options.replace_);
+    }
     template <typename query_type>
-    void execute(const db_query_clauses<query_type>& query);
-    [[nodiscard]] std::vector<db_migration> compile(std::string_view id) const;
+    void execute(const db_query_clauses<query_type>& query) {
+        derived().target_schema().do_execute(query.target_query());
+    }
+    [[nodiscard]] std::vector<db_migration> compile(std::string_view id) const {
+        return derived().target_schema().do_compile(id);
+    }
 
 protected:
     db_schema_clauses() noexcept = default;
@@ -312,11 +336,17 @@ protected:
     ~db_schema_clauses() = default;
 
 private:
+    [[nodiscard]] derived_type& derived() noexcept {
+        return static_cast<derived_type&>(*this);
+    }
+    [[nodiscard]] const derived_type& derived() const noexcept {
+        return static_cast<const derived_type&>(*this);
+    }
     [[nodiscard]] db_schema& target_schema() noexcept {
-        return static_cast<derived_type&>(*this).target_schema();
+        return derived().target_schema();
     }
     [[nodiscard]] const db_schema& target_schema() const noexcept {
-        return static_cast<const derived_type&>(*this).target_schema();
+        return derived().target_schema();
     }
 };
 
@@ -389,57 +419,6 @@ private:
     db_driver driver_;
     std::vector<statement_type> statements_;
 };
-
-template <typename derived_type>
-void db_schema_clauses<derived_type>::create_schema(std::string_view name, const db_create_options& options) {
-    target_schema().do_create_schema(name, options.if_not_exists_);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::create_table(const db_table_definition& table) {
-    target_schema().do_create_table(table);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::rename_table(std::string_view table, std::string_view new_name) {
-    target_schema().do_rename_table(table, new_name);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::add_column(std::string_view table, const db_schema_column& column, const db_create_options& options) {
-    target_schema().do_add_column(table, column, options.if_not_exists_);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::rename_column(std::string_view table, const db_column_rename& rename) {
-    target_schema().do_rename_column(table, rename.from_, rename.to_);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::set_column_default(std::string_view table, std::string_view column, const db_expr& expression) {
-    target_schema().do_set_column_default(table, column, expression);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::drop_column_default(std::string_view table, std::string_view column) {
-    target_schema().do_drop_column_default(table, column);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::add_constraint(std::string_view table, const db_schema_constraint& constraint) {
-    target_schema().do_add_constraint(table, constraint);
-}
-template <typename derived_type>
-void db_schema_clauses<derived_type>::create_index(const db_index_definition& index) {
-    target_schema().do_create_index(index);
-}
-template <typename derived_type>
-template <typename query_type>
-void db_schema_clauses<derived_type>::create_view(std::string_view name, const db_query_clauses<query_type>& query, const db_replace_options& options) {
-    target_schema().do_create_view(name, query.target_query(), options.replace_);
-}
-template <typename derived_type>
-template <typename query_type>
-void db_schema_clauses<derived_type>::execute(const db_query_clauses<query_type>& query) {
-    target_schema().do_execute(query.target_query());
-}
-template <typename derived_type>
-std::vector<db_migration> db_schema_clauses<derived_type>::compile(std::string_view id) const {
-    return target_schema().do_compile(id);
-}
 
 template <typename entity_type>
 void db_schema::create_table(const db_entity_table_options& options) {

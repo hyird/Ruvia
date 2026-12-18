@@ -485,12 +485,4 @@ void worker_dispatcher::drain_completions() {
     }
 }
 
-bool worker_dispatcher::acquire_retained_io() {
-    return timers_.acquire_retained_io(*this);
-}
-
-void worker_dispatcher::release_retained_io() noexcept {
-    timers_.release_retained_io(*this);
-}
-
 }  // namespace ruvia::detail

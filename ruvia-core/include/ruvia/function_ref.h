@@ -21,8 +21,7 @@ inline constexpr bool is_function_pointer_v = std::is_pointer_v<value_type> && s
 
 template <typename signature_type>
 concept valid_function_ref_signature =
-    requires { typename function_signature<signature_type>::plain_type; } &&
-    (function_signature<signature_type>::ref_qualifier == function_ref_qualifier::none);
+    requires { typename function_signature<signature_type>::plain_type; };
 
 template <typename other_signature, typename signature_type>
 inline constexpr bool is_convertible_function_ref_signature_v = false;
@@ -39,10 +38,9 @@ template <typename owner_signature, typename signature_type, bool const_owner>
 inline constexpr bool is_function_ref_owner_signature_v = false;
 
 template <typename owner_signature, typename signature_type, bool const_owner>
-    requires requires { typename function_signature<owner_signature>::plain_type; } && valid_function_ref_signature<signature_type>
+    requires valid_function_ref_signature<owner_signature> && valid_function_ref_signature<signature_type>
 inline constexpr bool is_function_ref_owner_signature_v<owner_signature, signature_type, const_owner> =
     std::same_as<typename function_signature<owner_signature>::plain_type, typename function_signature<signature_type>::plain_type> &&
-    (function_signature<owner_signature>::ref_qualifier != function_ref_qualifier::rvalue) &&
     (const_owner ? function_signature<owner_signature>::is_const : (!function_signature<owner_signature>::is_const && !function_signature<signature_type>::is_const)) &&
     (!function_signature<signature_type>::is_noexcept || function_signature<owner_signature>::is_noexcept);
 
@@ -64,7 +62,6 @@ template <typename signature_type, typename plain_signature = typename function_
 class function_ref_base;
 
 template <typename signature_type, typename result_type, typename... args_type>
-    requires(function_signature<signature_type>::ref_qualifier == function_ref_qualifier::none)
 class function_ref_base<signature_type, result_type(args_type...)> {
     using signature_traits = function_signature<signature_type>;
     static constexpr bool is_noexcept = signature_traits::is_noexcept;
@@ -115,14 +112,12 @@ protected:
     }
 
     template <auto function_value>
-    [[nodiscard]] static constexpr invoke_type nontype_thunk() noexcept {
-        return [](void*, args_type&&... args) noexcept(is_noexcept) -> result_type {
-            if constexpr (std::is_void_v<result_type>) {
-                static_cast<void>(function_value(std::forward<args_type>(args)...));
-            } else {
-                return function_value(std::forward<args_type>(args)...);
-            }
-        };
+    static result_type invoke_nontype(void*, args_type&&... args) noexcept(is_noexcept) {
+        if constexpr (std::is_void_v<result_type>) {
+            static_cast<void>(function_value(std::forward<args_type>(args)...));
+        } else {
+            return function_value(std::forward<args_type>(args)...);
+        }
     }
 
     [[nodiscard]] friend constexpr bool operator==(const function_ref_base&, const function_ref_base&) noexcept = default;
@@ -237,7 +232,7 @@ public:
     template <auto function_value>
         requires function_ref_nontype_target<signature_type, function_value>
     [[nodiscard]] static constexpr function_ref from_function() noexcept {
-        return function_ref(nullptr, base_type::template nontype_thunk<function_value>());
+        return function_ref(nullptr, &base_type::template invoke_nontype<function_value>);
     }
 
     [[nodiscard]] static constexpr function_ref from_raw(void* target, invoke_type invoke) noexcept {
