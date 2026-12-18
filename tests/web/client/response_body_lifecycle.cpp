@@ -437,11 +437,12 @@ TEST(Ruvia, http_client_heads_utf8_connect_error_and_incomplete_shutdown_error) 
     std::string message;
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref&) {
         return [](asio::io_context& io_ref, ruvia::event_loop_ref loop_ref, std::string& msg_out) -> ruvia::task<void> {
-            asio::ip::tcp::acceptor closed(io_ref, {asio::ip::make_address("127.0.0.1"), 0});
-            const auto port = closed.local_endpoint().port();
-            closed.close();
-            const auto url = make_url(port);
-            co_await with_http_client(loop_ref, {.base_url_ = url, .connect_timeout_ = 1s, .request_timeout_ = 1s}, [&](ruvia::http_client& client) -> ruvia::task<void> {
+            // Bound but not listening: connections are refused, and Windows retries loopback SYN for ~2s.
+            asio::ip::tcp::acceptor unavailable(io_ref);
+            unavailable.open(asio::ip::tcp::v4());
+            unavailable.bind({asio::ip::tcp::v4(), 0});
+            const auto url = make_url(unavailable.local_endpoint().port());
+            co_await with_http_client(loop_ref, {.base_url_ = url, .connect_timeout_ = 20s, .request_timeout_ = 20s, .acquire_timeout_ = 20s}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                 const auto res = co_await client.executor().get("/").send();
                 EXPECT_FALSE(res.has_value());
                 if (!res) {

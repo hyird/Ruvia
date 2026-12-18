@@ -72,7 +72,7 @@ public:
     }
 
     [[nodiscard]] ruvia::redis_config config(std::optional<std::chrono::milliseconds> ping_interval = std::nullopt) const {
-        ruvia::redis_config cfg{.host_ = "127.0.0.1", .port_ = port_, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(2), .command_timeout_ = std::chrono::seconds(2)};
+        ruvia::redis_config cfg{.host_ = "127.0.0.1", .port_ = port_, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}, .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(5), .command_timeout_ = std::chrono::seconds(10)};
         if (ping_interval) {
             cfg.subscription_ping_interval_ = *ping_interval;
         }
@@ -88,7 +88,7 @@ public:
         } else {
             asio::post(io_, [this] {
                 hold_after_unsubscribe_.store(false);
-                unsubscribe_read_gate_.cancel();
+                unsubscribe_read_gate_.expires_at((asio::steady_timer::time_point::min)());
             });
         }
     }
@@ -450,7 +450,7 @@ TEST(Ruvia, redis_subscription_read_requires_a_completed_subscribe_write) {
     for (const bool pat : {false, true}) {
         run_pubsub([pat](ruvia::redis_client& c, pubsub_peer& peer) -> ruvia::task<void> {
             peer.set_unsubscribe_gate(true);
-            auto sub = c.executor().with_options({.timeout_ = 5s}).subscription();
+            auto sub = c.executor().with_options({.timeout_ = 10s}).subscription();
             pat ? co_await sub.punsubscribe() : co_await sub.unsubscribe();
             ruvia::stop_source stopped;
             stopped.request_stop();

@@ -658,11 +658,18 @@ TEST(Ruvia, testing_facade_app_config_startup_failures_fallbacks_and_scope_valid
         };
         std::string pfx = "/t/";
         const moving_fb fb(pfx);
+        // Construct the parameter from a prvalue so MSVC does not move the inline target before registration snapshots prefix_.
+        const auto nf_opts = [&]() -> ruvia::scoped_not_found_handler_options {
+            return {.prefix_ = pfx, .handler_ = fb};
+        };
+        const auto err_opts = [&]() -> ruvia::scoped_error_handler_options {
+            return {.prefix_ = pfx, .handler_ = fb};
+        };
         ruvia::test_app a;
         a.controllers<facade_controller>();
-        a.on_not_found_at({.prefix_ = pfx, .handler_ = fb});
+        a.on_not_found_at(nf_opts());
         pfx = "/t/";
-        a.on_error_at({.prefix_ = pfx, .handler_ = fb});
+        a.on_error_at(err_opts());
         pfx.clear();
         EXPECT_TRUE(body_of(a, ruvia::test_request::get("/t/missing")) == "api-miss" && body_of(a, ruvia::test_request::get("/t/boom")) == "custom-error" && body_of(a, ruvia::test_request::get("/u/missing")) != "api-miss");
         EXPECT_THROW(a.on_error_at({.prefix_ = "/other", .handler_ = &facade_error}), std::logic_error);

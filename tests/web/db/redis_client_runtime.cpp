@@ -383,7 +383,8 @@ TEST(Ruvia, redis_client_affinity_results_subtree_copy_and_config_guards) {
     asio::ip::tcp::acceptor unused(io);
     unused.open(asio::ip::tcp::v4());
     unused.bind({asio::ip::tcp::v4(), 0});
-    run_redis_on_pool({.host_ = "127.0.0.1", .port_ = unused.local_endpoint().port(), .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(1)}, [](ruvia::redis_client& c) -> ruvia::task<void> {
+    // Windows retries a refused loopback connect for ~2s; allow connect_failed instead of timing out first.
+    run_redis_on_pool({.host_ = "127.0.0.1", .port_ = unused.local_endpoint().port(), .pool_size_per_worker_ = 1, .connect_timeout_ = std::chrono::seconds(20)}, [](ruvia::redis_client& c) -> ruvia::task<void> {
         co_await expect_redis_error(c.connect(), ruvia::backend_error_code::connect_failed);
         co_await c.shutdown();
     });
