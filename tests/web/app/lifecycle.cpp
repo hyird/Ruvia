@@ -158,22 +158,31 @@ struct app_session final {
     asio::ip::tcp::endpoint ep_{res_.endpoint()};
     ruvia::application& app_{ruvia::app()};
     std::optional<app_run> run_;
+    bool started_{false};
 
     app_session(std::size_t workers, ruvia::server_config cfg) {
         install_hooks();
         app_.set_workers({.worker_count_ = workers}).set_server_config(cfg).set_listeners({{.address_ = "127.0.0.1", .http_ = ep_.port()}});
         run_.emplace(app_);
-        EXPECT_TRUE(state().started_.try_acquire_for(3s));
+        started_ = state().started_.try_acquire_for(3s);
+        EXPECT_TRUE(started_);
     }
     ~app_session() {
         stop();
     }
-    void stop() {
+    void join() {
         if (run_) {
-            app_.request_stop();
             run_->join();
             EXPECT_TRUE(run_->failure() == nullptr);
             run_.reset();
+        }
+    }
+    void stop() {
+        if (run_) {
+            if (started_) {
+                app_.request_stop();
+            }
+            join();
         }
     }
 };
@@ -302,7 +311,7 @@ TEST(Ruvia, app_stop_closes_http_upgrades_websockets_and_tunnels_at_once) {
         EXPECT_TRUE(read_to_end(*s, rest, 3s) && rest.empty());
     }
     EXPECT_TRUE(read_to_end(ws, ws_rx, 3s) && after_head(ws_rx).empty());
-    sess.stop();
+    sess.join();
     EXPECT_LT(std::chrono::steady_clock::now() - t0, 3s);
     EXPECT_TRUE(st.slow_saw_stop_.load() && !st.upgrade_handler_ran_.load());
     EXPECT_EQ(st.stop_hooks_.load(), stop_before + 1);

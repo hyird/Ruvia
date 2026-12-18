@@ -569,7 +569,8 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_trailers_and_drives_continue
                 const bool known = m == upload_peer::mode_type::known_length;
                 const bool expect_continue = m == upload_peer::mode_type::continue_ || m == upload_peer::mode_type::continue_timeout;
                 co_await with_http_client(loop_ref, {.base_url_ = url, .request_timeout_ = 3s}, [&](ruvia::http_client& client) -> ruvia::task<void> {
-                    auto exchange = unwrap_client(co_await client.executor().request("POST", "/upload").upload({.content_length_ = known ? std::optional<ruvia::http_content_length>{6} : std::nullopt, .expectation_ = expect_continue ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 3, .continue_timeout_ = 20ms}));
+                    const auto continue_timeout = m == upload_peer::mode_type::continue_timeout ? ruvia::timeout_duration{20ms} : ruvia::timeout_duration{1s};
+                    auto exchange = unwrap_client(co_await client.executor().request("POST", "/upload").upload({.content_length_ = known ? std::optional<ruvia::http_content_length>{6} : std::nullopt, .expectation_ = expect_continue ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 3, .continue_timeout_ = continue_timeout}));
                     EXPECT_THROW((void)exchange.body().write("four"), std::length_error);
 
                     std::string input{"abc"};
@@ -586,6 +587,7 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_trailers_and_drives_continue
                     auto receiving = exchange.response();
                     auto receiving_overlap = exchange.response();
 
+                    std::optional<ruvia::http_client_exchange> moved;
                     std::optional<ruvia::http_client_response> received;
                     bool overlap_rejected = false;
                     ruvia::task_group receivers(worker_val);
@@ -596,18 +598,34 @@ TEST(Ruvia, http_client_upload_exchange_owns_chunks_trailers_and_drives_continue
                         rej = co_await throws_on_await<std::logic_error>(std::move(op));
                     }(std::move(receiving_overlap), overlap_rejected));
 
-                    ruvia::task_group writers(worker_val);
-                    writers.spawn([](auto op) -> ruvia::task<void> {
-                        check_client(co_await std::move(op));
-                    }(std::move(first)));
-                    EXPECT_TRUE(co_await throws_on_await<std::logic_error>(exchange.body().write("bad")));
-                    co_await writers.join();
+                    std::exception_ptr write_failure;
+                    try {
+                        ruvia::task_group writers(worker_val);
+                        writers.spawn([](auto op) -> ruvia::task<void> {
+                            check_client(co_await std::move(op));
+                        }(std::move(first)));
+                        std::exception_ptr first_overlap_failure;
+                        try {
+                            EXPECT_TRUE(co_await throws_on_await<std::logic_error>(exchange.body().write("bad")));
+                        } catch (...) {
+                            first_overlap_failure = std::current_exception();
+                        }
+                        co_await writers.join();
+                        if (first_overlap_failure) {
+                            std::rethrow_exception(first_overlap_failure);
+                        }
 
-                    auto moved = std::move(exchange);
-                    check_client(co_await std::move(second));
-                    check_client(co_await std::move(ending));
-                    EXPECT_TRUE(moved.body().complete());
+                        moved.emplace(std::move(exchange));
+                        check_client(co_await std::move(second));
+                        check_client(co_await std::move(ending));
+                        EXPECT_TRUE(moved->body().complete());
+                    } catch (...) {
+                        write_failure = std::current_exception();
+                    }
                     co_await receivers.join();
+                    if (write_failure) {
+                        std::rethrow_exception(write_failure);
+                    }
                     EXPECT_TRUE(overlap_rejected);
                     EXPECT_EQ(response_text(unwrap_client(co_await received->bytes(16))), "ok");
                     const auto infos = received->informational_responses();
