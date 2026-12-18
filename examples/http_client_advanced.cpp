@@ -113,12 +113,14 @@ ruvia::task<ruvia::http_client_response_bytes> exercise(ruvia::event_loop_ref lo
             }
             while (unwrap_client(co_await response.body().read())) {
             }
+#if defined(RUVIA_ENABLE_HTTP2)
             while (auto push = origin.next_push()) {
                 std::cout << "push=" << push->request().target_ << '\n';
                 auto pushed = unwrap_client(co_await push->response());
                 auto content = unwrap_client(co_await pushed.bytes(4096));
                 std::cout << "pushed bytes=" << content.bytes().size() << '\n';
             }
+#endif
             while (auto advertisement = origin.next_advertisement()) {
                 std::cout << "advertisement: origins=" << (advertisement->origins() != nullptr) << " alt-svc=" << (advertisement->alternative_service() != nullptr) << '\n';
             }

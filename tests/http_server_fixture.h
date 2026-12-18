@@ -67,12 +67,19 @@ private:
 class udp_port_reservation final {
 public:
     explicit udp_port_reservation(asio::io_context& io);
+    udp_port_reservation(udp_port_reservation&&) noexcept = default;
+    udp_port_reservation& operator=(udp_port_reservation&&) noexcept = default;
+    udp_port_reservation(const udp_port_reservation&) = delete;
+    udp_port_reservation& operator=(const udp_port_reservation&) = delete;
+
+    [[nodiscard]] static std::optional<udp_port_reservation> try_reserve(asio::io_context& io, std::uint16_t port);
 
     [[nodiscard]] asio::ip::udp::endpoint endpoint() const {
         return endpoint_;
     }
 
 private:
+    explicit udp_port_reservation(asio::io_context& io, std::nullptr_t);
 #if defined(_WIN32)
     struct close_lease final {
         void operator()(void* descriptor) const noexcept;

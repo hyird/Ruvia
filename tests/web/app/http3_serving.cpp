@@ -8,6 +8,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <new>
 #include <optional>
 #include <semaphore>
@@ -21,9 +22,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-#if !defined(_WIN32)
-#include <sys/socket.h>
-#endif
 
 #include <asio/co_spawn.hpp>
 #include <asio/connect.hpp>
@@ -411,34 +409,23 @@ public:
 // One loopback port number free for both TCP (HTTPS) and UDP (HTTP/3).
 class shared_port_reservation final {
 public:
-    explicit shared_port_reservation(asio::io_context& io) :
-        tcp_(io) {
-        for (int attempt = 0; attempt < 64; ++attempt) {
-            udp_.emplace(io);
-            const auto port = udp_->endpoint().port();
-            std::error_code error;
-            tcp_.open(asio::ip::tcp::v4(), error);
-            if (!error) {
-                // Bound exclusively first, so no other socket holds the port;
-                // then shared with the server's reuseport listeners.
-                tcp_.bind({asio::ip::address_v4::loopback(), port}, error);
-            }
-            if (!error) {
-                tcp_.set_option(asio::socket_base::reuse_address(true));
-#if !defined(_WIN32)
-                const int enabled = 1;
-                if (::setsockopt(tcp_.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
-                    throw std::system_error(errno, asio::system_category(), "cannot share the reserved TCP port");
-                }
-#else
-                // Windows fixes sharing at bind time: the named UDP lease
-                // keeps other fixtures off the number instead.
-                tcp_.close();
-#endif
+    explicit shared_port_reservation(asio::io_context& io) {
+        // Reserve TCP first: Windows Hyper-V / WinNAT commonly excludes large
+        // contiguous TCP port ranges that are still free on UDP, so asking the
+        // OS for an ephemeral TCP port skips TCP excluded ranges immediately.
+        // Holding rejected TCP leases across attempts prevents the OS from
+        // handing back the same port on consecutive iterations.
+        std::vector<std::unique_ptr<ruvia::test::tcp_port_reservation>> rejected;
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            auto tcp = std::make_unique<ruvia::test::tcp_port_reservation>(io);
+            const auto port = tcp->endpoint().port();
+            if (auto udp = ruvia::test::udp_port_reservation::try_reserve(io, port)) {
+                tcp_ = std::move(tcp);
+                udp_ = std::move(udp);
                 port_ = port;
                 return;
             }
-            tcp_.close(error);
+            rejected.push_back(std::move(tcp));
         }
         throw std::runtime_error("no loopback port is free for both TCP and UDP");
     }
@@ -448,8 +435,8 @@ public:
     }
 
 private:
+    std::unique_ptr<ruvia::test::tcp_port_reservation> tcp_;
     std::optional<ruvia::test::udp_port_reservation> udp_;
-    asio::ip::tcp::socket tcp_;
     std::uint16_t port_{0};
 };
 

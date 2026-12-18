@@ -9,11 +9,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -98,6 +100,20 @@ tcp_port_reservation::tcp_port_reservation(asio::io_context& io) :
 #endif
 }
 
+#if !defined(_WIN32) && defined(SO_REUSEPORT)
+namespace {
+
+std::mutex& udp_reservation_mutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+
+}  // namespace
+#endif
+
+udp_port_reservation::udp_port_reservation(asio::io_context& io, std::nullptr_t) :
+    socket_(io) {}
+
 udp_port_reservation::udp_port_reservation(asio::io_context& io) :
     socket_(io) {
     socket_.open(asio::ip::udp::v4());
@@ -124,8 +140,7 @@ udp_port_reservation::udp_port_reservation(asio::io_context& io) :
     }
 #else
 #if defined(SO_REUSEPORT)
-    static std::mutex selection_mutex;
-    std::lock_guard selection_lock(selection_mutex);
+    std::lock_guard selection_lock(udp_reservation_mutex());
     for (;;) {
         asio::ip::udp::socket probe(io);
         probe.open(asio::ip::udp::v4());
@@ -150,6 +165,72 @@ udp_port_reservation::udp_port_reservation(asio::io_context& io) :
         }
     }
 #else
+    throw std::system_error(asio::error::operation_not_supported, "UDP test reservations require SO_REUSEPORT");
+#endif
+#endif
+}
+
+std::optional<udp_port_reservation> udp_port_reservation::try_reserve(asio::io_context& io, std::uint16_t port) {
+    udp_port_reservation reservation(io, nullptr);
+#if defined(_WIN32)
+    asio::error_code bind_error;
+    reservation.socket_.open(asio::ip::udp::v4(), bind_error);
+    if (!bind_error) {
+        reservation.socket_.bind({asio::ip::address_v4::loopback(), port}, bind_error);
+    }
+    asio::error_code close_error;
+    reservation.socket_.close(close_error);
+    if (bind_error) {
+        return std::nullopt;
+    }
+    std::array<wchar_t, 64> name{};
+    std::swprintf(name.data(), name.size(), L"Global\\Ruvia.Test.UdpPort.%u", static_cast<unsigned>(port));
+    ::SetLastError(ERROR_SUCCESS);
+    port_lease candidate(::CreateEventW(nullptr, TRUE, FALSE, name.data()));
+    const auto error = ::GetLastError();
+    if (!candidate) {
+        throw std::system_error(static_cast<int>(error), asio::system_category(), "failed to reserve UDP test port lease");
+    }
+    if (error == ERROR_ALREADY_EXISTS) {
+        return std::nullopt;
+    }
+    reservation.lease_ = std::move(candidate);
+    reservation.endpoint_ = {asio::ip::address_v4::loopback(), port};
+    return reservation;
+#else
+#if defined(SO_REUSEPORT)
+    std::lock_guard selection_lock(udp_reservation_mutex());
+    asio::error_code bind_error;
+    asio::ip::udp::socket probe(io);
+    probe.open(asio::ip::udp::v4(), bind_error);
+    if (!bind_error) {
+        probe.bind({asio::ip::address_v4::any(), port}, bind_error);
+    }
+    asio::error_code close_error;
+    probe.close(close_error);
+    if (bind_error) {
+        return std::nullopt;
+    }
+    reservation.socket_.open(asio::ip::udp::v4(), bind_error);
+    if (!bind_error) {
+        reservation.socket_.set_option(asio::socket_base::reuse_address(true), bind_error);
+    }
+    if (!bind_error) {
+        const int enabled = 1;
+        if (::setsockopt(reservation.socket_.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
+            throw std::system_error(errno, asio::system_category(), "failed to share reserved UDP test port");
+        }
+        reservation.socket_.bind({asio::ip::address_v4::any(), port}, bind_error);
+    }
+    if (bind_error) {
+        reservation.socket_.close(close_error);
+        return std::nullopt;
+    }
+    reservation.endpoint_ = {asio::ip::address_v4::loopback(), port};
+    return reservation;
+#else
+    (void)io;
+    (void)port;
     throw std::system_error(asio::error::operation_not_supported, "UDP test reservations require SO_REUSEPORT");
 #endif
 #endif
