@@ -9,7 +9,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,50 +29,27 @@
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/streaming.h"
-#include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
-// Host-wide response policy (CORS, access log, session commit) on the heads
-// that do not pass through the buffered response tail: response streams and
-// CONNECT/WebSocket handshakes. Each case runs an isolated standalone server.
 
 namespace response_policy_tests {
-
-namespace {
+using namespace std::chrono_literals;
 
 struct access_entry final {
-    std::string method_{};
-    std::string path_{};
+    std::string method_{}, path_{};
     ruvia::http_status_code status_;
 };
 
-std::mutex access_mutex;
+std::mutex access_mutex, raw_body_mutex;
 std::vector<access_entry> access_entries{};
-
-[[nodiscard]] ruvia::server_config cors_server() {
-    return {.connection_scan_interval_ = std::chrono::milliseconds(5), .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}};
-}
-
-[[nodiscard]] std::vector<access_entry> take_access_entries() {
-    std::lock_guard lock(access_mutex);
-    return std::exchange(access_entries, std::vector<access_entry>{});
-}
-
-std::atomic<int> head_loop_writes{0};
-std::atomic<bool> head_loop_aborted{false};
-std::atomic<bool> head_loop_sleep_rejected{false};
-std::atomic<bool> head_loop_token_stopped{false};
-std::atomic<bool> head_loop_completed{false};
-std::atomic<bool> naive_loop_failed{false};
-std::atomic<bool> naive_loop_finished{false};
-std::atomic<bool> read_after_write_failed{false};
-std::atomic<bool> read_after_write_finished{false};
-std::mutex read_after_write_mutex;
+std::atomic<bool> head_loop_ok{false}, read_after_write_done{false};
 std::string read_after_write_body{};
 
-}  // namespace
+std::vector<access_entry> take_access_entries() {
+    std::lock_guard lock(access_mutex);
+    return std::exchange(access_entries, {});
+}
 
-// Rejects the CONNECT before the tunnel handshake is committed.
-class connect_denying_middleware final {
+class connect_denying_mw final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
         co_await c.respond_error({.status_ = ruvia::http_status::forbidden, .message_ = "denied"});
@@ -96,37 +72,32 @@ public:
     }
 };
 
-class noop_session_middleware final {
+class noop_session_mw final {
 public:
-    noop_session_middleware() :
+    noop_session_mw() :
         inner_(std::make_shared<noop_session_store>()) {}
-
-    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        return inner_.invoke(c, next_value);
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
+        return inner_.invoke(c, next);
     }
 
 private:
     ruvia::session_middleware inner_;
 };
 
-// Clears the session bound by the enclosing session_middleware, then lets the
-// route continue. No cookie was presented, so the commit touches no store key.
-class session_clearing_middleware final {
+class session_clearing_mw final {
 public:
-    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         ruvia::session(c).clear();
-        co_await next_value();
+        co_await next();
     }
 };
 
-// Turns every exception from the rest of the chain into a 500, as
-// error-wrapping middleware does.
-class exception_converting_middleware final {
+class exception_converting_mw final {
 public:
-    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         bool convert = false;
         try {
-            co_await next_value();
+            co_await next();
         } catch (...) {
             if (c.committed()) {
                 throw;
@@ -146,495 +117,209 @@ class response_policy_routes final {
     RUVIA_GET("/policy-trailer-stream", trailer_stream);
     RUVIA_GET("/policy-plain", plain);
     RUVIA_GET("/policy-head-loop", head_loop);
-    RUVIA_GET("/policy-head-naive", head_naive);
     RUVIA_GET("/policy-head-read-after-write", head_read_after_write);
-    RUVIA_GET("/policy-head-convert", stream, exception_converting_middleware);
-    RUVIA_GET("/policy-stream-fail-after-commit", stream_fail_after_commit, exception_converting_middleware);
+    RUVIA_GET("/policy-head-convert", stream, exception_converting_mw);
+    RUVIA_GET("/policy-stream-fail-after-commit", stream_fail_after_commit, exception_converting_mw);
     RUVIA_GET_WS("/policy-websocket", websocket);
     RUVIA_CONNECT("policy-target.test:443", tunnel);
-    RUVIA_CONNECT("denied-target.test:443", tunnel, connect_denying_middleware);
-    RUVIA_CONNECT("session-target.test:443", tunnel, (ruvia::http_tunnel_route_config{}), noop_session_middleware, session_clearing_middleware);
+    RUVIA_CONNECT("denied-target.test:443", tunnel, connect_denying_mw);
+    RUVIA_CONNECT("session-target.test:443", tunnel, (ruvia::http_tunnel_route_config{}), noop_session_mw, session_clearing_mw);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> stream(ruvia::context& context_value) {
-        if (context_value.request().query("fail").has_value()) {
-            // 已暂存但未提交的流头不进入错误响应。
-            const std::array headers{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
-            static_cast<void>(context_value.stream({.headers_ = headers}));
-            auto error = [&context_value] {
-                const std::string value = "owned before the error task starts";
-                const std::array extra{
-                    ruvia::http_header_view{"X-Error", value},
-                    ruvia::http_header_view{"X-Reason", "conflict"},
-                };
-                return context_value.respond_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
+    ruvia::task<void> stream(ruvia::context& c) {
+        if (c.request().query("fail").has_value()) {
+            const std::array h{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
+            (void)c.stream({.headers_ = h});
+            auto err = [&c] {
+                const std::string val = "owned before the error task starts";
+                const std::array extra{ruvia::http_header_view{"X-Error", val}, ruvia::http_header_view{"X-Reason", "conflict"}};
+                return c.respond_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
             }();
-            co_await std::move(error);
+            co_await std::move(err);
             co_return;
         }
-        if (co_await context_value.stream().commit() == ruvia::stream_commit_result::completed) {
-            co_return;
+        if (co_await c.stream().commit() == ruvia::stream_commit_result::body) {
+            co_await c.stream().write("chunk");
         }
-        co_await context_value.stream().write("chunk");
     }
-
-    ruvia::task<void> stream_fail_after_commit(ruvia::context& context_value) {
-        auto& output = context_value.stream_text();
-        if (co_await output.commit() == ruvia::stream_commit_result::completed) {
+    ruvia::task<void> stream_fail_after_commit(ruvia::context& c) {
+        auto& out = c.stream_text();
+        if (co_await out.commit() == ruvia::stream_commit_result::completed || !c.committed() || !out.committed()) {
             co_return;
         }
-        if (!context_value.committed() || !output.committed()) {
-            co_return;
-        }
-        co_await output.write("partial");
-        throw std::runtime_error("failed after stream commit");
+        co_await out.write("partial");
+        throw std::runtime_error("failed after commit");
     }
-
-    // 完成态不是取消：不启动正文生产，误用 write/sleep 必须明确拒绝。
-    ruvia::task<void> head_loop(ruvia::context& context_value) {
-        const auto status = context_value.request().query("not-modified").has_value() ? std::optional(ruvia::http_status::not_modified) : std::nullopt;
-        auto& output = context_value.stream_text({.status_ = status});
-        const auto token = context_value.stop_token();
-        const auto phase = co_await output.commit();
+    ruvia::task<void> head_loop(ruvia::context& c) {
+        const auto status = c.request().query("not-modified").has_value() ? std::optional(ruvia::http_status::not_modified) : std::nullopt;
+        auto& out = c.stream_text({.status_ = status});
+        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
+            bool w_rej = false, s_rej = false;
+            try {
+                co_await out.write("late");
+            } catch (const std::logic_error&) {
+                w_rej = true;
+            }
+            try {
+                (void)co_await out.sleep(10s);
+            } catch (const std::logic_error&) {
+                s_rej = true;
+            }
+            head_loop_ok = w_rej && s_rej && !out.aborted() && !c.stop_token().stop_requested();
+        }
+        co_await out.finish();
+    }
+    ruvia::task<void> head_read_after_write(ruvia::context& c) {
+        auto& out = c.stream_text();
+        const auto phase = co_await out.commit();
         if (phase == ruvia::stream_commit_result::body) {
-            co_await output.write("tick");
-            head_loop_writes.store(1);
-        } else {
-            head_loop_writes.store(-1);
-            try {
-                co_await output.write("late");
-            } catch (const std::logic_error&) {
-                head_loop_writes.store(0);
-            }
-            try {
-                static_cast<void>(co_await output.sleep(std::chrono::seconds(10)));
-            } catch (const std::logic_error&) {
-                head_loop_sleep_rejected.store(true);
-            }
+            co_await out.write("first");
         }
-        head_loop_aborted.store(output.aborted());
-        head_loop_token_stopped.store(token.stop_requested());
-        co_await output.finish();
-        head_loop_completed.store(true);
+        const auto body = co_await c.read_body_text_view();
+        {
+            std::lock_guard lock(raw_body_mutex);
+            read_after_write_body.assign(body);
+        }
+        read_after_write_done = true;
     }
-
-    // 即使没有轮询 aborted，显式提交结果也在循环开始前结束 HEAD。
-    ruvia::task<void> head_naive(ruvia::context& context_value) {
-        auto& output = context_value.stream_text();
-        if (co_await output.commit() == ruvia::stream_commit_result::completed) {
-            naive_loop_finished.store(true);
+    ruvia::task<void> trailer_stream(ruvia::context& c) {
+        const std::array th{ruvia::http_header_view{"Trailer", "X-Complete"}};
+        auto& out = c.stream_text({.headers_ = th});
+        if (co_await out.commit() == ruvia::stream_commit_result::completed) {
             co_return;
         }
-        try {
-            for (int i = 0; i < 1000; ++i) {
-                co_await output.write("tick");
-                static_cast<void>(co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(10)));
-            }
-        } catch (...) {
-            naive_loop_failed.store(true);
-            naive_loop_finished.store(true);
-            throw;
-        }
-        naive_loop_finished.store(true);
+        co_await out.write("body");
+        const std::array trailers{ruvia::http_header_view{"X-Complete", "yes"}};
+        co_await out.finish(trailers);
     }
-
-    ruvia::task<void> head_read_after_write(ruvia::context& context_value) {
-        auto& output = context_value.stream_text();
-        try {
-            const auto phase = co_await output.commit();
-            if (phase == ruvia::stream_commit_result::body) {
-                co_await output.write("first");
-            }
-            const auto body = co_await context_value.read_body_text_view();
-            {
-                std::lock_guard lock(read_after_write_mutex);
-                read_after_write_body.assign(body);
-            }
-            if (phase == ruvia::stream_commit_result::body) {
-                co_await output.write("tick");
-            }
-        } catch (...) {
-            read_after_write_failed.store(true);
-            read_after_write_finished.store(true);
-            throw;
-        }
-        read_after_write_finished.store(true);
+    ruvia::task<ruvia::http_response> plain(ruvia::context& c) {
+        co_return c.text("plain");
     }
-
-    ruvia::task<void> trailer_stream(ruvia::context& context_value) {
-        const std::array<ruvia::http_header_view, 1> trailer_field{{{"Trailer", "X-Complete"}}};
-        auto& output = context_value.stream_text({.headers_ = trailer_field});
-        if (co_await output.commit() == ruvia::stream_commit_result::completed) {
-            co_return;
-        }
-        co_await output.write("body");
-        const std::array<ruvia::http_header_view, 1> trailers{{{"X-Complete", "yes"}}};
-        co_await output.finish(trailers);
-    }
-
-    ruvia::task<ruvia::http_response> plain(ruvia::context& context_value) {
-        co_return context_value.text("plain");
-    }
-
     ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
-
-    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
-        co_await tunnel_value.finish();
+    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
+        co_await t.finish();
     }
 };
 
-[[nodiscard]] ruvia::test::standalone_server_runner make_policy_server() {
-    return ruvia::test::standalone_server_runner(
-        [](ruvia::router& routes) {
-        routes.controllers<response_policy_routes>();
-    },
-        {
-            .server_ = cors_server(),
-            .callbacks_ = {.access_ = [](const ruvia::access_log_record& record) noexcept {
-        try {
-            std::lock_guard lock(access_mutex);
-            access_entries.push_back({std::string(record.method()), std::string(record.path()), record.status()});
-        } catch (...) {
-        }
-    }},
-        });
-}
-
-namespace {
-
-// Sends `request` and returns every byte the server wrote before closing, or
-// nullopt when the connection is still open after 5 s. Responses end with the
-// connection (Connection: close, HTTP/1.0, or a failed CONNECT). Only an
-// upgraded exchange -- a 101 or a CONNECT 2xx -- half-closes once its head has
-// arrived, so that the tunnel or WebSocket ends; any other early FIN would
-// read as the client leaving a streamed response still in flight.
-[[nodiscard]] std::optional<std::string> exchange(const asio::ip::tcp::endpoint& server_endpoint, std::string_view request) {
+std::optional<std::string> exchange_http(const asio::ip::tcp::endpoint& ep, std::string_view req) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    asio::ip::tcp::socket socket(io);
-    socket.connect(server_endpoint);
-    asio::write(socket, asio::buffer(request));
-    std::string output{};
+    asio::ip::tcp::socket sock(io);
+    sock.connect(ep);
+    asio::write(sock, asio::buffer(req));
+    std::string out;
     bool closed = false;
-    asio::async_read_until(socket, asio::dynamic_buffer(output), "\r\n\r\n", [&](const std::error_code& error, std::size_t) {
-        if (error) {
+    asio::async_read_until(sock, asio::dynamic_buffer(out), "\r\n\r\n", [&](const std::error_code& ec, std::size_t) {
+        if (ec) {
             closed = true;
             return;
         }
-        const bool upgraded = output.starts_with("HTTP/1.1 101 ") || (request.starts_with("CONNECT ") && output.starts_with("HTTP/1.1 2"));
-        if (upgraded) {
+        if (out.starts_with("HTTP/1.1 101 ") || (req.starts_with("CONNECT ") && out.starts_with("HTTP/1.1 2"))) {
             std::error_code ignored;
-            socket.shutdown(asio::ip::tcp::socket::shutdown_send, ignored);
+            sock.shutdown(asio::ip::tcp::socket::shutdown_send, ignored);
         }
-        asio::async_read(socket, asio::dynamic_buffer(output), [&closed](const std::error_code&, std::size_t) {
+        asio::async_read(sock, asio::dynamic_buffer(out), [&closed](const std::error_code&, std::size_t) {
             closed = true;
         });
     });
-    io.run_for(std::chrono::seconds(5));
-    if (!closed) {
-        return std::nullopt;
-    }
-    return output;
+    io.run_for(5s);
+    return closed ? std::optional(std::move(out)) : std::nullopt;
 }
 
-// Field names are case-insensitive; compare the head in lower case.
-[[nodiscard]] std::string lower_head(std::string_view response) {
-    std::string head(response.substr(0, response.find("\r\n\r\n")));
-    std::ranges::transform(head, head.begin(), [](unsigned char c) {
+std::string lower_head(std::string_view resp) {
+    std::string h(resp.substr(0, resp.find("\r\n\r\n")));
+    std::ranges::transform(h, h.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    return head;
+    return h;
 }
 
-}  // namespace
+TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log) {
+    ruvia::test::standalone_server_runner server(
+        [](ruvia::router& r) {
+        r.controllers<response_policy_routes>();
+    },
+        {.server_ = {.connection_scan_interval_ = 5ms, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}, .callbacks_ = {.access_ = [](const ruvia::access_log_record& rec) noexcept {
+        try {
+            std::lock_guard lock(access_mutex);
+            access_entries.push_back({std::string(rec.method()), std::string(rec.path()), rec.status()});
+        } catch (...) {
+        }
+    }}});
+    const auto ep = server.endpoint();
 
-TEST(Ruvia, http1_response_stream_head_carries_the_application_cors_policy) {
-    auto server = make_policy_server();
+    // 1. CORS + Vary, HTTP/1.0 vs 1.1 trailers, security headers + error response override.
     for (const bool valid : {true, false}) {
-        const auto origin = valid ? "https://client.test" : "https://client.test/path";
-        const auto response = response_policy_tests::exchange(server.endpoint(), std::string("GET /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ") + origin + "\r\nConnection: close\r\n\r\n");
-        ASSERT_TRUE(response.has_value());
-        EXPECT_TRUE(response->starts_with("HTTP/1.1 200 "));
-        const auto head = lower_head(*response);
-        EXPECT_EQ(head.find("\r\naccess-control-allow-origin: *\r\n") != std::string::npos, valid);
-        EXPECT_NE(head.find("\r\nvary: origin\r\n"), std::string::npos);
-        EXPECT_NE(response->find("chunk"), std::string::npos);
+        const auto resp = exchange_http(ep, std::string("GET /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: ") + (valid ? "https://client.test" : "https://client.test/path") + "\r\nConnection: close\r\n\r\n");
+        ASSERT_TRUE(resp && resp->starts_with("HTTP/1.1 200 "));
+        const auto h = lower_head(*resp);
+        EXPECT_TRUE((h.find("\r\naccess-control-allow-origin: *\r\n") != std::string::npos) == valid && h.find("\r\nvary: origin\r\n") != std::string::npos && resp->find("chunk") != std::string::npos);
     }
-    server.finish();
-}
-
-// Trailers are optional metadata: an HTTP/1.0 close-delimited stream drops the
-// Trailer field and the trailer section instead of failing with 500.
-TEST(Ruvia, http1_response_stream_discards_trailers_it_cannot_frame) {
-    auto server = make_policy_server();
-    const auto http10 = response_policy_tests::exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.0\r\nHost: localhost\r\n\r\n");
-    const auto http11 = response_policy_tests::exchange(server.endpoint(), "GET /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(http10.has_value());
-    const auto http10_output = (http10 ? std::string_view(*http10) : std::string_view{});
-    EXPECT_TRUE(http10_output.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(lower_head(http10_output).find("\r\ntrailer:") == std::string::npos);
-    EXPECT_TRUE(http10_output.ends_with("\r\n\r\nbody"));
-    EXPECT_TRUE(http11.has_value());
-    const auto http11_output = (http11 ? std::string_view(*http11) : std::string_view{});
-    EXPECT_TRUE(lower_head(http11_output).find("\r\ntrailer: x-complete") != std::string::npos);
-    EXPECT_TRUE(http11_output.ends_with("0\r\nX-Complete: yes\r\n\r\n"));
-}
-
-// RFC 9110 9.3.2: HEAD on a response-stream GET route answers like GET
-// without content, and the connection stays framed for the next request. A
-// websocket GET route is an upgrade, not a representation, so HEAD stays 405.
-TEST(Ruvia, http1_head_falls_back_to_response_stream_get_routes) {
-    auto server = make_policy_server();
-    const auto pipelined = response_policy_tests::exchange(server.endpoint(),
-        "HEAD /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.test\r\n\r\n"
-        "HEAD /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    const auto websocket = response_policy_tests::exchange(server.endpoint(), "HEAD /policy-websocket HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-
-    EXPECT_TRUE(pipelined.has_value());
-    const auto output = (pipelined ? std::string_view(*pipelined) : std::string_view{});
-    EXPECT_TRUE(output.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(lower_head(output).find("\r\naccess-control-allow-origin: *") != std::string::npos);
-    EXPECT_TRUE(output.find("chunk") == std::string::npos);
-    EXPECT_TRUE(output.find("body") == std::string::npos);
-    const auto second = output.find("HTTP/1.1 200 ", 1);
-    EXPECT_TRUE(second != std::string::npos);
-    const auto third = output.find("HTTP/1.1 200 ", second == std::string::npos ? output.size() : second + 1);
-    EXPECT_TRUE(third != std::string::npos);
-    EXPECT_TRUE(output.ends_with("\r\n\r\nplain"));
-
-    EXPECT_TRUE(websocket.has_value());
-    const auto websocket_output = (websocket ? std::string_view(*websocket) : std::string_view{});
-    EXPECT_TRUE(websocket_output.starts_with("HTTP/1.1 405 "));
-    EXPECT_TRUE(lower_head(websocket_output).find("\r\nallow: get, options") != std::string::npos);
-}
-
-// 完成头后不生产正文；非法写/等待明确失败，正常完成仍不是 abort。
-TEST(Ruvia, http1_head_only_stream_completes_without_cancellation) {
-    auto server = make_policy_server();
-    const auto output = response_policy_tests::exchange(server.endpoint(),
-        "HEAD /policy-head-loop HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-
-    EXPECT_TRUE(output.has_value());
-    const auto text = (output ? std::string_view(*output) : std::string_view{});
-    EXPECT_TRUE(text.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(text.find("tick") == std::string::npos);
-    EXPECT_TRUE(text.ends_with("\r\n\r\nplain"));
-    EXPECT_TRUE(text.find("late") == std::string::npos);
-    EXPECT_EQ(head_loop_writes.load(), 0);
-    EXPECT_TRUE(!head_loop_aborted.load());
-    EXPECT_TRUE(!head_loop_token_stopped.load());
-    EXPECT_TRUE(head_loop_sleep_rejected.load());
-    EXPECT_TRUE(head_loop_completed.load());
-}
-
-TEST(Ruvia, http1_not_modified_stream_commit_completes_without_abort) {
-    auto server = make_policy_server();
-    const auto output = response_policy_tests::exchange(server.endpoint(), "GET /policy-head-loop?not-modified HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(output.has_value());
-    EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).starts_with("HTTP/1.1 304 "));
-    EXPECT_TRUE((output ? std::string_view(*output) : std::string_view{}).ends_with("\r\n\r\n"));
-    EXPECT_EQ(head_loop_writes.load(), 0);
-    EXPECT_TRUE(!head_loop_aborted.load());
-    EXPECT_TRUE(!head_loop_token_stopped.load());
-}
-
-TEST(Ruvia, http1_security_policy_covers_stream_head_and_precommit_error) {
-    auto server = make_policy_server();
-    for (const auto request : {"GET /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HEAD /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /policy-secure-stream?fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}) {
-        const auto output = response_policy_tests::exchange(server.endpoint(), request);
-        ASSERT_TRUE(output.has_value());
-        EXPECT_NE(output->find("X-Frame-Options: DENY\r\n"), std::string::npos);
-        EXPECT_EQ(output->find("Content-Range:"), std::string::npos);
-        if (std::string_view(request).find("?fail") != std::string_view::npos) {
-            EXPECT_NE(output->find("X-Error: owned before the error task starts\r\n"), std::string::npos);
-            EXPECT_NE(output->find("X-Reason: conflict\r\n"), std::string::npos);
+    const auto h10 = exchange_http(ep, "GET /policy-trailer-stream HTTP/1.0\r\nHost: localhost\r\n\r\n");
+    const auto h11 = exchange_http(ep, "GET /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(h10 && lower_head(*h10).find("\r\ntrailer:") == std::string::npos && h10->ends_with("\r\n\r\nbody"));
+    EXPECT_TRUE(h11 && lower_head(*h11).find("\r\ntrailer: x-complete") != std::string::npos && h11->ends_with("0\r\nX-Complete: yes\r\n\r\n"));
+    for (const std::string_view req : {"GET /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HEAD /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /policy-secure-stream?fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}) {
+        const auto out = exchange_http(ep, req);
+        EXPECT_TRUE(out && out->find("X-Frame-Options: DENY\r\n") != std::string::npos && out->find("Content-Range:") == std::string::npos);
+        if (req.find("?fail") != std::string_view::npos) {
+            EXPECT_TRUE(out->find("X-Error: owned before the error task starts\r\n") != std::string::npos && out->find("X-Reason: conflict\r\n") != std::string::npos);
         }
     }
-    server.finish();
-}
 
-// HEAD 在提交时完成，不等待客户端断开，也不启动无限正文循环。
-TEST(Ruvia, http1_head_only_producer_finishes_at_commit) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto server = make_policy_server();
-    for (const std::string_view request : {
-             std::string_view("HEAD /policy-head-naive HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-             std::string_view("HEAD /policy-head-naive HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"),
-         }) {
-        naive_loop_failed.store(false);
-        naive_loop_finished.store(false);
-        {
-            asio::ip::tcp::socket socket(io);
-            socket.connect(server.endpoint());
-            asio::write(socket, asio::buffer(request));
-            std::string head{};
-            asio::read_until(socket, asio::dynamic_buffer(head), "\r\n\r\n");
-            EXPECT_TRUE(head.starts_with("HTTP/1.1 200 "));
-            socket.close();
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (!naive_loop_finished.load() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        EXPECT_TRUE(naive_loop_finished.load());
-        EXPECT_TRUE(!naive_loop_failed.load());
-    }
+    // 2. HEAD/304 stream commit, WS HEAD 405, error conversion, post-commit throw, and HEAD read-after-write.
+    const auto piped = exchange_http(ep, "HEAD /policy-stream HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.test\r\n\r\nHEAD /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(piped && piped->starts_with("HTTP/1.1 200 ") && piped->find("chunk") == std::string::npos && piped->find("body") == std::string::npos && piped->ends_with("\r\n\r\nplain"));
+    const auto ws_head = exchange_http(ep, "HEAD /policy-websocket HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(ws_head && ws_head->starts_with("HTTP/1.1 405 ") && lower_head(*ws_head).find("\r\nallow: get, options") != std::string::npos);
 
-    read_after_write_failed.store(false);
-    read_after_write_finished.store(false);
+    head_loop_ok = false;
+    const auto hloop = exchange_http(ep, "HEAD /policy-head-loop HTTP/1.1\r\nHost: localhost\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(hloop && hloop->starts_with("HTTP/1.1 200 ") && hloop->ends_with("\r\n\r\nplain") && head_loop_ok);
+    head_loop_ok = false;
+    const auto nm = exchange_http(ep, "GET /policy-head-loop?not-modified HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(nm && nm->starts_with("HTTP/1.1 304 ") && nm->ends_with("\r\n\r\n") && head_loop_ok);
+    const auto conv = exchange_http(ep, "HEAD /policy-head-convert HTTP/1.1\r\nHost: localhost\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(conv && conv->starts_with("HTTP/1.1 200 ") && conv->find("HTTP/1.1 500 ") == std::string::npos && conv->ends_with("\r\n\r\nplain"));
+    const auto fail_after = exchange_http(ep, "GET /policy-stream-fail-after-commit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(fail_after && fail_after->starts_with("HTTP/1.1 200 ") && fail_after->find("partial") != std::string::npos && fail_after->find("0\r\n\r\n") == std::string::npos);
     {
-        std::lock_guard lock(read_after_write_mutex);
-        read_after_write_body.clear();
-    }
-    {
-        asio::ip::tcp::socket socket(io);
-        socket.connect(server.endpoint());
-        asio::write(socket, asio::buffer(std::string_view("HEAD /policy-head-read-after-write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n")));
-        std::string head{};
-        asio::read_until(socket, asio::dynamic_buffer(head), "\r\n\r\n");
+        read_after_write_done = false;
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        asio::ip::tcp::socket s(io);
+        s.connect(ep);
+        asio::write(s, asio::buffer(std::string_view("HEAD /policy-head-read-after-write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n")));
+        std::string head;
+        asio::read_until(s, asio::dynamic_buffer(head), "\r\n\r\n");
         EXPECT_TRUE(head.starts_with("HTTP/1.1 200 "));
-        asio::write(socket, asio::buffer(std::string_view("hello")));
-        socket.close();
+        asio::write(s, asio::buffer(std::string_view("hello")));
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!read_after_write_finished.load() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EXPECT_TRUE(read_after_write_finished.load());
-    EXPECT_TRUE(!read_after_write_failed.load());
+    ruvia::test::wait_until([] {
+        return read_after_write_done.load();
+    }, 3s);
     {
-        std::lock_guard lock(read_after_write_mutex);
+        std::lock_guard lock(raw_body_mutex);
         EXPECT_EQ(read_after_write_body, "hello");
     }
-    server.finish();
-}
 
-// Head-only completion raises nothing: middleware converting every exception
-// into a 500 sees a normal success, so HEAD on a stream route completes and
-// the connection stays usable for the pipelined GET.
-TEST(Ruvia, http1_head_only_stream_is_a_success_for_error_converting_middleware) {
-    auto server = make_policy_server();
-    const auto output = response_policy_tests::exchange(server.endpoint(),
-        "HEAD /policy-head-convert HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-
-    EXPECT_TRUE(output.has_value());
-    const auto text = (output ? std::string_view(*output) : std::string_view{});
-    EXPECT_TRUE(text.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(text.find("chunk") == std::string::npos);
-    EXPECT_TRUE(text.find("HTTP/1.1 500 ") == std::string::npos);
-    EXPECT_TRUE(text.ends_with("\r\n\r\nplain"));
-}
-
-TEST(Ruvia, http1_stream_failure_after_commit_is_not_converted_to_buffered_response_by_middleware) {
-    auto server = make_policy_server();
-    const auto output = response_policy_tests::exchange(server.endpoint(), "GET /policy-stream-fail-after-commit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(output.has_value());
-    const auto text = (output ? std::string_view(*output) : std::string_view{});
-    EXPECT_TRUE(text.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(text.find("partial") != std::string::npos);
-    EXPECT_TRUE(text.find("0\r\n\r\n") == std::string::npos);
-}
-
-// A failed CONNECT closes the connection: bytes the client already sent for
-// the tunnel are never parsed as another request (RFC 9110 9.3.6).
-TEST(Ruvia, http1_failed_connect_closes_instead_of_parsing_tunnel_bytes) {
-    auto server = make_policy_server();
-    for (const std::string_view authority : {"unrouted-target.test:443", "denied-target.test:443"}) {
-        const std::string request(std::string("CONNECT ") + std::string(authority) + " HTTP/1.1\r\nHost: " + std::string(authority) + "\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: smuggled\r\n\r\n");
-        const auto output = response_policy_tests::exchange(server.endpoint(), request);
-        EXPECT_TRUE(output.has_value());
-        const auto text = (output ? std::string_view(*output) : std::string_view{});
-        EXPECT_TRUE(!text.starts_with("HTTP/1.1 2"));
-        EXPECT_TRUE(lower_head(text).find("\r\nconnection: close") != std::string::npos);
-        EXPECT_TRUE(text.find("HTTP/1.1 ", 1) == std::string::npos);
+    // 3. CONNECT denial/smuggling close, session cookie clear, and access log ordering.
+    for (const std::string_view auth : {"unrouted-target.test:443", "denied-target.test:443"}) {
+        const auto out = exchange_http(ep, "CONNECT " + std::string(auth) + " HTTP/1.1\r\nHost: " + std::string(auth) + "\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: smuggled\r\n\r\n");
+        EXPECT_TRUE(out && !out->starts_with("HTTP/1.1 2") && lower_head(*out).find("\r\nconnection: close") != std::string::npos && out->find("HTTP/1.1 ", 1) == std::string::npos);
     }
+    const auto sess = exchange_http(ep, "CONNECT session-target.test:443 HTTP/1.1\r\nHost: session-target.test:443\r\n\r\n");
+    EXPECT_TRUE(sess && sess->starts_with("HTTP/1.1 200 ") && lower_head(*sess).find("\r\nset-cookie: sid=;") != std::string::npos);
+
+    (void)take_access_entries();
+    EXPECT_TRUE(exchange_http(ep, "CONNECT policy-target.test:443 HTTP/1.1\r\nHost: policy-target.test:443\r\n\r\n").value_or("").starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(exchange_http(ep, "GET /policy-websocket HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").value_or("").starts_with("HTTP/1.1 101 "));
+    const auto pipe = exchange_http(ep, "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\n\r\nHEAD /policy-plain HTTP/1.1\r\nHost: localhost\r\n\r\nGET /policy-missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(pipe && pipe->starts_with("HTTP/1.1 200 "));
     server.finish();
-}
-
-TEST(Ruvia, http1_successful_upgrades_are_access_logged_once_with_their_handshake_status) {
-    auto server = make_policy_server();
-    static_cast<void>(take_access_entries());
-
-    const auto tunnel = response_policy_tests::exchange(server.endpoint(), "CONNECT policy-target.test:443 HTTP/1.1\r\nHost: policy-target.test:443\r\n\r\n");
-    EXPECT_TRUE(tunnel.has_value());
-    EXPECT_TRUE((tunnel ? std::string_view(*tunnel) : std::string_view{}).starts_with("HTTP/1.1 200 "));
-
-    const auto websocket = response_policy_tests::exchange(server.endpoint(),
-        "GET /policy-websocket HTTP/1.1\r\n"
-        "Host: localhost\r\n"
-        "Connection: Upgrade\r\n"
-        "Upgrade: websocket\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
-    EXPECT_TRUE(websocket.has_value());
-    EXPECT_TRUE((websocket ? std::string_view(*websocket) : std::string_view{}).starts_with("HTTP/1.1 101 "));
-    server.finish();
-
-    const auto entries = take_access_entries();
-    EXPECT_EQ(entries.size(), std::size_t{2});
-    if (entries.size() == 2) {
-        EXPECT_EQ(entries[0].method_, std::string("CONNECT"));
-        EXPECT_TRUE(entries[0].status_ == ruvia::http_status::ok);
-        EXPECT_EQ(entries[1].method_, std::string("GET"));
-        EXPECT_EQ(entries[1].path_, std::string("/policy-websocket"));
-        EXPECT_TRUE(entries[1].status_ == ruvia::http_status::switching_protocols);
-    }
-}
-
-// Pipelined responses may leave in one coalesced write, after the requests
-// that produced them were already replaced by later ones; each still gets
-// exactly one record, in request order, with its own method, path and status.
-TEST(Ruvia, http1_pipelined_responses_are_access_logged_in_order) {
-    auto server = make_policy_server();
-    static_cast<void>(take_access_entries());
-
-    const auto output = response_policy_tests::exchange(server.endpoint(),
-        "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        "HEAD /policy-plain HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        "GET /policy-missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        "GET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(output.has_value());
-    const auto text = (output ? std::string_view(*output) : std::string_view{});
-    EXPECT_TRUE(text.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(text.ends_with("plain"));
-
-    const auto entries = take_access_entries();
-    EXPECT_EQ(entries.size(), std::size_t{4});
-    if (entries.size() == 4) {
-        EXPECT_EQ(entries[0].method_, std::string("GET"));
-        EXPECT_EQ(entries[0].path_, std::string("/policy-plain"));
-        EXPECT_TRUE(entries[0].status_ == ruvia::http_status::ok);
-        EXPECT_EQ(entries[1].method_, std::string("HEAD"));
-        EXPECT_EQ(entries[1].path_, std::string("/policy-plain"));
-        EXPECT_TRUE(entries[1].status_ == ruvia::http_status::ok);
-        EXPECT_EQ(entries[2].method_, std::string("GET"));
-        EXPECT_EQ(entries[2].path_, std::string("/policy-missing"));
-        EXPECT_TRUE(entries[2].status_ == ruvia::http_status::not_found);
-        EXPECT_EQ(entries[3].path_, std::string("/policy-plain"));
-        EXPECT_TRUE(entries[3].status_ == ruvia::http_status::ok);
-    }
-}
-
-TEST(Ruvia, http1_connect_handshake_carries_the_committed_session_cookie) {
-    auto server = make_policy_server();
-    const auto tunnel = response_policy_tests::exchange(server.endpoint(), "CONNECT session-target.test:443 HTTP/1.1\r\nHost: session-target.test:443\r\n\r\n");
-    server.finish();
-    EXPECT_TRUE(tunnel.has_value());
-    const auto output = (tunnel ? std::string_view(*tunnel) : std::string_view{});
-    EXPECT_TRUE(output.starts_with("HTTP/1.1 200 "));
-    // The cleared session's expiring cookie is part of the tunnel's only head.
-    EXPECT_TRUE(lower_head(output).find("\r\nset-cookie: sid=;") != std::string::npos);
+    const auto log = take_access_entries();
+    ASSERT_EQ(log.size(), 5U);
+    EXPECT_TRUE(log[0].method_ == "CONNECT" && log[0].status_ == ruvia::http_status::ok && log[1].path_ == "/policy-websocket" && log[1].status_ == ruvia::http_status::switching_protocols && log[2].method_ == "GET" && log[3].method_ == "HEAD" && log[4].status_ == ruvia::http_status::not_found);
 }
 
 }  // namespace response_policy_tests

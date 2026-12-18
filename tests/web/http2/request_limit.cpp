@@ -1,9 +1,3 @@
-// A connection whose max_requests_per_connection_ is reached starts its
-// graceful GOAWAY drain on the request head that reached the limit. The first
-// GOAWAY advertises 2^31-1 (RFC 9113 section 6.8), so that head is served like
-// any accepted stream even when it is a CONNECT tunnel or an RFC 8441 WebSocket
-// handshake.
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -14,7 +8,6 @@
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
-#include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
@@ -26,11 +19,12 @@
 #include "ruvia/streaming.h"
 #include "ruvia/websocket.h"
 #include "support/http2_hpack_fixture.h"
+
 namespace http2_request_limit_test {
 using namespace std::chrono_literals;
-
 using ruvia::test::append_frame;
 using ruvia::test::read_frame;
+
 std::uint32_t uint32(std::string_view bytes) {
     if (bytes.size() < 4) {
         throw std::runtime_error("truncated HTTP/2 frame");
@@ -42,14 +36,31 @@ std::uint32_t uint32(std::string_view bytes) {
     return value;
 }
 
-// The server's answer to stream 1: the decoded :status of its first HEADERS
-// frame, or "RST_STREAM:<code>" when the stream was reset first. GOAWAY frames
-// seen on the way record their last stream id.
 struct stream_outcome final {
     std::string answer_{};
     std::optional<std::uint32_t> goaway_last_stream_id_;
 };
-stream_outcome first_outcome(asio::ip::tcp::socket& socket, ruvia::test::hpack_decoder& decoder) {
+
+stream_outcome open_upgrade(const asio::ip::tcp::endpoint& endpoint, bool websocket) {
+    asio::io_context io;
+    ruvia::test::hpack_decoder decoder;
+    asio::ip::tcp::socket socket(io);
+    socket.connect(endpoint);
+    std::string wire(ruvia::http2_client_preface);
+    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+    std::string block;
+    ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
+    if (websocket) {
+        ruvia::test::hpack_encoder::encode_header(block, ":protocol", "websocket");
+        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
+        ruvia::test::hpack_encoder::encode_header(block, ":path", "/socket");
+        ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
+    } else {
+        ruvia::test::hpack_encoder::encode_header(block, ":authority", "target.test:443");
+    }
+    append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
+    asio::write(socket, asio::buffer(wire));
     stream_outcome outcome;
     for (;;) {
         const auto value = read_frame(socket);
@@ -61,91 +72,46 @@ stream_outcome first_outcome(asio::ip::tcp::socket& socket, ruvia::test::hpack_d
             continue;
         }
         if (value.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream)) {
-            outcome.answer_ = "RST_STREAM:" + std::string(std::to_string(uint32(value.payload_)));
-            return outcome;
+            outcome.answer_ = "RST_STREAM:" + std::to_string(uint32(value.payload_));
+            break;
         }
         if (value.header_.type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::headers)) {
-            const auto decoded = decoder.decode(value.payload_, [&](std::string_view name, std::string_view field) {
+            if (decoder.decode(value.payload_, [&](std::string_view name, std::string_view field) {
                 if (name == ":status") {
                     outcome.answer_ = field;
                 }
                 return true;
-            });
-            if (decoded != ruvia::test::hpack_decode_status::accepted) {
+            }) != ruvia::test::hpack_decode_status::accepted) {
                 throw std::runtime_error("invalid HPACK response block");
             }
-            return outcome;
+            break;
         }
     }
-}
-
-enum class upgrade_kind : std::uint8_t {
-    connect_tunnel,
-    websocket,
-};
-stream_outcome open_upgrade(const asio::ip::tcp::endpoint& endpoint, upgrade_kind kind) {
-    asio::io_context io;
-    ruvia::test::hpack_decoder decoder;
-    asio::ip::tcp::socket socket(io);
-    socket.connect(endpoint);
-    std::string wire(ruvia::http2_client_preface);
-    append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
-    std::string block;
-    ruvia::test::hpack_encoder::encode_header(block, ":method", "CONNECT");
-    if (kind == upgrade_kind::websocket) {
-        ruvia::test::hpack_encoder::encode_header(block, ":protocol", "websocket");
-        ruvia::test::hpack_encoder::encode_header(block, ":scheme", "http");
-        ruvia::test::hpack_encoder::encode_header(block, ":authority", "localhost");
-        ruvia::test::hpack_encoder::encode_header(block, ":path", "/socket");
-        ruvia::test::hpack_encoder::encode_header(block, "sec-websocket-version", "13");
-    } else {
-        ruvia::test::hpack_encoder::encode_header(block, ":authority", "target.test:443");
-    }
-    append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 1, block);
-    asio::write(socket, asio::buffer(wire));
-    auto outcome = first_outcome(socket, decoder);
-    // Closing the transport ends the established tunnel or socket.
     socket.close();
     return outcome;
 }
-}  // namespace http2_request_limit_test
 
 TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_served) {
-    using namespace http2_request_limit_test;
-    using namespace std::chrono_literals;
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& routes) {
-        // Both long-lived handlers run until the client closes the connection.
-        routes.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) -> ruvia::task<void> {
-            while (co_await tunnel_value.read()) {
+        routes.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
+            while (co_await t.read()) {
             }
         });
-        routes.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& socket_value) -> ruvia::task<void> {
-            while (co_await socket_value.read()) {
+        routes.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
+            while (co_await ws.read()) {
             }
         });
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1}});
     const auto endpoint = server.endpoint();
-    std::optional<stream_outcome> tunnel;
-    std::optional<stream_outcome> websocket;
-    std::exception_ptr client_failure;
-    try {
-        tunnel = open_upgrade(endpoint, upgrade_kind::connect_tunnel);
-        websocket = open_upgrade(endpoint, upgrade_kind::websocket);
-    } catch (...) {
-        client_failure = std::current_exception();
-    }
+    const auto tunnel = open_upgrade(endpoint, false);
+    const auto websocket = open_upgrade(endpoint, true);
     server.shutdown();
-    if (client_failure) {
-        std::rethrow_exception(client_failure);
-    }
-    // The limit was reached by this very request: the drain's first GOAWAY
-    // (2^31-1) precedes its response, and the upgrade still completes on it.
-    EXPECT_EQ(tunnel->answer_, std::string("200"));
-    EXPECT_TRUE(tunnel->goaway_last_stream_id_.has_value());
-    EXPECT_EQ(tunnel->goaway_last_stream_id_.value_or(0), 0x7fffffffU);
-    EXPECT_EQ(websocket->answer_, std::string("200"));
-    EXPECT_TRUE(websocket->goaway_last_stream_id_.has_value());
-    EXPECT_EQ(websocket->goaway_last_stream_id_.value_or(0), 0x7fffffffU);
+    EXPECT_EQ(tunnel.answer_, "200");
+    EXPECT_EQ(tunnel.goaway_last_stream_id_, std::optional<std::uint32_t>(0x7fffffffU));
+    EXPECT_EQ(websocket.answer_, "200");
+    EXPECT_EQ(websocket.goaway_last_stream_id_, std::optional<std::uint32_t>(0x7fffffffU));
 }
+
+}  // namespace http2_request_limit_test

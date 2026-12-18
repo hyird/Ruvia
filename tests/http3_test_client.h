@@ -48,7 +48,6 @@ struct http3_test_response final {
 
 bool http3_test_new_connection_id(quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t size, void*) noexcept;
 [[nodiscard]] quic_cid http3_test_random_connection_id(std::size_t size);
-[[nodiscard]] http3_quic_configure_crypto_callbacks http3_test_configure_crypto_callbacks(http_connection_role role) noexcept;
 
 class http3_test_client_tls final {
 public:

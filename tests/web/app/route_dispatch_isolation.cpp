@@ -1,45 +1,18 @@
-#include <atomic>
-#include <chrono>
-#include <cstddef>
 #include <semaphore>
-#include <span>
-#include <stdexcept>
-#include <string>
-#include <string_view>
 
-#include <asio/io_context.hpp>
-#include <gtest/gtest.h>
-
-#include "http_server_fixture.h"
-#include "ruvia/app.h"
-#include "ruvia/blocking_pool.h"
-#include "ruvia/context.h"
+#include "request_stream_fixture.h"
 #include "ruvia/controller.h"
-#include "ruvia/http_server.h"
-#include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
-#include "ruvia/worker_pool.h"
+
 namespace route_dispatch_isolation_test {
-
 using namespace std::chrono_literals;
+using namespace request_stream_test;
 
-const ruvia::event_loop_ref& control_loop() {
-    struct runtime final {
-        ruvia::blocking_pool blocking_{{.thread_count_ = 1}};
-        ruvia::worker_pool loops_{{.loop_count_ = 1, .blocking_pool_ = &blocking_}};
-
-        runtime() {
-            loops_.start();
-        }
-        ~runtime() {
-            loops_.join();
-        }
-    };
-    static runtime value;
-    static const ruvia::event_loop_ref loop = value.loops_.loop(0);
-    return loop;
+worker_pool_fixture& controls() {
+    static worker_pool_fixture rt(1, 1);
+    return rt;
 }
 
 std::atomic<int> controller_constructions{0};
@@ -47,8 +20,6 @@ std::atomic<int> middleware_constructions{0};
 std::atomic<bool> reject_controller{true};
 std::binary_semaphore started{0};
 
-// Deliberately conflicting routes live in a separate executable: neither
-// their registration nor their constructor belongs to non-routed listeners.
 class conflicting_controller final {
 public:
     conflicting_controller() {
@@ -57,18 +28,16 @@ public:
             throw std::runtime_error("unused controller constructed");
         }
     }
-
     RUVIA_ROUTES_BEGIN(conflicting_controller)
     RUVIA_GET("/conflict/:id", first);
     RUVIA_GET("/conflict/:name", second);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> first(ruvia::context& context) {
-        co_return context.text("first");
+    ruvia::task<ruvia::http_response> first(ruvia::context& c) {
+        co_return c.text("first");
     }
-
-    ruvia::task<ruvia::http_response> second(ruvia::context& context) {
-        co_return context.text("second");
+    ruvia::task<ruvia::http_response> second(ruvia::context& c) {
+        co_return c.text("second");
     }
 };
 
@@ -78,23 +47,22 @@ public:
         ++middleware_constructions;
         throw std::runtime_error("unused middleware constructed");
     }
-
     ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) {
         co_await next();
     }
 };
 
-ruvia::task<void> serve_connection(ruvia::server_connection& connection) {
-    (void)co_await connection.read();
-    constexpr std::string_view response = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nconnection";
-    co_await connection.write(std::as_bytes(std::span(response.data(), response.size())));
-    co_await connection.finish();
+ruvia::task<void> serve_connection(ruvia::server_connection& conn) {
+    (void)co_await conn.read();
+    constexpr std::string_view resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nconnection";
+    co_await conn.write(std::as_bytes(std::span(resp.data(), resp.size())));
+    co_await conn.finish();
 }
 
-ruvia::task<void> serve_request(ruvia::request_stream& request) {
-    (void)co_await request.stream().commit();
-    co_await request.stream().write(std::string_view("request-stream"));
-    co_await request.stream().finish();
+ruvia::task<void> serve_request(ruvia::request_stream& req) {
+    (void)co_await req.stream().commit();
+    co_await req.stream().write(std::string_view("request-stream"));
+    co_await req.stream().finish();
 }
 
 TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middleware_constructors) {
@@ -107,14 +75,13 @@ TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middl
         started.release();
     });
     for (const auto dispatch : {ruvia::listener_dispatch::connection, ruvia::listener_dispatch::request_stream}) {
-        ruvia::test::tcp_port_reservation reservation(io);
-        const auto endpoint = reservation.endpoint();
-        app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .dispatch_ = dispatch}});
+        ruvia::test::tcp_port_reservation res(io);
+        app.set_listeners({{.address_ = "127.0.0.1", .http_ = res.endpoint().port(), .dispatch_ = dispatch}});
         ruvia::test::app_run run(app);
         ASSERT_TRUE(started.try_acquire_for(10s));
-        const auto response = ruvia::test::exchange(io, endpoint, "GET /conflict/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const auto response = ruvia::test::exchange(io, res.endpoint(), "GET /conflict/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
-        EXPECT_NE(response.find(dispatch == ruvia::listener_dispatch::connection ? "connection" : "request-stream"), response.npos);
+        EXPECT_NE(response.find(dispatch == ruvia::listener_dispatch::connection ? "connection" : "request-stream"), std::string::npos);
         app.request_stop();
         run.join();
     }
@@ -151,14 +118,14 @@ TEST(Ruvia, adding_first_routed_listener_rejects_conflicts_without_interrupting_
     ASSERT_TRUE(started.try_acquire_for(10s));
     ruvia::test::wait_until([&app] {
         try {
-            control_loop().submit(app.remove_listener(control_loop().worker(), {.address_ = "0.0.0.0", .port_ = 9})).take_value().take_value();
+            controls().call0(app.remove_listener(controls().w0(), {.address_ = "0.0.0.0", .port_ = 9}));
         } catch (const std::invalid_argument&) {
             return true;
         } catch (const std::logic_error&) {
         }
         return false;
     }, 10s);
-    EXPECT_THROW(control_loop().submit(app.add_listener(control_loop().worker(), {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()})).take_value().take_value(), std::invalid_argument);
+    EXPECT_THROW(controls().call0(app.add_listener(controls().w0(), {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()})), std::invalid_argument);
     EXPECT_TRUE(ruvia::test::exchange(io, raw.endpoint(), "GET /still-serving HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ends_with("connection"));
     app.request_stop();
     run.join();

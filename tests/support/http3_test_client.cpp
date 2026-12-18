@@ -34,22 +34,92 @@
 #include <openssl/x509v3.h>
 
 #include "ruvia/asio_ip_endpoint.h"
+#include "ruvia/http3_quic_tls.h"
 
 namespace ruvia::test {
 
 namespace {
 
+constexpr std::size_t max_udp_payload_bytes = 1350;
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
 [[nodiscard]] char ascii_lower(char value) noexcept {
     return value >= 'A' && value <= 'Z' ? static_cast<char>(value - 'A' + 'a') : value;
 }
 
-void http3_test_fill_random(std::uint8_t* destination, std::size_t size, const ngtcp2_rand_ctx*) {
-    if (RAND_bytes(destination, static_cast<int>(size)) != 1) {
-        std::terminate();
+[[nodiscard]] ngtcp2_tstamp quic_now() noexcept {
+    return static_cast<ngtcp2_tstamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+[[nodiscard]] std::chrono::steady_clock::time_point clamp_wake(std::chrono::steady_clock::time_point deadline, ngtcp2_tstamp expiry) noexcept {
+    if (expiry < static_cast<ngtcp2_tstamp>((std::numeric_limits<std::int64_t>::max)())) {
+        const std::chrono::steady_clock::time_point timer(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(expiry))));
+        return (std::min)(deadline, timer);
+    }
+    return deadline;
+}
+
+[[nodiscard]] asio::ip::udp::socket open_udp(asio::io_context& io, const asio::ip::udp::endpoint& remote) {
+    asio::ip::udp::socket socket(io);
+    socket.open(remote.protocol());
+    socket.connect(remote);
+    socket.non_blocking(true);
+    return socket;
+}
+
+void send_udp(asio::ip::udp::socket& socket, const void* data, std::size_t size, bool wait_writable) {
+    for (;;) {
+        std::error_code error;
+        socket.send(asio::buffer(data, size), 0, error);
+        if (!error || (!wait_writable && (error == asio::error::would_block || error == asio::error::try_again))) {
+            return;
+        }
+        if (error != asio::error::would_block && error != asio::error::try_again) {
+            throw std::system_error(error, "HTTP/3 test client UDP send failed");
+        }
+        socket.wait(asio::socket_base::wait_write, error);
     }
 }
 
-int http3_test_raw_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token, std::size_t size, void*) noexcept {
+template <typename fn_type>
+void receive_udp_all(asio::ip::udp::socket& socket, std::vector<std::byte>& buffer, fn_type&& on_packet) {
+    for (;;) {
+        std::error_code error;
+        const auto size = socket.receive(asio::buffer(buffer), 0, error);
+        if (error == asio::error::would_block || error == asio::error::try_again) {
+            return;
+        }
+        if (error) {
+            throw std::system_error(error, "HTTP/3 test client UDP receive failed");
+        }
+        on_packet(std::span<const std::byte>(buffer.data(), size));
+    }
+}
+
+void wait_udp_readable(asio::io_context& io, std::chrono::steady_clock::time_point until, asio::ip::udp::socket& primary, asio::ip::udp::socket* secondary = nullptr) {
+    if (until <= std::chrono::steady_clock::now()) {
+        return;
+    }
+    primary.async_wait(asio::socket_base::wait_read, [](const std::error_code&) {});
+    if (secondary != nullptr) {
+        secondary->async_wait(asio::socket_base::wait_read, [](const std::error_code&) {});
+    }
+    io.restart();
+    io.run_one_until(until);
+    primary.cancel();
+    if (secondary != nullptr) {
+        secondary->cancel();
+    }
+    io.restart();
+    io.run();
+}
+
+int raw_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token, std::size_t size, void*) noexcept {
     if (RAND_bytes(cid->data, static_cast<int>(size)) != 1 || RAND_bytes(token->data, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
@@ -57,42 +127,11 @@ int http3_test_raw_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_state
     return 0;
 }
 
-[[nodiscard]] ngtcp2_cid http3_test_raw_random_connection_id(std::size_t size) {
+[[nodiscard]] ngtcp2_cid raw_random_cid(std::size_t size) {
     ngtcp2_cid cid{};
-    if (size > NGTCP2_MAX_CIDLEN || RAND_bytes(cid.data, static_cast<int>(size)) != 1) {
-        throw std::runtime_error("cannot generate a QUIC connection ID");
-    }
+    require(size <= NGTCP2_MAX_CIDLEN && RAND_bytes(cid.data, static_cast<int>(size)) == 1, "cannot generate a QUIC connection ID");
     cid.datalen = size;
     return cid;
-}
-
-void http3_test_configure_client_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
-    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
-    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
-    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
-    callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
-    callbacks.update_key = ngtcp2_crypto_update_key_cb;
-    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-    callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-    callbacks.rand = http3_test_fill_random;
-}
-
-void http3_test_configure_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    callbacks.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
-    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
-    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
-    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
-    callbacks.update_key = ngtcp2_crypto_update_key_cb;
-    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-    callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-    callbacks.rand = http3_test_fill_random;
 }
 
 }  // namespace
@@ -103,10 +142,10 @@ bool http3_test_resumption::permits_early_data() const noexcept {
 
 std::optional<std::string> http3_test_response::header(std::string_view name) const {
     for (const auto& [field_name, value] : headers_) {
-        if (std::equal(field_name.begin(), field_name.end(), name.begin(), name.end(), [](char left, char right) {
-            return ascii_lower(left) == ascii_lower(right);
+        if (std::equal(field_name.begin(), field_name.end(), name.begin(), name.end(), [](char l, char r) {
+            return ascii_lower(l) == ascii_lower(r);
         })) {
-            return std::string(value);
+            return value;
         }
     }
     return std::nullopt;
@@ -123,69 +162,34 @@ bool http3_test_new_connection_id(quic_cid& cid, http3_quic_stateless_reset_toke
 
 quic_cid http3_test_random_connection_id(std::size_t size) {
     std::array<std::byte, quic_max_cid_bytes> raw{};
-    if (size > raw.size() || RAND_bytes(reinterpret_cast<std::uint8_t*>(raw.data()), static_cast<int>(size)) != 1) {
-        throw std::runtime_error("cannot generate a QUIC connection ID");
-    }
+    require(size <= raw.size() && RAND_bytes(reinterpret_cast<std::uint8_t*>(raw.data()), static_cast<int>(size)) == 1, "cannot generate a QUIC connection ID");
     return quic_cid(byte_view(raw.data(), size));
 }
 
-http3_quic_configure_crypto_callbacks http3_test_configure_crypto_callbacks(http_connection_role role) noexcept {
-    return role == http_connection_role::client ? http3_test_configure_client_crypto_callbacks : http3_test_configure_server_crypto_callbacks;
-}
-
 struct http3_test_client_tls::impl final {
-    struct free_context final {
-        void operator()(SSL_CTX* context) const noexcept {
-            SSL_CTX_free(context);
-        }
-    };
-    struct free_tls final {
-        void operator()(SSL* tls) const noexcept {
-            SSL_free(tls);
-        }
-    };
-    struct free_crypto final {
-        void operator()(ngtcp2_crypto_ossl_ctx* crypto) const noexcept {
-            ngtcp2_crypto_ossl_ctx_del(crypto);
-        }
-    };
-    struct free_session final {
-        void operator()(SSL_SESSION* session) const noexcept {
-            SSL_SESSION_free(session);
-        }
-    };
-
     impl(const std::filesystem::path& ca_file, std::string_view server_name, const http3_test_resumption* resumption, bool early_data) {
-        const std::string server_name_text(server_name);
+        const std::string host(server_name);
         context_.reset(SSL_CTX_new(TLS_client_method()));
-        if (!context_ || SSL_CTX_set_min_proto_version(context_.get(), TLS1_3_VERSION) != 1 || SSL_CTX_load_verify_locations(context_.get(), ca_file.string().c_str(), nullptr) != 1) {
-            throw std::runtime_error("HTTP/3 test client cannot load its trust anchor");
-        }
+        require(context_ && SSL_CTX_set_min_proto_version(context_.get(), TLS1_3_VERSION) == 1 && SSL_CTX_load_verify_locations(context_.get(), ca_file.string().c_str(), nullptr) == 1, "HTTP/3 test client cannot load its trust anchor");
         SSL_CTX_set_verify(context_.get(), SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_session_cache_mode(context_.get(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
         SSL_CTX_set_app_data(context_.get(), this);
         SSL_CTX_sess_set_new_cb(context_.get(), capture_ticket);
         tls_.reset(SSL_new(context_.get()));
-        if (!tls_ || ngtcp2_crypto_ossl_configure_client_session(tls_.get()) != 0) {
-            throw std::runtime_error("HTTP/3 test client cannot create its TLS session");
-        }
+        require(tls_ && ngtcp2_crypto_ossl_configure_client_session(tls_.get()) == 0, "HTTP/3 test client cannot create its TLS session");
         SSL_set_app_data(tls_.get(), &reference_);
         SSL_set_connect_state(tls_.get());
         static constexpr std::array<unsigned char, 3> h3_alpn{2, 'h', '3'};
-        std::error_code literal_error;
-        static_cast<void>(asio::ip::make_address(server_name_text.c_str(), literal_error));
+        std::error_code ip_err;
+        static_cast<void>(asio::ip::make_address(host.c_str(), ip_err));
         SSL_set_hostflags(tls_.get(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        const bool configured = SSL_set_alpn_protos(tls_.get(), h3_alpn.data(), static_cast<unsigned int>(h3_alpn.size())) == 0 && (literal_error ? SSL_set_tlsext_host_name(tls_.get(), server_name_text.c_str()) == 1 && SSL_set1_host(tls_.get(), server_name_text.c_str()) == 1 : X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls_.get()), server_name_text.c_str()) == 1);
+        const bool ok = SSL_set_alpn_protos(tls_.get(), h3_alpn.data(), static_cast<unsigned int>(h3_alpn.size())) == 0 && (ip_err ? SSL_set_tlsext_host_name(tls_.get(), host.c_str()) == 1 && SSL_set1_host(tls_.get(), host.c_str()) == 1 : X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls_.get()), host.c_str()) == 1);
         ngtcp2_crypto_ossl_ctx* crypto = nullptr;
-        if (!configured || ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) != 0) {
-            throw std::runtime_error("HTTP/3 test client cannot configure TLS");
-        }
+        require(ok && ngtcp2_crypto_ossl_ctx_new(&crypto, tls_.get()) == 0, "HTTP/3 test client cannot configure TLS");
         crypto_.reset(crypto);
         if (resumption != nullptr && resumption->session_) {
-            std::unique_ptr<SSL_SESSION, free_session> restored(SSL_SESSION_dup(resumption->session_.get()));
-            if (!restored || SSL_set_session(tls_.get(), restored.get()) != 1 || SSL_set_quic_tls_early_data_enabled(tls_.get(), early_data && resumption->permits_early_data() ? 1 : 0) != 1) {
-                throw std::runtime_error("HTTP/3 test client cannot restore its TLS ticket");
-            }
+            std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> restored(SSL_SESSION_dup(resumption->session_.get()), SSL_SESSION_free);
+            require(restored && SSL_set_session(tls_.get(), restored.get()) == 1 && SSL_set_quic_tls_early_data_enabled(tls_.get(), early_data && resumption->permits_early_data() ? 1 : 0) == 1, "HTTP/3 test client cannot restore its TLS ticket");
         }
     }
 
@@ -193,30 +197,28 @@ struct http3_test_client_tls::impl final {
         SSL_set_app_data(tls_.get(), nullptr);
     }
 
-    void bind_raw(ngtcp2_crypto_get_conn get_connection_of, void* owner, ngtcp2_conn* connection) noexcept {
-        reference_.get_conn = get_connection_of;
+    void bind_raw(ngtcp2_crypto_get_conn get_conn, void* owner, ngtcp2_conn* connection) noexcept {
+        reference_.get_conn = get_conn;
         reference_.user_data = owner;
         ngtcp2_conn_set_tls_native_handle(connection, crypto_.get());
     }
 
     static int capture_ticket(SSL* ssl, SSL_SESSION* session) noexcept {
-        auto* self = static_cast<impl*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
-        if (SSL_SESSION_up_ref(session) != 1) {
-            return 0;
+        if (SSL_SESSION_up_ref(session) == 1) {
+            static_cast<impl*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)))->ticket_.reset(session);
         }
-        self->ticket_.reset(session);
         return 0;
     }
 
-    static ngtcp2_conn* get_connection(ngtcp2_crypto_conn_ref* reference) {
-        return static_cast<http3_quic_connection*>(reference->user_data)->native();
+    static ngtcp2_conn* get_connection(ngtcp2_crypto_conn_ref* ref) {
+        return static_cast<http3_quic_connection*>(ref->user_data)->native();
     }
 
-    std::unique_ptr<SSL_CTX, free_context> context_;
-    std::unique_ptr<SSL, free_tls> tls_;
-    std::unique_ptr<ngtcp2_crypto_ossl_ctx, free_crypto> crypto_;
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context_{nullptr, SSL_CTX_free};
+    std::unique_ptr<SSL, decltype(&SSL_free)> tls_{nullptr, SSL_free};
+    std::unique_ptr<ngtcp2_crypto_ossl_ctx, decltype(&ngtcp2_crypto_ossl_ctx_del)> crypto_{nullptr, ngtcp2_crypto_ossl_ctx_del};
     ngtcp2_crypto_conn_ref reference_{};
-    std::unique_ptr<SSL_SESSION, free_session> ticket_;
+    std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> ticket_{nullptr, SSL_SESSION_free};
 };
 
 http3_test_client_tls::http3_test_client_tls(const std::filesystem::path& ca_file, std::string_view server_name, const http3_test_resumption* resumption, bool early_data) :
@@ -232,33 +234,28 @@ void http3_test_client_tls::bind(http3_quic_connection& connection) noexcept {
 
 bool http3_test_client_tls::h3_selected() const noexcept {
     const unsigned char* protocol = nullptr;
-    unsigned int protocol_size = 0;
-    SSL_get0_alpn_selected(impl_->tls_.get(), &protocol, &protocol_size);
-    return std::string_view(reinterpret_cast<const char*>(protocol), protocol_size) == "h3";
+    unsigned int size = 0;
+    SSL_get0_alpn_selected(impl_->tls_.get(), &protocol, &size);
+    return std::string_view(reinterpret_cast<const char*>(protocol), size) == "h3";
 }
 
 long http3_test_client_tls::verify_result() const noexcept {
     return SSL_get_verify_result(impl_->tls_.get());
 }
-
 bool http3_test_client_tls::has_ticket() const noexcept {
     return impl_->ticket_ != nullptr;
+}
+bool http3_test_client_tls::resumed() const noexcept {
+    return SSL_session_reused(impl_->tls_.get()) == 1;
+}
+int http3_test_client_tls::early_data_status() const noexcept {
+    return SSL_get_early_data_status(impl_->tls_.get());
 }
 
 std::shared_ptr<SSL_SESSION> http3_test_client_tls::ticket() const {
     auto* copy = impl_->ticket_ ? SSL_SESSION_dup(impl_->ticket_.get()) : nullptr;
-    if (copy == nullptr) {
-        throw std::runtime_error("HTTP/3 test client cannot retain its resumption ticket");
-    }
+    require(copy != nullptr, "HTTP/3 test client cannot retain its resumption ticket");
     return std::shared_ptr<SSL_SESSION>(copy, SSL_SESSION_free);
-}
-
-bool http3_test_client_tls::resumed() const noexcept {
-    return SSL_session_reused(impl_->tls_.get()) == 1;
-}
-
-int http3_test_client_tls::early_data_status() const noexcept {
-    return SSL_get_early_data_status(impl_->tls_.get());
 }
 
 struct http3_test_client::impl final {
@@ -273,37 +270,30 @@ struct http3_test_client::impl final {
     };
 
     static constexpr std::size_t max_stream_output_bytes = 256 * 1024;
-    static constexpr std::size_t max_udp_payload_bytes = 1350;
 
     impl(asio::ip::udp::endpoint server, const std::filesystem::path& ca_file, std::string_view server_name, std::chrono::milliseconds timeout, const http3_test_resumption* resumption, bool early_data, bool datagrams) :
         timeout_(timeout),
         server_name_(server_name),
         server_(server),
-        socket_(io_),
+        socket_(open_udp(io_, server_)),
+        local_(socket_.local_endpoint()),
+        quic_local_(local_),
         tls_(ca_file, server_name_, resumption, early_data),
         input_(64 * 1024) {
-        socket_.open(server_.protocol());
-        socket_.connect(server_);
-        socket_.non_blocking(true);
-        local_ = socket_.local_endpoint();
-        quic_local_ = local_;
         connection_.emplace(http3_quic_connection::client({
-            .configure_crypto_callbacks_ = http3_test_configure_crypto_callbacks(http_connection_role::client),
+            .configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks,
             .owner_callbacks_ = {.get_new_connection_id_ = http3_test_new_connection_id, .handshake_completed_ = handshake_complete, .handshake_confirmed_ = handshake_confirmed},
             .source_connection_id_ = http3_test_random_connection_id(16),
             .destination_connection_id_ = http3_test_random_connection_id(18),
             .initial_path_ = path(),
-            .initial_timestamp_ = timestamp(),
+            .initial_timestamp_ = quic_now(),
             .callback_context_ = this,
             .http3_ = {.max_stream_output_bytes_ = max_stream_output_bytes, .enable_h3_datagram_ = datagrams},
         }));
         tls_.bind(*connection_);
-
         early_attempted_ = early_data && resumption != nullptr && resumption->permits_early_data();
         if (early_attempted_) {
-            if (connection_->start_early_http3(resumption->transport_parameters_, resumption->settings_) != http3_quic_status::accepted) {
-                throw std::runtime_error("HTTP/3 test client cannot restore early transport settings");
-            }
+            require(connection_->start_early_http3(resumption->transport_parameters_, resumption->settings_) == http3_quic_status::accepted, "HTTP/3 test client cannot restore early transport settings");
         } else {
             complete_handshake();
         }
@@ -323,11 +313,9 @@ struct http3_test_client::impl final {
             return connection_->handshake_completed() && connection_->start_http3() == http3_quic_status::accepted;
         }, timeout_)) {
             const auto verify = tls_.verify_result();
-            throw std::runtime_error((std::string("HTTP/3 test client handshake failed: ") + (verify != X509_V_OK ? std::string(X509_verify_cert_error_string(verify)) : describe_wait_failure())).c_str());
+            throw std::runtime_error("HTTP/3 test client handshake failed: " + (verify != X509_V_OK ? std::string(X509_verify_cert_error_string(verify)) : describe_wait_failure()));
         }
-        if (!tls_.h3_selected()) {
-            throw std::runtime_error("HTTP/3 test client: server did not select ALPN h3");
-        }
+        require(tls_.h3_selected(), "HTTP/3 test client: server did not select ALPN h3");
     }
 
     void close() {
@@ -335,13 +323,8 @@ struct http3_test_client::impl final {
         flush();
     }
 
-    template <typename predicate_type>
-    [[nodiscard]] bool wait_until(predicate_type&& done, std::chrono::milliseconds wait) {
-        auto predicate = std::forward<predicate_type>(done);
-        return wait_until_fn(predicate, wait);
-    }
-
-    [[nodiscard]] bool wait_until_fn(function_ref<bool()> done, std::chrono::milliseconds wait) {
+    template <typename fn_type>
+    [[nodiscard]] bool wait_until(fn_type&& done, std::chrono::milliseconds wait) {
         const auto deadline = std::chrono::steady_clock::now() + wait;
         for (;;) {
             if (done()) {
@@ -355,20 +338,20 @@ struct http3_test_client::impl final {
         }
     }
 
-    template <typename predicate_type>
-    void wait_or_throw(predicate_type&& done, const char* what) {
-        if (!wait_until(std::forward<predicate_type>(done), timeout_)) {
-            throw std::runtime_error((std::string(what) + ": " + describe_wait_failure()).c_str());
+    template <typename fn_type>
+    void wait_or_throw(fn_type&& done, const char* what) {
+        if (!wait_until(std::forward<fn_type>(done), timeout_)) {
+            throw std::runtime_error(std::string(what) + ": " + describe_wait_failure());
         }
     }
 
-    static bool handshake_confirmed(void* user_data) noexcept {
-        static_cast<impl*>(user_data)->handshake_confirmed_ = true;
+    static bool handshake_confirmed(void* ud) noexcept {
+        static_cast<impl*>(ud)->handshake_confirmed_ = true;
         return true;
     }
 
-    static bool handshake_complete(void* user_data) noexcept {
-        auto& self = *static_cast<impl*>(user_data);
+    static bool handshake_complete(void* ud) noexcept {
+        auto& self = *static_cast<impl*>(ud);
         self.early_rejected_ = self.early_attempted_ && self.tls_.early_data_status() != SSL_EARLY_DATA_ACCEPTED;
         self.early_rejection_pending_ = self.early_rejected_;
         if (!self.early_rejected_) {
@@ -390,28 +373,11 @@ struct http3_test_client::impl final {
             stream.response_.reset_error_ = http3_error_code::request_rejected;
             stream.closed_ = true;
         }
-        if (connection_->start_http3() != http3_quic_status::accepted) {
-            throw std::runtime_error("HTTP/3 client cannot restart after early rejection");
-        }
-    }
-
-    [[nodiscard]] asio::ip::udp::socket replacement_socket() {
-        asio::ip::udp::socket replacement(io_);
-        replacement.open(server_.protocol());
-        replacement.connect(server_);
-        replacement.non_blocking(true);
-        return replacement;
-    }
-
-    [[nodiscard]] static ngtcp2_tstamp timestamp() noexcept {
-        return static_cast<ngtcp2_tstamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        require(connection_->start_http3() == http3_quic_status::accepted, "HTTP/3 client cannot restart after early rejection");
     }
 
     [[nodiscard]] http3_quic_path path(const asio::ip::udp::endpoint& local) const noexcept {
-        return {
-            .local_ = to_ip_endpoint(local),
-            .remote_ = to_ip_endpoint(server_),
-        };
+        return {.local_ = to_ip_endpoint(local), .remote_ = to_ip_endpoint(server_)};
     }
 
     [[nodiscard]] http3_quic_path path() const noexcept {
@@ -419,29 +385,22 @@ struct http3_test_client::impl final {
     }
 
     [[nodiscard]] std::string authority() const {
-        std::error_code literal_error;
-        const auto address = asio::ip::make_address(server_name_.c_str(), literal_error);
-        std::string host(server_name_);
-        if (!literal_error && address.is_v6()) {
-            host.insert(host.begin(), '[');
-            host.push_back(']');
-        }
-        host.push_back(':');
-        host.append(std::to_string(server_.port()));
-        return host;
+        std::error_code ip_err;
+        const auto address = asio::ip::make_address(server_name_.c_str(), ip_err);
+        return (!ip_err && address.is_v6() ? "[" + server_name_ + "]" : server_name_) + ":" + std::to_string(server_.port());
     }
 
     [[nodiscard]] std::string describe_wait_failure() const {
         if (!connection_->closed()) {
-            return std::string("timed out");
+            return "timed out";
         }
         if (const auto error = connection_->application_error()) {
-            return "connection closed with HTTP/3 error " + std::string(std::to_string(static_cast<std::uint64_t>(*error)));
+            return "connection closed with HTTP/3 error " + std::to_string(static_cast<std::uint64_t>(*error));
         }
         if (const auto error = connection_->transport_error()) {
-            return "connection closed with QUIC error " + std::string(std::to_string(*error));
+            return "connection closed with QUIC error " + std::to_string(*error);
         }
-        return std::string("connection closed");
+        return "connection closed";
     }
 
     [[nodiscard]] stream_state& tracked_stream(http_stream_id stream_id) {
@@ -452,8 +411,8 @@ struct http3_test_client::impl final {
         return found->second;
     }
 
-    [[nodiscard]] static bool response_complete(const stream_state& stream) noexcept {
-        return stream.ended_ || stream.closed_;
+    [[nodiscard]] static bool response_complete(const stream_state& s) noexcept {
+        return s.ended_ || s.closed_;
     }
 
     [[nodiscard]] http_stream_id open_stream(bool consume_on_arrival) {
@@ -468,136 +427,86 @@ struct http3_test_client::impl final {
 
     [[nodiscard]] http_stream_id open_request(std::string_view method, std::string_view request_path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body, bool consume_on_arrival, std::string_view authority_override = {}) {
         const auto stream_id = open_stream(consume_on_arrival);
-        auto& stream = streams_.at(stream_id);
-
         const auto default_authority = authority();
         const std::string_view request_authority = authority_override.empty() ? std::string_view(default_authority) : authority_override;
-        std::vector<http_header_view> fields{};
+        std::vector<http_header_view> fields;
         fields.reserve(headers.size());
         for (const auto& [name, value] : headers) {
             fields.emplace_back(name, value);
         }
         const http_request_head_view head{.method_ = method, .authority_ = std::optional<borrowed_text>(request_authority), .target_ = request_path, .headers_ = fields, .content_ = body.empty() ? http_request_content_plan::none() : http_request_content_plan::known_length(body.size())};
-        if (connection_->http3().submit_request_head(stream_id, head) != http_submit_status::accepted) {
-            throw std::runtime_error("HTTP/3 test client cannot submit the request head");
-        }
+        require(connection_->http3().submit_request_head(stream_id, head) == http_submit_status::accepted, "HTTP/3 test client cannot submit the request head");
         if (!body.empty()) {
-            send_body(stream_id, stream, body);
+            send_payload(stream_id, body, true, false);
         }
         flush();
         return stream_id;
     }
 
-    void send_body(http_stream_id stream_id, const stream_state& stream, std::string_view body) {
+    void send_payload(http_stream_id stream_id, std::string_view bytes, bool finish, bool strict) {
+        auto& stream = tracked_stream(stream_id);
         auto& codec = connection_->http3();
-        while (!body.empty()) {
-            const auto submitted = codec.submit_data(stream_id, body);
-            body.remove_prefix(submitted.consumed_bytes_);
-            if (submitted.status_ == http_data_submit_status::complete || submitted.consumed_bytes_ != 0) {
-                continue;
-            }
-            if (submitted.status_ != http_data_submit_status::backpressured) {
-                return;
-            }
-            wait_or_throw([&] {
-                return codec.unacknowledged_data_bytes(stream_id) < max_stream_output_bytes || response_complete(stream);
-            }, "HTTP/3 request body was not acknowledged");
-            if (response_complete(stream)) {
+        while (!bytes.empty()) {
+            const auto submitted = codec.submit_data(stream_id, bytes);
+            bytes.remove_prefix(submitted.consumed_bytes_);
+            if (submitted.status_ == http_data_submit_status::backpressured && submitted.consumed_bytes_ == 0) {
+                wait_or_throw([&] {
+                    return codec.unacknowledged_data_bytes(stream_id) < max_stream_output_bytes || response_complete(stream);
+                }, "HTTP/3 stream write did not progress");
+                if (response_complete(stream)) {
+                    require(!strict, "HTTP/3 tunnel closed during write");
+                    return;
+                }
+            } else if (submitted.status_ != http_data_submit_status::complete && submitted.status_ != http_data_submit_status::backpressured) {
+                require(!strict, "HTTP/3 stream DATA was not accepted");
                 return;
             }
         }
-        if (codec.finish_stream(stream_id) != http_finish_status::accepted && !response_complete(stream)) {
-            throw std::runtime_error("HTTP/3 test client cannot finish the request body");
+        if (finish && codec.finish_stream(stream_id) != http_finish_status::accepted) {
+            require(!strict && response_complete(stream), "HTTP/3 test client cannot finish the stream");
         }
     }
 
     void pump(std::chrono::steady_clock::time_point deadline) {
         flush();
-        auto wake = deadline;
-        const auto expiry = connection_->expiry();
-        if (expiry < static_cast<ngtcp2_tstamp>((std::numeric_limits<std::int64_t>::max)())) {
-            const std::chrono::steady_clock::time_point timer(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(expiry))));
-            wake = (std::min)(wake, timer);
+        wait_udp_readable(io_, clamp_wake(deadline, connection_->expiry()), socket_, migration_socket_ ? &*migration_socket_ : nullptr);
+        receive_available(socket_, quic_local_);
+        if (migration_socket_) {
+            receive_available(*migration_socket_, migration_local_);
         }
-        wait_readable(wake);
-        receive_available();
-        if (!connection_->closed() && timestamp() >= connection_->expiry()) {
-            static_cast<void>(connection_->expire_timers(timestamp()));
+        if (!connection_->closed() && quic_now() >= connection_->expiry()) {
+            static_cast<void>(connection_->expire_timers(quic_now()));
             drain_events();
         }
         flush();
     }
 
-    void wait_readable(std::chrono::steady_clock::time_point until) {
-        if (until <= std::chrono::steady_clock::now()) {
-            return;
-        }
-        socket_.async_wait(asio::socket_base::wait_read, [](const std::error_code&) {});
-        if (migration_socket_) {
-            migration_socket_->async_wait(asio::socket_base::wait_read, [](const std::error_code&) {});
-        }
-        io_.restart();
-        io_.run_one_until(until);
-        socket_.cancel();
-        if (migration_socket_) {
-            migration_socket_->cancel();
-        }
-        io_.restart();
-        io_.run();
-    }
-
-    void receive_available() {
-        receive_available(socket_, quic_local_);
-        if (migration_socket_) {
-            receive_available(*migration_socket_, migration_local_);
-        }
-    }
-
     void receive_available(asio::ip::udp::socket& socket, asio::ip::udp::endpoint& local) {
-        for (;;) {
-            std::error_code error;
-            const auto size = socket.receive(asio::buffer(input_), 0, error);
-            if (error == asio::error::would_block || error == asio::error::try_again) {
-                return;
+        receive_udp_all(socket, input_, [&](std::span<const std::byte> packet) {
+            if (!connection_->closed()) {
+                static_cast<void>(connection_->receive_datagram(path(local), NGTCP2_ECN_NOT_ECT, packet, quic_now()));
+                apply_early_rejection();
+                drain_events();
             }
-            if (error) {
-                throw std::system_error(error, "HTTP/3 test client UDP receive failed");
-            }
-            if (connection_->closed()) {
-                continue;
-            }
-            static_cast<void>(connection_->receive_datagram(path(local), NGTCP2_ECN_NOT_ECT, std::span<const std::byte>(input_.data(), size), timestamp()));
-            apply_early_rejection();
-            drain_events();
-        }
+        });
     }
 
     void flush() {
         for (;;) {
-            std::array<std::byte, max_udp_payload_bytes> output_buffer{};
-            const auto result = connection_->next_datagram(output_buffer, timestamp());
+            std::array<std::byte, max_udp_payload_bytes> output{};
+            const auto result = connection_->next_datagram(output, quic_now());
             drain_events();
             if (result.status_ != http3_quic_status::accepted || result.written_bytes_ == 0) {
                 return;
             }
-            auto* output_socket = &socket_;
+            auto* out = &socket_;
             if (migration_socket_) {
                 const auto candidate = path(migration_local_);
                 if (result.path_.local_ == candidate.local_ && result.path_.remote_ == candidate.remote_) {
-                    output_socket = &*migration_socket_;
+                    out = &*migration_socket_;
                 }
             }
-            for (;;) {
-                std::error_code error;
-                output_socket->send(asio::buffer(output_buffer.data(), result.written_bytes_), 0, error);
-                if (!error) {
-                    break;
-                }
-                if (error != asio::error::would_block && error != asio::error::try_again) {
-                    throw std::system_error(error, "HTTP/3 test client UDP send failed");
-                }
-                output_socket->wait(asio::socket_base::wait_write, error);
-            }
+            send_udp(*out, output.data(), result.written_bytes_, true);
         }
     }
 
@@ -608,74 +517,69 @@ struct http3_test_client::impl final {
     }
 
     void apply(http3_event& event) {
-        if (const auto* datagram = event.datagram()) {
-            if (const auto found = streams_.find(datagram->stream_id()); found != streams_.end()) {
-                found->second.datagrams_.emplace_back(datagram->text());
-            }
-        } else if (const auto* goaway = event.goaway()) {
+        auto find = [this](http_stream_id id) -> stream_state* {
+            const auto it = streams_.find(id);
+            return it == streams_.end() ? nullptr : &it->second;
+        };
+        if (const auto* goaway = event.goaway()) {
             goaway_ids_.push_back(goaway->id());
-        } else if (auto* body_event = event.data()) {
-            const auto found = streams_.find(body_event->stream_id());
-            if (found == streams_.end()) {
-                return;
+            return;
+        }
+        if (const auto* dgram = event.datagram()) {
+            if (auto* s = find(dgram->stream_id())) {
+                s->datagrams_.emplace_back(dgram->text());
             }
-            auto& stream = found->second;
-            if (stream.consume_on_arrival_) {
-                stream.response_.body_.append(body_event->text());
-                return;
-            }
-            stream.unread_body_.append(body_event->text());
-            if (auto credit = std::move(*body_event).take_credit(); credit.valid()) {
-                if (stream.unread_credit_) {
-                    stream.unread_credit_->merge(std::move(credit));
-                } else {
-                    stream.unread_credit_.emplace(std::move(credit));
+        } else if (auto* body = event.data()) {
+            if (auto* s = find(body->stream_id())) {
+                (s->consume_on_arrival_ ? s->response_.body_ : s->unread_body_).append(body->text());
+                if (!s->consume_on_arrival_) {
+                    if (auto credit = std::move(*body).take_credit(); credit.valid()) {
+                        s->unread_credit_ ? s->unread_credit_->merge(std::move(credit)) : static_cast<void>(s->unread_credit_.emplace(std::move(credit)));
+                    }
                 }
             }
         } else if (const auto* interim = event.informational_head()) {
-            if (const auto found = streams_.find(interim->stream_id()); found != streams_.end()) {
-                found->second.response_.interim_statuses_.push_back(interim->head().received_status().value());
+            if (auto* s = find(interim->stream_id())) {
+                s->response_.interim_statuses_.push_back(interim->head().received_status().value());
             }
         } else if (const auto* head = event.response_head()) {
-            if (const auto found = streams_.find(head->stream_id()); found != streams_.end()) {
-                auto& stream = found->second;
-                stream.response_.status_ = head->head().status().value();
-                stream.response_.headers_ = copy_fields(head->head().headers());
+            if (auto* s = find(head->stream_id())) {
+                s->response_.status_ = head->head().status().value();
+                s->response_.headers_ = copy_fields(head->head().headers());
             }
         } else if (const auto* end = event.message_end()) {
-            if (const auto found = streams_.find(end->stream_id()); found != streams_.end()) {
-                found->second.response_.trailers_ = copy_fields(end->trailers());
-                found->second.ended_ = true;
+            if (auto* s = find(end->stream_id())) {
+                s->response_.trailers_ = copy_fields(end->trailers());
+                s->ended_ = true;
             }
-        } else if (const auto* tunnel_end = event.tunnel_end()) {
-            if (const auto found = streams_.find(tunnel_end->stream_id()); found != streams_.end()) {
-                found->second.ended_ = true;
+        } else if (const auto* tend = event.tunnel_end()) {
+            if (auto* s = find(tend->stream_id())) {
+                s->ended_ = true;
             }
-        } else if (const auto* action = event.transport_action()) {
-            if (action->action() == http3_transport_action::stop_sending && action->origin() == http3_transport_action_origin::peer) {
-                if (const auto found = streams_.find(action->stream_id()); found != streams_.end()) {
-                    found->second.response_.stop_sending_error_ = action->error();
+        } else if (const auto* act = event.transport_action()) {
+            if (act->action() == http3_transport_action::stop_sending && act->origin() == http3_transport_action_origin::peer) {
+                if (auto* s = find(act->stream_id())) {
+                    s->response_.stop_sending_error_ = act->error();
                 }
             }
-        } else if (const auto* unprocessed = event.request_unprocessed()) {
-            if (const auto found = streams_.find(unprocessed->stream_id()); found != streams_.end()) {
-                found->second.response_.unprocessed_ = true;
-                found->second.closed_ = true;
+        } else if (const auto* unproc = event.request_unprocessed()) {
+            if (auto* s = find(unproc->stream_id())) {
+                s->response_.unprocessed_ = true;
+                s->closed_ = true;
             }
         } else if (const auto* closed = event.stream_closed()) {
-            if (const auto found = streams_.find(closed->stream_id()); found != streams_.end()) {
-                found->second.closed_ = true;
-                auto& reset_error = found->second.response_.reset_error_;
-                const auto error = closed->try_http3_error().value_or(http3_error_code::no_error);
-                if (!reset_error && error != http3_error_code::no_error) {
-                    reset_error = error;
+            if (auto* s = find(closed->stream_id())) {
+                s->closed_ = true;
+                const auto err = closed->try_http3_error().value_or(http3_error_code::no_error);
+                if (!s->response_.reset_error_ && err != http3_error_code::no_error) {
+                    s->response_.reset_error_ = err;
                 }
             }
         }
     }
 
     [[nodiscard]] static http3_test_fields copy_fields(const http_header_block& source) {
-        http3_test_fields fields{};
+        http3_test_fields fields;
         fields.reserve(source.size());
         for (const auto& field : source) {
             fields.emplace_back(field.name(), field.value());
@@ -709,10 +613,10 @@ struct http3_test_client::impl final {
     std::chrono::milliseconds timeout_;
     std::string server_name_{};
     asio::ip::udp::endpoint server_;
-    asio::ip::udp::endpoint local_;
-    asio::ip::udp::endpoint quic_local_;
     asio::io_context io_;
     asio::ip::udp::socket socket_;
+    asio::ip::udp::endpoint local_;
+    asio::ip::udp::endpoint quic_local_;
     std::optional<asio::ip::udp::socket> quic_port_reservation_;
     std::optional<asio::ip::udp::socket> migration_socket_;
     asio::ip::udp::endpoint migration_local_;
@@ -731,7 +635,6 @@ http3_test_client::http3_test_client(asio::ip::udp::endpoint server, const std::
     impl_(std::make_unique<impl>(server, ca_file, server_name, timeout, resumption, early_data, datagrams)) {}
 
 http3_test_client::~http3_test_client() = default;
-
 void http3_test_client::complete_handshake() {
     impl_->complete_handshake();
 }
@@ -741,35 +644,27 @@ http3_test_resumption http3_test_client::capture_resumption() {
     impl_->wait_or_throw([this] {
         return impl_->tls_.has_ticket();
     }, "HTTP/3 TLS ticket did not arrive");
-    std::array<std::byte, 512> parameters{};
-    const auto size = impl_->connection_->encode_early_transport_parameters(parameters);
-    if (!size) {
-        throw std::runtime_error("HTTP/3 test client cannot remember QUIC parameters");
-    }
-    const auto bytes = std::span<const std::byte>(parameters.data(), *size);
-    return {impl_->tls_.ticket(), {bytes.begin(), bytes.end()}, impl_->peer_settings()};
+    std::array<std::byte, 512> params{};
+    const auto size = impl_->connection_->encode_early_transport_parameters(params);
+    require(size.has_value(), "HTTP/3 test client cannot remember QUIC parameters");
+    return {impl_->tls_.ticket(), {params.data(), params.data() + *size}, impl_->peer_settings()};
 }
 
 bool http3_test_client::resumed() const noexcept {
     return impl_->tls_.resumed();
 }
-
 bool http3_test_client::early_data_attempted() const noexcept {
     return impl_->early_attempted_;
 }
-
 bool http3_test_client::early_data_accepted() const noexcept {
     return impl_->connection_->handshake_completed() && impl_->tls_.early_data_status() == SSL_EARLY_DATA_ACCEPTED;
 }
-
 bool http3_test_client::early_data_rejected() const noexcept {
     return impl_->early_rejected_;
 }
-
 http3_test_response http3_test_client::request(std::string_view method, std::string_view path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body) {
     return impl_->finish_response(impl_->open_request(method, path, headers, body, true));
 }
-
 http_stream_id http3_test_client::start_request(std::string_view method, std::string_view path, std::initializer_list<std::pair<std::string_view, std::string_view>> headers, std::string_view body) {
     return impl_->open_request(method, path, headers, body, false);
 }
@@ -778,9 +673,7 @@ http_stream_id http3_test_client::start_streaming_request(std::string_view metho
     const auto stream_id = impl_->open_stream(false);
     const auto request_authority = impl_->authority();
     const http_request_head_view head{.method_ = method, .authority_ = std::optional<borrowed_text>(request_authority), .target_ = path, .content_ = http_request_content_plan::streaming(length)};
-    if (impl_->connection_->http3().submit_request_head(stream_id, head) != http_submit_status::accepted) {
-        throw std::runtime_error("HTTP/3 test client cannot submit the streaming request head");
-    }
+    require(impl_->connection_->http3().submit_request_head(stream_id, head) == http_submit_status::accepted, "HTTP/3 test client cannot submit the streaming request head");
     impl_->flush();
     return stream_id;
 }
@@ -791,30 +684,21 @@ http_stream_id http3_test_client::start_early_request(std::string_view method, s
     }
     const auto deadline = std::chrono::steady_clock::now() + impl_->timeout_;
     impl_->flush();
-    impl_->wait_readable(deadline);
-    if (impl_->socket_.available() == 0) {
-        throw std::runtime_error("HTTP/3 server Initial did not arrive");
-    }
+    wait_udp_readable(impl_->io_, deadline, impl_->socket_);
+    require(impl_->socket_.available() != 0, "HTTP/3 server Initial did not arrive");
     const auto stream_id = impl_->open_request(method, path, headers, {}, false, authority_override);
     asio::steady_timer pacing(impl_->io_);
     for (;;) {
         http3_stream_output pending;
-        const auto result = impl_->connection_->http3().peek_output(impl::max_udp_payload_bytes, pending);
+        const auto result = impl_->connection_->http3().peek_output(max_udp_payload_bytes, pending);
         if (result.status_ == http3_transport_status::would_block) {
             return stream_id;
         }
-        if (result.status_ != http3_transport_status::accepted || impl_->connection_->closed() || std::chrono::steady_clock::now() >= deadline) {
-            throw std::runtime_error("HTTP/3 early request flight did not drain");
-        }
-        auto wake = deadline;
-        const auto expiry = impl_->connection_->expiry();
-        if (expiry < static_cast<ngtcp2_tstamp>((std::numeric_limits<std::int64_t>::max)())) {
-            wake = (std::min)(wake, std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(expiry)))));
-        }
-        pacing.expires_at(wake);
+        require(result.status_ == http3_transport_status::accepted && !impl_->connection_->closed() && std::chrono::steady_clock::now() < deadline, "HTTP/3 early request flight did not drain");
+        pacing.expires_at(clamp_wake(deadline, impl_->connection_->expiry()));
         pacing.wait();
-        if (impl::timestamp() >= impl_->connection_->expiry()) {
-            static_cast<void>(impl_->connection_->expire_timers(impl::timestamp()));
+        if (quic_now() >= impl_->connection_->expiry()) {
+            static_cast<void>(impl_->connection_->expire_timers(quic_now()));
             impl_->drain_events();
         }
         impl_->flush();
@@ -826,47 +710,21 @@ http_stream_id http3_test_client::start_tunnel(const http_request_head_view& req
         (void)impl_->peer_settings();
     }
     const auto stream_id = impl_->open_stream(false);
-    if (impl_->connection_->http3().submit_request_head(stream_id, request) != http_submit_status::accepted) {
-        throw std::runtime_error("HTTP/3 tunnel request was not accepted");
-    }
+    require(impl_->connection_->http3().submit_request_head(stream_id, request) == http_submit_status::accepted, "HTTP/3 tunnel request was not accepted");
     impl_->flush();
     return stream_id;
 }
 
 void http3_test_client::send_stream_data(http_stream_id stream_id, std::span<const std::byte> payload, bool finish) {
-    auto& stream = impl_->tracked_stream(stream_id);
-    auto& codec = impl_->connection_->http3();
-    std::string_view bytes(reinterpret_cast<const char*>(payload.data()), payload.size());
-    while (!bytes.empty()) {
-        const auto submitted = codec.submit_data(stream_id, bytes);
-        bytes.remove_prefix(submitted.consumed_bytes_);
-        if (submitted.status_ == http_data_submit_status::backpressured && submitted.consumed_bytes_ == 0) {
-            impl_->wait_or_throw([&] {
-                return codec.unacknowledged_data_bytes(stream_id) < impl::max_stream_output_bytes || impl::response_complete(stream);
-            }, "HTTP/3 tunnel write did not progress");
-            if (impl::response_complete(stream)) {
-                throw std::runtime_error("HTTP/3 tunnel closed during write");
-            }
-        } else if (submitted.status_ != http_data_submit_status::complete && submitted.status_ != http_data_submit_status::backpressured) {
-            throw std::runtime_error("HTTP/3 tunnel DATA was not accepted");
-        }
-    }
-    if (finish && codec.finish_stream(stream_id) != http_finish_status::accepted) {
-        throw std::runtime_error("HTTP/3 tunnel FIN was not accepted");
-    }
+    impl_->send_payload(stream_id, {reinterpret_cast<const char*>(payload.data()), payload.size()}, finish, true);
     impl_->flush();
 }
 
 void http3_test_client::send_datagram(http_stream_id stream_id, std::span<const std::byte> payload) {
     impl_->wait_or_throw([&] {
         const auto result = impl_->connection_->submit_datagram(stream_id, payload);
-        if (result == http3_quic_status::would_block) {
-            return false;
-        }
-        if (result != http3_quic_status::accepted) {
-            throw std::runtime_error("HTTP/3 DATAGRAM was not accepted");
-        }
-        return true;
+        require(result == http3_quic_status::accepted || result == http3_quic_status::would_block, "HTTP/3 DATAGRAM was not accepted");
+        return result == http3_quic_status::accepted;
     }, "HTTP/3 DATAGRAM output did not progress");
     impl_->flush();
 }
@@ -876,9 +734,7 @@ std::string http3_test_client::receive_datagram(http_stream_id stream_id) {
     impl_->wait_or_throw([&] {
         return !stream.datagrams_.empty() || impl::response_complete(stream);
     }, "HTTP/3 DATAGRAM did not arrive");
-    if (stream.datagrams_.empty()) {
-        throw std::runtime_error("HTTP/3 tunnel closed before DATAGRAM");
-    }
+    require(!stream.datagrams_.empty(), "HTTP/3 tunnel closed before DATAGRAM");
     auto payload = std::move(stream.datagrams_.front());
     stream.datagrams_.erase(stream.datagrams_.begin());
     return payload;
@@ -887,13 +743,12 @@ std::string http3_test_client::receive_datagram(http_stream_id stream_id) {
 http3_peer_settings http3_test_client::peer_settings() {
     return impl_->peer_settings();
 }
-
 std::uint16_t http3_test_client::local_port() const {
     return impl_->local_.port();
 }
 
 void http3_test_client::rebind() {
-    auto replacement = impl_->replacement_socket();
+    auto replacement = open_udp(impl_->io_, impl_->server_);
     impl_->local_ = replacement.local_endpoint();
     if (!impl_->quic_port_reservation_) {
         impl_->quic_port_reservation_.emplace(std::move(impl_->socket_));
@@ -906,12 +761,12 @@ void http3_test_client::migrate() {
     impl_->wait_or_throw([this] {
         return impl_->handshake_confirmed_;
     }, "HTTP/3 handshake confirmation did not arrive");
-    impl_->migration_socket_.emplace(impl_->replacement_socket());
+    impl_->migration_socket_.emplace(open_udp(impl_->io_, impl_->server_));
     impl_->migration_local_ = impl_->migration_socket_->local_endpoint();
     const auto candidate = impl_->path(impl_->migration_local_);
     http3_quic_result result;
     impl_->wait_or_throw([&] {
-        result = impl_->connection_->migrate(candidate, impl::timestamp());
+        result = impl_->connection_->migrate(candidate, quic_now());
         return result.status_ != http3_quic_status::would_block;
     }, "HTTP/3 client migration connection ID did not arrive");
     if (result.status_ != http3_quic_status::accepted) {
@@ -922,8 +777,7 @@ void http3_test_client::migrate() {
         const auto current = impl_->connection_->current_path();
         return current.local_ == candidate.local_ && current.remote_ == candidate.remote_;
     }, "HTTP/3 client migration validation did not complete");
-    impl_->local_ = impl_->migration_local_;
-    impl_->quic_local_ = impl_->migration_local_;
+    impl_->local_ = impl_->quic_local_ = impl_->migration_local_;
     impl_->socket_ = std::move(*impl_->migration_socket_);
     impl_->migration_socket_.reset();
     impl_->quic_port_reservation_.reset();
@@ -940,17 +794,16 @@ const http3_test_response& http3_test_client::wait_for_response_head(http_stream
 
 std::optional<std::string> http3_test_client::read_body_chunk(http_stream_id stream_id, std::chrono::milliseconds wait) {
     auto& stream = impl_->tracked_stream(stream_id);
-    if (!impl_->wait_until(
-            [&] {
+    if (!impl_->wait_until([&] {
         return !stream.unread_body_.empty() || impl::response_complete(stream);
     }, wait) &&
         stream.unread_body_.empty()) {
-        throw std::runtime_error(("HTTP/3 response body did not progress: " + impl_->describe_wait_failure()).c_str());
+        throw std::runtime_error("HTTP/3 response body did not progress: " + impl_->describe_wait_failure());
     }
     if (stream.unread_body_.empty()) {
         return std::nullopt;
     }
-    auto chunk = std::exchange(stream.unread_body_, std::string{});
+    auto chunk = std::exchange(stream.unread_body_, {});
     stream.unread_credit_.reset();
     impl_->flush();
     return chunk;
@@ -959,129 +812,132 @@ std::optional<std::string> http3_test_client::read_body_chunk(http_stream_id str
 http3_test_response http3_test_client::finish_response(http_stream_id stream_id) {
     return impl_->finish_response(stream_id);
 }
-
 bool http3_test_client::request_closed(http_stream_id stream_id) {
     return impl::response_complete(impl_->tracked_stream(stream_id));
 }
-
 std::size_t http3_test_client::unacknowledged_data_bytes(http_stream_id stream_id) const noexcept {
     return impl_->connection_->http3().unacknowledged_data_bytes(stream_id);
 }
-
 void http3_test_client::keep_alive(std::chrono::milliseconds interval) noexcept {
     ngtcp2_conn_set_keep_alive_timeout(impl_->connection_->native(), static_cast<ngtcp2_duration>(std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count()));
 }
-
 void http3_test_client::reset_request(http_stream_id stream_id, http3_error_code application_error) {
     static_cast<void>(impl_->tracked_stream(stream_id));
     impl_->streams_.erase(stream_id);
     impl_->connection_->reset_stream(stream_id, application_error);
     impl_->flush();
 }
-
 bool http3_test_client::wait_until_fn(function_ref<bool()> done, std::chrono::milliseconds wait) {
-    return impl_->wait_until_fn(done, wait);
+    return impl_->wait_until(done, wait);
 }
-
 const std::vector<std::optional<http_stream_id>>& http3_test_client::goaway_ids() const noexcept {
     return impl_->goaway_ids_;
 }
-
 bool http3_test_client::closed() const noexcept {
     return impl_->connection_->closed();
 }
-
 void http3_test_client::close() {
     impl_->close();
 }
-
 std::optional<http3_error_code> http3_test_client::application_error() const noexcept {
     return impl_->connection_->application_error();
 }
-
 std::optional<std::uint64_t> http3_test_client::transport_error() const noexcept {
     return impl_->connection_->transport_error();
 }
-
 bool http3_test_client::after_retry() const noexcept {
     return impl_->connection_->after_retry();
 }
-
 const ngtcp2_conn* http3_test_client::native() const noexcept {
     return impl_->connection_->native();
 }
 
 struct http3_raw_request_client::impl final {
-    static constexpr std::size_t max_udp_payload_bytes = 1350;
-
     impl(asio::ip::udp::endpoint server, const std::filesystem::path& ca_file, std::string_view server_name, std::chrono::milliseconds timeout) :
         timeout_(timeout),
         server_(server),
-        socket_(io_),
+        socket_(open_udp(io_, server_)),
+        local_(socket_.local_endpoint()),
         tls_(ca_file, server_name) {
-        socket_.open(server_.protocol());
-        socket_.connect(server_);
-        socket_.non_blocking(true);
-        local_ = socket_.local_endpoint();
-        ngtcp2_callbacks callbacks{};
-        http3_test_configure_client_crypto_callbacks(callbacks);
-        callbacks.get_new_connection_id2 = http3_test_raw_new_connection_id;
-        callbacks.handshake_completed = [](ngtcp2_conn*, void* user_data) noexcept {
-            static_cast<impl*>(user_data)->handshake_completed_ = true;
+        ngtcp2_callbacks cb{};
+        install_http3_quic_client_crypto_callbacks(cb);
+        cb.get_new_connection_id2 = raw_new_connection_id;
+        cb.handshake_completed = [](ngtcp2_conn*, void* ud) noexcept {
+            self(ud).handshake_completed_ = true;
             return 0;
         };
-        callbacks.recv_stream_data = receive_stream_data;
-        callbacks.acked_stream_data_offset = acknowledge_stream_data;
-        callbacks.stream_close2 = close_stream;
-        callbacks.stream_reset = reset_stream;
-        callbacks.extend_max_stream_data = extend_stream_data;
+        cb.recv_stream_data = [](ngtcp2_conn* conn, std::uint32_t flags, std::int64_t id, std::uint64_t, const std::uint8_t* bytes, std::size_t size, void* ud, void*) noexcept {
+            auto& c = self(ud);
+            if (c.http3_ == nullptr || nghttp3_conn_read_stream2(c.http3_.get(), id, bytes, size, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(conn)) < 0) {
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+            ngtcp2_conn_extend_max_stream_offset(conn, id, size);
+            ngtcp2_conn_extend_max_offset(conn, size);
+            return 0;
+        };
+        cb.acked_stream_data_offset = [](ngtcp2_conn*, std::int64_t id, std::uint64_t, std::uint64_t size, void* ud, void*) noexcept {
+            auto& c = self(ud);
+            if (id == c.stream_id_) {
+                c.acknowledged_bytes_ += static_cast<std::size_t>(size);
+            }
+            return c.http3_ == nullptr || nghttp3_conn_add_ack_offset(c.http3_.get(), id, size) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        };
+        cb.stream_close2 = close_stream;
+        cb.stream_reset = [](ngtcp2_conn*, std::int64_t id, std::uint64_t, std::uint64_t err, void* ud, void*) noexcept {
+            auto& c = self(ud);
+            if (id == c.stream_id_ && !c.response_.reset_error_) {
+                c.response_.reset_error_ = static_cast<http3_error_code>(err);
+            }
+            return c.http3_ == nullptr || nghttp3_conn_shutdown_stream_read(c.http3_.get(), id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        };
+        cb.extend_max_stream_data = [](ngtcp2_conn*, std::int64_t id, std::uint64_t, void* ud, void*) noexcept {
+            auto& c = self(ud);
+            return c.http3_ == nullptr || nghttp3_conn_unblock_stream(c.http3_.get(), id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        };
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
-        settings.initial_ts = timestamp();
+        settings.initial_ts = quic_now();
         settings.max_tx_udp_payload_size = max_udp_payload_bytes;
-        ngtcp2_transport_params parameters;
-        ngtcp2_transport_params_default(&parameters);
-        parameters.initial_max_data = 16 * 1024 * 1024;
-        parameters.initial_max_stream_data_bidi_local = 1024 * 1024;
-        parameters.initial_max_stream_data_uni = 1024 * 1024;
-        parameters.initial_max_streams_uni = 16;
-        parameters.max_idle_timeout = 30 * NGTCP2_SECONDS;
-        const auto source = http3_test_raw_random_connection_id(16);
-        const auto destination = http3_test_raw_random_connection_id(18);
+        ngtcp2_transport_params params;
+        ngtcp2_transport_params_default(&params);
+        params.initial_max_data = 16 * 1024 * 1024;
+        params.initial_max_stream_data_bidi_local = params.initial_max_stream_data_uni = 1024 * 1024;
+        params.initial_max_streams_uni = 16;
+        params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+        const auto scid = raw_random_cid(16);
+        const auto dcid = raw_random_cid(18);
         const auto initial_path = path();
-        ngtcp2_conn* connection = nullptr;
-        if (ngtcp2_conn_client_new(&connection, &destination, &source, &initial_path, NGTCP2_PROTO_VER_V1, &callbacks, &settings, &parameters, nullptr, this) != 0) {
-            throw std::runtime_error("HTTP/3 raw client cannot create its QUIC connection");
-        }
-        connection_.reset(connection);
-        tls_.impl_->bind_raw(get_connection, this, connection_.get());
-        if (!wait_until([this] {
+        ngtcp2_conn* conn = nullptr;
+        require(ngtcp2_conn_client_new(&conn, &dcid, &scid, &initial_path, NGTCP2_PROTO_VER_V1, &cb, &settings, &params, nullptr, this) == 0, "HTTP/3 raw client cannot create its QUIC connection");
+        connection_.reset(conn);
+        tls_.impl_->bind_raw([](ngtcp2_crypto_conn_ref* ref) noexcept {
+            return self(ref->user_data).connection_.get();
+        }, this, connection_.get());
+        wait_or_throw([this] {
             return handshake_completed_ && start_http3();
-        })) {
-            throw std::runtime_error("HTTP/3 raw client handshake failed");
-        }
+        }, "HTTP/3 raw client handshake failed");
     }
 
-    [[nodiscard]] static impl& self(void* user_data) noexcept {
-        return *static_cast<impl*>(user_data);
+    [[nodiscard]] static impl& self(void* ud) noexcept {
+        return *static_cast<impl*>(ud);
     }
 
     static nghttp3_ssize provide_no_content(nghttp3_conn*, std::int64_t, nghttp3_vec*, std::size_t, std::uint32_t*, void*, void*) noexcept {
         return NGHTTP3_ERR_WOULDBLOCK;
     }
 
-    static nghttp3_ssize provide_content(nghttp3_conn*, std::int64_t, nghttp3_vec* vectors, std::size_t count, std::uint32_t* flags, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        const auto remaining = client.content_.size() - client.content_offset_;
-        if (remaining != 0 && count == 0) {
+    static nghttp3_ssize provide_content(nghttp3_conn*, std::int64_t, nghttp3_vec* vecs, std::size_t count, std::uint32_t* flags, void* ud, void*) noexcept {
+        auto& c = self(ud);
+        const auto rem = c.content_.size() - c.content_offset_;
+        if (rem != 0 && count == 0) {
             return 0;
         }
         *flags |= NGHTTP3_DATA_FLAG_EOF;
-        if (remaining == 0) {
+        if (rem == 0) {
             return 0;
         }
-        vectors[0] = {.base = reinterpret_cast<std::uint8_t*>(client.content_.data() + client.content_offset_), .len = remaining};
-        client.content_offset_ = client.content_.size();
+        vecs[0] = {.base = reinterpret_cast<std::uint8_t*>(c.content_.data() + c.content_offset_), .len = rem};
+        c.content_offset_ = c.content_.size();
         return 1;
     }
 
@@ -1089,44 +945,24 @@ struct http3_raw_request_client::impl final {
         wait_or_throw([this] {
             return settings_received_;
         }, "HTTP/3 raw client did not receive SETTINGS");
-        std::int64_t stream_id = -1;
+        std::int64_t id = -1;
         wait_or_throw([&] {
-            return ngtcp2_conn_open_bidi_stream(connection_.get(), &stream_id, nullptr) == 0;
+            return ngtcp2_conn_open_bidi_stream(connection_.get(), &id, nullptr) == 0;
         }, "HTTP/3 raw client cannot open a request stream");
         std::vector<nghttp3_nv> native;
         native.reserve(fields.size());
         for (const auto& [name, value] : fields) {
-            native.push_back({
-                .name = reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())),
-                .value = reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())),
-                .namelen = name.size(),
-                .valuelen = value.size(),
-                .flags = NGHTTP3_NV_FLAG_NONE,
-            });
+            native.push_back({reinterpret_cast<std::uint8_t*>(const_cast<char*>(name.data())), reinterpret_cast<std::uint8_t*>(const_cast<char*>(value.data())), name.size(), value.size(), NGHTTP3_NV_FLAG_NONE});
         }
-        stream_id_ = stream_id;
+        stream_id_ = id;
         response_ = {};
         complete_ = false;
         acknowledged_bytes_ = 0;
-        if (nghttp3_conn_submit_request(http3_.get(), stream_id, native.data(), native.size(), reader, nullptr) != 0) {
-            throw std::runtime_error("HTTP/3 raw client cannot submit the field section");
-        }
-    }
-
-    static ngtcp2_conn* get_connection(ngtcp2_crypto_conn_ref* reference) noexcept {
-        return self(reference->user_data).connection_.get();
-    }
-
-    [[nodiscard]] static ngtcp2_tstamp timestamp() noexcept {
-        return static_cast<ngtcp2_tstamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        require(nghttp3_conn_submit_request(http3_.get(), id, native.data(), native.size(), reader, nullptr) == 0, "HTTP/3 raw client cannot submit the field section");
     }
 
     [[nodiscard]] ngtcp2_path path() noexcept {
-        return {
-            .local = {reinterpret_cast<ngtcp2_sockaddr*>(local_.data()), static_cast<ngtcp2_socklen>(local_.size())},
-            .remote = {reinterpret_cast<ngtcp2_sockaddr*>(server_.data()), static_cast<ngtcp2_socklen>(server_.size())},
-            .user_data = nullptr,
-        };
+        return {{reinterpret_cast<ngtcp2_sockaddr*>(local_.data()), static_cast<ngtcp2_socklen>(local_.size())}, {reinterpret_cast<ngtcp2_sockaddr*>(server_.data()), static_cast<ngtcp2_socklen>(server_.size())}, nullptr};
     }
 
     [[nodiscard]] bool start_http3() {
@@ -1136,147 +972,96 @@ struct http3_raw_request_client::impl final {
         if (ngtcp2_conn_get_streams_uni_left2(connection_.get()) < 3) {
             return false;
         }
-        nghttp3_callbacks callbacks{};
-        callbacks.acked_stream_data = nullptr;
-        callbacks.recv_header = receive_header;
-        callbacks.recv_trailer = receive_header;
-        callbacks.recv_data = [](nghttp3_conn*, std::int64_t stream_id, const std::uint8_t* bytes, std::size_t size, void* user_data, void*) noexcept {
-            auto& client = self(user_data);
-            if (stream_id == client.stream_id_ && size != 0) {
+        nghttp3_callbacks cb{};
+        cb.recv_header = cb.recv_trailer = receive_header;
+        cb.recv_data = [](nghttp3_conn*, std::int64_t id, const std::uint8_t* bytes, std::size_t size, void* ud, void*) noexcept {
+            auto& c = self(ud);
+            if (id == c.stream_id_ && size != 0) {
                 try {
-                    client.response_.body_.append(reinterpret_cast<const char*>(bytes), size);
+                    c.response_.body_.append(reinterpret_cast<const char*>(bytes), size);
                 } catch (...) {
-                    client.callback_failure_ = std::current_exception();
+                    c.callback_failure_ = std::current_exception();
                     return NGHTTP3_ERR_CALLBACK_FAILURE;
                 }
             }
             return 0;
         };
-        callbacks.end_stream = [](nghttp3_conn*, std::int64_t stream_id, void* user_data, void*) noexcept {
-            auto& client = self(user_data);
-            client.complete_ = client.complete_ || stream_id == client.stream_id_;
+        cb.end_stream = [](nghttp3_conn*, std::int64_t id, void* ud, void*) noexcept {
+            auto& c = self(ud);
+            c.complete_ = c.complete_ || id == c.stream_id_;
             return 0;
         };
-        callbacks.stop_sending = [](nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept {
-            (void)ngtcp2_conn_shutdown_stream_read(self(user_data).connection_.get(), 0, stream_id, error);
+        cb.stop_sending = [](nghttp3_conn*, std::int64_t id, std::uint64_t err, void* ud, void*) noexcept {
+            (void)ngtcp2_conn_shutdown_stream_read(self(ud).connection_.get(), 0, id, err);
             return 0;
         };
-        callbacks.reset_stream = [](nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept {
-            (void)ngtcp2_conn_shutdown_stream_write(self(user_data).connection_.get(), 0, stream_id, error);
+        cb.reset_stream = [](nghttp3_conn*, std::int64_t id, std::uint64_t err, void* ud, void*) noexcept {
+            (void)ngtcp2_conn_shutdown_stream_write(self(ud).connection_.get(), 0, id, err);
             return 0;
         };
-        callbacks.recv_settings2 = [](nghttp3_conn*, const nghttp3_proto_settings*, void* user_data) noexcept {
-            self(user_data).settings_received_ = true;
+        cb.recv_settings2 = [](nghttp3_conn*, const nghttp3_proto_settings*, void* ud) noexcept {
+            self(ud).settings_received_ = true;
             return 0;
         };
         nghttp3_settings settings;
         nghttp3_settings_default(&settings);
         nghttp3_conn* http3 = nullptr;
-        if (nghttp3_conn_client_new(&http3, &callbacks, &settings, nullptr, this) != 0) {
-            throw std::runtime_error("HTTP/3 raw client cannot create its HTTP/3 connection");
-        }
+        require(nghttp3_conn_client_new(&http3, &cb, &settings, nullptr, this) == 0, "HTTP/3 raw client cannot create its HTTP/3 connection");
         http3_.reset(http3);
         std::array<std::int64_t, 3> streams{};
-        for (auto& stream_id : streams) {
-            if (ngtcp2_conn_open_uni_stream(connection_.get(), &stream_id, nullptr) != 0) {
-                throw std::runtime_error("HTTP/3 raw client cannot open its control streams");
-            }
+        for (auto& id : streams) {
+            require(ngtcp2_conn_open_uni_stream(connection_.get(), &id, nullptr) == 0, "HTTP/3 raw client cannot open its control streams");
         }
-        if (nghttp3_conn_bind_control_stream(http3_.get(), streams[0]) != 0 || nghttp3_conn_bind_qpack_streams(http3_.get(), streams[1], streams[2]) != 0) {
-            throw std::runtime_error("HTTP/3 raw client cannot bind its control streams");
-        }
+        require(nghttp3_conn_bind_control_stream(http3_.get(), streams[0]) == 0 && nghttp3_conn_bind_qpack_streams(http3_.get(), streams[1], streams[2]) == 0, "HTTP/3 raw client cannot bind its control streams");
         return true;
     }
 
-    static int receive_header(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        if (stream_id != client.stream_id_) {
+    static int receive_header(nghttp3_conn*, std::int64_t id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* ud, void*) noexcept {
+        auto& c = self(ud);
+        if (id != c.stream_id_) {
             return 0;
         }
-        const auto name_buffer = nghttp3_rcbuf_get_buf(name);
-        const auto value_buffer = nghttp3_rcbuf_get_buf(value);
-        const std::string_view name_view(reinterpret_cast<const char*>(name_buffer.base), name_buffer.len);
-        const std::string_view value_view(reinterpret_cast<const char*>(value_buffer.base), value_buffer.len);
+        const auto nb = nghttp3_rcbuf_get_buf(name);
+        const auto vb = nghttp3_rcbuf_get_buf(value);
+        const std::string_view nv(reinterpret_cast<const char*>(nb.base), nb.len);
+        const std::string_view vv(reinterpret_cast<const char*>(vb.base), vb.len);
         try {
-            if (name_view == ":status") {
-                client.response_.status_ = 0;
-                for (const char digit : value_view) {
-                    client.response_.status_ = client.response_.status_ * 10 + (digit - '0');
+            if (nv == ":status") {
+                c.response_.status_ = 0;
+                for (const char digit : vv) {
+                    c.response_.status_ = c.response_.status_ * 10 + (digit - '0');
                 }
-                if (client.response_.status_ < 200) {
-                    client.response_.interim_statuses_.push_back(client.response_.status_);
-                    client.response_.status_ = 0;
+                if (c.response_.status_ < 200) {
+                    c.response_.interim_statuses_.push_back(std::exchange(c.response_.status_, 0));
                 }
-            } else if (client.response_.status_ != 0) {
-                client.response_.headers_.emplace_back(name_view, value_view);
+            } else if (c.response_.status_ != 0) {
+                c.response_.headers_.emplace_back(nv, vv);
             }
         } catch (...) {
-            client.callback_failure_ = std::current_exception();
+            c.callback_failure_ = std::current_exception();
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
         return 0;
     }
 
-    static int receive_stream_data(ngtcp2_conn* connection, std::uint32_t flags, std::int64_t stream_id, std::uint64_t, const std::uint8_t* bytes, std::size_t size, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        if (client.http3_ == nullptr || nghttp3_conn_read_stream2(client.http3_.get(), stream_id, bytes, size, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, ngtcp2_conn_get_timestamp(connection)) < 0) {
-            return NGTCP2_ERR_CALLBACK_FAILURE;
-        }
-        ngtcp2_conn_extend_max_stream_offset(connection, stream_id, size);
-        ngtcp2_conn_extend_max_offset(connection, size);
-        return 0;
-    }
-
-    static int acknowledge_stream_data(ngtcp2_conn*, std::int64_t stream_id, std::uint64_t, std::uint64_t size, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        if (stream_id == client.stream_id_) {
-            client.acknowledged_bytes_ += static_cast<std::size_t>(size);
-        }
-        return client.http3_ == nullptr || nghttp3_conn_add_ack_offset(client.http3_.get(), stream_id, size) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-
-    static int close_stream(ngtcp2_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        if (stream_id == client.stream_id_) {
-            if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0 && receive_error != NGHTTP3_H3_NO_ERROR && !client.response_.reset_error_) {
-                client.response_.reset_error_ = static_cast<http3_error_code>(receive_error);
+    static int close_stream(ngtcp2_conn*, std::uint32_t flags, std::int64_t id, std::uint64_t rx_err, std::uint64_t tx_err, void* ud, void*) noexcept {
+        auto& c = self(ud);
+        if (id == c.stream_id_) {
+            if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0 && rx_err != NGHTTP3_H3_NO_ERROR && !c.response_.reset_error_) {
+                c.response_.reset_error_ = static_cast<http3_error_code>(rx_err);
             }
-            client.complete_ = true;
+            c.complete_ = true;
         }
-        if (client.http3_ == nullptr) {
+        if (c.http3_ == nullptr) {
             return 0;
         }
-        std::uint32_t native_flags = 0;
-        if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0) {
-            native_flags |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
-        }
-        if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0) {
-            native_flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
-        }
-        const int result = nghttp3_conn_close_stream2(client.http3_.get(), native_flags, stream_id, receive_error, send_error);
-        return result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+        const std::uint32_t nf = ((flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0 ? NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET : 0U) | ((flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) != 0 ? NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET : 0U);
+        const int r = nghttp3_conn_close_stream2(c.http3_.get(), nf, id, rx_err, tx_err);
+        return r == 0 || r == NGHTTP3_ERR_STREAM_NOT_FOUND ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
-    static int reset_stream(ngtcp2_conn*, std::int64_t stream_id, std::uint64_t, std::uint64_t error, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        if (stream_id == client.stream_id_ && !client.response_.reset_error_) {
-            client.response_.reset_error_ = static_cast<http3_error_code>(error);
-        }
-        return client.http3_ == nullptr || nghttp3_conn_shutdown_stream_read(client.http3_.get(), stream_id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-
-    static int extend_stream_data(ngtcp2_conn*, std::int64_t stream_id, std::uint64_t, void* user_data, void*) noexcept {
-        auto& client = self(user_data);
-        return client.http3_ == nullptr || nghttp3_conn_unblock_stream(client.http3_.get(), stream_id) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
-    }
-
-    template <typename predicate_type>
-    [[nodiscard]] bool wait_until(predicate_type&& done) {
-        auto predicate = std::forward<predicate_type>(done);
-        return wait_until_fn(predicate);
-    }
-
-    [[nodiscard]] bool wait_until_fn(function_ref<bool()> done) {
+    template <typename fn_type>
+    [[nodiscard]] bool wait_until(fn_type&& done) {
         const auto deadline = std::chrono::steady_clock::now() + timeout_;
         for (;;) {
             if (done()) {
@@ -1285,130 +1070,83 @@ struct http3_raw_request_client::impl final {
             if (failed_ || std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }
-            pump(deadline);
+            flush();
+            wait_udp_readable(io_, clamp_wake(deadline, ngtcp2_conn_get_expiry(connection_.get())), socket_);
+            receive_udp_all(socket_, input_, [this](std::span<const std::byte> packet) {
+                if (failed_) {
+                    return;
+                }
+                const auto p = path();
+                const ngtcp2_pkt_info info{};
+                failed_ = ngtcp2_conn_read_pkt(connection_.get(), &p, &info, reinterpret_cast<const std::uint8_t*>(packet.data()), packet.size(), quic_now()) != 0;
+                if (callback_failure_) {
+                    std::rethrow_exception(callback_failure_);
+                }
+            });
+            if (!failed_ && quic_now() >= ngtcp2_conn_get_expiry(connection_.get())) {
+                failed_ = ngtcp2_conn_handle_expiry(connection_.get(), quic_now()) != 0;
+            }
+            flush();
         }
     }
 
-    template <typename predicate_type>
-    void wait_or_throw(predicate_type&& done, const char* what) {
-        if (!wait_until(std::forward<predicate_type>(done))) {
-            throw std::runtime_error(what);
-        }
-    }
-
-    void pump(std::chrono::steady_clock::time_point deadline) {
-        flush();
-        auto wake = deadline;
-        const auto expiry = ngtcp2_conn_get_expiry(connection_.get());
-        if (expiry < static_cast<ngtcp2_tstamp>((std::numeric_limits<std::int64_t>::max)())) {
-            wake = (std::min)(wake, std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(expiry)))));
-        }
-        if (wake > std::chrono::steady_clock::now()) {
-            socket_.async_wait(asio::socket_base::wait_read, [](const std::error_code&) {});
-            io_.restart();
-            io_.run_one_until(wake);
-            socket_.cancel();
-            io_.restart();
-            io_.run();
-        }
-        receive_available();
-        if (!failed_ && timestamp() >= ngtcp2_conn_get_expiry(connection_.get())) {
-            failed_ = ngtcp2_conn_handle_expiry(connection_.get(), timestamp()) != 0;
-        }
-        flush();
-    }
-
-    void receive_available() {
-        for (;;) {
-            std::error_code error;
-            const auto size = socket_.receive(asio::buffer(input_), 0, error);
-            if (error == asio::error::would_block || error == asio::error::try_again) {
-                return;
-            }
-            if (error) {
-                throw std::system_error(error, "HTTP/3 raw client UDP receive failed");
-            }
-            if (failed_) {
-                continue;
-            }
-            const auto received_path = path();
-            const ngtcp2_pkt_info info{};
-            failed_ = ngtcp2_conn_read_pkt(connection_.get(), &received_path, &info, reinterpret_cast<const std::uint8_t*>(input_.data()), size, timestamp()) != 0;
-            if (callback_failure_) {
-                std::rethrow_exception(callback_failure_);
-            }
-        }
+    template <typename fn_type>
+    void wait_or_throw(fn_type&& done, const char* what) {
+        require(wait_until(std::forward<fn_type>(done)), what);
     }
 
     void flush() {
-        if (failed_) {
-            return;
-        }
-        for (;;) {
-            std::array<nghttp3_vec, 16> vectors{};
-            std::int64_t stream_id = -1;
+        while (!failed_) {
+            std::array<nghttp3_vec, 16> vecs{};
+            std::int64_t id = -1;
             int fin = 0;
-            nghttp3_ssize count = 0;
-            if (http3_ != nullptr) {
-                count = nghttp3_conn_writev_stream(http3_.get(), &stream_id, &fin, vectors.data(), vectors.size());
-                if (count < 0) {
-                    failed_ = true;
-                    return;
-                }
+            const nghttp3_ssize count = http3_ != nullptr ? nghttp3_conn_writev_stream(http3_.get(), &id, &fin, vecs.data(), vecs.size()) : 0;
+            if (count < 0) {
+                failed_ = true;
+                return;
             }
-            std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
-            if (fin != 0) {
-                flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
-            }
+            const std::uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | (fin != 0 ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0U);
             ngtcp2_path_storage storage;
             ngtcp2_path_storage_zero(&storage);
             ngtcp2_pkt_info info{};
             ngtcp2_ssize written = -1;
-            std::array<ngtcp2_vec, 16> transport_vectors;
-            const auto vector_count = static_cast<std::size_t>(count);
-            for (std::size_t i = 0; i < vector_count; ++i) {
-                transport_vectors[i] = {.base = vectors[i].base, .len = vectors[i].len};
+            std::array<ngtcp2_vec, 16> tvecs;
+            const auto vc = static_cast<std::size_t>(count);
+            for (std::size_t i = 0; i < vc; ++i) {
+                tvecs[i] = {vecs[i].base, vecs[i].len};
             }
-            const auto size = ngtcp2_conn_writev_stream(connection_.get(), &storage.path, &info, reinterpret_cast<std::uint8_t*>(output_.data()), output_.size(), &written, flags, stream_id, transport_vectors.data(), vector_count, timestamp());
+            const auto size = ngtcp2_conn_writev_stream(connection_.get(), &storage.path, &info, reinterpret_cast<std::uint8_t*>(output_.data()), output_.size(), &written, flags, id, tvecs.data(), vc, quic_now());
             if (size < 0) {
                 if (size == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-                    nghttp3_conn_block_stream(http3_.get(), stream_id);
+                    nghttp3_conn_block_stream(http3_.get(), id);
                     continue;
                 }
                 if (size == NGTCP2_ERR_STREAM_SHUT_WR) {
-                    nghttp3_conn_shutdown_stream_write(http3_.get(), stream_id);
+                    nghttp3_conn_shutdown_stream_write(http3_.get(), id);
                     continue;
                 }
-                if (size == NGTCP2_ERR_WRITE_MORE) {
-                    if (nghttp3_conn_add_write_offset(http3_.get(), stream_id, static_cast<std::size_t>(written)) != 0) {
-                        failed_ = true;
-                        return;
-                    }
+                if (size == NGTCP2_ERR_WRITE_MORE && nghttp3_conn_add_write_offset(http3_.get(), id, static_cast<std::size_t>(written)) == 0) {
                     continue;
                 }
                 failed_ = true;
                 return;
             }
-            if (written >= 0 && nghttp3_conn_add_write_offset(http3_.get(), stream_id, static_cast<std::size_t>(written)) != 0) {
+            if (written >= 0 && nghttp3_conn_add_write_offset(http3_.get(), id, static_cast<std::size_t>(written)) != 0) {
                 failed_ = true;
                 return;
             }
             if (size == 0) {
                 return;
             }
-            std::error_code error;
-            socket_.send(asio::buffer(output_.data(), static_cast<std::size_t>(size)), 0, error);
-            if (error && error != asio::error::would_block && error != asio::error::try_again) {
-                throw std::system_error(error, "HTTP/3 raw client UDP send failed");
-            }
+            send_udp(socket_, output_.data(), static_cast<std::size_t>(size), false);
         }
     }
 
     std::chrono::milliseconds timeout_;
     asio::ip::udp::endpoint server_;
-    asio::ip::udp::endpoint local_;
     asio::io_context io_;
     asio::ip::udp::socket socket_;
+    asio::ip::udp::endpoint local_;
     http3_test_client_tls tls_;
     std::exception_ptr callback_failure_;
     std::array<std::byte, max_udp_payload_bytes> output_{};
@@ -1453,25 +1191,20 @@ http3_test_response http3_raw_request_client::finish_response() {
 }
 
 bool http3_raw_request_client::wait_until_fn(function_ref<bool()> done) {
-    return impl_->wait_until_fn(done);
+    return impl_->wait_until(done);
 }
-
 std::size_t http3_raw_request_client::acknowledged_bytes() const noexcept {
     return impl_->acknowledged_bytes_;
 }
-
 bool http3_raw_request_client::response_head_received() const noexcept {
     return impl_->response_.status_ != 0;
 }
-
 const std::optional<http3_error_code>& http3_raw_request_client::reset_error() const noexcept {
     return impl_->response_.reset_error_;
 }
-
 bool http3_raw_request_client::closed() const noexcept {
     return impl_->failed_;
 }
-
 const ngtcp2_conn* http3_raw_request_client::native() const noexcept {
     return impl_->connection_.get();
 }

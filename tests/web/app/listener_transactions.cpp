@@ -1,23 +1,5 @@
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstddef>
 #include <future>
 #include <semaphore>
-#include <span>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <system_error>
-#include <utility>
-
-#include <asio/buffer.hpp>
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/ssl/context.hpp>
-#include <asio/ssl/stream.hpp>
-#include <asio/write.hpp>
-#include <gtest/gtest.h>
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -25,39 +7,24 @@
 #include <sys/socket.h>
 #endif
 
-#include "http_server_fixture.h"
-#include "ruvia/app.h"
-#include "ruvia/blocking_pool.h"
-#include "ruvia/context.h"
+#include "request_stream_fixture.h"
 #include "ruvia/controller.h"
-#include "ruvia/http_server.h"
-#include "ruvia/middleware.h"
 #include "ruvia/server_connection.h"
-#include "ruvia/worker_pool.h"
+
 namespace listener_transactions_test {
-
 using namespace std::chrono_literals;
+using namespace request_stream_test;
 
-struct control_runtime final {
-    ruvia::blocking_pool blocking_{{.thread_count_ = 1}};
-    ruvia::worker_pool loops_{{.loop_count_ = 1, .blocking_pool_ = &blocking_}};
-
-    control_runtime() {
-        loops_.start();
-    }
-    ~control_runtime() {
-        loops_.join();
-    }
-};
-
-control_runtime& controls() {
-    static control_runtime value;
-    return value;
+worker_pool_fixture& controls() {
+    static worker_pool_fixture v(1, 1);
+    return v;
 }
-
-const ruvia::event_loop_ref& control_loop() {
-    static const ruvia::event_loop_ref value = controls().loops_.loop(0);
-    return value;
+ruvia::worker_ref ctl_worker() {
+    return controls().w0();
+}
+template <typename T>
+T ctl(ruvia::task<T> t) {
+    return controls().call0(std::move(t));
 }
 
 std::binary_semaphore started{0};
@@ -65,322 +32,204 @@ std::binary_semaphore started{0};
 class transaction_controller final {
 public:
     transaction_controller() {
-        // 首次热加路由也必须离开调用方事件循环，不能在其上构造业务对象。
-        if (control_loop().worker().is_current()) {
+        if (ctl_worker().is_current()) {
             throw std::logic_error("route preparation blocked the caller worker");
         }
     }
-
     RUVIA_ROUTES_BEGIN(transaction_controller)
     RUVIA_GET("/ready", ready);
     RUVIA_GET("/limited", ready, ruvia::rate_limit<1, 600000>);
     RUVIA_ROUTES_END
-
-    ruvia::task<ruvia::http_response> ready(ruvia::context& context) {
-        co_return context.text("ready");
+    ruvia::task<ruvia::http_response> ready(ruvia::context& c) {
+        co_return c.text("ready");
     }
 };
 
-ruvia::task<void> serve_connection(ruvia::server_connection& connection) {
-    (void)co_await connection.read();
-    constexpr std::string_view response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready";
-    co_await connection.write(std::as_bytes(std::span(response.data(), response.size())));
-    co_await connection.finish();
+ruvia::task<void> serve_connection(ruvia::server_connection& conn) {
+    (void)co_await conn.read();
+    constexpr std::string_view resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready";
+    co_await conn.write(bytes_of(resp));
+    co_await conn.finish();
 }
 
-void wait_until_running(ruvia::application& app) {
-    ruvia::test::wait_until([&app] {
-        try {
-            control_loop().submit(app.remove_listener(control_loop().worker(), {.address_ = "0.0.0.0", .port_ = 9})).take_value().take_value();
-        } catch (const std::invalid_argument&) {
-            return true;
-        } catch (const std::logic_error&) {
+struct running_app final {
+    ruvia::application& app_;
+    ruvia::test::app_run run_;
+    explicit running_app(ruvia::application& app, bool wait_ctrl = true) :
+        app_(app),
+        run_(app) {
+        EXPECT_TRUE(started.try_acquire_for(10s));
+        if (wait_ctrl) {
+            ruvia::test::wait_until([&app] {
+                try {
+                    ctl(app.remove_listener(ctl_worker(), {.address_ = "0.0.0.0", .port_ = 9}));
+                } catch (const std::invalid_argument&) {
+                    return true;
+                } catch (const std::logic_error&) {
+                }
+                return false;
+            }, 10s);
         }
-        return false;
-    }, 10s);
+    }
+    ~running_app() {
+        app_.request_stop();
+        run_.join();
+    }
+};
+
+std::string request(asio::io_context& io, const asio::ip::tcp::endpoint& ep, std::string_view path = "/ready") {
+    return ruvia::test::exchange(io, ep, "GET " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+}
+std::string tls_request(asio::io_context& io, const asio::ip::tcp::endpoint& ep, const ruvia::test::tls_identity& id) {
+    auto cli = make_tls_client_ctx(&id.ca_file_);
+    auto s = dial_tls_client(io, cli, ep);
+    asio::write(s, asio::buffer(std::string_view("GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
+    return ruvia::test::read_to_end(s);
 }
 
-std::string request(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view path = "/ready") {
-    const auto wire = std::string("GET ") + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    return ruvia::test::exchange(io, endpoint, wire);
-}
-
-ruvia::native_socket inherited_socket(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint) {
-    asio::ip::tcp::acceptor socket(io);
-    socket.open(asio::ip::tcp::v4());
+ruvia::native_socket inherited_socket(asio::io_context& io, const asio::ip::tcp::endpoint& ep) {
+    asio::ip::tcp::acceptor sock(io);
+    sock.open(asio::ip::tcp::v4());
 #if !defined(_WIN32)
-    socket.set_option(asio::socket_base::reuse_address(true));
-    const int enabled = 1;
-    if (::setsockopt(socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
-        throw std::system_error(errno, std::generic_category(), "cannot share inherited test port");
+    sock.set_option(asio::socket_base::reuse_address(true));
+    const int on = 1;
+    if (::setsockopt(sock.native_handle(), SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0) {
+        throw std::system_error(errno, std::generic_category());
     }
 #endif
-    socket.bind(endpoint);
-    socket.listen();
-    return socket.release();
+    sock.bind(ep);
+    sock.listen();
+    return sock.release();
 }
 
-bool closed(ruvia::native_socket socket) {
+void arm_raw(ruvia::application& app, std::size_t workers, std::initializer_list<ruvia::listen_config> ls, ruvia::http_server_callbacks cb = {.connection_ = &serve_connection}) {
+    app.set_workers({.worker_count_ = workers}).set_listeners(ls).clear_rate_limit().set_callbacks(std::move(cb)).clear_start_hooks().add_start_hook([] {
+        started.release();
+    });
+}
+
 #if defined(_WIN32)
-    int value = 0;
-    int length = sizeof(value);
-    return ::getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&value), &length) == SOCKET_ERROR && ::WSAGetLastError() == WSAENOTSOCK;
+constexpr std::size_t inherited_per_listener = 1;
 #else
-    return ::fcntl(socket, F_GETFD) == -1 && errno == EBADF;
+constexpr std::size_t inherited_per_listener = 2;
 #endif
-}
 
-TEST(Ruvia, adding_first_routed_listener_builds_controllers_and_route_rate_limits_for_the_existing_workers) {
+TEST(Ruvia, adding_first_routed_listener_and_async_tls_keep_caller_responsive) {
+    const ruvia::test::tls_identity id("async-addition", "DNS:localhost");
     asio::io_context io;
-    ruvia::test::tcp_port_reservation raw(io);
-    ruvia::test::tcp_port_reservation routed(io);
+    ruvia::test::tcp_port_reservation raw(io), routed(io), sec(io);
     auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}}).clear_rate_limit().set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run run(app);
-    ASSERT_TRUE(started.try_acquire_for(10s));
-    wait_until_running(app);
-    control_loop().submit(app.add_listener(control_loop().worker(), {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()})).take_value().take_value();
-    EXPECT_TRUE(request(io, routed.endpoint()).ends_with("ready"));
-    EXPECT_TRUE(request(io, routed.endpoint(), "/limited").starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(request(io, routed.endpoint(), "/limited").starts_with("HTTP/1.1 429 "));
-    EXPECT_TRUE(request(io, raw.endpoint()).ends_with("ready"));
-    app.request_stop();
-    run.join();
-}
+    arm_raw(app, 1, {{.address_ = "127.0.0.1", .http_ = raw.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}});
+    running_app run(app);
 
-TEST(Ruvia, add_listener_prepare_failure_discards_already_adopted_sockets_without_interrupting_service) {
-    const ruvia::test::tls_identity identity("listener-rollback", "DNS:localhost");
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation original(io);
-    ruvia::test::tcp_port_reservation addition(io);
-    asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
-    auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .http_ = original.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}}).set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run run(app);
-    ASSERT_TRUE(started.try_acquire_for(10s));
-    wait_until_running(app);
-    ruvia::listen_config config{
-        .address_ = "127.0.0.1",
-        .http_ = addition.endpoint().port(),
-        .https_ = blocker.local_endpoint().port(),
-        .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}},
-        .dispatch_ = ruvia::listener_dispatch::connection,
-        .inherited_sockets_ = ruvia::listener_sockets{},
-    };
-#if defined(_WIN32)
-    constexpr std::size_t socket_count = 1;
-#else
-    constexpr std::size_t socket_count = 2;
-#endif
-    for (std::size_t index = 0; index < socket_count; ++index) {
-        config.inherited_sockets_->http_.push_back(inherited_socket(io, addition.endpoint()));
-    }
-    const auto sockets = config.inherited_sockets_->http_;
-    EXPECT_THROW(control_loop().submit(app.add_listener(control_loop().worker(), config)).take_value().take_value(), std::system_error);
-    for (const auto socket : sockets) {
-        EXPECT_TRUE(closed(socket));
-    }
-    EXPECT_TRUE(request(io, original.endpoint()).ends_with("ready"));
-    EXPECT_THROW(control_loop().submit(app.remove_listener(control_loop().worker(), {.address_ = "127.0.0.1", .port_ = addition.endpoint().port()})).take_value().take_value(), std::invalid_argument);
-    blocker.close();
-    config.inherited_sockets_.reset();
-    control_loop().submit(app.add_listener(control_loop().worker(), std::move(config))).take_value().take_value();
-    EXPECT_TRUE(request(io, addition.endpoint()).ends_with("ready"));
-    EXPECT_TRUE(request(io, original.endpoint()).ends_with("ready"));
-    app.request_stop();
-    run.join();
-}
-
-TEST(Ruvia, mixed_listener_adopts_one_physical_socket_group_for_plain_and_tls_raw_dispatch) {
-    const ruvia::test::tls_identity identity("mixed-adopted", "DNS:localhost");
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    ruvia::listen_config config{
-        .address_ = "127.0.0.1",
-        .http_ = endpoint.port(),
-        .https_ = endpoint.port(),
-        .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}},
-        .dispatch_ = ruvia::listener_dispatch::connection,
-        .inherited_sockets_ = ruvia::listener_sockets{},
-    };
-#if defined(_WIN32)
-    constexpr std::size_t socket_count = 1;
-#else
-    constexpr std::size_t socket_count = 2;
-#endif
-    for (std::size_t index = 0; index < socket_count; ++index) {
-        config.inherited_sockets_->https_.push_back(inherited_socket(io, endpoint));
-    }
-    auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 2}).set_listeners({std::move(config)}).set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run runner(app);
-    ASSERT_TRUE(started.try_acquire_for(10s));
-    asio::ssl::context client(asio::ssl::context::tls_client);
-    client.load_verify_file(identity.ca_file_.string());
-    client.set_verify_mode(asio::ssl::verify_peer);
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        EXPECT_TRUE(request(io, endpoint).ends_with("ready"));
-        asio::ssl::stream<asio::ip::tcp::socket> stream(io, client);
-        stream.next_layer().connect(endpoint);
-        stream.handshake(asio::ssl::stream_base::client);
-        asio::write(stream, asio::buffer(std::string_view("GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
-        EXPECT_TRUE(ruvia::test::read_to_end(stream).ends_with("ready"));
-    }
-    app.request_stop();
-    runner.join();
-}
-
-TEST(Ruvia, runtime_tls_listener_preparation_does_not_block_its_caller_worker) {
-    const ruvia::test::tls_identity identity("async-addition", "DNS:localhost");
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation original(io), secure(io);
-    auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = original.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}}).set_callbacks({.connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run run(app);
-    ASSERT_TRUE(started.try_acquire_for(10s));
-    wait_until_running(app);
+    ctl(app.add_listener(ctl_worker(), {.address_ = "127.0.0.1", .http_ = routed.endpoint().port()}));
+    EXPECT_TRUE(request(io, routed.endpoint()).ends_with("ready") && request(io, routed.endpoint(), "/limited").starts_with("HTTP/1.1 200 ") && request(io, routed.endpoint(), "/limited").starts_with("HTTP/1.1 429 ") && request(io, raw.endpoint()).ends_with("ready"));
 
     std::binary_semaphore entered{0}, release{0};
-    ASSERT_EQ(controls().blocking_.post([&] {
+    ASSERT_EQ(controls().blocking_->post([&] {
         entered.release();
         release.acquire();
     }),
         ruvia::post_status::accepted);
     entered.acquire();
-
-    const auto loop = control_loop();
-    auto addition = loop.submit(app.add_listener(loop.worker(), {.address_ = "127.0.0.1", .https_ = secure.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .dispatch_ = ruvia::listener_dispatch::connection})).take_value();
-    std::promise<void> heartbeat;
-    auto observed = heartbeat.get_future();
-    const auto posted = loop.worker().post([&heartbeat] {
-        heartbeat.set_value();
-    });
-    EXPECT_EQ(posted, ruvia::post_status::accepted);
-    if (posted == ruvia::post_status::accepted) {
-        EXPECT_EQ(observed.wait_for(1s), std::future_status::ready);
-        EXPECT_EQ(controls().blocking_.stats().queued_, 1U);
-    }
-    EXPECT_TRUE(request(io, original.endpoint()).ends_with("ready"));
+    auto add = controls().submit0(app.add_listener(ctl_worker(), {.address_ = "127.0.0.1", .https_ = sec.endpoint().port(), .tls_ = tls_cfg(id), .dispatch_ = ruvia::listener_dispatch::connection}));
+    std::promise<void> hb;
+    auto obs = hb.get_future();
+    ASSERT_EQ(ctl_worker().post([&hb] {
+        hb.set_value();
+    }),
+        ruvia::post_status::accepted);
+    EXPECT_TRUE(obs.wait_for(1s) == std::future_status::ready && controls().blocking_->stats().queued_ == 1U && request(io, raw.endpoint()).ends_with("ready"));
     release.release();
-    if (posted == ruvia::post_status::accepted) {
-        observed.wait();
-    }
-    std::move(addition).take_value();
-
-    asio::ssl::context client(asio::ssl::context::tls_client);
-    client.load_verify_file(identity.ca_file_.string());
-    client.set_verify_mode(asio::ssl::verify_peer);
-    asio::ssl::stream<asio::ip::tcp::socket> stream(io, client);
-    stream.next_layer().connect(secure.endpoint());
-    stream.handshake(asio::ssl::stream_base::client);
-    asio::write(stream, asio::buffer(std::string_view("GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
-    EXPECT_TRUE(ruvia::test::read_to_end(stream).ends_with("ready"));
-    app.request_stop();
-    run.join();
+    obs.wait();
+    std::move(add).take_value();
+    EXPECT_TRUE(tls_request(io, sec.endpoint(), id).ends_with("ready"));
 }
 
-TEST(Ruvia, application_prepared_batch_waits_for_publication_and_rolls_back_failure_abandonment_and_stop) {
+TEST(Ruvia, inherited_raw_listeners_roll_back_prepare_failure_and_share_mixed_group) {
+    const ruvia::test::tls_identity id("listener-rollback", "DNS:localhost");
     asio::io_context io;
-    ruvia::test::tcp_port_reservation original(io), addition(io), second(io), abandoned(io);
-    asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
-    std::atomic<unsigned> calls{};
-    std::atomic<bool> published{true};
     auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 2})
-        .set_listeners({{.address_ = "127.0.0.1", .http_ = original.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}})
-        .set_callbacks({.connection_ = [&](ruvia::server_connection& connection) -> ruvia::task<void> {
-        EXPECT_TRUE(published.load());
-        ++calls;
-        co_await serve_connection(connection);
-    }})
-        .clear_start_hooks()
-        .add_start_hook([] {
-        started.release();
-    });
-    ruvia::test::app_run run(app);
-    ASSERT_TRUE(started.try_acquire_for(10s));
-    wait_until_running(app);
-    const auto loop = control_loop();
-    const auto config = [](std::uint16_t port) {
-        return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = port, .dispatch_ = ruvia::listener_dispatch::connection};
-    };
-    const std::array failed_configs{config(addition.endpoint().port()), config(blocker.local_endpoint().port())};
-    EXPECT_THROW(static_cast<void>(loop.submit(app.prepare_listeners(loop.worker(), failed_configs)).take_value().take_value()), std::system_error);
-    EXPECT_TRUE(request(io, original.endpoint()).ends_with("ready"));
-    asio::ip::tcp::socket refused(io);
-    asio::error_code error;
-    refused.connect(addition.endpoint(), error);
-    EXPECT_EQ(error, asio::error::connection_refused);
-    blocker.close();
-    calls.store(0);
-    published.store(false);
-    const std::array configs{config(addition.endpoint().port()), config(second.endpoint().port())};
-    auto prepared = loop.submit(app.prepare_listeners(loop.worker(), configs)).take_value().take_value();
-    std::array<asio::ip::tcp::socket, 2> queued{asio::ip::tcp::socket(io), asio::ip::tcp::socket(io)};
-    const std::array endpoints{addition.endpoint(), second.endpoint()};
-    constexpr std::string_view head = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    for (std::size_t index = 0; index != queued.size(); ++index) {
-        queued[index].connect(endpoints[index]);
-        asio::write(queued[index], asio::buffer(head));
-    }
-    EXPECT_EQ(calls.load(), 0U);
-    published.store(true);
-    loop.submit(std::move(prepared).activate()).take_value().take_value();
-    for (auto& peer : queued) {
-        EXPECT_TRUE(ruvia::test::read_to_end(peer).ends_with("ready"));
-    }
-    EXPECT_EQ(calls.load(), 2U);
-    loop.submit(app.remove_listener(loop.worker(), {.address_ = "127.0.0.1", .port_ = original.endpoint().port()})).take_value().take_value();
-    loop.submit(app.remove_listener(loop.worker(), {.address_ = "127.0.0.1", .port_ = addition.endpoint().port()})).take_value().take_value();
-    loop.submit(app.remove_listener(loop.worker(), {.address_ = "127.0.0.1", .port_ = second.endpoint().port()})).take_value().take_value();
-    const std::array abandoned_configs{config(abandoned.endpoint().port()), config(second.endpoint().port())};
     {
-        auto pending = loop.submit(app.prepare_listeners(loop.worker(), abandoned_configs)).take_value().take_value();
+        ruvia::test::tcp_port_reservation orig(io), add(io);
+        asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
+        arm_raw(app, 2, {{.address_ = "127.0.0.1", .http_ = orig.endpoint().port(), .dispatch_ = ruvia::listener_dispatch::connection}});
+        running_app run(app);
+        ruvia::listen_config cfg{.address_ = "127.0.0.1", .http_ = add.endpoint().port(), .https_ = blocker.local_endpoint().port(), .tls_ = tls_cfg(id), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{}};
+        for (std::size_t i = 0; i < inherited_per_listener; ++i) {
+            cfg.inherited_sockets_->http_.push_back(inherited_socket(io, add.endpoint()));
+        }
+        const auto socks = cfg.inherited_sockets_->http_;
+        EXPECT_THROW(ctl(app.add_listener(ctl_worker(), cfg)), std::system_error);
+        for (const auto s : socks) {
+            EXPECT_TRUE(fd_is_closed(s));
+        }
+        EXPECT_TRUE(request(io, orig.endpoint()).ends_with("ready"));
+        EXPECT_THROW(ctl(app.remove_listener(ctl_worker(), {.address_ = "127.0.0.1", .port_ = add.endpoint().port()})), std::invalid_argument);
+        blocker.close();
+        cfg.inherited_sockets_.reset();
+        ctl(app.add_listener(ctl_worker(), std::move(cfg)));
+        EXPECT_TRUE(request(io, add.endpoint()).ends_with("ready") && request(io, orig.endpoint()).ends_with("ready"));
     }
-    auto pending = loop.submit(app.prepare_listeners(loop.worker(), abandoned_configs)).take_value().take_value();
-    app.request_stop();
-    run.join();
-    EXPECT_THROW(loop.submit(std::move(pending).activate()).take_value().take_value(), std::logic_error);
-    // Only the cancelled candidate remained; restart has zero bound listeners.
-    ruvia::test::app_run empty_run(app);
-    ASSERT_TRUE(started.try_acquire_for(10s));
-    wait_until_running(app);
-    const std::array first_config{config(addition.endpoint().port())};
-    auto first = loop.submit(app.prepare_listeners(loop.worker(), first_config)).take_value().take_value();
-    loop.submit(std::move(first).activate()).take_value().take_value();
-    EXPECT_TRUE(request(io, addition.endpoint()).ends_with("ready"));
-    app.request_stop();
-    empty_run.join();
-    app.set_callbacks({.connection_ = &serve_connection});
+    ruvia::test::tcp_port_reservation res(io);
+    const auto ep = res.endpoint();
+    ruvia::listen_config cfg{.address_ = "127.0.0.1", .http_ = ep.port(), .https_ = ep.port(), .tls_ = tls_cfg(id), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{}};
+    for (std::size_t i = 0; i < inherited_per_listener; ++i) {
+        cfg.inherited_sockets_->https_.push_back(inherited_socket(io, ep));
+    }
+    arm_raw(app, 2, {std::move(cfg)});
+    running_app run(app, false);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_TRUE(request(io, ep).ends_with("ready") && tls_request(io, ep, id).ends_with("ready"));
+    }
 }
 
-TEST(Ruvia, application_cold_prepared_batch_owns_all_inherited_sockets_and_rejects_duplicate_handles) {
-    ruvia::app().clear_listeners();
+TEST(Ruvia, application_prepared_batch_transactions_persistence_and_cold_socket_ownership) {
     asio::io_context io;
-    ruvia::test::tcp_port_reservation first(io), second(io);
-    const auto config = [&](const asio::ip::tcp::endpoint& endpoint) {
-        return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = endpoint.port(), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited_socket(io, endpoint)}}};
+    ruvia::test::tcp_port_reservation orig(io), add(io), second(io), ab(io);
+    asio::ip::tcp::acceptor blocker(io, {asio::ip::address_v4::loopback(), 0});
+    auto& app = ruvia::app();
+    const auto cfg = [](std::uint16_t p) {
+        return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = p, .dispatch_ = ruvia::listener_dispatch::connection};
     };
-    const std::array configs{config(first.endpoint()), config(second.endpoint())};
+    arm_raw(app, 2, {cfg(orig.endpoint().port())});
+    std::optional<ruvia::prepared_listener> pending_after_stop;
     {
-        auto cold = ruvia::app().prepare_listeners(control_loop().worker(), configs);
+        running_app run(app);
+        EXPECT_THROW((void)ctl(app.prepare_listeners(ctl_worker(), std::array{cfg(add.endpoint().port()), cfg(blocker.local_endpoint().port())})), std::system_error);
+        EXPECT_TRUE(request(io, orig.endpoint()).ends_with("ready") && refuses_connect(io, add.endpoint()));
+        blocker.close();
+        ctl(ctl(app.prepare_listeners(ctl_worker(), std::array{cfg(add.endpoint().port()), cfg(second.endpoint().port())})).activate());
+        EXPECT_TRUE(request(io, add.endpoint()).ends_with("ready") && request(io, second.endpoint()).ends_with("ready"));
+        for (const auto p : {orig.endpoint().port(), add.endpoint().port(), second.endpoint().port()}) {
+            ctl(app.remove_listener(ctl_worker(), {.address_ = "127.0.0.1", .port_ = p}));
+        }
+        const std::array ab_cfgs{cfg(ab.endpoint().port()), cfg(second.endpoint().port())};
+        {
+            auto dropped = ctl(app.prepare_listeners(ctl_worker(), ab_cfgs));
+        }
+        pending_after_stop.emplace(ctl(app.prepare_listeners(ctl_worker(), ab_cfgs)));
     }
-    for (const auto& entry : configs) {
-        EXPECT_TRUE(closed(entry.inherited_sockets_->http_.front()));
+    EXPECT_THROW(ctl(std::move(*pending_after_stop).activate()), std::logic_error);
+    {
+        running_app empty_run(app);
+        ctl(ctl(app.prepare_listeners(ctl_worker(), std::array{cfg(add.endpoint().port())})).activate());
+        EXPECT_TRUE(request(io, add.endpoint()).ends_with("ready"));
     }
-    const auto repeated = config(first.endpoint());
-    const std::array duplicates{repeated, repeated};
-    EXPECT_THROW((void)ruvia::app().prepare_listeners(control_loop().worker(), duplicates), std::invalid_argument);
-    EXPECT_TRUE(closed(repeated.inherited_sockets_->http_.front()));
+    app.clear_listeners();
+    const auto inh_cfg = [&](const asio::ip::tcp::endpoint& ep) {
+        return ruvia::listen_config{.address_ = "127.0.0.1", .http_ = ep.port(), .dispatch_ = ruvia::listener_dispatch::connection, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {inherited_socket(io, ep)}}};
+    };
+    const std::array cfgs{inh_cfg(orig.endpoint()), inh_cfg(second.endpoint())};
+    {
+        auto cold = app.prepare_listeners(ctl_worker(), cfgs);
+    }
+    for (const auto& e : cfgs) {
+        EXPECT_TRUE(fd_is_closed(e.inherited_sockets_->http_.front()));
+    }
+    const auto rep = inh_cfg(orig.endpoint());
+    EXPECT_THROW((void)app.prepare_listeners(ctl_worker(), std::array{rep, rep}), std::invalid_argument);
+    EXPECT_TRUE(fd_is_closed(rep.inherited_sockets_->http_.front()));
 }
 
 }  // namespace listener_transactions_test

@@ -8,7 +8,6 @@
 #include <exception>
 #include <future>
 #include <initializer_list>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,8 +44,8 @@ public:
         responses_before_close_(responses_before_close) {
         responses_.reserve(bodies.size());
         for (const auto& body : bodies) {
-            responses_.emplace_back("HTTP/1.1 200 OK\r\nContent-Length: ");
-            responses_.back().append(std::to_string(body.size())).append("\r\nX-Peer: retained\r\nConnection: close\r\n\r\n").append(body);
+            responses_.emplace_back("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\nX-Peer: retained\r\nConnection: close\r\n\r\n");
+            responses_.back().append(body);
         }
     }
 
@@ -55,84 +54,53 @@ public:
     }
 
     void start() {
-        accept_next();
+        asio::co_spawn(io_context_, serve(), [this](std::exception_ptr failure) {
+            failure_ = std::move(failure);
+            complete_ = true;
+            done_.notify();
+        });
     }
 
-    // Runs once on the worker when the next request head has arrived, while its
-    // (possibly delayed) response is still pending: an in-flight exchange.
     void on_request(ruvia::move_only_function<void()> callback) {
         on_request_ = std::move(callback);
     }
 
-    // A client that ended before its connection reached this server would
-    // otherwise leave the pending accept, and wait(), unfinished forever.
     void stop_accepting() {
         std::error_code ignored;
         acceptor_.close(ignored);
     }
 
     [[nodiscard]] ruvia::task<void> wait() {
-        co_await done_.wait();
+        while (!complete_) {
+            co_await done_.wait();
+        }
         if (failure_ != nullptr) {
             std::rethrow_exception(failure_);
         }
     }
 
 private:
-    void accept_next() {
-        auto socket = std::make_shared<asio::ip::tcp::socket>(io_context_);
-        acceptor_.async_accept(*socket, [this, socket](const std::error_code& error) {
-            if (error) {
-                fail(error);
-                return;
+    asio::awaitable<void> serve() {
+        for (std::size_t index = 0;; ++index) {
+            auto socket = co_await acceptor_.async_accept(asio::use_awaitable);
+            asio::streambuf request;
+            co_await asio::async_read_until(socket, request, "\r\n\r\n", asio::use_awaitable);
+            if (auto callback = std::exchange(on_request_, {})) {
+                callback();
             }
-            auto request = std::make_shared<asio::streambuf>();
-            asio::async_read_until(*socket, *request, "\r\n\r\n", [this, socket, request](const std::error_code& read_error, std::size_t) {
-                if (read_error) {
-                    fail(read_error);
-                    return;
-                }
-                if (auto callback = std::exchange(on_request_, {})) {
-                    callback();
-                }
-                if (close_without_response_ && next_response_ >= responses_before_close_) {
-                    std::error_code ignored;
-                    socket->close(ignored);
-                    done_.notify();
-                    return;
-                }
-                const auto response_index = next_response_++;
-                auto write_response = [this, socket, response_index] {
-                    asio::async_write(*socket, asio::buffer(responses_[response_index]), [this, socket](const std::error_code& write_error, std::size_t) {
-                        if (write_error) {
-                            fail(write_error);
-                            return;
-                        }
-                        if (next_response_ == responses_.size()) {
-                            done_.notify();
-                        } else {
-                            accept_next();
-                        }
-                    });
-                };
-                if (response_delay_ == std::chrono::milliseconds::zero()) {
-                    write_response();
-                } else {
-                    auto timer = std::make_shared<asio::steady_timer>(io_context_, response_delay_);
-                    timer->async_wait([timer, write_response = std::move(write_response)](const std::error_code& timer_error) mutable {
-                        if (!timer_error) {
-                            write_response();
-                        }
-                    });
-                }
-            });
-        });
-    }
-
-    void fail(const std::error_code& error) {
-        if (failure_ == nullptr) {
-            failure_ = std::make_exception_ptr(std::system_error(error));
-            done_.notify();
+            if (close_without_response_ && index >= responses_before_close_) {
+                std::error_code ignored;
+                socket.close(ignored);
+                co_return;
+            }
+            if (response_delay_ != std::chrono::milliseconds::zero()) {
+                asio::steady_timer timer(io_context_, response_delay_);
+                co_await timer.async_wait(asio::use_awaitable);
+            }
+            co_await asio::async_write(socket, asio::buffer(responses_[index]), asio::use_awaitable);
+            if (index + 1 == responses_.size()) {
+                co_return;
+            }
         }
     }
 
@@ -142,10 +110,10 @@ private:
     ruvia::worker_signal done_;
     std::exception_ptr failure_;
     ruvia::move_only_function<void()> on_request_;
-    std::size_t next_response_{0};
     std::chrono::milliseconds response_delay_;
     bool close_without_response_;
     std::size_t responses_before_close_;
+    bool complete_{false};
 };
 
 [[nodiscard]] inline std::string large_gzip_response_body() {
@@ -211,16 +179,11 @@ private:
         if (chunk_error != std::errc{}) {
             throw std::runtime_error("HTTP/1 peer could not format chunk size");
         }
-        std::string response{
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n"
-            "Trailer: X-End\r\nConnection: close\r\n"
-        };
+        std::string response{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nTrailer: X-End\r\nConnection: close\r\n"};
         if (!long_header_.empty()) {
             response.append("X-Long: ").append(long_header_).append("\r\n");
         }
-        response += "\r\n";
-        response.append(chunk_size.data(), chunk_end);
-        response.append("\r\n").append(encoded_).append("\r\n");
+        response.append("\r\n").append(chunk_size.data(), chunk_end).append("\r\n").append(encoded_).append("\r\n");
         co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
 
         if (end_mode_ == end_mode_type::wait_for_client_close) {
@@ -231,7 +194,6 @@ private:
             observed_client_close_ = error == asio::error::eof || error == asio::error::connection_reset || error == asio::error::operation_aborted;
             co_return;
         }
-
         if (!release_requested_) {
             gate_.expires_after(std::chrono::seconds(5));
             std::error_code gate_error;
@@ -240,7 +202,6 @@ private:
                 throw std::runtime_error("HTTP/1 terminal-chunk gate expired");
             }
         }
-
         constexpr std::string_view terminal = "0\r\nX-End: retained\r\n\r\n";
         co_await asio::async_write(socket, asio::buffer(terminal), asio::use_awaitable);
         std::error_code ignored;

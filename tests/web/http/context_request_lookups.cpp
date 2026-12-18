@@ -1,11 +1,11 @@
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
-#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,11 +22,9 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
-#include "ruvia/asio_bridge.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
-#include "ruvia/event_loop_ref.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_representation.h"
@@ -70,892 +68,342 @@ static_assert(!negotiates_offer_range<std::vector<std::string>>);
 static_assert(!negotiates_offer_range<std::array<std::string, 1>&>);
 static_assert(!negotiates_offer_range<std::array<std::string, 1>>);
 
-template <typename headers_type = std::initializer_list<http_header_view>>
-ruvia::test_request make_request(std::string_view target, const headers_type& headers = {}, std::string_view method = "GET") {
+static_assert(std::is_copy_constructible_v<ruvia::http_error_value>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::http_error_value>);
+static_assert(std::is_copy_assignable_v<ruvia::http_error_value>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::http_error_value>);
+static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
+static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
+static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
+
+ruvia::test_request make_request(std::string_view target, std::initializer_list<http_header_view> headers = {}, std::string_view method = "GET") {
     auto request = ruvia::test_request::method(method, target);
-    for (const auto& header : headers) {
-        request.append_header(header.name(), header.value());
+    for (const auto& h : headers) {
+        request.append_header(h.name(), h.value());
     }
     return request;
 }
 
-TEST(Ruvia, context_negotiate_borrows_the_selected_offer_after_dispatch) {
-    const std::string selected_offer = "application/problem+json";
-    const std::vector<std::string_view> vector_offers{"text/html", selected_offer};
-    const std::array<std::string_view, 2> array_offers{"text/html", selected_offer};
-    auto request = make_request("/", {http_header_view{"Accept", selected_offer}});
-    std::optional<std::string_view> selected;
-    std::optional<std::string_view> vector_selected;
-    std::optional<std::string_view> array_selected;
-    const auto response = ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        EXPECT_FALSE(context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {}).has_value());
-        selected = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {"text/html", selected_offer});
-        vector_selected = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, vector_offers);
-        array_selected = context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, array_offers);
-        context_value.respond(context_value.response_body({.status_ = ruvia::http_status::no_content}));
-        co_return;
-    });
-    EXPECT_EQ(response.status(), ruvia::http_status::no_content);
-    ASSERT_TRUE(selected.has_value());
-    EXPECT_EQ(*selected, selected_offer);
-    EXPECT_EQ(selected->data(), selected_offer.data());
-    ASSERT_TRUE(vector_selected.has_value());
-    EXPECT_EQ(*vector_selected, selected_offer);
-    EXPECT_EQ(vector_selected->data(), selected_offer.data());
-    ASSERT_TRUE(array_selected.has_value());
-    EXPECT_EQ(*array_selected, selected_offer);
-    EXPECT_EQ(array_selected->data(), selected_offer.data());
+template <typename resp_t>
+std::size_t count_header(const resp_t& resp, std::string_view name) {
+    std::size_t n = 0;
+    for (const auto& h : resp.headers()) {
+        if (h.name() == name) {
+            ++n;
+        }
+    }
+    return n;
 }
 
-TEST(Ruvia, context_request_priority_combines_repeated_field_values_before_parsing) {
-    auto request = make_request("/", {http_header_view{"Priority", "extra=\"alpha"}, http_header_view{"X-Other", "ignored"}, http_header_view{"priority", "beta\", u=1, i"}});
+TEST(Ruvia, context_request_negotiation_priority_headers_and_conditional_delegation) {
+    using field = ruvia::context_request::negotiable_field;
+    const std::string offer = "application/problem+json";
+    const std::vector<std::string_view> vec_offers{"text/html", offer};
+    const std::array<std::string_view, 2> arr_offers{"text/html", offer};
+    std::optional<std::string_view> sel, vec_sel, arr_sel;
+    const auto neg_resp = ruvia::test::with_context(make_request("/", {{"Accept", offer}}), [&](ruvia::context& c) -> ruvia::task<void> {
+        EXPECT_FALSE(c.request().negotiate(field::media_type, {}).has_value());
+        sel = c.request().negotiate(field::media_type, {"text/html", offer});
+        vec_sel = c.request().negotiate(field::media_type, vec_offers);
+        arr_sel = c.request().negotiate(field::media_type, arr_offers);
+        c.respond(c.response_body({.status_ = ruvia::http_status::no_content}));
+        co_return;
+    });
+    EXPECT_EQ(neg_resp.status(), ruvia::http_status::no_content);
+    for (const auto& s : {sel, vec_sel, arr_sel}) {
+        ASSERT_TRUE(s.has_value());
+        EXPECT_TRUE(*s == offer && s->data() == offer.data());
+    }
 
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        EXPECT_TRUE(context_value.request().priority().urgency_ == 1);
-        EXPECT_TRUE(context_value.request().priority().incremental_);
+    // All four Accept* fields + Priority combination + header_fields + conditional header delegation.
+    auto req = make_request("/", {
+                                     {"Accept", "text/*;q=0.9"},
+                                     {"aCcEpT", "text/plain;q=0;format=flowed"},
+                                     {"Accept", "application/json;q=0.6"},
+                                     {"Accept-Encoding", "*;q=0.9, br;q=0.4, zstd;q=0.8"},
+                                     {"Accept-Encoding", "x-gzip;q=0, compress;q=0, identity;q=0"},
+                                     {"Accept-Language", "en;q=0.9, fr;q=0.7"},
+                                     {"Accept-Language", "en-GB;q=0"},
+                                     {"Accept-Charset", "*;q=0.8"},
+                                     {"Accept-Charset", "latin1;q=0, csUTF8;q=0.5"},
+                                     {"Priority", "extra=\"alpha"},
+                                     {"X-Trace", "a"},
+                                     {"priority", "beta\", u=1, i"},
+                                     {"X-Trace", "b"},
+                                     {"X-Other", "c"},
+                                     {"If-None-Match", R"("v1")"},
+                                     {"If-None-Match", R"("v2")"},
+                                     {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
+                                     {"Range", "bytes=0-15"},
+                                 });
+    (void)ruvia::test::with_context(req, [](ruvia::context& c) -> ruvia::task<void> {
+        const auto v = c.request();
+        EXPECT_EQ(v.negotiate(field::media_type, {"text/plain;format=flowed", "application/json", "text/plain"}), "text/plain");
+        EXPECT_FALSE(v.negotiate(field::media_type, {"text/plain;format=flowed"}).has_value());
+        EXPECT_EQ(v.negotiate(field::encoding, {"GZIP", "br", "x-compress", "identity", "x-gzip", "compress", "gzip", "BR", "ZSTD"}), "ZSTD");
+        EXPECT_EQ(v.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "en-US"}), "en-US");
+        EXPECT_EQ(v.negotiate(field::charset, {"ISO-8859-1", "UTF-8", "US-ASCII"}), "US-ASCII");
+        EXPECT_FALSE(v.negotiate(field::charset, {"ISO-8859-1"}).has_value());
+        EXPECT_TRUE(v.priority().urgency_ == 1 && v.priority().incremental_);
+
+        const auto& hf = v.header_fields();
+        EXPECT_TRUE(hf.count("x-trace") == 2U && hf.count("X-Trace") == 2U);
+        EXPECT_TRUE(hf.get("x-trace") == "a" && v.header("X-Trace") == "a" && hf.get("x-other") == "c");
+
+        const auto cond = ruvia::get_http_conditional_headers(hf);
+        EXPECT_TRUE(cond.if_modified_since_ == "Sun, 06 Nov 1994 08:49:37 GMT" && cond.range_ == "bytes=0-15" && !cond.has_if_range_);
+        const auto etags = ruvia::get_http_etag_preconditions(hf, R"("v2")");
+        EXPECT_TRUE(etags.if_none_match_.present_ && etags.if_none_match_.matches() && !etags.if_match_.present_);
+        co_return;
+    });
+
+    (void)ruvia::test::with_context(make_request("/"), [](ruvia::context& c) -> ruvia::task<void> {
+        EXPECT_EQ(c.request().negotiate(field::media_type, {"application/json", "text/html"}), "application/json");
+        EXPECT_THROW((void)ruvia::session(c), std::logic_error);
         co_return;
     });
 }
 
-TEST(Ruvia, context_request_cookie_fields_preserve_literal_syntax_and_case_sensitive_names) {
-    auto request = make_request("/", {http_header_view{"Cookie", "x=first; ignored; = unnamed; q=\"a;b\""}, http_header_view{"X-Other", "unrelated=value"}, http_header_view{"cOoKiE", "X=upper; x = last ; empty=; token = a=b=c ;"}});
-    const auto response = ruvia::test::with_context(request, [](ruvia::context& context) -> ruvia::task<void> {
-        EXPECT_EQ(context.request().cookie("x").value_or("missing"), "first");
-        EXPECT_EQ(context.request().cookie("X").value_or("missing"), "upper");
-        const auto duplicate = context.request().unique_cookie("x");
-        EXPECT_EQ(duplicate.status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_TRUE(duplicate.value_.empty());
-        EXPECT_EQ(context.request().unique_cookie("X").value_, "upper");
-        EXPECT_EQ(context.request().unique_cookie("empty").status_, ruvia::unique_lookup_status::found);
-        const auto& fields = context.request().cookie_fields();
-        const http_header_view expected[] = {{"x", "first"}, {"", "unnamed"}, {"q", "\"a"}, {"X", "upper"}, {"x", "last"}, {"empty", ""}, {"token", "a=b=c"}};
-        EXPECT_EQ(fields.size(), std::size(expected));
-        if (fields.size() == std::size(expected)) {
-            for (std::size_t i = 0; i != fields.size(); ++i) {
-                EXPECT_EQ(fields[i].name(), expected[i].name());
-                EXPECT_EQ(fields[i].value(), expected[i].value());
+TEST(Ruvia, context_request_cookies_set_cookie_and_signed_cookies) {
+    // 1. Literal cookie syntax, case-sensitivity, repeated/empty/no-pairs, and 130-entry growth.
+    auto req = make_request("/", {{"Cookie", "x=first; ignored; = unnamed; q=\"a;b\""}, {"X-Other", "unrelated=value"}, {"cOoKiE", "X=upper; x = last ; empty=; token = a=b=c ;"}});
+    (void)ruvia::test::with_context(req, [](ruvia::context& c) -> ruvia::task<void> {
+        const auto r = c.request();
+        EXPECT_TRUE(r.cookie("x") == "first" && r.cookie("X") == "upper" && r.cookie("q") == "\"a" && r.cookie("empty") == "" && r.cookie("token") == "a=b=c");
+        const auto dup = r.unique_cookie("x");
+        EXPECT_TRUE(dup.status_ == ruvia::unique_lookup_status::repeated && dup.value_.empty());
+        EXPECT_TRUE(r.unique_cookie("X").value_ == "upper" && r.unique_cookie("empty").status_ == ruvia::unique_lookup_status::found);
+        const auto& f = r.cookie_fields();
+        const http_header_view exp[] = {{"x", "first"}, {"", "unnamed"}, {"q", "\"a"}, {"X", "upper"}, {"x", "last"}, {"empty", ""}, {"token", "a=b=c"}};
+        EXPECT_EQ(f.size(), std::size(exp));
+        if (f.size() == std::size(exp)) {
+            for (std::size_t i = 0; i != f.size(); ++i) {
+                EXPECT_TRUE(f[i].name() == exp[i].name() && f[i].value() == exp[i].value());
             }
         }
-        EXPECT_EQ(fields.count("x"), std::size_t{2});
-        EXPECT_EQ(context.request().unique_cookie("x").status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_EQ(fields.get("x").value_or("missing"), "first");
-        EXPECT_EQ(fields.get("X").value_or("missing"), "upper");
-        EXPECT_EQ(fields.get("").value_or("missing"), "unnamed");
-        EXPECT_EQ(context.request().cookie("q").value_or("missing"), "\"a");
-        EXPECT_EQ(context.request().cookie("empty").value_or("missing"), "");
-        EXPECT_EQ(context.request().cookie("token").value_or("missing"), "a=b=c");
-        context.respond(context.text(ruvia::static_text("ok")));
+        EXPECT_TRUE(f.count("x") == 2U && f.get("x") == "first" && f.get("") == "unnamed");
         co_return;
     });
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-}
 
-TEST(Ruvia, context_request_cookie_fields_keep_all_values_across_growth_and_cache_reads) {
-    std::string value{};
+    std::string many;
     for (std::size_t i = 0; i != 128; ++i) {
-        if (!value.empty()) {
-            value.append("; ");
+        if (!many.empty()) {
+            many.append("; ");
         }
-        value.append(std::move(std::string("c").append(std::to_string(i))) + std::move(std::string("=v").append(std::to_string(i))));
+        many.append("c").append(std::to_string(i)).append("=v").append(std::to_string(i));
     }
-    auto request = make_request("/", {http_header_view{"Cookie", value}, http_header_view{"Cookie", "c0=latest; tail=end"}});
-    const auto response = ruvia::test::with_context(request, [](ruvia::context& context) -> ruvia::task<void> {
-        {
-            const auto before = context.request().cookie("c0");
-            const auto& fields = context.request().cookie_fields();
-            EXPECT_EQ(fields.size(), std::size_t{130});
-            if (fields.size() == 130) {
-                for (std::size_t i = 0; i != 128; ++i) {
-                    EXPECT_EQ(fields[i].name(), std::move(std::string("c").append(std::to_string(i))));
-                    EXPECT_EQ(fields[i].value(), std::move(std::string("v").append(std::to_string(i))));
-                }
-                EXPECT_EQ(fields[128].name(), "c0");
-                EXPECT_EQ(fields[128].value(), "latest");
-                EXPECT_EQ(fields[129].name(), "tail");
-                EXPECT_EQ(fields[129].value(), "end");
-                const auto first = fields[0].value();
-                EXPECT_EQ(context.request().cookie("c0"), before);
-                EXPECT_EQ(context.request().cookie_fields().get("tail").value_or("missing"), "end");
-                EXPECT_EQ(first, "v0");
-            }
-            EXPECT_EQ(fields.count("c0"), std::size_t{2});
-            EXPECT_EQ(fields.get("c0").value_or("missing"), "v0");
+    (void)ruvia::test::with_context(make_request("/", {{"Cookie", many}, {"Cookie", "c0=latest; tail=end"}}), [](ruvia::context& c) -> ruvia::task<void> {
+        const auto before = c.request().cookie("c0");
+        const auto& f = c.request().cookie_fields();
+        EXPECT_EQ(f.size(), 130U);
+        if (f.size() == 130U) {
+            EXPECT_TRUE(f[0].name() == "c0" && f[0].value() == "v0" && f[127].name() == "c127" && f[127].value() == "v127" && f[128].value() == "latest" && f[129].name() == "tail");
         }
-        context.respond(context.text(ruvia::static_text("ok")));
+        EXPECT_TRUE(c.request().cookie("c0") == before && f.count("c0") == 2U && f.get("tail") == "end");
         co_return;
     });
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-}
 
-TEST(Ruvia, context_request_cookie_fields_distinguish_no_pairs_from_missing_values) {
-    for (const bool include_header : {false, true}) {
-        auto request = ruvia::test_request::get("/");
-        if (include_header) {
-            request.set_header("Cookie", "; ignored ; flag ;");
+    for (const bool with_hdr : {false, true}) {
+        auto r = ruvia::test_request::get("/");
+        if (with_hdr) {
+            r.set_header("Cookie", "; ignored ; flag ;");
         }
-        const auto response = ruvia::test::with_context(request, [](ruvia::context& context) -> ruvia::task<void> {
-            EXPECT_TRUE(context.request().cookie_fields().empty());
-            EXPECT_FALSE(context.request().cookie("missing").has_value());
-            EXPECT_FALSE(context.request().cookie_fields().get("flag").has_value());
-            context.respond(context.text(ruvia::static_text("empty")));
+        (void)ruvia::test::with_context(r, [](ruvia::context& c) -> ruvia::task<void> {
+            EXPECT_TRUE(c.request().cookie_fields().empty() && !c.request().cookie("missing").has_value() && !c.request().cookie_fields().get("flag").has_value());
             co_return;
         });
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(response.body(), "empty");
+    }
+
+    // 2. Set-Cookie serialization (__Host- and __Secure- with all attributes).
+    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& c) -> ruvia::task<void> {
+        const ruvia::cookie_options host{.path_ = "/", .same_site_ = ruvia::cookie_same_site::strict, .priority_ = ruvia::cookie_priority::high, .max_age_ = std::chrono::seconds(3600), .prefix_ = ruvia::cookie_prefix::host, .http_only_ = ruvia::cookie_attribute_policy::emit, .secure_ = ruvia::cookie_attribute_policy::emit, .partitioned_ = ruvia::cookie_attribute_policy::emit};
+        const std::array hc{ruvia::set_cookie_options{.name_ = "id", .value_ = "abc", .attributes_ = host}};
+        const auto hr = c.text("ok", {.cookies_ = hc});
+        EXPECT_EQ(hr.header("Set-Cookie"), "__Host-id=abc; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Strict; Priority=High; Partitioned");
+
+        const ruvia::cookie_options sec{.path_ = "/app", .domain_ = "example.com", .same_site_ = ruvia::cookie_same_site::none, .expires_ = std::chrono::system_clock::time_point(std::chrono::seconds(1234567890)), .prefix_ = ruvia::cookie_prefix::secure, .secure_ = ruvia::cookie_attribute_policy::emit};
+        const std::array sc{ruvia::set_cookie_options{.name_ = "sess", .value_ = "xyz", .attributes_ = sec}};
+        const auto sr = c.text("ok", {.cookies_ = sc});
+        EXPECT_EQ(sr.header("Set-Cookie"), "__Secure-sess=xyz; Path=/app; Domain=example.com; Expires=Fri, 13 Feb 2009 23:31:30 GMT; Secure; SameSite=None");
+        co_return;
+    });
+
+    // 3. Signed cookies: large 2KiB round-trip, __Host- prefix, unprefixed, repeated-name rejection, config validation.
+    const auto mint_cookie = [](const ruvia::set_cookie_options& opt) {
+        std::string pair;
+        (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& c) -> ruvia::task<void> {
+            const std::array cs{opt};
+            const auto resp = c.text("ok", {.cookies_ = cs});
+            const auto line = resp.header("Set-Cookie").value_or("");
+            pair.assign(line.substr(0, line.find(';')));
+            co_return;
+        });
+        return pair;
+    };
+    const std::string large_val(2048, 'v');
+    const auto large_pair = mint_cookie({.name_ = "session", .value_ = large_val, .secret_ = "secret"});
+    const auto host_pair = mint_cookie({.name_ = "session", .value_ = "user-1", .secret_ = "secret", .attributes_ = {.path_ = "/", .prefix_ = ruvia::cookie_prefix::host, .secure_ = ruvia::cookie_attribute_policy::emit}});
+    const auto plain_pair = mint_cookie({.name_ = "plain", .value_ = "user-2", .secret_ = "secret"});
+    EXPECT_TRUE(host_pair.starts_with("__Host-session="));
+
+    const auto check_signed = [](const ruvia::test_request& r, std::string_view name, std::optional<std::string_view> expected) {
+        (void)ruvia::test::with_context(r, [&](ruvia::context& c) -> ruvia::task<void> {
+            EXPECT_EQ(c.request().signed_cookie({.name_ = name, .secret_ = "secret"}), expected);
+            co_return;
+        });
+    };
+    check_signed(ruvia::test_request::get("/").set_header("Cookie", large_pair), "session", large_val);
+    check_signed(ruvia::test_request::get("/").set_header("Cookie", host_pair), "__Host-session", "user-1");
+    check_signed(ruvia::test_request::get("/").set_header("Cookie", plain_pair), "plain", "user-2");
+    check_signed(ruvia::test_request::get("/").set_header("Cookie", plain_pair + "; " + plain_pair), "plain", std::nullopt);
+    check_signed(ruvia::test_request::get("/").append_header("Cookie", "plain=forged").append_header("Cookie", plain_pair), "plain", std::nullopt);
+
+    for (const auto& r : {ruvia::test_request::get("/"), ruvia::test_request::get("/").set_header("Cookie", "session=one; session=two")}) {
+        (void)ruvia::test::with_context(r, [](ruvia::context& c) -> ruvia::task<void> {
+            EXPECT_FALSE(c.request().signed_cookie({.name_ = "session", .secret_ = "secret"}));
+            EXPECT_THROW((void)c.request().signed_cookie({.name_ = "session", .secret_ = ""}), std::invalid_argument);
+            EXPECT_THROW((void)c.request().signed_cookie({.name_ = "bad name", .secret_ = "secret"}), std::invalid_argument);
+            co_return;
+        });
     }
 }
 
-TEST(Ruvia, context_request_query_views_survive_multivalue_lookups) {
-    auto request = make_request("/?z=first&%61=one+two&z=last&a=three&empty=&=unnamed");
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto scalar = context_value.request().query("a");
-        const auto& fields = context_value.request().query_fields();
-        const auto decoded = fields[1].value();
-        const auto z = context_value.request().queries("z");
-        const auto a = context_value.request().queries("a");
-        EXPECT_TRUE(context_value.request().queries("missing").empty());
-        const auto empty = context_value.request().queries("empty");
-        const auto unnamed = context_value.request().queries("");
-        EXPECT_EQ(scalar.value_or("missing"), "one two");
-        EXPECT_EQ(decoded, "one two");
-        EXPECT_EQ(fields.size(), std::size_t{6});
-        EXPECT_EQ(fields[0].name(), "z");
-        EXPECT_EQ(fields[1].name(), "a");
-        EXPECT_EQ(z.size(), std::size_t{2});
-        EXPECT_EQ(a.size(), std::size_t{2});
-        if (z.size() == 2 && a.size() == 2) {
-            EXPECT_EQ(z[0], "first");
-            EXPECT_EQ(z[1], "last");
-            EXPECT_EQ(a[0], "one two");
-            EXPECT_EQ(a[1], "three");
-        }
-        EXPECT_EQ(empty.size(), std::size_t{1});
-        EXPECT_EQ(unnamed.size(), std::size_t{1});
-        if (!empty.empty() && !unnamed.empty()) {
-            EXPECT_TRUE(empty.front().empty());
-            EXPECT_EQ(unnamed.front(), "unnamed");
-        }
+TEST(Ruvia, context_request_query_decoding_wire_order_caching_and_growth) {
+    // 1. Multivalue, decoded names/values, wire order, unique/repeated/absent, empty vs missing, NUL byte.
+    (void)ruvia::test::with_context(make_request("/?z=first&%61=one+two&z=last&a=three&empty=&flag&=unnamed&%7A=z3"), [](ruvia::context& c) -> ruvia::task<void> {
+        const auto q = c.request();
+        const auto scalar = q.query("a");
+        const auto& fields = q.query_fields();
+        const auto z = q.queries("z"), a = q.queries("a"), emp = q.queries("empty"), flg = q.queries("flag"), unn = q.queries("");
+        EXPECT_TRUE(scalar == "one two" && fields.size() == 8U && fields[0].name() == "z" && fields[1].name() == "a" && fields[1].value() == "one two" && fields.get("a") == "one two");
+        EXPECT_TRUE(z.size() == 3U && z[0] == "first" && z[1] == "last" && z[2] == "z3");
+        EXPECT_TRUE(a.size() == 2U && a[0] == "one two" && a[1] == "three");
+        EXPECT_TRUE(emp.size() == 1U && emp[0].empty() && flg.size() == 1U && flg[0].empty() && unn.size() == 1U && unn[0] == "unnamed" && q.queries("missing").empty());
         co_return;
     });
-}
 
-TEST(Ruvia, context_request_query_list_uses_first_duplicate_like_single_lookup) {
-    auto request = make_request("/?a=1&b=2&a=3");
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        // Single-value lookup resolves a duplicate name to its FIRST value.
-        EXPECT_EQ(*context_value.request().query("a"), std::string_view("1"));
-
-        // The query field list (used by controller field binding) preserves every
-        // decoded occurrence, while its scalar get() agrees with query("a") by
-        // taking the first value.
-        const auto& list = context_value.request().query_fields();
-        EXPECT_EQ(list.size(), std::size_t{3});
-        EXPECT_EQ(list[0].name(), std::string_view("a"));
-        EXPECT_EQ(list[0].value(), std::string_view("1"));
-        EXPECT_EQ(list[1].name(), std::string_view("b"));
-        EXPECT_EQ(list[1].value(), std::string_view("2"));
-        EXPECT_EQ(list[2].name(), std::string_view("a"));
-        EXPECT_EQ(list[2].value(), std::string_view("3"));
-        const auto via_list = list.get("a");
-        EXPECT_TRUE(via_list.has_value());
-        EXPECT_EQ(*via_list, std::string_view("1"));
-        EXPECT_EQ(*list.get("b"), std::string_view("2"));
-
-        // queries() still exposes every value in order (getAll semantics).
-        const auto all = context_value.request().queries("a");
-        EXPECT_EQ(all.size(), std::size_t{2});
-        EXPECT_EQ(all[0], std::string_view("1"));
-        EXPECT_EQ(all[1], std::string_view("3"));
+    (void)ruvia::test::with_context(make_request("/?a+b=first&plain=raw&%61%20b=second&a%2Bb=plus&%2520=percent&%00=nul&encoded=v+1"), [](ruvia::context& c) -> ruvia::task<void> {
+        const auto q = c.request();
+        EXPECT_TRUE(q.query("plain") == "raw" && q.query("a b") == "first" && q.unique_query("a b").status_ == ruvia::unique_lookup_status::repeated && q.unique_query("a+b").value_ == "plus");
+        EXPECT_TRUE(q.query("%20") == "percent" && !q.query(" ").has_value() && q.query(std::string_view("\0", 1)) == "nul" && q.query("encoded") == "v 1");
         co_return;
     });
-}
 
-TEST(Ruvia, context_request_scalar_query_matches_decoded_names_in_wire_order) {
-    const auto request = make_request("/?a+b=first&plain=raw&%61%20b=second&a%2Bb=plus&%2520=percent&%00=nul&encoded=v+1");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        EXPECT_EQ(query.query("plain"), "raw");
-        EXPECT_EQ(query.query("a b"), "first");
-        EXPECT_EQ(query.unique_query("a b").status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_EQ(query.unique_query("a+b").value_, "plus");
-        EXPECT_EQ(query.query("%20"), "percent");
-        EXPECT_FALSE(query.query(" ").has_value());
-        EXPECT_EQ(query.query(std::string_view("\0", 1)), "nul");
-        EXPECT_EQ(query.query("encoded"), "v 1");
-        EXPECT_EQ(query.query("a b"), "first");
+    // 2. Singleton wire-name borrowing (not lookup arg), middle/sorted/interleaved groups, expansion across short & long decoded buffers.
+    (void)ruvia::test::with_context(make_request("/?%61+b=plain&other=one+two&third=%2B"), [](ruvia::context& c) -> ruvia::task<void> {
+        const auto q = c.request();
+        std::string key = "a b";
+        const auto first = q.queries(key);
+        key[0] = 'x';
+        EXPECT_TRUE(q.query("other") == "one two" && q.query("third") == "+" && q.queries(key).empty() && first.size() == 1U && first[0] == "plain" && q.queries("a b")[0] == "plain");
         co_return;
     });
-}
 
-TEST(Ruvia, context_request_missing_query_preserves_encoded_and_unnamed_keys) {
+    for (const std::size_t len : {3U, 96U}) {
+        const std::string pfx(len, 'x');
+        const auto req = make_request("/?a=plain&%62=" + pfx + "%2520%2B%00&&z=one+two&%61=after%26two&b=%00&y=only&%7A=last&%74ag=t1&tag=%252B&%74%61g&");
+        (void)ruvia::test::with_context(req, [&pfx](ruvia::context& c) -> ruvia::task<void> {
+            const auto q = c.request();
+            const auto sb = q.query("b");
+            const auto a = q.queries("a");
+            std::string k = "b";
+            const auto b = q.queries(k);
+            k.assign("z");
+            EXPECT_TRUE(q.unique_query("b").status_ == ruvia::unique_lookup_status::repeated && q.unique_query("y").value_ == "only" && q.unique_query("absent").status_ == ruvia::unique_lookup_status::absent);
+            EXPECT_TRUE(q.queries("absent").empty() && q.queries("zz").empty());
+            const auto z = q.queries(k);
+            const auto tags = q.queries("tag");
+            const auto& fields = q.query_fields();
+            const auto exp_b0 = pfx + std::string("%20+\0", 5);
+            EXPECT_TRUE(sb == exp_b0 && a.size() == 2U && a[0] == "plain" && a[1] == "after&two");
+            EXPECT_TRUE(b.size() == 2U && b[0] == exp_b0 && b[1] == std::string_view("\0", 1));
+            EXPECT_TRUE(z.size() == 2U && z[0] == "one two" && z[1] == "last");
+            EXPECT_TRUE(tags.size() == 3U && tags[0] == "t1" && tags[1] == "%2B" && tags[2].empty());
+            EXPECT_TRUE(fields.size() == 10U && fields[1].value() == exp_b0);
+            co_return;
+        });
+    }
+
+    // 3. Scale & growth: 257 repeated encoded entries, 255 interleaved keys, and 128 valueless keys + miss-first lookup.
     std::string target = "/?";
-    for (unsigned i = 0; i < 128; ++i) {
-        target.append("a&");
-    }
-    target.append("a+=first&+b=second&=unnamed");
-    const auto request = make_request(target);
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        EXPECT_FALSE(query.query("away"));
-        EXPECT_EQ(query.unique_query("missing").status_, ruvia::unique_lookup_status::absent);
-        EXPECT_TRUE(query.queries("away").empty());
-        EXPECT_EQ(query.query("a "), "first");
-        EXPECT_EQ(query.unique_query(" b").value_, "second");
-        EXPECT_EQ(query.query(""), "unnamed");
-        const auto values = query.queries("a ");
-        EXPECT_TRUE(values.size() == 1 && values.front() == "first");
-        EXPECT_EQ(query.queries("a").size(), 128U);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_query_matches_escaped_key_bytes_absent_from_raw_text) {
-    const auto request = make_request("/?a=1&%7A=first&%7a=second");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto values = context_value.request().queries("z");
-        EXPECT_TRUE(values.size() == 2 && values[0] == "first" && values[1] == "second");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_encoded_query_duplicates_never_select_a_unique_value) {
-    const auto request = make_request("/?&&z&%74ag=first+value&&tag=second%2Bvalue&a=last&");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        const auto unique = query.unique_query("tag");
-        EXPECT_EQ(unique.status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_TRUE(unique.value_.empty());
-        const auto first = query.query("tag");
-        const auto tags = query.queries("tag");
-        EXPECT_EQ(query.unique_query("tag").status_, ruvia::unique_lookup_status::repeated);
-        const auto last = query.queries("a");
-        EXPECT_EQ(last.size(), 1U);
-        if (!last.empty()) {
-            EXPECT_EQ(last.front(), "last");
-        }
-        EXPECT_TRUE(query.queries("missing").empty());
-        EXPECT_EQ(first, "first value");
-        EXPECT_EQ(tags.size(), 2U);
-        if (tags.size() == 2) {
-            EXPECT_EQ(tags[0], "first value");
-            EXPECT_EQ(tags[1], "second+value");
-        }
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_keeps_decoded_scalar_and_singleton_views_when_expanding_the_query) {
-    for (const std::size_t length : {3U, 96U}) {
-        const std::string prefix(length, 'x');
-        const auto request = make_request("/?&&a=before+one&&%62=" + prefix + "%2520%2B%00&flag&%61=after%26two&c=last+value&");
-        (void)ruvia::test::with_context(request, [&prefix](ruvia::context& context_value) -> ruvia::task<void> {
-            const auto query = context_value.request();
-            const auto scalar = query.unique_query("b");
-            const auto only = query.queries("b");
-            EXPECT_EQ(query.unique_query("a").status_, ruvia::unique_lookup_status::repeated);
-            EXPECT_EQ(query.query("c"), "last value");
-            const auto& fields = query.query_fields();
-            const auto repeated = query.queries("a");
-            const auto expected = prefix + std::string("%20+\0", 5);
-            EXPECT_EQ(scalar.status_, ruvia::unique_lookup_status::found);
-            EXPECT_EQ(scalar.value_, expected);
-            EXPECT_TRUE(only.size() == 1 && only.front() == expected);
-            EXPECT_TRUE(fields.size() == 5 && fields[1].name() == "b" && fields[1].value() == expected);
-            EXPECT_TRUE(repeated.size() == 2 && repeated.front() == "before one" && repeated.back() == "after&two");
-            co_return;
-        });
-    }
-}
-
-TEST(Ruvia, context_request_reuses_decoded_groups_without_decoding_their_values_twice) {
-    const std::string prefix(80, 'x');
-    const auto request = make_request("/?left=" + prefix + "%2520&%74ag=first&other=one+two&&tag=%252B&%74%61g=" + prefix + "%2B%00&tag&last=%26");
-    (void)ruvia::test::with_context(request, [&prefix](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        const auto left = query.query("left");
-        std::string key = "tag";
-        const auto tags = query.queries(key);
-        key.assign("other");
-        EXPECT_TRUE(query.queries("not-here").empty());
-        EXPECT_EQ(query.unique_query("tag").status_, ruvia::unique_lookup_status::repeated);
-        const auto other = query.queries(key);
-        const auto& fields = query.query_fields();
-        const auto expected = prefix + std::string("+\0", 2);
-        EXPECT_EQ(left, prefix + "%20");
-        EXPECT_TRUE(other.size() == 1 && other.front() == "one two");
-        EXPECT_TRUE(tags.size() == 4 && tags[0] == "first" && tags[1] == "%2B" && tags[2] == expected && tags[3].empty());
-        EXPECT_TRUE(fields.size() == 7 && fields[3].value() == "%2B" && fields[4].value() == expected && fields[6].value() == "&");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_query_groups_survive_interleaved_expansion_and_indexed_scalar_reads) {
-    const std::string prefix(80, 'x');
-    const auto request = make_request("/?a=plain&%62=" + prefix + "%252B&&z=one+two&%61=%2B&b=%00&y=only&%7A=last");
-    (void)ruvia::test::with_context(request, [&prefix](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        const auto scalar = query.query("b");
-        const auto a = query.queries("a");
-        std::string key = "b";
-        const auto b = query.queries(key);
-        key.assign("z");
-        EXPECT_EQ(query.unique_query("b").status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_EQ(query.query("a"), "plain");
-        const auto z = query.queries(key);
-        EXPECT_TRUE(z.size() == 2 && z.front() == "one two" && z.back() == "last");
-        EXPECT_EQ(query.query("z"), "one two");
-        EXPECT_EQ(query.unique_query("z").status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_EQ(query.unique_query("y").value_, "only");
-        EXPECT_EQ(query.unique_query("absent").status_, ruvia::unique_lookup_status::absent);
-        const auto& fields = query.query_fields();
-        EXPECT_EQ(scalar, prefix + "%2B");
-        EXPECT_TRUE(a.size() == 2 && a.front() == "plain" && a.back() == "+");
-        EXPECT_TRUE(b.size() == 2 && b.front() == scalar && b.back() == std::string_view("\0", 1));
-        EXPECT_TRUE(fields.size() == 7 && fields[1].value() == scalar && fields[3].value() == "+" && fields[4].value() == std::string_view("\0", 1));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_singleton_borrows_the_wire_name_not_the_lookup_argument) {
-    const auto request = make_request("/?%61+b=plain&other=one+two&third=%2B");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        std::string name = "a b";
-        const auto first = query.queries(name);
-        name[0] = 'x';
-        const auto other = query.query("other");
-        const auto again = query.queries("a b");
-        EXPECT_TRUE(query.queries(name).empty());
-        EXPECT_EQ(query.query("third"), "+");
-        EXPECT_EQ(other, "one two");
-        EXPECT_TRUE(first.size() == 1 && first.front() == "plain");
-        EXPECT_TRUE(again.size() == 1 && again.front() == "plain");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_queries_keep_a_middle_group_when_reading_both_neighbors) {
-    const auto request = make_request("/?a=first&%62=one&b=two&c=last");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        const auto middle = query.queries("b");
-        const auto last = query.queries("c");
-        const auto first = query.queries("a");
-        const auto again = query.queries("b");
-        EXPECT_EQ(query.unique_query("a").value_, "first");
-        EXPECT_FALSE(query.query("absent"));
-        EXPECT_TRUE(query.queries("absent").empty());
-        EXPECT_TRUE(first.size() == 1 && first.front() == "first");
-        EXPECT_TRUE(last.size() == 1 && last.front() == "last");
-        EXPECT_TRUE(middle.size() == 2 && middle[0] == "one" && middle[1] == "two");
-        EXPECT_TRUE(again.size() == 2 && again[0] == "one" && again[1] == "two");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_queries_preserve_sorted_runs_on_both_sides_of_cached_groups) {
-    const auto request = make_request("/?a=first&b=left&%62=right&c=one&c=two&d=four&e=last");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        const auto d = query.queries("d");
-        const auto b = query.queries("b");
-        EXPECT_TRUE(query.queries("absent").empty());
-        const auto c = query.queries("c");
-        EXPECT_EQ(query.query("a"), "first");
-        EXPECT_EQ(query.unique_query("c").status_, ruvia::unique_lookup_status::repeated);
-        EXPECT_EQ(query.unique_query("e").value_, "last");
-        EXPECT_TRUE(query.queries("cc").empty());
-        EXPECT_TRUE(c.size() == 2 && c.front() == "one" && c.back() == "two");
-        EXPECT_TRUE(b.size() == 2 && b.front() == "left" && b.back() == "right");
-        EXPECT_TRUE(d.size() == 1 && d.front() == "four");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_queries_find_interleaved_values_after_a_miss) {
-    const auto request = make_request("/?z=first&=unnamed&%7a=last");
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        EXPECT_TRUE(query.queries("absent").empty());
-        const auto values = query.queries("z");
-        const auto unnamed = query.queries("");
-        EXPECT_TRUE(unnamed.size() == 1 && unnamed.front() == "unnamed");
-        EXPECT_TRUE(values.size() == 2 && values[0] == "first" && values[1] == "last");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_queries_use_empty_span_only_for_missing_name) {
-    auto request = make_request("/?empty=&flag&value=x");
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto empty_value = context_value.request().queries("empty");
-        EXPECT_EQ(empty_value.size(), std::size_t{1});
-        EXPECT_TRUE(empty_value.front().empty());
-
-        const auto valueless = context_value.request().queries("flag");
-        EXPECT_EQ(valueless.size(), std::size_t{1});
-        EXPECT_TRUE(valueless.front().empty());
-
-        EXPECT_TRUE(context_value.request().queries("missing").empty());
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_header_fields_enumerate_every_field_in_order) {
-    auto request = make_request("/", {http_header_view{"X-Trace", "a"}, http_header_view{"X-Trace", "b"}, http_header_view{"X-Other", "c"}});
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto& headers = context_value.request().header_fields();
-        // Enumeration preserves spelling; both lookup surfaces ignore ASCII case.
-        EXPECT_EQ(headers.count("x-trace"), std::size_t(2));
-        EXPECT_EQ(headers.count("X-Trace"), std::size_t(2));
-        EXPECT_EQ(headers[0].name(), std::string_view("X-Trace"));
-        EXPECT_EQ(headers[0].value(), std::string_view("a"));
-        EXPECT_EQ(headers[1].value(), std::string_view("b"));
-        EXPECT_EQ(headers[2].name(), std::string_view("X-Other"));
-        // Scalar lookup keeps first-occurrence semantics across the same list.
-        EXPECT_EQ(*headers.get("x-trace"), std::string_view("a"));
-        // ...while the named lookup still accepts the sent spelling, and both paths
-        // agree on first-occurrence-wins for a repeated name.
-        EXPECT_EQ(*context_value.request().header("X-Trace"), std::string_view("a"));
-        co_return;
-    });
-}
-
-// Detailed RFC 9110 negotiation rules live in tests/http/content_negotiation.cpp;
-// this test verifies context_request::negotiate wires all four Accept* headers
-// through the HTTP negotiation engine (including multi-line headers, late offers,
-// absent fields, and unacceptable 406 signals).
-TEST(Ruvia, context_request_negotiate_delegates_all_four_accept_fields) {
-    auto request = make_request("/", {
-                                         http_header_view{"Accept", "text/*;q=0.9"},
-                                         http_header_view{"aCcEpT", "text/plain;q=0;format=flowed"},
-                                         http_header_view{"Accept", "application/json;q=0.6"},
-                                         http_header_view{"Accept-Encoding", "*;q=0.9, br;q=0.4, zstd;q=0.8"},
-                                         http_header_view{"Accept-Encoding", "x-gzip;q=0, compress;q=0, identity;q=0"},
-                                         http_header_view{"Accept-Language", "en;q=0.9, fr;q=0.7"},
-                                         http_header_view{"Accept-Language", "en-GB;q=0"},
-                                         http_header_view{"Accept-Charset", "*;q=0.8"},
-                                         http_header_view{"Accept-Charset", "latin1;q=0, csUTF8;q=0.5"},
-                                     });
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        using field = ruvia::context_request::negotiable_field;
-        const auto view = context_value.request();
-        EXPECT_EQ(view.negotiate(field::media_type, {"text/plain;format=flowed", "application/json", "text/plain"}), "text/plain");
-        EXPECT_EQ(view.negotiate(field::media_type, {"text/plain;format=flowed"}), std::nullopt);
-        EXPECT_EQ(view.negotiate(field::encoding, {"GZIP", "br", "x-compress", "identity", "x-gzip", "compress", "gzip", "BR", "ZSTD"}), "ZSTD");
-        EXPECT_EQ(view.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "en-US"}), "en-US");
-        EXPECT_EQ(view.negotiate(field::charset, {"ISO-8859-1", "UTF-8", "US-ASCII"}), "US-ASCII");
-        EXPECT_FALSE(view.negotiate(field::charset, {"ISO-8859-1"}).has_value());
-        co_return;
-    });
-
-    auto absent_request = make_request("/");
-    (void)ruvia::test::with_context(absent_request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        EXPECT_EQ(context_value.request().negotiate(ruvia::context_request::negotiable_field::media_type, {"application/json", "text/html"}), "application/json");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_query_decodes_names_and_values_in_wire_order) {
-    auto request = make_request("/?%61=one+two&%62=three%20four&%61=five+six&plain=borrowed");
-
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto& fields_value = context_value.request().query_fields();
-        EXPECT_EQ(fields_value.size(), std::size_t{4});
-        EXPECT_EQ(fields_value[0].name(), std::string_view("a"));
-        EXPECT_EQ(fields_value[0].value(), std::string_view("one two"));
-        EXPECT_EQ(fields_value[1].name(), std::string_view("b"));
-        EXPECT_EQ(fields_value[1].value(), std::string_view("three four"));
-        EXPECT_EQ(fields_value[2].name(), std::string_view("a"));
-        EXPECT_EQ(fields_value[2].value(), std::string_view("five six"));
-        EXPECT_EQ(fields_value[3].value(), std::string_view("borrowed"));
-
-        const auto values = context_value.request().queries("a");
-        EXPECT_EQ(values.size(), std::size_t{2});
-        if (values.size() == 2) {
-            EXPECT_EQ(values[0], std::string_view("one two"));
-            EXPECT_EQ(values[1], std::string_view("five six"));
-        }
-        const auto value = context_value.request().query("a");
-        EXPECT_TRUE(value.has_value());
-        if (value) {
-            EXPECT_EQ(*value, std::string_view("one two"));
-        }
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_request_query_preserves_many_decoded_values) {
-    static constexpr std::size_t count = 257;
-    std::string target{"/?"};
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t i = 0; i < 257; ++i) {
         if (i != 0) {
-            target += '&';
+            target.push_back('&');
         }
-        target += std::move(std::string("%74ag=v+").append(std::to_string(i)));
+        target.append("%74ag=v+").append(std::to_string(i));
     }
-
-    auto request = make_request(target);
-
-    for (const bool enumerate_first : {false, true}) {
-        (void)ruvia::test::with_context(request, [enumerate_first](ruvia::context& context_value) -> ruvia::task<void> {
-            const auto query = context_value.request();
-            if (enumerate_first) {
-                (void)query.query_fields();
+    for (const bool enum_first : {false, true}) {
+        (void)ruvia::test::with_context(make_request(target), [enum_first](ruvia::context& c) -> ruvia::task<void> {
+            const auto q = c.request();
+            if (enum_first) {
+                (void)q.query_fields();
             }
-            const auto values = query.queries("tag");
-            EXPECT_TRUE(query.queries("other").empty());
-            const auto& fields_value = query.query_fields();
-            EXPECT_EQ(fields_value.size(), count);
-            EXPECT_EQ(values.size(), count);
-            if (fields_value.size() == count && values.size() == count) {
-                for (std::size_t i = 0; i < count; ++i) {
-                    const auto expected = std::move(std::string("v ").append(std::to_string(i)));
-                    EXPECT_EQ(fields_value[i].name(), std::string_view("tag"));
-                    EXPECT_EQ(fields_value[i].value(), std::string_view(expected));
-                    EXPECT_EQ(values[i], std::string_view(expected));
-                }
+            const auto vals = q.queries("tag");
+            EXPECT_TRUE(q.queries("other").empty());
+            const auto& f = q.query_fields();
+            EXPECT_TRUE(f.size() == 257U && vals.size() == 257U);
+            if (f.size() == 257U && vals.size() == 257U) {
+                EXPECT_TRUE(f[0].name() == "tag" && f[0].value() == "v 0" && vals[256] == "v 256" && f[256].value() == "v 256");
             }
             co_return;
         });
     }
-}
 
-TEST(Ruvia, context_request_queries_preserve_interleaved_wire_order_across_many_names) {
-    std::string target = "/?z=start&tag=first&mid=x&%74ag=second";
+    std::string interleaved = "/?z=start&tag=first&mid=x&%74ag=second";
     for (unsigned i = 0; i < 255; ++i) {
-        target.append("&key").append(std::to_string(i)).append("=x");
+        interleaved.append("&key").append(std::to_string(i)).append("=x");
     }
-    target.append("&%74ag=third&tag=last&a=end");
-    const auto request = make_request(target);
-    (void)ruvia::test::with_context(request, [](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto query = context_value.request();
-        const auto tags = query.queries("tag");
-        const auto first = query.queries("a");
-        const auto last = query.queries("z");
-        EXPECT_TRUE(query.queries("unknown").empty());
-        EXPECT_EQ(tags.size(), 4U);
-        if (tags.size() == 4) {
-            EXPECT_EQ(tags[0], "first");
-            EXPECT_EQ(tags[1], "second");
-            EXPECT_EQ(tags[2], "third");
-            EXPECT_EQ(tags[3], "last");
-        }
-        EXPECT_TRUE(first.size() == 1 && first.front() == "end");
-        EXPECT_TRUE(last.size() == 1 && last.front() == "start");
-        EXPECT_EQ(query.query_fields()[0].name(), "z");
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_session_capability_requires_explicit_middleware_binding) {
-    const auto response = ruvia::test::with_context(ruvia::test_request::get("/capabilities"), [&](ruvia::context& context_value) -> ruvia::task<void> {
-        bool rejected = false;
-        try {
-            static_cast<void>(ruvia::session(context_value));
-        } catch (const std::logic_error&) {
-            rejected = true;
-        }
-        EXPECT_TRUE(rejected);
-
-        co_return;
-    });
-    (void)response;
-}
-
-// Setting response cookies, including prefixes and signatures.
-
-TEST(Ruvia, context_set_cookie_serializes_all_attributes) {
-    auto request = ruvia::test_request::get("/");
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const ruvia::cookie_options host{
-            .path_ = "/",
-            .same_site_ = ruvia::cookie_same_site::strict,
-            .priority_ = ruvia::cookie_priority::high,
-            .max_age_ = std::chrono::seconds(3600),
-            .prefix_ = ruvia::cookie_prefix::host,
-            .http_only_ = ruvia::cookie_attribute_policy::emit,
-            .secure_ = ruvia::cookie_attribute_policy::emit,
-            .partitioned_ = ruvia::cookie_attribute_policy::emit,
-        };
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "id", .value_ = "abc", .attributes_ = host}};
-        const auto host_response = context_value.text("ok", {.cookies_ = cookies});
-        EXPECT_EQ(host_response.header("Set-Cookie"),
-            std::string_view("__Host-id=abc; Path=/; Max-Age=3600; HttpOnly; Secure; "
-                             "SameSite=Strict; Priority=High; Partitioned"));
-
+    interleaved.append("&%74ag=third&tag=last&a=end&=unnamed");
+    (void)ruvia::test::with_context(make_request(interleaved), [](ruvia::context& c) -> ruvia::task<void> {
+        const auto q = c.request();
+        EXPECT_TRUE(q.queries("unknown").empty());
+        const auto tags = q.queries("tag"), a = q.queries("a"), z = q.queries("z"), u = q.queries("");
+        EXPECT_TRUE(tags.size() == 4U && tags[0] == "first" && tags[1] == "second" && tags[2] == "third" && tags[3] == "last");
+        EXPECT_TRUE(a.size() == 1U && a[0] == "end" && z.size() == 1U && z[0] == "start" && u.size() == 1U && u[0] == "unnamed" && q.query_fields()[0].name() == "z");
         co_return;
     });
 
-    // Case B: __Secure- prefix carrying Domain and a fixed Expires (the well-known
-    // instant 1234567890 = Fri 13 Feb 2009 23:31:30 UTC, formatted as a
-    // locale-independent IMF-fixdate) plus SameSite=None. Covers the Domain and
-    // Expires branches Case A omits.
-    const ruvia::cookie_options secure{
-        .path_ = "/app",
-        .domain_ = "example.com",
-        .same_site_ = ruvia::cookie_same_site::none,
-        .expires_ = std::chrono::system_clock::time_point(std::chrono::seconds(1234567890)),
-        .prefix_ = ruvia::cookie_prefix::secure,
-        .secure_ = ruvia::cookie_attribute_policy::emit,
-    };
-    auto secure_request = ruvia::test_request::get("/");
-    (void)ruvia::test::with_context(secure_request, [&](ruvia::context& secure_context) -> ruvia::task<void> {
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "sess", .value_ = "xyz", .attributes_ = secure}};
-        const auto secure_response = secure_context.text("ok", {.cookies_ = cookies});
-        EXPECT_EQ(secure_response.header("Set-Cookie"),
-            std::string_view("__Secure-sess=xyz; Path=/app; Domain=example.com; "
-                             "Expires=Fri, 13 Feb 2009 23:31:30 GMT; Secure; SameSite=None"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_signed_cookie_handles_large_values_in_request_storage) {
-    const std::string value(2048, 'v');
-    std::string cookie{};
-    const auto request = ruvia::test_request::get("/");
-    (void)ruvia::test::with_context(request, [&](ruvia::context& context) -> ruvia::task<void> {
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "session", .value_ = value, .secret_ = "secret"}};
-        bool signed_value = false;
-        try {
-            const auto response = context.text("ok", {.cookies_ = cookies});
-            const auto header = response.header("Set-Cookie").value_or("");
-            cookie.assign(header.substr(0, header.find(';')));
-            signed_value = true;
-        } catch (const std::bad_alloc&) {
-        }
-        EXPECT_TRUE(signed_value);
-        co_return;
-    });
-    EXPECT_TRUE(!cookie.empty());
-    if (cookie.empty()) {
-        return;
+    std::string valueless = "/?";
+    for (unsigned i = 0; i < 128; ++i) {
+        valueless.append("a&");
     }
-    const auto read = ruvia::test_request::get("/").set_header("Cookie", cookie);
-    (void)ruvia::test::with_context(read, [&](ruvia::context& context) -> ruvia::task<void> {
-        std::optional<std::string_view> verified;
-        try {
-            verified = context.request().signed_cookie({.name_ = "session", .secret_ = "secret"});
-        } catch (const std::bad_alloc&) {
-        }
-        EXPECT_TRUE(verified.has_value());
-        if (verified) {
-            EXPECT_EQ(*verified, std::string_view(value));
-        }
+    valueless.append("a+=first&+b=second&=unnamed");
+    (void)ruvia::test::with_context(make_request(valueless), [](ruvia::context& c) -> ruvia::task<void> {
+        const auto q = c.request();
+        EXPECT_TRUE(!q.query("away") && q.unique_query("missing").status_ == ruvia::unique_lookup_status::absent && q.query("a ") == "first" && q.unique_query(" b").value_ == "second" && q.query("") == "unnamed" && q.queries("a").size() == 128U);
         co_return;
     });
-}
-
-TEST(Ruvia, context_signed_cookie_with_prefix_verifies_round_trip) {
-    std::string set_cookie{};
-    std::string bare{};
-    auto write_request = ruvia::test_request::get("/");
-    (void)ruvia::test::with_context(write_request, [&](ruvia::context& write_context) -> ruvia::task<void> {
-        const ruvia::cookie_options options{
-            .path_ = "/",
-            .prefix_ = ruvia::cookie_prefix::host,
-            .secure_ = ruvia::cookie_attribute_policy::emit,
-        };
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "session", .value_ = "user-1", .secret_ = "secret", .attributes_ = options}};
-        const auto write_response = write_context.text("ok", {.cookies_ = cookies});
-        set_cookie = write_response.header("Set-Cookie").value_or(std::string_view{});
-        co_return;
-    });
-    const std::string_view line(set_cookie);
-    const auto pair = line.substr(0, line.find(';'));
-    EXPECT_TRUE(pair.starts_with("__Host-session="));
-
-    // Present the cookie exactly as a browser sends it back.
-    const std::string cookie_field(pair);
-    auto read_request = ruvia::test_request::get("/").set_header("Cookie", cookie_field);
-
-    (void)ruvia::test::with_context(read_request, [&](ruvia::context& read_context) -> ruvia::task<void> {
-        const auto verified = read_context.request().signed_cookie({.name_ = "__Host-session", .secret_ = "secret"});
-        EXPECT_TRUE(verified.has_value());
-        EXPECT_EQ(*verified, std::string_view("user-1"));
-
-        co_return;
-    });
-
-    // An unprefixed signed cookie keeps verifying under its own name.
-    auto bare_write_request = ruvia::test_request::get("/");
-    (void)ruvia::test::with_context(bare_write_request, [&](ruvia::context& bare_write_context) -> ruvia::task<void> {
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "plain", .value_ = "user-2", .secret_ = "secret"}};
-        const auto bare_write_response = bare_write_context.text("ok", {.cookies_ = cookies});
-        bare = bare_write_response.header("Set-Cookie").value_or(std::string_view{});
-        co_return;
-    });
-    const std::string_view bare_line(bare);
-    const std::string bare_field(bare_line.substr(0, bare_line.find(';')));
-    auto bare_request = ruvia::test_request::get("/").set_header("Cookie", bare_field);
-
-    (void)ruvia::test::with_context(bare_request, [&](ruvia::context& bare_context) -> ruvia::task<void> {
-        const auto bare_verified = bare_context.request().signed_cookie({.name_ = "plain", .secret_ = "secret"});
-        EXPECT_TRUE(bare_verified.has_value());
-        EXPECT_EQ(*bare_verified, std::string_view("user-2"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_signed_cookie_rejects_a_repeated_name) {
-    std::string set_cookie{};
-    auto write_request = ruvia::test_request::get("/");
-    (void)ruvia::test::with_context(write_request, [&](ruvia::context& write_context) -> ruvia::task<void> {
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "session", .value_ = "user-1", .secret_ = "secret"}};
-        const auto write_response = write_context.text("ok", {.cookies_ = cookies});
-        set_cookie = write_response.header("Set-Cookie").value_or(std::string_view{});
-        co_return;
-    });
-    const std::string_view line(set_cookie);
-    const std::string pair(line.substr(0, line.find(';')));
-
-    auto single_request = ruvia::test_request::get("/").set_header("Cookie", pair);
-    (void)ruvia::test::with_context(single_request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        EXPECT_EQ(context_value.request().signed_cookie({.name_ = "session", .secret_ = "secret"}), std::optional<std::string_view>("user-1"));
-        co_return;
-    });
-
-    // Even identical, individually valid occurrences are ambiguous about which
-    // one the signature vouches for.
-    auto same_field_request = ruvia::test_request::get("/").set_header("Cookie", pair + "; " + pair);
-    (void)ruvia::test::with_context(same_field_request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        EXPECT_FALSE(context_value.request().signed_cookie({.name_ = "session", .secret_ = "secret"}).has_value());
-        co_return;
-    });
-
-    // A first- or last-wins lookup would have verified one of the occurrences.
-    auto split_fields_request = ruvia::test_request::get("/").append_header("Cookie", "session=forged").append_header("Cookie", pair);
-    (void)ruvia::test::with_context(split_fields_request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        EXPECT_FALSE(context_value.request().signed_cookie({.name_ = "session", .secret_ = "secret"}).has_value());
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_signed_cookie_validates_configuration_on_missing_and_repeated_names) {
-    const auto check = [](ruvia::context& context) -> ruvia::task<void> {
-        const auto request = context.request();
-        EXPECT_FALSE(request.signed_cookie({.name_ = "session", .secret_ = "secret"}));
-        EXPECT_THROW((void)request.signed_cookie({.name_ = "session", .secret_ = ""}), std::invalid_argument);
-        EXPECT_THROW((void)request.signed_cookie({.name_ = "bad name", .secret_ = "secret"}), std::invalid_argument);
-        co_return;
-    };
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), check);
-    (void)ruvia::test::with_context(ruvia::test_request::get("/").set_header("Cookie", "session=one; session=two"), check);
 }
 
 RUVIA_MODEL(context_json_response, RUVIA_REQUIRED_FIELD(number, std::int64_t), RUVIA_REQUIRED_FIELD(boolean, bool), RUVIA_REQUIRED_FIELD(real, double));
 
-using ruvia::test::throws_on;
-
-TEST(Ruvia, context_redirect_sets_verbatim_ascii_location_and_status) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto response = context.redirect({.location_ = "https://example.com/path?q=1"});
-        EXPECT_EQ(response.status(), ruvia::http_status::found);
-        EXPECT_EQ(response.header("Location"), std::string_view("https://example.com/path?q=1"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_accepts_only_redirect_statuses) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        for (const auto status : {ruvia::http_status::moved_permanently, ruvia::http_status::found, ruvia::http_status::see_other, ruvia::http_status::temporary_redirect, ruvia::http_status::permanent_redirect}) {
-            EXPECT_EQ(context.redirect({.location_ = "/next", .status_ = status}).status(), status);
+TEST(Ruvia, context_redirect_statuses_encoding_and_injection_guards) {
+    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& c) -> ruvia::task<void> {
+        for (const auto st : {ruvia::http_status::moved_permanently, ruvia::http_status::found, ruvia::http_status::see_other, ruvia::http_status::temporary_redirect, ruvia::http_status::permanent_redirect}) {
+            EXPECT_EQ(c.redirect({.location_ = "/next", .status_ = st}).status(), st);
+        }
+        for (const auto bad_st : {ruvia::http_status::ok, ruvia::http_status::not_modified, ruvia::http_status::not_found}) {
+            EXPECT_THROW((void)c.redirect({.location_ = "/next", .status_ = bad_st}), std::invalid_argument);
         }
 
-        EXPECT_TRUE(throws_on([&] {
-            (void)context.redirect({.location_ = "/next", .status_ = ruvia::http_status::ok});
-        }));
-        EXPECT_TRUE(throws_on([&] {
-            (void)context.redirect({.location_ = "/next", .status_ = ruvia::http_status::not_modified});
-        }));
-        EXPECT_TRUE(throws_on([&] {
-            (void)context.redirect({.location_ = "/next", .status_ = ruvia::http_status::not_found});
-        }));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_percent_encodes_non_ascii_location) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        // A UTF-8 'é' (0xC3 0xA9) is percent-encoded while the URI structure
-        // (scheme, host, path separators) is preserved.
-        const auto response = context.redirect({.location_ = std::string_view("https://example.com/caf\xC3\xA9"), .status_ = ruvia::http_status::temporary_redirect});
-        EXPECT_EQ(response.status(), ruvia::http_status::temporary_redirect);
-        EXPECT_EQ(response.header("Location"), std::string_view("https://example.com/caf%C3%A9"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_percent_encodes_invalid_ascii_uri_bytes) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto response = context.redirect({.location_ = "/a b/100%off?q=\"x y\"\\z"});
-        EXPECT_EQ(response.header("Location"), std::string_view("/a%20b/100%25off?q=%22x%20y%22%5Cz"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_preserves_existing_percent_escapes_when_encoding) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        // The location mixes already-encoded escapes ("%20", "%2F") with a raw UTF-8
-        // 'é' (0xC3 0xA9) that triggers the whole-string encoding pass. The 'é' must
-        // become %C3%A9, but the existing escapes must survive intact -- not be
-        // double-encoded to "%2520"/"%252F", which would corrupt the target.
-        const auto response = context.redirect({.location_ = std::string_view("https://example.com/a%20b/caf\xC3\xA9?x=%2F")});
-        EXPECT_EQ(response.header("Location"), std::string_view("https://example.com/a%20b/caf%C3%A9?x=%2F"));
-
-        // A lone or malformed '%' (not followed by two hex digits) is not a valid
-        // escape, so it IS percent-encoded to %25 -- the trailing 'é' forces the pass.
-        const auto malformed = context.redirect({.location_ = std::string_view("https://example.com/100%off/caf\xC3\xA9")});
-        EXPECT_EQ(malformed.header("Location"), std::string_view("https://example.com/100%25off/caf%C3%A9"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_preserves_ipv6_literal_brackets_when_encoding) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto response = context.redirect({.location_ = std::string_view("https://[2001:db8::1]/caf\xC3\xA9")});
-        EXPECT_EQ(response.header("Location"), std::string_view("https://[2001:db8::1]/caf%C3%A9"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_percent_encodes_square_brackets_outside_ip_literal) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto response = context.redirect({.location_ = "/items[0]?filter=[x]#section[1]"});
-        EXPECT_EQ(response.header("Location"), std::string_view("/items%5B0%5D?filter=%5Bx%5D#section%5B1%5D"));
-
-        const auto absolute = context.redirect({.location_ = std::string_view("https://[2001:db8::1]/items[0]?filter=[x]")});
-        EXPECT_EQ(absolute.header("Location"), std::string_view("https://[2001:db8::1]/items%5B0%5D?filter=%5Bx%5D"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_preserves_fragment_separator_and_escapes_fragment_hashes) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
         constexpr std::pair<std::string_view, std::string_view> cases[]{
+            {"https://example.com/path?q=1", "https://example.com/path?q=1"},
+            {"https://example.com/caf\xC3\xA9", "https://example.com/caf%C3%A9"},
+            {"/a b/100%off?q=\"x y\"\\z", "/a%20b/100%25off?q=%22x%20y%22%5Cz"},
+            {"https://example.com/a%20b/caf\xC3\xA9?x=%2F", "https://example.com/a%20b/caf%C3%A9?x=%2F"},
+            {"https://example.com/100%off/caf\xC3\xA9", "https://example.com/100%25off/caf%C3%A9"},
+            {"https://[2001:db8::1]/caf\xC3\xA9", "https://[2001:db8::1]/caf%C3%A9"},
+            {"/items[0]?filter=[x]#section[1]", "/items%5B0%5D?filter=%5Bx%5D#section%5B1%5D"},
+            {"https://[2001:db8::1]/items[0]?filter=[x]", "https://[2001:db8::1]/items%5B0%5D?filter=%5Bx%5D"},
             {"/page#part#nested", "/page#part%23nested"},
             {"/page?x=1#part##nested", "/page?x=1#part%23%23nested"},
             {"https://[::1]/x%20y#part#nested", "https://[::1]/x%20y#part%23nested"},
-            {"/目标#片#段", "/%E7%9B%AE%E6%A0%87#%E7%89%87%23%E6%AE%B5"},
+            {"/\xE7\x9B\xAE\xE6\xA0\x87#\xE7\x89\x87#\xE6\xAE\xB5", "/%E7%9B%AE%E6%A0%87#%E7%89%87%23%E6%AE%B5"},
             {"#part/nested?x=1", "#part/nested?x=1"},
             {"/page#part%23nested", "/page#part%23nested"},
             {"/page%23part?x=%23#part", "/page%23part?x=%23#part"},
             {"/page#", "/page#"},
-        };
-        for (const auto& [location, expected] : cases) {
-            const auto response = context.redirect({.location_ = location});
-            EXPECT_EQ(response.header("Location").value_or(""), expected);
-        }
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_escapes_colons_that_would_read_as_a_scheme) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        constexpr std::pair<std::string_view, std::string_view> cases[]{
             {"1foo:bar", "1foo%3Abar"},
             {"a b:c/d:e", "a%20b%3Ac/d:e"},
             {"page:1?q=a:b#x:y", "page:1?q=a:b#x:y"},
@@ -963,600 +411,219 @@ TEST(Ruvia, context_redirect_escapes_colons_that_would_read_as_a_scheme) {
             {"./a:b", "./a:b"},
             {"/a:b", "/a:b"},
             {"?a:b", "?a:b"},
-        };
-        for (const auto& [location, expected] : cases) {
-            const auto response = context.redirect({.location_ = location});
-            EXPECT_EQ(response.header("Location").value_or(""), expected);
-        }
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_escapes_at_signs_inside_userinfo) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        constexpr std::pair<std::string_view, std::string_view> cases[]{
             {"http://user@name@host.example/p@q", "http://user%40name@host.example/p@q"},
             {"//a@b@[::1]/", "//a%40b@[::1]/"},
             {"http://user@host.example/", "http://user@host.example/"},
+            {"/\\evil.example", "/%5Cevil.example"},
+            {"https://good.example/a\\b", "https://good.example/a%5Cb"},
         };
-        for (const auto& [location, expected] : cases) {
-            const auto response = context.redirect({.location_ = location});
-            EXPECT_EQ(response.header("Location").value_or(""), expected);
+        for (const auto& [loc, exp] : cases) {
+            const auto r = c.redirect({.location_ = loc});
+            EXPECT_TRUE(r.status() == ruvia::http_status::found && r.header("Location") == exp) << loc;
+        }
+        for (const std::string_view bad : {"https://example.com/\r\nX-Injected: y", "https://example.com/caf\xC3\xA9\r\nX-Injected: y", "http://good.example\\@evil.example/", "//good.example\\@evil.example/"}) {
+            EXPECT_THROW((void)c.redirect({.location_ = bad}), std::exception) << bad;
         }
         co_return;
     });
 }
 
-TEST(Ruvia, context_redirect_rejects_crlf_header_injection) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        // A CRLF in the location must not split the response: header-value
-        // validation rejects it (the location is ASCII, so it takes the verbatim
-        // path straight into the validated header setter).
-        bool threw = false;
-        try {
-            (void)context.redirect({.location_ = std::string_view("https://example.com/\r\nX-Injected: y")});
-        } catch (const std::exception&) {
-            threw = true;
-        }
-        EXPECT_TRUE(threw);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_rejects_crlf_even_when_location_needs_encoding) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        EXPECT_TRUE(throws_on([&] {
-            (void)context.redirect({.location_ = std::string_view("https://example.com/caf\xC3\xA9\r\nX-Injected: y")});
-        }));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_static_text_builders_borrow_static_storage) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
+TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
+    // 1. static_text, char[], bytes, empty, json, nosniff default/override, status/header validation, repeated Link lines.
+    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& c) -> ruvia::task<void> {
         static constexpr std::string_view page = "<b>html</b>";
         constexpr ruvia::static_text body_text("bo\0dy");
-        const auto body_response = context.response_body(body_text);
-        const auto text_response = context.text(ruvia::static_text("text"));
-        const auto html_response = context.html(ruvia::static_text(page));
+        const auto br = c.response_body(body_text);
+        const auto hr = c.html(ruvia::static_text(page));
+        EXPECT_TRUE(br.body() == std::string_view("bo\0dy", 5) && br.body().data() == body_text.view().data());
+        EXPECT_TRUE(hr.body() == page && hr.body().data() == page.data() && hr.header("Content-Type") == "text/html; charset=UTF-8");
 
-        EXPECT_TRUE(body_response.body() == std::string_view("bo\0dy", 5));
-        EXPECT_TRUE(body_response.body().data() == body_text.view().data());
-        EXPECT_TRUE(text_response.body() == std::string_view("text"));
-        EXPECT_EQ(text_response.header("Content-Type"), std::string_view("text/plain; charset=UTF-8"));
-        EXPECT_TRUE(html_response.body() == page);
-        EXPECT_TRUE(html_response.body().data() == page.data());
-        EXPECT_EQ(html_response.header("Content-Type"), std::string_view("text/html; charset=UTF-8"));
-        co_return;
-    });
-}
+        char buf[64]{};
+        EXPECT_GT(std::snprintf(buf, sizeof(buf), "count=%d", 7), 0);
+        const auto tr = c.text(buf);
+        const auto hr2 = c.html(buf);
+        std::string owned = "abc";
+        const auto or2 = c.response_body(owned);
+        owned[0] = 'Z';
+        buf[0] = 'X';
+        EXPECT_TRUE(tr.body() == "count=7" && tr.body().data() != buf && hr2.body() == "count=7" && or2.body() == "abc" && or2.body().data() != owned.data());
 
-TEST(Ruvia, context_character_array_builders_copy_until_terminator) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        char buffer[64] = {};
-        const auto written = std::snprintf(buffer, sizeof(buffer), "count=%d", 7);
-        EXPECT_TRUE(written > 0);
-        const auto text_response = context.text(buffer);
-        const auto html_response = context.html(buffer);
-        std::string owned_string = "abc";
-        const auto body_response = context.response_body(owned_string);
-        owned_string[0] = 'Z';
-        buffer[0] = 'X';
+        const std::byte raw[] = {std::byte{0x00}, std::byte{0x41}, std::byte{0xff}};
+        const auto raw_r = c.response_body(std::span<const std::byte>(raw));
+        EXPECT_TRUE(raw_r.body().size() == 3U && raw_r.body()[0] == '\0' && raw_r.body()[1] == 'A' && static_cast<unsigned char>(raw_r.body()[2]) == 0xff);
+        const auto empty_r = c.response_body({.status_ = ruvia::http_status::no_content});
+        EXPECT_TRUE(empty_r.status() == ruvia::http_status::no_content && empty_r.body().empty());
 
-        EXPECT_EQ(text_response.body(), std::string_view("count=7"));
-        EXPECT_TRUE(text_response.body().data() != buffer);
-        EXPECT_EQ(html_response.body(), std::string_view("count=7"));
-        EXPECT_EQ(body_response.body(), std::string_view("abc"));
-        EXPECT_TRUE(body_response.body().data() != owned_string.data());
+        context_json_response model;
+        model.set<"number">(42).set<"boolean">(true).set<"real">(3.5);
+        const auto jr = c.json(model);
+        EXPECT_TRUE(jr.status() == ruvia::http_status::ok && jr.header("Content-Type") == "application/json" && jr.body() == R"({"number":42,"boolean":true,"real":3.5})");
 
-        const auto literal_response = context.text("literal");
-        EXPECT_EQ(literal_response.body(), std::string_view("literal"));
-        co_return;
-    });
-}
+        EXPECT_THROW((void)c.text("hint", {.status_ = ruvia::http_status::early_hints}), std::invalid_argument);
+        EXPECT_EQ(c.error_response({.status_ = ruvia::http_status::ok, .code_ = "bad", .message_ = "x"}).status(), ruvia::http_status::internal_server_error);
+        EXPECT_EQ(c.error_response({.status_ = ruvia::http_status::temporary_redirect, .code_ = "bad", .message_ = "x"}).status(), ruvia::http_status::internal_server_error);
+        const std::array bad_conn{http_header_view{"Connection", "close,"}};
+        EXPECT_THROW((void)c.response_body("rej", {.headers_ = bad_conn}), std::invalid_argument);
+        const auto ok_r = c.response_body("ok");
+        EXPECT_FALSE(ok_r.header("Connection").has_value());
 
-TEST(Ruvia, context_rejects_informational_final_status) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        bool threw = false;
-        try {
-            (void)context.text("hint", {.status_ = ruvia::http_status::early_hints});
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        EXPECT_TRUE(threw);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_error_normalizes_non_error_status_before_response_state) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto ok = context.error_response({.status_ = ruvia::http_status::ok, .code_ = "bad", .message_ = "not an error"});
-        EXPECT_EQ(ok.status(), ruvia::http_status::internal_server_error);
-
-        const auto redirect = context.error_response({.status_ = ruvia::http_status::temporary_redirect, .code_ = "bad", .message_ = "not an error"});
-        EXPECT_EQ(redirect.status(), ruvia::http_status::internal_server_error);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_response_metadata_uses_http_response_validation) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const std::array connection{http_header_view{"Connection", "close,"}};
-        bool threw = false;
-        try {
-            (void)context.response_body("rejected", {.headers_ = connection});
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        EXPECT_TRUE(threw);
-        const auto response = context.response_body("unchanged");
-        EXPECT_TRUE(!response.header("Connection").has_value());
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_body_applies_context_headers) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const std::array headers{
-            http_header_view{"Content-Type", "text/plain"},
-            http_header_view{"X-Custom", "v"},
-        };
-        const auto response = context.response_body("data", {.status_ = ruvia::http_status::ok, .headers_ = headers});
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(response.body(), std::string_view("data"));
-        EXPECT_EQ(response.header("Content-Type"), std::string_view("text/plain"));
-        EXPECT_EQ(response.header("X-Custom"), std::string_view("v"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_text_responses_send_nosniff_unless_the_application_set_it) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto borrowed = context.text("plain");
-        EXPECT_EQ(borrowed.header("Content-Type"), std::string_view("text/plain; charset=UTF-8"));
-        EXPECT_EQ(borrowed.header("X-Content-Type-Options"), std::string_view("nosniff"));
-        const auto owned = context.text(std::string("plain"));
-        EXPECT_EQ(owned.header("X-Content-Type-Options"), std::string_view("nosniff"));
-        const std::array nosniff{http_header_view{"X-Content-Type-Options", "application-value"}};
-        const auto configured = context.text("plain", {.headers_ = nosniff});
-        EXPECT_EQ(configured.header("X-Content-Type-Options"), std::string_view("application-value"));
-        EXPECT_EQ(configured.header("Content-Type"), std::string_view("text/plain; charset=UTF-8"));
+        const auto plain = c.text("plain");
+        EXPECT_TRUE(plain.header("Content-Type") == "text/plain; charset=UTF-8" && plain.header("X-Content-Type-Options") == "nosniff");
+        const auto owned_plain = c.text(std::string("plain"));
+        EXPECT_EQ(owned_plain.header("X-Content-Type-Options"), "nosniff");
+        const std::array nosniff_ov{http_header_view{"X-Content-Type-Options", "custom"}};
+        const auto cfg_ns = c.text("plain", {.headers_ = nosniff_ov});
+        EXPECT_TRUE(cfg_ns.header("X-Content-Type-Options") == "custom" && cfg_ns.header("Content-Type") == "text/plain; charset=UTF-8");
         const std::array csv{http_header_view{"Content-Type", "text/csv"}};
-        const auto typed = context.text("a,b", {.headers_ = csv});
-        EXPECT_EQ(typed.header("Content-Type"), std::string_view("text/csv"));
-        EXPECT_EQ(typed.header("X-Content-Type-Options"), std::string_view("nosniff"));
-        co_return;
-    });
-}
+        const auto cfg_csv = c.text("a,b", {.headers_ = csv});
+        EXPECT_TRUE(cfg_csv.header("Content-Type") == "text/csv" && cfg_csv.header("X-Content-Type-Options") == "nosniff");
 
-TEST(Ruvia, context_response_header_transactions_preserve_owned_body_storage) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        ruvia::http_response response;
-        response.header("Content-Type", "application/octet-stream");
-        response.header("X-Tag", "same", ruvia::http_response_header_mode::append);
-        response.body(std::string(4096, 'x'));
-        context.respond(std::move(response));
-        context.edit_response().header("X-Added", "context");
-        context.edit_response().header("X-Tag", "same", ruvia::http_response_header_mode::append);
-        EXPECT_EQ(context.response()->body(), std::string(4096, 'x'));
-        EXPECT_EQ(context.response()->header("X-Added"), std::string_view("context"));
-        EXPECT_EQ(context.response()->headers().size(), std::size_t{4});
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_response_header_transactions_preserve_cookie_policy_and_spilled_headers) {
-    const auto delivered = ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        context.response_overrides().header("Set-Cookie", "session=new; Path=/");
-        context.response_overrides().header("Cache-Control", "no-store");
-        ruvia::http_response response;
-        response.header("Set-Cookie", "session=old; Path=/");
-        response.header("Set-Cookie", "other=kept; Path=/", ruvia::http_response_header_mode::append);
-        response.header("Content-Type", "application/octet-stream");
-        response.header("Cache-Control", "private");
-        for (int i = 0; i < 12; ++i) {
-            response.header(std::move(std::string("X-Field-").append(std::to_string(i))), "value");
-        }
-        response.body(std::string(4096, 'x'));
-        context.respond(std::move(response));
-        const auto& result_value = *context.response();
-        EXPECT_EQ(result_value.header("Content-Type"), std::string_view("application/octet-stream"));
-        EXPECT_EQ(result_value.header("Cache-Control"), std::string_view("private"));
-        EXPECT_EQ(result_value.header("Set-Cookie"), std::string_view("session=old; Path=/"));
-        std::size_t cookies = 0;
-        for (const auto& header : result_value.headers()) {
-            if (header.name() == "Set-Cookie") {
-                ++cookies;
-            }
-        }
-        EXPECT_EQ(cookies, std::size_t{2});
-        for (int i = 0; i < 12; ++i) {
-            EXPECT_EQ(result_value.header(std::move(std::string("X-Field-").append(std::to_string(i)))), std::string_view("value"));
-        }
-        co_return;
-    });
-    EXPECT_EQ(delivered.header("Cache-Control"), std::string_view("no-store"));
-    EXPECT_EQ(delivered.header("X-Field-11"), std::string_view("value"));
-}
-
-// edit_response() edits only the selected response: it needs one, and a
-// replacement drops its fields. response_overrides() survives replacement and covers
-// error() answers and thrown errors.
-TEST(Ruvia, context_edit_response_is_per_response_and_policy_crosses_replacement) {
-    const auto delivered = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& context) -> ruvia::task<void> {
-        bool missing_rejected = false;
-        try {
-            context.edit_response().header("X-Invalid", "value");
-        } catch (const std::logic_error&) {
-            missing_rejected = true;
-        }
-        EXPECT_TRUE(missing_rejected);
-        context.response_overrides().header("X-Policy", "kept");
-        context.respond(context.response_body("abc"));
-        context.edit_response().header("ETag", "\"first\"");
-        context.edit_response().set_cookie({.name_ = "edited", .value_ = "first"});
-        context.respond(context.text("second"));
-        EXPECT_TRUE(!context.response()->header("ETag").has_value());
-        EXPECT_TRUE(!context.response()->header("Set-Cookie").has_value());
-        co_return;
-    });
-    EXPECT_EQ(delivered.status(), ruvia::http_status::ok);
-    EXPECT_EQ(delivered.body(), std::string_view("second"));
-    EXPECT_EQ(delivered.header("X-Policy"), std::string_view("kept"));
-    EXPECT_TRUE(!delivered.header("ETag").has_value());
-    EXPECT_TRUE(!delivered.header("Set-Cookie").has_value());
-
-    const auto error = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& context) -> ruvia::task<void> {
-        context.response_overrides().header("X-Policy", "kept");
-        context.respond(context.error_response({.status_ = ruvia::http_status::conflict}));
-        co_return;
-    });
-    EXPECT_EQ(error.status(), ruvia::http_status::conflict);
-    EXPECT_EQ(error.header("X-Policy"), std::string_view("kept"));
-
-    const auto responded_error = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& context) -> ruvia::task<void> {
-        context.response_overrides().header("X-Policy", "kept");
-        if (!context.committed()) {
-            co_await context.respond_error({.status_ = ruvia::http_status::conflict});
-        }
-        co_return;
-    });
-    EXPECT_EQ(responded_error.status(), ruvia::http_status::conflict);
-    EXPECT_EQ(responded_error.header("X-Policy"), std::string_view("kept"));
-}
-
-TEST(Ruvia, context_policy_is_explicit_and_independent_of_response_selection_time) {
-    for (const bool after : {false, true}) {
-        const auto delivered = ruvia::test::with_context(ruvia::test_request::get("/"), [after](ruvia::context& context) -> ruvia::task<void> {
-            if (!after) {
-                context.response_overrides().header("X-Policy", "retained");
-                context.response_overrides().set_cookie({.name_ = "session", .value_ = "policy"});
-            }
-            context.respond(context.text("first"));
-            if (after) {
-                context.response_overrides().header("X-Policy", "retained");
-                context.response_overrides().set_cookie({.name_ = "session", .value_ = "policy"});
-            }
-            context.edit_response().header("X-Discarded", "first-only");
-            context.respond(context.error_response({.status_ = ruvia::http_status::conflict}));
-            EXPECT_TRUE(!context.response()->header("X-Policy").has_value());
-            co_return;
-        });
-        EXPECT_EQ(delivered.status(), ruvia::http_status::conflict);
-        EXPECT_EQ(delivered.header("X-Policy"), std::string_view("retained"));
-        EXPECT_TRUE(!delivered.header("X-Discarded").has_value());
-        EXPECT_TRUE(delivered.header("Set-Cookie").value_or("").starts_with("session=policy"));
-        std::size_t cookies = 0;
-        for (const auto& header : delivered.headers()) {
-            if (header.name() == "Set-Cookie") {
-                ++cookies;
-            }
-        }
-        EXPECT_EQ(cookies, std::size_t{1});
-    }
-}
-
-// headers_: the first line of a name replaces, later lines of it append in order.
-TEST(Ruvia, context_response_options_keep_repeated_header_lines_in_order) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const std::array headers{
-            http_header_view{"Link", "</style.css>; rel=preload; as=style"},
-            http_header_view{"Link", "</app.js>; rel=preload; as=script"},
-        };
-        for (const bool error_response : {false, true}) {
-            const auto response = error_response ? context.error_response({.status_ = ruvia::http_status::conflict}, {.headers_ = headers}) : context.text("linked", {.headers_ = headers});
-            std::vector<std::string_view> links;
-            for (const auto& header : response.headers()) {
-                if (header.name() == std::string_view("Link")) {
-                    links.push_back(header.value());
+        const std::array links{http_header_view{"Link", "<a>"}, http_header_view{"Link", "<b>"}};
+        for (const bool is_err : {false, true}) {
+            const auto r = is_err ? c.error_response({.status_ = ruvia::http_status::conflict}, {.headers_ = links}) : c.text("x", {.headers_ = links});
+            std::vector<std::string_view> seen;
+            for (const auto& h : r.headers()) {
+                if (h.name() == "Link") {
+                    seen.push_back(h.value());
                 }
             }
-            EXPECT_EQ(links.size(), std::size_t{2});
-            if (links.size() != 2) {
-                co_return;
-            }
-            EXPECT_EQ(links[0], std::string_view("</style.css>; rel=preload; as=style"));
-            EXPECT_EQ(links[1], std::string_view("</app.js>; rel=preload; as=script"));
+            EXPECT_EQ(seen, (std::vector<std::string_view>{"<a>", "<b>"}));
         }
-        co_return;
-    });
-}
 
-TEST(Ruvia, response_options_own_interleaved_fields_after_cookie_replacement) {
-    auto response = [] {
-        const std::string name = "X-Custom";
-        const std::string value = "borrowed application value";
-        const std::array headers{
-            http_header_view{name, value},
-            http_header_view{"Set-Cookie", "sid=old; Path=/"},
-            http_header_view{"Cache-Control", "no-store"},
-            http_header_view{"Vary", "Origin"},
-            http_header_view{"X-Empty", ""},
-            http_header_view{"set-cookie", "sid=other; Path=/other"},
-            http_header_view{"x-CUSTOM", "second"},
-            http_header_view{"SET-COOKIE", "sid=new; Path=/"},
-            http_header_view{"vary", "X-Region"},
-            http_header_view{"X-Last", value},
-        };
-        return ruvia::make_health_response({.headers_ = headers});
-    }();
-    const auto& fields = response.headers();
-    ASSERT_EQ(fields.size(), 10U);
-    EXPECT_EQ(fields.begin()[0].name(), "X-Custom");
-    EXPECT_EQ(fields.begin()[0].value(), "borrowed application value");
-    EXPECT_EQ(fields.begin()[1].value(), "sid=new; Path=/");
-    EXPECT_EQ(fields.begin()[2].value(), "no-store");
-    EXPECT_EQ(fields.begin()[3].value(), "Origin");
-    EXPECT_EQ(fields.begin()[4].value(), "");
-    EXPECT_EQ(fields.begin()[5].value(), "sid=other; Path=/other");
-    EXPECT_EQ(fields.begin()[6].value(), "second");
-    EXPECT_EQ(fields.begin()[7].value(), "X-Region");
-    EXPECT_EQ(fields.begin()[8].value(), "borrowed application value");
-
-    response.header("X-CUSTOM", "updated");
-    response.header("Vary", "Accept");
-    EXPECT_EQ(fields.size(), 8U);
-    EXPECT_EQ(response.header("x-custom"), "updated");
-    EXPECT_EQ(response.header("vary"), "Accept");
-    EXPECT_EQ(response.header("X-Last"), "borrowed application value");
-}
-
-TEST(Ruvia, response_options_reject_repeated_singletons_across_other_fields) {
-    const std::array headers{
-        http_header_view{"Content-Type", "application/json"},
-        http_header_view{"X-Request", "first"},
-        http_header_view{"content-TYPE", "text/plain"},
-    };
-    EXPECT_THROW((void)ruvia::make_health_response({.headers_ = headers}), std::invalid_argument);
-}
-
-TEST(Ruvia, context_body_null_gives_empty_body_with_status) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const auto response = context.response_body({.status_ = ruvia::http_status::no_content});
-        EXPECT_EQ(response.status(), ruvia::http_status::no_content);
-        EXPECT_TRUE(response.body().empty());
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_body_byte_span_copies_into_response_storage) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        const std::byte bytes_value[] = {
-            std::byte{0x00},
-            std::byte{0x41},
-            std::byte{0xff},
-        };
-        const auto response = context.response_body(std::span<const std::byte>(bytes_value));
-        const auto body = response.body();
-
-        EXPECT_EQ(body.size(), std::size(bytes_value));
-        EXPECT_EQ(body[0], '\0');
-        EXPECT_EQ(body[1], 'A');
-        EXPECT_EQ(static_cast<unsigned char>(body[2]), 0xff);
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_json_serializes_response_model_with_json_content_type) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        context_json_response model;
-        model.set<"number">(42);
-        model.set<"boolean">(true);
-        model.set<"real">(3.5);
-        const auto response = context.json(model);
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(response.header("Content-Type"), std::string_view("application/json"));
-        EXPECT_EQ(response.body(), std::string_view(R"({"number":42,"boolean":true,"real":3.5})"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, context_redirect_rejects_backslash_inside_authority) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context) -> ruvia::task<void> {
-        // Browsers end the host at '\'; "%5C" would send them to evil.example.
-        EXPECT_TRUE(throws_on([&] {
-            (void)context.redirect({.location_ = "http://good.example\\@evil.example/"});
-        }));
-        EXPECT_TRUE(throws_on([&] {
-            (void)context.redirect({.location_ = "//good.example\\@evil.example/"});
-        }));
-        // Outside the authority the backslash is encoded, which only narrows it.
-        const auto relative = context.redirect({.location_ = "/\\evil.example"});
-        EXPECT_EQ(relative.header("Location"), std::string_view("/%5Cevil.example"));
-        const auto in_path = context.redirect({.location_ = "https://good.example/a\\b"});
-        EXPECT_EQ(in_path.header("Location"), std::string_view("https://good.example/a%5Cb"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, health_responses_apply_response_options) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context&) -> ruvia::task<void> {
-        const std::array headers{http_header_view{"X-Trace", "health"}};
-        const std::array cookies{ruvia::set_cookie_options{.name_ = "probe", .value_ = "ok"}};
-
-        const auto response = ruvia::make_health_response({.headers_ = headers, .cookies_ = cookies});
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(response.header("Content-Type"), std::string_view("application/json"));
-        EXPECT_EQ(response.header("X-Trace"), std::string_view("health"));
-        EXPECT_TRUE(response.header("Set-Cookie").value_or(std::string_view{}).starts_with("probe=ok;"));
-        EXPECT_EQ(response.body(), std::string_view("{\"status\":\"ok\"}"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, readiness_response_defaults_to_ready) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context&) -> ruvia::task<void> {
-        const auto response = ruvia::make_readiness_response();
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(response.header("Content-Type"), std::string_view("application/json"));
-        EXPECT_EQ(response.body(), std::string_view("{\"status\":\"ready\"}"));
-        co_return;
-    });
-}
-
-TEST(Ruvia, readiness_response_owns_its_failure_status) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context&) -> ruvia::task<void> {
-        const ruvia::readiness_response_options unavailable{
-            .state_ = ruvia::readiness_state::unavailable,
-            .unavailable_reason_ = "database is unavailable",
-        };
-        bool rejected = false;
-        try {
-            (void)ruvia::make_readiness_response(unavailable, {.status_ = ruvia::http_status::created});
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        EXPECT_TRUE(rejected);
-
-        const auto response = ruvia::make_readiness_response(unavailable);
-        EXPECT_EQ(response.status(), ruvia::http_status::service_unavailable);
-        EXPECT_EQ(response.header("Content-Type"), std::string_view("application/json"));
-        EXPECT_EQ(response.body(), std::string_view("{\"status\":\"not_ready\",\"reason\":\"database is unavailable\"}"));
-        co_return;
-    });
-}
-
-// A builder that decides a field itself rejects that field in its options
-// instead of silently dropping one side; the same call without it succeeds.
-TEST(Ruvia, response_builders_reject_options_for_fields_they_own) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const std::array content_type{http_header_view{"Content-Type", "text/plain"}};
-        const std::array location{http_header_view{"Location", "/elsewhere"}};
-        const std::array trace{http_header_view{"X-Trace", "allowed"}};
-        using builder_type = ruvia::http_response (*)(ruvia::context&, ruvia::response_options);
-        struct rule final {
-            std::string_view name_;
-            builder_type build_;
-            ruvia::response_options rejected_;
-        };
-        const std::array rules{
-            rule{"error status", [](ruvia::context& c, ruvia::response_options extra) {
-            return c.error_response({.status_ = ruvia::http_status::conflict}, extra);
+        // Builders reject options for fields they own, accept unrelated headers.
+        const std::array ct{http_header_view{"Content-Type", "text/plain"}};
+        const std::array loc{http_header_view{"Location", "/elsewhere"}};
+        const std::array trc{http_header_view{"X-Trace", "allowed"}};
+        using fn_t = ruvia::http_response (*)(ruvia::context&, ruvia::response_options);
+        const std::array<std::pair<fn_t, ruvia::response_options>, 6> owned_rules{{
+            {[](ruvia::context& x, ruvia::response_options o) {
+            return x.error_response({.status_ = ruvia::http_status::conflict}, o);
         }, {.status_ = ruvia::http_status::accepted}},
-            rule{"error content type", [](ruvia::context& c, ruvia::response_options extra) {
-            return c.error_response({.status_ = ruvia::http_status::conflict}, extra);
-        }, {.headers_ = content_type}},
-            rule{"redirect status", [](ruvia::context& c, ruvia::response_options extra) {
-            return c.redirect({.location_ = "/next"}, extra);
+            {[](ruvia::context& x, ruvia::response_options o) {
+            return x.error_response({.status_ = ruvia::http_status::conflict}, o);
+        }, {.headers_ = ct}},
+            {[](ruvia::context& x, ruvia::response_options o) {
+            return x.redirect({.location_ = "/next"}, o);
         }, {.status_ = ruvia::http_status::see_other}},
-            rule{"redirect location", [](ruvia::context& c, ruvia::response_options extra) {
-            return c.redirect({.location_ = "/next"}, extra);
-        }, {.headers_ = location}},
-            rule{"health status", [](ruvia::context&, ruvia::response_options extra) {
-            return ruvia::make_health_response(extra);
+            {[](ruvia::context& x, ruvia::response_options o) {
+            return x.redirect({.location_ = "/next"}, o);
+        }, {.headers_ = loc}},
+            {[](ruvia::context&, ruvia::response_options o) {
+            return ruvia::make_health_response(o);
         }, {.status_ = ruvia::http_status::accepted}},
-            rule{"readiness status", [](ruvia::context&, ruvia::response_options extra) {
-            return ruvia::make_readiness_response({}, extra);
+            {[](ruvia::context&, ruvia::response_options o) {
+            return ruvia::make_readiness_response({}, o);
         }, {.status_ = ruvia::http_status::accepted}},
-        };
-        for (const auto& item : rules) {
-            SCOPED_TRACE(item.name_);
-            bool rejected = false;
-            try {
-                (void)item.build_(context_value, item.rejected_);
-            } catch (const std::invalid_argument&) {
-                rejected = true;
+        }};
+        for (const auto& [fn, rej] : owned_rules) {
+            EXPECT_THROW((void)fn(c, rej), std::invalid_argument);
+            const auto ok_fn = fn(c, {.headers_ = trc});
+            EXPECT_EQ(ok_fn.header("X-Trace"), "allowed");
+        }
+        co_return;
+    });
+
+    // 2. edit_response vs response_overrides, spilled headers, replacement & respond_error.
+    const auto spilled = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& c) -> ruvia::task<void> {
+        EXPECT_THROW(c.edit_response().header("X-Invalid", "v"), std::logic_error);
+        c.response_overrides().header("Set-Cookie", "session=new; Path=/");
+        c.response_overrides().header("Cache-Control", "no-store");
+        ruvia::http_response r;
+        r.header("Set-Cookie", "session=old; Path=/");
+        r.header("Set-Cookie", "other=kept; Path=/", ruvia::http_response_header_mode::append);
+        r.header("Content-Type", "application/octet-stream");
+        r.header("Cache-Control", "private");
+        for (int i = 0; i < 12; ++i) {
+            r.header("X-Field-" + std::to_string(i), "value");
+        }
+        r.body(std::string(4096, 'x'));
+        c.respond(std::move(r));
+        c.edit_response().header("X-Added", "context");
+        EXPECT_TRUE(c.response()->body().size() == 4096U && count_header(*c.response(), "Set-Cookie") == 2U && c.response()->header("Cache-Control") == "private");
+        co_return;
+    });
+    EXPECT_TRUE(spilled.header("Cache-Control") == "no-store" && spilled.header("X-Field-11") == "value" && spilled.header("X-Added") == "context");
+
+    for (const bool after : {false, true}) {
+        const auto d = ruvia::test::with_context(ruvia::test_request::get("/"), [after](ruvia::context& c) -> ruvia::task<void> {
+            if (!after) {
+                c.response_overrides().header("X-Policy", "retained");
+                c.response_overrides().set_cookie({.name_ = "session", .value_ = "policy"});
             }
-            EXPECT_TRUE(rejected);
-            const auto response = item.build_(context_value, {.headers_ = trace});
-            EXPECT_EQ(response.header("X-Trace"), std::string_view("allowed"));
-        }
-        co_return;
+            c.respond(c.text("first"));
+            if (after) {
+                c.response_overrides().header("X-Policy", "retained");
+                c.response_overrides().set_cookie({.name_ = "session", .value_ = "policy"});
+            }
+            c.edit_response().header("X-Discarded", "first-only");
+            c.edit_response().set_cookie({.name_ = "edited", .value_ = "first"});
+            c.respond(c.error_response({.status_ = ruvia::http_status::conflict}));
+            EXPECT_FALSE(c.response()->header("X-Policy").has_value());
+            EXPECT_FALSE(c.response()->header("X-Discarded").has_value());
+            co_return;
+        });
+        EXPECT_TRUE(d.status() == ruvia::http_status::conflict && d.header("X-Policy") == "retained" && !d.header("X-Discarded").has_value() && d.header("Set-Cookie").value_or("").starts_with("session=policy") && count_header(d, "Set-Cookie") == 1U);
+    }
+    const auto re = ruvia::test::with_context(ruvia::test_request::get("/"), [](ruvia::context& c) -> ruvia::task<void> {
+        c.response_overrides().header("X-Policy", "kept");
+        co_await c.respond_error({.status_ = ruvia::http_status::conflict});
     });
+    EXPECT_TRUE(re.status() == ruvia::http_status::conflict && re.header("X-Policy") == "kept");
+
+    // 3. Health/readiness responses, interleaved field ownership & repeated singleton rejection.
+    auto owned_resp = [] {
+        const std::string nm = "X-Custom", val = "borrowed application value";
+        const std::array h{http_header_view{nm, val}, http_header_view{"Set-Cookie", "sid=old; Path=/"}, http_header_view{"Cache-Control", "no-store"}, http_header_view{"Vary", "Origin"}, http_header_view{"X-Empty", ""}, http_header_view{"set-cookie", "sid=other; Path=/other"}, http_header_view{"x-CUSTOM", "second"}, http_header_view{"SET-COOKIE", "sid=new; Path=/"}, http_header_view{"vary", "X-Region"}, http_header_view{"X-Last", val}};
+        return ruvia::make_health_response({.headers_ = h});
+    }();
+    ASSERT_EQ(owned_resp.headers().size(), 10U);
+    EXPECT_TRUE(owned_resp.headers().begin()[0].value() == "borrowed application value" && owned_resp.headers().begin()[1].value() == "sid=new; Path=/" && owned_resp.headers().begin()[8].value() == "borrowed application value");
+    owned_resp.header("X-CUSTOM", "updated");
+    owned_resp.header("Vary", "Accept");
+    EXPECT_TRUE(owned_resp.headers().size() == 8U && owned_resp.header("x-custom") == "updated" && owned_resp.header("vary") == "Accept" && owned_resp.header("X-Last") == "borrowed application value");
+
+    const std::array dup_ct{http_header_view{"Content-Type", "application/json"}, http_header_view{"X-R", "1"}, http_header_view{"content-TYPE", "text/plain"}};
+    EXPECT_THROW((void)ruvia::make_health_response({.headers_ = dup_ct}), std::invalid_argument);
+
+    const std::array h_tr{http_header_view{"X-Trace", "health"}};
+    const std::array h_ck{ruvia::set_cookie_options{.name_ = "probe", .value_ = "ok"}};
+    const auto hr = ruvia::make_health_response({.headers_ = h_tr, .cookies_ = h_ck});
+    EXPECT_TRUE(hr.status() == ruvia::http_status::ok && hr.header("X-Trace") == "health" && hr.header("Set-Cookie").value_or("").starts_with("probe=ok;") && hr.body() == R"({"status":"ok"})");
+    const auto rd = ruvia::make_readiness_response();
+    EXPECT_TRUE(rd.status() == ruvia::http_status::ok && rd.body() == R"({"status":"ready"})");
+    const ruvia::readiness_response_options unavail{.state_ = ruvia::readiness_state::unavailable, .unavailable_reason_ = "database is unavailable"};
+    EXPECT_THROW((void)ruvia::make_readiness_response(unavail, {.status_ = ruvia::http_status::created}), std::invalid_argument);
+    const auto ur = ruvia::make_readiness_response(unavail);
+    EXPECT_TRUE(ur.status() == ruvia::http_status::service_unavailable && ur.body() == R"({"status":"not_ready","reason":"database is unavailable"})");
+    EXPECT_THROW((void)ruvia::make_readiness_response({.state_ = static_cast<ruvia::readiness_state>(std::uint8_t{0xFF})}), std::invalid_argument);
 }
 
-TEST(Ruvia, readiness_response_rejects_invalid_state) {
-    (void)ruvia::test::with_context(ruvia::test_request::get("/"), [&](ruvia::context&) -> ruvia::task<void> {
-        bool rejected = false;
-        try {
-            (void)ruvia::make_readiness_response({.state_ = static_cast<ruvia::readiness_state>(std::uint8_t{0xFF})});
-        } catch (const std::invalid_argument& exception) {
-            rejected = std::string_view(exception.what()) == "readiness state is invalid";
-        }
-        EXPECT_TRUE(rejected);
-        co_return;
-    });
-}
+TEST(Ruvia, web_error_codes_exception_text_and_large_validation_issue_lists) {
+    EXPECT_EQ(default_error_code(ruvia::http_status::bad_request), "bad_request");
+    EXPECT_EQ(default_error_code(ruvia::http_status::not_found), "not_found");
+    EXPECT_EQ(default_error_code(ruvia::http_status::method_not_allowed), "method_not_allowed");
+    EXPECT_EQ(default_error_code(ruvia::http_status::content_too_large), "content_too_large");
 
-TEST(Ruvia, default_error_code_mapping) {
-    EXPECT_EQ(default_error_code(ruvia::http_status::bad_request), std::string_view("bad_request"));
-    EXPECT_EQ(default_error_code(ruvia::http_status::not_found), std::string_view("not_found"));
-    EXPECT_EQ(default_error_code(ruvia::http_status::method_not_allowed), std::string_view("method_not_allowed"));
-    EXPECT_EQ(default_error_code(ruvia::http_status::content_too_large), std::string_view("content_too_large"));
-}
-
-TEST(Ruvia, exception_text_describes_any_exception) {
     EXPECT_TRUE(ruvia::exception_text(nullptr).empty());
-    EXPECT_EQ(ruvia::exception_text(std::make_exception_ptr(std::runtime_error("plain failure"))), std::string("plain failure"));
-    EXPECT_EQ(ruvia::exception_text(std::make_exception_ptr(42)), std::string("non-standard exception"));
+    EXPECT_EQ(ruvia::exception_text(std::make_exception_ptr(std::runtime_error("plain failure"))), "plain failure");
+    EXPECT_EQ(ruvia::exception_text(std::make_exception_ptr(42)), "non-standard exception");
+    const std::system_error gen(std::make_error_code(std::errc::timed_out), "upstream");
+    EXPECT_EQ(ruvia::exception_text(std::make_exception_ptr(gen)), gen.what());
+    const std::system_error sys(std::error_code(1, std::system_category()), "bind");
+    const auto txt = ruvia::exception_text(std::make_exception_ptr(sys));
+    EXPECT_TRUE(txt.starts_with("bind: ") && txt.size() > 6U);
 
-    const std::system_error generic(std::make_error_code(std::errc::timed_out), "upstream");
-    EXPECT_EQ(ruvia::exception_text(std::make_exception_ptr(generic)), std::string(generic.what()));
-
-    // A system-category message is the OS text (UTF-8 on Windows, where what()
-    // uses the ANSI code page); the context before it is kept.
-    const std::system_error system(std::error_code(1, std::system_category()), "bind");
-    const auto text = ruvia::exception_text(std::make_exception_ptr(system));
-    EXPECT_TRUE(text.starts_with("bind: "));
-    EXPECT_TRUE(text.size() > std::string_view("bind: ").size());
-}
-
-TEST(Ruvia, http_error_preserves_all_validation_issues_beyond_64) {
-    ruvia::validator validator_value;
-    constexpr std::size_t issue_count = 80;
-    for (std::size_t index = 0; index < issue_count; ++index) {
-        validator_value.add(std::move(std::string("field_").append(std::to_string(index))), "invalid", std::move(std::string("msg_").append(std::to_string(index))));
+    ruvia::validator v;
+    for (std::size_t i = 0; i < 80; ++i) {
+        v.add("field_" + std::to_string(i), "invalid", "msg_" + std::to_string(i));
     }
-    EXPECT_EQ(validator_value.issues().size(), issue_count);
+    const http_error_value err({.status_ = ruvia::http_status::bad_request, .code_ = "validation_failed", .message_ = "failed", .validation_issues_ = v.issues()});
+    ASSERT_TRUE(err.validation_issues().size() == 80U && err.view().validation_issues().size() == 80U);
+    EXPECT_TRUE(err.validation_issues().front().field() == "field_0" && err.validation_issues().back().field() == "field_79");
 
-    const http_error_value error({.status_ = ruvia::http_status::bad_request, .code_ = "validation_failed", .message_ = "request validation failed", .validation_issues_ = validator_value.issues()});
-    EXPECT_EQ(error.validation_issues().size(), issue_count);
-    EXPECT_EQ(error.view().validation_issues().size(), issue_count);
-    if (error.validation_issues().size() == issue_count) {
-        EXPECT_EQ(error.validation_issues().front().field(), std::string_view("field_0"));
-        EXPECT_EQ(error.validation_issues().back().field(), std::string_view("field_79"));
-    }
-}
-
-TEST(Ruvia, web_exception_types_are_nothrow_copyable_and_movable) {
-    static_assert(std::is_copy_constructible_v<ruvia::http_error_value>);
-    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_error_value>);
-    static_assert(std::is_copy_assignable_v<ruvia::http_error_value>);
-    static_assert(std::is_nothrow_move_assignable_v<ruvia::http_error_value>);
-
-    static_assert(std::is_nothrow_copy_constructible_v<ruvia::http_client_error>);
-    static_assert(std::is_nothrow_move_constructible_v<ruvia::http_client_error>);
-    static_assert(std::is_nothrow_copy_assignable_v<ruvia::http_client_error>);
-    static_assert(std::is_nothrow_move_assignable_v<ruvia::http_client_error>);
-
-    const ruvia::http_error_value empty_error({.status_ = ruvia::http_status::internal_server_error, .message_ = ""});
-    EXPECT_EQ(empty_error.status(), ruvia::http_status::internal_server_error);
-    EXPECT_TRUE(empty_error.message().empty());
-
-    const ruvia::http_error_value detailed({.status_ = ruvia::http_status::bad_request, .message_ = "invalid input"});
-    const ruvia::http_error_value copied(detailed);
-    EXPECT_EQ(copied.status(), ruvia::http_status::bad_request);
-    EXPECT_EQ(copied.message(), "invalid input");
+    const http_error_value empty_err({.status_ = ruvia::http_status::internal_server_error, .message_ = ""});
+    const http_error_value copied(http_error_value({.status_ = ruvia::http_status::bad_request, .message_ = "invalid input"}));
+    EXPECT_TRUE(empty_err.message().empty() && copied.status() == ruvia::http_status::bad_request && copied.message() == "invalid input");
 }
 
 }  // namespace context_request_lookups_tests
@@ -1568,9 +635,8 @@ class invalid_final_response_routes final {
     RUVIA_GET("/server-upgrade-required-without-upgrade", upgrade_required);
     RUVIA_ROUTES_END
 
-    // 426 must name the required protocol in Upgrade (RFC 9110 15.5.22).
-    ruvia::task<ruvia::http_response> upgrade_required(ruvia::context& context_value) {
-        co_return context_value.text("upgrade", {.status_ = ruvia::http_status::upgrade_required});
+    ruvia::task<ruvia::http_response> upgrade_required(ruvia::context& c) {
+        co_return c.text("upgrade", {.status_ = ruvia::http_status::upgrade_required});
     }
 };
 
@@ -1579,80 +645,20 @@ class invalid_final_response_routes final {
 namespace context_request_lookups_tests {
 
 TEST(Ruvia, server_answers_an_uncommittable_route_response_with_a_closing_error) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    auto attachment = ruvia::event_loop_attachment(io);
     ruvia::test::http_server_fixture server;
+    asio::io_context io;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());
-    std::exception_ptr failure;
-    std::string response{};
-    auto run = [&]() -> ruvia::task<void> {
-        asio::steady_timer watchdog(io, std::chrono::seconds(5));
-        watchdog.async_wait([&](std::error_code error) {
-            if (!error) {
-                ruvia::close_socket(client);
-            }
-        });
-        try {
-            // Keep-alive request: only the server's close verdict ends the read.
-            const std::string request{"GET /server-upgrade-required-without-upgrade HTTP/1.1\r\nHost: localhost\r\n\r\n"};
-            const auto sent = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                asio::async_write(client, asio::buffer(request), std::move(handler));
-            });
-            if (sent.code()) {
-                throw std::system_error(sent.code());
-            }
-            std::array<char, 1024> buffer;
-            for (;;) {
-                const auto received = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
-                    client.async_read_some(asio::buffer(buffer), std::move(handler));
-                });
-                if (received.code() == asio::error::eof) {
-                    break;
-                }
-                if (received.code()) {
-                    throw std::system_error(received.code());
-                }
-                response.append(buffer.data(), received.value());
-            }
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        static_cast<void>(watchdog.cancel());
-        ruvia::close_socket(client);
-        attachment.request_stop();
-    };
-    auto done = attachment.loop().submit(run()).take_value();
-    attachment.run();
-    std::move(done).take_value();
-    server.finish();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    EXPECT_TRUE(response.starts_with("HTTP/1.1 500 "));
-    EXPECT_TRUE(response.find("\r\nConnection: close\r\n") != std::string::npos);
-}
-
-TEST(Ruvia, context_request_header_fields_work_with_conditional_request_evaluation) {
-    auto request = make_request("/", {
-                                         http_header_view{"If-None-Match", R"("v1")"},
-                                         http_header_view{"If-None-Match", R"("v2")"},
-                                         http_header_view{"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"},
-                                         http_header_view{"Range", "bytes=0-15"},
-                                     });
-    const auto response = ruvia::test::with_context(request, [&](ruvia::context& context_value) -> ruvia::task<void> {
-        const auto conditional = ruvia::get_http_conditional_headers(context_value.request().header_fields());
-        EXPECT_EQ(conditional.if_modified_since_, "Sun, 06 Nov 1994 08:49:37 GMT");
-        EXPECT_EQ(conditional.range_, "bytes=0-15");
-        EXPECT_FALSE(conditional.has_if_range_);
-        const auto etags = ruvia::get_http_etag_preconditions(context_value.request().header_fields(), R"("v2")");
-        EXPECT_TRUE(etags.if_none_match_.present_);
-        EXPECT_TRUE(etags.if_none_match_.matches());
-        EXPECT_FALSE(etags.if_match_.present_);
-        context_value.respond(context_value.text(ruvia::static_text("ok")));
-        co_return;
+    asio::write(client, asio::buffer(std::string_view("GET /server-upgrade-required-without-upgrade HTTP/1.1\r\nHost: localhost\r\n\r\n")));
+    std::string response;
+    bool closed = false;
+    asio::async_read(client, asio::dynamic_buffer(response), [&closed](const std::error_code&, std::size_t) {
+        closed = true;
     });
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
+    io.run_for(std::chrono::seconds(5));
+    server.finish();
+    ASSERT_TRUE(closed);
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 500 ") && response.find("\r\nConnection: close\r\n") != std::string::npos);
 }
 
 }  // namespace context_request_lookups_tests

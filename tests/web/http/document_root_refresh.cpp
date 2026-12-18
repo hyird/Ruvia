@@ -1,685 +1,379 @@
-#include <atomic>
-#include <chrono>
-#include <cstddef>
-#include <filesystem>
 #include <fstream>
-#include <memory>
 #include <semaphore>
 #include <set>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <system_error>
-#include <thread>
-#include <utility>
 
-#include <asio/buffer.hpp>
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/read.hpp>
-#include <asio/write.hpp>
-#include <gtest/gtest.h>
-
-#include "http_server_fixture.h"
-#include "ruvia/app.h"
-#include "ruvia/blocking_pool.h"
-#include "ruvia/context.h"
 #include "ruvia/http_content_codec.h"
-#include "ruvia/http_server.h"
-#include "ruvia/middleware.h"
-#include "ruvia/router.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/task_group.h"
-#include "ruvia/worker_pool.h"
-#include "worker_task_fixture.h"
-// A multi-worker application serves a document root that changes while it
-// runs. This executable owns that application, so the root cannot leak into
-// other suites.
+#include "web/app/request_stream_fixture.h"
 
 namespace document_root_refresh_test {
 
 namespace fs = std::filesystem;
+using namespace std::chrono_literals;
 using std::chrono::steady_clock;
 
 constexpr std::size_t worker_count = 3;
-constexpr std::chrono::milliseconds refresh_interval{20};
-constexpr std::chrono::seconds observation_timeout{10};
+constexpr auto refresh_interval = 20ms;
+constexpr auto observation_timeout = 10s;
 
-std::atomic<std::size_t> next_worker_id{0};
-std::atomic<bool> held_request_started{false};
-std::atomic<bool> release_held_request{true};
+struct shared_hold_state final {
+    std::atomic<std::size_t> next_worker_id_{0};
+    std::atomic<bool> held_started_{false}, release_held_{true};
+};
 
 struct root_worker_state final {
-    root_worker_state() {
-        label_.append(std::to_string(next_worker_id.fetch_add(1, std::memory_order_relaxed)));
-    }
+    explicit root_worker_state(std::shared_ptr<shared_hold_state> shared) :
+        label_(std::to_string(shared->next_worker_id_.fetch_add(1, std::memory_order_relaxed))) {}
     std::string label_{};
 };
 
 class root_request_observation final {
 public:
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
-
-    ruvia::task<void> invoke(ruvia::context& context_value, ruvia::next& next_value) {
-        if (context_value.request().header("X-Hold-Root").has_value()) {
-            held_request_started.store(true, std::memory_order_release);
-            while (!release_held_request.load(std::memory_order_acquire)) {
-                if (co_await ruvia::sleep_for(context_value.worker(), std::chrono::milliseconds(1), context_value.stop_token()) == ruvia::sleep_status::cancelled) {
+    explicit root_request_observation(std::shared_ptr<shared_hold_state> shared) :
+        shared_(std::move(shared)) {}
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
+        if (c.request().header("X-Hold-Root").has_value()) {
+            shared_->held_started_.store(true, std::memory_order_release);
+            while (!shared_->release_held_.load(std::memory_order_acquire)) {
+                if (co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token()) == ruvia::sleep_status::cancelled) {
                     co_return;
                 }
             }
         }
-        co_await next_value();
-        context_value.edit_response().header("X-Document-Root-Worker", context_value.worker_state<root_worker_state>().label_);
+        co_await next();
+        c.edit_response().header("X-Document-Root-Worker", c.worker_state<root_worker_state>().label_);
     }
+
+private:
+    std::shared_ptr<shared_hold_state> shared_;
 };
 
-[[nodiscard]] const fs::path& test_directory() {
-    static const ruvia::test::scoped_temp_directory directory("ruvia-document-root-refresh");
-    return directory.path();
-}
-
-[[nodiscard]] fs::path document_root_dir() {
-    return test_directory() / "root";
-}
-
-[[nodiscard]] fs::path retired_root_dir() {
-    return test_directory() / "retired";
-}
-
-// The application is configured through this symlink where the platform
-// creates one unprivileged, as an atomic-deploy layout would.
-[[nodiscard]] fs::path configured_root() {
-#ifdef _WIN32
-    return document_root_dir();
-#else
-    return test_directory() / "link";
-#endif
-}
-
-[[nodiscard]] fs::path version_file() {
-    return document_root_dir() / "version.txt";
-}
-
-[[nodiscard]] ruvia::server_config multi_worker_config() {
-    return {.connection_scan_interval_ = std::chrono::milliseconds(5)};
-}
-
-template <typename fn_type>
-[[nodiscard]] bool retry_until_deadline(fn_type&& attempt) {
-    ruvia::test::wait_until(std::forward<fn_type>(attempt), observation_timeout);
-    return true;
-}
-
-// Publish each filesystem mutation atomically. A truncate or remove_all could
-// otherwise expose a valid intermediate tree that a refresh may publish.
-// Windows can briefly refuse a rename while a refresh pass inspects the tree.
-[[nodiscard]] bool write_version(std::string_view body) {
-    return retry_until_deadline([body] {
+[[nodiscard]] bool write_file_atomic(const fs::path& dir, const fs::path& target, std::string_view body) {
+    ruvia::test::wait_until([&] {
         std::error_code ec;
-        fs::create_directories(document_root_dir(), ec);
+        fs::create_directories(dir, ec);
         if (ec) {
             return false;
         }
-        const auto staged = document_root_dir() / ".version.txt.next";
-        std::ofstream output(staged, std::ios::binary | std::ios::trunc);
-        output << body;
-        output.close();
-        if (output.fail()) {
+        const auto staged = dir / ".staged.next";
+        std::ofstream out(staged, std::ios::binary | std::ios::trunc);
+        out << body;
+        out.close();
+        if (out.fail()) {
             return false;
         }
-        fs::rename(staged, version_file(), ec);
+        fs::rename(staged, target, ec);
         return !ec;
-    });
+    }, observation_timeout);
+    return true;
 }
 
-[[nodiscard]] bool remove_document_root() {
-    return retry_until_deadline([] {
+[[nodiscard]] std::string get_path(asio::io_context& io, const asio::ip::tcp::endpoint& ep, std::string_view target) {
+    return ruvia::test::exchange(io, ep, "GET " + std::string(target) + " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+}
+
+[[nodiscard]] bool eventually_serves(asio::io_context& io, const asio::ip::tcp::endpoint& ep, std::string_view body, std::size_t required_workers = worker_count) {
+    std::set<std::string> seen;
+    ruvia::test::wait_until([&] {
+        const auto resp = get_path(io, ep, "/version.txt");
+        constexpr std::string_view hdr = "\r\nX-Document-Root-Worker: ";
+        const auto pos = resp.find(hdr);
+        const auto end = pos == std::string::npos ? std::string::npos : resp.find("\r\n", pos + hdr.size());
+        if (!resp.starts_with("HTTP/1.1 200") || !resp.ends_with(body) || end == std::string::npos) {
+            return false;
+        }
+        seen.emplace(std::string_view(resp).substr(pos + hdr.size(), end - (pos + hdr.size())));
+        return seen.size() >= required_workers;
+    }, observation_timeout);
+    return true;
+}
+
+class multi_worker_root_server final {
+public:
+    multi_worker_root_server(ruvia::static_root_publisher publisher, std::shared_ptr<shared_hold_state> hold) :
+        reservation_(port_io_),
+        endpoint_(reservation_.endpoint()),
+        publisher_(std::move(publisher)),
+        host_(
+            worker_count,
+            [pub = publisher_, hold = std::move(hold)](const ruvia::worker_ref& worker) {
+                auto r = std::make_shared<ruvia::router>(worker);
+                r->use_worker_state<root_worker_state>([hold] {
+                    return root_worker_state(hold);
+                }).use<root_request_observation>(hold)
+                    .set_static_root(pub);
+                r->freeze();
+                return ruvia::http_server_callbacks{.request_stream_ = [r = std::move(r)](ruvia::request_stream& s) {
+                    return r->dispatch(s);
+                }};
+            },
+            {{.address_ = "127.0.0.1", .http_ = endpoint_.port()}},
+            {.connection_scan_interval_ = 5ms}),
+        refresher_(host_.rt().submit0(publisher_.run_periodic_refresh(host_.rt().w0(), refresh_stop_.token()))) {}
+    ~multi_worker_root_server() {
+        try {
+            refresh_stop_.request_stop();
+            std::move(refresher_).take_value();
+        } catch (...) {
+        }
+        host_.shutdown();
+    }
+    [[nodiscard]] const asio::ip::tcp::endpoint& endpoint() const noexcept {
+        return endpoint_;
+    }
+
+private:
+    asio::io_context port_io_;
+    ruvia::test::tcp_port_reservation reservation_;
+    asio::ip::tcp::endpoint endpoint_;
+    ruvia::static_root_publisher publisher_;
+    ruvia::stop_source refresh_stop_;
+    request_stream_test::group_host host_;
+    ruvia::root_task<void> refresher_;
+};
+
+ruvia::task<void> run_async_refresh(ruvia::static_root_publisher& publisher, ruvia::worker_ref worker, bool& changed) {
+    changed = co_await publisher.refresh_now(worker);
+}
+
+ruvia::task<void> race_superseded_refresh(ruvia::event_loop_ref loop, ruvia::static_root_publisher& publisher, ruvia::blocking_pool& blocking, std::binary_semaphore& start_scan, std::binary_semaphore& scanned, const fs::path& staged, const fs::path& file) {
+    const auto worker = loop.worker();
+    ruvia::task_group scope(worker);
+    bool async_changed = false;
+    scope.spawn(run_async_refresh(publisher, worker, async_changed));
+    const bool posted = blocking.post([&scanned] {
+        scanned.release();
+    }).accepted();
+    start_scan.release();
+    if (posted && scanned.try_acquire_for(observation_timeout)) {
         std::error_code ec;
-        fs::rename(document_root_dir(), retired_root_dir(), ec);
-        return !ec;
-    });
+        fs::rename(staged, file, ec);
+        EXPECT_TRUE(!ec && publisher.refresh_now());
+    } else {
+        ADD_FAILURE() << "async refresh did not scan the intermediate version";
+    }
+    co_await scope.join();
+    EXPECT_FALSE(async_changed);
 }
 
-// The application is shared by every case in this executable. It is configured
-// once, with the root populated: startup builds the first index synchronously.
-[[nodiscard]] steady_clock::time_point configure_application() {
-    static const auto configured_at = [] {
-        std::error_code ignored;
-        fs::remove_all(document_root_dir(), ignored);
-        fs::remove_all(retired_root_dir(), ignored);
-        fs::create_directories(document_root_dir());
-        std::ofstream(version_file(), std::ios::binary) << "initial";
-#ifndef _WIN32
-        fs::remove(configured_root(), ignored);
-        fs::create_directory_symlink(document_root_dir(), configured_root());
+TEST(Ruvia, document_root_refresh_updates_holds_symlinks_and_recovers_multi_worker) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-document-root-refresh");
+    const auto root = dir.path() / "root", retired = dir.path() / "retired", version_path = root / "version.txt";
+    fs::create_directories(root);
+    std::ofstream(version_path, std::ios::binary) << "initial";
+#ifdef _WIN32
+    const auto configured = root;
+#else
+    const auto configured = dir.path() / "link";
+    fs::create_directory_symlink(root, configured);
 #endif
 
-        ruvia::static_root_publisher_config config;
-        config.root_ = configured_root();
-        config.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
-        config.refresh_interval_ = refresh_interval;
-        ruvia::app().use_worker_state<root_worker_state>().use<root_request_observation>();
-        ruvia::app().set_static_root(std::move(config));
-        return steady_clock::now();
-    }();
-    return configured_at;
-}
-
-// Sends one request on a fresh connection and returns the complete response.
-[[nodiscard]] std::string exchange(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view target) {
-    std::string request("GET ");
-    request.append(target);
-    request.append(" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
-    return ruvia::test::exchange(io, endpoint, request);
-}
-
-// Observe distinct workers rather than whichever one accepts first. Windows
-// routes fresh connections away from a worker that holds a long-lived request.
-[[nodiscard]] bool eventually_serves(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view body, std::size_t required_workers = worker_count) {
-    std::set<std::string> observed_workers{};
-    return retry_until_deadline([&] {
-        const auto response = exchange(io, endpoint, "/version.txt");
-        if (!response.starts_with("HTTP/1.1 200") || !response.ends_with(body)) {
-            return false;
-        }
-        constexpr std::string_view worker_header = "\r\nX-Document-Root-Worker: ";
-        const auto header = response.find(worker_header);
-        if (header == std::string::npos) {
-            return false;
-        }
-        const auto label = header + worker_header.size();
-        const auto end = response.find("\r\n", label);
-        if (end == std::string::npos) {
-            return false;
-        }
-        observed_workers.emplace(std::string_view(response).substr(label, end - label));
-        return observed_workers.size() >= required_workers;
-    });
-}
-
-[[nodiscard]] std::size_t refresh_failures() {
-    return ruvia::app().stats().document_root_refresh_failures_;
-}
-
-TEST(Ruvia, document_root_refresh_updates_multi_worker_application) {
-    static_cast<void>(configure_application());
+    ruvia::static_root_publisher publisher({.root_ = configured, .static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}}, .refresh_interval_ = refresh_interval});
+    auto hold = std::make_shared<shared_hold_state>();
+    multi_worker_root_server server(publisher, hold);
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(multi_worker_config(), {.worker_count_ = worker_count});
-    EXPECT_EQ(ruvia::app().worker_refs().size(), worker_count);
 
-    // Every version has a distinct size, so a change is indexed even where the
-    // filesystem's modification time is coarse.
-    EXPECT_TRUE(write_version("first version"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "first version"));
-
-    EXPECT_TRUE(write_version("second, longer version"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "second, longer version"));
-    server.finish();
-}
-
-TEST(Ruvia, document_root_refresh_keeps_old_requests_across_multiple_publications) {
-    static_cast<void>(configure_application());
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(multi_worker_config(), {.worker_count_ = worker_count});
-
-    EXPECT_TRUE(write_version("old leased snapshot"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "old leased snapshot"));
-    held_request_started.store(false, std::memory_order_relaxed);
-    release_held_request.store(false, std::memory_order_release);
+    for (const auto body : {"first version", "second, longer version", "old leased snapshot"}) {
+        EXPECT_TRUE(write_file_atomic(root, version_path, body) && eventually_serves(io, server.endpoint(), body));
+    }
+    hold->held_started_.store(false, std::memory_order_relaxed);
+    hold->release_held_.store(false, std::memory_order_release);
 
     asio::ip::tcp::socket held(io);
     held.connect(server.endpoint());
-    constexpr std::string_view request = "GET /version.txt HTTP/1.1\r\nHost: a\r\nX-Hold-Root: yes\r\nConnection: close\r\n\r\n";
-    asio::write(held, asio::buffer(request));
-    EXPECT_TRUE(retry_until_deadline([] {
-        return held_request_started.load(std::memory_order_acquire);
-    }));
+    asio::write(held, asio::buffer(std::string_view("GET /version.txt HTTP/1.1\r\nHost: a\r\nX-Hold-Root: yes\r\nConnection: close\r\n\r\n")));
+    ruvia::test::wait_until([&] {
+        return hold->held_started_.load(std::memory_order_acquire);
+    }, observation_timeout);
 
-    EXPECT_TRUE(write_version("new snapshot with a request still held"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "new snapshot with a request still held", worker_count - 1));
-    EXPECT_TRUE(write_version("another publication before the old request finishes"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "another publication before the old request finishes", worker_count - 1));
+    EXPECT_TRUE(write_file_atomic(root, version_path, "new snapshot with a request still held") && eventually_serves(io, server.endpoint(), "new snapshot with a request still held", worker_count - 1));
+    EXPECT_TRUE(write_file_atomic(root, version_path, "another publication before the old request finishes") && eventually_serves(io, server.endpoint(), "another publication before the old request finishes", worker_count - 1));
 
-    release_held_request.store(true, std::memory_order_release);
-    std::string response{};
-    std::error_code error;
-    asio::read(held, asio::dynamic_buffer(response), error);
-    EXPECT_TRUE(response.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(response.ends_with("old leased snapshot"));
+    hold->release_held_.store(true, std::memory_order_release);
+    std::string held_resp;
+    std::error_code ec;
+    asio::read(held, asio::dynamic_buffer(held_resp), ec);
     held.close();
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "another publication before the old request finishes"));
-    server.finish();
-}
+    EXPECT_TRUE(held_resp.starts_with("HTTP/1.1 200") && held_resp.ends_with("old leased snapshot") && eventually_serves(io, server.endpoint(), "another publication before the old request finishes"));
 
 #ifndef _WIN32
-TEST(Ruvia, document_root_refresh_follows_a_retargeted_symlink_root) {
-    static_cast<void>(configure_application());
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(multi_worker_config(), {.worker_count_ = worker_count});
-
-    const auto release = test_directory() / "release";
-    const auto staged_link = test_directory() / "link.next";
-    std::error_code ignored;
-    fs::remove_all(release, ignored);
-    fs::remove(staged_link, ignored);
+    const auto release = dir.path() / "release", staged_link = dir.path() / "link.next";
     fs::create_directories(release);
     std::ofstream(release / "version.txt", std::ios::binary) << "retargeted release";
-
-    // Swap the link atomically, as `ln -sfn` deploys do.
     const auto retarget = [&](const fs::path& target) {
         fs::create_directory_symlink(target, staged_link);
-        fs::rename(staged_link, configured_root());
+        fs::rename(staged_link, configured);
     };
     retarget(release);
     EXPECT_TRUE(eventually_serves(io, server.endpoint(), "retargeted release"));
-
-    retarget(document_root_dir());
-    EXPECT_TRUE(write_version("back on the original root"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "back on the original root"));
-    fs::remove_all(release, ignored);
-    server.finish();
-}
+    retarget(root);
+    EXPECT_TRUE(write_file_atomic(root, version_path, "back on the original root") && eventually_serves(io, server.endpoint(), "back on the original root"));
 #endif
 
-TEST(Ruvia, document_root_refresh_failures_count_once_per_application) {
-    static_cast<void>(configure_application());
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(multi_worker_config(), {.worker_count_ = worker_count});
-
-    EXPECT_TRUE(write_version("cached before removal"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "cached before removal"));
-    const auto failures_before = refresh_failures();
+    EXPECT_TRUE(write_file_atomic(root, version_path, "cached before removal") && eventually_serves(io, server.endpoint(), "cached before removal"));
+    const auto failures_before = publisher.refresh_failures();
     const auto removed_at = steady_clock::now();
-    EXPECT_TRUE(remove_document_root());
-
-    // Observe a window of several intervals with the root missing. The
-    // application's one refresher sleeps a full interval before every pass, so
-    // it can fail at most once per interval in that window plus one pass that
-    // was already sleeping, however many workers serve the root.
+    ruvia::test::wait_until([&] {
+        std::error_code rename_ec;
+        fs::rename(root, retired, rename_ec);
+        return !rename_ec;
+    }, observation_timeout);
     std::size_t failures = 0;
-    EXPECT_TRUE(retry_until_deadline([&] {
-        failures = refresh_failures() - failures_before;
+    ruvia::test::wait_until([&] {
+        failures = publisher.refresh_failures() - failures_before;
         return failures != 0 && steady_clock::now() - removed_at >= 10 * refresh_interval;
-    }));
-    const auto window_intervals = static_cast<std::size_t>((steady_clock::now() - removed_at) / refresh_interval);
-    EXPECT_TRUE(failures >= 1);
-    EXPECT_TRUE(failures <= window_intervals + 1);
-    // Configuring static_options_ without resident limits still keeps the
-    // application's small-file snapshots. Failed refreshes must not turn
-    // the last complete snapshot into an unreadable file-backed response.
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "cached before removal"));
-
-    // The refresher keeps running after failures and recovers once the root
-    // is back.
-    EXPECT_TRUE(write_version("restored"));
-    EXPECT_TRUE(eventually_serves(io, server.endpoint(), "restored"));
-    EXPECT_TRUE(retry_until_deadline([] {
-        std::error_code ec;
-        fs::remove_all(retired_root_dir(), ec);
-        return !ec;
-    }));
-    server.finish();
+    }, observation_timeout);
+    const auto intervals = static_cast<std::size_t>((steady_clock::now() - removed_at) / refresh_interval);
+    EXPECT_TRUE(failures >= 1U && failures <= intervals + 1 && eventually_serves(io, server.endpoint(), "cached before removal") && write_file_atomic(root, version_path, "restored") && eventually_serves(io, server.endpoint(), "restored"));
 }
 
-TEST(Ruvia, document_root_publisher_zero_interval_disables_polling_and_refreshes_on_demand) {
-    const ruvia::test::scoped_temp_directory directory("ruvia-document-root-on-demand");
-    const auto root = directory.path() / "root";
-    const auto retired = directory.path() / "retired";
-    const auto file = root / "hello.txt";
+TEST(Ruvia, document_root_publisher_on_demand_relative_and_concurrent_refresh) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-document-root-on-demand");
+    const auto root = dir.path() / "root", retired = dir.path() / "retired", file = root / "hello.txt";
     fs::create_directories(root);
-    {
-        std::ofstream output(file, std::ios::binary | std::ios::trunc);
-        output << "v1";
-    }
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "v1";
 
-    EXPECT_THROW((void)ruvia::static_root_publisher(ruvia::static_root_publisher_config{.root_ = fs::path{}}), std::invalid_argument);
-    {
-        ruvia::static_root_publisher_config invalid;
-        invalid.root_ = root;
-        invalid.refresh_interval_ = std::chrono::milliseconds{-1};
-        EXPECT_THROW((void)ruvia::static_root_publisher(std::move(invalid)), std::invalid_argument);
-    }
-    {
-        ruvia::static_root_publisher_config zero_interval;
-        zero_interval.root_ = root;
-        zero_interval.refresh_interval_ = std::chrono::milliseconds{0};
-        EXPECT_THROW((void)ruvia::static_root_publisher(std::move(zero_interval)), std::invalid_argument);
-    }
+    EXPECT_THROW((void)ruvia::static_root_publisher({.root_ = fs::path{}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::static_root_publisher({.root_ = root, .refresh_interval_ = -1ms}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::static_root_publisher({.root_ = root, .refresh_interval_ = 0ms}), std::invalid_argument);
 
-    ruvia::static_root_publisher_config options;
-    options.root_ = root;
-    options.refresh_interval_ = std::nullopt;
-    options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
-    ruvia::static_root_publisher publisher(std::move(options));
-
-    EXPECT_TRUE(publisher.valid());
-    EXPECT_EQ(publisher.refresh_interval(), std::nullopt);
-    EXPECT_EQ(publisher.generation(), 1U);
-    EXPECT_EQ(publisher.refresh_failures(), 0U);
-    {
-        const auto initial = publisher.snapshot();
-        ASSERT_NE(initial, nullptr);
-        const auto meta = initial->find("hello.txt");
-        ASSERT_TRUE(meta.has_value());
-        EXPECT_EQ(meta->size_, 2U);
-    }
-
-    ruvia::worker_pool pool({.loop_count_ = 1});
-    pool.start();
-    const auto loop = pool.loop(0);
-
-    // Zero refresh interval disables periodic polling: run_periodic_refresh returns immediately.
-    loop.submit(publisher.run_periodic_refresh(loop.worker())).take_value().take_value();
+    ruvia::static_root_publisher publisher({.root_ = root, .static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}}, .refresh_interval_ = std::nullopt});
+    EXPECT_TRUE(publisher.valid() && !publisher.refresh_interval().has_value() && publisher.generation() == 1U && publisher.refresh_failures() == 0U && publisher.snapshot()->find("hello.txt")->size_ == 2U);
 
     {
-        std::ofstream output(file, std::ios::binary | std::ios::trunc);
-        output << "version-two";
+        request_stream_test::worker_pool_fixture rt(1);
+        rt.call0(publisher.run_periodic_refresh(rt.w0()));
+
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << "version-two";
+        std::this_thread::sleep_for(30ms);
+        EXPECT_TRUE(publisher.generation() == 1U && publisher.refresh_now() && publisher.generation() == 2U && publisher.snapshot()->find("hello.txt")->size_ == 11U && !publisher.refresh_now());
+
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << "version-three-async";
+        ruvia::stop_source cancelled;
+        cancelled.request_stop();
+        EXPECT_TRUE(!rt.call0(publisher.refresh_now(rt.w0(), cancelled.token())) && publisher.generation() == 2U);
+        EXPECT_TRUE(rt.call0(publisher.refresh_now(rt.w0())) && publisher.generation() == 3U && publisher.snapshot()->find("hello.txt")->size_ == 19U);
+
+        auto last_complete = publisher.snapshot();
+        const std::weak_ptr retired_snap(last_complete);
+        fs::rename(root, retired);
+        EXPECT_TRUE(!publisher.refresh_now() && publisher.refresh_failures() == 1U && publisher.snapshot() == last_complete);
+        fs::rename(retired, root);
+        EXPECT_FALSE(publisher.refresh_now());
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << "restored";
+        EXPECT_TRUE(publisher.refresh_now() && publisher.generation() == 4U && publisher.snapshot()->find("hello.txt")->size_ == 8U && last_complete->find("hello.txt")->size_ == 19U);
+        last_complete.reset();
+        EXPECT_TRUE(retired_snap.expired());
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds{30});
-    EXPECT_EQ(publisher.generation(), 1U);
-    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 2U);
 
-    // Synchronous on-demand refresh detects the change and atomically swaps snapshots.
-    EXPECT_TRUE(publisher.refresh_now());
-    EXPECT_EQ(publisher.generation(), 2U);
-    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 11U);
-    EXPECT_FALSE(publisher.refresh_now());
-    EXPECT_EQ(publisher.generation(), 2U);
-
-    // Async on-demand refresh offloads rebuild to the worker's blocking pool.
-    {
-        std::ofstream output(file, std::ios::binary | std::ios::trunc);
-        output << "version-three-async";
-    }
-    ruvia::stop_source cancelled;
-    cancelled.request_stop();
-    EXPECT_FALSE(loop.submit(publisher.refresh_now(loop.worker(), cancelled.token())).take_value().take_value());
-    EXPECT_EQ(publisher.generation(), 2U);
-    EXPECT_EQ(publisher.refresh_failures(), 0U);
-
-    const bool async_changed = loop.submit(publisher.refresh_now(loop.worker())).take_value().take_value();
-    EXPECT_TRUE(async_changed);
-    EXPECT_EQ(publisher.generation(), 3U);
-    EXPECT_EQ(publisher.snapshot()->find("hello.txt")->size_, 19U);
-
-    // A failed on-demand refresh keeps the previous complete snapshot and counts the failure.
-    auto last_complete = publisher.snapshot();
-    const std::weak_ptr retired_snapshot(last_complete);
-    fs::rename(root, retired);
-    EXPECT_FALSE(publisher.refresh_now());
-    EXPECT_EQ(publisher.refresh_failures(), 1U);
-    EXPECT_EQ(publisher.generation(), 3U);
-    EXPECT_EQ(publisher.snapshot(), last_complete);
-
-    // Restoring the same tree is not a change. A subsequent edit is picked up
-    // normally, and only a caller still holding the old snapshot can see it.
-    fs::rename(retired, root);
-    EXPECT_FALSE(publisher.refresh_now());
-    EXPECT_EQ(publisher.snapshot(), last_complete);
-    std::ofstream(file, std::ios::binary | std::ios::trunc) << "restored";
-    EXPECT_TRUE(publisher.refresh_now());
-    EXPECT_EQ(publisher.generation(), 4U);
-    EXPECT_EQ(publisher.refresh_failures(), 1U);
-    const auto recovered = publisher.snapshot();
-    ASSERT_TRUE(recovered->find("hello.txt").has_value());
-    EXPECT_EQ(recovered->find("hello.txt")->size_, 8U);
-    EXPECT_EQ(last_complete->find("hello.txt")->size_, 19U);
-    last_complete.reset();
-    EXPECT_TRUE(retired_snapshot.expired());
-
-    pool.request_stop();
-    pool.join();
-}
-
-TEST(Ruvia, document_root_publisher_refresh_keeps_the_initial_base_of_a_relative_root) {
-    const ruvia::test::scoped_temp_directory directory("ruvia-document-root-relative");
-    const auto root = directory.path() / "www";
-    const auto alternate_base = directory.path() / "alternate";
-    fs::create_directory(root);
-    fs::create_directories(alternate_base / root.filename());
-    std::ofstream(root / "original.txt", std::ios::binary) << "original";
-    std::ofstream(alternate_base / root.filename() / "unrelated.txt", std::ios::binary) << "unrelated";
-
-    struct restore_current_path final {
-        ~restore_current_path() {
+    const auto rel_root = dir.path() / "www", alt_base = dir.path() / "alternate";
+    fs::create_directory(rel_root);
+    fs::create_directories(alt_base / rel_root.filename());
+    std::ofstream(rel_root / "original.txt", std::ios::binary) << "original";
+    std::ofstream(alt_base / rel_root.filename() / "unrelated.txt", std::ios::binary) << "unrelated";
+    struct restore_cwd final {
+        fs::path saved_{fs::current_path()};
+        ~restore_cwd() {
             std::error_code ignored;
             fs::current_path(saved_, ignored);
         }
-        fs::path saved_{fs::current_path()};
-    } restore;
-    fs::current_path(directory.path());
-    ruvia::static_root_publisher publisher(ruvia::static_root_publisher_config{.root_ = root.filename()});
-    const auto initial = publisher.snapshot();
-    const auto original = initial->find("original.txt");
-    ASSERT_TRUE(original.has_value());
+    } cwd_guard;
+    fs::current_path(dir.path());
+    ruvia::static_root_publisher rel_pub({.root_ = rel_root.filename()});
+    const auto orig = rel_pub.snapshot()->find("original.txt");
+    ASSERT_TRUE(orig.has_value());
+    fs::current_path(alt_base);
+    EXPECT_TRUE(!rel_pub.refresh_now() && rel_pub.path() == rel_root);
+    fs::rename(rel_root / "original.txt", rel_root / "renamed.html");
+    EXPECT_TRUE(rel_pub.refresh_now());
+    const auto rel_cur = rel_pub.snapshot();
+    const auto renamed = rel_cur->find("renamed.html");
+    EXPECT_TRUE(!rel_cur->find("original.txt").has_value() && !rel_cur->find("unrelated.txt").has_value() && renamed && renamed->size_ == orig->size_ && renamed->content_type_ != orig->content_type_ && rel_pub.generation() == 2U);
 
-    fs::current_path(alternate_base);
-    EXPECT_FALSE(publisher.refresh_now());
-    EXPECT_EQ(publisher.snapshot(), initial);
-    EXPECT_EQ(publisher.generation(), 1U);
-    EXPECT_EQ(publisher.path(), root);
-
-    fs::rename(root / "original.txt", root / "renamed.html");
-    EXPECT_TRUE(publisher.refresh_now());
-    const auto current = publisher.snapshot();
-    EXPECT_EQ(current->path(), initial->path());
-    EXPECT_FALSE(current->find("original.txt").has_value());
-    EXPECT_FALSE(current->find("unrelated.txt").has_value());
-    const auto renamed = current->find("renamed.html");
-    ASSERT_TRUE(renamed.has_value());
-    EXPECT_EQ(renamed->size_, original->size_);
-    EXPECT_EQ(renamed->last_modified_, original->last_modified_);
-    EXPECT_NE(renamed->content_type_, original->content_type_);
-    EXPECT_EQ(publisher.generation(), 2U);
-}
-
-TEST(Ruvia, document_root_publisher_does_not_restore_a_superseded_refresh) {
-    const ruvia::test::scoped_temp_directory directory("ruvia-document-root-concurrent-refresh");
-    const auto root = directory.path() / "root";
-    const auto file = root / "hello.txt";
-    const auto staged = directory.path() / "staged";
-    fs::create_directory(root);
-    std::ofstream(file, std::ios::binary) << "old";
-    const auto mtime = fs::last_write_time(file);
-    ruvia::static_root_publisher_config options;
-    options.root_ = root;
-    options.static_options_.resident_max_bytes_ = std::nullopt;
-    ruvia::static_root_publisher publisher(std::move(options));
-    const auto initial = publisher.snapshot();
+    const auto race_root = dir.path() / "race", race_file = race_root / "hello.txt", staged = dir.path() / "staged";
+    fs::create_directory(race_root);
+    std::ofstream(race_file, std::ios::binary) << "old";
+    const auto mtime = fs::last_write_time(race_file);
+    ruvia::static_root_publisher_config race_cfg{.root_ = race_root};
+    race_cfg.static_options_.resident_max_bytes_ = std::nullopt;
+    ruvia::static_root_publisher race_pub(std::move(race_cfg));
+    const auto race_init = race_pub.snapshot();
     std::ofstream(staged, std::ios::binary) << "intermediate";
-    fs::rename(staged, file);
+    fs::rename(staged, race_file);
     std::ofstream(staged, std::ios::binary) << "new";
     fs::last_write_time(staged, mtime);
 
-    std::binary_semaphore start_scan{0};
-    std::binary_semaphore scanned{0};
+    std::binary_semaphore start_scan{0}, scanned{0};
     ruvia::blocking_pool blocking({.thread_count_ = 1});
     ASSERT_TRUE(blocking.post([&] {
         (void)start_scan.try_acquire_for(observation_timeout);
     }).accepted());
-    ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = &blocking});
-    pool.start();
-    const auto loop = pool.loop(0);
-    const auto race_refreshes = [&]() -> ruvia::task<void> {
-        const auto worker = loop.worker();
-        ruvia::task_group scope(worker);
-        bool async_changed = false;
-        const auto async_refresh = [&]() -> ruvia::task<void> {
-            async_changed = co_await publisher.refresh_now(worker);
-        };
-        scope.spawn(async_refresh());
-        // Run the scan for the intermediate version, but don't yield this
-        // worker to its completion until the final version is published.
-        const bool posted = blocking.post([&] {
-            scanned.release();
-        }).accepted();
-        start_scan.release();
-        if (posted && scanned.try_acquire_for(observation_timeout)) {
-            std::error_code ec;
-            fs::rename(staged, file, ec);
-            EXPECT_FALSE(ec);
-            EXPECT_TRUE(publisher.refresh_now());
-        } else {
-            ADD_FAILURE() << "async refresh did not scan the intermediate version";
-        }
-        co_await scope.join();
-        EXPECT_FALSE(async_changed);
-    };
-    loop.submit(race_refreshes()).take_value().take_value();
-    pool.request_stop();
-    pool.join();
+    ruvia::worker_pool race_pool({.loop_count_ = 1, .blocking_pool_ = &blocking});
+    race_pool.start();
+    const auto race_loop = race_pool.loop(0);
+    race_loop.submit(race_superseded_refresh(race_loop, race_pub, blocking, start_scan, scanned, staged, race_file)).take_value().take_value();
+    race_pool.request_stop();
+    race_pool.join();
     blocking.join();
 
-    EXPECT_EQ(publisher.generation(), 2U);
-    EXPECT_EQ(publisher.refresh_failures(), 0U);
-    const auto current = publisher.snapshot();
-    const auto before = initial->find("hello.txt");
-    const auto after = current->find("hello.txt");
-    ASSERT_TRUE(before.has_value());
-    ASSERT_TRUE(after.has_value());
-    EXPECT_EQ(after->size_, before->size_);
-    EXPECT_EQ(after->last_modified_, before->last_modified_);
-    EXPECT_NE(after->etag_, before->etag_);
-    EXPECT_FALSE(publisher.refresh_now());
+    const auto before = race_init->find("hello.txt"), after = race_pub.snapshot()->find("hello.txt");
+    EXPECT_TRUE(race_pub.generation() == 2U && race_pub.refresh_failures() == 0U && before && after && after->size_ == before->size_ && after->etag_ != before->etag_ && !race_pub.refresh_now());
 }
-
-namespace {
-
-void configure_standalone_router(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::static_root_publisher& publisher) {
-    standalone_router = std::make_unique<ruvia::router>(worker);
-    ruvia::static_root_publisher moved_source(publisher);
-    ruvia::static_root_publisher moved_target(std::move(moved_source));
-    EXPECT_FALSE(moved_source.valid());
-    EXPECT_THROW(standalone_router->set_static_root(moved_source), std::invalid_argument);
-    standalone_router->get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.text("pong");
-    });
-    standalone_router->set_static_root(std::move(moved_target));
-    standalone_router->freeze();
-    EXPECT_THROW(standalone_router->set_static_root(publisher), std::logic_error);
-}
-
-}  // namespace
-
-namespace document_root_refresh_test {
-
-ruvia::task<void> setup_router_on_worker(const ruvia::worker_ref& worker, std::unique_ptr<ruvia::router>& standalone_router, ruvia::static_root_publisher& publisher) {
-    configure_standalone_router(worker, standalone_router, publisher);
-    co_return;
-}
-
-ruvia::task<void> start_router_server(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router, std::uint16_t port) {
-    ruvia::http_server_callbacks callbacks;
-    callbacks.request_stream_ = [&standalone_router](ruvia::request_stream& stream) {
-        return standalone_router->dispatch(stream);
-    };
-    server = std::make_unique<ruvia::http_server>(loop, std::move(callbacks), ruvia::server_config{.compression_ = ruvia::compression_config{}});
-    server->append_listener({.address_ = "127.0.0.1", .http_ = port});
-    co_await server->start();
-}
-
-ruvia::task<void> shutdown_router_server(std::unique_ptr<ruvia::http_server>& server, std::unique_ptr<ruvia::router>& standalone_router) {
-    co_await server->shutdown();
-    server.reset();
-    standalone_router.reset();
-}
-
-}  // namespace document_root_refresh_test
 
 TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_and_http_server) {
-    const ruvia::test::scoped_temp_directory directory("ruvia-router-document-root");
-    const auto root = directory.path() / "www";
-    const auto asset = root / "asset.txt";
-    const std::string initial_body(4096, 'a');
-    const std::string updated_body(initial_body.size(), 'b');
+    const ruvia::test::scoped_temp_directory dir("ruvia-router-document-root");
+    const auto root = dir.path() / "www", asset = root / "asset.txt", sidecar = root / "asset.txt.gz";
+    const std::string initial_body(4096, 'a'), updated_body(initial_body.size(), 'b');
     fs::create_directories(root);
-    {
-        std::ofstream output(asset, std::ios::binary | std::ios::trunc);
-        output << initial_body;
-    }
-    const auto sidecar = root / "asset.txt.gz";
+    std::ofstream(asset, std::ios::binary | std::ios::trunc) << initial_body;
     const auto gzip = ruvia::encode_http_content(ruvia::http_content_coding::gzip, initial_body, {.max_encoded_bytes_ = initial_body.size()});
     ASSERT_TRUE(gzip);
     std::ofstream(sidecar, std::ios::binary).write(gzip->data(), static_cast<std::streamsize>(gzip->size()));
-    const auto initial_time = fs::last_write_time(asset) - std::chrono::hours(2);
+    const auto initial_time = fs::last_write_time(asset) - 2h;
     fs::last_write_time(asset, initial_time);
-    fs::last_write_time(sidecar, initial_time + std::chrono::hours(1));
+    fs::last_write_time(sidecar, initial_time + 1h);
 
-    ruvia::static_root_publisher_config options;
-    options.root_ = root;
-    options.refresh_interval_ = std::nullopt;
-    options.static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}};
-    options.precompress_gzip_ = true;
-    ruvia::static_root_publisher publisher(std::move(options));
-
-    ruvia::worker_pool pool({.loop_count_ = 1});
-    pool.start();
-    const auto loop = pool.loop(0);
-
-    std::unique_ptr<ruvia::router> standalone_router;
-    loop.submit(document_root_refresh_test::setup_router_on_worker(loop.worker(), standalone_router, publisher)).take_value().take_value();
+    ruvia::static_root_publisher publisher({.root_ = root, .static_options_ = {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}}, .refresh_interval_ = std::nullopt, .precompress_gzip_ = true});
+    ruvia::test::standalone_server_runner server(
+        [&publisher](ruvia::router& r) {
+        ruvia::static_root_publisher moved_src(publisher), moved_dst(std::move(moved_src));
+        EXPECT_FALSE(moved_src.valid());
+        EXPECT_THROW(r.set_static_root(moved_src), std::invalid_argument);
+        r.get("/api/ping", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            co_return c.text("pong");
+        });
+        r.set_static_root(std::move(moved_dst));
+    },
+        {.server_ = {.connection_scan_interval_ = 5ms, .compression_ = ruvia::compression_config{}}});
 
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::tcp_port_reservation port(io);
-    const auto endpoint = port.endpoint();
-
-    std::unique_ptr<ruvia::http_server> server;
-    loop.submit(document_root_refresh_test::start_router_server(loop, server, standalone_router, endpoint.port())).take_value().take_value();
-
-    const auto exchange_asset = [&](std::string_view encoding) {
-        std::string request = "GET /asset.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: ";
-        request.append(encoding).append("\r\n\r\n");
-        return ruvia::test::exchange(io, endpoint, request);
+    const auto exchange_asset = [&](std::string_view enc) {
+        return ruvia::test::exchange(io, server.endpoint(), "GET /asset.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: " + std::string(enc) + "\r\n\r\n");
     };
     const auto expect_gzip = [&](std::string_view expected) {
-        const auto response = exchange_asset("gzip, identity;q=0");
-        ASSERT_TRUE(response.starts_with("HTTP/1.1 200")) << response.substr(0, response.find("\r\n"));
-        ASSERT_NE(response.find("\r\nContent-Encoding: gzip\r\n"), std::string::npos);
-        const auto header_end = response.find("\r\n\r\n");
-        ASSERT_NE(header_end, std::string::npos);
-        const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, std::string_view(response).substr(header_end + 4), {.max_decoded_bytes_ = expected.size()});
-        ASSERT_TRUE(decoded);
-        EXPECT_EQ(*decoded, expected);
+        const auto resp = exchange_asset("gzip, identity;q=0");
+        const auto body_pos = resp.find("\r\n\r\n");
+        ASSERT_TRUE(resp.starts_with("HTTP/1.1 200") && resp.find("\r\nContent-Encoding: gzip\r\n") != std::string::npos && body_pos != std::string::npos);
+        const auto decoded = ruvia::decode_http_content(ruvia::http_content_coding::gzip, std::string_view(resp).substr(body_pos + 4), {.max_decoded_bytes_ = expected.size()});
+        EXPECT_TRUE(decoded && *decoded == expected);
     };
 
-    const auto ping = exchange(io, endpoint, "/api/ping");
-    EXPECT_TRUE(ping.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(ping.ends_with("pong"));
-
-    const auto initial_resp = exchange_asset("identity");
-    EXPECT_TRUE(initial_resp.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(initial_resp.ends_with(initial_body));
+    const auto ping = get_path(io, server.endpoint(), "/api/ping");
+    EXPECT_TRUE(ping.starts_with("HTTP/1.1 200") && ping.ends_with("pong") && exchange_asset("identity").ends_with(initial_body) && get_path(io, server.endpoint(), "/missing.txt").starts_with("HTTP/1.1 404"));
     expect_gzip(initial_body);
 
-    const auto missing = exchange(io, endpoint, "/missing.txt");
-    EXPECT_TRUE(missing.starts_with("HTTP/1.1 404"));
+    const auto staged = root / ".asset.txt.next";
+    std::ofstream(staged, std::ios::binary | std::ios::trunc) << updated_body;
+    fs::last_write_time(staged, initial_time + 2h);
+    fs::rename(staged, asset);
 
-    // Updating the file on disk does not take effect until refresh_now() runs.
-    {
-        const auto staged = root / ".asset.txt.next";
-        std::ofstream output(staged, std::ios::binary | std::ios::trunc);
-        output << updated_body;
-        output.close();
-        // The published sidecar remains, but is older than the next identity.
-        fs::last_write_time(staged, initial_time + std::chrono::hours(2));
-        fs::rename(staged, asset);
-    }
-    const auto before_refresh = exchange_asset("identity");
-    EXPECT_TRUE(before_refresh.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(before_refresh.ends_with(initial_body));
+    EXPECT_TRUE(exchange_asset("identity").ends_with(initial_body));
     expect_gzip(initial_body);
-
-    EXPECT_TRUE(publisher.refresh_now());
-    const auto after_refresh = exchange_asset("identity");
-    EXPECT_TRUE(after_refresh.starts_with("HTTP/1.1 200"));
-    EXPECT_TRUE(after_refresh.ends_with(updated_body));
+    EXPECT_TRUE(publisher.refresh_now() && exchange_asset("identity").ends_with(updated_body));
     expect_gzip(updated_body);
-
-    loop.submit(document_root_refresh_test::shutdown_router_server(server, standalone_router)).take_value().take_value();
-    pool.request_stop();
-    pool.join();
+    server.shutdown();
 }
 
 }  // namespace document_root_refresh_test

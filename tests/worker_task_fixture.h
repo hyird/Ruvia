@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #include <asio/io_context.hpp>
@@ -135,6 +136,28 @@ inline void run_worker_tasks(event_loop_attachment& attachment, task_types&&... 
         throw std::logic_error("worker owner stopped before root tasks joined");
     }
     std::move(root).take_value();
+}
+
+// Attaches an io_context, runs a single coroutine factory on its worker,
+// requests stop on exit (normal or exceptional), drains the loop, and rethrows.
+template <typename factory_type>
+inline void run_on_loop(factory_type&& factory, event_loop_attachment_options options = {.queue_capacity_ = 8}) {
+    decltype(auto) io = new_test_io_context();
+    event_loop_attachment attachment(io, std::move(options));
+    const auto loop = attachment.loop();
+    const auto worker = loop.worker();
+    auto invoke = [&]() -> task<void> {
+        if constexpr (std::is_invocable_v<factory_type&, asio::io_context&, event_loop_attachment&, const event_loop_ref&, const worker_ref&>) {
+            return factory(io, attachment, loop, worker);
+        } else if constexpr (std::is_invocable_v<factory_type&, asio::io_context&, const event_loop_ref&, const worker_ref&>) {
+            return factory(io, loop, worker);
+        } else if constexpr (std::is_invocable_v<factory_type&, const event_loop_ref&, const worker_ref&>) {
+            return factory(loop, worker);
+        } else {
+            return factory(loop);
+        }
+    };
+    run_worker_tasks(attachment, invoke());
 }
 
 }  // namespace ruvia::test

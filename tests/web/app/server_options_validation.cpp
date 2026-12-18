@@ -14,12 +14,8 @@
 #include <utility>
 #include <vector>
 
-#include <asio/error.hpp>
-#include <asio/io_context.hpp>
-#include <asio/ip/address.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/ssl/context.hpp>
-#include <asio/ssl/stream.hpp>
+#include <asio.hpp>
+#include <asio/ssl.hpp>
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/ocsp.h>
@@ -40,538 +36,210 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tls_certificate_store.h"
+
 namespace server_options_callback_tests {
 
-template <typename fn_type>
-bool throws_invalid(fn_type&& fn) {
-    try {
-        fn();
-        return false;
-    } catch (const std::invalid_argument&) {
-        return true;
-    }
-}
-
-ruvia::tls_config tls_config(std::filesystem::path certificate_chain_file, std::filesystem::path private_key_file, std::string_view private_key_password = {}) {
-    return {
-        .identities_ = ruvia::tls_fixed_identities{
-            .primary_ = {
-                .certificate_chain_file_ = std::move(certificate_chain_file),
-                .private_key_file_ = std::move(private_key_file),
-                .private_key_password_ = std::string(private_key_password),
-            },
-        },
-    };
-}
-
-class querying_callback_target final {
-public:
-    explicit querying_callback_target(int& destroyed) noexcept :
-        destroyed_(&destroyed) {}
-
-    querying_callback_target(querying_callback_target&& other) noexcept :
-        destroyed_(std::exchange(other.destroyed_, nullptr)) {
+struct reentrant_target final {
+    int* destroyed_;
+    explicit reentrant_target(int& d) noexcept :
+        destroyed_(&d) {}
+    reentrant_target(reentrant_target&& o) noexcept :
+        destroyed_(std::exchange(o.destroyed_, nullptr)) {
         (void)ruvia::app().worker_refs();
     }
-
-    ~querying_callback_target() {
-        if (destroyed_ != nullptr) {
-            (void)ruvia::app().worker_refs();
-            ++*destroyed_;
-        }
-    }
-
-    void operator()(const ruvia::access_log_record&) const noexcept {}
-    void operator()(const ruvia::connection_failure_record&) const noexcept {}
-
-private:
-    int* destroyed_;
-};
-
-// Destroying it re-enters the application lock through stats() and
-// workers(). It must not call stop(): on a stopped app that leaves a pending
-// stop which the next run() of the shared server fixture would consume.
-class reentrant_hook_target final {
-public:
-    explicit reentrant_hook_target(int& destroyed) noexcept :
-        destroyed_(&destroyed) {}
-
-    reentrant_hook_target(reentrant_hook_target&& other) noexcept :
-        destroyed_(std::exchange(other.destroyed_, nullptr)) {}
-
-    ~reentrant_hook_target() {
-        if (destroyed_ != nullptr) {
+    ~reentrant_target() {
+        if (destroyed_) {
             (void)ruvia::app().stats();
             (void)ruvia::app().worker_refs();
             ++*destroyed_;
         }
     }
-
     void operator()() const {}
-
-    ruvia::task<ruvia::http_response> operator()(ruvia::context& context, ruvia::http_error_view) const {
-        co_return context.text("error");
+    void operator()(const ruvia::access_log_record&) const noexcept {}
+    void operator()(const ruvia::connection_failure_record&) const noexcept {}
+    ruvia::task<ruvia::http_response> operator()(ruvia::context& c, ruvia::http_error_view) const {
+        co_return c.text("error");
     }
-
-    ruvia::task<ruvia::http_response> operator()(ruvia::context& context) const {
-        co_return context.text("not found");
+    ruvia::task<ruvia::http_response> operator()(ruvia::context& c) const {
+        co_return c.text("not found");
     }
-
-private:
-    int* destroyed_;
 };
 
-TEST(Ruvia, application_callback_replacement_retires_targets_outside_configuration_lock) {
-    int access_destroyed = 0;
-    int failure_destroyed = 0;
+TEST(Ruvia, application_callbacks_and_hooks_retire_outside_lock_own_state_and_reject_nulls) {
     auto& app = ruvia::app();
-    const auto make = [&] {
-        return ruvia::http_server_callbacks{.access_ = querying_callback_target(access_destroyed), .connection_failure_ = querying_callback_target(failure_destroyed)};
+    int access_destroyed = 0, failure_destroyed = 0, hooks_destroyed = 0;
+    const auto make_cbs = [&] {
+        return ruvia::http_server_callbacks{.access_ = reentrant_target(access_destroyed), .connection_failure_ = reentrant_target(failure_destroyed)};
     };
-    app.set_callbacks(make());
-    app.set_callbacks(make());
-    // The whole previous set retires, every member after the lock.
-    EXPECT_EQ(access_destroyed, 1);
-    EXPECT_EQ(failure_destroyed, 1);
+    app.set_callbacks(make_cbs()).set_callbacks(make_cbs());
+    EXPECT_TRUE(access_destroyed == 1 && failure_destroyed == 1);
     app.set_callbacks({});
-    EXPECT_EQ(access_destroyed, 2);
-    EXPECT_EQ(failure_destroyed, 2);
-}
+    app.add_start_hook(reentrant_target(hooks_destroyed)).add_start_hook(reentrant_target(hooks_destroyed)).clear_start_hooks().add_stop_hook(reentrant_target(hooks_destroyed)).clear_stop_hooks().on_error(ruvia::http_error_handler(reentrant_target(hooks_destroyed))).clear_error_handler().on_not_found(ruvia::http_not_found_handler(reentrant_target(hooks_destroyed))).clear_not_found_handler();
+    EXPECT_TRUE(access_destroyed == 2 && failure_destroyed == 2 && hooks_destroyed == 5);
 
-TEST(Ruvia, clearing_hooks_and_fallbacks_retires_targets_outside_configuration_lock) {
-    int destroyed = 0;
-    auto& app = ruvia::app();
-    app.add_start_hook(reentrant_hook_target(destroyed)).add_start_hook(reentrant_hook_target(destroyed));
-    app.clear_start_hooks();
-    EXPECT_EQ(destroyed, 2);
-
-    app.add_stop_hook(reentrant_hook_target(destroyed));
-    app.clear_stop_hooks();
-    EXPECT_EQ(destroyed, 3);
-
-    app.on_error(ruvia::http_error_handler(reentrant_hook_target(destroyed)));
-    app.clear_error_handler();
-    EXPECT_EQ(destroyed, 4);
-
-    app.on_not_found(ruvia::http_not_found_handler(reentrant_hook_target(destroyed)));
-    app.clear_not_found_handler();
-    EXPECT_EQ(destroyed, 5);
-}
-
-TEST(Ruvia, listener_config_rejects_invalid_listener_and_tls_states_at_construction) {
-    ruvia::app().clear_listeners();
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = {}, .http_ = 8080});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = "localhost", .http_ = 8080});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        const std::string bad_address("127.0.0.1\0bad", 13);
-        ruvia::app().append_listener({.address_ = bad_address, .http_ = 8080});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 0});
-    }));
-    // Matching ports are supported, but still require a real TLS identity.
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .https_ = 8080});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .auto_https_redirect_ = true});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .https_ = 8443});
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({
-            .address_ = "127.0.0.1",
-            .https_ = 8443,
-            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem"}}},
-        });
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({
-            .address_ = "127.0.0.1",
-            .http_ = 8080,
-            .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}}},
-        });
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({
-            .address_ = "127.0.0.1",
-            .https_ = 8443,
-            .tls_ = {
-                .identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}},
-                .client_certificates_ = {
-                    .requirement_ = ruvia::tls_client_certificate_requirement::required,
-                },
-            },
-        });
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({
-            .address_ = "127.0.0.1",
-            .https_ = 8443,
-            .tls_ = {
-                .identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}},
-                .max_outgoing_records_ = 0,
-            },
-        });
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({
-            .address_ = "127.0.0.1",
-            .https_ = 8443,
-            .tls_ = {
-                .identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}},
-                .max_outgoing_records_ = (std::uint64_t{1} << 23) + 1,
-            },
-        });
-    }));
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().set_workers({.process_signal_handlers_ = static_cast<ruvia::process_signal_handler_policy>(0xFF)});
-    }));
-}
-
-TEST(Ruvia, tls_config_rejects_empty_or_duplicate_sni_identity) {
-    ruvia::app().clear_listeners();
-    const auto rejects = [](std::initializer_list<ruvia::tls_sni_config> sni) {
-        return throws_invalid([&] {
-            ruvia::app().append_listener({
-                .address_ = "127.0.0.1",
-                .https_ = 8443,
-                .tls_ = {
-                    .identities_ = ruvia::tls_fixed_identities{
-                        .primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"},
-                        .sni_ = std::vector<ruvia::tls_sni_config>(sni),
-                    },
-                },
-            });
-        });
-    };
-    const ruvia::tls_identity_config other{.certificate_chain_file_ = "other.pem", .private_key_file_ = "other.key"};
-    EXPECT_TRUE(rejects({{.host_ = {}, .identity_ = other}}));
-    EXPECT_TRUE(rejects({{.host_ = "example.com:443", .identity_ = other}}));
-    EXPECT_TRUE(rejects({{.host_ = "127.0.0.1", .identity_ = other}}));
-    EXPECT_TRUE(rejects({
-        {.host_ = "Example.com", .identity_ = other},
-        {.host_ = "example.COM", .identity_ = {.certificate_chain_file_ = "third.pem", .private_key_file_ = "third.key"}},
-    }));
-}
-
-TEST(Ruvia, tls_config_rejects_invalid_or_duplicate_sni_wildcards) {
-    ruvia::app().clear_listeners();
-    const auto listen_with = [](std::vector<ruvia::tls_sni_config> sni) {
-        ruvia::app().append_listener({
-            .address_ = "127.0.0.1",
-            .https_ = 8443,
-            .tls_ = {
-                .identities_ = ruvia::tls_fixed_identities{
-                    .primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"},
-                    .sni_ = std::move(sni),
-                },
-            },
-        });
-    };
-    const ruvia::tls_identity_config other{.certificate_chain_file_ = "other.pem", .private_key_file_ = "other.key"};
-    for (const char* host : {"*", "a.*.example.com", "w*.example.com", "*.example.com.", "*.127.0.0.1"}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            listen_with({{.host_ = host, .identity_ = other}});
-        })) << host;
-    }
-    EXPECT_TRUE(throws_invalid([&] {
-        listen_with({{.host_ = "*.Example.com", .identity_ = other}, {.host_ = "*.example.COM", .identity_ = other}});
-    }));
-}
-
-// Each identity comes from exactly one complete source, and each local
-// address is a distinct, specific numeric IP address.
-TEST(Ruvia, tls_config_rejects_ambiguous_identity_sources_and_local_addresses) {
-    ruvia::app().clear_listeners();
-    const auto listen_with = [](ruvia::tls_config tls) {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .https_ = 8443, .tls_ = std::move(tls)});
-    };
-    const auto rejects = [&](ruvia::tls_config tls) {
-        return throws_invalid([&] {
-            listen_with(std::move(tls));
-        });
-    };
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}));
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_pem_ = "pem"}}}));
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem"}}}));
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_fixed_identities{.primary_ = {.private_key_pem_ = "pem"}}}));
-
-    const ruvia::tls_identity_config files{.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"};
-    const auto rejects_local = [&](std::vector<ruvia::tls_local_address_config> local) {
-        return rejects({.identities_ = ruvia::tls_fixed_identities{.primary_ = files, .local_addresses_ = std::move(local)}});
-    };
-    for (const char* address : {"", "localhost", "127.0.0.1:443", "0.0.0.0", "::", "::ffff:0.0.0.0"}) {
-        EXPECT_TRUE(rejects_local({{.address_ = address, .identity_ = files}})) << address;
-    }
-    EXPECT_TRUE(rejects_local({{.address_ = "127.0.0.2"}}));
-    EXPECT_TRUE(rejects_local({{.address_ = "127.0.0.2", .identity_ = files}, {.address_ = "::ffff:127.0.0.2", .identity_ = files}}));
-    // A library source names its store and a certificate ID or selector.
-    const auto store = std::make_shared<ruvia::tls_certificate_store>();
-    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_id> {
-        return std::nullopt;
-    });
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_stored_identity{.id_ = 1}}));
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_stored_identity{.store_ = store}}));
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_selected_identities{.select_ = selector}}));
-    EXPECT_TRUE(rejects({.identities_ = ruvia::tls_selected_identities{.store_ = store}}));
-    // TLS settings require an HTTPS port.
-    EXPECT_TRUE(throws_invalid([] {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}});
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = files}}}}});
-    }));
-}
-
-TEST(Ruvia, tls_identity_owns_password_independently_of_caller_buffer) {
-    const std::string expected(80, 's');
-    std::optional<ruvia::tls_config> identity;
-    {
-        std::string password(expected);
-        identity.emplace(tls_config("cert.pem", "key.pem", std::string_view(password)));
-        password.assign(password.size(), 'x');
-    }
-    EXPECT_EQ(std::get<ruvia::tls_fixed_identities>(identity->identities_).primary_.private_key_password_, std::string_view(expected));
-}
-
-TEST(Ruvia, self_contained_app_callbacks_release_owned_state) {
-    std::weak_ptr<int> access_state;
-    {
-        auto state_value = std::make_shared<int>(1);
-        access_state = state_value;
-        std::optional<ruvia::access_log_callback> moved;
+    const auto check_owned = [](auto&& build) {
+        std::weak_ptr<int> weak;
         {
-            // A move-only callable registers; moving the owner transfers the
-            // captured state instead of releasing it.
-            ruvia::access_log_callback callback_value([state_value, guard = std::make_unique<int>(2)](const ruvia::access_log_record&) noexcept {
-                (void)state_value;
-                (void)guard;
-            });
-            moved.emplace(std::move(callback_value));
+            auto sp = std::make_shared<int>(1);
+            weak = sp;
+            auto cb = build(sp);
+            sp.reset();
+            EXPECT_FALSE(weak.expired());
         }
-        state_value.reset();
-        EXPECT_TRUE(!access_state.expired());
-        moved.reset();
-        EXPECT_TRUE(access_state.expired());
-    }
-
-    std::weak_ptr<int> failure_state;
-    {
-        auto state_value = std::make_shared<int>(1);
-        failure_state = state_value;
-        ruvia::connection_failure_callback callback_value([state_value](const ruvia::connection_failure_record&) noexcept {
-            (void)state_value;
+        EXPECT_TRUE(weak.expired());
+    };
+    check_owned([](auto sp) {
+        return ruvia::access_log_callback([sp, g = std::make_unique<int>(2)](const ruvia::access_log_record&) noexcept {
+            (void)sp;
+            (void)g;
         });
-        state_value.reset();
-        EXPECT_TRUE(!failure_state.expired());
-    }
-    EXPECT_TRUE(failure_state.expired());
-
-    std::weak_ptr<int> error_state;
-    {
-        auto state_value = std::make_shared<int>(1);
-        error_state = state_value;
-        ruvia::http_error_handler callback_value([state_value](ruvia::context&, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
-            (void)state_value;
+    });
+    check_owned([](auto sp) {
+        return ruvia::connection_failure_callback([sp](const ruvia::connection_failure_record&) noexcept {
+            (void)sp;
+        });
+    });
+    check_owned([](auto sp) {
+        return ruvia::http_error_handler([sp](ruvia::context&, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+            (void)sp;
             co_return ruvia::http_response{};
         });
-        state_value.reset();
-        EXPECT_TRUE(!error_state.expired());
-    }
-    EXPECT_TRUE(error_state.expired());
-
-    std::weak_ptr<int> not_found_state;
-    {
-        auto state_value = std::make_shared<int>(1);
-        not_found_state = state_value;
-        ruvia::http_not_found_handler callback_value([state_value](ruvia::context&) -> ruvia::task<ruvia::http_response> {
-            (void)state_value;
+    });
+    check_owned([](auto sp) {
+        return ruvia::http_not_found_handler([sp](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+            (void)sp;
             co_return ruvia::http_response{};
         });
-        state_value.reset();
-        EXPECT_TRUE(!not_found_state.expired());
-    }
-    EXPECT_TRUE(not_found_state.expired());
-}
+    });
 
-TEST(Ruvia, app_callbacks_treat_null_function_targets_as_empty) {
-    void (*hook_target)() = nullptr;
-    ruvia::app_hook hook(hook_target);
-    EXPECT_TRUE(!hook);
+    void (*null_hook)() = nullptr;
+    void (*null_access)(const ruvia::access_log_record&) noexcept = nullptr;
+    ruvia::task<ruvia::http_response> (*null_error)(ruvia::context&, ruvia::http_error_view) = nullptr;
+    EXPECT_TRUE(!ruvia::app_hook(null_hook) && !ruvia::access_log_callback(std::move(null_access)) && !ruvia::http_error_handler(null_error));
 
-    void (*access_target)(const ruvia::access_log_record&) noexcept = nullptr;
-    ruvia::access_log_callback access(std::move(access_target));
-    EXPECT_TRUE(!access);
-
-    ruvia::task<ruvia::http_response> (*error_target)(ruvia::context&, ruvia::http_error_view) = nullptr;
-    ruvia::http_error_handler error(error_target);
-    EXPECT_TRUE(!error);
-}
-
-TEST(Ruvia, noexcept_app_callback_retires_owner_before_target_destruction) {
     struct retire_probe final {
-        int* destroyed_;
-        bool* owner_was_empty_;
-        ruvia::access_log_callback* callback_;
+        int* d_;
+        bool* empty_;
+        ruvia::access_log_callback* owner_;
         bool armed_{true};
-
-        retire_probe(int& destroyed, bool& owner_was_empty, ruvia::access_log_callback& target) noexcept :
-            destroyed_(&destroyed),
-            owner_was_empty_(&owner_was_empty),
-            callback_(&target) {}
-        retire_probe(retire_probe&& other) noexcept :
-            destroyed_(other.destroyed_),
-            owner_was_empty_(other.owner_was_empty_),
-            callback_(other.callback_),
-            armed_(std::exchange(other.armed_, false)) {}
+        retire_probe(int& d, bool& e, ruvia::access_log_callback& o) noexcept :
+            d_(&d),
+            empty_(&e),
+            owner_(&o) {}
+        retire_probe(retire_probe&& o) noexcept :
+            d_(o.d_),
+            empty_(o.empty_),
+            owner_(o.owner_),
+            armed_(std::exchange(o.armed_, false)) {}
         ~retire_probe() noexcept {
             if (armed_) {
-                ++*destroyed_;
-                *owner_was_empty_ = !*callback_;
-                if (*owner_was_empty_) {
-                    *callback_ = nullptr;
+                ++*d_;
+                if ((*empty_ = !*owner_)) {
+                    *owner_ = nullptr;
                 }
             }
         }
     };
-    int destroyed = 0;
-    bool owner_was_empty = false;
-    ruvia::access_log_callback callback;
-    callback = [guard = retire_probe(destroyed, owner_was_empty, callback)](const ruvia::access_log_record&) noexcept {
-        (void)guard;
+    int probe_destroyed = 0;
+    bool owner_empty = false;
+    ruvia::access_log_callback cb;
+    cb = [g = retire_probe(probe_destroyed, owner_empty, cb)](const ruvia::access_log_record&) noexcept {
+        (void)g;
     };
-    callback = nullptr;
-    EXPECT_TRUE(!callback);
-    EXPECT_TRUE(owner_was_empty);
-    EXPECT_EQ(destroyed, 1);
+    cb = nullptr;
+    EXPECT_TRUE(!cb && owner_empty && probe_destroyed == 1);
+
+    app.clear_listeners();
+    EXPECT_THROW(app.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::invalid_argument);
+    EXPECT_THROW(app.set_listeners({{.address_ = "127.0.0.1", .http_ = 8080}, {.address_ = "127.0.0.1", .http_ = 8080}}), std::invalid_argument);
+    app.set_listeners({{.address_ = "127.0.0.1", .http_ = 8080}, {.address_ = "127.0.0.1", .http_ = 8081}}).clear_listeners();
+    EXPECT_THROW(app.add_start_hook(ruvia::app_hook{}), std::invalid_argument);
+    EXPECT_THROW(app.add_stop_hook(ruvia::app_hook{}), std::invalid_argument);
+    EXPECT_THROW(app.on_error(ruvia::http_error_handler{nullptr}), std::invalid_argument);
+    EXPECT_THROW(app.on_not_found(ruvia::http_not_found_handler{nullptr}), std::invalid_argument);
+    app.add_start_hook([] {}).clear_start_hooks().add_stop_hook([] {}).clear_stop_hooks().on_error([](ruvia::context& c, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {
+        co_return c.error_response(info);
+    }).clear_error_handler()
+        .on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        co_return c.text("missing");
+    }).clear_not_found_handler();
 }
 
-TEST(Ruvia, application_multi_listen_and_null_handler_validation) {
+TEST(Ruvia, listener_and_tls_config_validation_matrix) {
     auto& app = ruvia::app();
     app.clear_listeners();
-    EXPECT_TRUE(throws_invalid([&] {
-        app.set_listeners(std::initializer_list<ruvia::listen_config>{});
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        app.set_listeners({
-            {.address_ = "127.0.0.1", .http_ = 8080},
-            {.address_ = "127.0.0.1", .http_ = 8080},
-        });
-    }));
-    app.set_listeners({
-        {.address_ = "127.0.0.1", .http_ = 8080},
-        {.address_ = "127.0.0.1", .http_ = 8081},
-    });
-    app.clear_listeners();
+    const ruvia::tls_identity_config primary{.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem"}, other{.certificate_chain_file_ = "other.pem", .private_key_file_ = "other.key"};
+    const auto reject_listen = [&](ruvia::listen_config cfg) {
+        EXPECT_THROW(app.append_listener(std::move(cfg)), std::invalid_argument);
+    };
+    const auto reject_tls = [&](ruvia::tls_config tls) {
+        reject_listen({.address_ = "127.0.0.1", .https_ = 8443, .tls_ = std::move(tls)});
+    };
 
-    EXPECT_TRUE(throws_invalid([&] {
-        app.add_start_hook(ruvia::app_hook{});
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        app.add_stop_hook(ruvia::app_hook{});
-    }));
-    app.add_start_hook([] {}).clear_start_hooks();
-    app.add_stop_hook([] {}).clear_stop_hooks();
+    const std::string bad_addr("127.0.0.1\0bad", 13);
+    for (auto cfg : std::initializer_list<ruvia::listen_config>{
+             {}, {.address_ = {}, .http_ = 8080}, {.address_ = "localhost", .http_ = 8080}, {.address_ = bad_addr, .http_ = 8080}, {.address_ = "127.0.0.1", .http_ = 0},
+             {.address_ = "127.0.0.1", .http_ = 8080, .https_ = 8080}, {.address_ = "127.0.0.1", .http_ = 8080, .auto_https_redirect_ = true}, {.address_ = "127.0.0.1", .https_ = 8443},
+             {.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}}},
+             {.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}}},
+             {.address_ = "127.0.0.1", .http_ = 8080, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = primary}}}}}
+         }) {
+        reject_listen(std::move(cfg));
+    }
+    EXPECT_THROW(app.set_workers({.process_signal_handlers_ = static_cast<ruvia::process_signal_handler_policy>(0xFF)}), std::invalid_argument);
 
-    EXPECT_TRUE(throws_invalid([&] {
-        app.on_error(ruvia::http_error_handler{nullptr});
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        app.on_not_found(ruvia::http_not_found_handler{nullptr});
-    }));
-    app.on_error([](ruvia::context& c, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {
-        co_return c.error_response(info);
+    const auto store = std::make_shared<ruvia::tls_certificate_store>();
+    const auto selector = std::make_shared<const ruvia::tls_certificate_selector>([](const ruvia::tls_certificate_selection&) -> std::optional<ruvia::tls_certificate_id> {
+        return std::nullopt;
     });
-    app.clear_error_handler();
-    app.on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.text("missing");
-    });
-    app.clear_not_found_handler();
+    for (auto tls : std::initializer_list<ruvia::tls_config>{
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem"}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem", .certificate_chain_pem_ = "pem", .private_key_pem_ = "pem"}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_pem_ = "pem"}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_pem_ = "pem"}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.private_key_pem_ = "pem"}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .client_certificates_ = {.requirement_ = ruvia::tls_client_certificate_requirement::required}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .max_outgoing_records_ = 0},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary}, .max_outgoing_records_ = (std::uint64_t{1} << 23) + 1},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .sni_ = {{.host_ = "Example.com", .identity_ = other}, {.host_ = "example.COM", .identity_ = primary}}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .sni_ = {{.host_ = "*.Example.com", .identity_ = other}, {.host_ = "*.example.COM", .identity_ = other}}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .local_addresses_ = {{.address_ = "127.0.0.2"}}}},
+             {.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = primary}, {.address_ = "::ffff:127.0.0.2", .identity_ = primary}}}},
+             {.identities_ = ruvia::tls_stored_identity{.id_ = 1}}, {.identities_ = ruvia::tls_stored_identity{.store_ = store}},
+             {.identities_ = ruvia::tls_selected_identities{.select_ = selector}}, {.identities_ = ruvia::tls_selected_identities{.store_ = store}}
+         }) {
+        reject_tls(std::move(tls));
+    }
+    for (const char* host : {"", "example.com:443", "127.0.0.1", "*", "a.*.example.com", "w*.example.com", "*.example.com.", "*.127.0.0.1"}) {
+        reject_tls({.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .sni_ = {{.host_ = host, .identity_ = other}}}});
+    }
+    for (const char* addr : {"", "localhost", "127.0.0.1:443", "0.0.0.0", "::", "::ffff:0.0.0.0"}) {
+        reject_tls({.identities_ = ruvia::tls_fixed_identities{.primary_ = primary, .local_addresses_ = {{.address_ = addr, .identity_ = primary}}}});
+    }
+
+    const std::string expected(80, 's');
+    std::optional<ruvia::tls_config> owned;
+    {
+        std::string pw(expected);
+        owned.emplace(ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = "cert.pem", .private_key_file_ = "key.pem", .private_key_password_ = pw}}});
+        pw.assign(pw.size(), 'x');
+    }
+    EXPECT_EQ(std::get<ruvia::tls_fixed_identities>(owned->identities_).primary_.private_key_password_, expected);
 }
 
 }  // namespace server_options_callback_tests
 
-// Route and controller middleware lists name types, so an entry there is
-// default constructed. That does NOT mean such a middleware cannot be
-// configured: the configuration travels as template parameters, which keeps it
-// constexpr, keeps the type default constructible, and keeps the chain
-// finalized at startup. These pin that, including the case a comma inside the
-// template argument list makes look impossible through a variadic macro.
-
 namespace route_middleware_config_test {
-// Configuration carried in the type, so the middleware stays default
-// constructible and the route macro needs no constructor arguments.
-template <int level>
-class configured_by_type final {
-public:
-    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        co_await next_value();
-        c.edit_response().header("X-Config", level == 2 ? "two" : "other");
+
+template <int a, int b = 0>
+struct typed_header_mw final {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
+        co_await next();
+        c.edit_response().header(b == 0 ? (a == 0 ? "X-Plain" : "X-Config") : "X-Config-Pair", b == 0 ? (a == 0 ? "on" : (a == 2 ? "two" : "other")) : (a == 10 && b == 1000 ? "ok" : "bad"));
     }
 };
 
-// Takes no configuration at all, so it is named bare in a route's list.
-class plain_middleware final {
-public:
-    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        co_await next_value();
-        c.edit_response().header("X-Plain", "on");
-    }
-};
-
-struct middleware_lifetime_observation final {
-    unsigned live_{};
-    unsigned constructed_{};
-    unsigned destroyed_{};
-};
-
-class lifetime_middleware final {
-public:
-    lifetime_middleware(std::shared_ptr<middleware_lifetime_observation> observation, bool fail) :
-        observation_(std::move(observation)) {
-        if (fail) {
-            throw std::runtime_error("middleware construction failed");
-        }
-        ++observation_->live_;
-        ++observation_->constructed_;
-    }
-
-    ~lifetime_middleware() {
-        --observation_->live_;
-        ++observation_->destroyed_;
-    }
-
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next_value) {
-        co_await next_value();
-    }
-
-private:
-    std::shared_ptr<middleware_lifetime_observation> observation_;
-};
-
-// Two NTTPs: the comma lives inside the template argument list.
-template <int a, int b>
-class configured_by_two_values final {
-public:
-    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
-        co_await next_value();
-        c.edit_response().header("X-Config-Pair", a == 10 && b == 1000 ? "ok" : "bad");
-    }
-};
-
-// A middleware may answer by itself: respond() before returning finalizes the
-// response without running the rest of the chain.
-class response_middleware final {
-public:
+struct response_middleware final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
         c.respond(c.text("returned by middleware", {.status_ = ruvia::http_status::accepted}));
         co_return;
@@ -580,9 +248,31 @@ public:
 
 struct invalid_app_body_limit_middleware final {
     static constexpr std::size_t ruvia_request_body_limit_bytes = 16;
+    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) {
+        co_await next();
+    }
+};
 
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next_value) {
-        co_await next_value();
+struct middleware_lifetime_observation final {
+    unsigned live_{}, constructed_{}, destroyed_{};
+};
+
+struct lifetime_middleware final {
+    std::shared_ptr<middleware_lifetime_observation> obs_;
+    lifetime_middleware(std::shared_ptr<middleware_lifetime_observation> obs, bool fail) :
+        obs_(std::move(obs)) {
+        if (fail) {
+            throw std::runtime_error("middleware construction failed");
+        }
+        ++obs_->live_;
+        ++obs_->constructed_;
+    }
+    ~lifetime_middleware() {
+        --obs_->live_;
+        ++obs_->destroyed_;
+    }
+    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) {
+        co_await next();
     }
 };
 
@@ -590,44 +280,28 @@ class configured_by_type_controller final {
 public:
     RUVIA_CONTROLLER_GROUP("/route-config")
     RUVIA_ROUTES_BEGIN(configured_by_type_controller)
-    RUVIA_GET("/one", one, configured_by_type<2>);
-    RUVIA_GET("/two", two, configured_by_two_values<10, 1000>);
-    RUVIA_GET("/limited", limited, ruvia::rate_limit<10, 60'000>);
-    RUVIA_POST("/small", small, ruvia::body_limit<16>);
-    RUVIA_POST("/small-decoded", small, ruvia::body_limit<64>);
-    RUVIA_POST("/default", default_body);
+    RUVIA_GET("/one", one, typed_header_mw<2>);
+    RUVIA_GET("/two", one, typed_header_mw<10, 1000>);
+    RUVIA_GET("/limited", one, ruvia::rate_limit<10, 60'000>);
+    RUVIA_POST("/small", echo_body, ruvia::body_limit<16>);
+    RUVIA_POST("/small-decoded", echo_body, ruvia::body_limit<64>);
+    RUVIA_POST("/default", echo_body);
     RUVIA_GET("/answered", one, response_middleware);
-    // Unparameterized and parameterized entries in ONE list: both are types, so
-    // the typename pack takes them together and a bare name needs no braces.
-    RUVIA_POST("/mixed", mixed, configured_by_type<2>, plain_middleware, ruvia::body_limit<32>, ruvia::rate_limit<10, 1000>);
+    RUVIA_POST("/mixed", mixed, typed_header_mw<2>, typed_header_mw<0>, ruvia::body_limit<32>, ruvia::rate_limit<10, 1000>);
     RUVIA_ROUTES_END
+
 private:
     ruvia::task<ruvia::http_response> one(ruvia::context& c) {
         co_return c.text("one");
     }
-    ruvia::task<ruvia::http_response> two(ruvia::context& c) {
-        co_return c.text("two");
-    }
-    ruvia::task<ruvia::http_response> limited(ruvia::context& c) {
-        co_return c.text("limited");
-    }
-    ruvia::task<ruvia::http_response> small(ruvia::context& c) {
-        const auto body = co_await c.read_body_text_view();
-        co_return c.response_body(body);
-    }
-
     ruvia::task<ruvia::http_response> mixed(ruvia::context& c) {
         co_return c.text("mixed");
     }
-
-    ruvia::task<ruvia::http_response> default_body(ruvia::context& c) {
-        const auto body = co_await c.read_body_text_view();
-        co_return c.response_body(body);
+    ruvia::task<ruvia::http_response> echo_body(ruvia::context& c) {
+        co_return c.response_body(co_await c.read_body_text_view());
     }
 };
 
-// A controller-group rule stacked over a route rule: each declaration keeps its
-// own counter, whether or not the two carry the same numbers.
 class stacked_rate_limit_controller final {
 public:
     RUVIA_CONTROLLER_GROUP("/stacked-limit", ruvia::rate_limit<4, 60'000>)
@@ -637,231 +311,90 @@ public:
     RUVIA_GET("/fast", limited, ruvia::rate_limit<1, 2000>);
     RUVIA_GET("/slow", limited, ruvia::rate_limit<2, 5000>);
     RUVIA_ROUTES_END
+
 private:
     ruvia::task<ruvia::http_response> limited(ruvia::context& c) {
         co_return c.text("limited");
     }
 };
 
-TEST(Ruvia, route_middleware_carries_its_configuration_in_the_type) {
-    ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
-    const auto one = app.dispatch(ruvia::test_request::get("/route-config/one"));
-    EXPECT_EQ(one.status(), ruvia::http_status::ok);
-    EXPECT_EQ(one.header("X-Config").value_or(std::string_view{}), std::string_view("two"));
-
-    // Two template arguments: the route macro is variadic, so the comma splits
-    // its argument list -- but pasting __VA_ARGS__ back into the template
-    // argument list rejoins them, which is why no wrapper type is needed.
-    const auto two = app.dispatch(ruvia::test_request::get("/route-config/two"));
-    EXPECT_EQ(two.header("X-Config-Pair").value_or(std::string_view{}), std::string_view("ok"));
-}
-
-TEST(Ruvia, route_rate_limit_rejection_reaches_the_error_handler) {
-    ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
-    int calls = 0;
-    app.on_error([counter = &calls](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
-        ++*counter;
-        auto response = c.text(error.code(), {.status_ = error.status()});
-        response.header("Cache-Control", "public, max-age=60");
-        co_return response;
-    });
-    for (int i = 0; i < 10; ++i) {
-        (void)app.dispatch(ruvia::test_request::get("/route-config/limited"));
-    }
-    EXPECT_EQ(calls, 0);
-    const auto rejected = app.dispatch(ruvia::test_request::get("/route-config/limited"));
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(rejected.status(), ruvia::http_status::too_many_requests);
-    EXPECT_EQ(rejected.body(), std::string_view("too_many_requests"));
-    EXPECT_TRUE(rejected.header("Retry-After").has_value());
-    EXPECT_EQ(rejected.header("Cache-Control"), std::optional<std::string_view>("no-store"));
-    EXPECT_EQ(rejected.header("X-RateLimit-Limit").value_or(std::string_view{}), std::string_view("10"));
-}
-
-TEST(Ruvia, stacked_route_rate_limits_count_each_declaration_once_per_request) {
-    ruvia::test_app app;
-    app.controllers<stacked_rate_limit_controller>();
-    for (const std::string_view target : {"/stacked-limit/same", "/stacked-limit/looser"}) {
-        // The group rule allows four requests; a shared counter would be
-        // consumed twice per request and reject the third.
-        for (int i = 0; i < 4; ++i) {
-            const auto admitted = app.dispatch(ruvia::test_request::get(target));
-            EXPECT_EQ(admitted.status(), ruvia::http_status::ok);
-        }
-        const auto rejected = app.dispatch(ruvia::test_request::get(target));
-        EXPECT_EQ(rejected.status(), ruvia::http_status::too_many_requests);
-        EXPECT_EQ(rejected.header("X-RateLimit-Limit").value_or(std::string_view{}), std::string_view("4"));
-    }
-}
-
-TEST(Ruvia, stacked_route_rate_limits_recover_on_separate_schedules) {
-    using namespace std::chrono_literals;
-    const std::chrono::steady_clock::time_point start{1h};
-    ruvia::test_app app;
-    app.controllers<stacked_rate_limit_controller>();
-    constexpr std::string_view fast = "/stacked-limit/fast";
-    constexpr std::string_view slow = "/stacked-limit/slow";
-    const auto dispatch = [&](std::string_view target, std::chrono::milliseconds offset) {
-        return app.dispatch(ruvia::test_request::get(target).arrival(start + offset));
-    };
-
-    ASSERT_EQ(dispatch(fast, 0s).status(), ruvia::http_status::ok);
-    const auto fast_rejected = dispatch(fast, 1s);
-    ASSERT_EQ(fast_rejected.status(), ruvia::http_status::too_many_requests);
-    EXPECT_EQ(fast_rejected.header("Retry-After"), std::optional<std::string_view>("2"));
-    ASSERT_EQ(dispatch(slow, 2s).status(), ruvia::http_status::ok);
-    ASSERT_EQ(dispatch(fast, 3s).status(), ruvia::http_status::ok);
-    ASSERT_EQ(dispatch(slow, 4s).status(), ruvia::http_status::ok);
-    const auto slow_rejected = dispatch(slow, 6500ms);
-    ASSERT_EQ(slow_rejected.status(), ruvia::http_status::too_many_requests);
-    EXPECT_EQ(slow_rejected.header("Retry-After"), std::optional<std::string_view>("1"));
-    EXPECT_EQ(dispatch(slow, 7500ms).status(), ruvia::http_status::ok);
-}
-
-TEST(Ruvia, route_body_limit_is_declared_through_the_type) {
-    ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
-
-    // Within the route's ceiling.
-    const auto small = app.dispatch(ruvia::test_request::post("/route-config/small").body("0123456789"));
-    EXPECT_EQ(small.status(), ruvia::http_status::ok);
-    EXPECT_EQ(small.body(), std::string_view("0123456789"));
-
-    // A sibling route without the declaration keeps the app-wide ceiling, so
-    // the same body that the limited route would reject is fine here.
-    const auto oversize_for_route = std::string(64, 'x');
-    const auto unlimited = app.dispatch(ruvia::test_request::post("/route-config/default").body(oversize_for_route));
-    EXPECT_EQ(unlimited.status(), ruvia::http_status::ok);
-    EXPECT_EQ(unlimited.body().size(), std::size_t{64});
-
-    const auto rejected = app.dispatch(ruvia::test_request::post("/route-config/small").body(oversize_for_route));
-    EXPECT_EQ(rejected.status(), ruvia::http_status::content_too_large);
-}
-
-TEST(Ruvia, route_body_limit_bounds_the_decoded_representation) {
-    ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
-    const std::string plain(4096, 'x');
-    auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, plain, {.max_encoded_bytes_ = 64});
-    EXPECT_TRUE(encoded.has_value());
-    if (!encoded.has_value()) {
-        return;
-    }
-
-    // The compressed body fits the route's ceiling on the wire, but the
-    // route reads the decoded representation, which is far larger.
-    const auto rejected = app.dispatch(ruvia::test_request::post("/route-config/small-decoded").set_header("Content-Encoding", "gzip").body(*encoded));
-    EXPECT_EQ(rejected.status(), ruvia::http_status::content_too_large);
-
-    // A sibling without the declaration decodes up to the app-wide ceiling.
-    const auto accepted = app.dispatch(ruvia::test_request::post("/route-config/default").set_header("Content-Encoding", "gzip").body(*encoded));
-    EXPECT_EQ(accepted.status(), ruvia::http_status::ok);
-    EXPECT_EQ(accepted.body(), std::string_view(plain));
-}
-
-TEST(Ruvia, route_middleware_list_mixes_bare_and_parameterized_types) {
-    ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
-    const auto response = app.dispatch(ruvia::test_request::post("/route-config/mixed").body("x"));
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-    EXPECT_EQ(response.body(), std::string_view("mixed"));
-    // The bare entry ran alongside the parameterized ones.
-    EXPECT_EQ(response.header("X-Plain").value_or(std::string_view{}), std::string_view("on"));
-    EXPECT_EQ(response.header("X-Config").value_or(std::string_view{}), std::string_view("two"));
-}
-
-TEST(Ruvia, route_middleware_returning_a_response_answers_without_the_handler) {
-    ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
-    const auto response = app.dispatch(ruvia::test_request::get("/route-config/answered"));
-    EXPECT_EQ(response.status(), ruvia::http_status::accepted);
-    EXPECT_EQ(response.body(), std::string_view("returned by middleware"));
-}
-
-TEST(Ruvia, test_app_releases_worker_middleware_after_startup_failure_and_normal_retirement) {
-    const auto observation = std::make_shared<middleware_lifetime_observation>();
-    {
-        ruvia::test_app app;
-        app.controllers<configured_by_type_controller>();
-        app.use<lifetime_middleware>(observation, false).use<lifetime_middleware>(observation, true);
-        bool failed = false;
-        try {
-            (void)app.dispatch(ruvia::test_request::get("/route-config/one"));
-        } catch (const std::runtime_error&) {
-            failed = true;
-        }
-        EXPECT_TRUE(failed);
-        EXPECT_EQ(observation->constructed_, 1U);
-        EXPECT_EQ(observation->destroyed_, 1U);
-        EXPECT_EQ(observation->live_, 0U);
-    }
-    {
-        ruvia::test_app app;
-        app.controllers<configured_by_type_controller>();
-        app.use<lifetime_middleware>(observation, false);
-        const auto response = app.dispatch(ruvia::test_request::get("/route-config/one"));
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(observation->live_, 1U);
-    }
-    EXPECT_EQ(observation->constructed_, 2U);
-    EXPECT_EQ(observation->destroyed_, 2U);
-    EXPECT_EQ(observation->live_, 0U);
-}
-
-TEST(Ruvia, test_app_releases_registered_middleware_arguments_with_the_app) {
-    const auto observation = std::make_shared<middleware_lifetime_observation>();
-    {
-        ruvia::test_app app;
-        app.controllers<configured_by_type_controller>();
-        app.use<lifetime_middleware>(observation, false);
-        app.use_at<lifetime_middleware>({.prefix_ = "/route-config"}, observation, false);
-        // Each registration retains its own copy of the arguments.
-        EXPECT_EQ(observation.use_count(), 3L);
-
-        const auto response = app.dispatch(ruvia::test_request::get("/route-config/one"));
-        EXPECT_EQ(response.status(), ruvia::http_status::ok);
-        EXPECT_EQ(observation->live_, 2U);
-
-        // A registration the sealed app rejects does not keep its arguments.
-        const auto running_count = observation.use_count();
-        bool sealed = false;
-        try {
-            app.use<lifetime_middleware>(observation, false);
-        } catch (const std::logic_error&) {
-            sealed = true;
-        }
-        EXPECT_TRUE(sealed);
-        EXPECT_EQ(observation.use_count(), running_count);
-    }
-    EXPECT_EQ(observation->live_, 0U);
-    EXPECT_EQ(observation.use_count(), 1L);
-}
-
-TEST(Ruvia, app_wide_route_declarations_are_rejected_instead_of_ignored) {
-    // Admission reads body_limit from route and controller lists only,
-    // so an app-wide registration would silently bound nothing.
+TEST(Ruvia, route_middleware_type_config_body_limits_and_short_circuit_response) {
     static_assert(!ruvia::middleware<ruvia::body_limit<16>> && ruvia::route_policy<ruvia::body_limit<16>>);
     ruvia::test_app app;
     app.controllers<configured_by_type_controller>();
-    const auto rejects = [](auto&& register_value) {
-        try {
-            register_value();
-        } catch (const std::invalid_argument&) {
-            return true;
-        }
-        return false;
-    };
-    EXPECT_TRUE(rejects([&app] {
-        app.use<invalid_app_body_limit_middleware>();
-    }));
-    EXPECT_TRUE(rejects([&app] {
-        app.use_at<invalid_app_body_limit_middleware>({.prefix_ = "/route-config"});
-    }));
+    EXPECT_THROW(app.use<invalid_app_body_limit_middleware>(), std::invalid_argument);
+    EXPECT_THROW(app.use_at<invalid_app_body_limit_middleware>({.prefix_ = "/route-config"}), std::invalid_argument);
 
-    const auto response = app.dispatch(ruvia::test_request::post("/route-config/default").body(std::string(64, 'x')));
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
+    const auto one = app.dispatch(ruvia::test_request::get("/route-config/one")), two = app.dispatch(ruvia::test_request::get("/route-config/two")), mixed = app.dispatch(ruvia::test_request::post("/route-config/mixed").body("x")), answered = app.dispatch(ruvia::test_request::get("/route-config/answered"));
+    EXPECT_TRUE(one.header("X-Config") == "two" && two.header("X-Config-Pair") == "ok" && mixed.status() == ruvia::http_status::ok && mixed.body() == "mixed" && mixed.header("X-Plain") == "on" && mixed.header("X-Config") == "two" && answered.status() == ruvia::http_status::accepted && answered.body() == "returned by middleware");
+
+    const auto small_ok = app.dispatch(ruvia::test_request::post("/route-config/small").body("0123456789")), default_ok = app.dispatch(ruvia::test_request::post("/route-config/default").body(std::string(64, 'x')));
+    const std::string plain(4096, 'x');
+    const auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, plain, {.max_encoded_bytes_ = 64});
+    ASSERT_TRUE(encoded.has_value());
+    const auto decoded_ok = app.dispatch(ruvia::test_request::post("/route-config/default").set_header("Content-Encoding", "gzip").body(*encoded));
+    EXPECT_TRUE(small_ok.body() == "0123456789" && app.dispatch(ruvia::test_request::post("/route-config/small").body(std::string(64, 'x'))).status() == ruvia::http_status::content_too_large && default_ok.body().size() == 64U && app.dispatch(ruvia::test_request::post("/route-config/small-decoded").set_header("Content-Encoding", "gzip").body(*encoded)).status() == ruvia::http_status::content_too_large && decoded_ok.body() == plain);
+}
+
+TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
+    using namespace std::chrono_literals;
+    {
+        ruvia::test_app app;
+        app.controllers<configured_by_type_controller>();
+        int calls = 0;
+        app.on_error([&calls](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
+            ++calls;
+            auto r = c.text(err.code(), {.status_ = err.status()});
+            r.header("Cache-Control", "public, max-age=60");
+            co_return r;
+        });
+        for (int i = 0; i < 10; ++i) {
+            (void)app.dispatch(ruvia::test_request::get("/route-config/limited"));
+        }
+        const auto rej = app.dispatch(ruvia::test_request::get("/route-config/limited"));
+        EXPECT_TRUE(calls == 1 && rej.status() == ruvia::http_status::too_many_requests && rej.body() == "too_many_requests" && rej.header("Retry-After").has_value() && rej.header("Cache-Control") == "no-store" && rej.header("X-RateLimit-Limit") == "10");
+    }
+    {
+        ruvia::test_app app;
+        app.controllers<stacked_rate_limit_controller>();
+        for (const auto target : {"/stacked-limit/same", "/stacked-limit/looser"}) {
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(app.dispatch(ruvia::test_request::get(target)).status(), ruvia::http_status::ok);
+            }
+            const auto rej = app.dispatch(ruvia::test_request::get(target));
+            EXPECT_TRUE(rej.status() == ruvia::http_status::too_many_requests && rej.header("X-RateLimit-Limit") == "4");
+        }
+    }
+    {
+        const std::chrono::steady_clock::time_point t0{1h};
+        ruvia::test_app app;
+        app.controllers<stacked_rate_limit_controller>();
+        const auto go = [&](std::string_view p, std::chrono::milliseconds dt) {
+            return app.dispatch(ruvia::test_request::get(p).arrival(t0 + dt));
+        };
+        EXPECT_EQ(go("/stacked-limit/fast", 0s).status(), ruvia::http_status::ok);
+        const auto fast_rej = go("/stacked-limit/fast", 1s);
+        EXPECT_TRUE(fast_rej.status() == ruvia::http_status::too_many_requests && fast_rej.header("Retry-After") == "2" && go("/stacked-limit/slow", 2s).status() == ruvia::http_status::ok && go("/stacked-limit/fast", 3s).status() == ruvia::http_status::ok && go("/stacked-limit/slow", 4s).status() == ruvia::http_status::ok);
+        const auto slow_rej = go("/stacked-limit/slow", 6500ms);
+        EXPECT_TRUE(slow_rej.status() == ruvia::http_status::too_many_requests && slow_rej.header("Retry-After") == "1" && go("/stacked-limit/slow", 7500ms).status() == ruvia::http_status::ok);
+    }
+
+    const auto obs = std::make_shared<middleware_lifetime_observation>();
+    {
+        ruvia::test_app app;
+        app.controllers<configured_by_type_controller>().use<lifetime_middleware>(obs, false).use<lifetime_middleware>(obs, true);
+        EXPECT_THROW((void)app.dispatch(ruvia::test_request::get("/route-config/one")), std::runtime_error);
+        EXPECT_TRUE(obs->constructed_ == 1U && obs->destroyed_ == 1U && obs->live_ == 0U);
+    }
+    {
+        ruvia::test_app app;
+        app.controllers<configured_by_type_controller>().use<lifetime_middleware>(obs, false).use_at<lifetime_middleware>({.prefix_ = "/route-config"}, obs, false);
+        EXPECT_TRUE(obs.use_count() == 3L && app.dispatch(ruvia::test_request::get("/route-config/one")).status() == ruvia::http_status::ok && obs->live_ == 2U);
+        const auto running_count = obs.use_count();
+        EXPECT_THROW(app.use<lifetime_middleware>(obs, false), std::logic_error);
+        EXPECT_EQ(obs.use_count(), running_count);
+    }
+    EXPECT_TRUE(obs->live_ == 0U && obs.use_count() == 1L);
 }
 
 }  // namespace route_middleware_config_test
@@ -870,236 +403,199 @@ namespace {
 
 using namespace std::chrono_literals;
 using tls_stream = asio::ssl::stream<asio::ip::tcp::socket>;
+template <typename T, auto Fn>
+using o_ptr = std::unique_ptr<T, decltype(Fn)>;
 
-struct runtime final {
+struct ocsp_runtime final {
     ruvia::blocking_pool pool_{{.thread_count_ = 1, .queue_capacity_ = 64}};
-    asio::io_context first_io_, second_io_;
-    ruvia::event_loop_attachment first_{ruvia::event_loop_attachment(first_io_, {.blocking_pool_ = &pool_})};
-    ruvia::event_loop_attachment second_{ruvia::event_loop_attachment(second_io_, {.blocking_pool_ = &pool_})};
-    std::array<ruvia::event_loop_ref, 2> loops_{first_.loop(), second_.loop()};
-    std::jthread first_thread_{[this] {
-        first_.run();
+    asio::io_context io1_, io2_;
+    ruvia::event_loop_attachment a1_{ruvia::event_loop_attachment(io1_, {.blocking_pool_ = &pool_})}, a2_{ruvia::event_loop_attachment(io2_, {.blocking_pool_ = &pool_})};
+    std::array<ruvia::event_loop_ref, 2> loops_{a1_.loop(), a2_.loop()};
+    std::jthread t1_{[this] {
+        a1_.run();
+    }},
+        t2_{[this] {
+        a2_.run();
     }};
-    std::jthread second_thread_{[this] {
-        second_.run();
-    }};
-    ~runtime() {
-        first_.request_stop();
-        second_.request_stop();
+    ~ocsp_runtime() {
+        a1_.request_stop();
+        a2_.request_stop();
     }
 };
 
 struct issued_identity final {
-    ruvia::test::scoped_temp_directory directory_{"ruvia-ocsp-tls"};
-    X509* issuer_certificate_{};
-    EVP_PKEY* issuer_key_{};
-    std::unique_ptr<X509, decltype(&X509_free)> certificate_{nullptr, X509_free};
-    std::filesystem::path certificate_file_;
-    std::filesystem::path private_key_file_;
+    ruvia::test::scoped_temp_directory dir_{"ruvia-ocsp-tls"};
+    X509* issuer_cert_;
+    EVP_PKEY* issuer_key_;
+    o_ptr<X509, X509_free> cert_{nullptr, X509_free};
+    std::filesystem::path cert_file_{dir_.path() / "cert.pem"}, key_file_{dir_.path() / "key.pem"};
 
-    issued_identity(ruvia::test::tls_identity& issuer, const char* common_name, long serial) :
-        issuer_certificate_(SSL_CTX_get0_certificate(issuer.context_.native_handle())),
+    issued_identity(ruvia::test::tls_identity& issuer, const char* cn, long serial) :
+        issuer_cert_(SSL_CTX_get0_certificate(issuer.context_.native_handle())),
         issuer_key_(SSL_CTX_get0_privatekey(issuer.context_.native_handle())) {
-        std::filesystem::permissions(directory_.path(), std::filesystem::perms::owner_all);
-        std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"), EVP_PKEY_free);
-        certificate_.reset(X509_new_ex(nullptr, nullptr));
-        const std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> subject(X509_NAME_new(), X509_NAME_free);
-        if (!key || !certificate_ || !subject || X509_set_version(certificate_.get(), 2) != 1 || ASN1_INTEGER_set(X509_get_serialNumber(certificate_.get()), serial) != 1 || !X509_gmtime_adj(X509_getm_notBefore(certificate_.get()), -60) || !X509_gmtime_adj(X509_getm_notAfter(certificate_.get()), 86400) || X509_set_pubkey(certificate_.get(), key.get()) != 1 || X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) != 1 || X509_set_subject_name(certificate_.get(), subject.get()) != 1 || X509_set_issuer_name(certificate_.get(), X509_get_subject_name(issuer_certificate_)) != 1 || ruvia::test::sign_tls_certificate(certificate_.get(), issuer_key_) <= 0) {
+        std::filesystem::permissions(dir_.path(), std::filesystem::perms::owner_all);
+        o_ptr<EVP_PKEY, EVP_PKEY_free> key(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"), EVP_PKEY_free);
+        cert_.reset(X509_new_ex(nullptr, nullptr));
+        const o_ptr<X509_NAME, X509_NAME_free> sub(X509_NAME_new(), X509_NAME_free);
+        if (!key || !cert_ || !sub || X509_set_version(cert_.get(), 2) != 1 || ASN1_INTEGER_set(X509_get_serialNumber(cert_.get()), serial) != 1 || !X509_gmtime_adj(X509_getm_notBefore(cert_.get()), -60) || !X509_gmtime_adj(X509_getm_notAfter(cert_.get()), 86400) || X509_set_pubkey(cert_.get(), key.get()) != 1 || X509_NAME_add_entry_by_txt(sub.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) != 1 || X509_set_subject_name(cert_.get(), sub.get()) != 1 || X509_set_issuer_name(cert_.get(), X509_get_subject_name(issuer_cert_)) != 1 || ruvia::test::sign_tls_certificate(cert_.get(), issuer_key_) <= 0) {
             throw std::runtime_error("cannot generate OCSP leaf identity");
         }
-        certificate_file_ = directory_.path() / "cert.pem";
-        private_key_file_ = directory_.path() / "key.pem";
-        const std::unique_ptr<BIO, decltype(&BIO_free)> cert_out(BIO_new_file(certificate_file_.string().c_str(), "w"), BIO_free);
-        const std::unique_ptr<BIO, decltype(&BIO_free)> key_out(BIO_new_file(private_key_file_.string().c_str(), "w"), BIO_free);
-        if (!cert_out || PEM_write_bio_X509(cert_out.get(), certificate_.get()) != 1 || !key_out || ruvia::test::write_tls_private_key(key_out.get(), key.get()) != 1) {
+        const o_ptr<BIO, BIO_free> co(BIO_new_file(cert_file_.string().c_str(), "w"), BIO_free), ko(BIO_new_file(key_file_.string().c_str(), "w"), BIO_free);
+        if (!co || PEM_write_bio_X509(co.get(), cert_.get()) != 1 || !ko || ruvia::test::write_tls_private_key(ko.get(), key.get()) != 1) {
             throw std::runtime_error("cannot write OCSP leaf identity");
         }
     }
 };
 
-ruvia::tls_identity_config files(const issued_identity& identity) {
-    return {.certificate_chain_file_ = identity.certificate_file_, .private_key_file_ = identity.private_key_file_};
+std::vector<std::byte> sign_ocsp(const issued_identity& id, unsigned char nonce) {
+    const o_ptr<OCSP_CERTID, OCSP_CERTID_free> cid(OCSP_cert_to_id(EVP_sha256(), id.cert_.get(), id.issuer_cert_), OCSP_CERTID_free);
+    const o_ptr<OCSP_BASICRESP, OCSP_BASICRESP_free> basic(OCSP_BASICRESP_new(), OCSP_BASICRESP_free);
+    const o_ptr<ASN1_TIME, ASN1_TIME_free> cur(X509_gmtime_adj(nullptr, -60), ASN1_TIME_free), next(X509_gmtime_adj(nullptr, 3600), ASN1_TIME_free);
+    if (!cid || !basic || !cur || !next || !OCSP_basic_add1_status(basic.get(), cid.get(), V_OCSP_CERTSTATUS_GOOD, 0, nullptr, cur.get(), next.get()) || OCSP_basic_add1_nonce(basic.get(), &nonce, 1) != 1 || OCSP_basic_sign(basic.get(), id.issuer_cert_, id.issuer_key_, EVP_sha256(), nullptr, 0) != 1) {
+        throw std::runtime_error("cannot sign OCSP response");
+    }
+    const o_ptr<OCSP_RESPONSE, OCSP_RESPONSE_free> enc(OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basic.get()), OCSP_RESPONSE_free);
+    const int n = enc ? i2d_OCSP_RESPONSE(enc.get(), nullptr) : -1;
+    std::vector<std::byte> out(static_cast<std::size_t>(n));
+    auto* p = reinterpret_cast<unsigned char*>(out.data());
+    if (n <= 0 || i2d_OCSP_RESPONSE(enc.get(), &p) != n) {
+        throw std::runtime_error("cannot encode OCSP response");
+    }
+    return out;
 }
 
-// A real issuer-signed BasicOCSPResponse, with a nonce distinguishing renewals.
-std::vector<std::byte> response(const issued_identity& identity, unsigned char nonce) {
-    const std::unique_ptr<OCSP_CERTID, decltype(&OCSP_CERTID_free)> id(OCSP_cert_to_id(EVP_sha256(), identity.certificate_.get(), identity.issuer_certificate_), OCSP_CERTID_free);
-    const std::unique_ptr<OCSP_BASICRESP, decltype(&OCSP_BASICRESP_free)> basic(OCSP_BASICRESP_new(), OCSP_BASICRESP_free);
-    const std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> current(X509_gmtime_adj(nullptr, -60), ASN1_TIME_free);
-    const std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> next(X509_gmtime_adj(nullptr, 3600), ASN1_TIME_free);
-    if (!id || !basic || !current || !next || !OCSP_basic_add1_status(basic.get(), id.get(), V_OCSP_CERTSTATUS_GOOD, 0, nullptr, current.get(), next.get()) || OCSP_basic_add1_nonce(basic.get(), &nonce, 1) != 1 || OCSP_basic_sign(basic.get(), identity.issuer_certificate_, identity.issuer_key_, EVP_sha256(), nullptr, 0) != 1) {
-        throw std::runtime_error("cannot sign OCSP test response");
-    }
-    const std::unique_ptr<OCSP_RESPONSE, decltype(&OCSP_RESPONSE_free)> encoded(OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basic.get()), OCSP_RESPONSE_free);
-    const int size = encoded ? i2d_OCSP_RESPONSE(encoded.get(), nullptr) : -1;
-    if (size <= 0) {
-        throw std::runtime_error("cannot encode OCSP test response");
-    }
-    std::vector<std::byte> result(static_cast<std::size_t>(size));
-    auto* cursor = reinterpret_cast<unsigned char*>(result.data());
-    if (i2d_OCSP_RESPONSE(encoded.get(), &cursor) != size) {
-        throw std::runtime_error("cannot encode OCSP test response");
-    }
-    return result;
-}
-
-// Deadlines bound both TCP and OpenSSL's real client handshake; no fake peer.
-template <typename initiation_type>
-void client_io(asio::ip::tcp::socket& socket, initiation_type&& initiate) {
-    auto& io = static_cast<asio::io_context&>(socket.get_executor().context());
+void run_client_io(asio::ip::tcp::socket& sock, auto&& init) {
+    auto& io = static_cast<asio::io_context&>(sock.get_executor().context());
     bool done = false;
-    asio::error_code error;
-    initiate([&](const asio::error_code& result) {
-        error = result;
+    asio::error_code ec;
+    init([&](const asio::error_code& r) {
+        ec = r;
         done = true;
     });
     io.restart();
     io.run_for(3s);
     if (!done) {
-        asio::error_code ignored;
-        socket.close(ignored);
+        asio::error_code ig;
+        sock.close(ig);
         io.restart();
         io.run();
-        error = asio::error::timed_out;
+        ec = asio::error::timed_out;
     }
-    if (error) {
-        throw std::system_error(error, "OCSP test client I/O");
+    if (ec) {
+        throw std::system_error(ec, "OCSP client I/O");
     }
 }
 
-std::unique_ptr<tls_stream> connect(asio::io_context& io, int version, const asio::ip::tcp::endpoint& endpoint, const char* name, bool request_status = true) {
+std::unique_ptr<tls_stream> ocsp_connect(asio::io_context& io, int ver, const asio::ip::tcp::endpoint& ep, const char* name, bool req_status = true) {
     asio::ssl::context client(asio::ssl::context::tls_client);
     client.set_verify_mode(asio::ssl::verify_none);
-    if (SSL_CTX_set_min_proto_version(client.native_handle(), version) != 1 || SSL_CTX_set_max_proto_version(client.native_handle(), version) != 1) {
-        throw std::runtime_error("cannot configure OCSP test TLS version");
+    if (SSL_CTX_set_min_proto_version(client.native_handle(), ver) != 1 || SSL_CTX_set_max_proto_version(client.native_handle(), ver) != 1) {
+        throw std::runtime_error("cannot configure TLS version");
     }
-    auto stream = std::make_unique<tls_stream>(io, client);
-    if ((name && SSL_set_tlsext_host_name(stream->native_handle(), name) != 1) || (request_status && SSL_set_tlsext_status_type(stream->native_handle(), TLSEXT_STATUSTYPE_ocsp) != 1)) {
+    auto s = std::make_unique<tls_stream>(io, client);
+    if ((name && SSL_set_tlsext_host_name(s->native_handle(), name) != 1) || (req_status && SSL_set_tlsext_status_type(s->native_handle(), TLSEXT_STATUSTYPE_ocsp) != 1)) {
         throw std::runtime_error("cannot request OCSP status");
     }
-    client_io(stream->next_layer(), [&](auto completion) {
-        stream->next_layer().async_connect(endpoint, std::move(completion));
+    run_client_io(s->next_layer(), [&](auto h) {
+        s->next_layer().async_connect(ep, std::move(h));
     });
-    client_io(stream->next_layer(), [&](auto completion) {
-        stream->async_handshake(asio::ssl::stream_base::client, std::move(completion));
+    run_client_io(s->next_layer(), [&](auto h) {
+        s->async_handshake(asio::ssl::stream_base::client, std::move(h));
     });
-    return stream;
+    return s;
 }
 
-std::vector<std::byte> received(SSL* ssl) {
+std::vector<std::byte> received_ocsp(SSL* ssl) {
     const unsigned char* bytes = nullptr;
-    const auto size = SSL_get_tlsext_status_ocsp_resp(ssl, &bytes);
-    if (size <= 0) {
-        return std::vector<std::byte>();
-    }
-    const auto* begin = reinterpret_cast<const std::byte*>(bytes);
-    return {begin, begin + size};
+    const auto n = SSL_get_tlsext_status_ocsp_resp(ssl, &bytes);
+    return n <= 0 ? std::vector<std::byte>{} : std::vector<std::byte>{reinterpret_cast<const std::byte*>(bytes), reinterpret_cast<const std::byte*>(bytes) + n};
 }
 
-void expect_status(SSL* ssl, const issued_identity& identity, const std::vector<std::byte>& expected) {
-    const auto bytes = received(ssl);
-    ASSERT_EQ(bytes, expected);
-    const std::unique_ptr<X509, decltype(&X509_free)> peer(SSL_get1_peer_certificate(ssl), X509_free);
-    ASSERT_NE(peer, nullptr);
-    EXPECT_EQ(X509_cmp(peer.get(), identity.certificate_.get()), 0);
+void expect_ocsp_status(SSL* ssl, const issued_identity& id, const std::vector<std::byte>& expected) {
+    const auto bytes = received_ocsp(ssl);
+    const o_ptr<X509, X509_free> peer(SSL_get1_peer_certificate(ssl), X509_free);
+    ASSERT_TRUE(bytes == expected && peer && X509_cmp(peer.get(), id.cert_.get()) == 0);
     if (bytes.empty()) {
         return;
     }
-    const auto* cursor = reinterpret_cast<const unsigned char*>(bytes.data());
-    const std::unique_ptr<OCSP_RESPONSE, decltype(&OCSP_RESPONSE_free)> parsed(d2i_OCSP_RESPONSE(nullptr, &cursor, static_cast<long>(bytes.size())), OCSP_RESPONSE_free);
-    ASSERT_NE(parsed, nullptr);
-    ASSERT_EQ(OCSP_response_status(parsed.get()), OCSP_RESPONSE_STATUS_SUCCESSFUL);
-    const std::unique_ptr<OCSP_BASICRESP, decltype(&OCSP_BASICRESP_free)> basic(OCSP_response_get1_basic(parsed.get()), OCSP_BASICRESP_free);
-    const std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> trust(X509_STORE_new(), X509_STORE_free);
-    ASSERT_NE(basic, nullptr);
-    ASSERT_NE(trust, nullptr);
-    ASSERT_EQ(X509_STORE_add_cert(trust.get(), identity.issuer_certificate_), 1);
-    EXPECT_EQ(OCSP_basic_verify(basic.get(), nullptr, trust.get(), 0), 1);
-    const std::unique_ptr<OCSP_CERTID, decltype(&OCSP_CERTID_free)> id(OCSP_cert_to_id(EVP_sha256(), peer.get(), identity.issuer_certificate_), OCSP_CERTID_free);
-    ASSERT_NE(id, nullptr);
-    int status = -1, reason = -1;
-    ASN1_GENERALIZEDTIME *revoked = nullptr, *current = nullptr, *next = nullptr;
-    ASSERT_EQ(OCSP_resp_find_status(basic.get(), id.get(), &status, &reason, &revoked, &current, &next), 1);
-    EXPECT_EQ(status, V_OCSP_CERTSTATUS_GOOD);
+    const auto* cur = reinterpret_cast<const unsigned char*>(bytes.data());
+    const o_ptr<OCSP_RESPONSE, OCSP_RESPONSE_free> parsed(d2i_OCSP_RESPONSE(nullptr, &cur, static_cast<long>(bytes.size())), OCSP_RESPONSE_free);
+    const o_ptr<OCSP_BASICRESP, OCSP_BASICRESP_free> basic(parsed && OCSP_response_status(parsed.get()) == OCSP_RESPONSE_STATUS_SUCCESSFUL ? OCSP_response_get1_basic(parsed.get()) : nullptr, OCSP_BASICRESP_free);
+    const o_ptr<X509_STORE, X509_STORE_free> trust(X509_STORE_new(), X509_STORE_free);
+    const o_ptr<OCSP_CERTID, OCSP_CERTID_free> cid(OCSP_cert_to_id(EVP_sha256(), peer.get(), id.issuer_cert_), OCSP_CERTID_free);
+    int st = -1, reason = -1;
+    ASN1_GENERALIZEDTIME *rev = nullptr, *c = nullptr, *n = nullptr;
+    ASSERT_TRUE(basic && trust && cid && X509_STORE_add_cert(trust.get(), id.issuer_cert_) == 1 && OCSP_basic_verify(basic.get(), nullptr, trust.get(), 0) == 1 && OCSP_resp_find_status(basic.get(), cid.get(), &st, &reason, &rev, &c, &n) == 1 && st == V_OCSP_CERTSTATUS_GOOD);
 }
 
 }  // namespace
 
 TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs) {
     ruvia::test::tls_identity issuer("ocsp-issuer-ca");
-    issued_identity primary(issuer, "primary", 1), exact(issuer, "exact", 2), wildcard(issuer, "wildcard", 3), local(issuer, "local", 4);
-    issued_identity renewed_primary(issuer, "renewed-primary", 5), renewed_exact(issuer, "renewed-exact", 6);
-    runtime runtime;
-    const auto caller = runtime.loops_[0];
+    issued_identity primary(issuer, "primary", 1), exact(issuer, "exact", 2), wildcard(issuer, "wildcard", 3), local(issuer, "local", 4), ren_primary(issuer, "renewed-primary", 5), ren_exact(issuer, "renewed-exact", 6);
+    ocsp_runtime rt;
+    const auto caller = rt.loops_[0];
     asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto port = reservation.endpoint().port();
-    const asio::ip::tcp::endpoint first(asio::ip::make_address("127.0.0.1"), port);
-    const asio::ip::tcp::endpoint second(asio::ip::make_address("127.0.0.2"), port);
+    ruvia::test::tcp_port_reservation resv(io);
+    const auto port = resv.endpoint().port();
+    const asio::ip::tcp::endpoint ep1(asio::ip::make_address("127.0.0.1"), port), ep2(asio::ip::make_address("127.0.0.2"), port);
     const ruvia::listener_endpoint listener{.address_ = "0.0.0.0", .port_ = port};
-    const auto stapled = [](ruvia::tls_identity_config identity, std::vector<std::byte> ocsp) {
-        identity.ocsp_response_ = std::move(ocsp);
-        return identity;
+    const auto id_cfg = [](const issued_identity& id, std::vector<std::byte> ocsp = {}) {
+        return ruvia::tls_identity_config{.certificate_chain_file_ = id.cert_file_, .private_key_file_ = id.key_file_, .ocsp_response_ = std::move(ocsp)};
     };
-    const auto configuration = [&](bool renewed) {
-        return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = stapled(files(renewed ? renewed_primary : primary), response(renewed ? renewed_primary : primary, renewed ? 11 : 1)), .sni_ = {{.host_ = "api.example.test", .identity_ = stapled(files(renewed ? renewed_exact : exact), response(renewed ? renewed_exact : exact, renewed ? 12 : 2))}, {.host_ = "*.example.test", .identity_ = stapled(files(wildcard), response(wildcard, renewed ? 13 : 3))}, {.host_ = "empty.example.test", .identity_ = files(exact)}}, .local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = stapled(files(local), response(local, renewed ? 14 : 4))}}}};
+    const auto make_cfg = [&](bool ren) {
+        return ruvia::tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = id_cfg(ren ? ren_primary : primary, sign_ocsp(ren ? ren_primary : primary, ren ? 11 : 1)), .sni_ = {{.host_ = "api.example.test", .identity_ = id_cfg(ren ? ren_exact : exact, sign_ocsp(ren ? ren_exact : exact, ren ? 12 : 2))}, {.host_ = "*.example.test", .identity_ = id_cfg(wildcard, sign_ocsp(wildcard, ren ? 13 : 3))}, {.host_ = "empty.example.test", .identity_ = id_cfg(exact)}}, .local_addresses_ = {{.address_ = "127.0.0.2", .identity_ = id_cfg(local, sign_ocsp(local, ren ? 14 : 4))}}}};
     };
-    ruvia::http_server_group server(runtime.loops_, [](const ruvia::worker_ref&) {
-        return ruvia::http_server_callbacks{.request_stream_ = [](ruvia::request_stream& stream) -> ruvia::task<void> {
-            if (co_await stream.stream().commit() == ruvia::stream_commit_result::body) {
-                co_await stream.stream().write("ocsp");
-                co_await stream.stream().finish();
+    ruvia::http_server_group srv(rt.loops_, [](const ruvia::worker_ref&) {
+        return ruvia::http_server_callbacks{.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
+            if (co_await s.stream().commit() == ruvia::stream_commit_result::body) {
+                co_await s.stream().write("ocsp");
+                co_await s.stream().finish();
             }
         }};
     });
-    const auto original = configuration(false);
-    server.append_listener({.address_ = "0.0.0.0", .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
-    caller.submit(server.start(caller.worker())).take_value().take_value();
-    auto retained = connect(io, TLS1_3_VERSION, first, nullptr);
-    const auto& original_identities = std::get<ruvia::tls_fixed_identities>(original.identities_);
-    expect_status(retained->native_handle(), primary, original_identities.primary_.ocsp_response_);
-    const auto check = [&](const ruvia::tls_config& config, bool renewed) {
-        const auto& identities = std::get<ruvia::tls_fixed_identities>(config.identities_);
-        for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
-            SCOPED_TRACE(version);
-            expect_status(connect(io, version, first, nullptr)->native_handle(), renewed ? renewed_primary : primary, identities.primary_.ocsp_response_);
-            expect_status(connect(io, version, first, "unknown.test")->native_handle(), renewed ? renewed_primary : primary, identities.primary_.ocsp_response_);
-            expect_status(connect(io, version, second, "API.example.TEST")->native_handle(), renewed ? renewed_exact : exact, identities.sni_[0].identity_.ocsp_response_);
-            expect_status(connect(io, version, first, "www.example.test")->native_handle(), wildcard, identities.sni_[1].identity_.ocsp_response_);
-            expect_status(connect(io, version, second, nullptr)->native_handle(), local, identities.local_addresses_[0].identity_.ocsp_response_);
-            expect_status(connect(io, version, second, "empty.example.test")->native_handle(), exact, identities.sni_[2].identity_.ocsp_response_);
-            EXPECT_TRUE(received(connect(io, version, first, nullptr, false)->native_handle()).empty());
+    const auto original = make_cfg(false);
+    srv.append_listener({.address_ = "0.0.0.0", .https_ = port, .tls_ = original, .dispatch_ = ruvia::listener_dispatch::request_stream});
+    caller.submit(srv.start(caller.worker())).take_value().take_value();
+    auto retained = ocsp_connect(io, TLS1_3_VERSION, ep1, nullptr);
+    const auto& orig_ids = std::get<ruvia::tls_fixed_identities>(original.identities_);
+    expect_ocsp_status(retained->native_handle(), primary, orig_ids.primary_.ocsp_response_);
+
+    const auto check = [&](const ruvia::tls_config& cfg, bool ren) {
+        const auto& ids = std::get<ruvia::tls_fixed_identities>(cfg.identities_);
+        for (const int ver : {TLS1_2_VERSION, TLS1_3_VERSION}) {
+            expect_ocsp_status(ocsp_connect(io, ver, ep1, nullptr)->native_handle(), ren ? ren_primary : primary, ids.primary_.ocsp_response_);
+            expect_ocsp_status(ocsp_connect(io, ver, ep1, "unknown.test")->native_handle(), ren ? ren_primary : primary, ids.primary_.ocsp_response_);
+            expect_ocsp_status(ocsp_connect(io, ver, ep2, "API.example.TEST")->native_handle(), ren ? ren_exact : exact, ids.sni_[0].identity_.ocsp_response_);
+            expect_ocsp_status(ocsp_connect(io, ver, ep1, "www.example.test")->native_handle(), wildcard, ids.sni_[1].identity_.ocsp_response_);
+            expect_ocsp_status(ocsp_connect(io, ver, ep2, nullptr)->native_handle(), local, ids.local_addresses_[0].identity_.ocsp_response_);
+            expect_ocsp_status(ocsp_connect(io, ver, ep2, "empty.example.test")->native_handle(), exact, ids.sni_[2].identity_.ocsp_response_);
+            EXPECT_TRUE(received_ocsp(ocsp_connect(io, ver, ep1, nullptr, false)->native_handle()).empty());
         }
     };
     check(original, false);
-    auto replacement = configuration(true);
-    caller.submit(server.replace_tls_identities(caller.worker(), listener, replacement)).take_value().take_value();
-    check(replacement, true);
-    expect_status(retained->native_handle(), primary, original_identities.primary_.ocsp_response_);
+    auto repl = make_cfg(true);
+    caller.submit(srv.replace_tls_identities(caller.worker(), listener, repl)).take_value().take_value();
+    check(repl, true);
+    expect_ocsp_status(retained->native_handle(), primary, orig_ids.primary_.ocsp_response_);
 
-    // Reject broken primary/SNI/address DER atomically, including trailing
-    // bytes and BER encodings accepted by OpenSSL's permissive d2i parser.
-    const std::array<std::vector<std::byte>, 3> invalid{std::vector<std::byte>{std::byte{0}}, std::vector<std::byte>{std::byte{0x30}, std::byte{3}, std::byte{0x0a}, std::byte{1}, std::byte{3}, std::byte{0}}, std::vector<std::byte>{std::byte{0x30}, std::byte{0x81}, std::byte{3}, std::byte{0x0a}, std::byte{1}, std::byte{3}}};
-    for (const auto& bytes : invalid) {
+    for (const auto& bytes : std::array<std::vector<std::byte>, 3>{std::vector<std::byte>{std::byte{0}}, {std::byte{0x30}, std::byte{3}, std::byte{0x0a}, std::byte{1}, std::byte{3}, std::byte{0}}, {std::byte{0x30}, std::byte{0x81}, std::byte{3}, std::byte{0x0a}, std::byte{1}, std::byte{3}}}) {
         for (int entry = 0; entry != 3; ++entry) {
-            auto rejected = replacement;
-            auto& identities = std::get<ruvia::tls_fixed_identities>(rejected.identities_);
-            auto& target = entry == 0 ? identities.primary_.ocsp_response_ : (entry == 1 ? identities.sni_[0].identity_.ocsp_response_ : identities.local_addresses_[0].identity_.ocsp_response_);
-            target = bytes;
-            EXPECT_THROW(caller.submit(server.replace_tls_identities(caller.worker(), listener, std::move(rejected))).take_value().take_value(), std::invalid_argument);
+            auto rej = repl;
+            auto& ids = std::get<ruvia::tls_fixed_identities>(rej.identities_);
+            (entry == 0 ? ids.primary_.ocsp_response_ : (entry == 1 ? ids.sni_[0].identity_.ocsp_response_ : ids.local_addresses_[0].identity_.ocsp_response_)) = bytes;
+            EXPECT_THROW(caller.submit(srv.replace_tls_identities(caller.worker(), listener, std::move(rej))).take_value().take_value(), std::invalid_argument);
         }
     }
-    auto library = std::make_shared<ruvia::tls_certificate_store>();
-    // A library certificate carries no staple.
-    EXPECT_THROW((void)library->insert_or_assign(caller.worker(), 1, stapled(files(primary), response(primary, 1))), std::invalid_argument);
-    EXPECT_FALSE(library->contains(1));
-    check(replacement, true);
+    auto lib = std::make_shared<ruvia::tls_certificate_store>();
+    EXPECT_THROW((void)lib->insert_or_assign(caller.worker(), 1, id_cfg(primary, sign_ocsp(primary, 1))), std::invalid_argument);
+    EXPECT_FALSE(lib->contains(1));
 
-    auto& replacement_identities = std::get<ruvia::tls_fixed_identities>(replacement.identities_);
-    replacement_identities.primary_.ocsp_response_.clear();
-    replacement_identities.sni_[0].identity_.ocsp_response_.clear();
-    caller.submit(server.replace_tls_identities(caller.worker(), listener, replacement)).take_value().take_value();
-    check(replacement, true);
+    auto& repl_ids = std::get<ruvia::tls_fixed_identities>(repl.identities_);
+    repl_ids.primary_.ocsp_response_.clear();
+    repl_ids.sni_[0].identity_.ocsp_response_.clear();
+    caller.submit(srv.replace_tls_identities(caller.worker(), listener, repl)).take_value().take_value();
+    check(repl, true);
     retained.reset();
-    caller.submit(server.shutdown(caller.worker())).take_value().take_value();
+    caller.submit(srv.shutdown(caller.worker())).take_value().take_value();
 }

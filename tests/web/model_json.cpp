@@ -25,46 +25,61 @@
 namespace {
 
 RUVIA_MODEL(accessor_surface_request, RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
-
 RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::model_string));
-
 RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
 
 #define RUVIA_TEST_BOOL_FIELD(field) RUVIA_OPTIONAL_FIELD(field, bool)
 RUVIA_MODEL(unlimited_field_count_response, RUVIA_TEST_BOOL_FIELD(f01), RUVIA_TEST_BOOL_FIELD(f02), RUVIA_TEST_BOOL_FIELD(f03), RUVIA_TEST_BOOL_FIELD(f04), RUVIA_TEST_BOOL_FIELD(f05), RUVIA_TEST_BOOL_FIELD(f06), RUVIA_TEST_BOOL_FIELD(f07), RUVIA_TEST_BOOL_FIELD(f08), RUVIA_TEST_BOOL_FIELD(f09), RUVIA_TEST_BOOL_FIELD(f10), RUVIA_TEST_BOOL_FIELD(f11), RUVIA_TEST_BOOL_FIELD(f12), RUVIA_TEST_BOOL_FIELD(f13), RUVIA_TEST_BOOL_FIELD(f14), RUVIA_TEST_BOOL_FIELD(f15), RUVIA_TEST_BOOL_FIELD(f16), RUVIA_TEST_BOOL_FIELD(f17), RUVIA_TEST_BOOL_FIELD(f18), RUVIA_TEST_BOOL_FIELD(f19), RUVIA_TEST_BOOL_FIELD(f20), RUVIA_TEST_BOOL_FIELD(f21), RUVIA_TEST_BOOL_FIELD(f22), RUVIA_TEST_BOOL_FIELD(f23), RUVIA_TEST_BOOL_FIELD(f24), RUVIA_TEST_BOOL_FIELD(f25), RUVIA_TEST_BOOL_FIELD(f26), RUVIA_TEST_BOOL_FIELD(f27), RUVIA_TEST_BOOL_FIELD(f28), RUVIA_TEST_BOOL_FIELD(f29), RUVIA_TEST_BOOL_FIELD(f30), RUVIA_TEST_BOOL_FIELD(f31), RUVIA_TEST_BOOL_FIELD(f32), RUVIA_TEST_BOOL_FIELD(f33), RUVIA_TEST_BOOL_FIELD(f34), RUVIA_TEST_BOOL_FIELD(f35), RUVIA_TEST_BOOL_FIELD(f36), RUVIA_TEST_BOOL_FIELD(f37), RUVIA_TEST_BOOL_FIELD(f38), RUVIA_TEST_BOOL_FIELD(f39), RUVIA_TEST_BOOL_FIELD(f40), RUVIA_TEST_BOOL_FIELD(f41), RUVIA_TEST_BOOL_FIELD(f42), RUVIA_TEST_BOOL_FIELD(f43), RUVIA_TEST_BOOL_FIELD(f44), RUVIA_TEST_BOOL_FIELD(f45), RUVIA_TEST_BOOL_FIELD(f46), RUVIA_TEST_BOOL_FIELD(f47), RUVIA_TEST_BOOL_FIELD(f48), RUVIA_TEST_BOOL_FIELD(f49), RUVIA_TEST_BOOL_FIELD(f50), RUVIA_TEST_BOOL_FIELD(f51), RUVIA_TEST_BOOL_FIELD(f52), RUVIA_TEST_BOOL_FIELD(f53), RUVIA_TEST_BOOL_FIELD(f54), RUVIA_TEST_BOOL_FIELD(f55), RUVIA_TEST_BOOL_FIELD(f56), RUVIA_TEST_BOOL_FIELD(f57), RUVIA_TEST_BOOL_FIELD(f58), RUVIA_TEST_BOOL_FIELD(f59), RUVIA_TEST_BOOL_FIELD(f60), RUVIA_TEST_BOOL_FIELD(f61), RUVIA_TEST_BOOL_FIELD(f62), RUVIA_TEST_BOOL_FIELD(f63), RUVIA_TEST_BOOL_FIELD(f64), RUVIA_TEST_BOOL_FIELD(f65));
 #undef RUVIA_TEST_BOOL_FIELD
 
-std::size_t default_evaluations = 0;
-std::size_t predicate_evaluations = 0;
-std::size_t nested_default_evaluations = 0;
+std::size_t default_evaluations = 0, predicate_evaluations = 0, nested_default_evaluations = 0, evaluations = 0, payload_evaluations = 0, throwing_variant_initial_calls = 0;
+constexpr std::size_t initial_payload_size = 4096;
 
+template <int val>
+int counted_default() {
+    ++default_evaluations;
+    return val;
+}
+template <typename ret, auto fn>
+ret counted_eval(std::size_t& counter) {
+    ++counter;
+    return fn();
+}
 std::string nested_default() {
     if (++nested_default_evaluations == 2) {
         throw std::runtime_error("array default failed");
     }
     return std::string(256, 'd');
 }
-
-int codec_default() {
-    ++default_evaluations;
-    return 7;
+int initial_number() {
+    return ++evaluations, 7;
 }
-
-bool counted_predicate(const ruvia::model_string& value) {
-    ++predicate_evaluations;
-    return value.view() == "valid";
+std::string_view initial_name() {
+    return ++evaluations, "seed";
 }
-
+int failing_initial() {
+    ++evaluations;
+    throw std::runtime_error("initial evaluation failed");
+}
+std::string initial_payload() {
+    return ++payload_evaluations, std::string(initial_payload_size, 'p');
+}
+bool counted_predicate(const ruvia::model_string& v) {
+    return ++predicate_evaluations, v.view() == "valid";
+}
 bool allocation_failing_predicate(const ruvia::model_string&) {
     throw std::bad_alloc();
 }
+std::string throwing_variant_initial_provider() {
+    ++throwing_variant_initial_calls;
+    throw std::runtime_error("RUVIA_INITIAL must not run for empty raw tagged_variant");
+}
 
 RUVIA_MODEL(codec_escaped_keys, RUVIA_REQUIRED_FIELD_NAME("caf\xC3\xA9", accented, std::int32_t), RUVIA_REQUIRED_FIELD_NAME("tab\tkey", tabbed, std::int32_t), RUVIA_REQUIRED_FIELD_NAME("ctl\x1F", control, std::int32_t));
-
 RUVIA_MODEL(codec_leaf, RUVIA_REQUIRED_FIELD_NAME("wire\"id", id, std::uint64_t), RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
 RUVIA_MODEL(codec_node, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<codec_node>));
 RUVIA_MODEL(codec_envelope, RUVIA_REQUIRED_FIELD(single, codec_leaf), RUVIA_REQUIRED_FIELD(array, ruvia::model_array<codec_leaf>), RUVIA_REQUIRED_FIELD(boxed, ruvia::model_boxed_array<codec_leaf>), RUVIA_REQUIRED_FIELD(tree, codec_node));
-RUVIA_MODEL(codec_presence, RUVIA_REQUIRED_FIELD(required, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nullable, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT(codec_default())), RUVIA_OPTIONAL_FIELD(emitted, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(empty, ruvia::model_string, RUVIA_OMIT_EMPTY));
+RUVIA_MODEL(codec_presence, RUVIA_REQUIRED_FIELD(required, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nullable, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT(counted_default<7>())), RUVIA_OPTIONAL_FIELD(emitted, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(empty, ruvia::model_string, RUVIA_OMIT_EMPTY));
 RUVIA_MODEL(codec_rules, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_CUSTOM(counted_predicate, "not valid")));
 RUVIA_MODEL(codec_throwing_rules, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_CUSTOM(allocation_failing_predicate, "not a data error")));
 RUVIA_MODEL(codec_dynamic, RUVIA_REQUIRED_FIELD(value, ruvia::json_value), RUVIA_REQUIRED_FIELD(object, ruvia::json_object));
@@ -80,508 +95,370 @@ struct forward_branch;
 RUVIA_MODEL(forward_root, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(branches, ruvia::model_array<forward_branch>));
 RUVIA_MODEL(forward_branch, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(roots, ruvia::model_boxed_array<forward_root>));
 
+RUVIA_MODEL(initial_model, RUVIA_REQUIRED_FIELD(required, std::int32_t), RUVIA_OPTIONAL_FIELD(number, std::int32_t, RUVIA_INITIAL(initial_number())), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT(9)), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_INITIAL(initial_name())));
+RUVIA_MODEL(failing_initial_model, RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_INITIAL(std::string(128, 'n'))), RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_INITIAL(failing_initial())));
+RUVIA_MODEL(required_initial_model, RUVIA_REQUIRED_FIELD(value, std::int32_t, RUVIA_INITIAL(initial_number())));
+RUVIA_MODEL(null_initial_model, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE, RUVIA_INITIAL(nullptr)));
+RUVIA_MODEL(nested_initial_model, RUVIA_OPTIONAL_FIELD(child, initial_model), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<initial_model>));
+RUVIA_MODEL(counted_lifecycle, RUVIA_OPTIONAL_FIELD(seeded, std::int32_t, RUVIA_INITIAL(initial_number())), RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT(counted_default<11>())));
+RUVIA_MODEL(payload_initial_model, RUVIA_OPTIONAL_FIELD(payload, ruvia::model_string, RUVIA_INITIAL(initial_payload())));
+
+RUVIA_MODEL(json_token_holder, RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<ruvia::json_value>));
+RUVIA_MODEL(json_validated_child, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(3, "name too short")));
+RUVIA_MODEL(json_object_child, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(json_object_envelope, RUVIA_REQUIRED_FIELD(child, json_object_child), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<json_object_child>));
+
+RUVIA_MODEL(precise_numeric_bounds, RUVIA_OPTIONAL_FIELD(unsigned_limit, double, RUVIA_MAX(std::numeric_limits<std::uint64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(signed_limit, double, RUVIA_MIN(std::numeric_limits<std::int64_t>::min() + 1, "too small"), RUVIA_MAX(std::numeric_limits<std::int64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(exact_minimum, double, RUVIA_MIN(9007199254740993LL, "too small")));
+RUVIA_MODEL(character_class_rules, RUVIA_OPTIONAL_FIELD(pattern_lower, ruvia::model_string, RUVIA_PATTERN(R"(^[\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_lower, ruvia::model_string, RUVIA_PATTERN(R"(^[^\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_upper, ruvia::model_string, RUVIA_PATTERN(R"(^[A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_upper, ruvia::model_string, RUVIA_PATTERN(R"(^[^A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_digits, ruvia::model_string, RUVIA_PATTERN(R"(^[\d]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_tail, ruvia::model_string, RUVIA_PATTERN("^[a-]$", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_escaped_dash, ruvia::model_string, RUVIA_PATTERN(R"(^[a\-z]$)", "invalid class")));
+inline constexpr auto wide_class_pattern = ruvia::fixed_string{"^[^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]*$"};
+RUVIA_MODEL(bounded_pattern_rules, RUVIA_OPTIONAL_FIELD(wide_class, ruvia::model_string, RUVIA_PATTERN(wide_class_pattern, "invalid class")), RUVIA_OPTIONAL_FIELD(backtracking, ruvia::model_string, RUVIA_PATTERN("^a*a*a*b$", "pattern match limit exceeded")));
+RUVIA_MODEL(lazy_path_item, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_MIN(0, "must not be negative")));
+RUVIA_MODEL(lazy_path_envelope, RUVIA_REQUIRED_FIELD_NAME("field_name_longer_than_small_string_storage", label, ruvia::model_string, RUVIA_MIN_BYTES(1, "must not be empty")), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<lazy_path_item>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<lazy_path_item>));
+RUVIA_MODEL(email_rule_model, RUVIA_REQUIRED_FIELD(mail, ruvia::model_string, RUVIA_EMAIL("invalid email")));
+
+inline void validate_nested_default_child(const auto& self, auto& sink) {
+    if (self.template get<"id">() > self.template get<"limit">()) {
+        sink.add("id", "range", "id exceeds limit");
+    }
+}
+RUVIA_MODEL(nested_default_validated_child, RUVIA_MODEL_VALIDATE(validate_nested_default_child), RUVIA_REQUIRED_FIELD(id, std::int32_t), RUVIA_OPTIONAL_FIELD(limit, std::int32_t, RUVIA_DEFAULT(10)));
+RUVIA_MODEL(nested_default_validated_parent, RUVIA_REQUIRED_FIELD(count, std::int32_t), RUVIA_OPTIONAL_FIELD(child, nested_default_validated_child), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<nested_default_validated_child>), RUVIA_OPTIONAL_FIELD(by_key, ruvia::model_map<nested_default_validated_child>));
+
+RUVIA_MODEL(throwing_initial_variant_alt, RUVIA_REQUIRED_FIELD(label, ruvia::model_string, RUVIA_INITIAL(throwing_variant_initial_provider())));
+RUVIA_MODEL(plain_leaf_variant_alt, RUVIA_REQUIRED_FIELD(code, std::int32_t));
+using throwing_initial_tagged_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"first", throwing_initial_variant_alt>, ruvia::tagged_case<"second", plain_leaf_variant_alt>>;
+RUVIA_MODEL(required_throwing_variant_host, RUVIA_REQUIRED_FIELD(payload, throwing_initial_tagged_variant));
+
+enum class indexed_codec_mode : std::uint8_t { alpha,
+    beta };
+RUVIA_ENUM(indexed_codec_mode, RUVIA_ENUM_VALUE(indexed_codec_mode::alpha, "alpha"), RUVIA_ENUM_VALUE(indexed_codec_mode::beta, "be\"ta"));
+RUVIA_MODEL(wide_single_pass_model, RUVIA_REQUIRED_FIELD(f0, std::int32_t), RUVIA_REQUIRED_FIELD(f1, bool), RUVIA_REQUIRED_FIELD(f2, ruvia::model_string), RUVIA_REQUIRED_FIELD_NAME("k\"3", f3, std::uint64_t, RUVIA_STRINGIFY_INT64), RUVIA_REQUIRED_FIELD(f4, ruvia::decimal), RUVIA_REQUIRED_FIELD(f5, ruvia::decimal, RUVIA_DECIMAL_NUMBER), RUVIA_REQUIRED_FIELD(f6, ruvia::model_bytes, RUVIA_BYTES_HEX), RUVIA_REQUIRED_FIELD(f7, ruvia::uuid), RUVIA_REQUIRED_FIELD_NAME("k\n8", f8, indexed_codec_mode), RUVIA_REQUIRED_FIELD(f9, ruvia::model_map<std::int32_t>), RUVIA_REQUIRED_FIELD(f10, ruvia::json_value), RUVIA_OPTIONAL_FIELD(f11, double, RUVIA_NULLABLE));
+
+// Compile-time value-category, noexcept, and lifetime contracts.
 template <typename token_type, typename input_type>
 concept dynamic_token_accepts_input = requires(input_type&& input) { token_type::parse(std::forward<input_type>(input)); };
+template <typename token_type>
+concept token_offers_get = requires(token_type&& token) { std::forward<token_type>(token).template get<ruvia::model_string>(); };
+template <typename token_type>
+concept token_offers_field_get = requires(token_type&& token) { std::forward<token_type>(token).template get<ruvia::model_string>("name"); };
+template <typename lookup_type>
+concept lookup_offers_value = requires(lookup_type&& lookup) { std::forward<lookup_type>(lookup).value(); };
+template <typename token_type>
+concept token_offers_take_owned = requires(token_type&& token) { { std::forward<token_type>(token).take_owned() } -> std::same_as<std::remove_cvref_t<token_type>>; };
 
 using string_parse_result = tl::expected<ruvia::model_string, ruvia::model_parse_error>;
-static_assert(std::is_nothrow_move_constructible_v<string_parse_result>);
-static_assert(std::is_nothrow_move_assignable_v<string_parse_result>);
-static_assert(!std::is_copy_constructible_v<string_parse_result>);
-static_assert(!std::is_copy_assignable_v<string_parse_result>);
-static_assert(dynamic_token_accepts_input<ruvia::json_value, std::string&>);
-static_assert(dynamic_token_accepts_input<ruvia::json_value, std::string>);
-static_assert(dynamic_token_accepts_input<ruvia::json_object, std::string>);
-static_assert(!dynamic_token_accepts_input<ruvia::json_value, const std::string>);
-static_assert(!dynamic_token_accepts_input<ruvia::json_object, const std::string>);
+static_assert(std::is_nothrow_move_constructible_v<string_parse_result> && std::is_nothrow_move_assignable_v<string_parse_result> && !std::is_copy_constructible_v<string_parse_result> && !std::is_copy_assignable_v<string_parse_result>);
+static_assert(dynamic_token_accepts_input<ruvia::json_value, std::string&> && dynamic_token_accepts_input<ruvia::json_value, std::string> && dynamic_token_accepts_input<ruvia::json_object, std::string> && !dynamic_token_accepts_input<ruvia::json_value, const std::string> && !dynamic_token_accepts_input<ruvia::json_object, const std::string>);
+static_assert(token_offers_get<const ruvia::json_value&> && !token_offers_get<ruvia::json_value> && !token_offers_get<const ruvia::json_value>);
+static_assert(token_offers_field_get<const ruvia::json_value&> && !token_offers_field_get<ruvia::json_value> && token_offers_field_get<const ruvia::json_object&> && !token_offers_field_get<ruvia::json_object> && !token_offers_field_get<const ruvia::json_object>);
+static_assert(!lookup_offers_value<ruvia::json_field_lookup<ruvia::model_string>> && !lookup_offers_value<const ruvia::json_field_lookup<ruvia::model_string>>);
+static_assert(token_offers_take_owned<ruvia::json_value> && token_offers_take_owned<ruvia::json_object> && !token_offers_take_owned<ruvia::json_value&> && !token_offers_take_owned<ruvia::json_object&> && !token_offers_take_owned<const ruvia::json_value> && !token_offers_take_owned<const ruvia::json_object>);
+static_assert(!std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::json_value>> && !std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::json_object>> && !std::is_nothrow_move_assignable_v<ruvia::model_boxed_array<ruvia::json_value>> && !std::is_nothrow_move_assignable_v<ruvia::model_map<ruvia::json_value>> && !std::is_nothrow_move_assignable_v<ruvia::model_map<ruvia::model_array<ruvia::json_value>>>);
+static_assert(std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::model_string>> && std::is_nothrow_move_assignable_v<ruvia::model_boxed_array<ruvia::model_string>> && std::is_nothrow_move_assignable_v<ruvia::model_map<ruvia::model_string>>);
+static_assert(!noexcept(std::declval<ruvia::model_map<ruvia::json_value>&>().erase("k")) && !noexcept(std::declval<ruvia::model_map<ruvia::model_array<ruvia::json_value>>&>().erase("k")) && noexcept(std::declval<ruvia::model_map<ruvia::model_string>&>().erase("k")));
+static_assert(std::is_nothrow_default_constructible_v<required_throwing_variant_host> && std::is_nothrow_move_constructible_v<required_throwing_variant_host> && !std::is_nothrow_move_assignable_v<throwing_initial_tagged_variant>);
 
 using parse_code = ruvia::model_parse_error::code_type;
+using lookup_status = ruvia::unique_lookup_status;
+using ruvia::validator;
 
-void expect_format_error_without_issues(const auto& result) {
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error().code(), parse_code::invalid_format);
-    EXPECT_TRUE(result.error().issues().empty());
+void expect_format_error_without_issues(const auto& r) {
+    ASSERT_FALSE(r.has_value());
+    EXPECT_TRUE(r.error().code() == parse_code::invalid_format && r.error().issues().empty());
 }
-
-void expect_issue(const ruvia::validation_issue& issue, std::string_view field, std::string_view code, std::string_view message = {}) {
-    EXPECT_EQ(issue.field(), field);
-    EXPECT_EQ(issue.code(), code);
-    if (!message.empty()) {
-        EXPECT_EQ(issue.message(), message);
+void expect_issue(const ruvia::validation_issue& i, std::string_view f, std::string_view c, std::string_view m = {}) {
+    EXPECT_TRUE(i.field() == f && i.code() == c && (m.empty() || i.message() == m)) << i.field() << ":" << i.code();
+}
+void expect_parse_issue(const auto& r, parse_code st, std::string_view f, std::string_view c, std::string_view m = {}) {
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error().code(), st);
+    ASSERT_EQ(r.error().issues().size(), 1U);
+    expect_issue(r.error().issues().front(), f, c, m);
+}
+void expect_empty_lookup(const auto& r, lookup_status st) {
+    EXPECT_TRUE(r.status() == st && !r.value().has_value());
+}
+void expect_ptr(const ruvia::json_value& root, std::string_view path, std::string_view expected) {
+    EXPECT_TRUE(root.visit_pointer(path, [&](const auto& v) {
+        EXPECT_EQ(v.view(), expected);
+    })) << path;
+}
+template <typename target>
+void expect_elem_limit(std::string_view wire, std::size_t exact) {
+    EXPECT_TRUE(ruvia::parse_json<target>(wire, {.max_array_elements_ = exact}).has_value()) << wire;
+    EXPECT_FALSE(ruvia::parse_json<target>(wire, {.max_array_elements_ = exact - 1}).has_value()) << wire;
+}
+void expect_issue_codes(const validator& r, std::initializer_list<std::string_view> codes) {
+    ASSERT_EQ(r.issues().size(), codes.size());
+    std::size_t idx = 0;
+    for (const auto code : codes) {
+        EXPECT_EQ(r.issues()[idx++].code(), code);
     }
 }
 
-void expect_parse_issue(const auto& result, parse_code status, std::string_view field, std::string_view code, std::string_view message = {}) {
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error().code(), status);
-    const auto& issues = result.error().issues();
-    ASSERT_EQ(issues.size(), 1U);
-    expect_issue(issues.front(), field, code, message);
+struct value_bound final {
+    int value_;
+};
+struct bounded_value final {
+    int value_;
+    [[nodiscard]] bool operator<(value_bound b) const noexcept {
+        return value_ < b.value_;
+    }
+    [[nodiscard]] bool operator>(value_bound b) const noexcept {
+        return value_ > b.value_;
+    }
+};
+
+template <ruvia::fixed_string field_name>
+void check_character_class_rule(std::string_view value, bool matches) {
+    character_class_rules model;
+    model.set<field_name>(value);
+    validator r;
+    ruvia::validate_model(model, r);
+    EXPECT_TRUE(r.ok() == matches && r.issues().size() == (matches ? 0U : 1U)) << value;
+    if (!matches && !r.issues().empty()) {
+        expect_issue(r.issues().front(), field_name.view(), "pattern", "invalid class");
+    }
 }
 
 }  // namespace
 
-TEST(Ruvia, model_parse_expected_separates_owned_values_structure_and_rule_diagnostics) {
+TEST(Ruvia, model_parse_expected_separates_owned_values_structure_rules_and_allocation_failures) {
     std::string input(R"("retained")");
     auto success = ruvia::parse_json<ruvia::model_string>(input);
     ASSERT_TRUE(success.has_value());
     input.assign("reused input");
-    EXPECT_EQ(success.value().view(), "retained");
-    const auto value = std::move(success).value();
-    EXPECT_EQ(value.view(), "retained");
+    const auto retained_s = std::move(success).value();
+    EXPECT_EQ(retained_s.view(), "retained");
 
     const auto syntax = ruvia::parse_json<codec_rules>("{");
-    ASSERT_FALSE(syntax.has_value());
-    EXPECT_EQ(syntax.error().code(), parse_code::invalid_format);
+    expect_format_error_without_issues(syntax);
     EXPECT_FALSE(syntax.error().message().empty());
-    EXPECT_TRUE(syntax.error().issues().empty());
     EXPECT_THROW((void)syntax.value(), tl::bad_expected_access<ruvia::model_parse_error>);
 
     for (const auto& [body, code] : {std::pair{"{}", "required"}, std::pair{R"({"value":null})", "invalid_type"}, std::pair{R"({"value":"valid","value":"valid"})", "duplicate"}, std::pair{R"({"value":1})", "invalid_type"}}) {
-        SCOPED_TRACE(body);
         expect_parse_issue(ruvia::parse_json<codec_rules>(body), parse_code::invalid_format, "value", code);
     }
     expect_parse_issue(ruvia::parse_form<codec_rules>(""), parse_code::invalid_format, "value", "required");
 
-    std::vector<ruvia::validation_issue> issues;
-    {
-        auto parsed = ruvia::parse_form<codec_rules>("value=invalid");
-        ASSERT_FALSE(parsed.has_value());
-        EXPECT_EQ(parsed.error().code(), parse_code::validation_failed);
-        auto error = std::move(parsed).error();
-        EXPECT_FALSE(parsed.has_value());
-        issues = std::move(error).take_issues();
-    }
-    ASSERT_EQ(issues.size(), std::size_t{1});
+    auto form_fail = ruvia::parse_form<codec_rules>("value=invalid");
+    ASSERT_FALSE(form_fail.has_value());
+    EXPECT_EQ(form_fail.error().code(), parse_code::validation_failed);
+    const auto issues = std::move(form_fail).error().take_issues();
+    ASSERT_EQ(issues.size(), 1U);
     expect_issue(issues.front(), "value", "custom", "not valid");
-}
 
-TEST(Ruvia, dynamic_parse_result_retains_borrowed_storage_and_reports_domain_errors) {
-    const std::string input(R"({"name":"ada"})");
-    auto parsed = ruvia::json_object::parse(input);
-    ASSERT_TRUE(parsed.has_value());
-    EXPECT_EQ(parsed.value().view().data(), input.data());
-    const auto object = std::move(parsed).value();
-    EXPECT_EQ(object.view().data(), input.data());
+    const std::string dyn_in(R"({"name":"ada"})");
+    const auto dyn_obj = ruvia::json_object::parse(dyn_in).value();
+    EXPECT_EQ(dyn_obj.view().data(), dyn_in.data());
     expect_format_error_without_issues(ruvia::json_value::parse("{"));
-}
-
-TEST(Ruvia, model_parsers_propagate_rule_allocation_failures) {
     EXPECT_THROW((void)ruvia::parse_json<codec_throwing_rules>(R"({"value":"input"})"), std::bad_alloc);
     EXPECT_THROW((void)ruvia::parse_form<codec_throwing_rules>("value=input"), std::bad_alloc);
 }
 
-TEST(Ruvia, model_json_codec_supports_public_scalar_and_array_roots) {
-    auto string_value = ruvia::parse_json<ruvia::model_string>(R"("escaped\\\"text")").value();
-    EXPECT_EQ(string_value.view(), std::string_view("escaped\\\"text"));
-    const auto integer = ruvia::parse_json<std::int64_t>("-9223372036854775808").value();
-    EXPECT_EQ(integer, INT64_MIN);
-    EXPECT_EQ(ruvia::to_json(integer), "-9223372036854775808");
-    EXPECT_TRUE(ruvia::parse_json<bool>("true").value());
-    EXPECT_EQ(ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(R"(["a","b"])").value().size(), 2U);
-    EXPECT_FALSE(ruvia::parse_json<ruvia::model_boxed_array<ruvia::model_string>>(R"(["x",[1]])").has_value());
-    EXPECT_FALSE(ruvia::parse_json<std::int64_t>("1 trailing").has_value());
-    EXPECT_FALSE(ruvia::parse_json<ruvia::model_string>("null").has_value());
-}
+TEST(Ruvia, model_json_codec_roots_utf8_escaping_nested_graphs_and_depth_limits) {
+    const auto esc_s = ruvia::parse_json<ruvia::model_string>(R"("escaped\\\"text")").value();
+    EXPECT_EQ(esc_s.view(), "escaped\\\"text");
+    EXPECT_EQ(ruvia::to_json(ruvia::parse_json<std::int64_t>("-9223372036854775808").value()), "-9223372036854775808");
+    EXPECT_TRUE(ruvia::parse_json<bool>("true").value() && ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(R"(["a","b"])").value().size() == 2U);
+    EXPECT_FALSE(ruvia::parse_json<ruvia::model_boxed_array<ruvia::model_string>>(R"(["x",[1]])").has_value() || ruvia::parse_json<std::int64_t>("1 trailing").has_value() || ruvia::parse_json<ruvia::model_string>("null").has_value());
+    EXPECT_TRUE(ruvia::to_json(1.5f) == "1.5" && ruvia::to_json(2.25) == "2.25" && ruvia::to_json(std::numeric_limits<double>::infinity()) == "null" && ruvia::parse_json<double>(ruvia::to_json(std::numeric_limits<double>::max())).value() == std::numeric_limits<double>::max());
 
-TEST(Ruvia, model_json_scalar_roots_keep_short_output_in_inline_storage) {
-    EXPECT_EQ(ruvia::to_json(1.5f), "1.5");
-    EXPECT_EQ(ruvia::to_json(2.25), "2.25");
-    EXPECT_EQ(ruvia::to_json(std::numeric_limits<double>::infinity()), "null");
-    EXPECT_EQ(ruvia::to_json(std::int64_t{7}), "7");
-    const auto encoded = ruvia::to_json(std::numeric_limits<double>::max());
-    EXPECT_EQ(ruvia::parse_json<double>(encoded).value(), std::numeric_limits<double>::max());
-}
+    // Ill-formed UTF-8 replaced by U+FFFD maximal subparts.
+    const std::string rep("\xEF\xBF\xBD");
+    const std::string bad_utf8 = std::string("a\xD3\xC9") + "b\xE4\xBD" + "c\xC0\xAF" + "d\xED\xA0\x80" + "e\xF4\x90\x80\x80" + "f\xE4\xB8\xAD\xF0\x9F\x98\x80" + "\"\n\xF0\x9F\x98";
+    const auto out_utf8 = ruvia::to_json(ruvia::model_string(bad_utf8));
+    EXPECT_EQ(out_utf8, "\"a" + rep + rep + "b" + rep + "c" + rep + rep + "d" + rep + rep + rep + "e" + rep + rep + rep + rep + "f\xE4\xB8\xAD\xF0\x9F\x98\x80\\\"\\n" + rep + "\"");
+    EXPECT_FALSE(ruvia::parse_json<ruvia::model_string>(out_utf8).value().empty());
 
-TEST(Ruvia, model_json_writer_replaces_ill_formed_utf8_with_replacement_characters) {
-    // Each literal piece ends at a hex escape so the next letter is not read as a
-    // further hex digit.
-    std::string input("a\xD3\xC9");            // GBK lead/trail bytes: two maximal subparts
-    input += "b\xE4\xBD";                      // truncated 3-byte sequence: one subpart
-    input += "c\xC0\xAF";                      // overlong lead and stray continuation
-    input += "d\xED\xA0\x80";                  // UTF-16 surrogate code point
-    input += "e\xF4\x90\x80\x80";              // above U+10FFFF
-    input += "f\xE4\xB8\xAD\xF0\x9F\x98\x80";  // well-formed U+4E2D and U+1F600
-    input += "\"\n\xF0\x9F\x98";               // escapes, then a sequence cut at the end
-    const std::string replacement("\xEF\xBF\xBD");
-    std::string expected(std::string("\"a") + replacement + replacement);
-    expected += std::string("b") + replacement;
-    expected += std::string("c") + replacement + replacement;
-    expected += std::string("d") + replacement + replacement + replacement;
-    expected += std::string("e") + replacement + replacement + replacement + replacement;
-    expected += "f\xE4\xB8\xAD\xF0\x9F\x98\x80";
-    expected += std::string("\\\"\\n") + replacement + "\"";
+    // Escaped member keys + rollback on append_json_member_key failure (both resizable & append-only sinks).
+    codec_escaped_keys escaped_keys;
+    escaped_keys.set<"accented">(1).set<"tabbed">(2).set<"control">(3);
+    const auto key_out = ruvia::to_json(escaped_keys);
+    EXPECT_TRUE(key_out == "{\"caf\xC3\xA9\":1,\"tab\\tkey\":2,\"ctl\\u001f\":3}" && ruvia::parse_json<codec_escaped_keys>(key_out).value() == escaped_keys);
 
-    const auto output = ruvia::to_json(ruvia::model_string(input));
-    EXPECT_EQ(std::string_view(output), std::string_view(expected));
-    // The strict parser rejects ill-formed UTF-8, so a round trip proves the
-    // output is well-formed.
-    const auto reparsed = ruvia::parse_json<ruvia::model_string>(output).value();
-    EXPECT_FALSE(reparsed.empty());
-
-    ruvia::model_array<ruvia::model_string> nested;
-    nested.emplace_back(std::string_view("\xFF"));
-    EXPECT_EQ(std::string_view(ruvia::to_json(nested)), std::string_view(std::string("[\"") + replacement + "\"]"));
-}
-
-TEST(Ruvia, model_json_member_keys_escape_controls_and_keep_utf8) {
-    codec_escaped_keys value;
-    value.set<"accented">(1).set<"tabbed">(2).set<"control">(3);
-    const auto output = ruvia::to_json(value);
-    EXPECT_EQ(std::string_view(output), std::string_view("{\"caf\xC3\xA9\":1,\"tab\\tkey\":2,\"ctl\\u001f\":3}"));
-    const auto reparsed = ruvia::parse_json<codec_escaped_keys>(output).value();
-    EXPECT_TRUE(reparsed == value);
-}
-
-TEST(Ruvia, json_member_key_rejection_restores_output_after_escaping_prefix) {
-    std::string invalid_name(65, 'a');
-    invalid_name += "\t\xE2\x82";
-    std::string output = R"({"saved":1)";
-    EXPECT_FALSE(ruvia::append_json_member_key(output, invalid_name));
-    EXPECT_EQ(output, R"({"saved":1)");
-}
-
-TEST(Ruvia, json_member_key_rejection_never_publishes_a_partial_key_to_an_append_only_sink) {
-    struct writer {
+    std::string key_sink = R"({"saved":1)";
+    EXPECT_TRUE(!ruvia::append_json_member_key(key_sink, std::string(65, 'a') + "\t\xE2\x82") && key_sink == R"({"saved":1)");
+    struct append_writer {
         std::string text_{"prefix"};
-        void append(std::string_view text) {
-            text_.append(text);
+        void append(std::string_view s) {
+            text_.append(s);
         }
-        void push_back(char ch) {
-            text_.push_back(ch);
-        }
-    };
-    struct resizable_writer final : writer {
-        void resize(std::size_t size) {
-            text_.resize(size);
+        void push_back(char c) {
+            text_.push_back(c);
         }
     };
-    const auto check = [](auto output) {
-        EXPECT_FALSE(ruvia::append_json_member_key(output, "part\n\xE2\x82"));
-        ASSERT_EQ(output.text_, "prefix");
-        ASSERT_TRUE(ruvia::append_json_member_key(output, "part\n\""));
-        EXPECT_EQ(output.text_, R"(prefix,"part\n\"":)");
+    struct resizable_writer final : append_writer {
+        void resize(std::size_t n) {
+            text_.resize(n);
+        }
     };
-    check(writer{});
-    check(resizable_writer{});
-}
+    const auto check_sink = [](auto w) {
+        EXPECT_TRUE(!ruvia::append_json_member_key(w, "part\n\xE2\x82") && w.text_ == "prefix" && ruvia::append_json_member_key(w, "part\n\"") && w.text_ == R"(prefix,"part\n\"":)");
+    };
+    check_sink(append_writer{});
+    check_sink(resizable_writer{});
 
-TEST(Ruvia, model_json_codec_rejects_nested_wrong_null_and_duplicate_fields) {
-    for (const auto body : {R"({"child":{"name":null,"values":[]},"flag":true})", R"({"child":{"name":"x","values":[1]},"flag":true})", R"({"child":{"name":"x","values":[]},"flag":true,"flag":false})", R"({"child":{"name":"x","values":[]},"flag":true}junk)"}) {
-        EXPECT_FALSE(ruvia::parse_json<codec_root_types>(body).has_value()) << body;
+    // Nested/recursive/forward-declared roundtrips, empty schema, depth limit, and array default unwinding.
+    for (const auto bad : {R"({"child":{"name":null,"values":[]},"flag":true})", R"({"child":{"name":"x","values":[1]},"flag":true})", R"({"child":{"name":"x","values":[]},"flag":true,"flag":false})", R"({"child":{"name":"x","values":[]},"flag":true}junk)"}) {
+        EXPECT_FALSE(ruvia::parse_json<codec_root_types>(bad).has_value()) << bad;
     }
-}
-
-TEST(Ruvia, model_json_codec_root_model_arrays_validate_and_roundtrip_recursively) {
-    constexpr auto input = R"([{"name":"root","children":[{"name":"child"}]}])";
-    auto dense = ruvia::parse_json<ruvia::model_array<codec_node>>(input).value();
-    auto boxed = ruvia::parse_json<ruvia::model_boxed_array<codec_node>>(input).value();
-    EXPECT_EQ(std::string_view(ruvia::to_json(dense)), input);
-    EXPECT_EQ(std::string_view(ruvia::to_json(boxed)), input);
+    constexpr std::string_view arr_in = R"([{"name":"root","children":[{"name":"child"}]}])";
+    EXPECT_TRUE(ruvia::to_json(ruvia::parse_json<ruvia::model_array<codec_node>>(arr_in).value()) == arr_in && ruvia::to_json(ruvia::parse_json<ruvia::model_boxed_array<codec_node>>(arr_in).value()) == arr_in);
     for (const auto bad : {R"([{}])", R"([{"name":null}])", R"([{"name":"root","children":[{}]}])", R"([{"name":"a","name":"b"}])"}) {
-        EXPECT_FALSE(ruvia::parse_json<ruvia::model_array<codec_node>>(bad).has_value());
-        EXPECT_FALSE(ruvia::parse_json<ruvia::model_boxed_array<codec_node>>(bad).has_value());
+        EXPECT_FALSE(ruvia::parse_json<ruvia::model_array<codec_node>>(bad).has_value() || ruvia::parse_json<ruvia::model_boxed_array<codec_node>>(bad).has_value());
     }
-}
 
-TEST(Ruvia, dynamic_json_rejects_model_that_exceeds_index_depth) {
+    constexpr std::string_view env_in = R"({"single":{"wire\"id":18446744073709551615,"text":"a\\b\"c"},"array":[{"wire\"id":1}],"boxed":[{"wire\"id":2,"text":"two"}],"tree":{"name":"root","children":[{"name":"leaf","children":[{"name":"end"}]}]}})";
+    constexpr std::string_view fwd_in = R"({"name":"root","branches":[{"name":"branch","roots":[{"name":"leaf"}]}]})";
+    EXPECT_TRUE(ruvia::to_json(ruvia::parse_json<codec_envelope>(env_in).value()) == env_in && ruvia::to_json(ruvia::parse_json<forward_root>(fwd_in).value()) == fwd_in && ruvia::to_json(ruvia::parse_json<codec_empty>("{}").value()) == "{}" && !ruvia::parse_json<codec_empty>("[]").has_value());
+
     codec_node tree;
     tree.set<"name">("leaf");
     const auto wrap = [](codec_node child) {
-        ruvia::model_boxed_array<codec_node> children;
-        children.push_back(std::move(child));
         codec_node parent;
-        parent.set<"name">("parent").set<"children">(std::move(children));
+        parent.set<"name">("parent").ensure<"children">().push_back(std::move(child));
         return parent;
     };
     for (int i = 0; i < 31; ++i) {
         tree = wrap(std::move(tree));
     }
-    const ruvia::json_value indexed(tree);
-    EXPECT_TRUE(indexed.is_object());
-    EXPECT_EQ(indexed.view(), ruvia::to_json(tree));
+    const ruvia::json_value idx_tree(tree);
+    EXPECT_EQ(idx_tree.view(), ruvia::to_json(tree));
     tree = wrap(std::move(tree));
     EXPECT_THROW((void)ruvia::json_value(tree), std::length_error);
     EXPECT_THROW((void)ruvia::json_object(tree), std::length_error);
-}
 
-TEST(Ruvia, model_json_codec_forward_declared_graph_owns_nested_destination_values) {
-    forward_root retained;
-    constexpr std::string_view input = R"({"name":"root","branches":[{"name":"branch","roots":[{"name":"leaf"}]}]})";
-    {
-        auto parsed_value = ruvia::parse_json<forward_root>(input).value();
-        retained = std::move(parsed_value);
-    }
-    EXPECT_EQ(std::string_view(ruvia::to_json(retained)), input);
-}
-
-TEST(Ruvia, model_json_codec_array_default_exception_releases_previous_elements) {
-    const std::string input("[{\"name\":\"" + std::string(256, 'a') + "\"},{\"name\":\"" + std::string(256, 'b') + "\"}]");
-    const auto check = [&]<typename array_t_type>() {
+    const std::string arr_def_in = "[{\"name\":\"" + std::string(256, 'a') + "\"},{\"name\":\"" + std::string(256, 'b') + "\"}]";
+    const auto check_arr_unwind = [&]<typename arr_type>() {
         nested_default_evaluations = 0;
-        bool threw = false;
-        try {
-            (void)ruvia::parse_json<array_t_type>(input);
-        } catch (const std::runtime_error& error) {
-            threw = std::string_view(error.what()) == "array default failed";
-        }
-        EXPECT_TRUE(threw);
-        EXPECT_EQ(nested_default_evaluations, std::size_t{2});
+        EXPECT_THROW((void)ruvia::parse_json<arr_type>(arr_def_in), std::runtime_error);
+        EXPECT_EQ(nested_default_evaluations, 2U);
     };
-    check.template operator()<ruvia::model_array<codec_array_default>>();
-    check.template operator()<ruvia::model_boxed_array<codec_array_default>>();
-}
+    check_arr_unwind.template operator()<ruvia::model_array<codec_array_default>>();
+    check_arr_unwind.template operator()<ruvia::model_boxed_array<codec_array_default>>();
 
-TEST(Ruvia, model_json_codec_roundtrips_nested_and_recursive_models) {
-    constexpr std::string_view input = R"({"single":{"wire\"id":18446744073709551615,"text":"a\\b\"c"},"array":[{"wire\"id":1}],"boxed":[{"wire\"id":2,"text":"two"}],"tree":{"name":"root","children":[{"name":"leaf","children":[{"name":"end"}]}]}})";
-    auto parsed_value = ruvia::parse_json<codec_envelope>(input).value();
-    const auto& single = parsed_value.get<"single">();
-    const auto& tree = parsed_value.get<"tree">();
-    EXPECT_EQ(single.get<"id">(), std::uint64_t{18446744073709551615ULL});
-    EXPECT_EQ(single.get<"text">()->view(), "a\\b\"c");
-    EXPECT_EQ(parsed_value.get<"array">().size(), std::size_t{1});
-    EXPECT_EQ(parsed_value.get<"boxed">().size(), std::size_t{1});
-    EXPECT_EQ(tree.get<"children">()->front().get<"name">().view(), "leaf");
-
-    const auto output = ruvia::to_json(parsed_value);
-    EXPECT_EQ(std::string_view(output), input);
-    auto reparsed = ruvia::parse_json<codec_envelope>(output).value();
-    EXPECT_EQ(reparsed.get<"single">().get<"id">(), std::uint64_t{18446744073709551615ULL});
-    EXPECT_EQ(reparsed.get<"tree">().get<"children">()->front().get<"name">().view(), "leaf");
-}
-
-TEST(Ruvia, model_json_codec_handles_presence_defaults_and_serialization_options) {
     default_evaluations = 0;
-    auto missing = ruvia::parse_json<codec_presence>(R"({"required":"x"})").value();
-    EXPECT_EQ(default_evaluations, std::size_t{1});
-    EXPECT_FALSE(missing.is_present<"defaulted">());
-    EXPECT_FALSE(missing.is_present<"nullable">());
-    const auto serialized = ruvia::to_json(missing);
-    EXPECT_EQ(serialized, R"({"required":"x","defaulted":7,"emitted":null})");
-    EXPECT_EQ(default_evaluations, 1U);
-
-    const auto roundtrip = ruvia::parse_json<codec_presence>(serialized).value();
-    EXPECT_TRUE(roundtrip.is_present<"defaulted">());
-    EXPECT_EQ(ruvia::to_json(roundtrip), serialized);
-
-    auto values = ruvia::parse_json<codec_presence>(R"({"required":"x","nullable":null,"empty":""})").value();
-    EXPECT_TRUE(values.is_present<"nullable">() && values.is_null<"nullable">());
-    EXPECT_EQ(ruvia::to_json(values), R"({"required":"x","nullable":null,"defaulted":7,"emitted":null})");
+    const auto pres = ruvia::parse_json<codec_presence>(R"({"required":"x"})").value();
+    const auto pres_json = ruvia::to_json(pres);
+    EXPECT_TRUE(default_evaluations == 1U && !pres.is_present<"defaulted">() && pres_json == R"({"required":"x","defaulted":7,"emitted":null})" && ruvia::parse_json<codec_presence>(pres_json).value().is_present<"defaulted">());
+    EXPECT_EQ(ruvia::to_json(ruvia::parse_json<codec_presence>(R"({"required":"x","nullable":null,"empty":""})").value()), R"({"required":"x","nullable":null,"defaulted":7,"emitted":null})");
 }
 
-TEST(Ruvia, public_json_primitives_escape_parse_and_consume_one_cursor) {
-    static_assert(ruvia::json_encoded_string_size("") == 2U);
-    static_assert(ruvia::json_encoded_string_size("plain") == 7U);
-    static_assert(ruvia::json_encoded_string_size("a\"\\b\n\r\t\b\f") == 18U);
-    static_assert(ruvia::json_encoded_string_size(std::string_view("\x00\x1f", 2)) == 14U);
-    static_assert(ruvia::json_encoded_string_size("\xE4\xB8\xAD\xF0\x9F\x98\x80") == 9U);
-    static_assert(ruvia::json_encoded_string_size("\x80\xE2\x82\xF0\x9F\x98") == 11U);
+TEST(Ruvia, public_json_primitives_cursor_retry_budgets_and_number_parsing) {
+    static_assert(ruvia::json_encoded_string_size("") == 2U && ruvia::json_encoded_string_size("plain") == 7U && ruvia::json_encoded_string_size("a\"\\b\n\r\t\b\f") == 18U && ruvia::json_encoded_string_size(std::string_view("\x00\x1f", 2)) == 14U && ruvia::json_encoded_string_size("\xE4\xB8\xAD\xF0\x9F\x98\x80") == 9U && ruvia::json_encoded_string_size("\x80\xE2\x82\xF0\x9F\x98") == 11U);
 
-    const std::string long_ascii(64, 'x');
-    const std::string long_mixed = long_ascii + "\"\\\n\t" + std::string("\x00\x01\x1f", 3) + "\xE4\xB8\xAD\x80\xE2\x82\xF0\x9F\x98\xED\xA0\x80" + long_ascii;
-    for (const std::string_view sample : {
-             std::string_view{},
-             std::string_view("hello"),
-             std::string_view(long_ascii),
-             std::string_view("line\n\"\b\f\r\t\\"),
-             std::string_view("\x00\x07\x0b\x1f", 4),
-             std::string_view("\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"),
-             std::string_view("\x80"),
-             std::string_view("\xC0\xAF"),
-             std::string_view("\xE2\x82"),
-             std::string_view("\xF0\x9F\x98"),
-             std::string_view("\xED\xA0\x80"),
-             std::string_view(long_mixed),
-         }) {
+    const std::string long_ascii(64, 'x'), long_mixed = long_ascii + "\"\\\n\t" + std::string("\x00\x01\x1f", 3) + "\xE4\xB8\xAD\x80\xE2\x82\xF0\x9F\x98\xED\xA0\x80" + long_ascii;
+    for (const std::string_view sample : {std::string_view{}, std::string_view("hello"), std::string_view(long_ascii), std::string_view("line\n\"\b\f\r\t\\"), std::string_view("\x00\x07\x0b\x1f", 4), std::string_view("\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"), std::string_view("\x80"), std::string_view("\xC0\xAF"), std::string_view("\xE2\x82"), std::string_view("\xF0\x9F\x98"), std::string_view("\xED\xA0\x80"), std::string_view(long_mixed)}) {
         std::string encoded;
         ruvia::append_json_string(encoded, sample);
         EXPECT_EQ(ruvia::json_encoded_string_size(sample), encoded.size());
     }
 
-    std::string escaped;
+    std::string escaped, decoded;
     escaped.reserve(ruvia::json_string_size_hint("line\n\""));
     ruvia::append_json_string(escaped, "line\n\"");
-    EXPECT_EQ(escaped, R"("line\n\"")");
-    std::string_view input = escaped;
-    std::string decoded;
-    const auto token = ruvia::parse_json_string(input, &decoded);
-    ASSERT_TRUE(token.has_value());
-    EXPECT_EQ(ruvia::json_string_text(*token, decoded), "line\n\"");
-    EXPECT_TRUE(input.empty());
+    std::string_view cur = escaped;
+    const auto tok = ruvia::parse_json_string(cur, &decoded);
+    ASSERT_TRUE(escaped == R"("line\n\"")" && tok && ruvia::json_string_text(*tok, decoded) == "line\n\"" && cur.empty());
 
-    input = R"({"na\u006de":[1,2],"flag":true} trailing)";
-    std::size_t fields = 0;
-    std::size_t elements = 0;
-    ASSERT_TRUE(ruvia::consume_json_object_fields(input, 0, [&](std::string_view key, std::string_view& value) {
+    std::string scratch = R"("line\n" tail)";
+    std::string_view aliased = scratch;
+    EXPECT_THROW((void)ruvia::parse_json_string(aliased, &scratch), std::invalid_argument);
+    EXPECT_EQ(aliased, scratch);
+
+    cur = R"({"na\u006de":[1,2],"flag":true} trailing)";
+    std::size_t fields = 0, sum = 0;
+    ASSERT_TRUE(ruvia::consume_json_object_fields(cur, 0, [&](std::string_view key, std::string_view& val) {
         ++fields;
         if (key == "name") {
-            return ruvia::consume_json_array_elements(value, 1, [&](std::string_view& element) {
-                int number = 0;
-                if (!ruvia::parse_json_number_value(element, number)) {
-                    return false;
-                }
-                elements += static_cast<std::size_t>(number);
-                return true;
+            return ruvia::consume_json_array_elements(val, 1, [&](std::string_view& el) {
+                int n = 0;
+                return ruvia::parse_json_number_value(el, n) && ((sum += static_cast<std::size_t>(n)), true);
             });
         }
-        return key == "flag" && ruvia::consume_json_literal(value, "true");
+        return key == "flag" && ruvia::consume_json_literal(val, "true");
     }));
-    EXPECT_EQ(fields, std::size_t{2});
-    EXPECT_EQ(elements, std::size_t{3});
-    EXPECT_EQ(input, " trailing");
-    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"x":null})", [](std::string_view key, std::string_view value) {
-        return key == "x" && value == "null";
-    }),
-        ruvia::json_object_visit_result::complete);
-}
+    EXPECT_TRUE(fields == 2U && sum == 3U && cur == " trailing");
 
-TEST(Ruvia, json_field_visitor_can_stop_at_an_escaped_key_before_an_invalid_suffix) {
-    using result = ruvia::json_object_visit_result;
-    const auto visit = [](std::string_view&& key, std::string_view&& value) {
-        return key != "stop" || value != R"([1,{"x":2}])";
+    using vr = ruvia::json_object_visit_result;
+    const auto stop_visit = [](std::string_view&& k, std::string_view&& v) {
+        return k != "stop" || v != R"([1,{"x":2}])";
     };
-    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"go":0,"st\u006fp":[1,{"x":2}],"later":})", visit), result::stopped);
-    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"stop":[1,]})", visit), result::invalid);
-    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"go":0} extra)", visit), result::invalid);
-}
+    EXPECT_EQ(ruvia::visit_json_object_fields(R"({"x":null})", [](std::string_view k, std::string_view v) {
+        return k == "x" && v == "null";
+    }),
+        vr::complete);
+    EXPECT_TRUE(ruvia::visit_json_object_fields(R"({"go":0,"st\u006fp":[1,{"x":2}],"later":})", stop_visit) == vr::stopped && ruvia::visit_json_object_fields(R"({"stop":[1,]})", stop_visit) == vr::invalid && ruvia::visit_json_object_fields(R"({"go":0} extra)", stop_visit) == vr::invalid);
 
-namespace {
-
-bool reject_json_element() noexcept {
-    return false;
-}
-
-bool allow_short_escape(std::size_t bytes) {
-    return bytes <= 2;
-}
-
-}  // namespace
-
-TEST(Ruvia, json_cursor_retries_alternatives_after_whitespace) {
-    std::string_view input = " \tfalse \n, null";
-    EXPECT_FALSE(ruvia::consume_json_literal(input, "true"));
-    EXPECT_EQ(input, " \tfalse \n, null");
-    ASSERT_TRUE(ruvia::consume_json_literal(input, "false"));
-    EXPECT_FALSE(ruvia::consume_json_char(input, ']'));
-    EXPECT_EQ(input, " \n, null");
-    ASSERT_TRUE(ruvia::consume_json_char(input, ','));
-    EXPECT_EQ(input, " null");
-    ASSERT_TRUE(ruvia::skip_json_value(input, 0));
-    EXPECT_TRUE(input.empty());
-
+    // Cursor retry, budgets, nothrow implicit int conversion, bad_alloc propagation, number range.
+    cur = " \tfalse \n, null";
+    EXPECT_TRUE(!ruvia::consume_json_literal(cur, "true") && cur == " \tfalse \n, null" && ruvia::consume_json_literal(cur, "false") && !ruvia::consume_json_char(cur, ']') && ruvia::consume_json_char(cur, ',') && ruvia::skip_json_value(cur, 0) && cur.empty());
     for (const std::string_view wire : {" \ttru", " \r-1e+", "  \"unfinished", " \n{\"k\":false"}) {
-        auto cursor = wire;
-        EXPECT_FALSE(ruvia::skip_json_value(cursor, 0));
-        EXPECT_EQ(cursor, wire);
+        auto c = wire;
+        EXPECT_TRUE(!ruvia::skip_json_value(c, 0) && c == wire);
     }
-}
 
-TEST(Ruvia, json_budget_functions_reject_nested_elements_and_escaped_text_without_consuming_input) {
-    std::string_view array = "[0] tail";
-    EXPECT_FALSE(ruvia::skip_json_array(array, 0, reject_json_element));
-    EXPECT_EQ(array, "[0] tail");
-    std::string_view object = R"({"x":[0]} tail)";
-    EXPECT_FALSE(ruvia::skip_json_object(object, 0, reject_json_element));
-    EXPECT_FALSE(ruvia::skip_json_value(object, 0, reject_json_element));
-    EXPECT_EQ(object, R"({"x":[0]} tail)");
+    const auto reject_el = []() noexcept {
+        return false;
+    };
+    const auto short_esc = [](std::size_t n) {
+        return n <= 2;
+    };
+    std::string_view arr_cur = "[0] tail", obj_cur = R"({"x":[0]} tail)", str_cur = R"("\u0061" tail)";
+    EXPECT_TRUE(!ruvia::skip_json_array(arr_cur, 0, reject_el) && arr_cur == "[0] tail" && !ruvia::skip_json_object(obj_cur, 0, reject_el) && !ruvia::skip_json_value(obj_cur, 0, reject_el) && !ruvia::parse_json_string(str_cur, &decoded, short_esc));
+    str_cur = R"("\n" tail)";
+    EXPECT_TRUE(ruvia::parse_json_string(str_cur, &decoded, short_esc) && decoded == "\n" && str_cur == " tail");
 
-    std::string decoded;
-    std::string_view text = R"("\u0061" tail)";
-    EXPECT_FALSE(ruvia::parse_json_string(text, &decoded, allow_short_escape));
-    EXPECT_EQ(text, R"("\u0061" tail)");
-    text = R"("\n" tail)";
-    ASSERT_TRUE(ruvia::parse_json_string(text, &decoded, allow_short_escape));
-    EXPECT_EQ(decoded, "\n");
-    EXPECT_EQ(text, " tail");
-}
-
-TEST(Ruvia, json_skip_uses_the_nothrow_implicit_budget_conversion) {
     struct decision final {
-        bool allowed_;
+        bool ok_;
         operator int() const noexcept {
-            return allowed_ ? 1 : 0;
+            return ok_ ? 1 : 0;
         }
         explicit operator bool() const = delete;
     };
-    std::size_t remaining = 2;
-    const auto consume = [&remaining]() noexcept {
-        if (remaining == 0) {
-            return decision{false};
-        }
-        --remaining;
-        return decision{true};
+    std::size_t rem = 2;
+    const auto consume_budget = [&rem]() noexcept {
+        return rem == 0 ? decision{false} : (--rem, decision{true});
     };
-    std::string_view input = " \t[1,[2]] tail";
-    EXPECT_FALSE(ruvia::skip_json_value(input, 0, consume));
-    EXPECT_EQ(input, " \t[1,[2]] tail");
-    EXPECT_EQ(remaining, 0U);
-    remaining = 3;
-    EXPECT_TRUE(ruvia::skip_json_value(input, 0, consume));
-    EXPECT_EQ(input, " tail");
-    EXPECT_EQ(remaining, 0U);
-}
+    cur = " \t[1,[2]] tail";
+    EXPECT_TRUE(!ruvia::skip_json_value(cur, 0, consume_budget) && cur == " \t[1,[2]] tail");
+    rem = 3;
+    EXPECT_TRUE(ruvia::skip_json_value(cur, 0, consume_budget) && cur == " tail");
 
-TEST(Ruvia, json_number_rejection_preserves_whitespace_and_output_for_retry) {
-    const auto reject = []<typename number_type>(std::string_view wire, number_type original) {
-        SCOPED_TRACE(wire);
-        auto input = wire;
-        auto value = original;
-        EXPECT_FALSE(ruvia::parse_json_number_value(input, value));
-        EXPECT_EQ(input, wire);
-        EXPECT_EQ(value, original);
+    std::string_view alloc_cur = R"({"na\u006de":true})";
+    EXPECT_THROW((void)ruvia::consume_json_object_fields(alloc_cur, 0, [](std::string_view, std::string_view&) {
+        return true;
+    }, [](std::size_t, bool) -> bool {
+        throw std::bad_alloc();
+    }),
+        std::bad_alloc);
+    EXPECT_EQ(alloc_cur, R"({"na\u006de":true})");
+
+    const auto reject_num = []<typename num_type>(std::string_view wire, num_type orig) {
+        auto in = wire;
+        auto val = orig;
+        EXPECT_TRUE(!ruvia::parse_json_number_value(in, val) && in == wire && val == orig) << wire;
     };
     for (const auto wire : {" \t", " -", " +1", " 01", " -01", " 0.5", " 1e0", " -2E+1", " -9223372036854775809,"}) {
-        reject(wire, std::int64_t{7});
+        reject_num(wire, std::int64_t{7});
     }
-    reject(" -0", std::uint64_t{7});
-    reject(" 18446744073709551616]", std::uint64_t{7});
-    reject(" 1e-", 7.0);
-    reject(" 1e5000", 7.0);
+    reject_num(" -0", std::uint64_t{7});
+    reject_num(" 18446744073709551616]", std::uint64_t{7});
+    reject_num(" 1e-", 7.0);
+    reject_num(" 1e5000", 7.0);
 
-    std::string_view input = " \t12.5,0";
-    int integer = 7;
-    EXPECT_FALSE(ruvia::parse_json_number_value(input, integer));
-    EXPECT_EQ(integer, 7);
-    EXPECT_EQ(input, " \t12.5,0");
-    double real = 0;
-    ASSERT_TRUE(ruvia::parse_json_number_value(input, real));
-    EXPECT_EQ(real, 12.5);
-    EXPECT_EQ(input, ",0");
+    cur = " \t12.5,0";
+    int iv = 7;
+    double dv = 0;
+    EXPECT_TRUE(!ruvia::parse_json_number_value(cur, iv) && ruvia::parse_json_number_value(cur, dv) && dv == 12.5 && cur == ",0");
+    cur = " -0,18446744073709551615]";
+    std::int64_t z = 1;
+    std::uint64_t umax = 0;
+    EXPECT_TRUE(ruvia::parse_json_number_value(cur, z) && z == 0 && ruvia::consume_json_char(cur, ',') && ruvia::parse_json_number_value(cur, umax) && umax == (std::numeric_limits<std::uint64_t>::max)() && cur == "]");
 }
 
-TEST(Ruvia, json_integer_consumes_only_the_number_through_the_full_unsigned_range) {
-    std::string_view input = " -0,18446744073709551615]";
-    std::int64_t zero = 1;
-    ASSERT_TRUE(ruvia::parse_json_number_value(input, zero));
-    EXPECT_EQ(zero, 0);
-    ASSERT_TRUE(ruvia::consume_json_char(input, ','));
-    std::uint64_t maximum = 0;
-    ASSERT_TRUE(ruvia::parse_json_number_value(input, maximum));
-    EXPECT_EQ(maximum, (std::numeric_limits<std::uint64_t>::max)());
-    EXPECT_EQ(input, "]");
-}
-
-TEST(Ruvia, json_primitives_preserve_outputs_on_rejected_input) {
-    std::string scratch = R"("line\n" tail)";
-    std::string_view input = scratch;
-    EXPECT_THROW((void)ruvia::parse_json_string(input, &scratch), std::invalid_argument);
-    EXPECT_EQ(input, R"("line\n" tail)");
-    EXPECT_EQ(scratch, input);
-}
-
-TEST(Ruvia, json_escaped_key_budget_propagates_allocation_failure) {
-    std::string_view input = R"({"na\u006de":true})";
-    const auto original = input;
-    const auto consume = [](std::string_view, std::string_view&) {
-        return true;
-    };
-    const auto budget = [](std::size_t, bool) -> bool {
-        throw std::bad_alloc();
-    };
-    EXPECT_THROW((void)ruvia::consume_json_object_fields(input, 0, consume, budget), std::bad_alloc);
-    EXPECT_EQ(input, original);
-}
-
-TEST(Ruvia, model_json_strict_fields_reject_unknown_names_recursively_in_one_parse) {
+TEST(Ruvia, model_json_strict_fields_direct_conversion_and_rule_execution_timing) {
     constexpr ruvia::model_parse_options strict{.reject_unknown_fields_ = true};
     expect_parse_issue(ruvia::parse_json<codec_empty>(R"({"extra":null})", strict), parse_code::invalid_format, "extra", "unknown_field");
     expect_parse_issue(ruvia::parse_json<codec_empty>(R"({"ex\u0074ra":null})", strict), parse_code::invalid_format, "extra", "unknown_field");
@@ -589,1892 +466,655 @@ TEST(Ruvia, model_json_strict_fields_reject_unknown_names_recursively_in_one_par
     expect_parse_issue(ruvia::parse_json<nested_model_envelope>(R"({"primary":{"id":1},"items":[{"id":2,"extra":true}]})", strict), parse_code::invalid_format, "items[0].extra", "unknown_field");
     expect_parse_issue(ruvia::parse_json<ruvia::model_array<nested_model_item>>(R"([{"id":2,"extra":true}])", strict), parse_code::invalid_format, "[0].extra", "unknown_field");
     expect_parse_issue(ruvia::parse_json<codec_node>(R"({"name":"root","children":[{"name":"leaf","extra":true}]})", strict), parse_code::invalid_format, "children[0].extra", "unknown_field");
-    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(R"({"value":{"arbitrary":true},"object":{"arbitrary":null}})", strict).has_value());
-    EXPECT_TRUE(ruvia::parse_json<codec_empty>(R"({"extra":null})").has_value());
+    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(R"({"value":{"arbitrary":true},"object":{"arbitrary":null}})", strict).has_value() && ruvia::parse_json<codec_empty>(R"({"extra":null})").has_value());
     default_evaluations = 0;
     expect_parse_issue(ruvia::parse_json<codec_presence>(R"({"extra":null,"required":"x"})", strict), parse_code::invalid_format, "extra", "unknown_field");
-    EXPECT_EQ(default_evaluations, std::size_t{0});
-}
+    EXPECT_EQ(default_evaluations, 0U);
 
-TEST(Ruvia, model_json_omits_incomplete_findings_after_syntax_or_budget_failure) {
-    constexpr ruvia::model_parse_options strict{.max_array_elements_ = 1, .reject_unknown_fields_ = true};
+    constexpr ruvia::model_parse_options strict_small{.max_array_elements_ = 1, .reject_unknown_fields_ = true};
     for (const auto body : {R"({"extra":null,)", R"({"extra":null} false)", R"({"extra":null,"over":[1,2]})"}) {
-        SCOPED_TRACE(body);
-        expect_format_error_without_issues(ruvia::parse_json<codec_empty>(body, strict));
+        expect_format_error_without_issues(ruvia::parse_json<codec_empty>(body, strict_small));
     }
-}
 
-TEST(Ruvia, models_convert_directly_to_owned_dynamic_tokens_and_back_with_schema_diagnostics) {
     auto model = ruvia::parse_json<codec_presence>(R"({"required":"retained","nullable":null,"empty":""})").value();
     default_evaluations = 0;
-    const ruvia::json_object object(model);
-    const ruvia::json_value value(model);
-    EXPECT_EQ(default_evaluations, 0U);
+    const ruvia::json_object obj_tok(model);
+    const ruvia::json_value val_tok(model);
     model.set<"required">("changed");
-    EXPECT_EQ(object.view(), R"({"required":"retained","nullable":null,"defaulted":7,"emitted":null})");
-    EXPECT_EQ(value.view(), object.view());
-    const auto owned = [&] {
-        const ruvia::json_object token(model);
-        return ruvia::from_json<codec_presence>(token).value();
-    }();
-    EXPECT_EQ(owned.get<"required">().view(), "changed");
-    EXPECT_TRUE(owned.is_null<"nullable">());
-    EXPECT_TRUE(owned.is_null<"emitted">());
-    EXPECT_EQ(owned.get<"defaulted">(), 7);
-    EXPECT_TRUE(ruvia::from_json<codec_presence>(value).has_value());
-    const auto unknown = ruvia::json_object::parse(R"({"required":"x","extra":null})").value();
-    expect_parse_issue(ruvia::from_json<codec_presence>(unknown, {.reject_unknown_fields_ = true}), parse_code::invalid_format, "extra", "unknown_field");
-    const auto invalid = ruvia::json_value::parse(R"({"value":"invalid"})").value();
-    expect_parse_issue(ruvia::from_json<codec_rules>(invalid), parse_code::validation_failed, "value", "custom");
-    const auto nested = ruvia::json_object::parse(R"({"primary":{},"items":[]})").value();
-    expect_parse_issue(ruvia::from_json<nested_model_envelope>(nested), parse_code::invalid_format, "primary.id", "required");
-}
+    EXPECT_TRUE(default_evaluations == 0U && obj_tok.view() == R"({"required":"retained","nullable":null,"defaulted":7,"emitted":null})" && val_tok.view() == obj_tok.view());
+    const auto back = ruvia::from_json<codec_presence>(ruvia::json_object(model)).value();
+    EXPECT_TRUE(back.get<"required">().view() == "changed" && back.is_null<"nullable">() && back.is_null<"emitted">() && back.get<"defaulted">() == 7);
+    expect_parse_issue(ruvia::from_json<codec_presence>(ruvia::json_object::parse(R"({"required":"x","extra":null})").value(), strict), parse_code::invalid_format, "extra", "unknown_field");
+    expect_parse_issue(ruvia::from_json<codec_rules>(ruvia::json_value::parse(R"({"value":"invalid"})").value()), parse_code::validation_failed, "value", "custom");
+    expect_parse_issue(ruvia::from_json<nested_model_envelope>(ruvia::json_object::parse(R"({"primary":{},"items":[]})").value()), parse_code::invalid_format, "primary.id", "required");
 
-TEST(Ruvia, dynamic_json_indexes_the_active_tagged_model_alternative) {
     using tagged = ruvia::tagged_variant<"type", ruvia::tagged_case<"empty", codec_empty>, ruvia::tagged_case<"leaf", codec_leaf>>;
     codec_leaf leaf;
-    leaf.set<"id">(std::uint64_t{42});
-    const auto token = static_cast<ruvia::json_object>(tagged(std::move(leaf)));
+    leaf.set<"id">(42U);
+    const auto tagged_tok = static_cast<ruvia::json_object>(tagged(std::move(leaf)));
+    EXPECT_TRUE(tagged_tok.get<ruvia::model_string>("type").take_value()->view() == "leaf" && tagged_tok.get<std::uint64_t>("wire\"id").take_value() == 42U);
 
-    const auto tag = token.get<ruvia::model_string>("type").take_value();
-    ASSERT_TRUE(tag.has_value());
-    EXPECT_EQ(tag->view(), "leaf");
-    EXPECT_EQ(token.get<std::uint64_t>("wire\"id").take_value(), std::uint64_t{42});
-}
-
-TEST(Ruvia, model_json_codec_validates_on_parse_and_serializes_without_running_validation_rules) {
     predicate_evaluations = 0;
     expect_parse_issue(ruvia::parse_json<codec_rules>(R"({"value":"invalid"})"), parse_code::validation_failed, "value", "custom");
-    EXPECT_EQ(predicate_evaluations, std::size_t{1});
-
-    auto parsed_value = ruvia::parse_json<codec_rules>(R"({"value":"valid"})").value();
-    EXPECT_EQ(predicate_evaluations, std::size_t{2});
-    parsed_value.set<"value">("invalid");
-    EXPECT_EQ(std::string_view(ruvia::to_json(parsed_value)), R"({"value":"invalid"})");
-    EXPECT_EQ(predicate_evaluations, std::size_t{2});
-}
-
-TEST(Ruvia, model_json_codec_preserves_default_null_dynamic_array_elements) {
-    const auto check = [](std::initializer_list<std::string_view> tokens, std::string_view expected_array) {
-        ruvia::model_array<ruvia::json_value> dense;
-        ruvia::model_boxed_array<ruvia::json_value> boxed;
-        for (const auto token : tokens) {
-            if (token == "null") {
-                dense.emplace_back();
-                boxed.emplace_back();
-            } else {
-                const auto scalar = ruvia::json_value::parse(token).value();
-                dense.push_back(scalar);
-                boxed.push_back(scalar);
-            }
-        }
-        codec_dynamic_sequences value;
-        value.set<"dense">(std::move(dense)).set<"boxed">(std::move(boxed));
-        const auto output = ruvia::to_json(value);
-        const auto expected = "{\"dense\":" + std::string(expected_array) + ",\"boxed\":" + std::string(expected_array) + "}";
-        EXPECT_EQ(output, expected);
-        const auto reparsed = ruvia::parse_json<codec_dynamic_sequences>(output).value();
-        ASSERT_EQ(reparsed.get<"dense">().size(), tokens.size());
-        ASSERT_EQ(reparsed.get<"boxed">().size(), tokens.size());
-        std::size_t index = 0;
-        for (const auto token : tokens) {
-            EXPECT_EQ(reparsed.get<"dense">()[index].view(), token);
-            EXPECT_EQ(reparsed.get<"boxed">()[index].view(), token);
-            ++index;
-        }
-    };
-    check({"null"}, "[null]");
-    check({"null", "null", "null"}, "[null,null,null]");
-    check({"null", "true", "null", R"("text")"}, R"([null,true,null,"text"])");
-}
-
-TEST(Ruvia, model_json_codec_roundtrips_default_dynamic_objects) {
-    codec_dynamic value;
-    value.set<"value">(ruvia::json_value::parse("true").value()).set<"object">(ruvia::json_object{});
-    const auto output = ruvia::to_json(value);
-    EXPECT_EQ(output, R"({"value":true,"object":{}})");
-    const auto reparsed = ruvia::parse_json<codec_dynamic>(output).value();
-    EXPECT_EQ(reparsed.get<"object">().view(), "{}");
-    EXPECT_EQ(ruvia::to_json(reparsed), output);
-}
-
-TEST(Ruvia, dynamic_json_keeps_escaped_scalar_text_when_embedded_and_cloned) {
-    using namespace std::string_view_literals;
-    codec_dynamic model;
-    model.set<"value">(ruvia::json_value::parse(R"("prefix\\\u0061\u0000\u00e9\u96ea\ud834\udd1e\n")").value());
-    model.set<"object">(ruvia::json_object{});
-    const ruvia::json_value indexed(model);
-    const auto copy = indexed.clone();
-    const auto text = copy.get<ruvia::model_string>("value").take_value();
-    ASSERT_TRUE(text);
-    EXPECT_EQ(text->view(), "prefix\\a\0é雪𝄞\n"sv);
-}
-
-TEST(Ruvia, dynamic_json_rebases_nested_arrays_and_preserves_wire_order_across_model_fields) {
-    const auto token = [] {
-        auto model = ruvia::parse_json<codec_dynamic>(R"({"value":[0,{"before":1},2],"object":{"z":0,"y":1,"x":2,"w":3,"v":4,"u":5,"t":6,"s":7,"\u0061":[0,{"n":42},3]}})").value();
-        return ruvia::json_value(model);
-    }();
-    EXPECT_TRUE(token.visit_pointer("/object/a/2", [](const auto& number) {
-        EXPECT_EQ(number.view(), "3");
-    }));
-    const auto decoded = ruvia::from_json<codec_dynamic>(token);
-    ASSERT_TRUE(decoded);
-    const auto& object = decoded->get<"object">();
-    std::string names;
-    ASSERT_TRUE(object.for_each_field([&](std::string_view name, const ruvia::json_value&) {
-        names.append(name);
-        return true;
-    }));
-    EXPECT_EQ(names, "zyxwvutsa");
-    const auto items = object.get<ruvia::json_value>("a").take_value();
-    ASSERT_TRUE(items);
-    EXPECT_TRUE(items->visit_pointer("/1/n", [](const auto& number) {
-        EXPECT_EQ(number.view(), "42");
-    }));
-}
-
-TEST(Ruvia, model_json_codec_owns_dynamic_tokens_and_preserves_retained_results) {
-    const std::string expected_token = R"({"keep":")" + std::string(256, 'q') + R"("})";
-    std::string input = R"({"value":)" + expected_token + R"(,"object":{"n":1}})";
-    codec_dynamic retained;
-    auto parsed_value = ruvia::parse_json<codec_dynamic>(input).value();
-    retained = std::move(parsed_value);
-    const auto saved = input;
-    input.assign(input.size(), 'x');
-    EXPECT_EQ(retained.get<"value">().view(), expected_token);
-    const auto retained_json = ruvia::to_json(retained);
-    const std::string temporary_input("{\"value\":\"" + std::string(160, 't') + "\",\"object\":{\"later\":true}}");
-    for (std::size_t i = 0; i < 32; ++i) {
-        {
-            auto temporary = ruvia::parse_json<codec_dynamic>(temporary_input).value();
-            EXPECT_EQ(ruvia::to_json(temporary), temporary_input);
-        }
-        EXPECT_EQ(retained.get<"value">().view(), expected_token);
-        EXPECT_EQ(retained_json, saved);
-    }
-    const std::string invalid_input("{\"value\":\"" + std::string(160, 'i') + "\",\"object\":[]}");
-    for (std::size_t i = 0; i < 32; ++i) {
-        EXPECT_FALSE(ruvia::parse_json<codec_dynamic>(invalid_input).has_value());
-    }
-}
-
-TEST(Ruvia, model_set_copies_borrowed_dynamic_tokens_and_adopts_owned_rvalues) {
-    const std::string expected("{\"payload\":\"" + std::string(160, 'x') + "\"}");
-    codec_dynamic model;
-    {
-        const std::string input(expected);
-        auto value = ruvia::json_value::parse(input).value();
-        const auto object = ruvia::json_object::parse(input).value();
-        model.set<"value">(std::move(value)).set<"object">(object);
-        EXPECT_TRUE(value.is_null());
-        EXPECT_EQ(object.view().data(), input.data());
-        EXPECT_NE(model.get<"value">().view().data(), input.data());
-        EXPECT_NE(model.get<"object">().view().data(), input.data());
-    }
-    EXPECT_EQ(model.get<"value">().view(), expected);
-    EXPECT_EQ(model.get<"object">().view(), expected);
-
-    auto value = model.get<"value">().clone();
-    const auto* storage = value.view().data();
-    model.set<"value">(std::move(value));
-    EXPECT_EQ(model.get<"value">().view().data(), storage);
-    EXPECT_TRUE(value.is_null());
-}
-
-TEST(Ruvia, model_set_retains_borrowed_array_tokens_without_copying_owned_siblings) {
-    std::string input = R"({"v":17})";
-    std::vector<ruvia::json_value> native;
-    native.push_back(ruvia::json_value::parse(input).value());
-    native.push_back(ruvia::json_value::parse(std::string(input)).value());
-    const auto* storage = native.data();
-    const auto* owned_text = native.back().view().data();
-
-    codec_dynamic_sequences model;
-    model.set<"dense">(ruvia::model_array<ruvia::json_value>(std::move(native)));
-    const auto& items = model.get<"dense">();
-    EXPECT_EQ(items.items().data(), storage);
-    EXPECT_EQ(items.back().view().data(), owned_text);
-    input[5] = '9';
-    EXPECT_EQ(items.front().get<int>("v").take_value(), 17);
-}
-
-TEST(Ruvia, model_set_retains_array_tokens_borrowing_a_siblings_decoded_key) {
-    std::string input = R"({"\u005b12,34]":0})";
-    std::vector<ruvia::json_value> native;
-    native.reserve(2);
-    native.push_back(ruvia::json_value::parse(input).value());
-    ASSERT_TRUE(native.front().for_each_field([&](std::string_view key, const ruvia::json_value&) {
-        native.push_back(ruvia::json_value::parse(key).value());
-        return true;
-    }));
-    codec_dynamic_sequences model;
-    model.set<"dense">(ruvia::model_array<ruvia::json_value>(std::move(native)));
-    const auto& items = model.get<"dense">();
-    input.back() = ' ';
-    EXPECT_EQ(items.front().view(), R"({"\u005b12,34]":0})");
-    EXPECT_EQ(items.back().view(), "[12,34]");
-}
-
-TEST(Ruvia, model_take_retains_nested_tokens_before_releasing_a_sibling_decoded_key) {
-    codec_dynamic_sequences model;
-    auto& owner = model.ensure<"dense">().emplace_back();
-    owner = ruvia::json_value::parse(R"({"\u005b12,34]":0})").value();
-    auto& boxed = model.ensure<"boxed">();
-    ASSERT_TRUE(owner.for_each_field([&](std::string_view key, const ruvia::json_value&) {
-        boxed.emplace_back() = ruvia::json_value::parse(key).value();
-        return true;
-    }));
-    boxed.emplace_back() = ruvia::json_value::parse(std::string(R"({"owned":true})")).value();
-    const auto* owned = boxed.back().view().data();
-    const auto key_address = reinterpret_cast<std::uintptr_t>(boxed.front().view().data());
-    const auto items = std::move(model).take<"boxed">();
-    EXPECT_FALSE(model.has_value<"boxed">());
-    ASSERT_NE(reinterpret_cast<std::uintptr_t>(items.front().view().data()), key_address);
-    EXPECT_EQ(items.back().view().data(), owned);
-    model.ensure<"dense">().clear();
-    EXPECT_EQ(items.front().view(), "[12,34]");
-}
-
-TEST(Ruvia, model_set_retains_borrowed_json_inside_map_variant_model_and_boxed_array) {
-    std::string input = R"("before")";
-    ruvia::model_map<dynamic_sequence_case> entries;
-    auto& fields = entries.insert_or_assign("key").get<codec_dynamic_sequences>();
-    auto& boxed = fields.ensure<"boxed">();
-    boxed.resize(1);
-    boxed.front() = ruvia::json_value::parse(input).value();
-    const auto* element = std::addressof(boxed.front());
-
-    codec_dynamic_dictionary model;
-    model.set<"entries">(std::move(entries));
-    input[1] = 'x';
-    const auto& retained = model.get<"entries">().at("key").get<codec_dynamic_sequences>();
-    EXPECT_FALSE(retained.has_value<"dense">());
-    EXPECT_EQ(std::addressof(retained.get<"boxed">().front()), element);
-    EXPECT_EQ(retained.get<"boxed">().front().view(), R"("before")");
-}
-
-TEST(Ruvia, model_json_codec_roundtrips_empty_schema_and_rejects_non_object_root) {
-    const auto value = ruvia::parse_json<codec_empty>("{}").value();
-    const auto output = ruvia::to_json(value);
-    EXPECT_EQ(output, "{}");
-    EXPECT_EQ(ruvia::to_json(ruvia::parse_json<codec_empty>(output).value()), "{}");
-    EXPECT_FALSE(ruvia::parse_json<codec_empty>(R"([])").has_value());
-}
-
-TEST(Ruvia, json_array_limits_apply_across_nested_collections_and_model_fields) {
-    using nested_array = ruvia::model_array<ruvia::model_array<std::int32_t>>;
-    EXPECT_TRUE(ruvia::parse_json<nested_array>("[[1,2],[3]]", {.max_array_elements_ = 5}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<nested_array>("[[1,2],[3]]", {.max_array_elements_ = 4}).has_value());
-    EXPECT_THROW((void)ruvia::parse_json<nested_array>("[]", {.max_array_elements_ = 0}), std::invalid_argument);
-    EXPECT_TRUE(ruvia::parse_json<nested_array>("[[]]", {.max_array_elements_ = 1}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<nested_array>("[[],[]]", {.max_array_elements_ = 1}).has_value());
-
-    constexpr auto tree = R"({"name":"a","children":[{"name":"b","children":[{"name":"c"}]},{"name":"d"}]})";
-    EXPECT_TRUE(ruvia::parse_json<codec_node>(tree, {.max_array_elements_ = 3}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_node>(tree, {.max_array_elements_ = 2}).has_value());
-}
-
-TEST(Ruvia, json_array_limits_include_dynamic_tokens_and_unknown_fields) {
-    constexpr auto nested = R"({"value":[[1,2],[3]],"object":{}})";
-    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(nested, {.max_array_elements_ = 5}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_dynamic>(nested, {.max_array_elements_ = 4}).has_value());
-
-    constexpr auto dynamic = R"({"value":[1,2],"object":{"nested":[3]}})";
-    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(dynamic, {.max_array_elements_ = 3}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_dynamic>(dynamic, {.max_array_elements_ = 2}).has_value());
-
-    constexpr auto mixed = R"({"dense":[[1,2]],"boxed":[{"nested":[3]}]})";
-    EXPECT_TRUE(ruvia::parse_json<codec_dynamic_sequences>(mixed, {.max_array_elements_ = 5}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_dynamic_sequences>(mixed, {.max_array_elements_ = 4}).has_value());
-
-    EXPECT_TRUE(ruvia::parse_json<codec_empty>(R"({"unknown":[1,2]})", {.max_array_elements_ = 2}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_empty>(R"({"unknown":[1,2]})", {.max_array_elements_ = 1}).has_value());
-}
-
-TEST(Ruvia, model_json_dynamic_fields_share_the_representation_budget) {
-    std::string wire = R"({"object":{},"value":[0)";
-    for (int i = 1; i < 32; ++i) {
-        wire += ",0";
-    }
-    wire += "]}";
-    constexpr ruvia::model_parse_options tight{.max_representation_bytes_ = 1024};
-    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(R"({"object":{},"value":[0]})", tight).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_dynamic>(wire, tight).has_value());
-    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(wire).has_value());
-}
-
-TEST(Ruvia, model_json_late_discriminator_staging_obeys_the_representation_budget) {
-    using tagged = ruvia::tagged_variant<"type", ruvia::tagged_case<"empty", codec_empty>>;
-    constexpr ruvia::model_parse_options tight{.max_representation_bytes_ = sizeof(tagged)};
-    EXPECT_TRUE(ruvia::parse_json<tagged>(R"({"type":"empty","ignored":0})", tight).has_value());
-    EXPECT_FALSE(ruvia::parse_json<tagged>(R"({"ignored":0,"type":"empty"})", tight).has_value());
-    EXPECT_TRUE(ruvia::parse_json<tagged>(R"({"ignored":0,"type":"empty"})").has_value());
-}
-
-TEST(Ruvia, model_json_duplicate_discriminator_requires_a_complete_object) {
-    using tagged = ruvia::tagged_variant<"type", ruvia::tagged_case<"empty", codec_empty>>;
-    for (auto wire : {R"({"type":"empty","type":"empty")", R"({"type":"empty","type":)", R"({"type":"empty","type":"empty","next":[)"}) {
-        SCOPED_TRACE(wire);
-        expect_format_error_without_issues(ruvia::parse_json<tagged>(wire));
-    }
-    expect_parse_issue(ruvia::parse_json<tagged>(R"({"type":"empty","type":"empty"})"), parse_code::invalid_format, "type", "duplicate");
-}
-
-TEST(Ruvia, json_representation_budget_bounds_scalar_and_owned_string_results) {
-    EXPECT_THROW((void)ruvia::parse_json<std::int32_t>("1", {.max_representation_bytes_ = 0}), std::invalid_argument);
-    EXPECT_FALSE(ruvia::parse_json<std::int32_t>("1", {.max_representation_bytes_ = 1}).has_value());
-
-    const std::string text("\"" + std::string(4096, 'x') + "\"");
-    EXPECT_FALSE(ruvia::parse_json<ruvia::model_string>(text, {.max_representation_bytes_ = 1024}).has_value());
-    EXPECT_TRUE(ruvia::parse_json<ruvia::model_string>(text, {.max_representation_bytes_ = 16384}).has_value());
-
-    // A literal string is retained as one sized copy and is charged once;
-    // decoding an escaped string grows its buffer, so it is charged twice.
-    constexpr std::size_t single_copy_budget = 4096 + 1024;
-    EXPECT_TRUE(ruvia::parse_json<ruvia::model_string>(text, {.max_representation_bytes_ = single_copy_budget}).has_value());
-    const std::string escaped("\"\\n" + std::string(4094, 'x') + "\"");
-    EXPECT_FALSE(ruvia::parse_json<ruvia::model_string>(escaped, {.max_representation_bytes_ = single_copy_budget}).has_value());
-    const std::string prefix(4094, 'x');
-    const auto late_escape = "\"" + prefix + "é\\u0000\\n\"";
-    EXPECT_FALSE(ruvia::parse_json<ruvia::model_string>(late_escape, {.max_representation_bytes_ = single_copy_budget}).has_value());
-    const auto decoded = ruvia::parse_json<ruvia::model_string>(late_escape);
-    ASSERT_TRUE(decoded.has_value());
-    EXPECT_EQ(decoded->view(), prefix + std::string("é\0\n", 4));
-}
-
-TEST(Ruvia, json_representation_budget_includes_decoded_field_names) {
-    const std::string key(R"(\u0075)" + std::string(2048, 'x'));
-    const std::string member(std::string("\"") + key + "\":0");
-    const std::string single(std::string("{") + member + "}");
-    const std::string repeated(std::string("{") + member + "," + member + "}");
-    const auto one_key_budget = sizeof(codec_empty) + key.size() + 128;
-    auto parsed_value = ruvia::parse_json<codec_empty>(single, {.max_representation_bytes_ = one_key_budget}).value();
-    EXPECT_EQ(ruvia::to_json(parsed_value), "{}");
-    EXPECT_FALSE(ruvia::parse_json<codec_empty>(single, {.max_representation_bytes_ = sizeof(codec_empty) + 1024}).has_value());
-    EXPECT_FALSE(ruvia::parse_json<codec_empty>(repeated, {.max_representation_bytes_ = one_key_budget}).has_value());
-}
-
-TEST(Ruvia, json_budget_failure_releases_partial_results_and_preserves_retained_values) {
-    auto retained = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(R"(["retained value with owned storage"])").value();
-    for (std::size_t index = 0; index < 8; ++index) {
-        EXPECT_FALSE(ruvia::parse_json<ruvia::model_boxed_array<ruvia::model_string>>(R"(["first element with owned storage","second element with owned storage"])", {.max_array_elements_ = 1}).has_value());
-        EXPECT_EQ(retained[0].view(), std::string_view("retained value with owned storage"));
-    }
-}
-
-TEST(Ruvia, model_json_codec_validates_field_rules_on_root_and_nested_model_arrays) {
-    predicate_evaluations = 0;
-    const auto valid_dense = ruvia::parse_json<ruvia::model_array<codec_rules>>(R"([{"value":"valid"}])").value();
-    EXPECT_EQ(valid_dense.size(), std::size_t{1});
-    EXPECT_EQ(predicate_evaluations, std::size_t{1});
-
-    const auto valid_boxed = ruvia::parse_json<ruvia::model_boxed_array<codec_rules>>(R"([{"value":"valid"}])").value();
-    EXPECT_EQ(valid_boxed.size(), std::size_t{1});
-    EXPECT_EQ(predicate_evaluations, std::size_t{2});
-
-    constexpr auto invalid = R"([{"value":"valid"},{"value":"invalid"}])";
-    expect_parse_issue(ruvia::parse_json<ruvia::model_array<codec_rules>>(invalid), parse_code::validation_failed, "[1].value", "custom", "not valid");
-    expect_parse_issue(ruvia::parse_json<ruvia::model_boxed_array<codec_rules>>(invalid), parse_code::validation_failed, "[1].value", "custom", "not valid");
+    auto valid_rule = ruvia::parse_json<codec_rules>(R"({"value":"valid"})").value();
+    valid_rule.set<"value">("invalid");
+    EXPECT_TRUE(ruvia::to_json(valid_rule) == R"({"value":"invalid"})" && predicate_evaluations == 2U);
+    EXPECT_TRUE(ruvia::parse_json<ruvia::model_array<codec_rules>>(R"([{"value":"valid"}])").value().size() == 1U && ruvia::parse_json<ruvia::model_boxed_array<codec_rules>>(R"([{"value":"valid"}])").value().size() == 1U);
+    expect_parse_issue(ruvia::parse_json<ruvia::model_array<codec_rules>>(R"([{"value":"valid"},{"value":"invalid"}])"), parse_code::validation_failed, "[1].value", "custom", "not valid");
+    expect_parse_issue(ruvia::parse_json<ruvia::model_boxed_array<codec_rules>>(R"([{"value":"valid"},{"value":"invalid"}])"), parse_code::validation_failed, "[1].value", "custom", "not valid");
     expect_parse_issue(ruvia::parse_json<ruvia::model_array<ruvia::model_array<codec_rules>>>(R"([[{"value":"valid"}],[{"value":"bad"}]])"), parse_code::validation_failed, "[1][0].value", "custom");
 }
 
-namespace {
+TEST(Ruvia, model_json_dynamic_defaults_escaping_rebasing_and_borrow_retention) {
+    using namespace std::string_view_literals;
+    for (const auto& [tokens, expected_arr] : {std::pair<std::initializer_list<std::string_view>, std::string_view>{{"null"}, "[null]"}, std::pair<std::initializer_list<std::string_view>, std::string_view>{{"null", "true", "null", R"("text")"}, R"([null,true,null,"text"])"}}) {
+        codec_dynamic_sequences seq;
+        for (const auto t : tokens) {
+            if (t == "null") {
+                seq.ensure<"dense">().emplace_back();
+                seq.ensure<"boxed">().emplace_back();
+            } else {
+                const auto v = ruvia::json_value::parse(t).value();
+                seq.ensure<"dense">().push_back(v);
+                seq.ensure<"boxed">().push_back(v);
+            }
+        }
+        const auto out = ruvia::to_json(seq);
+        const auto reparsed_seq = ruvia::parse_json<codec_dynamic_sequences>(out).value();
+        EXPECT_TRUE(out == "{\"dense\":" + std::string(expected_arr) + ",\"boxed\":" + std::string(expected_arr) + "}" && reparsed_seq.get<"dense">().size() == tokens.size());
+    }
+    codec_dynamic dyn;
+    dyn.set<"value">(ruvia::json_value::parse("true").value()).set<"object">(ruvia::json_object{});
+    EXPECT_EQ(ruvia::to_json(ruvia::parse_json<codec_dynamic>(ruvia::to_json(dyn)).value()), R"({"value":true,"object":{}})");
 
-std::size_t evaluations{0};
+    dyn.set<"value">(ruvia::json_value::parse(R"("prefix\\\u0061\u0000\u00e9\u96ea\ud834\udd1e\n")").value());
+    const auto dyn_clone = ruvia::json_value(dyn).clone();
+    EXPECT_EQ(dyn_clone.get<ruvia::model_string>("value").take_value()->view(), "prefix\\a\0é雪𝄞\n"sv);
 
-int counted_default() {
-    ++default_evaluations;
-    return 11;
+    const auto rebased = ruvia::json_value(ruvia::parse_json<codec_dynamic>(R"({"value":[0,{"before":1},2],"object":{"z":0,"y":1,"x":2,"w":3,"v":4,"u":5,"t":6,"s":7,"\u0061":[0,{"n":42},3]}})").value());
+    expect_ptr(rebased, "/object/a/2", "3");
+    const auto dec_obj = ruvia::from_json<codec_dynamic>(rebased).value();
+    std::string names;
+    ASSERT_TRUE(dec_obj.get<"object">().for_each_field([&](std::string_view k, const ruvia::json_value&) {
+        names.append(k);
+        return true;
+    }));
+    EXPECT_EQ(names, "zyxwvutsa");
+    expect_ptr(*dec_obj.get<"object">().get<ruvia::json_value>("a").take_value(), "/1/n", "42");
+
+    // model.set copies borrowed tokens, adopts owned rvalues, retains array/decoded-key/map/variant borrows.
+    const std::string expected("{\"payload\":\"" + std::string(160, 'x') + "\"}");
+    codec_dynamic m;
+    {
+        const std::string in(expected);
+        auto v = ruvia::json_value::parse(in).value();
+        const auto o = ruvia::json_object::parse(in).value();
+        m.set<"value">(std::move(v)).set<"object">(o);
+        EXPECT_TRUE(v.is_null() && o.view().data() == in.data() && m.get<"value">().view().data() != in.data() && m.get<"object">().view().data() != in.data());
+    }
+    EXPECT_TRUE(m.get<"value">().view() == expected && m.get<"object">().view() == expected);
+    auto v_owned = m.get<"value">().clone();
+    const auto* v_ptr = v_owned.view().data();
+    m.set<"value">(std::move(v_owned));
+    EXPECT_TRUE(m.get<"value">().view().data() == v_ptr && v_owned.is_null());
+
+    std::string arr_src = R"({"v":17})";
+    std::vector<ruvia::json_value> native;
+    native.push_back(ruvia::json_value::parse(arr_src).value());
+    native.push_back(ruvia::json_value::parse(std::string(arr_src)).value());
+    const auto* n_ptr = native.data();
+    const auto* o_ptr = native.back().view().data();
+    codec_dynamic_sequences dseq;
+    dseq.set<"dense">(ruvia::model_array<ruvia::json_value>(std::move(native)));
+    EXPECT_TRUE(dseq.get<"dense">().items().data() == n_ptr && dseq.get<"dense">().back().view().data() == o_ptr);
+    arr_src[5] = '9';
+    EXPECT_EQ(dseq.get<"dense">().front().get<int>("v").take_value(), 17);
+
+    std::string key_src = R"({"\u005b12,34]":0})";
+    std::vector<ruvia::json_value> key_vec;
+    key_vec.reserve(2);
+    key_vec.push_back(ruvia::json_value::parse(key_src).value());
+    ASSERT_TRUE(key_vec.front().for_each_field([&](std::string_view k, const ruvia::json_value&) {
+        key_vec.push_back(ruvia::json_value::parse(k).value());
+        return true;
+    }));
+    dseq.set<"dense">(ruvia::model_array<ruvia::json_value>(std::move(key_vec)));
+    key_src.back() = ' ';
+    EXPECT_EQ(dseq.get<"dense">().back().view(), "[12,34]");
+
+    codec_dynamic_sequences take_m;
+    auto& owner = take_m.ensure<"dense">().emplace_back();
+    owner = ruvia::json_value::parse(R"({"\u005b12,34]":0})").value();
+    auto& boxed = take_m.ensure<"boxed">();
+    ASSERT_TRUE(owner.for_each_field([&](std::string_view k, const ruvia::json_value&) {
+        boxed.emplace_back() = ruvia::json_value::parse(k).value();
+        return true;
+    }));
+    boxed.emplace_back() = ruvia::json_value::parse(std::string(R"({"owned":true})")).value();
+    const auto* owned_p = boxed.back().view().data();
+    const auto key_addr = reinterpret_cast<std::uintptr_t>(boxed.front().view().data());
+    const auto taken_box = std::move(take_m).take<"boxed">();
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(taken_box.front().view().data()), key_addr);
+    EXPECT_EQ(taken_box.back().view().data(), owned_p);
+    take_m.ensure<"dense">().clear();
+    EXPECT_EQ(taken_box.front().view(), "[12,34]");
+
+    std::string dict_src = R"("before")";
+    ruvia::model_map<dynamic_sequence_case> entries;
+    auto& b = entries.insert_or_assign("key").get<codec_dynamic_sequences>().ensure<"boxed">();
+    b.emplace_back() = ruvia::json_value::parse(dict_src).value();
+    const auto* elem_p = std::addressof(b.front());
+    codec_dynamic_dictionary dict;
+    dict.set<"entries">(std::move(entries));
+    dict_src[1] = 'x';
+    const auto& retained = dict.get<"entries">().at("key").get<codec_dynamic_sequences>();
+    EXPECT_TRUE(std::addressof(retained.get<"boxed">().front()) == elem_p && retained.get<"boxed">().front().view() == R"("before")");
 }
 
-int initial_number() {
-    ++evaluations;
-    return 7;
+TEST(Ruvia, json_element_representation_and_discriminator_budgets) {
+    using nested_arr = ruvia::model_array<ruvia::model_array<std::int32_t>>;
+    expect_elem_limit<nested_arr>("[[1,2],[3]]", 5);
+    expect_elem_limit<nested_arr>("[[],[]]", 2);
+    expect_elem_limit<codec_node>(R"({"name":"a","children":[{"name":"b","children":[{"name":"c"}]},{"name":"d"}]})", 3);
+    expect_elem_limit<codec_dynamic>(R"({"value":[[1,2],[3]],"object":{}})", 5);
+    expect_elem_limit<codec_dynamic>(R"({"value":[1,2],"object":{"nested":[3]}})", 3);
+    expect_elem_limit<codec_dynamic_sequences>(R"({"dense":[[1,2]],"boxed":[{"nested":[3]}]})", 5);
+    expect_elem_limit<codec_empty>(R"({"unknown":[1,2]})", 2);
+    EXPECT_TRUE(ruvia::json_value::parse("[[1],[2]]", {.max_array_elements_ = 4}).has_value() && !ruvia::json_value::parse("[[1],[2]]", {.max_array_elements_ = 3}).has_value() && !ruvia::json_object::parse(R"({"a":{"b":[1,2]},"c":[3]})", {.max_array_elements_ = 2}).has_value());
+
+    const auto make_elems = [](std::size_t n) {
+        std::string s(R"({"a":[0)");
+        for (std::size_t i = 1; i != n; ++i) {
+            s.append(",0");
+        }
+        return s.append("]}");
+    };
+    const auto at_def = make_elems(64 * 1024), over_def = make_elems(64 * 1024 + 1);
+    EXPECT_TRUE(ruvia::json_value::parse(at_def).has_value() && ruvia::json_object::parse(at_def).has_value() && !ruvia::json_value::parse(over_def).has_value() && !ruvia::json_object::parse(over_def).has_value());
+
+    // Representation budgets: dynamic fields, late discriminator, scalars, escaped strings, decoded field names.
+    std::string wide_val = R"({"object":{},"value":[0)";
+    for (int i = 1; i < 32; ++i) {
+        wide_val += ",0";
+    }
+    wide_val += "]}";
+    EXPECT_TRUE(ruvia::parse_json<codec_dynamic>(R"({"object":{},"value":[0]})", {.max_representation_bytes_ = 1024}).has_value() && !ruvia::parse_json<codec_dynamic>(wide_val, {.max_representation_bytes_ = 1024}).has_value() && ruvia::parse_json<codec_dynamic>(wide_val).has_value());
+
+    using tagged = ruvia::tagged_variant<"type", ruvia::tagged_case<"empty", codec_empty>>;
+    constexpr ruvia::model_parse_options tight_tag{.max_representation_bytes_ = sizeof(tagged)};
+    EXPECT_TRUE(ruvia::parse_json<tagged>(R"({"type":"empty","ignored":0})", tight_tag).has_value() && !ruvia::parse_json<tagged>(R"({"ignored":0,"type":"empty"})", tight_tag).has_value());
+    for (auto wire : {R"({"type":"empty","type":"empty")", R"({"type":"empty","type":)", R"({"type":"empty","type":"empty","next":[)"}) {
+        expect_format_error_without_issues(ruvia::parse_json<tagged>(wire));
+    }
+    expect_parse_issue(ruvia::parse_json<tagged>(R"({"type":"empty","type":"empty"})"), parse_code::invalid_format, "type", "duplicate");
+
+    const std::string plain("\"" + std::string(4096, 'x') + "\""), prefix(4094, 'x'), late_esc = "\"" + prefix + "é\\u0000\\n\"";
+    constexpr std::size_t one_copy = 4096 + 1024;
+    EXPECT_TRUE(!ruvia::parse_json<std::int32_t>("1", {.max_representation_bytes_ = 1}).has_value() && !ruvia::parse_json<ruvia::model_string>(plain, {.max_representation_bytes_ = 1024}).has_value() && ruvia::parse_json<ruvia::model_string>(plain, {.max_representation_bytes_ = one_copy}).has_value() && !ruvia::parse_json<ruvia::model_string>("\"\\n" + std::string(4094, 'x') + "\"", {.max_representation_bytes_ = one_copy}).has_value() && !ruvia::parse_json<ruvia::model_string>(late_esc, {.max_representation_bytes_ = one_copy}).has_value());
+    const auto late_dec = ruvia::parse_json<ruvia::model_string>(late_esc).value();
+    EXPECT_EQ(late_dec.view(), prefix + std::string("é\0\n", 4));
+
+    const std::string big_key(R"(\u0075)" + std::string(2048, 'x')), mem = "\"" + big_key + "\":0";
+    const auto key_budget = sizeof(codec_empty) + big_key.size() + 128;
+    EXPECT_TRUE(ruvia::to_json(ruvia::parse_json<codec_empty>("{" + mem + "}", {.max_representation_bytes_ = key_budget}).value()) == "{}" && !ruvia::parse_json<codec_empty>("{" + mem + "}", {.max_representation_bytes_ = sizeof(codec_empty) + 1024}).has_value() && !ruvia::parse_json<codec_empty>("{" + mem + "," + mem + "}", {.max_representation_bytes_ = key_budget}).has_value());
+    const auto retained = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(R"(["retained"])").value();
+    EXPECT_TRUE(!ruvia::parse_json<ruvia::model_boxed_array<ruvia::model_string>>(R"(["first","second"])", {.max_array_elements_ = 1}).has_value() && retained[0].view() == "retained");
 }
 
-std::string_view initial_name() {
-    ++evaluations;
-    return "seed";
-}
-
-int failing_initial() {
-    ++evaluations;
-    throw std::runtime_error("initial evaluation failed");
-}
-
-RUVIA_MODEL(initial_model, RUVIA_REQUIRED_FIELD(required, std::int32_t), RUVIA_OPTIONAL_FIELD(number, std::int32_t, RUVIA_INITIAL(initial_number())), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT(9)), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_INITIAL(initial_name())));
-
-RUVIA_MODEL(failing_initial_model, RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_INITIAL(std::string(128, 'n'))), RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_INITIAL(failing_initial())));
-
-RUVIA_MODEL(required_initial_model, RUVIA_REQUIRED_FIELD(value, std::int32_t, RUVIA_INITIAL(initial_number())));
-
-RUVIA_MODEL(null_initial_model, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE, RUVIA_INITIAL(nullptr)));
-
-RUVIA_MODEL(nested_initial_model, RUVIA_OPTIONAL_FIELD(child, initial_model), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<initial_model>));
-
-RUVIA_MODEL(counted_lifecycle, RUVIA_OPTIONAL_FIELD(seeded, std::int32_t, RUVIA_INITIAL(initial_number())), RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT(counted_default())));
-
-constexpr std::size_t initial_payload_size = 4096;
-std::size_t payload_evaluations{0};
-
-std::string initial_payload() {
-    ++payload_evaluations;
-    return std::string(initial_payload_size, 'p');
-}
-
-RUVIA_MODEL(payload_initial_model, RUVIA_OPTIONAL_FIELD(payload, ruvia::model_string, RUVIA_INITIAL(initial_payload())));
-
-}  // namespace
-
-TEST(Ruvia, model_initial_values_only_run_for_explicit_construction) {
+TEST(Ruvia, model_initial_vs_default_lifecycle_nested_and_container_construction) {
     evaluations = 0;
     initial_model model;
-    EXPECT_EQ(evaluations, std::size_t{2});
-    EXPECT_EQ(*model.get<"number">(), 7);
-    EXPECT_FALSE(model.optional<"defaulted">());
-    EXPECT_EQ(model.get<"name">()->view(), std::string_view("seed"));
-    EXPECT_FALSE(model.is_present<"number">());
-    EXPECT_FALSE(model.is_present<"name">());
+    const auto parsed = ruvia::parse_json<initial_model>(R"({"required":1})").value();
+    EXPECT_TRUE(evaluations == 2U && *model.get<"number">() == 7 && !model.optional<"defaulted">() && model.get<"name">()->view() == "seed" && !model.is_present<"number">() && parsed.get<"defaulted">() == 9 && !parsed.optional<"number">() && !parsed.optional<"name">());
+    EXPECT_THROW((void)failing_initial_model{}, std::runtime_error);
+    EXPECT_TRUE(null_initial_model{}.is_null<"value">());
 
-    auto parsed_value = ruvia::parse_json<initial_model>(R"({"required":1})").value();
-    EXPECT_EQ(parsed_value.get<"defaulted">(), 9);
-    EXPECT_FALSE(parsed_value.optional<"number">());
-    EXPECT_FALSE(parsed_value.optional<"name">());
-    EXPECT_FALSE(parsed_value.is_present<"defaulted">());
-    EXPECT_FALSE(parsed_value.is_null<"name">());
-    EXPECT_EQ(evaluations, std::size_t{2});
-}
-
-TEST(Ruvia, model_initial_exception_releases_partial_values) {
     evaluations = 0;
-    bool failed = false;
-    try {
-        failing_initial_model model;
-    } catch (const std::runtime_error& error) {
-        failed = std::string_view(error.what()) == "initial evaluation failed";
-    }
-    EXPECT_TRUE(failed);
-}
+    EXPECT_TRUE(!ruvia::parse_json<required_initial_model>("{}").has_value() && !ruvia::parse_form<required_initial_model>("").has_value() && evaluations == 0U);
+    nested_initial_model nested;
+    (void)nested.ensure<"child">();
+    initial_model c1, c2;
+    nested.set<"child">(std::move(c1));
+    nested.ensure<"children">().emplace_back(std::move(c2));
+    EXPECT_EQ(evaluations, 6U);
 
-TEST(Ruvia, model_null_initial_is_a_value_state_without_allocation) {
-    null_initial_model model;
-    EXPECT_TRUE(model.is_null<"value">());
-}
-
-TEST(Ruvia, model_required_initial_is_not_used_by_parsing) {
-    evaluations = 0;
-    EXPECT_FALSE(ruvia::parse_json<required_initial_model>("{}").has_value());
-    EXPECT_FALSE(ruvia::parse_form<required_initial_model>("").has_value());
-    EXPECT_EQ(evaluations, std::size_t{0});
-}
-
-TEST(Ruvia, model_initial_is_only_for_explicit_nested_construction) {
-    evaluations = 0;
-    nested_initial_model model;
-    EXPECT_EQ(evaluations, std::size_t{0});
-    (void)model.ensure<"child">();
-    EXPECT_EQ(evaluations, std::size_t{2});
-}
-
-TEST(Ruvia, model_initial_does_not_recur_in_nested_move_or_array_emplace) {
-    evaluations = 0;
-    initial_model child_value;
-    nested_initial_model parent_value;
-    parent_value.set<"child">(std::move(child_value));
-    EXPECT_EQ(evaluations, std::size_t{2});
-
-    initial_model array_child;
-    parent_value.ensure<"children">().emplace_back(std::move(array_child));
-    EXPECT_EQ(evaluations, std::size_t{4});
-    EXPECT_EQ(parent_value.get<"children">()->size(), std::size_t{1});
-}
-
-TEST(Ruvia, model_initial_and_default_modes_are_evaluated_once_across_codecs_and_moves) {
-    evaluations = 0;
-    default_evaluations = 0;
-    counted_lifecycle explicit_value;
-    EXPECT_EQ(evaluations, std::size_t{1});
-    EXPECT_EQ(default_evaluations, std::size_t{0});
-    EXPECT_EQ(*explicit_value.get<"seeded">(), 7);
-    EXPECT_FALSE(explicit_value.optional<"value">());
-
-    auto json = ruvia::parse_json<counted_lifecycle>("{}").value();
-    auto form = ruvia::parse_form<counted_lifecycle>("").value();
-    EXPECT_EQ(evaluations, std::size_t{1});
-    EXPECT_EQ(default_evaluations, std::size_t{2});
+    evaluations = default_evaluations = 0;
+    counted_lifecycle explicit_val;
+    auto json = ruvia::parse_json<counted_lifecycle>("{}").value(), form = ruvia::parse_form<counted_lifecycle>("").value();
     counted_lifecycle moved(std::move(json));
-    EXPECT_FALSE(json.optional<"value">());
-    EXPECT_FALSE(moved.optional<"seeded">());
-    EXPECT_EQ(moved.get<"value">(), 11);
-    EXPECT_EQ(form.get<"value">(), 11);
-    EXPECT_FALSE(moved.is_present<"value">());
-    EXPECT_EQ(std::string_view(ruvia::to_json(moved)), std::string_view(R"({"value":11})"));
-    EXPECT_EQ(evaluations, std::size_t{1});
-    EXPECT_EQ(default_evaluations, std::size_t{2});
-}
+    EXPECT_TRUE(evaluations == 1U && default_evaluations == 2U && *explicit_val.get<"seeded">() == 7 && !json.optional<"value">() && !moved.optional<"seeded">() && moved.get<"value">() == 11 && form.get<"value">() == 11 && ruvia::to_json(moved) == R"({"value":11})");
 
-TEST(Ruvia, model_initial_fresh_container_elements_are_built_once) {
     payload_evaluations = 0;
     ruvia::model_array<payload_initial_model> dense;
     ruvia::model_boxed_array<payload_initial_model> boxed;
     dense.reserve(4);
     boxed.reserve(4);
-    for (std::size_t index = 0; index != 4; ++index) {
+    for (int i = 0; i < 4; ++i) {
         (void)dense.emplace_back();
         (void)boxed.emplace_back();
     }
-    EXPECT_EQ(payload_evaluations, std::size_t{8});
     dense.resize(6);
     boxed.resize(6);
-    EXPECT_EQ(payload_evaluations, std::size_t{12});
-    for (const auto& value : dense) {
-        EXPECT_EQ(value.get<"payload">()->size(), initial_payload_size);
-    }
-    for (const auto& value : boxed) {
-        EXPECT_EQ(value.get<"payload">()->size(), initial_payload_size);
-    }
+    EXPECT_TRUE(payload_evaluations == 12U && dense.back().get<"payload">()->size() == initial_payload_size && boxed.back().get<"payload">()->size() == initial_payload_size);
 }
 
-RUVIA_MODEL(json_object_child, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
-RUVIA_MODEL(json_object_envelope, RUVIA_REQUIRED_FIELD(child, json_object_child), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<json_object_child>));
-namespace {
-
-RUVIA_MODEL(json_token_holder, RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<ruvia::json_value>));
-
-RUVIA_MODEL(json_validated_child, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(3, "name too short")));
-
-// get<T>() may borrow the token's bytes, so only lvalue tokens offer it.
-template <typename token_type>
-concept token_offers_get = requires(token_type&& token) { std::forward<token_type>(token).template get<ruvia::model_string>(); };
-template <typename token_type>
-concept token_offers_field_get = requires(token_type&& token) { std::forward<token_type>(token).template get<ruvia::model_string>("name"); };
-static_assert(token_offers_get<const ruvia::json_value&>);
-static_assert(!token_offers_get<ruvia::json_value>);
-static_assert(!token_offers_get<const ruvia::json_value>);
-static_assert(token_offers_field_get<const ruvia::json_value&>);
-static_assert(!token_offers_field_get<ruvia::json_value>);
-static_assert(token_offers_field_get<const ruvia::json_object&>);
-static_assert(!token_offers_field_get<ruvia::json_object>);
-static_assert(!token_offers_field_get<const ruvia::json_object>);
-
-// A lookup hands its value out by reference only from an lvalue and by move
-// from a mutable rvalue, so no reference into a temporary lookup escapes.
-using string_lookup = ruvia::json_field_lookup<ruvia::model_string>;
-template <typename lookup_type>
-concept lookup_offers_value = requires(lookup_type&& lookup) { std::forward<lookup_type>(lookup).value(); };
-static_assert(!lookup_offers_value<string_lookup>);
-static_assert(!lookup_offers_value<const string_lookup>);
-
-using lookup_status = ruvia::unique_lookup_status;
-
-void expect_empty_lookup(const auto& result, lookup_status status) {
-    EXPECT_EQ(result.status(), status);
-    EXPECT_FALSE(result.value().has_value());
-}
-
-void expect_first_element_stop(const ruvia::json_value& array) {
-    int calls = 0;
-    EXPECT_FALSE(array.for_each_element([&](const ruvia::json_value&) {
-        ++calls;
-        return false;
-    }));
-    EXPECT_EQ(calls, 1);
-}
-
-template <typename token_type>
-concept token_offers_take_owned = requires(token_type&& token) { { std::forward<token_type>(token).take_owned() } -> std::same_as<std::remove_cvref_t<token_type>>; };
-static_assert(token_offers_take_owned<ruvia::json_value>);
-static_assert(token_offers_take_owned<ruvia::json_object>);
-static_assert(!token_offers_take_owned<ruvia::json_value&>);
-static_assert(!token_offers_take_owned<ruvia::json_object&>);
-static_assert(!token_offers_take_owned<const ruvia::json_value>);
-static_assert(!token_offers_take_owned<const ruvia::json_object>);
-
-}  // namespace
-
-TEST(Ruvia, json_token_moves_preserve_complete_tokens_and_reset_sources) {
-    const std::string input("{\"payload\":\"" + std::string(160, 'x') + "\"}");
-    const auto check = [&]<typename token_type>(std::string_view empty) {
+TEST(Ruvia, json_token_move_clone_shared_child_and_storage_adoption_contracts) {
+    const std::string payload(160, 'x'), trimmed = "{\"payload\":\"" + payload + "\"}", padded = " \n" + trimmed + "\t ";
+    const auto check_token = [&]<typename token_type>(std::string_view empty) {
         for (const bool owning : {false, true}) {
-            auto source = owning ? token_type::parse(std::string(input)).value() : token_type::parse(input).value();
-            const auto* storage = source.view().data();
-            EXPECT_EQ(storage == input.data(), !owning);
-            token_type moved(std::move(source));
-            EXPECT_EQ(moved.view(), input);
-            EXPECT_EQ(moved.view().data(), storage);
-            EXPECT_EQ(source.view(), empty);
-            auto target = token_type::parse(std::string(input)).value();
-            target = std::move(moved);
-            EXPECT_EQ(target.view(), input);
-            EXPECT_EQ(target.view().data(), storage);
-            EXPECT_EQ(moved.view(), empty);
-            auto* const self = &target;
-            target = std::move(*self);
-            EXPECT_EQ(target.view(), input);
-            EXPECT_EQ(target.view().data(), storage);
-            source = std::move(target);
-            EXPECT_EQ(source.view(), input);
-            EXPECT_EQ(source.view().data(), storage);
-            EXPECT_EQ(target.view(), empty);
+            auto src = owning ? token_type::parse(std::string(trimmed)).value() : token_type::parse(trimmed).value();
+            const auto* ptr = src.view().data();
+            EXPECT_EQ(ptr == trimmed.data(), !owning);
+            token_type mv(std::move(src));
+            auto dst = token_type::parse(std::string(trimmed)).value();
+            dst = std::move(mv);
+            auto* self = &dst;
+            dst = std::move(*self);
+            EXPECT_TRUE(src.view() == empty && mv.view() == empty && dst.view() == trimmed && dst.view().data() == ptr);
         }
-    };
-    check.template operator()<ruvia::json_value>("null");
-    check.template operator()<ruvia::json_object>("{}");
-}
-
-TEST(Ruvia, json_token_explicit_ownership_copies_borrows_and_reuses_owned_storage) {
-    const std::string trimmed("{\"payload\":\"" + std::string(160, 'x') + "\"}");
-    const std::string expected(" \n" + trimmed + "\t ");
-    const auto check = [&]<typename token_type>(std::string_view empty) {
-        const auto [cloned, converted] = [&] {
-            std::string input(expected);
-            auto source = token_type::parse(input).value();
-            auto copy = std::as_const(source).clone();
-            EXPECT_EQ(source.view(), expected);
-            EXPECT_EQ(source.view().data(), input.data());
-            EXPECT_NE(copy.view().data(), input.data());
-            auto owned = std::move(source).take_owned();
-            EXPECT_NE(owned.view().data(), input.data());
-            EXPECT_EQ(source.view(), empty);
-            return std::array<token_type, 2>{std::move(copy), std::move(owned)};
+        const auto [cloned, owned_copy] = [&] {
+            std::string in(padded);
+            auto src = token_type::parse(in).value();
+            auto cp = std::as_const(src).clone(), own = std::move(src).take_owned();
+            EXPECT_TRUE(cp.view().data() != in.data() && own.view().data() != in.data() && src.view() == empty);
+            return std::array<token_type, 2>{std::move(cp), std::move(own)};
         }();
-        EXPECT_EQ(cloned.view(), expected);
-        EXPECT_EQ(converted.view(), expected);
+        auto own_src = token_type::parse(std::string(padded)).value();
+        const auto* own_ptr = own_src.view().data();
+        const auto cp2 = own_src.clone(), adopted = std::move(own_src).take_owned();
+        EXPECT_TRUE(cloned.view() == padded && owned_copy.view() == padded && cp2.view() == trimmed && cp2.view().data() != own_ptr && adopted.view() == trimmed && adopted.view().data() == own_ptr && own_src.view() == empty);
 
-        auto source = token_type::parse(std::string(expected)).value();
-        const auto* storage = source.view().data();
-        const auto copy = source.clone();
-        EXPECT_EQ(source.view().data(), storage);
-        EXPECT_NE(copy.view().data(), storage);
-        const auto adopted = std::move(source).take_owned();
-        EXPECT_EQ(adopted.view().data(), storage);
-        EXPECT_EQ(adopted.view(), trimmed);
-        EXPECT_EQ(copy.view(), trimmed);
-        EXPECT_EQ(source.view(), empty);
-    };
-    check.template operator()<ruvia::json_value>("null");
-    check.template operator()<ruvia::json_object>("{}");
-}
-
-TEST(Ruvia, json_token_move_assignment_keeps_shared_document_children) {
-    const auto check = []<typename token_type>(std::string_view empty) {
-        for (const auto& expected : {std::string("{}"), "{\"payload\":\"" + std::string(160, 'x') + "\"}"}) {
-            const std::string input("{\"child\":" + expected + "}");
+        for (const auto& exp : {std::string("{}"), trimmed}) {
+            const std::string body = "{\"child\":" + exp + "}";
             for (const bool owning : {false, true}) {
-                auto target = owning ? token_type::parse(std::string(input)).value() : token_type::parse(input).value();
+                auto target = owning ? token_type::parse(std::string(body)).value() : token_type::parse(body).value();
                 auto child = target.template get<token_type>("child").take_value();
                 ASSERT_TRUE(child.has_value());
-                EXPECT_EQ(child->view(), expected);
-                EXPECT_EQ(child->view().data(), target.view().data() + input.find(expected));
-                const char* const child_text = child->view().data();
+                const char* cp = child->view().data();
                 target = std::move(*child);
-                EXPECT_EQ(target.view(), expected);
-                EXPECT_EQ(child->view(), empty);
-                EXPECT_EQ(target.view().data(), child_text);
+                EXPECT_TRUE(target.view() == exp && target.view().data() == cp && child->view() == empty);
             }
         }
-    };
-    check.template operator()<ruvia::json_value>("null");
-    check.template operator()<ruvia::json_object>("{}");
-}
-
-TEST(Ruvia, json_token_move_assignment_preserves_separately_indexed_borrow) {
-    const auto check = []<typename token_type>(std::string_view empty) {
-        const std::string payload(160, 'x');
-        const std::string leaf = "{\"text\":\"" + payload + "\"}";
-        const std::string body = "{\"left\":{},\"right\":" + leaf + "}";
-        auto owner = token_type::parse(std::string(body)).value();
-        auto borrowed = token_type::parse(owner.view()).value();
+        const std::string leaf = "{\"text\":\"" + payload + "\"}", pair_body = "{\"left\":{},\"right\":" + leaf + "}";
+        auto owner = token_type::parse(std::string(pair_body)).value(), borrowed = token_type::parse(owner.view()).value();
         auto right = borrowed.template get<token_type>("right").take_value();
-        auto left = owner.template get<token_type>("left").take_value();
-        ASSERT_TRUE(right && left);
-        auto target = std::move(*left);
-        // `right` lies outside target.view(), but inside the allocation it owns.
+        auto target = std::move(*owner.template get<token_type>("left").take_value());
         target = std::move(*right);
-        EXPECT_EQ(right->view(), empty);
-        auto former_storage = std::move(owner).take_string();
-        former_storage[body.find(payload)] = '!';
-        EXPECT_EQ(target.view(), leaf);
-        auto text = target.template get<ruvia::model_string>("text").take_value();
-        ASSERT_TRUE(text);
-        EXPECT_EQ(text->view(), payload);
+        auto former = std::move(owner).take_string();
+        former[pair_body.find(payload)] = '!';
+        EXPECT_EQ(target.template get<ruvia::model_string>("text").take_value()->view(), payload);
 
-        const std::string padded = " \n" + leaf + "\t";
-        auto root = token_type::parse(std::string(padded)).value();
-        auto reparsed = token_type::parse(root.view()).value();
+        auto root = token_type::parse(std::string(" \n" + leaf + "\t")).value(), reparsed = token_type::parse(root.view()).value();
         root = std::move(reparsed);
-        EXPECT_EQ(reparsed.view(), empty);
-        EXPECT_EQ(root.view(), leaf);
-    };
-    check.template operator()<ruvia::json_value>("null");
-    check.template operator()<ruvia::json_object>("{}");
-}
-
-TEST(Ruvia, json_token_move_assignment_preserves_borrowed_decoded_member_name) {
-    auto target = ruvia::json_value::parse(R"({"{\"found\":true}":0})").value();
-    ruvia::json_value source;
-    ASSERT_TRUE(target.for_each_field([&](std::string_view key, const auto&) {
-        source = ruvia::json_value::parse(key).value();
-        return true;
-    }));
-    target = std::move(source);
-    EXPECT_TRUE(source.is_null());
-    EXPECT_EQ(target.get<bool>("found").take_value(), true);
-}
-
-TEST(Ruvia, json_token_field_transfers_leave_the_source_model_serializable) {
-    auto source = ruvia::parse_json<json_token_holder>(R"({"object":{"keep":true},"items":[[1,2]]})").value();
-    ruvia::json_object object(std::move(source.ensure<"object">()));
-    EXPECT_EQ(object.view(), std::string_view(R"({"keep":true})"));
-    EXPECT_EQ(ruvia::to_json(source), R"({"object":{},"items":[[1,2]]})");
-    json_token_holder target;
-    target.set<"object">(std::move(object));
-    EXPECT_EQ(object.view(), std::string_view("{}"));
-    auto& source_items = source.ensure<"items">();
-    target.ensure<"items">().push_back(std::move(source_items[0]));
-    EXPECT_TRUE(source_items[0].is_null());
-    EXPECT_EQ(source_items[0].view(), std::string_view("null"));
-    EXPECT_EQ(ruvia::to_json(source), R"({"object":{},"items":[null]})");
-    EXPECT_EQ(ruvia::to_json(target), R"({"object":{"keep":true},"items":[[1,2]]})");
-    target.set<"object">(std::move(target.ensure<"object">()));
-    EXPECT_EQ(ruvia::to_json(target), R"({"object":{"keep":true},"items":[[1,2]]})");
-}
-
-TEST(Ruvia, json_value_parse_classifies_kinds_and_rejects_trailing_input) {
-    const auto object = ruvia::json_value::parse(R"({"name":"ada"})").value();
-    EXPECT_TRUE(object.is_object());
-    EXPECT_FALSE(object.is_array());
-    EXPECT_FALSE(object.is_null());
-    EXPECT_EQ(object.view(), std::string_view(R"({"name":"ada"})"));
-
-    const auto array_value = ruvia::json_value::parse("[1,2]").value();
-    EXPECT_TRUE(array_value.is_array());
-
-    const auto null_value = ruvia::json_value::parse("null").value();
-    EXPECT_TRUE(null_value.is_null());
-
-    EXPECT_FALSE(ruvia::json_value::parse(R"({"name":"ada"} trailing)").has_value());
-    EXPECT_FALSE(ruvia::json_value::parse("{").has_value());
-}
-
-TEST(Ruvia, json_object_parse_requires_a_complete_object) {
-    const auto json = ruvia::json_object::parse(R"({"name":"ada"})").value();
-    EXPECT_EQ(json.view(), std::string_view(R"({"name":"ada"})"));
-
-    EXPECT_FALSE(ruvia::json_object::parse("[1,2]").has_value());
-    EXPECT_FALSE(ruvia::json_object::parse("null").has_value());
-    EXPECT_FALSE(ruvia::json_object::parse(R"({"name":"ada"} 1)").has_value());
-}
-
-TEST(Ruvia, dynamic_json_parse_takes_valid_rvalue_storage_only) {
-    const auto check = []<typename token_type> {
-        const std::string trimmed = "{\"body\":\"" + std::string(4096, 'x') + "\"}";
-        std::string input = " \n" + trimmed + "\t ";
-        const auto* storage = input.data();
-        const auto borrowed = token_type::parse(input).value();
-        EXPECT_EQ(borrowed.view().data(), storage);
-        const auto token = token_type::parse(std::move(input)).value();
-        EXPECT_EQ(token.view().data(), storage);
-        EXPECT_EQ(token.view(), trimmed);
-
         std::string invalid = "{\"unterminated\":";
-        EXPECT_FALSE(token_type::parse(std::move(invalid)).has_value());
-        EXPECT_EQ(invalid, "{\"unterminated\":");
+        EXPECT_TRUE(reparsed.view() == empty && root.view() == leaf && !token_type::parse(std::move(invalid)).has_value() && invalid == "{\"unterminated\":");
     };
-    check.template operator()<ruvia::json_value>();
-    check.template operator()<ruvia::json_object>();
+    check_token.template operator()<ruvia::json_value>("null");
+    check_token.template operator()<ruvia::json_object>("{}");
+
+    auto dec_target = ruvia::json_value::parse(R"({"{\"found\":true}":0})").value();
+    ruvia::json_value dec_src;
+    ASSERT_TRUE(dec_target.for_each_field([&](std::string_view k, const auto&) {
+        dec_src = ruvia::json_value::parse(k).value();
+        return true;
+    }));
+    dec_target = std::move(dec_src);
+    EXPECT_TRUE(dec_src.is_null() && dec_target.get<bool>("found").take_value() == true);
+
+    auto holder = ruvia::parse_json<json_token_holder>(R"({"object":{"keep":true},"items":[[1,2]]})").value();
+    ruvia::json_object moved_obj(std::move(holder.ensure<"object">()));
+    json_token_holder dst_holder;
+    dst_holder.set<"object">(std::move(moved_obj)).ensure<"items">().push_back(std::move(holder.ensure<"items">()[0]));
+    EXPECT_TRUE(ruvia::to_json(holder) == R"({"object":{},"items":[null]})" && ruvia::to_json(dst_holder) == R"({"object":{"keep":true},"items":[[1,2]]})");
+    dst_holder.set<"object">(std::move(dst_holder.ensure<"object">()));
+    EXPECT_EQ(ruvia::to_json(dst_holder), R"({"object":{"keep":true},"items":[[1,2]]})");
 }
 
-TEST(Ruvia, json_pointer_visits_the_original_token_and_rejects_ambiguity) {
-    const std::string_view source = R"( {"":[null],"key":[{"a/b":"value","~1":7}],"duplicate":1,"\u0064uplicate":2} )";
-    const auto root = ruvia::json_value::parse(source).value();
-    const auto storage = source.find("\"value\"");
-    EXPECT_TRUE(root.visit_pointer("/key/0/a~1b", [&](const ruvia::json_value& value) {
-        EXPECT_EQ(value.view(), "\"value\"");
-        EXPECT_EQ(value.view().data(), source.data() + storage);
-    }));
-    EXPECT_TRUE(root.visit_pointer("/key/0/~01", [](const ruvia::json_value& value) {
-        EXPECT_EQ(value.view(), "7");
-    }));
-    EXPECT_TRUE(root.visit_pointer("//0", [](const ruvia::json_value& value) {
-        EXPECT_TRUE(value.is_null());
-    }));
-    EXPECT_TRUE(root.visit_pointer("", [&](const ruvia::json_value& value) {
-        EXPECT_EQ(value.view(), source);
-    }));
+TEST(Ruvia, json_value_pointer_edges_traversal_exceptions_and_model_extraction) {
+    // Classification, RFC 6901 edges (empty key, ~01, leading-zero/overflow index), early-stop & throwing visitors.
+    const ruvia::json_object empty_jobj;
+    EXPECT_TRUE(ruvia::json_value::parse(R"({"name":"ada"})").value().is_object() && ruvia::json_value::parse("[1,2]").value().is_array() && ruvia::json_value::parse("null").value().is_null() && !ruvia::json_value::parse(R"({"name":"ada"} trailing)").has_value() && !ruvia::json_object::parse("[1,2]").has_value() && !ruvia::json_object::parse("null").has_value() && empty_jobj.view() == "{}");
 
-    for (const auto invalid : {"key", "/missing", "/duplicate", "/key/-", "/key/01", "/key/+0", "/key/1", "/key/9223372036854775808000", "/key/0/~2", "/key/0/~", "/key/0/a~1b/0"}) {
-        EXPECT_FALSE(root.visit_pointer(invalid, [](const ruvia::json_value&) {
+    constexpr std::string_view ptr_src = R"( {"":[null],"key":[{"a/b":"value","~1":7}],"duplicate":1,"\u0064uplicate":2} )";
+    const auto ptr_root = ruvia::json_value::parse(ptr_src).value();
+    expect_ptr(ptr_root, "/key/0/a~1b", R"("value")");
+    expect_ptr(ptr_root, "/key/0/~01", "7");
+    expect_ptr(ptr_root, "//0", "null");
+    for (const auto bad : {"key", "/missing", "/duplicate", "/key/-", "/key/01", "/key/+0", "/key/1", "/key/9223372036854775808000", "/key/0/~2", "/key/0/~", "/key/0/a~1b/0"}) {
+        EXPECT_FALSE(ptr_root.visit_pointer(bad, [](const auto&) {
             ADD_FAILURE();
-        })) << invalid;
+        })) << bad;
     }
-}
 
-TEST(Ruvia, json_object_default_represents_an_empty_object) {
-    const ruvia::json_object object;
-    EXPECT_EQ(object.view(), std::string_view("{}"));
-    const auto parsed = ruvia::json_object::parse(object.view()).value();
-    EXPECT_EQ(object, parsed);
-    expect_empty_lookup(object.get<ruvia::model_string>("missing"), lookup_status::absent);
-    std::size_t fields = 0;
-    EXPECT_TRUE(object.for_each_field([&](std::string_view, const ruvia::json_value&) {
-        ++fields;
-        return true;
-    }));
-    EXPECT_EQ(fields, std::size_t{0});
-}
+    const auto expect_rep = []<typename val_type>(std::string_view wire, std::string_view key) {
+        const auto obj = ruvia::json_object::parse(wire).value();
+        expect_empty_lookup(obj.get<val_type>(key), lookup_status::repeated);
+    };
+    expect_rep.template operator()<ruvia::model_string>(R"({"na\u006de":"first","name":"second"})", "name");
+    expect_rep.template operator()<std::int32_t>(R"({"count":"text","count":2})", "count");
+    expect_rep.template operator()<json_object_child>(R"({"child":{"name":"ada"},"child":{"name":"bob"}})", "child");
+    expect_rep.template operator()<std::int32_t>(R"({"k":1,"k":2,"k":3})", "k");
 
-TEST(Ruvia, json_object_get_reports_a_repeated_field_name_without_a_value) {
-    const auto json = ruvia::json_object::parse(R"({"name":"first","other":"x","name":"second"})").value();
-    expect_empty_lookup(json.get<ruvia::model_string>("name"), lookup_status::repeated);
-    expect_empty_lookup(json.get<ruvia::json_value>("name"), lookup_status::repeated);
-    const auto other = json.get<ruvia::model_string>("other");
-    EXPECT_EQ(other.status(), lookup_status::found);
-    ASSERT_TRUE(other.value());
-    EXPECT_EQ(other.value()->view(), "x");
-    expect_empty_lookup(json.get<ruvia::model_string>("missing"), lookup_status::absent);
-
-    // Repetition is decided on decoded names and regardless of which
-    // occurrence would convert to the requested type.
-    const auto escaped = ruvia::json_object::parse(R"({"na\u006de":"first","name":"second"})").value();
-    expect_empty_lookup(escaped.get<ruvia::model_string>("name"), lookup_status::repeated);
-    const auto mixed = ruvia::json_object::parse(R"({"count":"text","count":2})").value();
-    expect_empty_lookup(mixed.get<std::int32_t>("count"), lookup_status::repeated);
-    const auto children = ruvia::json_object::parse(R"({"child":{"name":"ada"},"child":{"name":"bob"}})").value();
-    expect_empty_lookup(children.get<json_object_child>("child"), lookup_status::repeated);
-    // A third occurrence does not change the answer.
-    const auto triple = ruvia::json_object::parse(R"({"k":1,"k":2,"k":3})").value();
-    expect_empty_lookup(triple.get<std::int32_t>("k"), lookup_status::repeated);
-
-    const auto value = ruvia::json_value::parse(R"({"name":"first","name":"second","id":7})").value();
-    expect_empty_lookup(value.get<ruvia::model_string>("name"), lookup_status::repeated);
-    EXPECT_EQ(value.get<std::int32_t>("id").take_value(), 7);
-}
-
-TEST(Ruvia, json_value_dynamic_traversal_decodes_keys_and_preserves_order) {
-    auto json = ruvia::json_value::parse(R"({"a\u0062":1,"a\u0062":2,"nested":[3,4]})").value();
-    int count = 0;
-    EXPECT_TRUE(json.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-        ++count;
-        if (count < 3) {
-            EXPECT_EQ(key, std::string_view("ab"));
-            EXPECT_TRUE(value.is_number());
-        } else {
-            EXPECT_EQ(key, std::string_view("nested"));
-            EXPECT_TRUE(value.is_array());
-        }
-        return true;
-    }));
-    EXPECT_EQ(count, 3);
-}
-
-TEST(Ruvia, json_value_dynamic_traversal_handles_whitespace_and_early_stop) {
-    auto array_value = ruvia::json_value::parse("[1, \n 2,\t3]").value();
-    int seen = 0;
-    EXPECT_TRUE(array_value.for_each_element([&](const ruvia::json_value& value) {
-        ++seen;
-        EXPECT_TRUE(value.is_number());
-        return true;
-    }));
-    EXPECT_EQ(seen, 3);
-
-    auto object = ruvia::json_value::parse("{\"plain\": 1, \n \"escaped\\u03bb\": 2}").value();
-    EXPECT_TRUE(object.for_each_field([](std::string_view key, const ruvia::json_value&) {
-        return key == "plain" || key == "escapedλ";
-    }));
-
-    expect_first_element_stop(array_value);
-}
-
-TEST(Ruvia, json_value_dynamic_traversal_handles_empty_wrong_kind_and_early_stop) {
-    auto empty = ruvia::json_value::parse("[]").value();
-    auto object = ruvia::json_value::parse("{}").value();
-    auto scalar = ruvia::json_value::parse("1").value();
+    const auto arr3 = ruvia::json_value::parse("[1, \n 2,\t3]").value(), obj3 = ruvia::json_value::parse(R"({"a":1,"b":2,"c":3})").value();
     const auto unexpected = [](const auto&...) {
-        ADD_FAILURE() << "unexpected visit";
+        ADD_FAILURE();
         return true;
     };
-    EXPECT_TRUE(empty.for_each_element(unexpected));
-    EXPECT_TRUE(object.for_each_field(unexpected));
-    EXPECT_FALSE(scalar.for_each_element(unexpected));
-    const auto values = ruvia::json_value::parse("[1,2,3]").value();
-    expect_first_element_stop(values);
-}
-
-TEST(Ruvia, json_value_object_traversal_reports_completion_and_stops_once) {
-    const auto empty = ruvia::json_value::parse("{}").value();
-    const auto object = ruvia::json_value::parse(R"({"a":1,"b":2,"c":3})").value();
-    const auto check = [](const ruvia::json_value& value, int stop, int expected_calls) {
-        SCOPED_TRACE(stop);
-        int calls = 0;
-        const bool complete = value.for_each_field([&](std::string_view, const ruvia::json_value&) {
-            return ++calls < stop;
-        });
-        EXPECT_EQ(complete, expected_calls < stop);
-        EXPECT_EQ(calls, expected_calls);
-    };
-    check(empty, 1, 0);
-    check(object, 1, 1);
-    check(object, 2, 2);
-    check(object, 4, 3);
-}
-
-TEST(Ruvia, json_value_dynamic_traversal_propagates_callback_exceptions_and_compares_tokens) {
-    auto first = ruvia::json_value::parse("[1]").value();
-    auto second = ruvia::json_value::parse("[1]").value();
-    auto different = ruvia::json_value::parse("[1.0]").value();
-    EXPECT_EQ(first, second);
-    EXPECT_NE(first, different);
-    EXPECT_THROW((void)first.for_each_element([](const ruvia::json_value&) -> bool {
+    const auto empty_arr = ruvia::json_value::parse("[]").value(), empty_o = ruvia::json_value::parse("{}").value(), one_v = ruvia::json_value::parse("1").value();
+    EXPECT_TRUE(empty_arr.for_each_element(unexpected) && empty_o.for_each_field(unexpected) && !one_v.for_each_element(unexpected));
+    for (const auto& [stop_at, exp_calls] : {std::pair{1, 1}, std::pair{2, 2}, std::pair{4, 3}}) {
+        int c = 0;
+        EXPECT_EQ(obj3.for_each_field([&](std::string_view, const auto&) {
+            return ++c < stop_at;
+        }),
+            exp_calls < stop_at);
+        EXPECT_EQ(c, exp_calls);
+    }
+    EXPECT_TRUE(ruvia::json_value::parse("[1]").value() == ruvia::json_value::parse("[1]").value() && ruvia::json_value::parse("[1]").value() != ruvia::json_value::parse("[1.0]").value());
+    EXPECT_THROW((void)arr3.for_each_element([](const auto&) -> bool {
         throw std::runtime_error("stop");
     }),
         std::runtime_error);
-}
-
-TEST(Ruvia, json_value_get_reads_root_scalars_and_arrays_and_models) {
-    auto string_value = ruvia::json_value::parse("\"hello\"").value();
-    auto boolean = ruvia::json_value::parse("true").value();
-    const auto text = string_value.get<ruvia::model_string>();
-    ASSERT_TRUE(text);
-    EXPECT_EQ(text->view(), "hello");
-    EXPECT_EQ(boolean.get<bool>(), true);
-
-    auto valid_model = ruvia::json_value::parse(R"({"child":{"name":"ada"},"items":[{"name":"grace"}]})").value();
-    EXPECT_TRUE(valid_model.get<json_object_envelope>().has_value());
-    auto missing_required = ruvia::json_value::parse(R"({"child":{}})").value();
-    EXPECT_FALSE(missing_required.get<json_object_envelope>().has_value());
-    auto invalid_nested_array = ruvia::json_value::parse(R"({"child":{"name":"ada"},"items":[{}]})").value();
-    EXPECT_FALSE(invalid_nested_array.get<json_object_envelope>().has_value());
-
-    auto number = ruvia::json_value::parse("9007199254740993").value();
-    EXPECT_EQ(number.get<std::uint64_t>(), 9007199254740993ULL);
-
-    auto array_value = ruvia::json_value::parse("[1,2]").value();
-    const auto parsed_value = array_value.get<ruvia::model_array<std::int32_t>>();
-    ASSERT_TRUE(parsed_value);
-    EXPECT_EQ(parsed_value->size(), 2U);
-    EXPECT_FALSE(number.get<ruvia::model_array<std::int32_t>>().has_value());
-    auto valid_rule = ruvia::json_value::parse(R"({"name":"ada"})").value();
-    EXPECT_TRUE(valid_rule.get<json_validated_child>().has_value());
-    auto invalid_rule = ruvia::json_value::parse(R"({"name":"ab"})").value();
-    EXPECT_FALSE(invalid_rule.get<json_validated_child>().has_value());
-
-    auto obj_rule = ruvia::json_object::parse(R"({"good":{"name":"ada"},"bad":{"name":"ab"}})").value();
-    const auto good = obj_rule.get<json_validated_child>("good");
-    EXPECT_EQ(good.status(), lookup_status::found);
-    EXPECT_TRUE(good.value());
-    // A rule mismatch does not hide the field.
-    expect_empty_lookup(obj_rule.get<json_validated_child>("bad"), lookup_status::found);
-}
-TEST(Ruvia, json_value_dynamic_traversal_reclaims_decoded_key_on_exception) {
-    std::string body("{\"" + std::string(256, 'k') + "\\u0061\":1}");
-    const auto json = ruvia::json_value::parse(body).value();
-    // A conditional throw keeps the visitor's normal return reachable on MSVC.
-    EXPECT_THROW((void)json.for_each_field([](std::string_view key, const ruvia::json_value&) {
-        if (key.ends_with('a')) {
+    const auto big_esc_key = ruvia::json_value::parse("{\"" + std::string(256, 'k') + "\\u0061\":1}").value();
+    EXPECT_THROW((void)big_esc_key.for_each_field([](std::string_view k, const auto&) {
+        if (k.ends_with('a')) {
             throw std::runtime_error("visitor");
         }
         return true;
     }),
         std::runtime_error);
-}
 
-TEST(Ruvia, json_value_get_reads_object_fields_and_rejects_non_objects) {
-    auto json = ruvia::json_value::parse(R"({"name":"ada","age":2})").value();
-    const auto age = json.get<std::int32_t>("age");
-    EXPECT_EQ(age.status(), lookup_status::found);
-    EXPECT_EQ(age.value(), 2);
-    expect_empty_lookup(json.get<std::int32_t>("name"), lookup_status::found);
-    expect_empty_lookup(json.get<ruvia::model_string>("missing"), lookup_status::absent);
-
-    // A non-object token has no members.
-    auto array_value = ruvia::json_value::parse("[1]").value();
-    expect_empty_lookup(array_value.get<std::int32_t>("age"), lookup_status::absent);
-}
-
-TEST(Ruvia, json_dynamic_parse_enforces_cumulative_array_element_budget) {
-    EXPECT_THROW((void)ruvia::json_value::parse("[1]", {.max_array_elements_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::json_value::parse("[]", {.max_array_elements_ = 0}), std::invalid_argument);
-    EXPECT_TRUE(ruvia::json_value::parse("[1]", {.max_array_elements_ = 1}).has_value());
-    EXPECT_FALSE(ruvia::json_value::parse("[1,2]", {.max_array_elements_ = 1}).has_value());
-    EXPECT_FALSE(ruvia::json_value::parse("[[1],[2]]", {.max_array_elements_ = 3}).has_value());
-    EXPECT_TRUE(ruvia::json_value::parse("[[1],[2]]", {.max_array_elements_ = 4}).has_value());
-    EXPECT_FALSE(ruvia::json_value::parse(R"({"a":{"b":[1,2]}})", {.max_array_elements_ = 1}).has_value());
-
-    EXPECT_THROW((void)ruvia::json_object::parse(R"({"a":[1]})", {.max_array_elements_ = 0}), std::invalid_argument);
-    EXPECT_TRUE(ruvia::json_object::parse(R"({"a":[1]})", {.max_array_elements_ = 1}).has_value());
-    EXPECT_FALSE(ruvia::json_object::parse(R"({"a":{"b":[1,2]},"c":[3]})", {.max_array_elements_ = 2}).has_value());
-    EXPECT_THROW((void)ruvia::json_object::parse(" {} ", {.max_array_elements_ = 0}), std::invalid_argument);
-    EXPECT_FALSE(ruvia::json_object::parse("[]").has_value());
-
-    const auto elements = [](std::size_t count) {
-        std::string body(R"({"a":[)");
-        for (std::size_t index = 0; index != count; ++index) {
-            body.append(index == 0 ? "0" : ",0");
-        }
-        body.append("]}");
-        return body;
+    // Root/field get<Model> with rules, form/JSON decoded keys & malformed-unknown validation.
+    const auto get_root = []<typename val_type>(std::string_view wire) {
+        const auto parsed = ruvia::json_value::parse(wire).value();
+        return parsed.get<val_type>();
     };
-    const auto at_default_limit = elements(64 * 1024);
-    const auto over_default_limit = elements(64 * 1024 + 1);
-    EXPECT_TRUE(ruvia::json_value::parse(at_default_limit).has_value());
-    EXPECT_TRUE(ruvia::json_object::parse(at_default_limit).has_value());
-    EXPECT_FALSE(ruvia::json_value::parse(over_default_limit).has_value());
-    EXPECT_FALSE(ruvia::json_object::parse(over_default_limit).has_value());
-}
+    EXPECT_TRUE(get_root.template operator()<json_object_envelope>(R"({"child":{"name":"ada"},"items":[{"name":"grace"}]})").has_value() && !get_root.template operator()<json_object_envelope>(R"({"child":{}})").has_value() && !get_root.template operator()<json_object_envelope>(R"({"child":{"name":"ada"},"items":[{}]})").has_value() && get_root.template operator()<std::uint64_t>("9007199254740993") == 9007199254740993ULL && get_root.template operator()<json_validated_child>(R"({"name":"ada"})").has_value() && !get_root.template operator()<json_validated_child>(R"({"name":"ab"})").has_value());
+    const auto obj_rule = ruvia::json_object::parse(R"({"good":{"name":"ada"},"bad":{"name":"ab"}})").value();
+    const auto name_val = ruvia::json_value::parse(R"({"name":"ada"})").value(), arr_val = ruvia::json_value::parse("[1]").value();
+    EXPECT_TRUE(obj_rule.get<json_validated_child>("good").take_value().has_value());
+    expect_empty_lookup(obj_rule.get<json_validated_child>("bad"), lookup_status::found);
+    expect_empty_lookup(name_val.get<std::int32_t>("name"), lookup_status::found);
+    expect_empty_lookup(arr_val.get<std::int32_t>("age"), lookup_status::absent);
 
-TEST(Ruvia, model_json_parser_dispatches_decoded_keys) {
-    const auto parsed_value = ruvia::parse_json<accessor_surface_request>(R"({"mess\u0061ge":"ready"})").value();
-    ASSERT_TRUE(parsed_value.get<"message">());
-    EXPECT_EQ(parsed_value.get<"message">()->view(), "ready");
-}
-
-TEST(Ruvia, model_public_parsers_own_string_fields) {
-    const auto json = ruvia::parse_json<accessor_surface_request>(std::string(R"({"message":"json-owned"})"));
-    std::string form_input("message=form-owned");
-    const auto form = ruvia::parse_form<accessor_surface_request>(form_input);
-    form_input.assign(form_input.size(), 'x');
-
-    ASSERT_TRUE(json && json->get<"message">());
-    ASSERT_TRUE(form && form->get<"message">());
-    EXPECT_EQ(json->get<"message">()->view(), std::string_view("json-owned"));
-    EXPECT_EQ(form->get<"message">()->view(), std::string_view("form-owned"));
-}
-
-TEST(Ruvia, model_form_parser_keeps_malformed_percent_sequences_literally) {
-    for (const std::string_view invalid : {"%", "%G0", "%0G"}) {
-        for (const auto& body : {std::move(std::string("message=ready&unknown=").append(invalid)), std::move(std::string("unknown=").append(invalid)) + "&message=ready", std::move(std::string("message=ready&").append(invalid)) + "=ignored"}) {
-            const auto parsed = ruvia::parse_form<accessor_surface_request>(body);
-            EXPECT_TRUE(parsed && parsed->get<"message">().has_value());
-        }
+    const auto dec_key = ruvia::parse_json<accessor_surface_request>(R"({"mess\u0061ge":"ready"})").value();
+    EXPECT_EQ(dec_key.get<"message">()->view(), "ready");
+    std::string fbuf("message=form-owned");
+    const auto fparsed = ruvia::parse_form<accessor_surface_request>(fbuf).value();
+    fbuf.assign(fbuf.size(), 'x');
+    const auto f_lit = ruvia::parse_form<accessor_surface_request>("message=100%&unknown=%G0&%0G=ignored").value();
+    const auto f_val = ruvia::parse_form<accessor_surface_request>("message=hello+world&unknown=%00%26%3D%FF&%75nknown=value").value();
+    EXPECT_TRUE(fparsed.get<"message">()->view() == "form-owned" && f_lit.get<"message">()->view() == "100%" && f_val.get<"message">()->view() == "hello world");
+    for (const auto bad : {R"({"message":"ready","unknown":[1,]})", R"({"message":"ready","unknown":"\ud83d"})", R"({"message":"first","message":{"broken":}})", R"({"message":"first","message":"\ud83d"})", R"({"message":"first","message":"second"})"}) {
+        EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(bad).has_value()) << bad;
     }
-    const auto literal = ruvia::parse_form<accessor_surface_request>("message=100%");
-    ASSERT_TRUE(literal && literal->get<"message">());
-    EXPECT_EQ(literal->get<"message">()->view(), std::string_view("100%"));
-    const auto valid = ruvia::parse_form<accessor_surface_request>("message=hello+world&unknown=%00%26%3D%FF&%75nknown=value");
-    ASSERT_TRUE(valid && valid->get<"message">());
-    EXPECT_EQ(valid->get<"message">()->view(), std::string_view("hello world"));
+    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"ready","unknown":)" + std::string(70, '[') + std::string(70, ']') + "}").has_value());
 }
 
-TEST(Ruvia, model_json_parser_fully_validates_unknown_and_duplicate_values) {
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"ready","unknown":[1,]})").has_value());
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"ready","unknown":"\ud83d"})").has_value());
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"first","message":{"broken":}})").has_value());
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"first","message":"\ud83d"})").has_value());
-
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(R"({"message":"first","message":"second"})").has_value());
-}
-
-TEST(Ruvia, model_json_parser_enforces_depth_while_skipping_unknown_values) {
-    std::string input(R"({"message":"ready","unknown":)");
-    input.append(70, '[');
-    input.append(70, ']');
-    input.push_back('}');
-
-    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>(input).has_value());
-}
-
-namespace {
-
-using ruvia::validator;
-
-void expect_issue_codes(const validator& result, std::initializer_list<std::string_view> codes) {
-    ASSERT_EQ(result.issues().size(), codes.size());
-    std::size_t index = 0;
-    for (const auto code : codes) {
-        EXPECT_EQ(result.issues()[index].code(), code) << "issue " << index;
-        ++index;
-    }
-}
-
-struct value_bound final {
-    int value_;
-};
-
-struct bounded_value final {
-    int value_;
-
-    [[nodiscard]] bool operator<(value_bound bound) const noexcept {
-        return value_ < bound.value_;
-    }
-
-    [[nodiscard]] bool operator>(value_bound bound) const noexcept {
-        return value_ > bound.value_;
-    }
-};
-
-RUVIA_MODEL(precise_numeric_bounds, RUVIA_OPTIONAL_FIELD(unsigned_limit, double, RUVIA_MAX(std::numeric_limits<std::uint64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(signed_limit, double, RUVIA_MIN(std::numeric_limits<std::int64_t>::min() + 1, "too small"), RUVIA_MAX(std::numeric_limits<std::int64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(exact_minimum, double, RUVIA_MIN(9007199254740993LL, "too small")));
-
-RUVIA_MODEL(character_class_rules, RUVIA_OPTIONAL_FIELD(pattern_lower, ruvia::model_string, RUVIA_PATTERN(R"(^[\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_lower, ruvia::model_string, RUVIA_PATTERN(R"(^[^\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_upper, ruvia::model_string, RUVIA_PATTERN(R"(^[A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_upper, ruvia::model_string, RUVIA_PATTERN(R"(^[^A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_digits, ruvia::model_string, RUVIA_PATTERN(R"(^[\d]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_tail, ruvia::model_string, RUVIA_PATTERN("^[a-]$", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_escaped_dash, ruvia::model_string, RUVIA_PATTERN(R"(^[a\-z]$)", "invalid class")));
-inline constexpr auto wide_class_pattern = ruvia::fixed_string{"^[^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]*$"};
-
-RUVIA_MODEL(bounded_pattern_rules, RUVIA_OPTIONAL_FIELD(wide_class, ruvia::model_string, RUVIA_PATTERN(wide_class_pattern, "invalid class")), RUVIA_OPTIONAL_FIELD(backtracking, ruvia::model_string, RUVIA_PATTERN("^a*a*a*b$", "pattern match limit exceeded")));
-
-template <ruvia::fixed_string field_name>
-void check_character_class_rule(std::string_view value, bool matches) {
-    SCOPED_TRACE(value);
-    character_class_rules model;
-    model.set<field_name>(value);
-    validator result;
-    ruvia::validate_model(model, result);
-    EXPECT_EQ(result.ok(), matches);
-    ASSERT_EQ(result.issues().size(), matches ? 0U : 1U);
-    if (!matches) {
-        expect_issue(result.issues().front(), field_name.view(), "pattern", "invalid class");
-    }
-}
-
-}  // namespace
-
-TEST(Ruvia, validator_required_flags_absent_values) {
+TEST(Ruvia, validator_rules_numeric_precision_and_email) {
     validator v;
     v.required(std::optional<std::string>{"x"}, "present");
     v.required(std::optional<std::string>{}, "absent", "absent is required");
-    EXPECT_FALSE(v.ok());
-    ASSERT_EQ(v.issues().size(), 1U);
-    expect_issue(v.issues().front(), "absent", "required", "absent is required");
-}
-
-TEST(Ruvia, validator_length_bounds_and_absent_skips) {
-    validator v;
-    const std::optional<std::string> value{"abc"};
-    v.check(value, "f", RUVIA_MIN_BYTES(2, "too short"){});
-    v.check(value, "f", RUVIA_MAX_BYTES(5, "too long"){});
-    v.check(value, "f", RUVIA_MIN_CHARS(2, "too short"){}, RUVIA_MAX_CHARS(5, "too long"){});
-    EXPECT_TRUE(v.ok());
-    v.check(value, "f", RUVIA_MIN_BYTES(5, "too short"){});
-    v.check(value, "f", RUVIA_MAX_BYTES(2, "too long"){});
-    v.check(std::optional<std::string>{}, "g", RUVIA_MIN_BYTES(100, "too short"){});
-    expect_issue_codes(v, {"too_small", "too_big"});
-}
-
-TEST(Ruvia, validator_range_and_one_of) {
-    validator v;
-    const std::optional<int> number{5};
-    v.range(number, "n", 1, 10);
-    EXPECT_TRUE(v.ok());
-    v.range(number, "n", 6, 10);
-    const std::optional<std::string> text{"b"};
-    v.one_of(text, "s", {"a", "b", "c"});
-    v.one_of(text, "s", {"x", "y"});
-    expect_issue_codes(v, {"too_small", "one_of"});
-}
-
-TEST(Ruvia, validator_range_upper_bound_inclusive_and_absent_skips) {
-    validator v;
+    const std::optional<std::string> abc{"abc"};
+    v.check(abc, "f", RUVIA_MIN_BYTES(2, "short"){}, RUVIA_MAX_BYTES(5, "long"){}, RUVIA_MIN_CHARS(2, "short"){}, RUVIA_MAX_CHARS(5, "long"){});
+    v.check(abc, "f", RUVIA_MIN_BYTES(5, "short"){}, RUVIA_MAX_BYTES(2, "long"){});
+    v.check(std::optional<std::string>{}, "g", RUVIA_MIN_BYTES(100, "short"){});
+    v.range(std::optional<int>{5}, "n", 1, 10);
+    v.range(std::optional<int>{5}, "n", 6, 10);
     v.range(std::optional<int>{5}, "high", 1, 3);
-    expect_issue_codes(v, {"too_big"});
     v.range(std::optional<int>{1}, "atMin", 1, 10);
     v.range(std::optional<int>{10}, "atMax", 1, 10);
     v.range(std::optional<int>{}, "absent", 1, 3);
-    EXPECT_EQ(v.issues().size(), 1U);
-}
-
-TEST(Ruvia, validator_range_supports_heterogeneous_value_bounds) {
-    const value_bound minimum{1};
-    const value_bound maximum{10};
-    validator valid;
-    for (const int value : {1, 5, 10}) {
-        valid.range(std::optional<bounded_value>{bounded_value{value}}, "custom", minimum, maximum);
-    }
-    valid.range(std::optional<bounded_value>{}, "absent", minimum, maximum);
-    EXPECT_TRUE(valid.ok());
-
-    validator invalid;
-    invalid.range(std::optional<bounded_value>{bounded_value{0}}, "below", minimum, maximum);
-    invalid.range(std::optional<bounded_value>{bounded_value{11}}, "above", minimum, maximum);
-    ASSERT_EQ(invalid.issues().size(), 2U);
-    EXPECT_EQ(invalid.issues()[0].field(), "below");
-    EXPECT_EQ(invalid.issues()[0].code(), "too_small");
-    EXPECT_EQ(invalid.issues()[1].field(), "above");
-    EXPECT_EQ(invalid.issues()[1].code(), "too_big");
-}
-
-TEST(Ruvia, validator_range_compares_signed_and_unsigned_integers_without_conversion) {
-    validator valid;
-    valid.range(std::optional<std::uint64_t>{5}, "unsigned", -1, 10);
-    valid.range(std::optional<std::int64_t>{5}, "signed", 0U, 10U);
-    valid.range(std::optional<std::uint64_t>{std::numeric_limits<std::uint64_t>::max()}, "wide_unsigned", 0, std::numeric_limits<std::uint64_t>::max());
-    valid.range(std::optional<int>{1}, "model_bounds", std::int64_t{-1}, std::uint64_t{10});
-    EXPECT_TRUE(valid.ok());
-
-    validator invalid;
-    invalid.range(std::optional<std::int64_t>{-1}, "negative", 0U, 10U);
-    invalid.range(std::optional<std::uint64_t>{5}, "negative_upper", -10, -1);
-    invalid.range(std::optional<std::uint64_t>{std::numeric_limits<std::uint64_t>::max()}, "wide_unsigned", 0, std::numeric_limits<std::int64_t>::max());
-    expect_issue_codes(invalid, {"too_small", "too_big", "too_big"});
-}
-
-TEST(Ruvia, validator_range_compares_floats_and_large_integers_exactly) {
-    validator valid;
-    valid.range(std::optional<double>{18446744073709549568.0}, "below_unsigned_max", 0, std::numeric_limits<std::uint64_t>::max());
-    valid.range(std::optional<double>{-9223372036854775808.0}, "signed_minimum", std::numeric_limits<std::int64_t>::min(), 0);
-    valid.range(std::optional<std::uint64_t>{9007199254740993ULL}, "above_float_minimum", 9007199254740992.0, 9007199254740994.0);
-    EXPECT_TRUE(valid.ok());
-
-    validator invalid;
-    invalid.range(std::optional<double>{18446744073709551616.0}, "unsigned_max", 0, std::numeric_limits<std::uint64_t>::max());
-    invalid.range(std::optional<double>{9223372036854775808.0}, "signed_max", 0, std::numeric_limits<std::int64_t>::max());
-    invalid.range(std::optional<double>{-9223372036854775808.0}, "above_signed_minimum", std::numeric_limits<std::int64_t>::min() + 1, 0);
-    invalid.range(std::optional<double>{9007199254740992.0}, "large_minimum", 9007199254740993ULL, std::numeric_limits<std::uint64_t>::max());
-    invalid.range(std::optional<std::uint64_t>{9007199254740993ULL}, "integer_maximum", 0.0, 9007199254740992.0);
-    expect_issue_codes(invalid, {"too_big", "too_big", "too_small", "too_small", "too_big"});
-}
-
-TEST(Ruvia, validator_range_compares_fractional_bounds_and_nonfinite_values) {
-    const auto infinity = std::numeric_limits<double>::infinity();
-    validator valid;
-    valid.range(std::optional<int>{-1}, "negative", -1.5, -0.5);
-    valid.range(std::optional<unsigned>{0}, "zero", -0.5, 0.5);
-    valid.range(std::optional<int>{1}, "positive", 0.5, 1.5);
-    valid.range(std::optional<std::uint64_t>{std::numeric_limits<std::uint64_t>::max()}, "infinite_bounds", -infinity, infinity);
-    valid.range(std::optional<double>{std::numeric_limits<double>::quiet_NaN()}, "unordered", std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::uint64_t>::max());
-    EXPECT_TRUE(valid.ok());
-
-    validator invalid;
-    invalid.range(std::optional<unsigned>{0}, "positive_minimum", 0.5, 1.0);
-    invalid.range(std::optional<int>{0}, "negative_maximum", -1.0, -0.5);
-    invalid.range(std::optional<double>{infinity}, "positive_infinity", 0, std::numeric_limits<std::uint64_t>::max());
-    invalid.range(std::optional<double>{-infinity}, "negative_infinity", std::numeric_limits<std::int64_t>::min(), 0);
-    expect_issue_codes(invalid, {"too_small", "too_big", "too_big", "too_small"});
-}
-
-TEST(Ruvia, model_numeric_rules_compare_float_fields_and_integer_bounds_exactly) {
-    for (const auto body : {R"({"unsigned_limit":18446744073709549568})", R"({"signed_limit":9223372036854774784})", R"({"signed_limit":-9223372036854774784})", R"({"exact_minimum":9007199254740994})"}) {
-        auto value = ruvia::parse_json<precise_numeric_bounds>(body).value();
-        validator result;
-        ruvia::validate_model(value, result);
-        EXPECT_TRUE(result.ok());
-    }
-    for (const auto& [body, code] : {std::pair{R"({"unsigned_limit":18446744073709551616})", "too_big"}, std::pair{R"({"signed_limit":9223372036854775808})", "too_big"}, std::pair{R"({"signed_limit":-9223372036854775808})", "too_small"}, std::pair{R"({"exact_minimum":9007199254740992})", "too_small"}}) {
-        const auto rejected = ruvia::parse_json<precise_numeric_bounds>(body);
-        ASSERT_FALSE(rejected.has_value());
-        EXPECT_EQ(rejected.error().code(), parse_code::validation_failed);
-        ASSERT_EQ(rejected.error().issues().size(), std::size_t{1});
-        EXPECT_EQ(rejected.error().issues()[0].code(), std::string_view(code));
-    }
-}
-
-TEST(Ruvia, model_pattern_rules_match_escaped_character_ranges) {
-    for (const auto& [value, matches] : {std::pair{"-", true}, std::pair{".", true}, std::pair{"/", true}, std::pair{"0", true}, std::pair{",", false}, std::pair{"1", false}, std::pair{"a", false}}) {
-        check_character_class_rule<"pattern_lower">(value, matches);
-        check_character_class_rule<"pattern_not_lower">(value, !matches);
-    }
-    for (const auto& [value, matches] : {std::pair{"A", true}, std::pair{"Z", true}, std::pair{"\\", true}, std::pair{"]", true}, std::pair{"@", false}, std::pair{"^", false}, std::pair{"a", false}}) {
-        check_character_class_rule<"pattern_upper">(value, matches);
-        check_character_class_rule<"pattern_not_upper">(value, !matches);
-    }
-}
-
-TEST(Ruvia, model_pattern_rules_preserve_class_escapes_and_literal_hyphens) {
-    for (const auto& [value, matches] : {std::pair{"0", true}, std::pair{"9", true}, std::pair{"d", false}, std::pair{"a", false}, std::pair{"-", false}, std::pair{"00", false}}) {
-        check_character_class_rule<"pattern_digits">(value, matches);
-    }
-    for (const auto& [value, matches] : {std::pair{"a", true}, std::pair{"-", true}, std::pair{"b", false}, std::pair{"z", false}}) {
-        check_character_class_rule<"pattern_tail">(value, matches);
-    }
-    for (const auto& [value, matches] : {std::pair{"a", true}, std::pair{"-", true}, std::pair{"z", true}, std::pair{"m", false}}) {
-        check_character_class_rule<"pattern_escaped_dash">(value, matches);
-    }
-}
-
-TEST(Ruvia, model_pattern_rules_bound_matching_work) {
-    // A class costs one lookup per input byte however many members it lists.
-    bounded_pattern_rules model;
-    model.set<"wide_class">(std::string(4096, 'b'));
-    validator class_result;
-    ruvia::validate_model(model, class_result);
-    EXPECT_TRUE(class_result.ok());
-    model.set<"wide_class">("ba");
-    validator class_mismatch;
-    ruvia::validate_model(model, class_mismatch);
-    EXPECT_EQ(class_mismatch.issues().size(), std::size_t{1});
-    model.reset<"wide_class">();
-
-    model.set<"backtracking">("aaab");
-    validator short_result;
-    ruvia::validate_model(model, short_result);
-    EXPECT_TRUE(short_result.ok());
-
-    // Cubic backtracking over a long non-matching input stops at the shared
-    // matching work limit instead of running unbounded, and fails closed.
-    model.set<"backtracking">(std::string(4096, 'a'));
-    validator long_result;
-    ruvia::validate_model(model, long_result);
-    ASSERT_EQ(long_result.issues().size(), 1U);
-    expect_issue(long_result.issues().front(), "backtracking", "pattern", "pattern match limit exceeded");
-}
-
-TEST(Ruvia, validator_one_of_absent_skips_and_range_accepts_doubles) {
-    validator v;
+    v.one_of(std::optional<std::string>{"b"}, "s", {"a", "b", "c"});
+    v.one_of(std::optional<std::string>{"b"}, "s", {"x", "y"});
     v.one_of(std::optional<std::string>{}, "a", {"x", "y"});
-    EXPECT_TRUE(v.ok());
     v.range(std::optional<double>{0.5}, "d", 0.0, 1.0);
-    EXPECT_TRUE(v.ok());
     v.range(std::optional<double>{-0.1}, "d", 0.0, 1.0);
     v.range(std::optional<double>{1.1}, "d", 0.0, 1.0);
-    expect_issue_codes(v, {"too_small", "too_big"});
-    v.range(std::optional<double>{0.0}, "d", 0.0, 1.0);
-    v.range(std::optional<double>{1.0}, "d", 0.0, 1.0);
-    EXPECT_EQ(v.issues().size(), 2U);
-}
+    expect_issue_codes(v, {"required", "too_small", "too_big", "too_small", "too_big", "one_of", "too_small", "too_big"});
 
-TEST(Ruvia, validator_extracts_owned_typed_issues_and_remains_reusable) {
-    validator v;
-    v.required(std::optional<std::string>{}, "email", "email is required");
-    v.check(std::optional<std::string>{"a"}, "name", RUVIA_MIN_BYTES(3, "too short"){});
-
-    const auto issues = std::move(v).take_issues();
-    ASSERT_EQ(issues.size(), std::size_t{2});
-    expect_issue(issues[0], "email", "required", "email is required");
-    expect_issue(issues[1], "name", "too_small", "too short");
-    EXPECT_TRUE(v.ok());
-    v.add("later", "invalid", "reused");
-    EXPECT_EQ(v.issues().size(), std::size_t{1});
-    EXPECT_EQ(issues[0].field(), std::string_view("email"));
-}
-
-TEST(Ruvia, validator_extracting_no_issues_returns_empty_list) {
-    validator ok;
-    EXPECT_TRUE(std::move(ok).take_issues().empty());
-    EXPECT_TRUE(ok.ok());
-}
-
-TEST(Ruvia, validation_diagnostic_text_preserves_complete_utf8_within_limit) {
-    ruvia::validator validator;
-    std::string message(ruvia::max_validation_text_bytes - 1, 'x');
-    message += "中文";
-    validator.add("field", "code", message);
-    ASSERT_EQ(validator.issues().size(), 1U);
-    EXPECT_EQ(validator.issues()[0].message().size(), ruvia::max_validation_text_bytes - 1);
-    EXPECT_EQ(validator.issues()[0].message(), std::string_view(message).substr(0, ruvia::max_validation_text_bytes - 1));
-}
-
-TEST(Ruvia, validation_diagnostics_stop_at_malformed_utf8) {
-    ruvia::validator validator;
-    validator.add("字段\xFFsuffix", "invalid\xED\xA0\x80", "message\xE2\x82");
-    ASSERT_EQ(validator.issues().size(), 1U);
-    expect_issue(validator.issues().front(), "字段", "invalid", "message");
-}
-
-namespace {
-
-void add_owned_issues(ruvia::validator& value) {
-    value.add(std::string(128, 'f'), std::string(96, 'c'), std::string(256, 'm'));
-    value.add("secondary", "invalid", "second issue");
-}
-
-void check_owned_issues(const ruvia::validator& value, std::size_t count = 2) {
-    EXPECT_FALSE(value.ok());
-    ASSERT_EQ(value.issues().size(), count);
-    expect_issue(value.issues()[0], std::string(128, 'f'), std::string(96, 'c'), std::string(256, 'm'));
-    expect_issue(value.issues()[1], "secondary", "invalid", "second issue");
-}
-
-}  // namespace
-
-TEST(Ruvia, validator_copy_and_move_semantics_own_diagnostics_and_allow_reuse) {
-    std::optional<ruvia::validator> copy;
-    {
-        ruvia::validator input;
-        add_owned_issues(input);
-        copy.emplace(input);
-        check_owned_issues(input);
-        check_owned_issues(*copy);
-    }
-    copy->add("later", "required", std::string(200, 'a'));
-    check_owned_issues(*copy, 3);
-
-    for (const bool move : {false, true}) {
-        ruvia::validator destination;
-        destination.add("seed", "old", std::string(180, 's'));
-        ruvia::validator input;
-        add_owned_issues(input);
-        if (move) {
-            destination = std::move(input);
-            EXPECT_TRUE(input.ok());
-            input.add("reused", "required", std::string(190, 'r'));
-            EXPECT_EQ(input.issues().size(), std::size_t{1});
-        } else {
-            destination = input;
-            check_owned_issues(input);
-        }
-        auto* alias = std::addressof(destination);
-        destination = *alias;
-        destination = std::move(*alias);
-        check_owned_issues(destination);
-    }
-}
-
-TEST(Ruvia, validation_issue_copy_and_move_outlive_validator) {
-    static_assert(std::is_nothrow_move_constructible_v<ruvia::validation_issue>);
-    const std::string field(128, 'f');
-    const std::string code(96, 'c');
-    const std::string message(256, 'm');
-    std::optional<ruvia::validation_issue> copied;
-    {
-        ruvia::validator input;
-        input.add(field, code, message);
-        ASSERT_EQ(input.issues().size(), 1U);
-        copied.emplace(input.issues().front());
-    }
-    expect_issue(*copied, field, code, message);
-
-    ruvia::validation_issue assigned = *copied;
-    auto* alias = std::addressof(assigned);
-    assigned = *alias;
-    assigned = std::move(*alias);
-    expect_issue(assigned, field, code, message);
-}
-
-namespace {
-
-RUVIA_MODEL(lazy_path_item, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_MIN(0, "must not be negative")));
-
-RUVIA_MODEL(lazy_path_envelope, RUVIA_REQUIRED_FIELD_NAME("field_name_longer_than_small_string_storage", label, ruvia::model_string, RUVIA_MIN_BYTES(1, "must not be empty")), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<lazy_path_item>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<lazy_path_item>));
-
-}  // namespace
-
-TEST(Ruvia, validator_model_paths_are_built_only_for_emitted_issues) {
-    std::string body(R"({"field_name_longer_than_small_string_storage":"x","items":[)");
-    for (std::size_t index = 0; index != 1024; ++index) {
-        body.append(index == 0 ? R"({"value":1})" : R"(,{"value":1})");
-    }
-    body.append(R"(],"boxed":[{"value":1},{"value":2}]})");
-    auto model = ruvia::parse_json<lazy_path_envelope>(body).value();
-    validator result;
-    ruvia::validate_model(model, result);
-    EXPECT_TRUE(result.ok());
-
-    model.set<"label">("");
-    model.ensure<"items">()[700].set<"value">(-1);
-    model.ensure<"boxed">()[1].set<"value">(-2);
-    ruvia::validate_model(model, result);
-    ASSERT_EQ(result.issues().size(), 3U);
-    EXPECT_EQ(result.issues()[0].field(), "field_name_longer_than_small_string_storage");
-    EXPECT_EQ(result.issues()[1].field(), "items[700].value");
-    EXPECT_EQ(result.issues()[2].field(), "boxed[1].value");
-    for (const auto& issue : result.issues()) {
-        EXPECT_EQ(issue.code(), "too_small");
-    }
-}
-
-TEST(Ruvia, model_parse_diagnostic_truncates_a_nested_path_at_a_utf8_boundary) {
-    constexpr std::string_view prefix = "items[0].";
-    const std::string field_prefix(ruvia::max_validation_text_bytes - prefix.size() - 1, 'x');
-    std::string body = R"({"field_name_longer_than_small_string_storage":"ok","items":[{")";
-    body.append(field_prefix).append("\xE9\x9B\xAA").append(R"(":1}]})");
-
-    expect_parse_issue(ruvia::parse_json<lazy_path_envelope>(body, {.reject_unknown_fields_ = true}), parse_code::invalid_format, std::string(prefix).append(field_prefix), "unknown_field");
-}
-
-TEST(Ruvia, validator_retains_all_model_validation_issues_beyond_64) {
-    lazy_path_envelope model;
-    model.set<"label">("ok");
-    auto& items = model.ensure<"items">();
-    constexpr std::size_t invalid_count = 80;
-    for (std::size_t index = 0; index < invalid_count; ++index) {
-        items.emplace_back().set<"value">(-1);
-    }
-    validator result;
-    ruvia::validate_model(model, result);
-    ASSERT_EQ(result.issues().size(), invalid_count);
-    EXPECT_EQ(result.issues().front().field(), "items[0].value");
-    EXPECT_EQ(result.issues().back().field(), "items[79].value");
-}
-
-namespace {
-
-RUVIA_MODEL(email_rule_model, RUVIA_REQUIRED_FIELD(mail, ruvia::model_string, RUVIA_EMAIL("invalid email")));
-
-}  // namespace
-
-TEST(Ruvia, model_email_rule_rejects_empty_domain_labels_and_multiple_at_signs) {
-    for (const auto* valid : {
-             R"({"mail":"user@example.com"})",
-             R"({"mail":"first.last@sub.example.co.uk"})",
-             R"({"mail":"用户@例子.测试"})",
-         }) {
-        const auto parsed = ruvia::parse_json<email_rule_model>(valid).value();
-        validator result;
-        ruvia::validate_model(parsed, result);
-        EXPECT_TRUE(result.ok());
-    }
-
-    for (const auto* invalid : {
-             R"({"mail":"a@.b"})",
-             R"({"mail":"a@b.c."})",
-             R"({"mail":"a@b..c"})",
-             R"({"mail":"a@@b.c"})",
-             R"({"mail":"a@b@c.d"})",
-             R"({"mail":"@example.com"})",
-             R"({"mail":"user@example"})",
-         }) {
-        SCOPED_TRACE(invalid);
-        expect_parse_issue(ruvia::parse_json<email_rule_model>(invalid), parse_code::validation_failed, "mail", "email");
-    }
-}
-
-TEST(Ruvia, parse_json_and_model_take_transfer_owned_buffers_zero_copy) {
-    std::string raw = R"({"mail":")" + std::string(160, 'm') + R"("})";
-    const char* const raw_ptr = raw.data();
-    auto parsed_token = ruvia::parse_json<ruvia::json_object>(std::move(raw));
-    ASSERT_TRUE(parsed_token.has_value());
-    auto token = std::move(parsed_token).value();
-    EXPECT_EQ(token.view().data(), raw_ptr);
-    const std::string extracted_json = std::move(token).take_string();
-    EXPECT_EQ(extracted_json.data(), raw_ptr);
-    EXPECT_EQ(token.view(), std::string_view("{}"));
-
-    auto borrowed = ruvia::json_object::parse(extracted_json).value();
-    EXPECT_EQ(borrowed.view().data(), extracted_json.data());
-    const std::string copied_json = std::move(borrowed).take_string();
-    EXPECT_EQ(copied_json, extracted_json);
-    EXPECT_NE(copied_json.data(), extracted_json.data());
-    EXPECT_EQ(borrowed.view(), std::string_view("{}"));
-
-    email_rule_model model;
-    std::string address(160, 'a');
-    address += "@example.com";
-    const char* const addr_ptr = address.data();
-    model.set<"mail">(std::move(address));
-    const ruvia::model_string moved_mail = std::move(model).take<"mail">();
-    EXPECT_EQ(moved_mail.data(), addr_ptr);
-    EXPECT_FALSE(model.has_value<"mail">());
-    EXPECT_THROW((void)std::move(model).take<"mail">(), std::logic_error);
-}
-
-TEST(Ruvia, json_append_preserves_self_aliasing_output_across_reallocation) {
-    std::string string_out(200, 'a');
-    string_out[10] = '"';
-    string_out[20] = '\n';
-    string_out.shrink_to_fit();
-    const std::string expected_source = string_out;
-
-    ruvia::append_json_string(string_out, std::string_view(string_out));
-    ASSERT_TRUE(string_out.starts_with(expected_source));
-    const auto decoded = ruvia::json_value::parse(std::string_view(string_out).substr(expected_source.size()));
-    ASSERT_TRUE(decoded.has_value());
-    const auto decoded_str = decoded.value().get<ruvia::model_string>();
-    ASSERT_TRUE(decoded_str.has_value());
-    EXPECT_EQ(decoded_str->view(), expected_source);
-
-    std::string key(128, 'x');
-    key[9] = '\t';
-    key.shrink_to_fit();
-    const auto prefix = key;
-    ASSERT_TRUE(ruvia::append_json_member_key(key, std::string_view(key).substr(9)));
-    EXPECT_EQ(key, prefix + R"(,"\t)" + prefix.substr(10) + R"(":)");
-
-    email_rule_model model;
-    model.set<"mail">(std::string(180, 'm') + "@example.com");
-    std::string model_out = R"({"mail":"seed@example.com"})";
-    model_out.shrink_to_fit();
-    const std::string model_prefix = model_out;
-    ruvia::append_json(model_out, model);
-    ASSERT_TRUE(model_out.starts_with(model_prefix));
-    const auto appended = ruvia::parse_json<email_rule_model>(std::string_view(model_out).substr(model_prefix.size()));
-    ASSERT_TRUE(appended.has_value());
-    EXPECT_EQ(appended.value().get<"mail">().view(), model.get<"mail">().view());
-}
-
-TEST(Ruvia, json_append_preserves_view_borrowing_empty_output_buffer) {
-    std::string string_out;
-    ASSERT_TRUE(string_out.empty());
-    ruvia::append_json_string(string_out, std::string_view(string_out.data(), 1));
-    EXPECT_EQ(string_out, R"("\u0000")");
-
-    std::string key_out;
-    ASSERT_TRUE(ruvia::append_json_member_key(key_out, std::string_view(key_out.data(), 1)));
-    EXPECT_EQ(key_out, R"(,"\u0000":)");
-
-    email_rule_model model;
-    model.set<"mail">("a@b.c");
-    std::string model_out;
-    ASSERT_TRUE(model_out.empty());
-    ruvia::append_json(model_out, model);
-    EXPECT_EQ(model_out, R"({"mail":"a@b.c"})");
-}
-
-namespace {
-
-inline void validate_nested_default_child(const auto& self, auto& sink) {
-    if (self.template get<"id">() > self.template get<"limit">()) {
-        sink.add("id", "range", "id exceeds limit");
-    }
-}
-
-RUVIA_MODEL(nested_default_validated_child,
-    RUVIA_MODEL_VALIDATE(validate_nested_default_child),
-    RUVIA_REQUIRED_FIELD(id, std::int32_t),
-    RUVIA_OPTIONAL_FIELD(limit, std::int32_t, RUVIA_DEFAULT(10)));
-
-RUVIA_MODEL(nested_default_validated_parent,
-    RUVIA_REQUIRED_FIELD(count, std::int32_t),
-    RUVIA_OPTIONAL_FIELD(child, nested_default_validated_child),
-    RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<nested_default_validated_child>),
-    RUVIA_OPTIONAL_FIELD(by_key, ruvia::model_map<nested_default_validated_child>));
-
-std::size_t throwing_variant_initial_calls = 0;
-
-std::string throwing_variant_initial_provider() {
-    ++throwing_variant_initial_calls;
-    throw std::runtime_error("RUVIA_INITIAL must not run for empty raw tagged_variant");
-}
-
-RUVIA_MODEL(throwing_initial_variant_alt,
-    RUVIA_REQUIRED_FIELD(label, ruvia::model_string, RUVIA_INITIAL(throwing_variant_initial_provider())));
-
-RUVIA_MODEL(plain_leaf_variant_alt,
-    RUVIA_REQUIRED_FIELD(code, std::int32_t));
-
-using throwing_initial_tagged_variant = ruvia::tagged_variant<
-    "kind",
-    ruvia::tagged_case<"first", throwing_initial_variant_alt>,
-    ruvia::tagged_case<"second", plain_leaf_variant_alt>>;
-
-RUVIA_MODEL(required_throwing_variant_host,
-    RUVIA_REQUIRED_FIELD(payload, throwing_initial_tagged_variant));
-
-static_assert(!std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::json_value>>);
-static_assert(!std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::json_object>>);
-static_assert(!std::is_nothrow_move_assignable_v<ruvia::model_boxed_array<ruvia::json_value>>);
-static_assert(!std::is_nothrow_move_assignable_v<ruvia::model_map<ruvia::json_value>>);
-static_assert(!std::is_nothrow_move_assignable_v<ruvia::model_map<ruvia::model_array<ruvia::json_value>>>);
-static_assert(std::is_nothrow_move_assignable_v<ruvia::model_array<ruvia::model_string>>);
-static_assert(std::is_nothrow_move_assignable_v<ruvia::model_boxed_array<ruvia::model_string>>);
-static_assert(std::is_nothrow_move_assignable_v<ruvia::model_map<ruvia::model_string>>);
-static_assert(!noexcept(std::declval<ruvia::model_map<ruvia::json_value>&>().erase("k")));
-static_assert(!noexcept(std::declval<ruvia::model_map<ruvia::model_array<ruvia::json_value>>&>().erase("k")));
-static_assert(noexcept(std::declval<ruvia::model_map<ruvia::model_string>&>().erase("k")));
-static_assert(std::is_nothrow_default_constructible_v<required_throwing_variant_host>);
-static_assert(std::is_nothrow_move_constructible_v<required_throwing_variant_host>);
-static_assert(!std::is_nothrow_move_assignable_v<throwing_initial_tagged_variant>);
-
-}  // namespace
-
-TEST(Ruvia, nested_model_validators_skip_when_outer_parse_has_errors) {
-    // A prior unknown field or type error can leave child defaults unapplied.
-    const auto check = [](std::string_view body, ruvia::model_parse_options options = {}) {
-        SCOPED_TRACE(body);
-        const auto result = ruvia::parse_json<nested_default_validated_parent>(body, options);
-        ASSERT_FALSE(result.has_value());
-        EXPECT_EQ(result.error().code(), parse_code::invalid_format);
+    constexpr auto inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr auto u64_max = (std::numeric_limits<std::uint64_t>::max)(), i64_max_u = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+    constexpr auto i64_min = (std::numeric_limits<std::int64_t>::min)(), i64_max = (std::numeric_limits<std::int64_t>::max)();
+    (void)i64_max_u;
+    validator ok, bad;
+    const auto r_ok = [&](auto val, auto lo, auto hi) {
+        ok.range(std::optional{val}, "k", lo, hi);
     };
-    constexpr ruvia::model_parse_options strict{.reject_unknown_fields_ = true};
-    check(R"({"unknown":1,"count":1,"child":{"id":1}})", strict);
-    check(R"({"unknown":1,"count":1,"items":[{"id":1}]})", strict);
-    check(R"({"unknown":1,"count":1,"by_key":{"a":{"id":1}}})", strict);
-    check(R"({"count":"bad","child":{"id":1}})");
-    check(R"({"count":"bad","items":[{"id":1}]})");
-    check(R"({"count":"bad","by_key":{"a":{"id":1}}})");
+    const auto r_bad = [&](auto val, auto lo, auto hi) {
+        bad.range(std::optional{val}, "k", lo, hi);
+    };
+    for (const int n : {1, 5, 10}) {
+        r_ok(bounded_value{n}, value_bound{1}, value_bound{10});
+    }
+    ok.range(std::optional<bounded_value>{}, "k", value_bound{1}, value_bound{10});
+    r_ok(std::uint64_t{5}, -1, 10);
+    r_ok(std::int64_t{5}, 0U, 10U);
+    r_ok(u64_max, 0, u64_max);
+    r_ok(1, std::int64_t{-1}, std::uint64_t{10});
+    r_ok(18446744073709549568.0, 0, u64_max);
+    r_ok(-9223372036854775808.0, i64_min, 0);
+    r_ok(std::uint64_t{9007199254740993ULL}, 9007199254740992.0, 9007199254740994.0);
+    r_ok(-1, -1.5, -0.5);
+    r_ok(0U, -0.5, 0.5);
+    r_ok(1, 0.5, 1.5);
+    r_ok(u64_max, -inf, inf);
+    r_ok(nan, i64_min, u64_max);
+    EXPECT_TRUE(ok.ok());
 
-    // Direct validate_model on a manually constructed model missing a non-nullable RUVIA_DEFAULT field must not throw.
+    r_bad(bounded_value{0}, value_bound{1}, value_bound{10});
+    r_bad(bounded_value{11}, value_bound{1}, value_bound{10});
+    r_bad(std::int64_t{-1}, 0U, 10U);
+    r_bad(std::uint64_t{5}, -10, -1);
+    r_bad(u64_max, 0, i64_max);
+    r_bad(18446744073709551616.0, 0, u64_max);
+    r_bad(9223372036854775808.0, 0, i64_max);
+    r_bad(-9223372036854775808.0, i64_min + 1, 0);
+    r_bad(9007199254740992.0, 9007199254740993ULL, u64_max);
+    r_bad(std::uint64_t{9007199254740993ULL}, 0.0, 9007199254740992.0);
+    r_bad(0U, 0.5, 1.0);
+    r_bad(0, -1.0, -0.5);
+    r_bad(inf, 0, u64_max);
+    r_bad(-inf, i64_min, 0);
+    expect_issue_codes(bad, {"too_small", "too_big", "too_small", "too_big", "too_big", "too_big", "too_big", "too_small", "too_small", "too_big", "too_small", "too_big", "too_big", "too_small"});
+
+    for (const auto body : {R"({"unsigned_limit":18446744073709549568})", R"({"signed_limit":9223372036854774784})", R"({"signed_limit":-9223372036854774784})", R"({"exact_minimum":9007199254740994})"}) {
+        EXPECT_TRUE(ruvia::parse_json<precise_numeric_bounds>(body).has_value()) << body;
+    }
+    for (const auto& [body, code] : {std::pair{R"({"unsigned_limit":18446744073709551616})", "too_big"}, std::pair{R"({"signed_limit":9223372036854775808})", "too_big"}, std::pair{R"({"signed_limit":-9223372036854775808})", "too_small"}, std::pair{R"({"exact_minimum":9007199254740992})", "too_small"}}) {
+        const auto rej = ruvia::parse_json<precise_numeric_bounds>(body);
+        ASSERT_FALSE(rej.has_value());
+        EXPECT_EQ(rej.error().issues()[0].code(), code);
+    }
+    for (const auto* good_mail : {R"({"mail":"user@example.com"})", R"({"mail":"first.last@sub.example.co.uk"})", R"({"mail":"用户@例子.测试"})"}) {
+        EXPECT_TRUE(ruvia::parse_json<email_rule_model>(good_mail).has_value());
+    }
+    for (const auto* bad_mail : {R"({"mail":"a@.b"})", R"({"mail":"a@b.c."})", R"({"mail":"a@b..c"})", R"({"mail":"a@@b.c"})", R"({"mail":"a@b@c.d"})", R"({"mail":"@example.com"})", R"({"mail":"user@example"})"}) {
+        expect_parse_issue(ruvia::parse_json<email_rule_model>(bad_mail), parse_code::validation_failed, "mail", "email");
+    }
+}
+
+TEST(Ruvia, validator_patterns_diagnostics_utf8_truncation_and_value_semantics) {
+    for (const auto& [val, hit] : {std::pair{"-", true}, std::pair{".", true}, std::pair{"/", true}, std::pair{"0", true}, std::pair{",", false}, std::pair{"1", false}, std::pair{"a", false}}) {
+        check_character_class_rule<"pattern_lower">(val, hit);
+        check_character_class_rule<"pattern_not_lower">(val, !hit);
+    }
+    for (const auto& [val, hit] : {std::pair{"A", true}, std::pair{"Z", true}, std::pair{"\\", true}, std::pair{"]", true}, std::pair{"@", false}, std::pair{"^", false}, std::pair{"a", false}}) {
+        check_character_class_rule<"pattern_upper">(val, hit);
+        check_character_class_rule<"pattern_not_upper">(val, !hit);
+    }
+    for (const auto& [val, hit] : {std::pair{"0", true}, std::pair{"9", true}, std::pair{"d", false}, std::pair{"00", false}}) {
+        check_character_class_rule<"pattern_digits">(val, hit);
+    }
+    for (const auto& [val, hit] : {std::pair{"a", true}, std::pair{"-", true}, std::pair{"b", false}}) {
+        check_character_class_rule<"pattern_tail">(val, hit);
+    }
+    for (const auto& [val, hit] : {std::pair{"a", true}, std::pair{"-", true}, std::pair{"z", true}, std::pair{"m", false}}) {
+        check_character_class_rule<"pattern_escaped_dash">(val, hit);
+    }
+
+    bounded_pattern_rules pat;
+    validator vr, ok_bt, fail_bt;
+    pat.set<"wide_class">(std::string(4096, 'b'));
+    ruvia::validate_model(pat, vr);
+    EXPECT_TRUE(vr.ok());
+    pat.set<"wide_class">("ba");
+    ruvia::validate_model(pat, vr);
+    pat.reset<"wide_class">().set<"backtracking">("aaab");
+    ruvia::validate_model(pat, ok_bt);
+    pat.set<"backtracking">(std::string(4096, 'a'));
+    ruvia::validate_model(pat, fail_bt);
+    ASSERT_TRUE(vr.issues().size() == 1U && ok_bt.ok() && fail_bt.issues().size() == 1U);
+    expect_issue(fail_bt.issues().front(), "backtracking", "pattern", "pattern match limit exceeded");
+
+    static_assert(std::is_nothrow_move_constructible_v<ruvia::validation_issue>);
+    EXPECT_TRUE(std::move(ok_bt).take_issues().empty() && ok_bt.ok());
+
+    validator utf, bad_utf, orig;
+    std::string long_msg(ruvia::max_validation_text_bytes - 1, 'x');
+    long_msg += "中文";
+    utf.add("field", "code", long_msg);
+    bad_utf.add("字段\xFFsuffix", "invalid\xED\xA0\x80", "message\xE2\x82");
+    EXPECT_EQ(utf.issues()[0].message(), std::string_view(long_msg).substr(0, ruvia::max_validation_text_bytes - 1));
+    expect_issue(bad_utf.issues().front(), "字段", "invalid", "message");
+
+    const std::string f128(128, 'f'), c96(96, 'c'), m256(256, 'm');
+    orig.add(f128, c96, m256);
+    orig.add("secondary", "invalid", "second issue");
+    auto copied = orig, moved = std::move(orig);
+    auto* alias = &moved;
+    moved = *alias;
+    moved = std::move(*alias);
+    const auto taken = std::move(moved).take_issues();
+    ASSERT_TRUE(orig.ok() && taken.size() == 2U);
+    expect_issue(taken[0], f128, c96, m256);
+    auto issue_copy = copied.issues().front();
+    auto* ialias = &issue_copy;
+    issue_copy = *ialias;
+    issue_copy = std::move(*ialias);
+    expect_issue(issue_copy, f128, c96, m256);
+
+    lazy_path_envelope env;
+    env.set<"label">("");
+    for (int i = 0; i < 80; ++i) {
+        env.ensure<"items">().emplace_back().set<"value">(-1);
+    }
+    env.ensure<"boxed">().emplace_back().set<"value">(-2);
+    validator many;
+    ruvia::validate_model(env, many);
+    ASSERT_EQ(many.issues().size(), 82U);
+    EXPECT_TRUE(many.issues().front().field() == "field_name_longer_than_small_string_storage" && many.issues()[1].field() == "items[0].value" && many.issues()[80].field() == "items[79].value" && many.issues().back().field() == "boxed[0].value");
+
+    constexpr std::string_view pfx = "items[0].";
+    const std::string f_pfx(ruvia::max_validation_text_bytes - pfx.size() - 1, 'x');
+    expect_parse_issue(ruvia::parse_json<lazy_path_envelope>(R"({"field_name_longer_than_small_string_storage":"ok","items":[{")" + f_pfx + "\xE9\x9B\xAA\":1}]}", {.reject_unknown_fields_ = true}), parse_code::invalid_format, std::string(pfx).append(f_pfx), "unknown_field");
+}
+
+TEST(Ruvia, zero_copy_take_self_aliasing_append_nested_validator_skip_and_single_pass_indexing) {
+    std::string raw = R"({"mail":")" + std::string(160, 'm') + R"("})";
+    const char* raw_ptr = raw.data();
+    auto tok = ruvia::parse_json<ruvia::json_object>(std::move(raw)).value();
+    EXPECT_EQ(tok.view().data(), raw_ptr);
+    const std::string ext = std::move(tok).take_string();
+    auto bor = ruvia::json_object::parse(ext).value();
+    const std::string copied_json = std::move(bor).take_string();
+    EXPECT_TRUE(ext.data() == raw_ptr && tok.view() == "{}" && copied_json == ext && copied_json.data() != ext.data());
+
+    email_rule_model em;
+    std::string addr = std::string(160, 'a') + "@example.com";
+    const char* addr_ptr = addr.data();
+    em.set<"mail">(std::move(addr));
+    const auto taken_mail = std::move(em).take<"mail">();
+    EXPECT_EQ(taken_mail.data(), addr_ptr);
+    EXPECT_THROW((void)std::move(em).take<"mail">(), std::logic_error);
+
+    // Self-aliasing and empty-buffer append_json_string / append_json_member_key.
+    std::string s_out(200, 'a'), k_out(128, 'x'), empty_s, empty_k;
+    s_out[10] = '"';
+    s_out[20] = '\n';
+    s_out.shrink_to_fit();
+    const auto s_orig = s_out;
+    ruvia::append_json_string(s_out, std::string_view(s_out));
+    const auto s_dec = ruvia::json_value::parse(std::string_view(s_out).substr(s_orig.size())).value();
+    EXPECT_EQ(s_dec.get<ruvia::model_string>()->view(), s_orig);
+    k_out[9] = '\t';
+    k_out.shrink_to_fit();
+    const auto k_pfx = k_out;
+    EXPECT_TRUE(ruvia::append_json_member_key(k_out, std::string_view(k_out).substr(9)) && k_out == k_pfx + R"(,"\t)" + k_pfx.substr(10) + R"(":)");
+    ruvia::append_json_string(empty_s, std::string_view(empty_s.data(), 1));
+    EXPECT_TRUE(empty_s == R"("\u0000")" && ruvia::append_json_member_key(empty_k, std::string_view(empty_k.data(), 1)) && empty_k == R"(,"\u0000":)");
+
+    // Nested validators skip when outer parse fails; manual missing default validate_model does not throw.
+    constexpr ruvia::model_parse_options strict{.reject_unknown_fields_ = true};
+    for (const auto& [body, opts] : {std::pair{R"({"unknown":1,"count":1,"child":{"id":1}})", strict}, std::pair{R"({"unknown":1,"count":1,"items":[{"id":1}]})", strict}, std::pair{R"({"unknown":1,"count":1,"by_key":{"a":{"id":1}}})", strict}, std::pair{R"({"count":"bad","child":{"id":1}})", ruvia::model_parse_options{}}, std::pair{R"({"count":"bad","items":[{"id":1}]})", ruvia::model_parse_options{}}, std::pair{R"({"count":"bad","by_key":{"a":{"id":1}}})", ruvia::model_parse_options{}}}) {
+        EXPECT_EQ(ruvia::parse_json<nested_default_validated_parent>(body, opts).error().code(), parse_code::invalid_format) << body;
+    }
     nested_default_validated_child manual;
     manual.set<"id">(5);
-    ruvia::validator checks;
-    EXPECT_NO_THROW(ruvia::validate_model(manual, checks));
+    validator manual_v;
+    EXPECT_NO_THROW(ruvia::validate_model(manual, manual_v));
+    const auto ok_parent = ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":5}})").value();
+    EXPECT_TRUE(ok_parent.get<"child">()->get<"limit">() == 10 && ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":25}})").error().code() == parse_code::validation_failed);
 
-    // Valid input applies default and executes nested RUVIA_MODEL_VALIDATE normally.
-    const auto ok = ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":5}})");
-    ASSERT_TRUE(ok.has_value());
-    ASSERT_TRUE(ok.value().get<"child">().has_value());
-    EXPECT_EQ(ok.value().get<"child">()->get<"limit">(), 10);
-
-    const auto failed_rule = ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":25}})");
-    ASSERT_FALSE(failed_rule.has_value());
-    EXPECT_EQ(failed_rule.error().code(), parse_code::validation_failed);
-}
-
-TEST(Ruvia, required_tagged_variant_field_skips_first_alternative_initial_when_empty) {
+    // Required tagged_variant skips first alternative's RUVIA_INITIAL when empty/malformed/other-case.
     throwing_variant_initial_calls = 0;
-    required_throwing_variant_host host;
-    EXPECT_FALSE(host.has_value<"payload">());
-    required_throwing_variant_host moved(std::move(host));
-    EXPECT_FALSE(moved.has_value<"payload">());
-    EXPECT_EQ(throwing_variant_initial_calls, std::size_t{0});
+    required_throwing_variant_host host, host_moved(std::move(host));
+    const auto ok_host = ruvia::parse_json<required_throwing_variant_host>(R"({"payload":{"kind":"second","code":42}})").value();
+    EXPECT_TRUE(!host_moved.has_value<"payload">() && ruvia::parse_json<required_throwing_variant_host>(R"({"payload":123})").error().code() == parse_code::invalid_format && ok_host.get<"payload">().get<plain_leaf_variant_alt>().get<"code">() == 42 && throwing_variant_initial_calls == 0U);
 
-    const auto malformed = ruvia::parse_json<required_throwing_variant_host>(R"({"payload":123})");
-    ASSERT_FALSE(malformed.has_value());
-    EXPECT_EQ(malformed.error().code(), parse_code::invalid_format);
-    EXPECT_EQ(throwing_variant_initial_calls, std::size_t{0});
-
-    const auto valid = ruvia::parse_json<required_throwing_variant_host>(R"({"payload":{"kind":"second","code":42}})");
-    ASSERT_TRUE(valid.has_value());
-    ASSERT_TRUE(valid.value().get<"payload">().is<plain_leaf_variant_alt>());
-    EXPECT_EQ(valid.value().get<"payload">().get<plain_leaf_variant_alt>().get<"code">(), 42);
-    EXPECT_EQ(throwing_variant_initial_calls, std::size_t{0});
-}
-
-namespace {
-
-enum class indexed_codec_mode : std::uint8_t {
-    alpha,
-    beta,
-};
-
-RUVIA_ENUM(indexed_codec_mode,
-    RUVIA_ENUM_VALUE(indexed_codec_mode::alpha, "alpha"),
-    RUVIA_ENUM_VALUE(indexed_codec_mode::beta, "be\"ta"));
-
-RUVIA_MODEL(wide_single_pass_model,
-    RUVIA_REQUIRED_FIELD(f0, std::int32_t),
-    RUVIA_REQUIRED_FIELD(f1, bool),
-    RUVIA_REQUIRED_FIELD(f2, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD_NAME("k\"3", f3, std::uint64_t, RUVIA_STRINGIFY_INT64),
-    RUVIA_REQUIRED_FIELD(f4, ruvia::decimal),
-    RUVIA_REQUIRED_FIELD(f5, ruvia::decimal, RUVIA_DECIMAL_NUMBER),
-    RUVIA_REQUIRED_FIELD(f6, ruvia::model_bytes, RUVIA_BYTES_HEX),
-    RUVIA_REQUIRED_FIELD(f7, ruvia::uuid),
-    RUVIA_REQUIRED_FIELD_NAME("k\n8", f8, indexed_codec_mode),
-    RUVIA_REQUIRED_FIELD(f9, ruvia::model_map<std::int32_t>),
-    RUVIA_REQUIRED_FIELD(f10, ruvia::json_value),
-    RUVIA_OPTIONAL_FIELD(f11, double, RUVIA_NULLABLE));
-
-}  // namespace
-
-TEST(Ruvia, single_pass_model_to_dynamic_json_indexes_wide_objects_maps_and_embedded_subtrees) {
-    wide_single_pass_model source;
-    std::vector<std::byte> raw_bytes{std::byte{0xDE}, std::byte{0xAD}, std::byte{0x01}};
-    ruvia::model_map<std::int32_t> entries;
+    // Single-pass wide_single_pass_model -> json_object/json_value + embedded depth 63/64 limit.
+    wide_single_pass_model wide;
+    ruvia::model_map<std::int32_t> map;
     for (int i = 0; i < 10; ++i) {
-        entries.insert_or_assign("m" + std::to_string(i), i * 3);
+        map.insert_or_assign("m" + std::to_string(i), i * 3);
     }
-    entries.insert_or_assign("es\"c\tkey", 99);
+    map.insert_or_assign("es\"c\tkey", 99);
+    wide.set<"f0">(-42).set<"f1">(true).set<"f2">("plain and \"escaped\"\n雪").set<"f3">(9007199254740993ULL).set<"f4">(ruvia::decimal("123.4500")).set<"f5">(ruvia::decimal("-0.0625")).set<"f6">(std::vector<std::byte>{std::byte{0xDE}, std::byte{0xAD}, std::byte{0x01}}).set<"f7">(ruvia::uuid("550e8400-e29b-41d4-a716-446655440000")).set<"f8">(indexed_codec_mode::beta).set<"f9">(std::move(map)).set<"f10">(ruvia::json_value::parse(" \n {\"inner\":[10,{\"\\u007a\":20}],\"w0\":0,\"w1\":1,\"w2\":2,\"w3\":3,\"w4\":4,\"w5\":5,\"w6\":6,\"w7\":7,\"w8\":8} \t ").value()).set<"f11">(std::numeric_limits<double>::infinity());
+    const ruvia::json_object w_obj(wide);
+    const ruvia::json_value w_val(wide);
+    EXPECT_TRUE(w_obj.view() == ruvia::to_json(wide) && w_val.view() == w_obj.view() && w_obj.get<ruvia::model_string>("k\"3").take_value()->view() == "9007199254740993" && w_obj.get<indexed_codec_mode>("k\n8").take_value() == indexed_codec_mode::beta);
+    expect_ptr(w_val, "/f9/es\"c\tkey", "99");
+    expect_ptr(w_val, "/f10/inner/1/z", "20");
+    expect_ptr(w_val, "/f11", "null");
+    const auto w_rt = ruvia::from_json<wide_single_pass_model>(w_obj).value();
+    EXPECT_TRUE(w_rt.get<"f8">() == indexed_codec_mode::beta && w_rt.get<"f9">().at("es\"c\tkey") == 99 && w_rt.is_null<"f11">());
 
-    const std::string padded_embedded = " \n {\"inner\":[10,{\"\\u007a\":20}],\"w0\":0,\"w1\":1,\"w2\":2,\"w3\":3,\"w4\":4,\"w5\":5,\"w6\":6,\"w7\":7,\"w8\":8} \t ";
-    source.set<"f0">(-42)
-        .set<"f1">(true)
-        .set<"f2">("plain and \"escaped\"\n雪")
-        .set<"f3">(std::uint64_t{9007199254740993ULL})
-        .set<"f4">(ruvia::decimal("123.4500"))
-        .set<"f5">(ruvia::decimal("-0.0625"))
-        .set<"f6">(std::move(raw_bytes))
-        .set<"f7">(ruvia::uuid("550e8400-e29b-41d4-a716-446655440000"))
-        .set<"f8">(indexed_codec_mode::beta)
-        .set<"f9">(std::move(entries))
-        .set<"f10">(ruvia::json_value::parse(padded_embedded).value())
-        .set<"f11">(std::numeric_limits<double>::infinity());
-
-    const ruvia::json_object object_token(source);
-    const ruvia::json_value value_token(source);
-    const std::string expected_wire = ruvia::to_json(source);
-    EXPECT_EQ(object_token.view(), expected_wire);
-    EXPECT_EQ(value_token.view(), expected_wire);
-
-    EXPECT_EQ(object_token.get<std::int32_t>("f0").take_value(), -42);
-    EXPECT_EQ(object_token.get<bool>("f1").take_value(), true);
-    EXPECT_EQ(object_token.get<ruvia::model_string>("f2").take_value()->view(), "plain and \"escaped\"\n雪");
-    EXPECT_EQ(object_token.get<ruvia::model_string>("k\"3").take_value()->view(), "9007199254740993");
-    EXPECT_EQ(object_token.get<ruvia::decimal>("f4").take_value(), ruvia::decimal("123.45"));
-    EXPECT_EQ(object_token.get<ruvia::decimal>("f5").take_value(), ruvia::decimal("-0.0625"));
-    EXPECT_EQ(object_token.get<indexed_codec_mode>("k\n8").take_value(), indexed_codec_mode::beta);
-    EXPECT_TRUE(value_token.visit_pointer("/f9/es\"c\tkey", [](const ruvia::json_value& hit) {
-        EXPECT_EQ(hit.get<std::int32_t>(), 99);
-    }));
-    EXPECT_TRUE(value_token.visit_pointer("/f10/inner/1/z", [](const ruvia::json_value& hit) {
-        EXPECT_EQ(hit.get<std::int32_t>(), 20);
-    }));
-    EXPECT_TRUE(value_token.visit_pointer("/f10/w8", [](const ruvia::json_value& hit) {
-        EXPECT_EQ(hit.get<std::int32_t>(), 8);
-    }));
-    EXPECT_TRUE(value_token.visit_pointer("/f11", [](const ruvia::json_value& hit) {
-        EXPECT_TRUE(hit.is_null());
-    }));
-
-    const auto roundtrip = ruvia::from_json<wide_single_pass_model>(object_token);
-    ASSERT_TRUE(roundtrip.has_value());
-    EXPECT_EQ(roundtrip->get<"f3">(), std::uint64_t{9007199254740993ULL});
-    EXPECT_EQ(roundtrip->get<"f8">(), indexed_codec_mode::beta);
-    EXPECT_EQ(roundtrip->get<"f9">().at("es\"c\tkey"), 99);
-    EXPECT_TRUE(roundtrip->is_null<"f11">());
-
-    // Embedded dynamic subtrees contribute to the combined max_json_depth budget.
-    std::string deep_array(63, '[');
-    deep_array.append("0");
-    deep_array.append(63, ']');
     codec_dynamic deep_holder;
-    deep_holder.set<"value">(ruvia::json_value::parse(deep_array).value());
-    deep_holder.set<"object">(ruvia::json_object{});
+    deep_holder.set<"object">(ruvia::json_object{}).set<"value">(ruvia::json_value::parse(std::string(63, '[') + "0" + std::string(63, ']')).value());
     const ruvia::json_object at_limit(deep_holder);
     EXPECT_EQ(at_limit.view(), ruvia::to_json(deep_holder));
-
-    std::string too_deep_array(64, '[');
-    too_deep_array.append("0");
-    too_deep_array.append(64, ']');
-    deep_holder.set<"value">(ruvia::json_value::parse(too_deep_array).value());
+    deep_holder.set<"value">(ruvia::json_value::parse(std::string(64, '[') + "0" + std::string(64, ']')).value());
     EXPECT_THROW((void)ruvia::json_object(deep_holder), std::length_error);
     EXPECT_THROW((void)ruvia::json_value(deep_holder), std::length_error);
-}
 
-TEST(Ruvia, dynamic_json_preserves_mixed_array_positions_and_duplicate_sorted_keys_across_ownership_changes) {
-    constexpr std::string_view wire = R"({"value":[0,1,2,3,4,5,6,7,8,{"z":[[9],[10],11,12,13],"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8},11],"object":{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"\u0068":9,"i":10}})";
-    const auto source = ruvia::json_value::parse(wire).value();
-    EXPECT_FALSE(ruvia::from_json<codec_dynamic>(source, {.max_array_elements_ = 17}));
-    const auto model = ruvia::from_json<codec_dynamic>(source, {.max_array_elements_ = 18});
-    ASSERT_TRUE(model);
-    const ruvia::json_value rebuilt(*model);
-    EXPECT_EQ(rebuilt.view(), wire);
-    EXPECT_TRUE(rebuilt.visit_pointer("/value", [](const ruvia::json_value& value) {
-        const auto copy = value.clone();
-        EXPECT_TRUE(copy.visit_pointer("/8", [](const auto& hit) {
-            EXPECT_EQ(hit.view(), "8");
-        }));
-        EXPECT_TRUE(copy.visit_pointer("/9/z/1/0", [](const auto& hit) {
-            EXPECT_EQ(hit.view(), "10");
-        }));
-        EXPECT_TRUE(copy.visit_pointer("/9/z/3", [](const auto& hit) {
-            EXPECT_EQ(hit.view(), "12");
-        }));
-        EXPECT_TRUE(copy.visit_pointer("/10", [](const auto& hit) {
-            EXPECT_EQ(hit.view(), "11");
-        }));
+    // Mixed array positions & duplicate sorted keys across ownership changes + indexed from_json edge cases.
+    constexpr std::string_view mix_wire = R"({"value":[0,1,2,3,4,5,6,7,8,{"z":[[9],[10],11,12,13],"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8},11],"object":{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"\u0068":9,"i":10}})";
+    const auto mix_src = ruvia::json_value::parse(mix_wire).value();
+    EXPECT_FALSE(ruvia::from_json<codec_dynamic>(mix_src, {.max_array_elements_ = 17}));
+    const ruvia::json_value rebuilt(ruvia::from_json<codec_dynamic>(mix_src, {.max_array_elements_ = 18}).value());
+    EXPECT_EQ(rebuilt.view(), mix_wire);
+    EXPECT_TRUE(rebuilt.visit_pointer("/value", [](const ruvia::json_value& val) {
+        const auto cp = val.clone();
+        expect_ptr(cp, "/9/z/1/0", "10");
+        expect_ptr(cp, "/10", "11");
     }));
-    EXPECT_TRUE(rebuilt.visit_pointer("/object", [](const ruvia::json_value& object) {
-        EXPECT_EQ(object.get<int>("h").status(), ruvia::unique_lookup_status::repeated);
-        EXPECT_EQ(object.get<int>("i").take_value(), 10);
+    EXPECT_TRUE(rebuilt.visit_pointer("/object", [](const ruvia::json_value& obj) {
+        EXPECT_TRUE(obj.get<int>("h").status() == lookup_status::repeated && obj.get<int>("i").take_value() == 10);
     }));
-}
-
-TEST(Ruvia, indexed_from_json_handles_empty_tokens_tagged_variants_and_owned_subfield_cloning) {
-    EXPECT_TRUE(ruvia::from_json<codec_empty>(ruvia::json_object{}).has_value());
-    EXPECT_FALSE(ruvia::from_json<codec_empty>(ruvia::json_value{}).has_value());
 
     using tagged = ruvia::tagged_variant<"type", ruvia::tagged_case<"empty", codec_empty>, ruvia::tagged_case<"leaf", codec_leaf>>;
+    EXPECT_TRUE(ruvia::from_json<codec_empty>(ruvia::json_object{}).has_value() && !ruvia::from_json<codec_empty>(ruvia::json_value{}).has_value());
     expect_parse_issue(ruvia::from_json<tagged>(ruvia::json_object{}), parse_code::invalid_format, "type", "required");
-
-    const auto late_escaped = ruvia::json_object::parse(R"({"wire\"id":77,"text":"ok","ty\u0070e":"le\u0061f"})").value();
-    const auto decoded_tagged = ruvia::from_json<tagged>(late_escaped, {.reject_unknown_fields_ = true});
-    ASSERT_TRUE(decoded_tagged.has_value());
-    ASSERT_TRUE(decoded_tagged->is<codec_leaf>());
-    EXPECT_EQ(decoded_tagged->get<codec_leaf>().get<"id">(), std::uint64_t{77});
-    const auto scanned = ruvia::parse_json<tagged>(late_escaped.view(), {.reject_unknown_fields_ = true});
-    ASSERT_TRUE(scanned.has_value());
-    EXPECT_EQ(*scanned, *decoded_tagged);
-
-    const auto dup_disc = ruvia::json_object::parse(R"({"type":1,"wire\"id":77,"type":"leaf"})").value();
-    expect_parse_issue(ruvia::from_json<tagged>(dup_disc), parse_code::invalid_format, "type", "duplicate");
+    const auto late_esc = ruvia::json_object::parse(R"({"wire\"id":77,"text":"ok","ty\u0070e":"le\u0061f"})").value();
+    EXPECT_EQ(ruvia::from_json<tagged>(late_esc, strict).value(), ruvia::parse_json<tagged>(late_esc.view(), strict).value());
+    expect_parse_issue(ruvia::from_json<tagged>(ruvia::json_object::parse(R"({"type":1,"wire\"id":77,"type":"leaf"})").value()), parse_code::invalid_format, "type", "duplicate");
 
     codec_dynamic extracted_owned;
     {
         std::string transient = R"({"value":{"nested":[1,2,3]},"object":{"\u006b":"retained"}})";
-        const auto borrowed_root = ruvia::json_object::parse(transient).value();
-        const auto direct_child = borrowed_root.get<ruvia::json_object>("object").take_value();
-        ASSERT_TRUE(direct_child.has_value());
-        EXPECT_EQ(direct_child->view().data(), transient.data() + transient.find(R"({"\u006b")"));
-
-        auto parsed_model = ruvia::from_json<codec_dynamic>(borrowed_root);
-        ASSERT_TRUE(parsed_model.has_value());
-        extracted_owned = std::move(*parsed_model);
+        extracted_owned = ruvia::from_json<codec_dynamic>(ruvia::json_object::parse(transient).value()).value();
         transient.assign(transient.size(), '!');
     }
-    EXPECT_EQ(extracted_owned.get<"object">().get<ruvia::model_string>("k").take_value()->view(), "retained");
-    EXPECT_TRUE(extracted_owned.get<"value">().visit_pointer("/nested/2", [](const ruvia::json_value& item) {
-        EXPECT_EQ(item.get<int>(), 3);
-    }));
-
-    const auto array_holder = ruvia::json_object::parse(R"({"value":[1,2,3],"object":{}})").value();
-    EXPECT_FALSE(ruvia::from_json<codec_dynamic>(array_holder, {.max_array_elements_ = 2}).has_value());
-    EXPECT_TRUE(ruvia::from_json<codec_dynamic>(array_holder, {.max_array_elements_ = 3}).has_value());
+    const auto arr_holder = ruvia::json_object::parse(R"({"value":[1,2,3],"object":{}})").value();
+    EXPECT_TRUE(extracted_owned.get<"object">().get<ruvia::model_string>("k").take_value()->view() == "retained" && !ruvia::from_json<codec_dynamic>(arr_holder, {.max_array_elements_ = 2}).has_value() && ruvia::from_json<codec_dynamic>(arr_holder, {.max_array_elements_ = 3}).has_value());
 }

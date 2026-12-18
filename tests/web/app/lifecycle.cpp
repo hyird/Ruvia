@@ -1,31 +1,14 @@
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstddef>
-#include <cstdint>
-#include <exception>
 #include <limits>
-#include <mutex>
-#include <optional>
 #include <semaphore>
-#include <string>
-#include <string_view>
-#include <thread>
-#include <utility>
 #include <vector>
 
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
 #include <asio/socket_base.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
-#include "ruvia/context.h"
 #include "ruvia/controller.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
@@ -35,41 +18,33 @@
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
 #endif
-namespace lifecycle_test {
 
+namespace lifecycle_test {
 using namespace std::chrono_literals;
+using ruvia::test::app_run;
 
 struct shared_state final {
     std::counting_semaphore<16> started_{0};
     std::atomic<unsigned> stop_hooks_{};
-    std::atomic<bool> slow_entered_{};
-    std::atomic<bool> release_slow_{};
-    std::atomic<bool> slow_saw_stop_{};
-    std::atomic<bool> stuck_entered_{};
-    std::atomic<bool> stuck_cancelled_{};
-    std::atomic<bool> upgrade_held_{};
-    std::atomic<bool> upgrade_handler_ran_{};
-    std::atomic<bool> socket_open_{};
-    std::atomic<bool> tunnel_open_{};
+    std::atomic<bool> slow_entered_{}, release_slow_{}, slow_saw_stop_{};
+    std::atomic<bool> stuck_entered_{}, stuck_cancelled_{};
+    std::atomic<bool> upgrade_held_{}, upgrade_handler_ran_{}, socket_open_{}, tunnel_open_{};
 };
 
 shared_state& state() {
-    static shared_state value;
-    return value;
+    static shared_state v;
+    return v;
 }
 
-// Holds an upgrade inside its route chain until stop, polling on the worker
-// so the worker keeps serving lifecycle controls meanwhile.
 class held_upgrade final {
 public:
-    ruvia::task<void> invoke(ruvia::context& context, ruvia::next& next_value) {
-        auto& state_value = state();
-        state_value.upgrade_held_ = true;
-        const auto stop = context.stop_token();
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
+        state().upgrade_held_ = true;
+        const auto stop = c.stop_token();
         while (!stop.stop_requested()) {
-            (void)co_await ruvia::sleep_for(context.worker(), 1ms, stop);
+            (void)co_await ruvia::sleep_for(c.worker(), 1ms, stop);
         }
-        co_await next_value();
+        co_await next();
     }
 };
 
@@ -84,68 +59,54 @@ public:
     RUVIA_CONNECT("lifecycle-target.test:443", echo_tunnel);
     RUVIA_ROUTES_END
 
-    ruvia::task<ruvia::http_response> fast(ruvia::context& context) {
-        co_return context.text(std::string_view("fast"));
+    ruvia::task<ruvia::http_response> fast(ruvia::context& c) {
+        co_return c.text(std::string_view("fast"));
     }
-
-    // Finishes once the test releases it or the worker stops, polling on the
-    // worker so the worker keeps serving lifecycle controls meanwhile.
-    ruvia::task<ruvia::http_response> slow(ruvia::context& context) {
-        auto& state_value = state();
-        state_value.slow_entered_ = true;
-        const auto stop = context.stop_token();
-        while (!state_value.release_slow_.load() && !stop.stop_requested()) {
-            (void)co_await ruvia::sleep_for(context.worker(), 1ms, stop);
+    ruvia::task<ruvia::http_response> slow(ruvia::context& c) {
+        auto& s = state();
+        s.slow_entered_ = true;
+        const auto stop = c.stop_token();
+        while (!s.release_slow_.load() && !stop.stop_requested()) {
+            (void)co_await ruvia::sleep_for(c.worker(), 1ms, stop);
         }
-        state_value.slow_saw_stop_ = stop.stop_requested();
-        co_return context.text(std::string_view("slow-done"));
+        s.slow_saw_stop_ = stop.stop_requested();
+        co_return c.text(std::string_view("slow-done"));
     }
-
-    // Ends only on its stop token.
-    ruvia::task<ruvia::http_response> stuck(ruvia::context& context) {
-        auto& state_value = state();
-        state_value.stuck_entered_ = true;
-        const auto result = co_await ruvia::sleep_for(context.worker(), 1h, context.stop_token());
-        state_value.stuck_cancelled_ = result == ruvia::sleep_status::cancelled;
-        co_return context.text(std::string_view("stuck-done"));
+    ruvia::task<ruvia::http_response> stuck(ruvia::context& c) {
+        auto& s = state();
+        s.stuck_entered_ = true;
+        s.stuck_cancelled_ = co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token()) == ruvia::sleep_status::cancelled;
+        co_return c.text(std::string_view("stuck-done"));
     }
-
-    // Lives until the peer ends the session.
-    ruvia::task<void> held_socket(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
+    ruvia::task<void> held_socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
         state().upgrade_handler_ran_ = true;
         try {
-            while (co_await websocket_value.read()) {
+            while (co_await ws.read()) {
             }
         } catch (...) {
         }
     }
-
-    // Reads until the session ends.
-    ruvia::task<void> open_socket(ruvia::upgraded_context&, ruvia::websocket& websocket_value) {
+    ruvia::task<void> open_socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
         state().socket_open_ = true;
         try {
-            while (co_await websocket_value.read()) {
+            while (co_await ws.read()) {
             }
         } catch (...) {
         }
     }
-
-    // Echoes until the peer ends its send direction.
-    ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel_value) {
+    ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
         state().tunnel_open_ = true;
-        while (auto bytes = co_await tunnel_value.read()) {
-            co_await tunnel_value.write(*bytes);
+        while (auto b = co_await t.read()) {
+            co_await t.write(*b);
         }
-        co_await tunnel_value.finish();
+        co_await t.finish();
     }
 };
 
-// Hooks accumulate on the process-wide application, so every case shares one set.
 void install_hooks() {
     static std::once_flag once;
     std::call_once(once, [] {
-        ruvia::app()
-            .add_start_hook([] {
+        ruvia::app().add_start_hook([] {
             state().started_.release();
         }).add_stop_hook([] {
             state().stop_hooks_.fetch_add(1);
@@ -153,434 +114,266 @@ void install_hooks() {
     });
 }
 
-using ruvia::test::app_run;
-
-// Appends received bytes until `done` holds or the peer ends the stream.
-// Returns true when the peer ended it.
-template <typename predicate_type>
-bool read_until(asio::ip::tcp::socket& socket, std::string& received, predicate_type&& done, std::chrono::milliseconds limit = 5s) {
-    socket.non_blocking(true);
-    const auto deadline = std::chrono::steady_clock::now() + limit;
-    std::array<char, 1024> buffer;
-    while (!done(received) && std::chrono::steady_clock::now() < deadline) {
-        asio::error_code error;
-        const auto size = socket.read_some(asio::buffer(buffer), error);
-        received.append(buffer.data(), size);
-        if (error == asio::error::would_block || error == asio::error::try_again) {
+template <typename pred_t>
+bool read_until(asio::ip::tcp::socket& s, std::string& rx, pred_t&& done, std::chrono::milliseconds limit = 5s) {
+    s.non_blocking(true);
+    const auto dl = std::chrono::steady_clock::now() + limit;
+    std::array<char, 1024> buf{};
+    while (!done(rx) && std::chrono::steady_clock::now() < dl) {
+        asio::error_code ec;
+        rx.append(buf.data(), s.read_some(asio::buffer(buf), ec));
+        if (ec == asio::error::would_block || ec == asio::error::try_again) {
             std::this_thread::sleep_for(1ms);
             continue;
         }
-        if (error) {
+        if (ec) {
             return true;
         }
     }
     return false;
 }
 
-bool read_to_end(asio::ip::tcp::socket& socket, std::string& received, std::chrono::milliseconds limit = 5s) {
-    return read_until(socket, received, [](const std::string&) {
+bool read_to_end(asio::ip::tcp::socket& s, std::string& rx, std::chrono::milliseconds limit = 5s) {
+    return read_until(s, rx, [](const std::string&) {
         return false;
     }, limit);
 }
 
-// The bytes after the response head, or empty while the head is incomplete.
-[[nodiscard]] std::string_view after_head(std::string_view received) {
-    const auto head_end = received.find("\r\n\r\n");
-    return head_end == std::string_view::npos ? std::string_view{} : received.substr(head_end + 4);
+std::string_view after_head(std::string_view rx) {
+    const auto p = rx.find("\r\n\r\n");
+    return p == std::string_view::npos ? std::string_view{} : rx.substr(p + 4);
 }
 
-void send(asio::ip::tcp::socket& socket, std::string_view bytes) {
-    asio::write(socket, asio::buffer(bytes));
+void send(asio::ip::tcp::socket& s, std::string_view bytes) {
+    asio::write(s, asio::buffer(bytes));
 }
 
-void send_websocket_upgrade(asio::ip::tcp::socket& socket, std::string_view path) {
-    send(socket, "GET ");
-    send(socket, path);
-    send(socket,
-        " HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+void send_ws_upgrade(asio::ip::tcp::socket& s, std::string_view path) {
+    send(s, "GET " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
 }
+
+struct app_session final {
+    asio::io_context io_;
+    ruvia::test::tcp_port_reservation res_{io_};
+    asio::ip::tcp::endpoint ep_{res_.endpoint()};
+    ruvia::application& app_{ruvia::app()};
+    std::optional<app_run> run_;
+
+    app_session(std::size_t workers, ruvia::server_config cfg) {
+        install_hooks();
+        app_.set_workers({.worker_count_ = workers}).set_server_config(cfg).set_listeners({{.address_ = "127.0.0.1", .http_ = ep_.port()}});
+        run_.emplace(app_);
+        EXPECT_TRUE(state().started_.try_acquire_for(3s));
+    }
+    ~app_session() {
+        stop();
+    }
+    void stop() {
+        if (run_) {
+            app_.request_stop();
+            run_->join();
+            EXPECT_TRUE(run_->failure() == nullptr);
+            run_.reset();
+        }
+    }
+};
 
 TEST(Ruvia, app_multi_worker_restarts_after_idle_connections_and_pending_accepts) {
     install_hooks();
     auto& app = ruvia::app();
     asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
+    ruvia::test::tcp_port_reservation res(io);
+    const auto ep = res.endpoint();
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
-        app.set_workers({.worker_count_ = 2}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64});
-        app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
+        app.set_workers({.worker_count_ = 2}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 64}).set_listeners({{.address_ = "127.0.0.1", .http_ = ep.port()}});
         app_run run(app);
         EXPECT_TRUE(state().started_.try_acquire_for(3s));
-        EXPECT_EQ(app.worker_refs().size(), std::size_t{2});
-        std::vector<asio::ip::tcp::socket> idle{};
+        EXPECT_EQ(app.worker_refs().size(), 2U);
+        std::vector<asio::ip::tcp::socket> idle;
         if (cycle != 0) {
-            // Connecting without sending data must not hold up later accepts.
             for (unsigned i = 0; i < 16; ++i) {
                 idle.emplace_back(io);
-                idle.back().connect(endpoint);
+                idle.back().connect(ep);
             }
             for (unsigned i = 0; i < 24; ++i) {
                 asio::ip::tcp::socket aborted(io);
-                aborted.connect(endpoint);
+                aborted.connect(ep);
                 aborted.set_option(asio::socket_base::linger(true, 0));
                 aborted.close();
             }
-            std::vector<asio::ip::tcp::socket> requests{};
+            std::vector<asio::ip::tcp::socket> reqs;
             for (unsigned i = 0; i < 24; ++i) {
-                requests.emplace_back(io);
-                requests.back().connect(endpoint);
-                send(requests.back(), "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                reqs.emplace_back(io);
+                reqs.back().connect(ep);
+                send(reqs.back(), "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             }
-            for (auto& socket : requests) {
-                std::string response{};
-                EXPECT_TRUE(read_to_end(socket, response));
-                EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
-                EXPECT_TRUE(response.ends_with("fast"));
+            for (auto& s : reqs) {
+                std::string resp;
+                EXPECT_TRUE(read_to_end(s, resp) && resp.starts_with("HTTP/1.1 200 ") && resp.ends_with("fast"));
             }
         }
-        // Cycle zero stops with no client; later cycles also retire connected
-        // peers that never sent a request. Rebinding the port exercises reuse.
         app.request_stop();
         run.join();
         EXPECT_TRUE(run.failure() == nullptr);
-        for (auto& socket : idle) {
-            std::string response{};
-            EXPECT_TRUE(read_to_end(socket, response));
-            EXPECT_TRUE(response.empty());
+        for (auto& s : idle) {
+            std::string resp;
+            EXPECT_TRUE(read_to_end(s, resp) && resp.empty());
         }
-        EXPECT_TRUE(app.worker_refs().empty());
-        EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
+        EXPECT_TRUE(app.worker_refs().empty() && app.stats().active_connections_ == 0U);
         asio::ip::tcp::socket stopped(io);
-        asio::error_code error;
-        stopped.connect(endpoint, error);
-        EXPECT_TRUE(error == asio::error::connection_refused);
+        asio::error_code ec;
+        stopped.connect(ep, ec);
+        EXPECT_EQ(ec, asio::error::connection_refused);
     }
 }
 
 TEST(Ruvia, app_unsigned_max_timeouts_preserve_response_delivery) {
-    install_hooks();
-    auto& app = ruvia::app();
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
     const auto huge = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()};
-    app.set_workers({.worker_count_ = 1}).set_server_config({.idle_timeout_ = huge, .connection_scan_interval_ = huge, .request_header_timeout_ = huge, .request_body_timeout_ = huge, .header_completion_timeout_ = huge, .body_completion_timeout_ = huge, .write_timeout_ = huge});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-    app_run run(app);
-    ASSERT_TRUE(state().started_.try_acquire_for(3s));
-    asio::ip::tcp::socket client(io);
-    client.connect(endpoint);
-    send(client, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    std::string response{};
-    EXPECT_TRUE(read_to_end(client, response));
-    EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(response.ends_with("fast"));
-    client.close();
-    app.request_stop();
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
+    app_session sess(1, {.idle_timeout_ = huge, .connection_scan_interval_ = huge, .request_header_timeout_ = huge, .request_body_timeout_ = huge, .header_completion_timeout_ = huge, .body_completion_timeout_ = huge, .write_timeout_ = huge});
+    asio::ip::tcp::socket cli(sess.io_);
+    cli.connect(sess.ep_);
+    send(cli, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    std::string resp;
+    EXPECT_TRUE(read_to_end(cli, resp) && resp.starts_with("HTTP/1.1 200 ") && resp.ends_with("fast"));
+    cli.close();
 }
 
-// A stop disconnects directly, with no drain phase: an idle keep-alive
-// connection, a connection still sending its request head and one with a
-// request in flight all close at once without a response, the in-flight
-// handler observes its stop token, and the stop hooks run once.
-TEST(Ruvia, app_stop_closes_every_connection_at_once) {
-    install_hooks();
-    auto& app = ruvia::app();
-    auto& state_value = state();
-    state_value.slow_entered_ = false;
-    state_value.release_slow_ = false;
-    state_value.slow_saw_stop_ = false;
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-    const auto stop_hooks = state_value.stop_hooks_.load();
+TEST(Ruvia, app_stop_closes_http_upgrades_websockets_and_tunnels_at_once) {
+    auto& st = state();
+    st.slow_entered_ = st.release_slow_ = st.slow_saw_stop_ = false;
+    st.upgrade_held_ = st.upgrade_handler_ran_ = st.socket_open_ = st.tunnel_open_ = false;
+    const auto stop_before = st.stop_hooks_.load();
+    app_session sess(1, {.connection_scan_interval_ = 5ms});
 
-    app_run run(app);
-    EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
-
-    // An idle keep-alive connection, after one served request.
-    asio::ip::tcp::socket idle(io);
-    idle.connect(endpoint);
+    // 1) Idle keep-alive HTTP connection.
+    asio::ip::tcp::socket idle(sess.io_);
+    idle.connect(sess.ep_);
     send(idle, "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    std::string idle_response{};
-    EXPECT_TRUE(!read_until(idle, idle_response, [](const std::string& value) {
-        return value.ends_with("fast");
+    std::string idle_resp;
+    EXPECT_FALSE(read_until(idle, idle_resp, [](const std::string& v) {
+        return v.ends_with("fast");
     }));
-    EXPECT_TRUE(idle_response.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(idle_resp.starts_with("HTTP/1.1 200 "));
 
-    asio::ip::tcp::socket partial(io);
-    partial.connect(endpoint);
+    // 2) Partial head & 3) in-flight /slow.
+    asio::ip::tcp::socket partial(sess.io_), busy(sess.io_);
+    partial.connect(sess.ep_);
     send(partial, "GET /fa");
-
-    asio::ip::tcp::socket busy(io);
-    busy.connect(endpoint);
+    busy.connect(sess.ep_);
     send(busy, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    ruvia::test::wait_until([&] {
-        return state_value.slow_entered_.load();
-    }, 3s);
-    ruvia::test::wait_until([&] {
-        return app.stats().active_connections_ == 3;
-    }, 3s);
 
-    const auto stop_started = std::chrono::steady_clock::now();
-    app.request_stop();
-    for (auto* socket : {&idle, &partial, &busy}) {
-        std::string rest{};
-        EXPECT_TRUE(read_to_end(*socket, rest, 3s));
-        EXPECT_TRUE(rest.empty());
-    }
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
-    EXPECT_TRUE(std::chrono::steady_clock::now() - stop_started < 3s);
-    EXPECT_TRUE(state_value.slow_saw_stop_.load());
-    EXPECT_EQ(state_value.stop_hooks_.load(), stop_hooks + 1);
-    EXPECT_EQ(app.stats().active_connections_, std::size_t{0});
-}
+    // 4) Upgrade held inside middleware chain (must close without 101 and never run handler).
+    asio::ip::tcp::socket held_ws(sess.io_);
+    held_ws.connect(sess.ep_);
+    send_ws_upgrade(held_ws, "/held-socket");
 
-// An upgrade still inside its route chain when the stop begins is never
-// established: its connection closes without a 101 and the session handler
-// never runs.
-TEST(Ruvia, app_stop_closes_an_upgrade_still_in_its_route_chain) {
-    install_hooks();
-    auto& app = ruvia::app();
-    auto& state_value = state();
-    state_value.upgrade_held_ = false;
-    state_value.upgrade_handler_ran_ = false;
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-
-    app_run run(app);
-    EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
-    asio::ip::tcp::socket upgrading(io);
-    upgrading.connect(endpoint);
-    send_websocket_upgrade(upgrading, "/held-socket");
-    ruvia::test::wait_until([&] {
-        return state_value.upgrade_held_.load();
-    }, 3s);
-
-    const auto stop_started = std::chrono::steady_clock::now();
-    app.request_stop();
-    std::string received{};
-    EXPECT_TRUE(read_to_end(upgrading, received, 3s));
-    EXPECT_TRUE(received.empty());
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
-    EXPECT_TRUE(!state_value.upgrade_handler_ran_.load());
-    EXPECT_TRUE(std::chrono::steady_clock::now() - stop_started < 3s);
-}
-
-// An established WebSocket session is closed at once, without a Close
-// handshake: nothing follows the 101 response before the connection ends.
-TEST(Ruvia, app_stop_closes_websockets_without_close_handshake) {
-    install_hooks();
-    auto& app = ruvia::app();
-    auto& state_value = state();
-    state_value.socket_open_ = false;
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-
-    app_run run(app);
-    EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
-    asio::ip::tcp::socket client(io);
-    client.connect(endpoint);
-    send_websocket_upgrade(client, "/socket");
-    std::string received{};
-    EXPECT_TRUE(!read_until(client, received, [](const std::string& value) {
-        return value.find("\r\n\r\n") != std::string::npos;
+    // 5) Established WebSocket (must close without Close frame after 101).
+    asio::ip::tcp::socket ws(sess.io_);
+    ws.connect(sess.ep_);
+    send_ws_upgrade(ws, "/socket");
+    std::string ws_rx;
+    EXPECT_FALSE(read_until(ws, ws_rx, [](const std::string& v) {
+        return v.find("\r\n\r\n") != std::string::npos;
     }));
-    EXPECT_TRUE(received.starts_with("HTTP/1.1 101 "));
-    ruvia::test::wait_until([&] {
-        return state_value.socket_open_.load();
-    }, 3s);
+    EXPECT_TRUE(ws_rx.starts_with("HTTP/1.1 101 "));
 
-    const auto stop_started = std::chrono::steady_clock::now();
-    app.request_stop();
-    EXPECT_TRUE(read_to_end(client, received, 3s));
-    EXPECT_TRUE(after_head(received).empty());
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
-    EXPECT_TRUE(std::chrono::steady_clock::now() - stop_started < 3s);
-}
-
-// A tunnel has no in-band close signal and is not waited for: the stop
-// closes it at once, while its peer still holds it open.
-TEST(Ruvia, app_stop_closes_tunnels_at_once) {
-    install_hooks();
-    auto& app = ruvia::app();
-    auto& state_value = state();
-    state_value.tunnel_open_ = false;
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-
-    app_run run(app);
-    EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
-    asio::ip::tcp::socket tunnel(io);
-    tunnel.connect(endpoint);
+    // 6) Established CONNECT tunnel (must echo "ping" then close immediately on stop).
+    asio::ip::tcp::socket tunnel(sess.io_);
+    tunnel.connect(sess.ep_);
     send(tunnel, "CONNECT lifecycle-target.test:443 HTTP/1.1\r\nHost: lifecycle-target.test:443\r\n\r\n");
-    std::string head{};
-    EXPECT_TRUE(!read_until(tunnel, head, [](const std::string& value) {
-        return value.ends_with("\r\n\r\n");
+    std::string tun_head, echoed;
+    EXPECT_FALSE(read_until(tunnel, tun_head, [](const std::string& v) {
+        return v.ends_with("\r\n\r\n");
     }));
-    EXPECT_TRUE(head.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(tun_head.starts_with("HTTP/1.1 200 "));
     ruvia::test::wait_until([&] {
-        return state_value.tunnel_open_.load();
+        return st.slow_entered_.load() && st.upgrade_held_.load() && st.socket_open_.load() && st.tunnel_open_.load() && sess.app_.stats().active_connections_ == 6;
     }, 3s);
     send(tunnel, "ping");
-    std::string echoed{};
-    EXPECT_TRUE(!read_until(tunnel, echoed, [](const std::string& value) {
-        return value.size() >= 4;
+    EXPECT_FALSE(read_until(tunnel, echoed, [](const std::string& v) {
+        return v.size() >= 4;
     }));
-    EXPECT_EQ(echoed, std::string("ping"));
+    EXPECT_EQ(echoed, "ping");
 
-    const auto stop_started = std::chrono::steady_clock::now();
-    app.request_stop();
-    std::string rest{};
-    EXPECT_TRUE(read_to_end(tunnel, rest, 3s));
-    EXPECT_TRUE(rest.empty());
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
-    EXPECT_TRUE(std::chrono::steady_clock::now() - stop_started < 3s);
+    const auto t0 = std::chrono::steady_clock::now();
+    sess.app_.request_stop();
+    for (auto* s : {&idle, &partial, &busy, &held_ws, &tunnel}) {
+        std::string rest;
+        EXPECT_TRUE(read_to_end(*s, rest, 3s) && rest.empty());
+    }
+    EXPECT_TRUE(read_to_end(ws, ws_rx, 3s) && after_head(ws_rx).empty());
+    sess.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 3s);
+    EXPECT_TRUE(st.slow_saw_stop_.load() && !st.upgrade_handler_ran_.load());
+    EXPECT_EQ(st.stop_hooks_.load(), stop_before + 1);
+    EXPECT_EQ(sess.app_.stats().active_connections_, 0U);
 }
 
-// At max_connections_per_worker_, a new connection takes the slot of the
-// connection idle longest between requests, whose socket closes; only when no
-// connection is idle is the new one refused.
 TEST(Ruvia, app_connection_cap_evicts_the_oldest_idle_connection) {
-    install_hooks();
-    auto& app = ruvia::app();
-    auto& state_value = state();
-    state_value.stuck_entered_ = false;
-    state_value.slow_entered_ = false;
-    state_value.release_slow_ = false;
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 2});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-
-    app_run run(app);
-    EXPECT_TRUE(state_value.started_.try_acquire_for(3s));
-    const auto served = [](asio::ip::tcp::socket& socket) {
-        send(socket, "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        std::string response{};
-        const bool ended = read_until(socket, response, [](const std::string& value) {
-            return value.ends_with("fast");
-        });
-        return !ended && response.starts_with("HTTP/1.1 200 ");
+    auto& st = state();
+    st.stuck_entered_ = st.slow_entered_ = st.release_slow_ = false;
+    app_session sess(1, {.connection_scan_interval_ = 5ms, .max_connections_per_worker_ = 2});
+    const auto served = [](asio::ip::tcp::socket& s) {
+        send(s, "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        std::string resp;
+        return !read_until(s, resp, [](const std::string& v) {
+            return v.ends_with("fast");
+        }) &&
+            resp.starts_with("HTTP/1.1 200 ");
     };
-    asio::ip::tcp::socket oldest(io);
-    oldest.connect(endpoint);
+    asio::ip::tcp::socket oldest(sess.io_), newer(sess.io_), admitted(sess.io_), refused(sess.io_);
+    oldest.connect(sess.ep_);
     EXPECT_TRUE(served(oldest));
-    asio::ip::tcp::socket newer(io);
-    newer.connect(endpoint);
+    newer.connect(sess.ep_);
     EXPECT_TRUE(served(newer));
     ruvia::test::wait_until([&] {
-        return app.stats().active_connections_ == 2;
+        return sess.app_.stats().active_connections_ == 2;
     }, 3s);
-
-    asio::ip::tcp::socket admitted(io);
-    admitted.connect(endpoint);
-    EXPECT_TRUE(served(admitted));
-    std::string evicted{};
-    EXPECT_TRUE(read_to_end(oldest, evicted));
-    EXPECT_TRUE(evicted.empty());
-    EXPECT_TRUE(served(newer));
-    EXPECT_EQ(app.stats().connections_refused_, std::size_t{0});
-
-    // With a request in flight on both, no connection is idle.
+    admitted.connect(sess.ep_);
+    std::string evicted, rej;
+    EXPECT_TRUE(served(admitted) && read_to_end(oldest, evicted) && evicted.empty() && served(newer) && sess.app_.stats().connections_refused_ == 0U);
     send(newer, "GET /stuck HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    ruvia::test::wait_until([&] {
-        return state_value.stuck_entered_.load();
-    }, 3s);
     send(admitted, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
     ruvia::test::wait_until([&] {
-        return state_value.slow_entered_.load();
+        return st.stuck_entered_.load() && st.slow_entered_.load();
     }, 3s);
-    asio::ip::tcp::socket refused(io);
-    refused.connect(endpoint);
-    std::string refused_bytes{};
-    EXPECT_TRUE(read_to_end(refused, refused_bytes));
-    EXPECT_TRUE(refused_bytes.empty());
-    EXPECT_EQ(app.stats().connections_refused_, std::size_t{1});
-
-    app.request_stop();
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
+    refused.connect(sess.ep_);
+    EXPECT_TRUE(read_to_end(refused, rej) && rej.empty() && sess.app_.stats().connections_refused_ == 1U);
 }
 
-// Connection timeouts never fire early because of the scanner's coarse clock,
-// even when the scan interval exceeds the timeout, and they still fire.
 TEST(Ruvia, app_connection_timeouts_honor_coarse_scan_clock) {
-    install_hooks();
-    auto& app = ruvia::app();
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
     constexpr auto header_timeout = 200ms;
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 300ms, .request_header_timeout_ = header_timeout});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
-
-    app_run run(app);
-    EXPECT_TRUE(state().started_.try_acquire_for(3s));
-
-    // A head trickling in every 10 ms, 20x inside the header timeout, stays
-    // active across several scans.
-    asio::ip::tcp::socket active(io);
-    active.connect(endpoint);
+    app_session sess(1, {.connection_scan_interval_ = 300ms, .request_header_timeout_ = header_timeout});
+    asio::ip::tcp::socket active(sess.io_);
+    active.connect(sess.ep_);
     send(active, "GET /fast HTTP/1.1\r\nHost: localhost\r\nX-Pad: ");
     for (int i = 0; i < 120; ++i) {
         std::this_thread::sleep_for(10ms);
         send(active, "a");
     }
     send(active, "\r\n\r\n");
-    std::string response{};
-    EXPECT_TRUE(!read_until(active, response, [](const std::string& value) {
-        return value.ends_with("fast");
+    std::string resp;
+    EXPECT_FALSE(read_until(active, resp, [](const std::string& v) {
+        return v.ends_with("fast");
     }));
-    EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
+    EXPECT_TRUE(resp.starts_with("HTTP/1.1 200 "));
 
-    // A connection that sends nothing is closed, but not before its timeout.
-    const auto connected = std::chrono::steady_clock::now();
-    asio::ip::tcp::socket silent(io);
-    silent.connect(endpoint);
-    std::string silent_bytes{};
-    EXPECT_TRUE(read_to_end(silent, silent_bytes, 5s));
-    EXPECT_TRUE(std::chrono::steady_clock::now() - connected >= header_timeout);
-    EXPECT_TRUE(silent_bytes.empty());
-
-    app.request_stop();
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
+    const auto t0 = std::chrono::steady_clock::now();
+    asio::ip::tcp::socket silent(sess.io_);
+    silent.connect(sess.ep_);
+    std::string bytes;
+    EXPECT_TRUE(read_to_end(silent, bytes, 5s) && bytes.empty());
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, header_timeout);
 }
 
 #ifdef RUVIA_ENABLE_REDIS
-
-// A stop while a worker capability is still connecting cancels startup: run()
-// returns normally, and no worker handle was published before readiness.
 TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     install_hooks();
     auto& app = ruvia::app();
     asio::io_context io;
-    // Accepts the Redis connection and never answers its AUTH.
     asio::ip::tcp::acceptor silent_redis(io, {asio::ip::address_v4::loopback(), 0});
-    ruvia::test::tcp_port_reservation reservation(io);
-    const auto endpoint = reservation.endpoint();
-    app.set_workers({.worker_count_ = 1});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port()}});
+    ruvia::test::tcp_port_reservation res(io);
+    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .http_ = res.endpoint().port()}});
     app.install(ruvia::use_redis({.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}));
 #ifdef RUVIA_ENABLE_DATABASE
 #ifdef RUVIA_ENABLE_MARIADB
@@ -588,29 +381,22 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
 #else
     constexpr auto driver = ruvia::db_driver::postgresql;
 #endif
-    // Even a provider retained by SQL must be cancelled during startup.
-    app.install(ruvia::use_db(ruvia::db_registration_config{
-        .config_ = {.driver_ = driver},
-        .query_cache_ = ruvia::db_query_cache_registration{},
-    }));
+    app.install(ruvia::use_db(ruvia::db_registration_config{.config_ = {.driver_ = driver}, .query_cache_ = ruvia::db_query_cache_registration{}}));
 #endif
-
     std::optional<app_run> run(std::in_place, app);
     silent_redis.non_blocking(true);
     asio::ip::tcp::socket peer(io);
     ruvia::test::wait_until([&] {
-        asio::error_code error;
-        silent_redis.accept(peer, error);
-        return !error;
+        asio::error_code ec;
+        silent_redis.accept(peer, ec);
+        return !ec;
     }, 3s);
-    std::string auth{};
-    EXPECT_TRUE(!read_until(peer, auth, [](const std::string& value) {
-        return !value.empty();
+    std::string auth;
+    EXPECT_FALSE(read_until(peer, auth, [](const std::string& v) {
+        return !v.empty();
     }));
-    EXPECT_TRUE(!auth.empty());
-    EXPECT_TRUE(app.worker_refs().empty());
-    EXPECT_TRUE(!app.worker_for(std::uint64_t{0}).valid());
-
+    EXPECT_FALSE(auth.empty());
+    EXPECT_TRUE(app.worker_refs().empty() && !app.worker_for(std::uint64_t{0}).valid());
     app.request_stop();
     run->join();
     EXPECT_TRUE(run->failure() == nullptr);
@@ -623,32 +409,15 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
 #endif
 
 TEST(Ruvia, running_application_rejects_invalid_config_mutations_with_logic_error) {
-    auto& app = ruvia::app();
-    asio::io_context io;
-    ruvia::test::tcp_port_reservation reservation(io);
-    app.set_workers({.worker_count_ = 1});
-    app.set_listeners({{.address_ = "127.0.0.1", .http_ = reservation.endpoint().port()}});
-
-    std::atomic<bool> started{false};
-    app.add_start_hook([&started] {
-        started.store(true, std::memory_order_release);
-    });
-    app_run run(app);
-    ruvia::test::wait_until([&started] {
-        return started.load(std::memory_order_acquire);
-    }, 3s);
-
+    app_session sess(1, {});
+    auto& app = sess.app_;
     EXPECT_THROW(app.set_listeners(std::initializer_list<ruvia::listen_config>{}), std::logic_error);
     EXPECT_THROW(app.add_start_hook(nullptr), std::logic_error);
     EXPECT_THROW(app.add_stop_hook(nullptr), std::logic_error);
     EXPECT_THROW(app.set_static_root({}), std::logic_error);
     EXPECT_THROW(app.set_trusted_proxies({.cidrs_ = {"not-a-cidr"}}), std::logic_error);
     EXPECT_THROW(app.set_server_config({.max_connections_per_worker_ = 0}), std::logic_error);
-
-    app.request_stop();
-    run.join();
-    EXPECT_TRUE(run.failure() == nullptr);
-    app.clear_start_hooks();
+    EXPECT_THROW(app.set_callbacks({}), std::logic_error);
 }
 
 }  // namespace lifecycle_test

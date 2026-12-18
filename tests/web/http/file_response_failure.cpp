@@ -1,14 +1,11 @@
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <optional>
-#include <semaphore>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -18,6 +15,7 @@
 #include <asio/buffer.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
@@ -28,35 +26,24 @@
 #include "ruvia/http_server.h"
 #include "ruvia/router.h"
 #include "worker_task_fixture.h"
-// A file body that fails before its head is sent is answered with an error
-// response, and only real faults reach the connection failure channel. The
-// open a file response waits on, and every read after it, is bounded by
-// write_timeout_: a pool that cannot run it (here: its single thread held by
-// another request) does not pin the request. Without a blocking pool a file
-// response -- context::file or a standalone static_root_snapshot -- is a reported 503:
-// nothing opens the file on the worker.
 
 namespace file_response_failure_test {
 
 using namespace std::chrono_literals;
-
 constexpr auto write_timeout = 300ms;
 
-[[nodiscard]] const std::filesystem::path& failure_dir() {
-    static const ruvia::test::scoped_temp_directory directory("ruvia-file-response-failure");
-    return directory.path();
+const std::filesystem::path& failure_dir() {
+    static const ruvia::test::scoped_temp_directory dir("ruvia-file-response-failure");
+    return dir.path();
 }
 
-void write_file(const std::filesystem::path& path, std::string_view bytes) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+void write_file(const std::filesystem::path& p, std::string_view bytes) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
-std::atomic<bool> pool_held{false};
-std::atomic<bool> release_pool{false};
-std::atomic<std::size_t> reported_failures{0};
-std::atomic<std::size_t> reported_timeouts{0};
-std::atomic<std::size_t> reported_missing_pools{0};
+std::atomic<bool> pool_held{false}, release_pool{false};
+std::atomic<std::size_t> reported_failures{0}, reported_timeouts{0}, reported_missing_pools{0};
 std::unique_ptr<ruvia::static_root_snapshot> static_files;
 
 class file_failure_routes final {
@@ -67,74 +54,59 @@ class file_failure_routes final {
     RUVIA_GET("/file-failure/changed", changed);
     RUVIA_ROUTES_END
 
-    // Occupies the pool's only thread until the test releases it (bounded).
     ruvia::task<ruvia::http_response> hold_pool(ruvia::context& c) {
         auto held = co_await c.run_blocking([] {
             pool_held.store(true);
-            for (int wait = 0; wait < 10000 && !release_pool.load(); ++wait) {
+            for (int w = 0; w < 10000 && !release_pool.load(); ++w) {
                 std::this_thread::sleep_for(1ms);
             }
             return 0;
         });
-        static_cast<void>(std::move(held).take_value());
+        (void)std::move(held).take_value();
         co_return c.text("released");
     }
-
     ruvia::task<ruvia::http_response> file(ruvia::context& c) {
-        const auto path = failure_dir() / "body.bin";
-        co_return co_await c.file({.path_ = path});
+        const auto p = failure_dir() / "body.bin";
+        co_return co_await c.file({.path_ = p});
     }
-
     ruvia::task<ruvia::http_response> static_file(ruvia::context& c) {
         co_return co_await c.static_file(*static_files, {.relative_path_ = "asset.txt"});
     }
-
-    // Framed from the file's snapshot, then truncated before the transport
-    // reads it.
     ruvia::task<ruvia::http_response> changed(ruvia::context& c) {
-        const auto path = failure_dir() / "changed.bin";
-        write_file(path, std::string(4096, 'c'));
-        auto response = co_await c.file({.path_ = path});
-        write_file(path, "x");
-        co_return response;
+        const auto p = failure_dir() / "changed.bin";
+        write_file(p, std::string(4096, 'c'));
+        auto resp = co_await c.file({.path_ = p});
+        write_file(p, "x");
+        co_return resp;
     }
 };
 
-void record_failure(const ruvia::connection_failure_record& record) noexcept {
+void record_failure(const ruvia::connection_failure_record& rec) noexcept {
     reported_failures.fetch_add(1);
     try {
-        std::rethrow_exception(record.exception());
-    } catch (const std::system_error& error) {
-        if (error.code() == std::errc::timed_out) {
+        std::rethrow_exception(rec.exception());
+    } catch (const std::system_error& e) {
+        if (e.code() == std::errc::timed_out) {
             reported_timeouts.fetch_add(1);
-        } else if (error.code() == std::errc::operation_not_supported) {
+        } else if (e.code() == std::errc::operation_not_supported) {
             reported_missing_pools.fetch_add(1);
         }
     } catch (...) {
     }
 }
 
-std::string get(std::string_view target) {
-    std::string request("GET ");
-    request.append(target);
-    request.append(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    return request;
-}
-
-// Reads until the server closes the connection; nullopt when that takes
-// longer than `limit` (the socket is then shut down to end the read).
-[[nodiscard]] std::optional<std::string> read_to_close(asio::ip::tcp::socket& socket, std::chrono::milliseconds limit) {
-    auto reader = std::async(std::launch::async, [&socket] {
-        std::error_code error;
-        return ruvia::test::read_to_end(socket, error);
+std::optional<std::string> get_to_close(const asio::ip::tcp::endpoint& ep, std::string_view target) {
+    asio::io_context io;
+    asio::ip::tcp::socket s(io);
+    s.connect(ep);
+    asio::write(s, asio::buffer("GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    std::string out;
+    bool closed = false;
+    asio::async_read(s, asio::dynamic_buffer(out), [&closed](const std::error_code&, std::size_t) {
+        closed = true;
     });
-    if (reader.wait_for(limit) != std::future_status::ready) {
-        std::error_code ignored;
-        socket.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
-        static_cast<void>(reader.get());
-        return std::nullopt;
-    }
-    return reader.get();
+    io.run_for(5s);
+    return closed ? std::optional{std::move(out)} : std::nullopt;
 }
 
 TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_opens_time_out) {
@@ -143,112 +115,59 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     write_file(failure_dir() / "static" / "asset.txt", std::string(4096, 's'));
     static_files = std::make_unique<ruvia::static_root_snapshot>(failure_dir() / "static", ruvia::static_root_options{.resident_max_bytes_ = std::nullopt});
 
-    asio::io_context io;
+    // 1. Pooled server: post-framing truncation -> 500 unreported; held pool -> 503 + timeout fault; freed pool -> 200.
     {
-        ruvia::test::standalone_server_runner server(
-            [](ruvia::router& routes) {
-            routes.controllers<file_failure_routes>();
+        ruvia::test::standalone_server_runner srv(
+            [](ruvia::router& r) {
+            r.controllers<file_failure_routes>();
         },
-            {
-                .server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout},
-                .workers_ = {.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}},
-                .callbacks_ = {.connection_failure_ = &record_failure},
-            });
-        const auto endpoint = server.endpoint();
-        // A file changed after framing is an expected deployment race: the
-        // client gets a 500 that closes the connection, and nothing is
-        // reported.
-        {
-            asio::ip::tcp::socket socket(io);
-            socket.connect(endpoint);
-            asio::write(socket, asio::buffer(get("/file-failure/changed")));
-            const auto wire = read_to_close(socket, 5s);
-            EXPECT_TRUE(wire.has_value());
-            if (wire.has_value()) {
-                EXPECT_TRUE(wire->starts_with("HTTP/1.1 500 "));
-                EXPECT_TRUE(wire->find(std::string(64, 'c')) == std::string::npos);
-            }
-            EXPECT_EQ(reported_failures.load(), std::size_t{0});
-        }
+            {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}}, .callbacks_ = {.connection_failure_ = &record_failure}});
+        const auto ep = srv.endpoint();
 
-        // The pool's only thread is held, so the file's open queues behind it.
-        // The handler's wait still ends within write_timeout_ with a 503
-        // before any head, and the stalled open is reported as a fault.
-        asio::ip::tcp::socket holder(io);
-        holder.connect(endpoint);
-        asio::write(holder, asio::buffer(get("/file-failure/hold-pool")));
+        const auto ch = get_to_close(ep, "/file-failure/changed");
+        EXPECT_TRUE(ch && ch->starts_with("HTTP/1.1 500 ") && ch->find(std::string(64, 'c')) == std::string::npos && reported_failures.load() == 0U);
+
+        asio::io_context holder_io;
+        asio::ip::tcp::socket holder(holder_io);
+        holder.connect(ep);
+        asio::write(holder, asio::buffer(std::string_view("GET /file-failure/hold-pool HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")));
         ruvia::test::wait_until([] {
             return pool_held.load();
         }, 5s);
-        for (const std::string_view target : {"/file-failure/file", "/file-failure/static"}) {
-            const auto timeouts_before = reported_timeouts.load();
-            asio::ip::tcp::socket socket(io);
-            socket.connect(endpoint);
-            asio::write(socket, asio::buffer(get(target)));
-            const auto wire = read_to_close(socket, 5s);
-            EXPECT_TRUE(wire.has_value());
-            if (wire.has_value()) {
-                EXPECT_TRUE(wire->starts_with("HTTP/1.1 503 "));
-                EXPECT_TRUE(wire->find("file_read_unavailable") != std::string::npos);
-            }
-            ruvia::test::wait_until([timeouts_before] {
-                return reported_timeouts.load() > timeouts_before;
+        for (const auto* target : {"/file-failure/file", "/file-failure/static"}) {
+            const auto t0 = reported_timeouts.load();
+            const auto w = get_to_close(ep, target);
+            EXPECT_TRUE(w && w->starts_with("HTTP/1.1 503 ") && w->find("file_read_unavailable") != std::string::npos);
+            ruvia::test::wait_until([t0] {
+                return reported_timeouts.load() > t0;
             }, 5s);
         }
         release_pool.store(true);
-        const auto released = read_to_close(holder, 5s);
-        EXPECT_TRUE(released.has_value() && released->starts_with("HTTP/1.1 200 "));
+        EXPECT_TRUE(ruvia::test::read_to_end(holder).starts_with("HTTP/1.1 200 "));
 
-        // With the pool free again the same files are served.
-        {
-            asio::ip::tcp::socket socket(io);
-            socket.connect(endpoint);
-            asio::write(socket, asio::buffer(get("/file-failure/file")));
-            const auto wire = read_to_close(socket, 5s);
-            EXPECT_TRUE(wire.has_value() && wire->starts_with("HTTP/1.1 200 ") && wire->ends_with(std::string(4096, 'b')));
-        }
-        {
-            asio::ip::tcp::socket socket(io);
-            socket.connect(endpoint);
-            asio::write(socket, asio::buffer(get("/file-failure/static")));
-            const auto wire = read_to_close(socket, 5s);
-            EXPECT_TRUE(wire.has_value() && wire->starts_with("HTTP/1.1 200 ") && wire->ends_with(std::string(4096, 's')));
-        }
-        server.finish();
-        release_pool.store(true);
-        server.shutdown();
+        const auto f_ok = get_to_close(ep, "/file-failure/file"), s_ok = get_to_close(ep, "/file-failure/static");
+        EXPECT_TRUE(f_ok && f_ok->starts_with("HTTP/1.1 200 ") && f_ok->ends_with(std::string(4096, 'b')));
+        EXPECT_TRUE(s_ok && s_ok->starts_with("HTTP/1.1 200 ") && s_ok->ends_with(std::string(4096, 's')));
+        srv.finish();
+        srv.shutdown();
     }
 
-    // Without a blocking pool nothing opens a file on the worker, on any
-    // platform: context::file and a standalone static_root_snapshot answer 503 before
-    // any head, and each missing pool is reported as a fault.
+    // 2. Pool-less server: both context::file and static_file answer 503 and report missing pool.
     {
-        ruvia::test::standalone_server_runner pool_less_server(
-            [](ruvia::router& routes) {
-            routes.controllers<file_failure_routes>();
+        ruvia::test::standalone_server_runner srv(
+            [](ruvia::router& r) {
+            r.controllers<file_failure_routes>();
         },
-            {
-                .server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout},
-                .workers_ = {.loop_count_ = 1, .blocking_pool_ = nullptr},
-                .callbacks_ = {.connection_failure_ = &record_failure},
-            });
-        const auto endpoint = pool_less_server.endpoint();
-        for (const std::string_view target : {"/file-failure/file", "/file-failure/static"}) {
-            const auto missing_before = reported_missing_pools.load();
-            asio::ip::tcp::socket socket(io);
-            socket.connect(endpoint);
-            asio::write(socket, asio::buffer(get(target)));
-            const auto wire = read_to_close(socket, 5s);
-            EXPECT_TRUE(wire.has_value());
-            if (wire.has_value()) {
-                EXPECT_TRUE(wire->starts_with("HTTP/1.1 503 "));
-                EXPECT_TRUE(wire->find("file_read_unavailable") != std::string::npos);
-            }
-            ruvia::test::wait_until([missing_before] {
-                return reported_missing_pools.load() > missing_before;
+            {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.loop_count_ = 1, .blocking_pool_ = nullptr}, .callbacks_ = {.connection_failure_ = &record_failure}});
+        for (const auto* target : {"/file-failure/file", "/file-failure/static"}) {
+            const auto m0 = reported_missing_pools.load();
+            const auto w = get_to_close(srv.endpoint(), target);
+            EXPECT_TRUE(w && w->starts_with("HTTP/1.1 503 ") && w->find("file_read_unavailable") != std::string::npos);
+            ruvia::test::wait_until([m0] {
+                return reported_missing_pools.load() > m0;
             }, 5s);
         }
-        pool_less_server.shutdown();
+        srv.shutdown();
     }
     static_files.reset();
 }

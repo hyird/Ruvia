@@ -1,78 +1,39 @@
-#include <array>
-#include <chrono>
-#include <cstdint>
-#include <exception>
 #include <initializer_list>
 #include <map>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
-#include <asio/buffer.hpp>
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/ssl/stream.hpp>
-#include <asio/write.hpp>
-#include <gtest/gtest.h>
-#include <openssl/ssl.h>
-
-#include "http_server_fixture.h"
-#include "ruvia/context.h"
-#include "ruvia/router.h"
+#include "request_stream_fixture.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
-// RFC 9110 §7.4 / §15.5.20: an origin server rejects with 421 a request for
-// an "https" resource unless the connection is secured by a certificate valid
-// for the target's origin, and unless the peer is a trusted gateway. The
-// listener's certificate names localhost, *.wild.test and 127.0.0.1 in its
-// subjectAltName (and only localhost in its subject CN). Each pass runs on an
-// isolated standalone server so trusted-proxy settings never leak.
 
 namespace misdirected_request_test {
 
 using namespace std::chrono_literals;
+using namespace request_stream_test;
 
-using ruvia::test::read_to_end;
-
-// The status line of `request` on a fresh cleartext connection.
-std::string http_exchange(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view request) {
-    asio::ip::tcp::socket socket(io);
-    asio::error_code error;
-    socket.connect(endpoint, error);
-    if (!error) {
-        asio::write(socket, asio::buffer(request), error);
-    }
-    const auto response = error ? std::string{} : read_to_end(socket, error);
-    return std::string(std::string_view(response).substr(0, response.find("\r\n")));
+[[nodiscard]] std::string status_line(std::string_view response) {
+    return std::string(response.substr(0, response.find("\r\n")));
 }
-
-// The status line of `request` on a fresh TLS connection offering `sni`
-// (none when null). The client authenticates nothing: the server decides.
-std::string https_exchange(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, const char* sni, std::string_view request) {
-    asio::ssl::context client(asio::ssl::context::tls_client);
-    client.set_verify_mode(asio::ssl::verify_none);
-    asio::ssl::stream<asio::ip::tcp::socket> stream(io, client);
-    if (sni != nullptr && SSL_set_tlsext_host_name(stream.native_handle(), sni) != 1) {
-        return std::string{};
-    }
-    asio::error_code error;
-    stream.next_layer().connect(endpoint, error);
-    if (!error) {
-        stream.handshake(asio::ssl::stream_base::client, error);
-    }
-    if (!error) {
-        asio::write(stream, asio::buffer(request), error);
-    }
-    const auto response = error ? std::string{} : read_to_end(stream, error);
-    return std::string(std::string_view(response).substr(0, response.find("\r\n")));
+[[nodiscard]] std::string make_get(std::string_view target, std::string_view host) {
+    return "GET " + std::string(target) + " HTTP/1.1\r\nHost: " + std::string(host) + "\r\nConnection: close\r\n\r\n";
 }
-
-[[nodiscard]] std::string get(std::string_view target, std::string_view host) {
-    return std::string("GET ") + std::string(target) + " HTTP/1.1\r\nHost: " + std::string(host) + "\r\nConnection: close\r\n\r\n";
+std::string http_status_line(asio::io_context& io, const asio::ip::tcp::endpoint& ep, std::string_view req) {
+    asio::ip::tcp::socket sock(io);
+    asio::error_code ec;
+    sock.connect(ep, ec);
+    if (!ec) {
+        asio::write(sock, asio::buffer(req), ec);
+    }
+    return ec ? std::string{} : status_line(ruvia::test::read_to_end(sock, ec));
+}
+std::string https_status_line(asio::io_context& io, const asio::ip::tcp::endpoint& ep, const char* sni, std::string_view req) {
+    auto client = make_tls_client_ctx();
+    asio::error_code ec;
+    auto stream = dial_tls_client(io, client, ep, sni, {}, &ec);
+    if (!ec) {
+        asio::write(stream, asio::buffer(req), ec);
+    }
+    return ec ? std::string{} : status_line(ruvia::test::read_to_end(stream, ec));
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
@@ -81,19 +42,18 @@ struct http2_target final {
     std::string_view authority_;
 };
 
-// Sends every request on one HTTP/2 connection over `stream` and returns the
-// response status of each, in order; 0 when a stream ended without one.
 template <typename stream_type>
 std::vector<unsigned> http2_statuses(stream_type& stream, std::initializer_list<http2_target> targets) {
     auto peer = ruvia::http2_connection::client();
-    std::map<ruvia::http_stream_id, std::size_t> pending{};
+    std::map<ruvia::http_stream_id, std::size_t> pending;
     std::vector<unsigned> statuses(targets.size(), 0);
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-        const auto submitted = peer.submit_request_head(ruvia::http_request_head_view{.scheme_ = (targets.begin() + i)->scheme_, .authority_ = (targets.begin() + i)->authority_, .target_ = "/origin"});
-        if (!submitted) {
+    std::size_t index = 0;
+    for (const auto& t : targets) {
+        const auto id = peer.submit_request_head({.scheme_ = t.scheme_, .authority_ = t.authority_, .target_ = "/origin"});
+        if (!id) {
             throw std::runtime_error("HTTP/2 test request rejected locally");
         }
-        pending.emplace(*submitted, i);
+        pending.emplace(*id, index++);
     }
     std::string output;
     std::array<char, 16384> input{};
@@ -103,16 +63,16 @@ std::vector<unsigned> http2_statuses(stream_type& stream, std::initializer_list<
             (void)peer.drain_output_batch(16384, output);
             asio::write(stream, asio::buffer(output));
         }
-        asio::error_code error;
-        const auto size = stream.read_some(asio::buffer(input), error);
-        if (error || peer.feed(std::string_view(input.data(), size)) == ruvia::http2_feed_status::protocol_failure) {
+        asio::error_code ec;
+        const auto n = stream.read_some(asio::buffer(input), ec);
+        if (ec || peer.feed(std::string_view(input.data(), n)) == ruvia::http2_feed_status::protocol_failure) {
             break;
         }
-        while (auto event = peer.next_event()) {
-            if (const auto* head = event->response_head()) {
-                if (const auto found = pending.find(head->stream_id()); found != pending.end()) {
-                    statuses[found->second] = head->head().status().value();
-                    pending.erase(found);
+        while (auto ev = peer.next_event()) {
+            if (const auto* head = ev->response_head()) {
+                if (const auto it = pending.find(head->stream_id()); it != pending.end()) {
+                    statuses[it->second] = head->head().status().value();
+                    pending.erase(it);
                 }
             }
         }
@@ -123,117 +83,70 @@ std::vector<unsigned> http2_statuses(stream_type& stream, std::initializer_list<
     return statuses;
 }
 
-std::vector<unsigned> h2_over_tls(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::initializer_list<http2_target> targets) {
-    asio::ssl::context client(asio::ssl::context::tls_client);
-    client.set_verify_mode(asio::ssl::verify_none);
-    static constexpr unsigned char alpn[] = {2, 'h', '2'};
-    if (SSL_CTX_set_alpn_protos(client.native_handle(), alpn, sizeof(alpn)) != 0) {
-        throw std::runtime_error("cannot offer h2");
+std::vector<unsigned> h2_exchange(asio::io_context& io, const asio::ip::tcp::endpoint& ep, bool tls, std::initializer_list<http2_target> targets) {
+    if (!tls) {
+        asio::ip::tcp::socket sock(io);
+        sock.connect(ep);
+        return http2_statuses(sock, targets);
     }
-    asio::ssl::stream<asio::ip::tcp::socket> stream(io, client);
-    if (SSL_set_tlsext_host_name(stream.native_handle(), "localhost") != 1) {
-        throw std::runtime_error("cannot offer SNI");
-    }
-    stream.next_layer().connect(endpoint);
-    stream.handshake(asio::ssl::stream_base::client);
+    auto client = make_tls_client_ctx();
+    auto stream = dial_tls_client(io, client, ep, "localhost", "\x02h2");
     return http2_statuses(stream, targets);
-}
-
-std::vector<unsigned> h2_cleartext(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::initializer_list<http2_target> targets) {
-    asio::ip::tcp::socket socket(io);
-    socket.connect(endpoint);
-    return http2_statuses(socket, targets);
 }
 #endif
 
 TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
     ruvia::test::tls_identity identity("localhost", "DNS:localhost,DNS:*.wild.test,IP:127.0.0.1");
-    const auto private_key = identity.private_key_file();
-
     asio::io_context io;
-    ruvia::test::tcp_port_reservation http_reservation(io);
-    ruvia::test::tcp_port_reservation https_reservation(io);
-    const auto http_endpoint = http_reservation.endpoint();
-    const auto https_endpoint = https_reservation.endpoint();
+    ruvia::test::tcp_port_reservation http_res(io);
+    ruvia::test::tcp_port_reservation https_res(io);
+    const auto http_ep = http_res.endpoint();
+    const auto https_ep = https_res.endpoint();
+    const auto ip_host = "127.0.0.1:" + std::to_string(https_ep.port());
 
-    const auto ip_host = std::move(std::string("127.0.0.1:").append(std::to_string(https_endpoint.port())));
+    constexpr std::string_view kOk = "HTTP/1.1 200 OK";
+    constexpr std::string_view k421 = "HTTP/1.1 421 Misdirected Request";
+    struct https_case final {
+        const char* sni_;
+        std::string_view target_;
+        std::string_view host_;
+        std::string_view expected_;
+    };
+    const std::array https_cases{https_case{"localhost", "/origin", "localhost", kOk}, https_case{"localhost", "/origin", "LOCALHOST.", kOk}, https_case{nullptr, "/origin", "a.wild.test", kOk}, https_case{nullptr, "/origin", ip_host, kOk}, https_case{"localhost", "/origin", "%6Cocalhost", kOk}, https_case{"localhost", "https://%6Cocalhost/origin", "localhost", kOk}, https_case{"localhost", "/origin", "localhost%2E%2E", k421}, https_case{nullptr, "/origin", ".wild.test", k421}, https_case{nullptr, "/origin", "%2Ewild.test", k421}, https_case{nullptr, "/origin", "*.wild.test", k421}, https_case{nullptr, "/origin", "127.0.0.1.", k421}, https_case{"localhost", "/origin", "attacker.example", k421}, https_case{"attacker.example", "/origin", "attacker.example", k421}, https_case{nullptr, "/origin", "attacker.example", k421}, https_case{nullptr, "/origin", "a.b.wild.test", k421}, https_case{nullptr, "/origin", "wild.test", k421}, https_case{nullptr, "/origin", "[::1]", k421}, https_case{nullptr, "https://attacker.example/origin", "localhost", k421}};
+    const std::array http_cases{std::tuple{"https://a.example/origin", "x", k421}, std::tuple{"HTTPS://localhost:443/origin", "x", k421}, std::tuple{"http://a.example/origin", "x", kOk}, std::tuple{"/origin", "attacker.example", kOk}};
+
     for (const bool trusted : {false, true}) {
         ruvia::test::standalone_server_options options{
             .server_ = {.connection_scan_interval_ = 5ms},
-            .listener_ = ruvia::listen_config{
-                .address_ = "127.0.0.1",
-                .http_ = http_endpoint.port(),
-                .https_ = https_endpoint.port(),
-                .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}},
-            },
+            .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .http_ = http_ep.port(), .https_ = https_ep.port(), .tls_ = tls_cfg(identity)},
         };
         if (trusted) {
             options.trusted_proxies_ = ruvia::trusted_proxy_config{.cidrs_ = {"127.0.0.1/32"}};
         }
         ruvia::test::standalone_server_runner server(
             [](ruvia::router& routes) {
-            routes.get("/origin", [](ruvia::context& context) -> ruvia::task<ruvia::http_response> {
-                co_return context.text(std::string_view("served"));
+            routes.get("/origin", [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+                co_return c.text(std::string_view("served"));
             });
         },
             std::move(options));
-        if (!trusted) {
-            // Names the certificate covers: case-insensitively, as an absolute
-            // domain name, through a whole-label wildcard, or as an IP SAN.
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "localhost")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "LOCALHOST.")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "a.wild.test")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", ip_host)), "HTTP/1.1 200 OK");
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "%6Cocalhost")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("https://%6Cocalhost/origin", "localhost")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "localhost%2E%2E")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", ".wild.test")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "%2Ewild.test")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "*.wild.test")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "127.0.0.1.")), "HTTP/1.1 421 Misdirected Request");
-            // Names it does not cover, whatever SNI was offered.
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "attacker.example")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, "attacker.example", get("/origin", "attacker.example")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "attacker.example")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "a.b.wild.test")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "wild.test")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("/origin", "[::1]")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(https_exchange(io, https_endpoint, nullptr, get("https://attacker.example/origin", "localhost")), "HTTP/1.1 421 Misdirected Request");
-#if defined(RUVIA_ENABLE_HTTP2)
-            // HTTP/2 refuses only the misdirected stream; the connection
-            // still serves the covered one.
-            const auto h2 = h2_over_tls(io, https_endpoint, {{"https", "attacker.example"}, {"https", "localhost"}, {"https", "x.wild.test:443"}});
-            EXPECT_EQ(h2.size(), std::size_t{3});
-            if (h2.size() == 3) {
-                EXPECT_EQ(h2[0], 421U);
-                EXPECT_EQ(h2[1], 200U);
-                EXPECT_EQ(h2[2], 200U);
-            }
-#endif
 
-            // A cleartext connection carries no "https" target.
-            EXPECT_EQ(http_exchange(io, http_endpoint, get("https://a.example/origin", "x")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(http_exchange(io, http_endpoint, get("HTTPS://localhost:443/origin", "x")), "HTTP/1.1 421 Misdirected Request");
-            EXPECT_EQ(http_exchange(io, http_endpoint, get("http://a.example/origin", "x")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(http_exchange(io, http_endpoint, get("/origin", "attacker.example")), "HTTP/1.1 200 OK");
-#if defined(RUVIA_ENABLE_HTTP2)
-            const auto h2c = h2_cleartext(io, http_endpoint, {{"https", "localhost"}, {"http", "localhost"}});
-            EXPECT_EQ(h2c.size(), std::size_t{2});
-            if (h2c.size() == 2) {
-                EXPECT_EQ(h2c[0], 421U);
-                EXPECT_EQ(h2c[1], 200U);
+        if (!trusted) {
+            for (const auto& tc : https_cases) {
+                EXPECT_EQ(https_status_line(io, https_ep, tc.sni_, make_get(tc.target_, tc.host_)), tc.expected_);
             }
+            for (const auto& [target, host, expected] : http_cases) {
+                EXPECT_EQ(http_status_line(io, http_ep, make_get(target, host)), expected);
+            }
+#if defined(RUVIA_ENABLE_HTTP2)
+            EXPECT_EQ(h2_exchange(io, https_ep, true, {{"https", "attacker.example"}, {"https", "localhost"}, {"https", "x.wild.test:443"}}), (std::vector<unsigned>{421U, 200U, 200U}));
+            EXPECT_EQ(h2_exchange(io, http_ep, false, {{"https", "localhost"}, {"http", "localhost"}}), (std::vector<unsigned>{421U, 200U}));
 #endif
         } else {
-            // A trusted gateway vouches for the target itself.
-            EXPECT_EQ(https_exchange(io, https_endpoint, "localhost", get("/origin", "attacker.example")), "HTTP/1.1 200 OK");
-            EXPECT_EQ(http_exchange(io, http_endpoint, get("https://a.example/origin", "x")), "HTTP/1.1 200 OK");
+            EXPECT_EQ(https_status_line(io, https_ep, "localhost", make_get("/origin", "attacker.example")), kOk);
+            EXPECT_EQ(http_status_line(io, http_ep, make_get("https://a.example/origin", "x")), kOk);
 #if defined(RUVIA_ENABLE_HTTP2)
-            const auto h2 = h2_over_tls(io, https_endpoint, {{"https", "attacker.example"}});
-            EXPECT_EQ(h2.size(), std::size_t{1});
-            if (h2.size() == 1) {
-                EXPECT_EQ(h2[0], 200U);
-            }
+            EXPECT_EQ(h2_exchange(io, https_ep, true, {{"https", "attacker.example"}}), (std::vector<unsigned>{200U}));
 #endif
         }
         server.shutdown();

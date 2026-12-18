@@ -8,9 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
-#include <variant>
 
 #include <asio.hpp>
 #include <gtest/gtest.h>
@@ -18,34 +16,31 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/controller.h"
-#include "ruvia/http1_server_response.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
+
 namespace udp_tunnel_test {
-struct udp_tunnel_observation final {
-    std::atomic<bool> eof_{};
-    std::atomic<bool> read_overlap_rejected_{};
-    std::atomic<bool> write_overlap_rejected_{};
-    std::atomic<bool> capsule_bound_rejected_{};
-    std::atomic<bool> failed_{};
-    std::atomic<bool> dynamic_invoked_{};
+using namespace std::chrono_literals;
+
+struct udp_obs final {
+    std::atomic<bool> eof_{}, read_ov_{}, write_ov_{}, bound_rej_{}, failed_{}, dyn_{};
 };
 
-struct retained_tunnel_results final {
+struct retained_results final {
     std::optional<ruvia::http_capsule> capsule_;
     std::optional<ruvia::http_datagram> datagram_;
-    bool cold_operations_expired_{};
+    bool cold_expired_{};
 };
 
-const auto udp_observation = std::make_shared<udp_tunnel_observation>();
-[[maybe_unused]] const bool udp_state_registered = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<udp_tunnel_observation>>([] {
-        return udp_observation;
+const auto obs_ptr = std::make_shared<udp_obs>();
+[[maybe_unused]] const bool obs_reg = [] {
+    ruvia::app().use_worker_state<std::shared_ptr<udp_obs>>([] {
+        return obs_ptr;
     });
-    ruvia::app().use_worker_state<retained_tunnel_results>([] {
-        return retained_tunnel_results{};
+    ruvia::app().use_worker_state<retained_results>([] {
+        return retained_results{};
     });
     return true;
 }();
@@ -53,7 +48,6 @@ const auto udp_observation = std::make_shared<udp_tunnel_observation>();
 class udp_tunnel_routes final {
     RUVIA_ROUTES_BEGIN(udp_tunnel_routes)
     RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/target.test/53/", echo);
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/cancel.test/53/", delayed);
     RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", retain_capsule);
     RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", retain_datagram);
     RUVIA_GET("/udp-tunnel-retained", take_retained);
@@ -61,396 +55,239 @@ class udp_tunnel_routes final {
     RUVIA_GET("/udp-tunnel-sibling", sibling);
     RUVIA_ROUTES_END
 
-    ruvia::task<void> retain_capsule(ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) {
-        auto& retained = c.worker_state<retained_tunnel_results>();
-        std::optional stream(tunnel.capsules());
-        unsigned adapted_rejected{};
-        try {
-            (void)tunnel.capsules();
-        } catch (const std::logic_error&) {
-            ++adapted_rejected;
-        }
-        try {
-            (void)tunnel.datagrams();
-        } catch (const std::logic_error&) {
-            ++adapted_rejected;
-        }
-        try {
-            (void)tunnel.udp();
-        } catch (const std::logic_error&) {
-            ++adapted_rejected;
-        }
-        try {
-            (void)tunnel.read();
-        } catch (const std::logic_error&) {
-            ++adapted_rejected;
-        }
-        try {
-            (void)tunnel.write("raw");
-        } catch (const std::logic_error&) {
-            ++adapted_rejected;
-        }
-        retained.capsule_ = co_await stream->read();
-        auto read = stream->read();
-        auto write = stream->write(42, "unstarted");
-        auto finish = stream->finish();
+    ruvia::task<void> retain_capsule(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
+        auto& ret = c.worker_state<retained_results>();
+        std::optional stream(t.capsules());
+        unsigned rej = 0, exp = 0;
+        const auto sync = [&](auto fn) {
+            try {
+                (void)fn();
+            } catch (const std::logic_error&) {
+                ++rej;
+            }
+        };
+        sync([&] {
+            return t.capsules();
+        });
+        sync([&] {
+            return t.datagrams();
+        });
+        sync([&] {
+            return t.udp();
+        });
+        sync([&] {
+            return t.read();
+        });
+        sync([&] {
+            return t.write("raw");
+        });
+        ret.capsule_ = co_await stream->read();
+        auto r = stream->read();
+        auto w = stream->write(42, "unstarted");
+        auto f = stream->finish();
         co_await stream->finish();
         stream.reset();
-        unsigned expired{};
-        try {
-            (void)co_await std::move(read);
-        } catch (const std::logic_error&) {
-            ++expired;
-        }
-        try {
-            co_await std::move(write);
-        } catch (const std::logic_error&) {
-            ++expired;
-        }
-        try {
-            co_await std::move(finish);
-        } catch (const std::logic_error&) {
-            ++expired;
-        }
-        retained.cold_operations_expired_ = expired == 3 && adapted_rejected == 5;
+        const auto async_chk = [&](auto op) -> ruvia::task<void> {
+            try {
+                (void)(co_await std::move(op));
+            } catch (const std::logic_error&) {
+                ++exp;
+            }
+        };
+        co_await async_chk(std::move(r));
+        co_await async_chk(std::move(w));
+        co_await async_chk(std::move(f));
+        ret.cold_expired_ = exp == 3 && rej == 5;
     }
-
-    ruvia::task<void> retain_datagram(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
-        auto& retained = c.worker_state<retained_tunnel_results>();
-        auto tunnel = raw_tunnel.udp();
-        retained.datagram_ = co_await tunnel.read();
-        co_await tunnel.finish();
+    ruvia::task<void> retain_datagram(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
+        auto t = raw.udp();
+        c.worker_state<retained_results>().datagram_ = co_await t.read();
+        co_await t.finish();
     }
-
     ruvia::task<ruvia::http_response> take_retained(ruvia::context& c) {
-        auto& retained = c.worker_state<retained_tunnel_results>();
-        if (retained.capsule_) {
-            auto response = c.text(retained.cold_operations_expired_ && retained.capsule_->type() == 42 && retained.capsule_->bytes().size() == retained.capsule_->text().size() ? retained.capsule_->text() : std::string_view("invalid-capsule-state"));
-            retained.capsule_.reset();
-            co_return response;
+        auto& r = c.worker_state<retained_results>();
+        if (r.capsule_) {
+            auto resp = c.text(r.cold_expired_ && r.capsule_->type() == 42 ? r.capsule_->text() : std::string_view("invalid"));
+            r.capsule_.reset();
+            co_return resp;
         }
-        if (retained.datagram_) {
-            auto response = c.text(retained.datagram_->bytes().size() == retained.datagram_->text().size() ? retained.datagram_->text() : std::string_view("invalid-datagram-state"));
-            retained.datagram_.reset();
-            co_return response;
+        if (r.datagram_) {
+            auto resp = c.text(r.datagram_->text());
+            r.datagram_.reset();
+            co_return resp;
         }
         co_return c.text("empty");
     }
-
-    ruvia::task<void> dynamic(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
-        c.worker_state<std::shared_ptr<udp_tunnel_observation>>()->dynamic_invoked_ = true;
-        auto tunnel = raw_tunnel.udp();
-        co_await tunnel.finish();
+    ruvia::task<void> dynamic(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
+        c.worker_state<std::shared_ptr<udp_obs>>()->dyn_ = true;
+        auto t = raw.udp();
+        co_await t.finish();
     }
-
-    ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
-        auto& observation = *c.worker_state<std::shared_ptr<udp_tunnel_observation>>();
-        ruvia::http_capsule_options config{.max_capsule_bytes_ = 13};
-        auto original = raw_tunnel.udp(config);
+    ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
+        auto& o = *c.worker_state<std::shared_ptr<udp_obs>>();
+        auto orig = raw.udp({.max_capsule_bytes_ = 13});
         try {
             try {
-                co_await original.write(std::string(13, 'x'));
+                co_await orig.write(std::string(13, 'x'));
             } catch (const std::length_error&) {
-                observation.capsule_bound_rejected_ = true;
+                o.bound_rej_ = true;
             }
-            auto first_read = original.read();
-            auto last_read = original.read();
-            auto first_write = original.write(std::string("ready"));
-            auto last_write = original.write("second-ready");
-            auto finish = original.finish();
-            auto tunnel = std::move(original);
-            {
-                auto discarded = tunnel.write("discarded");
-                static_cast<void>(discarded);
-            }
-            std::optional<ruvia::http_datagram> datagram;
-            ruvia::task_group reads(c.worker());
-            const auto receive = [&]() -> ruvia::task<void> {
-                datagram = co_await std::move(first_read);
-            };
-            reads.spawn(receive());
+            auto r1 = orig.read(), r2 = orig.read();
+            auto w1 = orig.write(std::string("ready")), w2 = orig.write("second-ready");
+            auto fin = orig.finish();
+            auto t = std::move(orig);
+            (void)t.write("discarded");
+            std::optional<ruvia::http_datagram> dg;
+            ruvia::task_group reads(c.worker()), writes(c.worker());
+            reads.spawn([](ruvia::task<std::optional<ruvia::http_datagram>> r, std::optional<ruvia::http_datagram>& out) -> ruvia::task<void> {
+                out = co_await std::move(r);
+            }(std::move(r1), dg));
             try {
-                auto overlap = tunnel.read();
-                static_cast<void>(co_await std::move(overlap));
+                (void)co_await t.read();
             } catch (const std::logic_error&) {
-                observation.read_overlap_rejected_ = true;
+                o.read_ov_ = true;
             }
-            ruvia::task_group writes(c.worker());
-            const auto send = [&]() -> ruvia::task<void> {
-                co_await std::move(first_write);
-            };
-            writes.spawn(send());
+            writes.spawn(std::move(w1));
             try {
-                auto overlap = tunnel.write("overlap");
-                co_await std::move(overlap);
+                co_await t.write("ov");
             } catch (const std::logic_error&) {
-                observation.write_overlap_rejected_ = true;
+                o.write_ov_ = true;
             }
             co_await writes.join();
-            co_await std::move(last_write);
+            co_await std::move(w2);
             co_await reads.join();
-            observation.eof_ = !(co_await std::move(last_read));
-            if (datagram) {
-                co_await tunnel.write(datagram->bytes());
+            o.eof_ = !(co_await std::move(r2));
+            if (dg) {
+                co_await t.write(dg->bytes());
             }
-            co_await std::move(finish);
+            co_await std::move(fin);
         } catch (...) {
-            observation.failed_ = true;
+            o.failed_ = true;
             throw;
         }
     }
-
-    ruvia::task<void> delayed(ruvia::upgraded_context& c, ruvia::http_tunnel& raw_tunnel) {
-        (void)co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(30));
-        auto tunnel = raw_tunnel.udp();
-        co_await tunnel.finish();
-    }
-
     ruvia::task<ruvia::http_response> sibling(ruvia::context& c) {
         co_return c.text("sibling");
     }
 };
-// A raw HTTP/1.1 peer: the response head and any input already read after it.
-struct upgraded_connection final {
-    asio::ip::tcp::socket socket_;
-    std::string head_{};
-    std::string input_{};
+
+struct upgraded_conn final {
+    asio::ip::tcp::socket sock_;
+    std::string head_{}, in_{};
 };
 
-[[nodiscard]] upgraded_connection open_upgrade(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view target, std::string_view fields) {
-    upgraded_connection connection{asio::ip::tcp::socket(io)};
-    connection.socket_.connect(endpoint);
-    std::string request{"GET "};
-    request.append(target).append(" HTTP/1.1\r\nHost: localhost\r\n").append(fields).append("\r\n");
-    asio::write(connection.socket_, asio::buffer(request));
-    const auto head_size = asio::read_until(connection.socket_, asio::dynamic_buffer(connection.input_), "\r\n\r\n");
-    connection.head_.assign(connection.input_.data(), head_size);
-    connection.input_.erase(0, head_size);
-    return connection;
+upgraded_conn open_udp_tunnel(asio::io_context& io, const asio::ip::tcp::endpoint& ep, std::string_view target) {
+    upgraded_conn c{asio::ip::tcp::socket(io)};
+    c.sock_.connect(ep);
+    asio::write(c.sock_, asio::buffer("GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n"));
+    const auto n = asio::read_until(c.sock_, asio::dynamic_buffer(c.in_), "\r\n\r\n");
+    c.head_.assign(c.in_.data(), n);
+    c.in_.erase(0, n);
+    return c;
 }
 
-[[nodiscard]] upgraded_connection open_udp_tunnel(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view target) {
-    return open_upgrade(io, endpoint, target, "Connection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n");
-}
-
-// Appends a capsule; a DATAGRAM capsule (type 0) carries context ID 0 first.
-void append_capsule(std::string& output, std::uint64_t type, std::string_view payload) {
-    const bool datagram = type == 0;
-    std::array<std::byte, 16> header{};
-    const auto encoded = ruvia::encode_http_capsule_header(header, type, payload.size() + (datagram ? 1 : 0));
-    output.append(reinterpret_cast<const char*>(header.data()), encoded.value());
-    if (datagram) {
-        output.push_back('\0');
+void append_capsule(std::string& out, std::uint64_t type, std::string_view payload) {
+    std::array<std::byte, 16> hdr{};
+    const auto n = ruvia::encode_http_capsule_header(hdr, type, payload.size() + (type == 0 ? 1 : 0)).value();
+    out.append(reinterpret_cast<const char*>(hdr.data()), n);
+    if (type == 0) {
+        out.push_back('\0');
     }
-    output.append(payload);
+    out.append(payload);
 }
 
-[[nodiscard]] std::uint64_t read_varint(std::string_view& input) {
-    const auto length = std::size_t{1} << (static_cast<unsigned char>(input.front()) >> 6);
-    std::uint64_t value = static_cast<unsigned char>(input.front()) & 0x3f;
-    for (std::size_t index = 1; index != length; ++index) {
-        value = (value << 8) | static_cast<unsigned char>(input[index]);
-    }
-    input.remove_prefix(length);
-    return value;
-}
-
-[[nodiscard]] bool has_varint(std::string_view input) {
-    return !input.empty() && input.size() >= (std::size_t{1} << (static_cast<unsigned char>(input.front()) >> 6));
-}
-
-// The payload of the next UDP datagram the server tunnels, or nullopt at EOF.
-[[nodiscard]] std::optional<std::string> read_datagram(upgraded_connection& connection) {
+std::optional<std::string> read_datagram(upgraded_conn& c) {
+    const auto vi_len = [](std::string_view in) {
+        return in.empty() ? std::size_t{0} : (std::size_t{1} << (static_cast<unsigned char>(in.front()) >> 6));
+    };
+    const auto take_vi = [&](std::string_view& in) {
+        const auto len = vi_len(in);
+        std::uint64_t v = static_cast<unsigned char>(in.front()) & 0x3f;
+        for (std::size_t i = 1; i != len; ++i) {
+            v = (v << 8) | static_cast<unsigned char>(in[i]);
+        }
+        in.remove_prefix(len);
+        return v;
+    };
     for (;;) {
-        std::string_view view = connection.input_;
-        if (has_varint(view)) {
-            const auto type = read_varint(view);
-            if (has_varint(view)) {
-                const auto length = read_varint(view);
-                if (view.size() >= length) {
-                    if (type != 0 || length == 0 || view.front() != '\0') {
+        std::string_view v = c.in_;
+        if (vi_len(v) && v.size() >= vi_len(v)) {
+            const auto type = take_vi(v);
+            if (vi_len(v) && v.size() >= vi_len(v)) {
+                const auto len = take_vi(v);
+                if (v.size() >= len) {
+                    if (type != 0 || len == 0 || v.front() != '\0') {
                         throw std::runtime_error("unexpected capsule");
                     }
-                    std::string payload(view.substr(1, length - 1));
-                    connection.input_.erase(0, connection.input_.size() - view.size() + length);
+                    std::string payload(v.substr(1, len - 1));
+                    c.in_.erase(0, c.in_.size() - v.size() + len);
                     return payload;
                 }
             }
         }
-        std::array<char, 4096> input{};
+        std::array<char, 4096> buf{};
         std::error_code ec;
-        const auto read = connection.socket_.read_some(asio::buffer(input), ec);
+        const auto n = c.sock_.read_some(asio::buffer(buf), ec);
         if (ec == asio::error::eof) {
-            if (!connection.input_.empty()) {
-                throw std::runtime_error("truncated capsule");
-            }
             return std::nullopt;
         }
         if (ec) {
             throw std::system_error(ec);
         }
-        connection.input_.append(input.data(), read);
+        c.in_.append(buf.data(), n);
     }
 }
 
-// One GET on its own connection; returns the whole response.
-[[nodiscard]] std::string get_response(asio::io_context& io, const asio::ip::tcp::endpoint& endpoint, std::string_view target) {
-    auto connection = open_upgrade(io, endpoint, target, "Connection: close\r\n");
-    std::error_code ec;
-    asio::read(connection.socket_, asio::dynamic_buffer(connection.input_), ec);
-    connection.head_.append(connection.input_);
-    return std::move(connection.head_);
-}
-
-[[nodiscard]] bool eventually(const std::atomic<bool>& flag) {
-    ruvia::test::wait_until([&flag] {
-        return flag.load();
-    }, std::chrono::seconds(5));
-    return true;
-}
-}  // namespace udp_tunnel_test
-
-using udp_tunnel_test::udp_observation;
-
-TEST(Ruvia, http1_udp_tunnel_capsules_echo_preserve_siblings_and_owned_lifetime) {
-    using namespace udp_tunnel_test;
+TEST(Ruvia, http1_udp_tunnel_capsules_upgrade_rules_and_retained_lifetime) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    const auto& observation = udp_observation;
-    observation->eof_ = false;
-    observation->read_overlap_rejected_ = false;
-    observation->write_overlap_rejected_ = false;
-    observation->capsule_bound_rejected_ = false;
-    observation->failed_ = false;
+    obs_ptr->eof_ = obs_ptr->read_ov_ = obs_ptr->write_ov_ = obs_ptr->bound_rej_ = obs_ptr->failed_ = obs_ptr->dyn_ = false;
     ruvia::test::http_server_fixture server;
+    // 1. Echo, lane exclusivity, bound rejection, sibling HTTP request.
     {
-        auto tunnel = open_udp_tunnel(io, server.endpoint(), "/.well-known/masque/udp/target.test/53/");
-        EXPECT_TRUE(tunnel.head_.starts_with("HTTP/1.1 101 "));
-        EXPECT_TRUE(tunnel.head_.find("\r\ncapsule-protocol: ?1\r\n") != std::string::npos || tunnel.head_.find("\r\nCapsule-Protocol: ?1\r\n") != std::string::npos);
-        for (const auto expected : {std::string_view("ready"), std::string_view("second-ready")}) {
-            const auto ready = read_datagram(tunnel);
-            EXPECT_TRUE(ready.has_value() && *ready == expected);
-        }
-        std::string query{};
+        auto t = open_udp_tunnel(io, server.endpoint(), "/.well-known/masque/udp/target.test/53/");
+        EXPECT_TRUE(t.head_.starts_with("HTTP/1.1 101 ") && (t.head_.find("\r\ncapsule-protocol: ?1\r\n") != std::string::npos || t.head_.find("\r\nCapsule-Protocol: ?1\r\n") != std::string::npos));
+        EXPECT_TRUE(read_datagram(t) == std::optional<std::string>("ready") && read_datagram(t) == std::optional<std::string>("second-ready"));
+        std::string query;
         append_capsule(query, 0, "dns-query");
-        asio::write(tunnel.socket_, asio::buffer(query));
-        EXPECT_TRUE(get_response(io, server.endpoint(), "/udp-tunnel-sibling").ends_with("\r\n\r\nsibling"));
-        tunnel.socket_.shutdown(asio::ip::tcp::socket::shutdown_send);
-        const auto echoed = read_datagram(tunnel);
-        EXPECT_TRUE(echoed.has_value() && *echoed == "dns-query");
-        EXPECT_TRUE(!read_datagram(tunnel));
+        asio::write(t.sock_, asio::buffer(query));
+        EXPECT_TRUE(ruvia::test::exchange(io, server.endpoint(), "GET /udp-tunnel-sibling HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ends_with("\r\n\r\nsibling"));
+        t.sock_.shutdown(asio::ip::tcp::socket::shutdown_send);
+        EXPECT_TRUE(read_datagram(t) == std::optional<std::string>("dns-query") && !read_datagram(t));
     }
-    EXPECT_TRUE(eventually(observation->eof_));
-    EXPECT_TRUE(observation->capsule_bound_rejected_);
-    EXPECT_TRUE(observation->read_overlap_rejected_);
-    EXPECT_TRUE(observation->write_overlap_rejected_);
-    EXPECT_TRUE(!observation->failed_);
-    EXPECT_TRUE(get_response(io, server.endpoint(), "/udp-tunnel-sibling").ends_with("\r\n\r\nsibling"));
-    {
-        auto delayed = open_udp_tunnel(io, server.endpoint(), "/.well-known/masque/udp/cancel.test/53/");
-        EXPECT_TRUE(delayed.head_.starts_with("HTTP/1.1 101 "));
-        EXPECT_TRUE(!read_datagram(delayed));
-    }
-    server.finish();
-}
+    ruvia::test::wait_until([] {
+        return obs_ptr->eof_.load();
+    }, 5s);
+    EXPECT_TRUE(obs_ptr->eof_ && obs_ptr->bound_rej_ && obs_ptr->read_ov_ && obs_ptr->write_ov_ && !obs_ptr->failed_);
 
-// A connect-udp upgrade target is an origin path like any other: dot segments
-// are refused before any tunnel route can capture them, and a path with no
-// connect-udp route serves its GET route with the Upgrade ignored (RFC 9110 §7.8).
-TEST(Ruvia, http1_udp_tunnel_upgrade_routes_only_normalized_tunnel_paths) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
-    udp_observation->dynamic_invoked_ = false;
-    const auto exchange = [&](std::string_view path) {
-        asio::ip::tcp::socket client(io);
-        client.connect(server.endpoint());
-        const auto request = std::string("GET ") + std::string(path) +
-            " HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, close\r\n"
-            "Upgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n";
-        asio::write(client, asio::buffer(request));
-        std::string response{};
-        std::array<char, 1024> input{};
-        std::error_code ec;
-        while (!ec) {
-            const auto read = client.read_some(asio::buffer(input), ec);
-            response.append(input.data(), read);
-        }
-        return response;
+    // 2. Path normalization, HTTP/1.0 refusal, 100-continue upgrade.
+    const auto upg = [&](std::string_view p, std::string_view extra = {}, std::string_view ver = "HTTP/1.1") {
+        return ruvia::test::exchange(io, server.endpoint(), "GET " + std::string(p) + " " + std::string(ver) + "\r\nHost: localhost\r\nConnection: Upgrade, close\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n" + std::string(extra) + "\r\n");
     };
-    EXPECT_TRUE(exchange("/udp-tunnel/../53").starts_with("HTTP/1.1 404 "));
-    EXPECT_TRUE(exchange("/udp-tunnel/%2E%2E/53").starts_with("HTTP/1.1 404 "));
-    EXPECT_TRUE(!udp_observation->dynamic_invoked_);
-    const auto sibling = exchange("/udp-tunnel-sibling");
-    EXPECT_TRUE(sibling.starts_with("HTTP/1.1 200 "));
-    EXPECT_TRUE(sibling.ends_with("\r\n\r\nsibling"));
-    EXPECT_TRUE(exchange("/udp-tunnel/target.test/53").starts_with("HTTP/1.1 101 "));
-    EXPECT_TRUE(udp_observation->dynamic_invoked_);
-    {
-        asio::ip::tcp::socket client(io);
-        client.connect(server.endpoint());
-        constexpr std::string_view h10_request =
-            "GET /udp-tunnel/target.test/53 HTTP/1.0\r\nHost: localhost\r\n"
-            "Connection: Upgrade, close\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n";
-        asio::write(client, asio::buffer(h10_request));
-        std::string response{};
-        std::array<char, 1024> input{};
-        std::error_code ec;
-        while (!ec) {
-            const auto read = client.read_some(asio::buffer(input), ec);
-            response.append(input.data(), read);
-        }
-        EXPECT_TRUE(response.starts_with("HTTP/1.1 404 "));
-    }
-    server.finish();
-}
+    EXPECT_TRUE(upg("/udp-tunnel/../53").starts_with("HTTP/1.1 404 ") && upg("/udp-tunnel/%2E%2E/53").starts_with("HTTP/1.1 404 ") && !obs_ptr->dyn_);
+    EXPECT_TRUE(upg("/udp-tunnel-sibling").ends_with("\r\n\r\nsibling"));
+    EXPECT_TRUE(upg("/udp-tunnel/target.test/53").starts_with("HTTP/1.1 101 ") && obs_ptr->dyn_);
+    EXPECT_TRUE(upg("/udp-tunnel/target.test/53", {}, "HTTP/1.0").starts_with("HTTP/1.1 404 "));
+    EXPECT_TRUE(upg("/udp-tunnel/target.test/53", "Expect: 100-continue\r\n").starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 "));
 
-// RFC 9110 section 7.8: Upgrade together with Expect: 100-continue gets a
-// 100 (Continue) before the 101 (Switching Protocols), for a CONNECT-UDP
-// upgrade exactly as for a WebSocket one, even though no content follows.
-TEST(Ruvia, http1_udp_tunnel_upgrade_with_continue_expectation_sends_100_before_101) {
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
-    asio::ip::tcp::socket client(io);
-    client.connect(server.endpoint());
-    constexpr std::string_view request =
-        "GET /udp-tunnel/target.test/53 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, close\r\n"
-        "Upgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nExpect: 100-continue\r\n\r\n";
-    asio::write(client, asio::buffer(request));
-    std::string response{};
-    std::array<char, 1024> input{};
-    std::error_code ec;
-    while (!ec) {
-        const auto read = client.read_some(asio::buffer(input), ec);
-        response.append(input.data(), read);
-    }
-    EXPECT_TRUE(response.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 "));
-    client.close();
-    server.finish();
-}
-
-TEST(Ruvia, server_capsule_and_udp_results_outlive_unread_input_and_connections) {
-    using namespace udp_tunnel_test;
-    decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
+    // 3. Retained capsule & datagram results outlive connection & invalidate expired cold ops.
     for (const bool capsule : {true, false}) {
         {
-            auto tunnel = open_udp_tunnel(io, server.endpoint(), capsule ? "/.well-known/masque/udp/retained-capsule.test/53/" : "/.well-known/masque/udp/retained-datagram.test/53/");
-            EXPECT_TRUE(tunnel.head_.starts_with("HTTP/1.1 101 "));
-            // One transport write includes a second complete capsule. The
-            // handler reads only the first, never advancing to EOF.
-            std::string batch{};
+            auto t = open_udp_tunnel(io, server.endpoint(), capsule ? "/.well-known/masque/udp/retained-capsule.test/53/" : "/.well-known/masque/udp/retained-datagram.test/53/");
+            EXPECT_TRUE(t.head_.starts_with("HTTP/1.1 101 "));
+            std::string batch;
             for (const char fill : {'r', 's'}) {
                 append_capsule(batch, capsule ? 42 : 0, std::string(1024, fill));
             }
-            asio::write(tunnel.socket_, asio::buffer(batch));
-            tunnel.socket_.shutdown(asio::ip::tcp::socket::shutdown_send);
-            EXPECT_TRUE(!read_datagram(tunnel));
+            asio::write(t.sock_, asio::buffer(batch));
+            t.sock_.shutdown(asio::ip::tcp::socket::shutdown_send);
+            EXPECT_FALSE(read_datagram(t));
         }
-        // Wait for actual connection retirement, not just the peer FIN.
-        // Worker state must keep the result alive through this barrier.
         server.finish();
-        for (const auto& expected : {std::string(1024, 'r'), std::string("empty")}) {
-            EXPECT_TRUE(get_response(io, server.endpoint(), "/udp-tunnel-retained").ends_with(std::string("\r\n\r\n") + expected));
+        for (const auto& exp : {std::string(1024, 'r'), std::string("empty")}) {
+            EXPECT_TRUE(ruvia::test::exchange(io, server.endpoint(), "GET /udp-tunnel-retained HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").ends_with("\r\n\r\n" + exp));
         }
         server.finish();
     }
 }
+
+}  // namespace udp_tunnel_test

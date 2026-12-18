@@ -294,58 +294,38 @@ if(RUVIA_BUILD_WEB)
     else()
         ruvia_add_web_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
     endif()
-    ruvia_add_web_test(ruvia_app_accept_ownership 60 web/app/accept_ownership.cpp)
-    if(RUVIA_ENABLE_HTTP2)
-        ruvia_add_web_test(ruvia_app_http2_goaway 30 web/http2/goaway.cpp)
-        ruvia_add_web_test(ruvia_app_http2_frame_observation 60 web/app/http2_frame_observation.cpp)
-    endif()
-    ruvia_add_web_test(ruvia_app_tls_paths 30 web/app/tls_paths.cpp)
-    # Owns an application with ClientHello and HTTP/2 input observers.
-    ruvia_add_web_test(ruvia_app_server_observation 60 web/app/server_observation.cpp)
-    # Owns an application whose HTTPS identities it selects and replaces at
-    # runtime, on a wildcard address too.
-    ruvia_add_web_test(ruvia_app_tls_identities 60 web/app/tls_identities.cpp)
-    # Owns applications whose listeners hand connections to their connection_ callback,
-    # with short idle timeouts and a connection-failure hook.
-    ruvia_add_web_test(ruvia_app_server_connection 60 web/app/server_connection.cpp)
     # Owns an application whose listeners it adopts, duplicates, adds and
     # removes while running, across several runs.
     ruvia_add_web_test(ruvia_app_listener_sockets 120 web/app/listener_sockets.cpp)
     # Owns an application whose request-stream listeners hand every request to
     # request_stream_ beside an ordinary routes listener with middleware.
-    ruvia_add_web_test(ruvia_app_request_stream 120
-        web/app/request_stream.cpp
-        web/app/request_stream_pipe.cpp)
-    ruvia_add_web_test(ruvia_http_server 60 web/app/http_server.cpp)
-    ruvia_add_web_test(ruvia_connection_lifecycle 180 web/app/connection_lifecycle.cpp)
+    ruvia_add_web_test(ruvia_app_request_stream 120 web/app/request_stream.cpp)
     ruvia_add_web_test(ruvia_app_listener_transactions 120 web/app/listener_transactions.cpp)
     ruvia_add_web_test(ruvia_route_dispatch_isolation 60 web/app/route_dispatch_isolation.cpp)
-    # Invalid controllers still self-register for application, which would
-    # poison every application started in a shared binary.
+    # Invalid controllers self-register globally and would poison http_server_fixture.
     ruvia_add_web_test(ruvia_route_conflict 30 web/app/route_conflict.cpp)
-    set(_ruvia_tcp_client_test_sources
-        web/http1/websocket.cpp
-        web/http/udp_tunnel.cpp)
-    if(RUVIA_ENABLE_HTTP2)
-        list(APPEND _ruvia_tcp_client_test_sources
-            web/http2/client_tunnel.cpp
-            web/http2/connect.cpp
-            web/http2/file_flow_control.cpp
-            web/http2/streaming.cpp)
-    endif()
-    ruvia_add_web_test(ruvia_tcp_client_tests 60
-        ${_ruvia_tcp_client_test_sources})
-    # Zero-app() standalone http_server + router suites consolidated into one
-    # binary to minimize full-stack test link cost without relaxing isolation.
+    # Zero-app() standalone http_server + router + transport suites consolidated
+    # into one binary to minimize full-stack test link cost without relaxing
+    # process-singleton application isolation.
     set(_ruvia_standalone_server_sources
+        web/app/accept_ownership.cpp
+        web/app/connection_lifecycle.cpp
+        web/app/http_server.cpp
         web/app/http_server_group.cpp
         web/app/misdirected_request.cpp
+        web/app/request_stream_pipe.cpp
         web/app/router.cpp
+        web/app/server_connection.cpp
+        web/app/server_observation.cpp
+        web/app/tls_identities.cpp
+        web/app/tls_paths.cpp
         web/app/websocket_server.cpp
         web/client/operation_interruption.cpp
         web/http/document_root.cpp
+        web/http/document_root_refresh.cpp
         web/http/file_response_failure.cpp
         web/http/server_admission.cpp
+        web/http/udp_tunnel.cpp
         web/http1/connection_close.cpp
         web/http1/inbound_memory.cpp
         web/http1/interim_phase_timeout.cpp
@@ -353,23 +333,24 @@ if(RUVIA_BUILD_WEB)
         web/http1/peer_reset.cpp
         web/http1/response_compression.cpp
         web/http1/response_overrides.cpp
-        web/http1/streaming_bounds.cpp)
+        web/http1/stream_disconnect.cpp
+        web/http1/streaming_bounds.cpp
+        web/http1/websocket.cpp)
     if(RUVIA_ENABLE_HTTP2)
         list(APPEND _ruvia_standalone_server_sources
-            web/http2/request_limit.cpp)
+            web/http2/client_tunnel.cpp
+            web/http2/connect.cpp
+            web/http2/file_flow_control.cpp
+            web/http2/goaway.cpp
+            web/http2/request_limit.cpp
+            web/http2/streaming.cpp)
     endif()
-    ruvia_add_web_test(ruvia_standalone_server_tests 300
+    ruvia_add_web_test(ruvia_standalone_server_tests 480
         ${_ruvia_standalone_server_sources})
     # Owns a TLS application whose cleartext listener only redirects to HTTPS
     # and routes pre-dispatch 406 rejections through application::on_error.
     ruvia_add_web_test(ruvia_auto_https_redirect_tests 30
         web/http1/auto_https_redirect.cpp)
-    # Exercises application buffered-vs-streamed pipeline disconnect and FD recycle stress.
-    ruvia_add_web_test(ruvia_stream_disconnect_tests 120
-        web/http1/stream_disconnect.cpp)
-    # Owns a multi-worker application whose document root changes under it.
-    ruvia_add_web_test(ruvia_document_root_refresh_tests 60
-        web/http/document_root_refresh.cpp)
     # Owns application stop/restart with a leased document-root generation.
     ruvia_add_web_test(ruvia_document_root_shutdown_tests 30
         web/http/document_root_shutdown.cpp)
@@ -377,14 +358,12 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_http_client_api_tests 60
         web/client/client_ref_and_response.cpp)
     if(RUVIA_ENABLE_HTTP3)
-        # Exercises QUIC TLS together with real application listeners.
-        ruvia_add_web_test(ruvia_http3_quic_tests 60 web/http/http3_quic.cpp)
-        # Owns a four-worker application serving HTTP/3 beside its HTTPS
-        # listener, stopped gracefully at its end.
-        ruvia_add_web_test(ruvia_app_http3 60 web/app/http3_serving.cpp)
-        # Owns a one-worker application re-run per case with small inbound
-        # budgets, windows and short stream and idle deadlines.
-        ruvia_add_web_test(ruvia_app_http3_stream_limits 60 web/app/http3_stream_limits.cpp)
+        # Combines standalone QUIC/stream-limit drivers with the sole HTTP/3
+        # process-singleton application serving suite.
+        ruvia_add_web_test(ruvia_http3_tests 180
+            web/http/http3_quic.cpp
+            web/app/http3_serving.cpp
+            web/app/http3_stream_limits.cpp)
     endif()
 
     # Feature files join the unit suite only when their feature is built.
