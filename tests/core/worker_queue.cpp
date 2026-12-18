@@ -561,7 +561,7 @@ TEST(Ruvia, worker_cancellation_registration_contracts) {
     std::optional<reg_t> current;
     ruvia::stop_source old_stop, new_stop, precancel;
     precancel.request_stop();
-    ASSERT_TRUE(owner.worker_.post([&] {
+    const auto posted = owner.worker_.post([&] {
         reg_t reg;
         EXPECT_FALSE(reg.bound());
         EXPECT_THROW(reg.arm(new_stop.token()), std::logic_error);
@@ -595,7 +595,8 @@ TEST(Ruvia, worker_cancellation_registration_contracts) {
         EXPECT_EQ(state.id_, 0U);
         current.emplace(target, state.id_);
         current->arm(new_stop.token());
-    }).accepted());
+    });
+    ASSERT_TRUE(posted.accepted());
     owner.poll_as_runner();
     EXPECT_TRUE(state.id_ != old_id && state.stale_ == 1U);
     ASSERT_TRUE(owner.worker_.post([&] {

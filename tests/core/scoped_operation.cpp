@@ -144,6 +144,19 @@ private:
     capability_registration<&test_capability::expire> reg_;
 };
 
+struct retiring_capability final {
+    void expire() noexcept {
+        on_expire_(reg_);
+    }
+    tracked_payload p_;
+    move_only_function<void(capability_registration<&retiring_capability::expire>&)> on_expire_;
+    capability_registration<&retiring_capability::expire> reg_;
+    retiring_capability(capability_scope& s, payload_counter& c, move_only_function<void(capability_registration<&retiring_capability::expire>&)> cb) :
+        p_(512, 'k', &c),
+        on_expire_(std::move(cb)),
+        reg_(s, *this) {}
+};
+
 struct frame_observer final {
     payload_counter res_;
     int expired_{0};
@@ -874,21 +887,9 @@ TEST(Ruvia, scoped_capabilities_copy_move_and_reentrant_retirement) {
         payload_counter res;
         int expired = 0;
         bool active = false, joined_during = true, expired_before = false;
-        struct retiring final {
-            void expire() noexcept {
-                on_expire_(reg_);
-            }
-            tracked_payload p_;
-            ruvia::move_only_function<void(ruvia::capability_registration<&retiring::expire>&)> on_expire_;
-            ruvia::capability_registration<&retiring::expire> reg_;
-            retiring(ruvia::capability_scope& s, payload_counter& c, ruvia::move_only_function<void(ruvia::capability_registration<&retiring::expire>&)> cb) :
-                p_(512, 'k', &c),
-                on_expire_(std::move(cb)),
-                reg_(s, *this) {}
-        };
-        std::unique_ptr<retiring> self, sibling;
-        sibling = std::make_unique<retiring>(*scope, res, [](auto&) {});
-        self = std::make_unique<retiring>(*scope, res, [&](auto& reg) {
+        std::unique_ptr<retiring_capability> self, sibling;
+        sibling = std::make_unique<retiring_capability>(*scope, res, [](auto&) {});
+        self = std::make_unique<retiring_capability>(*scope, res, [&](auto& reg) {
             ++expired;
             active = true;
             try {
