@@ -6,13 +6,13 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
-#include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -31,1428 +31,573 @@ namespace {
 
 using ruvia::http_header_view;
 using ruvia::http_request;
+using ruvia::http_response;
+using ruvia::http_response_header_mode;
+namespace http_status = ruvia::http_status;
 
 template <typename value_type>
-concept static_body_binds = requires(ruvia::http_response& response, value_type&& value) { response.static_body(std::forward<value_type>(value)); };
+concept static_body_binds = requires(http_response& response, value_type&& value) { response.static_body(std::forward<value_type>(value)); };
 static_assert(static_body_binds<ruvia::static_text>);
-static_assert(!static_body_binds<ruvia::borrowed_text> && !static_body_binds<std::string_view> && !static_body_binds<const char (&)[3]>);
-static_assert(!static_body_binds<std::string> && !static_body_binds<std::string&> && !static_body_binds<const std::string&>);
+static_assert(!static_body_binds<ruvia::borrowed_text> && !static_body_binds<std::string_view> && !static_body_binds<const char (&)[3]> && !static_body_binds<std::string> && !static_body_binds<std::string&> && !static_body_binds<const std::string&>);
 
-http_request request(std::string_view method) {
-    return ruvia::make_http_request(method, method == "CONNECT" ? "example.test:443" : "/", {}, {}).value();
+constexpr ruvia::http_selected_representation_metadata kRep{.length_ = 10, .etag_ = R"("v1")", .last_modified_ = std::time_t{784111777}, .strong_date_validator_ = true};
+constexpr std::string_view kDate = "Sun, 06 Nov 1994 08:49:37 GMT";
+constexpr ruvia::http_representation_response_options kRangeOpts{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
+
+http_request make_req(std::string_view method, std::initializer_list<http_header_view> fields = {}) {
+    return ruvia::make_http_request(method, method == "CONNECT" ? "example.test:443" : "/", std::span<const http_header_view>(fields.begin(), fields.size()), {}).value();
 }
 
-void add(http_request& req, std::string_view name, std::string_view value) {
-    std::vector<http_header_view> fields(req.headers().begin(), req.headers().end());
-    fields.emplace_back(name, value);
-    req = ruvia::make_http_request(req.method(), req.target(), fields, req.body_bytes()).value();
+auto plan_for(std::string_view method, std::initializer_list<http_header_view> fields, const ruvia::http_selected_representation_metadata& rep = kRep, ruvia::http_representation_response_options opts = {}) {
+    return ruvia::plan_http_representation_response(make_req(method, fields), rep, opts);
 }
 
-constexpr ruvia::http_selected_representation_metadata representation{
-    .length_ = 10,
-    .etag_ = R"("v1")",
-    .last_modified_ = std::time_t{784111777},
-    .strong_date_validator_ = true,
-};
-
-constexpr std::string_view representation_date = "Sun, 06 Nov 1994 08:49:37 GMT";
-
-ruvia::http_status_code planned_status(std::string_view method, std::string_view name, std::string_view value, const ruvia::http_selected_representation_metadata& metadata = representation, ruvia::http_representation_response_options options = {}) {
-    auto req = request(method);
-    add(req, name, value);
-    return ruvia::plan_http_representation_response(req, metadata, options).status();
+bool is_full(const ruvia::http_representation_response_plan& p) noexcept {
+    return p.full() != nullptr;
+}
+bool is_not_modified(const ruvia::http_representation_response_plan& p) noexcept {
+    return p.not_modified() != nullptr;
+}
+bool is_precond_failed(const ruvia::http_representation_response_plan& p) noexcept {
+    return p.precondition_failed() != nullptr;
+}
+bool is_partial(const ruvia::http_representation_response_plan& p) noexcept {
+    return p.partial() != nullptr;
+}
+bool is_unsat(const ruvia::http_representation_response_plan& p) noexcept {
+    return p.range_unsatisfiable() != nullptr;
 }
 
-}  // namespace
-
-TEST(Ruvia, representation_response_plan_only_evaluates_conditions_for_eligible_responses) {
-    for (const auto status : {ruvia::http_status::not_found, ruvia::http_status::temporary_redirect}) {
-        auto req = request("GET");
-        add(req, "If-None-Match", R"("v1")");
-        add(req, "If-Match", R"("stale")");
-        const auto plan = ruvia::plan_http_representation_response(req, representation, {.normal_status_ = status});
-        EXPECT_TRUE(plan.full() != nullptr);
-        EXPECT_EQ(plan.status(), status);
-    }
-
-    auto created = request("GET");
-    add(created, "Range", "bytes=1-2");
-    const auto created_plan = ruvia::plan_http_representation_response(created, representation, {.normal_status_ = ruvia::http_status::created, .range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-    EXPECT_TRUE(created_plan.full() != nullptr);
-    EXPECT_EQ(created_plan.status(), ruvia::http_status::created);
-}
-
-TEST(Ruvia, representation_response_plan_resolves_supported_range_outcomes) {
-    const auto options = ruvia::http_representation_response_options{.normal_status_ = ruvia::http_status::ok, .range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    auto partial_req = request("GET");
-    add(partial_req, "Range", "bytes=2-4");
-    const auto partial = ruvia::plan_http_representation_response(partial_req, representation, options);
-    EXPECT_TRUE(partial.partial() != nullptr);
-    if (const auto* range = partial.partial()) {
-        EXPECT_EQ(range->offset_, std::uint64_t{2});
-        EXPECT_EQ(range->length_, std::uint64_t{3});
-    }
-    EXPECT_EQ(partial.status(), ruvia::http_status::partial_content);
-
-    auto unsat_req = request("GET");
-    add(unsat_req, "Range", "bytes=20-");
-    const auto unsat = ruvia::plan_http_representation_response(unsat_req, representation, options);
-    EXPECT_TRUE(unsat.range_unsatisfiable() != nullptr);
-    EXPECT_EQ(unsat.status(), ruvia::http_status::range_not_satisfiable);
-
-    const auto empty = ruvia::plan_http_representation_response(partial_req, {}, options);
-    EXPECT_TRUE(empty.range_unsatisfiable() != nullptr);
-    EXPECT_EQ(empty.status(), ruvia::http_status::range_not_satisfiable);
-    EXPECT_EQ(planned_status("GET", "Range", "bytes=-1", {}, options), ruvia::http_status::ok);
-    const auto disabled = ruvia::plan_http_representation_response(partial_req, representation);
-    EXPECT_TRUE(disabled.full() != nullptr);
-
-    for (const auto range : {"items=1-2", "bytes=garbage", "bytes=", ""}) {
-        auto req = request("GET");
-        add(req, "Range", range);
-        const auto plan = ruvia::plan_http_representation_response(req, representation, options);
-        EXPECT_TRUE(plan.full() != nullptr);
-    }
-    auto multi_req = request("GET");
-    add(multi_req, "Range", "bytes=1-2,4-5");
-    const auto multi = ruvia::plan_http_representation_response(multi_req, representation, options);
-    EXPECT_TRUE(multi.multipart_ranges() != nullptr);
-    EXPECT_EQ(multi.status(), ruvia::http_status::partial_content);
-    if (const auto* ranges = multi.multipart_ranges()) {
-        EXPECT_EQ(ranges->size(), std::size_t{2});
-    }
-}
-
-TEST(Ruvia, representation_response_plan_preserves_unsatisfiable_ranges_after_empty_members) {
-    const auto options = ruvia::http_representation_response_options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    const auto prefix = std::string("bytes=") + std::string(32, ',');
-    for (const auto tail : {"20-", "20-29", "-0"}) {
-        const auto value = prefix + tail;
-        auto req = request("GET");
-        add(req, "Range", value);
-        const auto plan = ruvia::plan_http_representation_response(req, representation, options);
-        EXPECT_TRUE(plan.range_unsatisfiable() != nullptr);
-        EXPECT_EQ(plan.status(), ruvia::http_status::range_not_satisfiable);
-    }
-    const auto over_limit = prefix + ",20-";
-    auto req = request("GET");
-    add(req, "Range", over_limit);
-    const auto plan = ruvia::plan_http_representation_response(req, representation, options);
-    EXPECT_TRUE(plan.full() != nullptr);
-    EXPECT_EQ(plan.status(), ruvia::http_status::ok);
-}
-
-TEST(Ruvia, representation_response_plan_obeys_method_precondition_and_presence_precedence) {
-    for (const auto method : {"GET", "HEAD", "POST"}) {
-        auto req = request(method);
-        add(req, "If-Match", R"("stale")");
-        const auto plan = ruvia::plan_http_representation_response(req, representation);
-        EXPECT_TRUE(plan.precondition_failed() != nullptr);
-    }
-    for (const auto method : {"OPTIONS", "CONNECT"}) {
-        auto req = request(method);
-        add(req, "If-Match", R"("stale")");
-        const auto plan = ruvia::plan_http_representation_response(req, representation);
-        EXPECT_TRUE(plan.full() != nullptr);
-    }
-
-    auto precedence = request("GET");
-    add(precedence, "If-Match", R"("v1")");
-    add(precedence, "If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT");
-    add(precedence, "If-None-Match", R"("stale")");
-    add(precedence, "If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT");
-    const auto precedence_plan = ruvia::plan_http_representation_response(precedence, representation);
-    EXPECT_TRUE(precedence_plan.full() != nullptr);
-
-    auto repeated = request("GET");
-    add(repeated, "If-None-Match", R"("stale")");
-    add(repeated, "If-None-Match", R"("v1")");
-    const auto repeated_plan = ruvia::plan_http_representation_response(repeated, representation);
-    EXPECT_TRUE(repeated_plan.not_modified() != nullptr);
-
-    auto empty_none_match = request("GET");
-    add(empty_none_match, "If-None-Match", "");
-    add(empty_none_match, "If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT");
-    const auto empty_none_match_plan = ruvia::plan_http_representation_response(empty_none_match, representation);
-    EXPECT_TRUE(empty_none_match_plan.full() != nullptr);
-
-    auto failed_first = request("GET");
-    add(failed_first, "If-Match", R"("stale")");
-    add(failed_first, "If-None-Match", R"("v1")");
-    add(failed_first, "Range", "bytes=2-4");
-    const auto failed_first_plan = ruvia::plan_http_representation_response(failed_first, representation, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-    EXPECT_TRUE(failed_first_plan.precondition_failed() != nullptr);
-    EXPECT_EQ(failed_first_plan.status(), ruvia::http_status::precondition_failed);
-}
-
-TEST(Ruvia, representation_response_plan_evaluates_supported_representation_extension_methods) {
-    for (const auto method : {"UPDATE", "MERGE", "get", "trace"}) {
-        auto exists = request(method);
-        add(exists, "If-None-Match", "*");
-        const auto exists_plan = ruvia::plan_http_representation_response(exists, {.length_ = 10});
-        EXPECT_EQ(exists_plan.status(), ruvia::http_status::precondition_failed);
-
-        auto none_match = request(method);
-        add(none_match, "If-None-Match", R"(W/"v1")");
-        const auto none_match_plan = ruvia::plan_http_representation_response(none_match, representation);
-        EXPECT_TRUE(none_match_plan.precondition_failed() != nullptr);
-
-        auto match = request(method);
-        add(match, "If-Match", R"(W/"v1")");
-        const auto match_plan = ruvia::plan_http_representation_response(match, representation);
-        EXPECT_TRUE(match_plan.precondition_failed() != nullptr);
-
-        auto unmodified = request(method);
-        add(unmodified, "If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT");
-        const auto unmodified_plan = ruvia::plan_http_representation_response(unmodified, representation);
-        EXPECT_TRUE(unmodified_plan.precondition_failed() != nullptr);
-
-        auto matched = request(method);
-        add(matched, "If-Match", R"("v1")");
-        add(matched, "If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT");
-        add(matched, "If-None-Match", R"("stale")");
-        add(matched, "If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT");
-        add(matched, "Range", "bytes=2-4");
-        const auto matched_plan = ruvia::plan_http_representation_response(matched, representation, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-        EXPECT_TRUE(matched_plan.full() != nullptr);
-        EXPECT_EQ(matched_plan.status(), ruvia::http_status::ok);
-
-        auto modified_since = request(method);
-        add(modified_since, "If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT");
-        const auto modified_since_plan = ruvia::plan_http_representation_response(modified_since, representation);
-        EXPECT_EQ(modified_since_plan.status(), ruvia::http_status::ok);
-
-        auto range = request(method);
-        add(range, "Range", "bytes=2-4");
-        add(range, "If-Range", R"("v1")");
-        const auto range_plan = ruvia::plan_http_representation_response(range, representation, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-        EXPECT_TRUE(range_plan.full() != nullptr);
-        EXPECT_EQ(range_plan.status(), ruvia::http_status::ok);
-
-        auto wildcard_match = request(method);
-        add(wildcard_match, "If-Match", "*");
-        const auto wildcard_match_plan = ruvia::plan_http_representation_response(wildcard_match, {.length_ = 10});
-        EXPECT_EQ(wildcard_match_plan.status(), ruvia::http_status::ok);
-
-        const auto no_content = ruvia::plan_http_representation_response(exists, representation, {.normal_status_ = ruvia::http_status::no_content});
-        EXPECT_EQ(no_content.status(), ruvia::http_status::precondition_failed);
-
-        const auto precondition = ruvia::plan_http_representation_response(matched, representation, {.normal_status_ = ruvia::http_status::precondition_failed});
-        EXPECT_TRUE(precondition.full() != nullptr);
-        EXPECT_EQ(precondition.status(), ruvia::http_status::precondition_failed);
-    }
-}
-
-TEST(Ruvia, representation_response_plan_ignores_extension_conditions_for_ineligible_responses) {
-    for (const auto status : {ruvia::http_status::not_found, ruvia::http_status::not_implemented, ruvia::http_status::method_not_allowed, ruvia::http_status::temporary_redirect}) {
-        auto req = request("UPDATE");
-        add(req, "If-None-Match", "*");
-        add(req, "If-Match", R"("stale")");
-        const auto plan = ruvia::plan_http_representation_response(req, representation, {.normal_status_ = status});
-        EXPECT_TRUE(plan.full() != nullptr);
-        EXPECT_EQ(plan.status(), status);
-    }
-}
-
-TEST(Ruvia, representation_response_plan_uses_last_modified_only_when_present_and_if_range_is_strong) {
-    auto not_modified = request("GET");
-    add(not_modified, "If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT");
-    const auto not_modified_plan = ruvia::plan_http_representation_response(not_modified, representation);
-    EXPECT_TRUE(not_modified_plan.not_modified() != nullptr);
-
-    auto absent_date = request("GET");
-    add(absent_date, "If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT");
-    const auto absent_date_plan = ruvia::plan_http_representation_response(absent_date, {.length_ = representation.length_, .etag_ = representation.etag_});
-    EXPECT_TRUE(absent_date_plan.full() != nullptr);
-
-    const auto range_options = ruvia::http_representation_response_options{.normal_status_ = ruvia::http_status::ok, .range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    for (const auto if_range : {R"("v1")", "Sun, 06 Nov 1994 08:49:37 GMT"}) {
-        auto req = request("GET");
-        add(req, "Range", "bytes=1-2");
-        add(req, "If-Range", if_range);
-        const auto plan = ruvia::plan_http_representation_response(req, representation, range_options);
-        EXPECT_TRUE(plan.partial() != nullptr);
-    }
-    for (const auto if_range : {R"(W/"v1")", "Sun, 06 Nov 1994 08:49:38 GMT", ""}) {
-        auto req = request("GET");
-        add(req, "Range", "bytes=1-2");
-        add(req, "If-Range", if_range);
-        const auto plan = ruvia::plan_http_representation_response(req, representation, range_options);
-        EXPECT_TRUE(plan.full() != nullptr);
-    }
-    auto missing_date = request("GET");
-    add(missing_date, "Range", "bytes=1-2");
-    add(missing_date, "If-Range", "Sun, 06 Nov 1994 08:49:37 GMT");
-    const auto missing_date_plan = ruvia::plan_http_representation_response(missing_date, {.length_ = representation.length_, .etag_ = representation.etag_}, range_options);
-    EXPECT_TRUE(missing_date_plan.full() != nullptr);
-    auto weak_date_metadata = representation;
-    weak_date_metadata.strong_date_validator_ = false;
-    const auto weak_date_plan = ruvia::plan_http_representation_response(missing_date, weak_date_metadata, range_options);
-    EXPECT_TRUE(weak_date_plan.full() != nullptr);
-
-    auto tag_only = request("GET");
-    add(tag_only, "Range", "bytes=1-2");
-    add(tag_only, "If-Range", R"("v1")");
-    const auto tag_only_plan = ruvia::plan_http_representation_response(tag_only, {.length_ = 10, .etag_ = representation.etag_}, range_options);
-    EXPECT_TRUE(tag_only_plan.partial() != nullptr);
-}
-
-TEST(Ruvia, representation_response_plan_ignores_repeated_date_conditions) {
-    for (const auto field : {http_header_view{"If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT"}, http_header_view{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT"}}) {
-        for (const std::string_view method : {"GET", "HEAD", "POST"}) {
-            for (const auto first_value : {std::string_view{}, field.value()}) {
-                auto req = request(method);
-                add(req, field.name(), first_value);
-                add(req, field.name(), field.value());
-                const auto semantic = ruvia::plan_http_representation_response(req, representation);
-                EXPECT_TRUE(semantic.full() != nullptr);
-                EXPECT_EQ(semantic.status(), ruvia::http_status::ok);
-
-                std::string wire(method);
-                wire.append(" / HTTP/1.1\r\nHost: example.test\r\n");
-                wire.append(field.name()).append(": ").append(first_value).append("\r\n");
-                wire.append(field.name()).append(": ").append(field.value()).append("\r\n\r\n");
-                ruvia::http1_server_request_parser parsed;
-                const auto head = parsed.parse(wire);
-                EXPECT_TRUE(head.holds<ruvia::decode_complete>());
-                if (head.holds<ruvia::decode_complete>()) {
-                    const auto plan = ruvia::plan_http_representation_response(parsed.request(), representation);
-                    EXPECT_TRUE(plan.full() != nullptr);
-                    EXPECT_EQ(plan.status(), ruvia::http_status::ok);
-                }
-            }
+std::vector<std::string_view> header_values(const http_response& resp, std::string_view name) {
+    std::vector<std::string_view> out;
+    for (const auto& h : resp.headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(h.name(), name)) {
+            out.push_back(h.value());
         }
     }
-}
-
-TEST(Ruvia, representation_response_plan_checks_existing_representation_wildcards_and_method_roles) {
-    for (const auto method : {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}) {
-        auto req = request(method);
-        add(req, "If-None-Match", "*");
-        add(req, "Range", "bytes=2-4");
-        const auto plan = ruvia::plan_http_representation_response(req, {.length_ = 10}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-        if (std::string_view(method) == "GET" || std::string_view(method) == "HEAD") {
-            EXPECT_TRUE(plan.not_modified() != nullptr);
-            EXPECT_EQ(plan.status(), ruvia::http_status::not_modified);
-        } else if (std::string_view(method) == "OPTIONS" || std::string_view(method) == "CONNECT" || std::string_view(method) == "TRACE") {
-            EXPECT_TRUE(plan.full() != nullptr);
-        } else {
-            EXPECT_TRUE(plan.precondition_failed() != nullptr);
-        }
-    }
-    for (const auto method : {"HEAD", "POST"}) {
-        auto req = request(method);
-        add(req, "Range", "bytes=2-4");
-        const auto plan = ruvia::plan_http_representation_response(req, representation, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-        EXPECT_TRUE(plan.full() != nullptr);
-    }
-    auto created = request("GET");
-    add(created, "If-None-Match", "*");
-    const auto created_plan = ruvia::plan_http_representation_response(created, representation, {.normal_status_ = ruvia::http_status::created});
-    EXPECT_TRUE(created_plan.not_modified() != nullptr);
-    auto precondition = request("GET");
-    add(precondition, "If-Match", R"("v1")");
-    const auto precondition_plan = ruvia::plan_http_representation_response(precondition, representation, {.normal_status_ = ruvia::http_status::precondition_failed});
-    EXPECT_TRUE(precondition_plan.full() != nullptr);
-    EXPECT_EQ(precondition_plan.status(), ruvia::http_status::precondition_failed);
-}
-
-TEST(Ruvia, representation_response_plan_respects_date_failures_and_strong_versus_weak_tag_comparison) {
-    auto unmodified = request("GET");
-    add(unmodified, "If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT");
-    const auto failed = ruvia::plan_http_representation_response(unmodified, representation);
-    EXPECT_TRUE(failed.precondition_failed() != nullptr);
-    const auto unavailable = ruvia::plan_http_representation_response(unmodified, {.length_ = 10});
-    EXPECT_TRUE(unavailable.full() != nullptr);
-    auto malformed = request("GET");
-    add(malformed, "If-Unmodified-Since", "invalid-date");
-    add(malformed, "If-Modified-Since", "invalid-date");
-    const auto ignored = ruvia::plan_http_representation_response(malformed, representation);
-    EXPECT_TRUE(ignored.full() != nullptr);
-    auto strong = request("GET");
-    add(strong, "If-Match", R"(W/"v1")");
-    const auto strong_plan = ruvia::plan_http_representation_response(strong, representation);
-    EXPECT_TRUE(strong_plan.precondition_failed() != nullptr);
-    auto weak = request("GET");
-    add(weak, "If-None-Match", R"(W/"v1")");
-    const auto weak_plan = ruvia::plan_http_representation_response(weak, representation);
-    EXPECT_TRUE(weak_plan.not_modified() != nullptr);
-}
-
-TEST(Ruvia, representation_response_plan_applies_each_condition_by_method_role) {
-    const ruvia::http_representation_response_options honor_ranges{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    for (const auto method : {"GET", "HEAD"}) {
-        EXPECT_EQ(planned_status(method, "If-None-Match", R"("v1")"), ruvia::http_status::not_modified);
-        EXPECT_EQ(planned_status(method, "If-Modified-Since", representation_date), ruvia::http_status::not_modified);
-    }
-
-    // State-changing and extension methods evaluate preconditions, but answer a
-    // matched If-None-Match with 412 and ignore If-Modified-Since and Range.
-    for (const auto method : {"POST", "PUT", "DELETE", "PATCH", "PROPFIND"}) {
-        EXPECT_EQ(planned_status(method, "If-Match", R"("stale")"), ruvia::http_status::precondition_failed);
-        EXPECT_EQ(planned_status(method, "If-None-Match", R"("v1")"), ruvia::http_status::precondition_failed);
-        EXPECT_EQ(planned_status(method, "If-Modified-Since", representation_date), ruvia::http_status::ok);
-        EXPECT_EQ(planned_status(method, "Range", "bytes=2-4", representation, honor_ranges), ruvia::http_status::ok);
-    }
-
-    for (const auto method : {"OPTIONS", "CONNECT", "TRACE"}) {
-        EXPECT_EQ(planned_status(method, "If-Match", R"("stale")"), ruvia::http_status::ok);
-        EXPECT_EQ(planned_status(method, "If-None-Match", R"("v1")"), ruvia::http_status::ok);
-        EXPECT_EQ(planned_status(method, "If-Modified-Since", representation_date), ruvia::http_status::ok);
-    }
-}
-
-TEST(Ruvia, representation_response_plan_compares_condition_dates_with_last_modified) {
-    auto earlier = representation;
-    earlier.last_modified_ = *representation.last_modified_ - 1;
-    auto later = representation;
-    later.last_modified_ = *representation.last_modified_ + 1;
-
-    // If-Modified-Since: 304 when the representation was modified at or before the date.
-    EXPECT_EQ(planned_status("GET", "If-Modified-Since", representation_date, earlier), ruvia::http_status::not_modified);
-    EXPECT_EQ(planned_status("GET", "If-Modified-Since", representation_date, later), ruvia::http_status::ok);
-
-    // If-Unmodified-Since: 412 only when the representation is newer.
-    EXPECT_EQ(planned_status("GET", "If-Unmodified-Since", representation_date), ruvia::http_status::ok);
-    EXPECT_EQ(planned_status("GET", "If-Unmodified-Since", representation_date, earlier), ruvia::http_status::ok);
-    EXPECT_EQ(planned_status("GET", "If-Unmodified-Since", representation_date, later), ruvia::http_status::precondition_failed);
-}
-
-TEST(Ruvia, representation_response_plan_keeps_resolved_values_after_input_lifetimes_end) {
-    const auto plan = [] {
-        std::string range = "bytes=2-4";
-        std::string etag = R"("temporary")";
-        auto req = request("GET");
-        add(req, "Range", range);
-        add(req, "If-Range", etag);
-        auto result_value = ruvia::plan_http_representation_response(req, {.length_ = 10, .etag_ = etag}, {.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges});
-        range.assign(range.size(), 'x');
-        etag.assign(etag.size(), 'x');
-        return result_value;
-    }();
-    EXPECT_EQ(plan.status(), ruvia::http_status::partial_content);
-    EXPECT_TRUE(plan.partial() != nullptr);
-    if (const auto* range = plan.partial()) {
-        EXPECT_EQ(range->offset_, std::uint64_t{2});
-        EXPECT_EQ(range->length_, std::uint64_t{3});
-    }
-}
-
-// RFC 9110 §8.4 / §14.6: multipart/byteranges cannot carry the coding of the
-// representation it slices, so several ranges of a coded representation are
-// answered in full (Range MAY be ignored, §14.2); a single range stays 206.
-TEST(Ruvia, representation_response_plan_answers_multiple_ranges_of_coded_representations_in_full) {
-    const auto options = ruvia::http_representation_response_options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    auto coded = representation;
-    coded.content_coded_ = true;
-
-    auto multi_req = request("GET");
-    add(multi_req, "Range", "bytes=0-1,4-5");
-    const auto coded_multi = ruvia::plan_http_representation_response(multi_req, coded, options);
-    EXPECT_TRUE(coded_multi.full() != nullptr);
-    EXPECT_EQ(coded_multi.status(), ruvia::http_status::ok);
-    const auto identity_multi = ruvia::plan_http_representation_response(multi_req, representation, options);
-    EXPECT_TRUE(identity_multi.multipart_ranges() != nullptr);
-
-    auto single_req = request("GET");
-    add(single_req, "Range", "bytes=0-1");
-    const auto coded_single = ruvia::plan_http_representation_response(single_req, coded, options);
-    EXPECT_TRUE(coded_single.partial() != nullptr);
-
-    auto unsatisfiable_req = request("GET");
-    add(unsatisfiable_req, "Range", "bytes=20-30,40-50");
-    const auto unsatisfiable = ruvia::plan_http_representation_response(unsatisfiable_req, coded, options);
-    EXPECT_TRUE(unsatisfiable.range_unsatisfiable() != nullptr);
-}
-
-// RFC 9110 §15.3.7: whether If-Range authorized the 206 decides which
-// representation fields the response repeats.
-TEST(Ruvia, representation_response_plan_reports_if_range_authorization) {
-    const auto options = ruvia::http_representation_response_options{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
-    for (const auto* range : {"bytes=2-4", "bytes=0-1,4-5"}) {
-        auto plain = request("GET");
-        add(plain, "Range", range);
-        const auto plain_plan = ruvia::plan_http_representation_response(plain, representation, options);
-        EXPECT_EQ(plain_plan.status(), ruvia::http_status::partial_content);
-        EXPECT_TRUE(!plain_plan.authorized_by_if_range());
-
-        auto conditional = request("GET");
-        add(conditional, "Range", range);
-        add(conditional, "If-Range", R"("v1")");
-        const auto conditional_plan = ruvia::plan_http_representation_response(conditional, representation, options);
-        EXPECT_EQ(conditional_plan.status(), ruvia::http_status::partial_content);
-        EXPECT_TRUE(conditional_plan.authorized_by_if_range());
-    }
-    auto full = request("GET");
-    EXPECT_TRUE(!ruvia::plan_http_representation_response(full, representation, options).authorized_by_if_range());
-}
-
-TEST(Ruvia, representation_response_plan_rejects_unknown_policy) {
-    bool threw = false;
-    try {
-        (void)ruvia::plan_http_representation_response(request("GET"), representation, {.range_policy_ = static_cast<ruvia::http_range_request_policy>(99)});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    EXPECT_TRUE(threw);
-}
-
-namespace {
-
-using ruvia::http_response;
-
-http_response make_response() {
-    return http_response{};
-}
-
-template <typename fn_type>
-bool throws_invalid(fn_type&& fn) {
-    try {
-        fn();
-        return false;
-    } catch (const std::invalid_argument&) {
-        return true;
-    }
-}
-
-}  // namespace
-
-TEST(Ruvia, response_header_append_preserves_multiplicity_across_table_spill) {
-    http_response response;
-    response.header("X-Repeated", "first");
-    for (int i = 0; i < 7; ++i) {
-        response.header(std::string("X-Filler-") + std::to_string(i).c_str(), "value");
-    }
-    response.header("x-repeated", "second", ruvia::http_response_header_mode::append);
-    EXPECT_EQ(response.headers().size(), std::size_t{9});
-    std::size_t marked = 0;
-    for (const auto& header : response.headers()) {
-        if (ruvia::http_ascii_equals_ignore_case(header.name(), "X-Repeated")) {
-            ++marked;
-        }
-    }
-    EXPECT_EQ(marked, std::size_t{2});
-    response.header("X-Repeated", "replacement");
-    EXPECT_EQ(response.headers().size(), std::size_t{8});
-    EXPECT_EQ(response.header("X-Repeated"), std::string_view("replacement"));
-}
-
-TEST(Ruvia, response_header_distinguishes_missing_from_present_empty) {
-    auto response = make_response();
-    EXPECT_TRUE(!response.header("X-Empty").has_value());
-
-    response.header("X-Empty", "");
-    const auto present_empty = response.header("x-empty");
-    EXPECT_TRUE(present_empty.has_value());
-    EXPECT_TRUE(present_empty.value_or("missing").empty());
-}
-
-TEST(Ruvia, response_status_code_range_validated) {
-    auto response = make_response();
-    EXPECT_TRUE(throws_invalid([&] {
-        response.status(ruvia::http_status::continue_);
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.status(ruvia::http_status_code(199));
-    }));
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.status(ruvia::http_status::ok);
-    }));  // lower boundary
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.status(ruvia::http_status_code(599));
-    }));  // upper boundary
-}
-
-TEST(Ruvia, response_switching_protocols_requires_a_dedicated_driver) {
-    auto response = make_response();
-    EXPECT_TRUE(throws_invalid([&] {
-        response.status(ruvia::http_status::switching_protocols);
-    }));
-    EXPECT_EQ(response.status(), ruvia::http_status::ok);
-}
-
-TEST(Ruvia, interim_response_head_owns_the_non_switching_1xx_status_space) {
-    const ruvia::http_header_view headers[] = {
-        {"Link", "</style.css>; rel=preload"},
-    };
-    const ruvia::http_interim_response_head early_hints(ruvia::http_status::early_hints, headers);
-    EXPECT_EQ(early_hints.status(), ruvia::http_status::early_hints);
-    EXPECT_EQ(early_hints.headers().size(), std::size_t{1});
-    EXPECT_EQ(early_hints.headers()[0].name(), std::string_view("Link"));
-
-    for (const ruvia::http_status_code status : {ruvia::http_status::switching_protocols, ruvia::http_status::ok, ruvia::http_status_code(599)}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            (void)ruvia::http_interim_response_head(status);
-        }));
-    }
-}
-
-TEST(Ruvia, response_header_rejects_invalid_write_mode) {
-    auto response = make_response();
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Test", "value", static_cast<ruvia::http_response_header_mode>(255));
-    }));
-    EXPECT_TRUE(response.headers().empty());
-}
-
-TEST(Ruvia, response_set_cookie_append_replaces_same_wire_name) {
-    auto response = make_response();
-    response.header("Set-Cookie", "session=old; Path=/");
-    response.header("Set-Cookie", "theme=dark; Path=/", ruvia::http_response_header_mode::append);
-    response.header("Set-Cookie", "session=new; Path=/", ruvia::http_response_header_mode::append);
-    response.header("Set-Cookie", "Session=upper; Path=/", ruvia::http_response_header_mode::append);
-
-    std::size_t count = 0;
-    bool has_old = false;
-    bool has_new = false;
-    bool has_theme = false;
-    bool has_upper = false;
-    for (const auto& header : response.headers()) {
-        if (header.name() != std::string_view("Set-Cookie")) {
-            continue;
-        }
-        ++count;
-        has_old = has_old || header.value() == "session=old; Path=/";
-        has_new = has_new || header.value() == "session=new; Path=/";
-        has_theme = has_theme || header.value() == "theme=dark; Path=/";
-        has_upper = has_upper || header.value() == "Session=upper; Path=/";
-    }
-    EXPECT_EQ(count, std::size_t{3});
-    EXPECT_TRUE(!has_old);
-    EXPECT_TRUE(has_new);
-    EXPECT_TRUE(has_theme);
-    EXPECT_TRUE(has_upper);  // cookie-name is case-sensitive
-}
-
-TEST(Ruvia, response_set_cookie_append_preserves_same_name_different_scope) {
-    auto response = make_response();
-    response.header("Set-Cookie", "session=root-old; Path=/");
-    response.header("Set-Cookie", "session=admin; Path=/admin", ruvia::http_response_header_mode::append);
-    response.header("Set-Cookie", "session=domain-old; Path=/; Domain=.Example.COM", ruvia::http_response_header_mode::append);
-    response.header("Set-Cookie", "session=root-new; Path=/", ruvia::http_response_header_mode::append);
-    response.header("Set-Cookie", "session=domain-new; Domain=example.com; Path=/", ruvia::http_response_header_mode::append);
-
-    std::size_t count = 0;
-    bool has_root_old = false;
-    bool has_root_new = false;
-    bool has_admin = false;
-    bool has_domain_old = false;
-    bool has_domain_new = false;
-    for (const auto& header : response.headers()) {
-        if (header.name() != std::string_view("Set-Cookie")) {
-            continue;
-        }
-        ++count;
-        has_root_old = has_root_old || header.value() == "session=root-old; Path=/";
-        has_root_new = has_root_new || header.value() == "session=root-new; Path=/";
-        has_admin = has_admin || header.value() == "session=admin; Path=/admin";
-        has_domain_old = has_domain_old || header.value() == "session=domain-old; Path=/; Domain=.Example.COM";
-        has_domain_new = has_domain_new || header.value() == "session=domain-new; Domain=example.com; Path=/";
-    }
-    EXPECT_EQ(count, std::size_t{3});
-    EXPECT_TRUE(!has_root_old);
-    EXPECT_TRUE(has_root_new);
-    EXPECT_TRUE(has_admin);
-    EXPECT_TRUE(!has_domain_old);
-    EXPECT_TRUE(has_domain_new);
-}
-
-TEST(Ruvia, response_plain_set_collapses_prior_appended_fields) {
-    auto response = make_response();
-    response.header("Link", "</a>", ruvia::http_response_header_mode::append);
-    response.header("link", "</b>", ruvia::http_response_header_mode::append);
-    response.header("LINK", "</final>");
-
-    std::size_t link_count = 0;
-    for (const auto& header : response.headers()) {
-        if (ruvia::http_ascii_equals_ignore_case(header.name(), "Link")) {
-            ++link_count;
-            EXPECT_EQ(header.value(), std::string_view("</final>"));
-        }
-    }
-    EXPECT_EQ(link_count, std::size_t{1});
-
-    response.header("Set-Cookie", "a=1");
-    response.header("Set-Cookie", "b=2", ruvia::http_response_header_mode::append);
-    response.header("Set-Cookie", "c=3");
-    std::size_t cookie_count = 0;
-    for (const auto& header : response.headers()) {
-        if (header.name() == std::string_view("Set-Cookie")) {
-            ++cookie_count;
-            EXPECT_EQ(header.value(), std::string_view("c=3"));
-        }
-    }
-    EXPECT_EQ(cookie_count, std::size_t{1});
-}
-
-TEST(Ruvia, response_header_removal_preserves_unrelated_fields) {
-    for (const int filler_count : {0, 8}) {
-        http_response response;
-        response.header("Content-Type", "text/plain");
-        response.header("Vary", "Accept-Encoding");
-        response.header("Vary", "Origin", ruvia::http_response_header_mode::append);
-        for (int i = 0; i < filler_count; ++i) {
-            response.header(std::string("X-Filler-") + std::to_string(i).c_str(), "value");
-        }
-        std::vector<std::pair<std::string_view, std::string_view>> fields;
-        for (const auto& header : response.headers()) {
-            fields.emplace_back(header.name(), header.value());
-        }
-        response.remove_header("content-length");
-        response.remove_header("Set-Cookie");
-        response.remove_header("X-Missing");
-        EXPECT_EQ(response.headers().size(), fields.size());
-        std::size_t index = 0;
-        for (const auto& header : response.headers()) {
-            EXPECT_EQ(header.name(), fields[index].first);
-            EXPECT_EQ(header.value(), fields[index].second);
-            ++index;
-        }
-        EXPECT_EQ(response.header("content-type"), std::string_view("text/plain"));
-        EXPECT_EQ(response.header("vary"), std::string_view("Accept-Encoding"));
-        EXPECT_TRUE(!response.header("Content-Length").has_value());
-
-        // Removing an appended field removes every occurrence.
-        response.header("Content-Length", "");
-        EXPECT_TRUE(response.header("Content-Length").has_value());
-        response.remove_header("CONTENT-LENGTH");
-        EXPECT_TRUE(!response.header("Content-Length").has_value());
-        response.remove_header("vary");
-        EXPECT_TRUE(!response.header("Vary").has_value());
-        EXPECT_EQ(response.headers().size(), fields.size() - 2);
-        EXPECT_EQ(response.header("Content-Type"), std::string_view("text/plain"));
-        response.remove_header("Vary");
-        EXPECT_EQ(response.headers().size(), fields.size() - 2);
-    }
-}
-
-TEST(Ruvia, response_header_remove_known_header_rebuilds_index) {
-    auto response = make_response();
-    // Content-Type is a KNOWN header tracked by a bit in the response's header index
-    // (unlike the custom X-Test above, which is unindexed). Removing it must rebuild
-    // that index, or the indexed lookup fast path could still resolve to the removed
-    // slot -- returning a stale value.
-    response.header("Content-Type", "text/plain");
-    EXPECT_EQ(response.header("Content-Type"), std::string_view("text/plain"));
-
-    response.remove_header("Content-Type");
-    EXPECT_TRUE(!response.header("Content-Type").has_value());  // gone, not a stale index hit
-
-    // Re-adding after removal replaces cleanly and leaves exactly one header line --
-    // no duplicate resurrected from a stale index entry.
-    response.header("Content-Type", "application/json");
-    EXPECT_EQ(response.header("Content-Type"), std::string_view("application/json"));
-    std::size_t count = 0;
-    for (const auto& header : response.headers()) {
-        if (header.name() == std::string_view("Content-Type")) {
-            ++count;
-        }
-    }
-    EXPECT_EQ(count, std::size_t{1});
-}
-
-TEST(Ruvia, response_header_append_rejects_body_framing_headers) {
-    auto response = make_response();
-
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Content-Length", "5", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Transfer-Encoding", "chunked", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Location", "/next", ruvia::http_response_header_mode::append);
-    }));
-
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Content-Length", "5");
-    }));
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Set-Cookie", "a=1", ruvia::http_response_header_mode::append);
-    }));
-}
-
-TEST(Ruvia, response_header_append_rejects_single_value_headers) {
-    auto response = make_response();
-
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Content-Type", "text/plain", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("ETag", "\"abc\"", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Access-Control-Allow-Origin", "https://example.com", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Server", "ruvia", ruvia::http_response_header_mode::append);
-    }));
-
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Vary", "Origin", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Cache-Control", "no-store", ruvia::http_response_header_mode::append);
-    }));
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Set-Cookie", "a=1", ruvia::http_response_header_mode::append);
-    }));
-}
-
-TEST(Ruvia, response_header_rejects_invalid_content_type_syntax) {
-    auto response = make_response();
-
-    for (const std::string_view invalid : {"not a media type", "text/", "*/plain", "text/plain; charset"}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Content-Type", invalid);
-        }));
-    }
-
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Content-Type", "application/json; charset=utf-8");
-    }));
-    EXPECT_EQ(response.header("Content-Type").value_or(std::string_view{}), std::string_view("application/json; charset=utf-8"));
-}
-
-TEST(Ruvia, response_header_rejects_invalid_content_encoding_syntax) {
-    auto response = make_response();
-
-    for (const std::string_view invalid : {"gzip;level=9", "bad coding", "gzip/deflate", "", ",gzip", "gzip,", "gzip,,br"}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Content-Encoding", invalid);
-        }));
-    }
-
-    for (const std::string_view valid : {"deflate", "gzip, br"}) {
-        EXPECT_TRUE(!throws_invalid([&] {
-            response.header("Content-Encoding", valid);
-        }));
-    }
-}
-
-TEST(Ruvia, response_header_rejects_invalid_trailer_field_names) {
-    auto response = make_response();
-
-    for (const std::string_view invalid : {"Content-Length", "X-Checksum, bad field", ","}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Trailer", invalid);
-        }));
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Trailer", invalid, ruvia::http_response_header_mode::append);
-        }));
-    }
-
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Trailer", "ETag, X-Checksum");
-    }));
-    EXPECT_EQ(response.header("Trailer"), std::string_view("ETag, X-Checksum"));
-
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Trailer", "Server-Timing", ruvia::http_response_header_mode::append);
-    }));
-}
-
-TEST(Ruvia, response_header_rejects_name_and_value_injection) {
-    auto response = make_response();
-    // The developer-facing header setter is the header-injection chokepoint: a CR or
-    // LF in the value (the classic response-splitting vector) is rejected rather than
-    // written into the response head.
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Foo", std::string_view("a\r\nInjected: x", 14));
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Foo", std::string_view("a\nb", 3));
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Foo", std::string_view("a\rb", 3));
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Foo", std::string_view("a\0b", 3));
-    }));  // NUL
-
-    // The name is validated too: a CR/LF or a non-token byte (space) is rejected.
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header(std::string_view("Bad\r\nName", 9), "v");
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("Bad Name", "v");
-    }));
-
-    // The append path funnels through the same validation, not just replace.
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("X-Foo", std::string_view("a\r\nb", 4), ruvia::http_response_header_mode::append);
-    }));
-
-    // A clean header is accepted.
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("X-Clean", "ok");
-    }));
-    EXPECT_EQ(response.header("X-Clean"), std::string_view("ok"));
-}
-
-TEST(Ruvia, response_header_rejects_invalid_connection_control_lists) {
-    auto response = make_response();
-    for (const auto value : {"close,", ", Upgrade", "close;invalid", ""}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Connection", value);
-        }));
-    }
-    for (const auto value : {"Content-Length", "Date", "Trailer", "Authorization", "Cookie", "Range", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "close, X-Forwarded-Host"}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Connection", value);
-        }));
-    }
-    for (const auto value : {"websocket/", ", websocket", ""}) {
-        EXPECT_TRUE(throws_invalid([&] {
-            response.header("Upgrade", value);
-        }));
-    }
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("TE", "trailers");
-    }));
-    EXPECT_TRUE(throws_invalid([&] {
-        response.header("TE", "trailers", ruvia::http_response_header_mode::append);
-    }));
-
-    EXPECT_TRUE(!throws_invalid([&] {
-        response.header("Connection", "keep-alive, Upgrade");
-        response.header("Upgrade", "custom/1, websocket");
-    }));
-}
-
-namespace {
-
-using ruvia::http_response;
-
-template <typename function_type>
-[[nodiscard]] bool throws_invalid_argument(function_type&& function) {
-    try {
-        function();
-        return false;
-    } catch (const std::invalid_argument&) {
-        return true;
-    }
+    return out;
 }
 
 template <typename prepare_type, typename inspect_type>
 void check_response_body_moves(prepare_type&& prepare, inspect_type&& inspect) {
     for (const bool assign : {false, true}) {
-        http_response source;
-        prepare(source);
-        source.header("X-Source", "retained");
-        std::optional<http_response> target;
+        http_response src;
+        prepare(src);
+        src.header("X-Source", "retained");
+        std::optional<http_response> dst;
         if (assign) {
-            target.emplace();
-            target->body(std::string(256, 't'));
-            *target = std::move(source);
+            dst.emplace();
+            dst->body(std::string(256, 't'));
+            *dst = std::move(src);
         } else {
-            target.emplace(std::move(source));
+            dst.emplace(std::move(src));
         }
-        EXPECT_EQ(target->header("X-Source").value_or("missing"), std::string_view("retained"));
-        inspect(*target);
-        EXPECT_TRUE(source.headers().empty());
-        EXPECT_TRUE(source.body_bytes().empty());
-        EXPECT_TRUE(!source.file_body().has_value());
-        EXPECT_TRUE(!source.has_multipart_file_body());
-        EXPECT_EQ(source.body_segment_count(), std::size_t{0});
-        EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, source).content_length(), std::uint64_t{0});
-        source.body("source reused");
-        EXPECT_EQ(source.body(), std::string_view("source reused"));
+        EXPECT_EQ(dst->header("X-Source"), "retained");
+        inspect(*dst);
+        EXPECT_TRUE(src.headers().empty() && src.body_bytes().empty() && !src.file_body().has_value() && !src.has_multipart_file_body() && src.body_segment_count() == 0U && ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, src).content_length() == 0U);
+        src.body("source reused");
+        EXPECT_EQ(src.body(), "source reused");
     }
 }
 
-}  // namespace
+std::size_t released_fds = 0;
+ruvia::http_response_file_descriptor::native_type last_released_fd = 0;
 
-TEST(Ruvia, response_take_headers_preserves_field_storage_and_order) {
-    for (const auto capacity : {0U, 32U}) {
-        http_response response;
-        response.reserve_headers(capacity);
-        response.status(ruvia::http_status::created);
-        response.body("unchanged");
-        response.header("Content-Type", "text/plain");
-        const std::string value(512, 'x');
-        response.header("X-Value", value);
-        constexpr auto append = ruvia::http_response_header_mode::append;
-        response.header("Link", "</first>", append);
-        response.header("Link", "</second>", append);
-        const auto* const storage = response.header("X-Value")->data();
-
-        const auto headers = std::move(response).take_headers();
-        EXPECT_TRUE(response.headers().empty());
-        EXPECT_EQ(response.status(), ruvia::http_status::created);
-        EXPECT_EQ(response.body(), "unchanged");
-        response.header("X-Value", "replacement");
-
-        ASSERT_EQ(headers.size(), 4U);
-        EXPECT_EQ(headers.header("content-type"), "text/plain");
-        const auto retained = headers.header("x-value");
-        ASSERT_TRUE(retained.has_value());
-        EXPECT_EQ(retained->data(), storage);
-        EXPECT_EQ(*retained, value);
-        EXPECT_EQ(headers.header("link"), "</first>");
-        EXPECT_EQ(headers.begin()[2].value(), "</first>");
-        EXPECT_EQ(headers.begin()[3].value(), "</second>");
-    }
+void release_counted_fd(ruvia::http_response_file_descriptor::native_type value) noexcept {
+    ++released_fds;
+    last_released_fd = value;
 }
 
-TEST(Ruvia, response_public_body_owns_its_source) {
-    http_response response;
-    std::string source_value = "owned copy";
-
-    response.body(source_value);
-    source_value[0] = 'X';
-
-    EXPECT_EQ(response.body(), std::string_view("owned copy"));
-    EXPECT_EQ(response.body_bytes().size(), std::size_t{10});
-    EXPECT_EQ(static_cast<const void*>(response.body_bytes().data()), static_cast<const void*>(response.body().data()));
-}
-
-TEST(Ruvia, response_public_body_takes_rvalue_string_storage) {
-    http_response response;
-    std::string payload(4096, 'x');
-    const auto* storage = payload.data();
-
-    response.body(std::move(payload));
-
-    EXPECT_EQ(response.body().data(), storage);
-    EXPECT_EQ(response.body().size(), std::size_t{4096});
-    EXPECT_EQ(response.body_bytes().size(), std::size_t{4096});
-    EXPECT_EQ(static_cast<const void*>(response.body_bytes().data()), static_cast<const void*>(storage));
-
-    response.header("X-Test", "preserved");
-    const auto extracted = std::move(response).take_body();
-    EXPECT_EQ(extracted.data(), storage);
-    EXPECT_EQ(extracted, std::string(4096, 'x'));
-    EXPECT_TRUE(response.body_bytes().empty());
-    EXPECT_EQ(response.header("X-Test"), "preserved");
-}
-
-TEST(Ruvia, response_static_body_preserves_storage_across_move) {
-    static constexpr char payload[] = "static\0body";
-    constexpr ruvia::static_text body{payload};
-    http_response source;
-    source.static_body(body);
-
-    http_response response(std::move(source));
-
-    EXPECT_EQ(response.body().data(), body.view().data());
-    EXPECT_EQ(response.body(), std::string_view(payload, sizeof(payload) - 1));
-
-    const auto extracted = std::move(response).take_body();
-    EXPECT_EQ(extracted, body.view());
-    EXPECT_TRUE(response.body_bytes().empty());
-}
-
-TEST(Ruvia, response_take_body_rejects_file_plan_without_retiring_it) {
-    http_response response;
-    const std::filesystem::path path("response-fixture.bin");
-    response.file_body(path.native(), {3, 0, 3}, ruvia::http_response_file_identity::unchecked());
-    EXPECT_THROW((void)std::move(response).take_body(), std::logic_error);
-    const auto file = response.file_body();
-    ASSERT_TRUE(file);
-    EXPECT_EQ(std::filesystem::path(file->native_path()), path);
-    EXPECT_EQ(file->length(), 3U);
-
-    std::string payload(4096, 'f');
-    const auto* storage = payload.data();
-    response.file_representation_body(std::move(payload));
-    const auto extracted = std::move(response).take_body();
-    EXPECT_EQ(extracted.data(), storage);
-    EXPECT_FALSE(response.has_file_representation());
-    EXPECT_TRUE(std::move(response).take_body().empty());
-}
-
-TEST(Ruvia, response_file_setter_keeps_typed_identity_and_validates_before_replacement) {
-    http_response response;
-    const auto path = std::filesystem::path("public-response.bin");
-    const auto unchecked = ruvia::http_response_file_identity::unchecked();
-
-    response.body("preserved");
-    EXPECT_TRUE(throws_invalid_argument([&] {
-        response.file_body({}, {10, 0, 10}, unchecked);
-    }));
-    EXPECT_TRUE(throws_invalid_argument([&] {
-        response.file_body(std::filesystem::path("invalid-range.bin").native(), {10, 8, 3}, unchecked);
-    }));
-    for (const auto invalid : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-1}}) {
-        EXPECT_TRUE(throws_invalid_argument([&] {
-            response.file_body(path.native(), {invalid, 0, 0}, unchecked);
-        }));
-        EXPECT_TRUE(throws_invalid_argument([&] {
-            response.file_body(path.native(), {10, invalid, 0}, unchecked);
-        }));
-        EXPECT_TRUE(throws_invalid_argument([&] {
-            response.file_body(path.native(), {10, 0, invalid}, unchecked);
-        }));
-    }
-    EXPECT_TRUE(!response.file_body().has_value());
-    EXPECT_EQ(response.body(), std::string_view("preserved"));
-
-    response.file_body(path.native(), {16, 3, 7}, unchecked);
-    auto file = response.file_body();
-    EXPECT_TRUE(file.has_value());
-    if (file) {
-        EXPECT_TRUE(std::filesystem::path(file->native_path()) == path);
-        EXPECT_TRUE(file->identity() == unchecked);
-        EXPECT_TRUE(!file->identity().requires_validation());
-    }
-
-    const auto checked = ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 55);
-    EXPECT_EQ(checked.modified_token(), std::uint64_t{55});
-    EXPECT_NE(checked, ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 56));
-    response.file_body(std::filesystem::path("checked-response.bin").native(), {16, 3, 7}, checked);
-    file = response.file_body();
-    EXPECT_TRUE(file.has_value());
-    if (file) {
-        EXPECT_TRUE(file->identity() == checked);
-        EXPECT_TRUE(file->identity().requires_validation());
-    }
-
-    EXPECT_TRUE(throws_invalid_argument([&] {
-        response.file_body(std::filesystem::path("invalid-range.bin").native(), {10, 8, 3}, checked);
-    }));
-    file = response.file_body();
-    EXPECT_TRUE(file.has_value());
-    if (file) {
-        EXPECT_TRUE(std::filesystem::path(file->native_path()) == std::filesystem::path("checked-response.bin"));
-        EXPECT_TRUE(file->identity() == checked);
-    }
-}
-
-namespace {
-
-std::size_t released_response_file_descriptors = 0;
-ruvia::http_response_file_descriptor::native_type last_released_response_file_descriptor = 0;
-
-void release_counted_response_file_descriptor(ruvia::http_response_file_descriptor::native_type value) noexcept {
-    ++released_response_file_descriptors;
-    last_released_response_file_descriptor = value;
-}
-
-struct reentrant_response_file_release final {
+struct reentrant_file_release final {
     std::size_t releases_{0};
     ruvia::http_response_file_descriptor* replacement_target_{nullptr};
     ruvia::http_response_file_descriptor* replacement_source_{nullptr};
-    ruvia::http_response* rewritten_response_{nullptr};
+    http_response* rewritten_response_{nullptr};
 
     ruvia::http_response_file_descriptor opened() & noexcept {
         return {reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(this), release};
     }
 
     static void release(ruvia::http_response_file_descriptor::native_type value) noexcept {
-        auto& record = *reinterpret_cast<reentrant_response_file_release*>(value);
-        ++record.releases_;
-        if (record.replacement_target_ != nullptr) {
-            *record.replacement_target_ = std::move(*record.replacement_source_);
+        auto& rec = *reinterpret_cast<reentrant_file_release*>(value);
+        ++rec.releases_;
+        if (rec.replacement_target_ != nullptr) {
+            *rec.replacement_target_ = std::move(*rec.replacement_source_);
         }
-        if (record.rewritten_response_ != nullptr) {
-            record.rewritten_response_->static_body(ruvia::static_text{"callback"});
+        if (rec.rewritten_response_ != nullptr) {
+            rec.rewritten_response_->static_body(ruvia::static_text{"callback"});
         }
     }
 };
 
+template <typename T>
+concept outbound_allows_rvalue_bytes = requires(T b) { std::move(b).bytes(); };
+template <typename T>
+concept outbound_allows_lvalue_take_text = requires(T& b) { b.take_text(); };
+template <typename T>
+concept outbound_allows_lvalue_take_bytes = requires(T& b) { b.take_bytes(); };
+
 }  // namespace
 
-TEST(Ruvia, response_file_body_owns_its_opened_handle_until_replacement) {
-    released_response_file_descriptors = 0;
-    const auto path = std::filesystem::path("opened-response.bin");
-    const auto identity = ruvia::http_response_file_identity::checked({1, 2, 3, 4});
-    {
-        http_response response;
-        response.file_body(path.native(), {16, 0, 16}, identity, ruvia::http_response_file_descriptor(7, &release_counted_response_file_descriptor));
-        const auto file = response.file_body();
-        EXPECT_TRUE(file.has_value());
-        if (file) {
-            EXPECT_TRUE(file->opened_file() != nullptr);
-            if (file->opened_file() != nullptr) {
-                EXPECT_EQ(file->opened_file()->native(), ruvia::http_response_file_descriptor::native_type{7});
+TEST(Ruvia, representation_response_plan_eligibility_method_roles_and_precedence) {
+    // Ineligible normal statuses skip preconditions and Range.
+    for (const auto st : {http_status::not_found, http_status::temporary_redirect, http_status::not_implemented, http_status::method_not_allowed}) {
+        for (const std::string_view m : {"GET", "UPDATE"}) {
+            const auto p = plan_for(m, {{"If-None-Match", "*"}, {"If-Match", R"("stale")"}}, kRep, {.normal_status_ = st});
+            EXPECT_TRUE(p.full() != nullptr && p.status() == st);
+        }
+    }
+    EXPECT_TRUE(is_full(plan_for("GET", {{"Range", "bytes=1-2"}}, kRep, {.normal_status_ = http_status::created, .range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges})));
+    EXPECT_TRUE(is_not_modified(plan_for("GET", {{"If-None-Match", "*"}}, kRep, {.normal_status_ = http_status::created})));
+    EXPECT_TRUE(is_full(plan_for("GET", {{"If-Match", R"("v1")"}}, kRep, {.normal_status_ = http_status::precondition_failed})));
+
+    // Method-role matrix across standard and extension methods.
+    for (const std::string_view m : {"GET", "HEAD"}) {
+        EXPECT_EQ(plan_for(m, {{"If-None-Match", "*"}, {"Range", "bytes=2-4"}}, {.length_ = 10}, kRangeOpts).status(), http_status::not_modified);
+        EXPECT_EQ(plan_for(m, {{"If-Match", R"("stale")"}}).status(), http_status::precondition_failed);
+    }
+    for (const std::string_view m : {"OPTIONS", "CONNECT", "TRACE"}) {
+        EXPECT_TRUE(is_full(plan_for(m, {{"If-None-Match", "*"}, {"If-Match", R"("stale")"}, {"Range", "bytes=2-4"}}, kRep, kRangeOpts)));
+    }
+    for (const std::string_view m : {"POST", "PUT", "PATCH", "DELETE", "PROPFIND", "UPDATE", "MERGE", "get", "trace"}) {
+        EXPECT_EQ(plan_for(m, {{"If-None-Match", "*"}}, {.length_ = 10}).status(), http_status::precondition_failed);
+        EXPECT_EQ(plan_for(m, {{"If-None-Match", R"(W/"v1")"}}).status(), http_status::precondition_failed);
+        EXPECT_EQ(plan_for(m, {{"If-Match", R"(W/"v1")"}}).status(), http_status::precondition_failed);
+        EXPECT_EQ(plan_for(m, {{"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT"}}).status(), http_status::precondition_failed);
+        EXPECT_EQ(plan_for(m, {{"If-Modified-Since", kDate}}).status(), http_status::ok);
+        EXPECT_EQ(plan_for(m, {{"If-Match", "*"}}, {.length_ = 10}).status(), http_status::ok);
+        EXPECT_EQ(plan_for(m, {{"Range", "bytes=2-4"}, {"If-Range", R"("v1")"}}, kRep, kRangeOpts).status(), http_status::ok);
+        EXPECT_EQ(plan_for(m, {{"If-None-Match", "*"}}, kRep, {.normal_status_ = http_status::no_content}).status(), http_status::precondition_failed);
+        EXPECT_TRUE(is_full(plan_for(m, {{"If-Match", R"("v1")"}}, kRep, {.normal_status_ = http_status::precondition_failed})));
+    }
+    EXPECT_TRUE(is_full(plan_for("HEAD", {{"Range", "bytes=2-4"}}, kRep, kRangeOpts)));
+
+    // Presence precedence: empty If-None-Match suppresses IMS; failed If-Match beats INM & Range.
+    EXPECT_TRUE(is_full(plan_for("GET", {{"If-None-Match", ""}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT"}})));
+    EXPECT_TRUE(is_precond_failed(plan_for("GET", {{"If-Match", R"("stale")"}, {"If-None-Match", R"("v1")"}, {"Range", "bytes=2-4"}}, kRep, kRangeOpts)));
+    EXPECT_TRUE(is_full(plan_for("GET", {{"If-Match", R"("v1")"}, {"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT"}, {"If-None-Match", R"("stale")"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT"}})));
+
+    // Repeated date preconditions over raw HTTP/1 wire are ignored.
+    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 2>{{{"If-Modified-Since", "Sun, 06 Nov 1994 08:49:38 GMT"}, {"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:36 GMT"}}}) {
+        for (const std::string_view m : {"GET", "HEAD", "POST"}) {
+            for (const std::string_view first : {std::string_view{}, val}) {
+                EXPECT_TRUE(is_full(plan_for(m, {{name, first}, {name, val}})));
+                std::string wire = std::string(m) + " / HTTP/1.1\r\nHost: example.test\r\n" + std::string(name) + ": " + std::string(first) + "\r\n" + std::string(name) + ": " + std::string(val) + "\r\n\r\n";
+                ruvia::http1_server_request_parser parser;
+                ASSERT_TRUE(parser.parse(wire).holds<ruvia::decode_complete>());
+                EXPECT_TRUE(is_full(ruvia::plan_http_representation_response(parser.request(), kRep)));
             }
         }
-
-        // Moving the response moves the handle; nothing is released.
-        http_response target;
-        target = std::move(response);
-        EXPECT_EQ(released_response_file_descriptors, std::size_t{0});
-        EXPECT_TRUE(!response.file_body().has_value());
-
-        // Replacing the body releases the handle exactly once.
-        target.body("replaced");
-        EXPECT_EQ(released_response_file_descriptors, std::size_t{1});
-        EXPECT_EQ(last_released_response_file_descriptor, ruvia::http_response_file_descriptor::native_type{7});
-
-        // A rejected setter releases the handle it was given and keeps the body.
-        EXPECT_TRUE(throws_invalid_argument([&] {
-            target.file_body(path.native(), {10, 8, 3}, identity, ruvia::http_response_file_descriptor(8, &release_counted_response_file_descriptor));
-        }));
-        EXPECT_EQ(released_response_file_descriptors, std::size_t{2});
-        EXPECT_EQ(target.body(), std::string_view("replaced"));
-
-        // A path-only file body exposes no opened handle.
-        target.file_body(path.native(), {16, 0, 16}, identity);
-        const auto unopened = target.file_body();
-        EXPECT_TRUE(unopened.has_value() && unopened->opened_file() == nullptr);
-
-        target.file_body(path.native(), {16, 0, 16}, identity, ruvia::http_response_file_descriptor(9, &release_counted_response_file_descriptor));
     }
-    // Destroying the response releases the last handle.
-    EXPECT_EQ(released_response_file_descriptors, std::size_t{3});
-    EXPECT_EQ(last_released_response_file_descriptor, ruvia::http_response_file_descriptor::native_type{9});
+    EXPECT_THROW((void)ruvia::plan_http_representation_response(make_req("GET"), kRep, {.range_policy_ = static_cast<ruvia::http_range_request_policy>(99)}), std::invalid_argument);
 }
 
-TEST(Ruvia, response_file_handle_move_assignment_preserves_reentrant_replacement) {
-    reentrant_response_file_release previous;
-    reentrant_response_file_release incoming;
-    reentrant_response_file_release replacement;
-    {
-        auto target = previous.opened();
-        auto source = incoming.opened();
-        auto next = replacement.opened();
-        previous.replacement_target_ = &target;
-        previous.replacement_source_ = &next;
+TEST(Ruvia, representation_response_plan_ranges_coded_representations_if_range_and_lifetime) {
+    const auto partial = plan_for("GET", {{"Range", "bytes=2-4"}}, kRep, kRangeOpts);
+    ASSERT_TRUE(partial.partial() != nullptr && partial.status() == http_status::partial_content);
+    EXPECT_TRUE(partial.partial()->offset_ == 2U && partial.partial()->length_ == 3U && !partial.authorized_by_if_range());
 
-        target = std::move(source);
-
-        EXPECT_FALSE(source);
-        EXPECT_FALSE(next);
-        EXPECT_EQ(target.native(), reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&replacement));
-        EXPECT_EQ(previous.releases_, 1U);
-        EXPECT_EQ(incoming.releases_, 1U);
-        EXPECT_EQ(replacement.releases_, 0U);
+    EXPECT_TRUE(is_unsat(plan_for("GET", {{"Range", "bytes=20-"}}, kRep, kRangeOpts)));
+    EXPECT_TRUE(is_unsat(plan_for("GET", {{"Range", "bytes=2-4"}}, {}, kRangeOpts)));
+    EXPECT_EQ(plan_for("GET", {{"Range", "bytes=-1"}}, {}, kRangeOpts).status(), http_status::ok);
+    EXPECT_TRUE(is_full(plan_for("GET", {{"Range", "bytes=2-4"}}, kRep)));
+    for (const std::string_view bad : {"items=1-2", "bytes=garbage", "bytes=", ""}) {
+        EXPECT_TRUE(is_full(plan_for("GET", {{"Range", bad}}, kRep, kRangeOpts)));
     }
-    EXPECT_EQ(previous.releases_, 1U);
-    EXPECT_EQ(incoming.releases_, 1U);
-    EXPECT_EQ(replacement.releases_, 1U);
+    const auto multi = plan_for("GET", {{"Range", "bytes=1-2,4-5"}}, kRep, kRangeOpts);
+    EXPECT_TRUE(multi.multipart_ranges() != nullptr && multi.multipart_ranges()->size() == 2U && !multi.authorized_by_if_range());
+
+    // Empty comma-member limit preserves 416 up to 32 empty members and falls back to 200 past it.
+    const std::string prefix = "bytes=" + std::string(32, ',');
+    for (const std::string_view tail : {"20-", "20-29", "-0"}) {
+        const std::string val = prefix + std::string(tail);
+        EXPECT_EQ(plan_for("GET", {{"Range", val}}, kRep, kRangeOpts).status(), http_status::range_not_satisfiable);
+    }
+    const std::string over = prefix + ",20-";
+    EXPECT_EQ(plan_for("GET", {{"Range", over}}, kRep, kRangeOpts).status(), http_status::ok);
+
+    // RFC 9110 §8.4/§14.6: coded representations answer multiple ranges in full, single as 206, unsat as 416.
+    auto coded = kRep;
+    coded.content_coded_ = true;
+    EXPECT_EQ(plan_for("GET", {{"Range", "bytes=0-1,4-5"}}, coded, kRangeOpts).status(), http_status::ok);
+    EXPECT_TRUE(is_partial(plan_for("GET", {{"Range", "bytes=0-1"}}, coded, kRangeOpts)));
+    EXPECT_TRUE(is_unsat(plan_for("GET", {{"Range", "bytes=20-30,40-50"}}, coded, kRangeOpts)));
+
+    // RFC 9110 §15.3.7: authorized_by_if_range distinguishes conditional vs plain 206.
+    for (const std::string_view range : {"bytes=2-4", "bytes=0-1,4-5"}) {
+        const auto cond = plan_for("GET", {{"Range", range}, {"If-Range", R"("v1")"}}, kRep, kRangeOpts);
+        EXPECT_TRUE(cond.status() == http_status::partial_content && cond.authorized_by_if_range());
+    }
+    EXPECT_FALSE(plan_for("GET", {}, kRep, kRangeOpts).authorized_by_if_range());
+
+    // Resolved plan outlives mutated input strings and request.
+    const auto retained = [] {
+        std::string range = "bytes=2-4", etag = R"("temporary")";
+        auto p = ruvia::plan_http_representation_response(make_req("GET", {{"Range", range}, {"If-Range", etag}}), {.length_ = 10, .etag_ = etag}, kRangeOpts);
+        range.assign(range.size(), 'x');
+        etag.assign(etag.size(), 'x');
+        return p;
+    }();
+    ASSERT_TRUE(retained.partial() != nullptr && retained.status() == http_status::partial_content);
+    EXPECT_TRUE(retained.partial()->offset_ == 2U && retained.partial()->length_ == 3U);
 }
 
-TEST(Ruvia, response_file_handle_move_assignment_detaches_source_before_retirement) {
-    reentrant_response_file_release previous;
-    reentrant_response_file_release incoming;
-    {
-        auto target = previous.opened();
-        auto source = incoming.opened();
-        ruvia::http_response_file_descriptor empty;
-        previous.replacement_target_ = &source;
-        previous.replacement_source_ = &empty;
-
-        target = std::move(source);
-
-        EXPECT_FALSE(source);
-        EXPECT_EQ(target.native(), reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&incoming));
-        EXPECT_EQ(previous.releases_, 1U);
-        EXPECT_EQ(incoming.releases_, 0U);
+TEST(Ruvia, response_status_and_interim_head_status_ranges) {
+    http_response resp;
+    for (const auto bad : {http_status::continue_, http_status::switching_protocols, ruvia::http_status_code(199)}) {
+        EXPECT_THROW(resp.status(bad), std::invalid_argument);
+        EXPECT_EQ(resp.status(), http_status::ok);
     }
-    EXPECT_EQ(previous.releases_, 1U);
-    EXPECT_EQ(incoming.releases_, 1U);
+    EXPECT_NO_THROW(resp.status(http_status::ok));
+    EXPECT_NO_THROW(resp.status(ruvia::http_status_code(599)));
+
+    const http_header_view hints[]{{"Link", "</style.css>; rel=preload"}};
+    const ruvia::http_interim_response_head early(http_status::early_hints, hints);
+    EXPECT_TRUE(early.status() == http_status::early_hints && early.headers().size() == 1U && early.headers()[0].name() == "Link");
+    for (const auto bad : {http_status::switching_protocols, http_status::ok, ruvia::http_status_code(599)}) {
+        EXPECT_THROW((void)ruvia::http_interim_response_head(bad), std::invalid_argument);
+    }
 }
 
-TEST(Ruvia, response_file_move_assignment_commits_before_old_body_reuses_source) {
-    reentrant_response_file_release previous;
-    reentrant_response_file_release incoming;
-    const auto path = std::filesystem::path("response-retirement.bin");
-    const auto identity = ruvia::http_response_file_identity::unchecked();
-    {
-        ruvia::http_response source;
-        ruvia::http_response target;
-        source.file_body(path.native(), {1, 0, 1}, identity, incoming.opened());
-        source.header("X-Source", "retained");
-        target.file_body(path.native(), {1, 0, 1}, identity, previous.opened());
-        previous.rewritten_response_ = &source;
+TEST(Ruvia, response_header_multiplicity_removal_set_cookie_and_take_headers) {
+    http_response resp;
+    EXPECT_FALSE(resp.header("X-Empty").has_value());
+    resp.header("X-Empty", "");
+    EXPECT_TRUE(resp.header("x-empty").has_value() && resp.header("x-empty")->empty());
 
-        target = std::move(source);
-
-        EXPECT_EQ(previous.releases_, 1U);
-        EXPECT_EQ(incoming.releases_, 0U);
-        EXPECT_TRUE(target.file_body().has_value());
-        EXPECT_EQ(target.header("X-Source").value_or(""), "retained");
-        EXPECT_EQ(source.body(), "callback");
-        EXPECT_FALSE(source.header("X-Source").has_value());
+    // Append preserves multiplicity across inline-to-heap spill; plain set collapses all occurrences.
+    http_response spilled;
+    spilled.header("X-Repeated", "first");
+    for (int i = 0; i < 7; ++i) {
+        spilled.header("X-Filler-" + std::to_string(i), "v");
     }
-    EXPECT_EQ(previous.releases_, 1U);
-    EXPECT_EQ(incoming.releases_, 1U);
+    spilled.header("x-repeated", "second", http_response_header_mode::append);
+    EXPECT_TRUE(spilled.headers().size() == 9U && header_values(spilled, "X-Repeated").size() == 2U);
+    spilled.header("X-Repeated", "replacement");
+    EXPECT_TRUE(spilled.headers().size() == 8U && spilled.header("X-Repeated") == "replacement");
+    spilled.header("Link", "</a>", http_response_header_mode::append);
+    spilled.header("link", "</b>", http_response_header_mode::append);
+    spilled.header("LINK", "</final>");
+    EXPECT_EQ(header_values(spilled, "Link"), (std::vector<std::string_view>{"</final>"}));
+
+    // Set-Cookie upsert replaces same case-sensitive name & normalized scope, collapses on plain set.
+    http_response cookies;
+    cookies.header("Set-Cookie", "session=root-old; Path=/");
+    cookies.header("Set-Cookie", "Session=upper; Path=/", http_response_header_mode::append);
+    cookies.header("Set-Cookie", "session=admin; Path=/admin", http_response_header_mode::append);
+    cookies.header("Set-Cookie", "session=domain-old; Path=/; Domain=.Example.COM", http_response_header_mode::append);
+    cookies.header("Set-Cookie", "session=root-new; Path=/", http_response_header_mode::append);
+    cookies.header("Set-Cookie", "session=domain-new; Domain=example.com; Path=/", http_response_header_mode::append);
+    EXPECT_EQ(header_values(cookies, "Set-Cookie"), (std::vector<std::string_view>{"session=root-new; Path=/", "Session=upper; Path=/", "session=admin; Path=/admin", "session=domain-new; Domain=example.com; Path=/"}));
+    cookies.header("Set-Cookie", "c=3");
+    EXPECT_EQ(header_values(cookies, "Set-Cookie"), (std::vector<std::string_view>{"c=3"}));
+
+    // Removal preserves unrelated fields across inline/spill and rebuilds known-header index.
+    for (const int fillers : {0, 8}) {
+        http_response r;
+        r.header("Content-Type", "text/plain");
+        r.header("Vary", "Accept-Encoding");
+        r.header("Vary", "Origin", http_response_header_mode::append);
+        for (int i = 0; i < fillers; ++i) {
+            r.header("X-Filler-" + std::to_string(i), "v");
+        }
+        const auto base_size = r.headers().size();
+        r.remove_header("content-length");
+        r.remove_header("Set-Cookie");
+        r.remove_header("X-Missing");
+        EXPECT_EQ(r.headers().size(), base_size);
+        r.header("Content-Length", "");
+        r.remove_header("CONTENT-LENGTH");
+        r.remove_header("vary");
+        r.remove_header("Vary");
+        EXPECT_TRUE(!r.header("Content-Length") && !r.header("Vary") && r.headers().size() == base_size - 2U);
+        r.remove_header("Content-Type");
+        EXPECT_FALSE(r.header("Content-Type").has_value());
+        r.header("Content-Type", "application/json");
+        EXPECT_EQ(header_values(r, "Content-Type"), (std::vector<std::string_view>{"application/json"}));
+    }
+
+    // take_headers preserves pointer identity, order, status, and body across capacities.
+    for (const unsigned cap : {0U, 32U}) {
+        http_response r;
+        r.reserve_headers(cap);
+        r.status(http_status::created);
+        r.body("unchanged");
+        r.header("Content-Type", "text/plain");
+        const std::string big(512, 'x');
+        r.header("X-Value", big);
+        r.header("Link", "</first>", http_response_header_mode::append);
+        r.header("Link", "</second>", http_response_header_mode::append);
+        const auto* const storage = r.header("X-Value")->data();
+        const auto taken = std::move(r).take_headers();
+        EXPECT_TRUE(r.headers().empty() && r.status() == http_status::created && r.body() == "unchanged");
+        r.header("X-Value", "replacement");
+        ASSERT_EQ(taken.size(), 4U);
+        EXPECT_TRUE(taken.header("content-type") == "text/plain" && taken.header("x-value") == big && taken.header("x-value")->data() == storage && taken.begin()[2].value() == "</first>" && taken.begin()[3].value() == "</second>");
+    }
 }
 
-TEST(Ruvia, file_response_rejects_unowned_shared_bytes_without_replacing_body) {
-    http_response response;
-    response.body("preserved");
+TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
+    http_response resp;
+    EXPECT_THROW(resp.header("X-Test", "value", static_cast<http_response_header_mode>(255)), std::invalid_argument);
+    EXPECT_TRUE(resp.headers().empty());
+
+    // Single-value and framing fields forbid append; list/cookie fields allow append.
+    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 7>{{{"Content-Length", "5"}, {"Transfer-Encoding", "chunked"}, {"Location", "/next"}, {"Content-Type", "text/plain"}, {"ETag", "\"abc\""}, {"Access-Control-Allow-Origin", "https://example.com"}, {"Server", "ruvia"}}}) {
+        EXPECT_THROW(resp.header(name, val, http_response_header_mode::append), std::invalid_argument) << name;
+    }
+    EXPECT_NO_THROW(resp.header("Content-Length", "5"));
+    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"Vary", "Origin"}, {"Cache-Control", "no-store"}, {"Set-Cookie", "a=1"}}}) {
+        EXPECT_NO_THROW(resp.header(name, val, http_response_header_mode::append));
+    }
+
+    // Injection rejection on names and values (set & append).
+    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 6>{{{"X-Foo", std::string_view("a\r\nInjected: x", 14)}, {"X-Foo", std::string_view("a\nb", 3)}, {"X-Foo", std::string_view("a\rb", 3)}, {"X-Foo", std::string_view("a\0b", 3)}, {std::string_view("Bad\r\nName", 9), "v"}, {"Bad Name", "v"}}}) {
+        EXPECT_THROW(resp.header(name, val), std::invalid_argument);
+        EXPECT_THROW(resp.header(name, val, http_response_header_mode::append), std::invalid_argument);
+    }
+    EXPECT_NO_THROW(resp.header("X-Clean", "ok"));
+    EXPECT_EQ(resp.header("X-Clean"), "ok");
+
+    // Field-specific syntax and hop-by-hop control validation.
+    for (const std::string_view bad : {"not a media type", "text/", "*/plain", "text/plain; charset"}) {
+        EXPECT_THROW(resp.header("Content-Type", bad), std::invalid_argument);
+    }
+    EXPECT_NO_THROW(resp.header("Content-Type", "application/json; charset=utf-8"));
+    EXPECT_EQ(resp.header("Content-Type"), "application/json; charset=utf-8");
+
+    for (const std::string_view bad : {"gzip;level=9", "bad coding", "gzip/deflate", "", ",gzip", "gzip,", "gzip,,br"}) {
+        EXPECT_THROW(resp.header("Content-Encoding", bad), std::invalid_argument);
+    }
+    for (const std::string_view ok : {"deflate", "gzip, br"}) {
+        EXPECT_NO_THROW(resp.header("Content-Encoding", ok));
+    }
+
+    for (const std::string_view bad : {"Content-Length", "X-Checksum, bad field", ","}) {
+        EXPECT_THROW(resp.header("Trailer", bad), std::invalid_argument);
+        EXPECT_THROW(resp.header("Trailer", bad, http_response_header_mode::append), std::invalid_argument);
+    }
+    EXPECT_NO_THROW(resp.header("Trailer", "ETag, X-Checksum"));
+    EXPECT_NO_THROW(resp.header("Trailer", "Server-Timing", http_response_header_mode::append));
+
+    for (const std::string_view bad : {"close,", ", Upgrade", "close;invalid", "", "Content-Length", "Date", "Trailer", "Authorization", "Cookie", "Range", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "close, X-Forwarded-Host"}) {
+        EXPECT_THROW(resp.header("Connection", bad), std::invalid_argument) << bad;
+    }
+    for (const std::string_view bad : {"websocket/", ", websocket", ""}) {
+        EXPECT_THROW(resp.header("Upgrade", bad), std::invalid_argument);
+    }
+    EXPECT_THROW(resp.header("TE", "trailers"), std::invalid_argument);
+    EXPECT_THROW(resp.header("TE", "trailers", http_response_header_mode::append), std::invalid_argument);
+    EXPECT_NO_THROW(resp.header("Connection", "keep-alive, Upgrade"));
+    EXPECT_NO_THROW(resp.header("Upgrade", "custom/1, websocket"));
+}
+
+TEST(Ruvia, response_body_ownership_static_encoding_and_stream_status) {
+    http_response owned;
+    std::string src_text = "owned copy";
+    owned.body(src_text);
+    src_text[0] = 'X';
+    EXPECT_TRUE(owned.body() == "owned copy" && owned.body_bytes().size() == 10U && static_cast<const void*>(owned.body_bytes().data()) == static_cast<const void*>(owned.body().data()));
+
+    http_response adopted;
+    std::string payload(4096, 'x');
+    const auto* storage = payload.data();
+    adopted.body(std::move(payload));
+    adopted.header("X-Test", "preserved");
+    EXPECT_TRUE(adopted.body().data() == storage && adopted.body_bytes().size() == 4096U);
+    const auto extracted = std::move(adopted).take_body();
+    EXPECT_TRUE(extracted.data() == storage && extracted == std::string(4096, 'x') && adopted.body_bytes().empty() && adopted.header("X-Test") == "preserved");
+
+    static constexpr char static_payload[] = "static\0body";
+    constexpr ruvia::static_text st{static_payload};
+    http_response st_src;
+    st_src.static_body(st);
+    http_response st_dst(std::move(st_src));
+    EXPECT_TRUE(st_dst.body().data() == st.view().data() && st_dst.body() == std::string_view(static_payload, sizeof(static_payload) - 1));
+    EXPECT_TRUE(std::move(st_dst).take_body() == st.view() && st_dst.body_bytes().empty());
+
+    // Self-aliased coding token borrowed from replaced Content-Length; ETag weakening/dropping.
+    http_response coded;
+    coded.header("Content-Length", "123");
+    coded.replace_body_with_content_encoding(std::string(456, 'x'), coded.header("Content-Length").value());
+    EXPECT_TRUE(coded.header("Content-Encoding") == "123" && coded.header("Content-Length") == "456" && coded.body().size() == 456U);
+    for (const std::string_view malformed : {"unquoted", R"("a" "b")"}) {
+        http_response r;
+        r.header("ETag", malformed);
+        r.apply_content_encoding("gzip");
+        EXPECT_FALSE(r.header("ETag").has_value());
+    }
+    http_response strong;
+    strong.header("ETag", R"("v1")");
+    strong.apply_content_encoding("gzip");
+    EXPECT_EQ(strong.header("ETag"), R"(W/"v1")");
+
+    // Stream head rejects mismatched status plan.
+    http_response stream_resp;
+    stream_resp.status(http_status::created);
+    auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, http_status::accepted, ruvia::http_response_trailer_intent::none);
+    EXPECT_FALSE(ruvia::prepare_http_response_stream_head(std::move(stream_resp), std::move(plan)).has_value());
+}
+
+TEST(Ruvia, response_file_body_validation_identity_adoption_and_moves) {
+    const std::filesystem::path path("public-response.bin");
+    const auto unchecked = ruvia::http_response_file_identity::unchecked();
+    const auto checked = ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 55);
+    EXPECT_TRUE(checked.modified_token() == 55U && checked != ruvia::http_response_file_identity::checked({11, 22, 33, 44}, 56));
+
+    // Rejects invalid path/ranges/unowned shared_ptr without replacing existing body.
+    http_response resp;
+    resp.body("preserved");
     const std::string borrowed("borrowed");
     const std::shared_ptr<const std::string> unowned(std::shared_ptr<const std::string>{}, &borrowed);
-    EXPECT_THROW(response.file_representation_body(unowned), std::invalid_argument);
-    EXPECT_EQ(response.body(), "preserved");
-}
-
-TEST(Ruvia, file_response_adopts_native_path_storage) {
-    const auto identity = ruvia::http_response_file_identity::checked({9, 8, 7, 6});
-    for (const bool multipart : {false, true}) {
-        http_response response;
-        ruvia::http_native_path_string path(128, static_cast<ruvia::http_native_path_char>('f'));
-        const auto* const storage = path.data();
-        if (multipart) {
-            const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 10);
-            auto plan = ruvia::make_http_multipart_byte_range_plan(ranges, 10, "text/plain", "b");
-            response.multipart_file_body(std::move(path), 10, identity, std::move(plan));
-        } else {
-            response.file_body(std::move(path), {10, 2, 4}, identity);
-        }
-        const auto file = response.file_body();
-        ASSERT_TRUE(file.has_value());
-        EXPECT_EQ(file->native_path_c_str(), storage);
-        EXPECT_EQ(file->identity(), identity);
-        EXPECT_EQ(response.has_multipart_file_body(), multipart);
+    EXPECT_THROW(resp.file_representation_body(unowned), std::invalid_argument);
+    EXPECT_THROW(resp.file_body({}, {10, 0, 10}, unchecked), std::invalid_argument);
+    EXPECT_THROW(resp.file_body(path.native(), {10, 8, 3}, unchecked), std::invalid_argument);
+    for (const auto bad : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-1}}) {
+        EXPECT_THROW(resp.file_body(path.native(), {bad, 0, 0}, unchecked), std::invalid_argument);
+        EXPECT_THROW(resp.file_body(path.native(), {10, bad, 0}, unchecked), std::invalid_argument);
+        EXPECT_THROW(resp.file_body(path.native(), {10, 0, bad}, unchecked), std::invalid_argument);
     }
-}
+    EXPECT_TRUE(!resp.file_body() && resp.body() == "preserved");
 
-TEST(Ruvia, response_file_body_moves_leave_sources_empty_and_reusable) {
-    const std::filesystem::path path("retained-response-file.bin");
-    const auto identity = ruvia::http_response_file_identity::checked({11, 22, 33, 44});
-    check_response_body_moves([&](http_response& source) {
-        source.file_body(path.native(), {23, 4, 9}, identity);
-    }, [&](const http_response& target) {
-        const auto file = target.file_body();
-        EXPECT_TRUE(file.has_value());
-        if (file) {
-            EXPECT_TRUE(std::filesystem::path(file->native_path()) == path);
-            EXPECT_EQ(file->size(), std::uint64_t{23});
-            EXPECT_EQ(file->offset(), std::uint64_t{4});
-            EXPECT_EQ(file->length(), std::uint64_t{9});
-            EXPECT_TRUE(file->identity() == identity);
+    resp.file_body(path.native(), {16, 3, 7}, unchecked);
+    ASSERT_TRUE(resp.file_body() && std::filesystem::path(resp.file_body()->native_path()) == path && !resp.file_body()->identity().requires_validation());
+    EXPECT_THROW((void)std::move(resp).take_body(), std::logic_error);
+    ASSERT_TRUE(resp.file_body() && resp.file_body()->length() == 7U);
+
+    resp.file_body(std::filesystem::path("checked-response.bin").native(), {16, 3, 7}, checked);
+    EXPECT_THROW(resp.file_body(std::filesystem::path("invalid.bin").native(), {10, 8, 3}, checked), std::invalid_argument);
+    EXPECT_TRUE(resp.file_body() && resp.file_body()->identity() == checked && resp.file_body()->identity().requires_validation());
+
+    std::string rep_bytes(4096, 'f');
+    const auto* rep_ptr = rep_bytes.data();
+    resp.file_representation_body(std::move(rep_bytes));
+    const auto taken_rep = std::move(resp).take_body();
+    EXPECT_TRUE(taken_rep.data() == rep_ptr && !resp.has_file_representation() && std::move(resp).take_body().empty());
+
+    // Adopts native path storage for both single and multipart file bodies.
+    for (const bool multipart : {false, true}) {
+        http_response r;
+        ruvia::http_native_path_string native(128, static_cast<ruvia::http_native_path_char>('f'));
+        const auto* const storage = native.data();
+        if (multipart) {
+            auto plan = ruvia::make_http_multipart_byte_range_plan(ruvia::resolve_http_byte_range_set("bytes=0-1,4-5", 10), 10, "text/plain", "b");
+            r.multipart_file_body(std::move(native), 10, checked, std::move(plan));
+        } else {
+            r.file_body(std::move(native), {10, 2, 4}, checked);
         }
-        EXPECT_TRUE(target.body_bytes().empty());
-        EXPECT_EQ(target.body_segment_count(), std::size_t{1});
-    });
-}
+        ASSERT_TRUE(r.file_body().has_value());
+        EXPECT_TRUE(r.file_body()->native_path_c_str() == storage && r.file_body()->identity() == checked && r.has_multipart_file_body() == multipart);
+    }
 
-TEST(Ruvia, empty_file_ranges_remain_segments_after_response_moves) {
-    const std::filesystem::path path("empty-response-file.bin");
-    const auto identity = ruvia::http_response_file_identity::checked({11, 22, 33, 44});
-    for (const std::uint64_t size : {0, 23}) {
-        check_response_body_moves([&](http_response& source) {
-            source.file_body(path.native(), {size, size, 0}, identity);
-        }, [&](const http_response& target) {
-            EXPECT_EQ(target.body_segment_count(), std::size_t{1});
-            const auto segment = target.body_segment(0);
-            EXPECT_TRUE(segment.is_file());
-            EXPECT_TRUE(segment.bytes().empty());
-            EXPECT_TRUE(segment.file() != nullptr);
-            if (const auto* segment_file = segment.file()) {
-                EXPECT_TRUE(std::filesystem::path(segment_file->native_path()) == path);
-                EXPECT_EQ(segment_file->size(), size);
-                EXPECT_EQ(segment_file->offset(), size);
-                EXPECT_EQ(segment_file->length(), std::uint64_t{0});
-                EXPECT_TRUE(segment_file->identity() == identity);
-            }
-            EXPECT_EQ(ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, target).content_length(), std::uint64_t{0});
+    // Moves preserve both non-empty and empty file ranges as segments and leave source reusable.
+    check_response_body_moves([&](http_response& s) {
+        s.file_body(path.native(), {23, 4, 9}, checked);
+    }, [&](const http_response& t) {
+        ASSERT_TRUE(t.file_body().has_value());
+        EXPECT_TRUE(std::filesystem::path(t.file_body()->native_path()) == path && t.file_body()->size() == 23U && t.file_body()->offset() == 4U && t.file_body()->length() == 9U && t.file_body()->identity() == checked && t.body_bytes().empty() && t.body_segment_count() == 1U);
+    });
+    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{23}}) {
+        check_response_body_moves([&](http_response& s) {
+            s.file_body(path.native(), {size, size, 0}, checked);
+        }, [&](const http_response& t) {
+            ASSERT_EQ(t.body_segment_count(), 1U);
+            const auto seg = t.body_segment(0);
+            ASSERT_TRUE(seg.is_file() && seg.bytes().empty() && seg.file() != nullptr);
+            EXPECT_TRUE(seg.file()->size() == size && seg.file()->offset() == size && seg.file()->length() == 0U && seg.file()->identity() == checked && ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, t).content_length() == 0U);
         });
     }
 }
 
-namespace {
+TEST(Ruvia, response_file_opened_handle_ownership_and_reentrant_retirement) {
+    released_fds = 0;
+    const auto path = std::filesystem::path("opened-response.bin");
+    const auto id = ruvia::http_response_file_identity::checked({1, 2, 3, 4});
+    {
+        http_response src, dst;
+        src.file_body(path.native(), {16, 0, 16}, id, ruvia::http_response_file_descriptor(7, &release_counted_fd));
+        ASSERT_TRUE(src.file_body() && src.file_body()->opened_file() != nullptr);
+        EXPECT_EQ(src.file_body()->opened_file()->native(), ruvia::http_response_file_descriptor::native_type{7});
+        dst = std::move(src);
+        EXPECT_TRUE(released_fds == 0U && !src.file_body());
+        dst.body("replaced");
+        EXPECT_TRUE(released_fds == 1U && last_released_fd == ruvia::http_response_file_descriptor::native_type{7});
+        EXPECT_THROW(dst.file_body(path.native(), {10, 8, 3}, id, ruvia::http_response_file_descriptor(8, &release_counted_fd)), std::invalid_argument);
+        EXPECT_TRUE(released_fds == 2U && dst.body() == "replaced");
+        dst.file_body(path.native(), {16, 0, 16}, id);
+        EXPECT_TRUE(dst.file_body() && dst.file_body()->opened_file() == nullptr);
+        dst.file_body(path.native(), {16, 0, 16}, id, ruvia::http_response_file_descriptor(9, &release_counted_fd));
+    }
+    EXPECT_TRUE(released_fds == 3U && last_released_fd == ruvia::http_response_file_descriptor::native_type{9});
 
-template <typename bytes_type>
-concept outbound_bytes_allows_rvalue_bytes = requires(bytes_type b) { std::move(b).bytes(); };
-template <typename bytes_type>
-concept outbound_bytes_allows_lvalue_take_text = requires(bytes_type& b) { b.take_text(); };
-template <typename bytes_type>
-concept outbound_bytes_allows_lvalue_take_bytes = requires(bytes_type& b) { b.take_bytes(); };
+    // Reentrant move-assignment: callback replaces target, detaches source, or rewrites source response.
+    {
+        reentrant_file_release prev, inc, repl;
+        {
+            auto target = prev.opened(), source = inc.opened(), next = repl.opened();
+            prev.replacement_target_ = &target;
+            prev.replacement_source_ = &next;
+            target = std::move(source);
+            EXPECT_TRUE(!source && !next && target.native() == reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&repl) && prev.releases_ == 1U && inc.releases_ == 1U && repl.releases_ == 0U);
+        }
+        EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U && repl.releases_ == 1U);
+    }
+    {
+        reentrant_file_release prev, inc;
+        {
+            auto target = prev.opened(), source = inc.opened();
+            ruvia::http_response_file_descriptor empty;
+            prev.replacement_target_ = &source;
+            prev.replacement_source_ = &empty;
+            target = std::move(source);
+            EXPECT_TRUE(!source && target.native() == reinterpret_cast<ruvia::http_response_file_descriptor::native_type>(&inc) && prev.releases_ == 1U && inc.releases_ == 0U);
+        }
+        EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U);
+    }
+    {
+        reentrant_file_release prev, inc;
+        {
+            http_response src, dst;
+            src.file_body(path.native(), {1, 0, 1}, ruvia::http_response_file_identity::unchecked(), inc.opened());
+            src.header("X-Source", "retained");
+            dst.file_body(path.native(), {1, 0, 1}, ruvia::http_response_file_identity::unchecked(), prev.opened());
+            prev.rewritten_response_ = &src;
+            dst = std::move(src);
+            EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 0U && dst.file_body().has_value() && dst.header("X-Source") == "retained" && src.body() == "callback" && !src.header("X-Source"));
+        }
+        EXPECT_TRUE(prev.releases_ == 1U && inc.releases_ == 1U);
+    }
+}
 
-}  // namespace
+TEST(Ruvia, outbound_bytes_ownership_rvalue_empty_and_span_contracts) {
+    static_assert(!outbound_allows_rvalue_bytes<ruvia::outbound_bytes> && !outbound_allows_lvalue_take_text<ruvia::outbound_bytes> && !outbound_allows_lvalue_take_bytes<ruvia::outbound_bytes>);
 
-TEST(Ruvia, outbound_bytes_owns_borrowed_and_temporary_inputs_at_construction) {
     std::string text(128, 't');
     ruvia::outbound_bytes copied_text(text);
     text.assign(128, 'x');
     EXPECT_EQ(copied_text.text(), std::string(128, 't'));
 
-    std::array bytes{std::byte{'a'}, std::byte{0}, std::byte{'b'}};
-    ruvia::outbound_bytes copied_bytes{std::span<const std::byte>(bytes)};
-    bytes.fill(std::byte{'x'});
+    std::array raw{std::byte{'a'}, std::byte{0}, std::byte{'b'}};
+    ruvia::outbound_bytes copied_bytes{std::span<const std::byte>(raw)};
+    raw.fill(std::byte{'x'});
     EXPECT_EQ(copied_bytes.text(), std::string_view("a\0b", 3));
 
-    ruvia::outbound_bytes temporary_bytes(std::vector<std::byte>{std::byte{'a'}, std::byte{0}, std::byte{'b'}});
-    EXPECT_EQ(temporary_bytes.text(), std::string_view("a\0b", 3));
-    EXPECT_EQ(std::move(temporary_bytes).take_text(), std::string("a\0b", 3));
-}
+    ruvia::outbound_bytes temp_bytes(std::vector<std::byte>{std::byte{'a'}, std::byte{0}, std::byte{'b'}});
+    EXPECT_EQ(std::move(temp_bytes).take_text(), std::string("a\0b", 3));
 
-TEST(Ruvia, outbound_bytes_takes_over_exact_string_rvalues_without_copying) {
-    std::string text(512, 't');
-    const auto* const storage = text.data();
-    ruvia::outbound_bytes bytes(std::move(text));
-    EXPECT_EQ(bytes.text().data(), storage);
-    auto extracted = std::move(bytes).take_text();
-    EXPECT_EQ(extracted.data(), storage);
-    EXPECT_EQ(extracted, std::string(512, 't'));
+    std::string movable(512, 'b');
+    const void* const storage = movable.data();
+    ruvia::outbound_bytes adopted(std::move(movable));
+    const std::span<const std::byte> span_view = adopted.bytes();
+    EXPECT_TRUE(static_cast<const void*>(span_view.data()) == storage && span_view.size() == 512U && span_view[0] == std::byte{'b'});
+    const std::string extracted = std::move(adopted).take_text();
+    EXPECT_TRUE(static_cast<const void*>(extracted.data()) == storage && extracted == std::string(512, 'b'));
 
     const std::string immutable(512, 'c');
-    ruvia::outbound_bytes copied(std::move(immutable));
-    EXPECT_NE(copied.text().data(), immutable.data());
-    EXPECT_EQ(copied.text(), immutable);
-}
+    ruvia::outbound_bytes copied_const(std::move(immutable));
+    EXPECT_TRUE(copied_const.text().data() != immutable.data() && copied_const.text() == immutable);
 
-TEST(Ruvia, outbound_bytes_preserves_empty_inputs) {
-    std::array<ruvia::outbound_bytes, 5> empty_values{
-        ruvia::outbound_bytes{},
-        ruvia::outbound_bytes(std::string_view{}),
-        ruvia::outbound_bytes(std::span<const std::byte>{}),
-        ruvia::outbound_bytes(std::vector<std::byte>{}),
-        ruvia::outbound_bytes(std::string{}),
-    };
-    for (auto& bytes : empty_values) {
-        EXPECT_TRUE(bytes.empty());
-        EXPECT_EQ(bytes.size(), 0U);
-        EXPECT_TRUE(bytes.text().empty());
-        EXPECT_TRUE(bytes.bytes().empty());
-        EXPECT_TRUE(std::move(bytes).take_text().empty());
+    for (auto& empty : std::array<ruvia::outbound_bytes, 5>{ruvia::outbound_bytes{}, ruvia::outbound_bytes(std::string_view{}), ruvia::outbound_bytes(std::span<const std::byte>{}), ruvia::outbound_bytes(std::vector<std::byte>{}), ruvia::outbound_bytes(std::string{})}) {
+        EXPECT_TRUE(empty.empty() && empty.size() == 0U && empty.text().empty() && empty.bytes().empty() && std::move(empty).take_text().empty());
     }
-}
-
-TEST(Ruvia, outbound_bytes_exposes_byte_span_and_enforces_ownership_qualifiers) {
-    static_assert(!outbound_bytes_allows_rvalue_bytes<ruvia::outbound_bytes>);
-    static_assert(!outbound_bytes_allows_lvalue_take_text<ruvia::outbound_bytes>);
-    static_assert(!outbound_bytes_allows_lvalue_take_bytes<ruvia::outbound_bytes>);
-
-    std::string text(256, 'b');
-    const void* const storage = text.data();
-    ruvia::outbound_bytes payload(std::move(text));
-    const std::span<const std::byte> span_view = payload.bytes();
-    EXPECT_EQ(static_cast<const void*>(span_view.data()), storage);
-    EXPECT_EQ(span_view.size(), std::size_t{256});
-    EXPECT_EQ(span_view[0], std::byte{'b'});
-
-    const std::string moved = std::move(payload).take_text();
-    EXPECT_EQ(static_cast<const void*>(moved.data()), storage);
-    EXPECT_EQ(moved.size(), std::size_t{256});
-}
-
-// Public stream response planning rejects a head that disagrees with its status.
-TEST(Ruvia, response_stream_head_rejects_a_mismatched_status_plan) {
-    ruvia::http_response response;
-    response.status(ruvia::http_status::created);
-    auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, ruvia::http_status::accepted, ruvia::http_response_trailer_intent::none);
-    const auto prepared = ruvia::prepare_http_response_stream_head(std::move(response), std::move(plan));
-    EXPECT_FALSE(prepared.has_value());
-}
-
-TEST(Ruvia, response_coding_copies_a_token_borrowed_from_the_replaced_length) {
-    ruvia::http_response response;
-    response.header("Content-Length", "123");
-    // A numeric token is a legal extension coding. The old length is replaced
-    // in the same transaction that adds the coding.
-    const auto coding = response.header("Content-Length").value();
-    response.replace_body_with_content_encoding(std::string(456, 'x'), coding);
-    EXPECT_EQ(response.header("Content-Encoding"), "123");
-    EXPECT_EQ(response.header("Content-Length"), "456");
-    EXPECT_EQ(response.body().size(), 456U);
-}
-
-TEST(Ruvia, apply_content_encoding_drops_malformed_etag_and_weakens_strong_etag) {
-    for (const std::string_view malformed : {"unquoted", R"("a" "b")"}) {
-        ruvia::http_response response;
-        response.header("ETag", malformed);
-        response.apply_content_encoding("gzip");
-        EXPECT_FALSE(response.header("ETag").has_value()) << malformed;
-    }
-
-    ruvia::http_response strong;
-    strong.header("ETag", R"("v1")");
-    strong.apply_content_encoding("gzip");
-    EXPECT_EQ(strong.header("ETag"), std::string_view(R"(W/"v1")"));
 }

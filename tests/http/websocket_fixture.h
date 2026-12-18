@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <gtest/gtest.h>
 
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/websocket_frame.h"
@@ -36,16 +39,14 @@ struct mask_source final {
     }
 };
 
-[[nodiscard]] inline websocket_protocol client(http_io_buffer& input, mask_source& source_value, protocol_byte_limit limit = protocol_byte_limit::unlimited()) {
-    return websocket_protocol(input, {.message_limit_ = limit, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source_value});
+[[nodiscard]] inline websocket_protocol client(http_io_buffer& input, mask_source& source_value, protocol_byte_limit limit = protocol_byte_limit::unlimited(), websocket_compression compression = {}) {
+    return websocket_protocol(input, {.message_limit_ = limit, .compression_ = compression, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &mask_source::generate, .mask_key_context_ = &source_value});
 }
 
 [[nodiscard]] inline std::string drain(websocket_protocol& connection) {
     const auto plan = connection.output_plan();
     std::string bytes_value(plan.frame_text());
-    if (const auto borrowed = plan.borrowed_payload_text(); !borrowed.empty()) {
-        bytes_value.append(borrowed);
-    }
+    bytes_value.append(plan.borrowed_payload_text());
     if (connection.consume_output(bytes_value.size()) != websocket_output_consume_status::drained) {
         throw std::runtime_error("output did not drain");
     }
@@ -62,6 +63,23 @@ struct mask_source final {
         byte = static_cast<char>(random);
     }
     return prefix;
+}
+
+inline void expect_message(websocket_protocol& protocol, std::string_view expected, std::optional<websocket_opcode> opcode = std::nullopt) {
+    const auto ev = protocol.next_event();
+    ASSERT_TRUE(ev && ev->message() && (!opcode || ev->message()->opcode() == *opcode));
+    EXPECT_EQ(ev->message()->text(), expected);
+}
+
+inline void expect_close(websocket_protocol& protocol, std::optional<websocket_close_code> code, std::string_view reason = {}) {
+    const auto ev = protocol.next_event();
+    ASSERT_TRUE(ev && ev->close() && ev->close()->close_code() == code);
+    EXPECT_EQ(ev->close()->reason(), reason);
+}
+
+inline void expect_error(websocket_protocol& protocol, std::uint16_t code, std::optional<websocket_termination> termination = std::nullopt) {
+    const auto ev = protocol.next_event();
+    ASSERT_TRUE(ev && ev->protocol_error() && ev->protocol_error()->close_code() == websocket_close_code(code) && (!termination || protocol.termination() == *termination));
 }
 
 }  // namespace ruvia::test::ws

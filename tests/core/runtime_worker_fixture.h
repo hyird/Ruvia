@@ -2,12 +2,12 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstddef>
 #include <stdexcept>
 #include <string_view>
 
 #include <gtest/gtest.h>
 
+#include "handoff_fixture.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_pool.h"
@@ -16,14 +16,7 @@
 
 namespace ruvia::test::runtime_worker {
 
-struct payload_tracker final {
-    [[nodiscard]] std::size_t live() const noexcept {
-        return allocations_ - deallocations_;
-    }
-
-    std::size_t allocations_{};
-    std::size_t deallocations_{};
-};
+using ruvia::test::payload_tracker;
 
 // The caller retains the loop and observes the result only after the owner joins.
 [[nodiscard]] inline event_loop_stop_registration watch_stop_owner(const event_loop_ref& loop, bool& on_owner) {

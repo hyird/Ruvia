@@ -1,5 +1,7 @@
 #pragma once
 
+#if defined(RUVIA_ENABLE_HTTP3)
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -110,3 +112,5 @@ inline int quic_test_client_initial(ngtcp2_conn* conn, void*) noexcept {
 }
 
 }  // namespace ruvia::test
+
+#endif  // defined(RUVIA_ENABLE_HTTP3)

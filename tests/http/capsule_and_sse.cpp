@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -27,1486 +29,657 @@
 
 namespace {
 
-using ruvia::http_parse_error;
-using ruvia::http_protocol_error;
-using ruvia::http_reason_phrase;
-using ruvia::make_http_protocol_error;
+using namespace ruvia;
+using namespace std::string_view_literals;
 
-template <typename value_type>
-constexpr bool can_construct_received_status = requires(value_type value) { ruvia::http_received_status::try_from_value(value); };
-
+template <typename t>
+constexpr bool can_make_received_status = requires(t v) { http_received_status::try_from_value(v); };
 enum class received_status_enum : unsigned { received_ok = 200 };
+static_assert(can_make_received_status<std::int64_t> && can_make_received_status<std::uint64_t> && !can_make_received_status<char> && !can_make_received_status<bool> && !can_make_received_status<float> && !can_make_received_status<double> && !can_make_received_status<long double> && !can_make_received_status<received_status_enum>);
 
-static_assert(can_construct_received_status<std::int64_t>);
-static_assert(can_construct_received_status<std::uint64_t>);
-static_assert(!can_construct_received_status<char>);
-static_assert(!can_construct_received_status<bool>);
-static_assert(!can_construct_received_status<float>);
-static_assert(!can_construct_received_status<double>);
-static_assert(!can_construct_received_status<long double>);
-static_assert(!can_construct_received_status<received_status_enum>);
+template <typename t>
+concept decodes_udp = requires(t&& in) { decode_http_udp_datagram(std::forward<t>(in)); };
+template <typename t>
+concept prepares_dg = requires(const http_datagram_session& s, t&& in) { s.prepare_datagram(http_datagram_mode::raw, std::forward<t>(in)); };
+template <typename t>
+concept receives_dg = requires(const http_datagram_session& s, t&& in) { s.receive_datagram(http_datagram_mode::raw, std::forward<t>(in)); };
+using byte_ilist = const std::initializer_list<std::byte>&;
+static_assert(!decodes_udp<byte_ilist> && !prepares_dg<byte_ilist> && !receives_dg<byte_ilist>);
 
-}  // namespace
-
-TEST(Ruvia, http_status_code_validates_the_wire_value_boundary) {
-    EXPECT_TRUE(ruvia::http_status_code::try_from_value(100) == ruvia::http_status::continue_);
-    EXPECT_TRUE(ruvia::http_status_code::try_from_value(599) == ruvia::http_status_code(599));
-    EXPECT_TRUE(!ruvia::http_status_code::try_from_value(99).has_value());
-    EXPECT_TRUE(!ruvia::http_status_code::try_from_value(600).has_value());
-
-    bool threw = false;
-    try {
-        (void)ruvia::http_status_code(600);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    EXPECT_TRUE(threw);
-}
-
-TEST(Ruvia, http_status_code_rejects_original_integers_before_wire_narrowing) {
-    const auto check_rejected = [&](auto input) {
-        EXPECT_TRUE(!ruvia::http_status_code::is_valid_value(input));
-        EXPECT_TRUE(!ruvia::http_status_code::try_from_value(input).has_value());
-        bool threw = false;
-        try {
-            (void)ruvia::http_status_code(input);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        EXPECT_TRUE(threw);
-    };
-    check_rejected(std::int64_t{65736});
-    check_rejected(std::int64_t{-65336});
-    check_rejected((std::numeric_limits<std::int64_t>::min)());
-    check_rejected((std::numeric_limits<std::int64_t>::max)());
-    check_rejected(std::uint64_t{65736});
-    check_rejected((std::numeric_limits<std::uint64_t>::max)());
-
-    EXPECT_TRUE(ruvia::http_status_code::try_from_value(std::int64_t{100}) == ruvia::http_status::continue_);
-    EXPECT_TRUE(ruvia::http_status_code::try_from_value(std::uint64_t{599}) == ruvia::http_status_code(599));
-}
-
-TEST(Ruvia, http_received_status_rejects_original_integers_before_wire_narrowing) {
-    for (const auto value : {std::int64_t{-1}, std::int64_t{-65336}, std::int64_t{1000}, std::int64_t{65736}, std::int64_t{4'294'967'496}, (std::numeric_limits<std::int64_t>::min)(), (std::numeric_limits<std::int64_t>::max)()}) {
-        SCOPED_TRACE(value);
-        EXPECT_FALSE(ruvia::http_received_status::try_from_value(value).has_value());
-    }
-    for (const auto value : {std::uint64_t{1000}, std::uint64_t{65736}, std::uint64_t{4'294'967'496}, (std::numeric_limits<std::uint64_t>::max)() - 65'335, (std::numeric_limits<std::uint64_t>::max)()}) {
-        SCOPED_TRACE(value);
-        EXPECT_FALSE(ruvia::http_received_status::try_from_value(value).has_value());
-    }
-}
-
-TEST(Ruvia, http_received_status_preserves_every_three_digit_value_and_its_semantics) {
-    for (std::uint64_t value = 0; value <= 999; ++value) {
-        SCOPED_TRACE(value);
-        const auto received = ruvia::http_received_status::try_from_value(value);
-        ASSERT_TRUE(received.has_value());
-        EXPECT_EQ(received->value(), value);
-        const auto expected = value >= 100 && value <= 599 ? ruvia::http_status_code(value) : ruvia::http_status::internal_server_error;
-        EXPECT_EQ(received->status(), expected);
-    }
-}
-
-TEST(Ruvia, http_reason_phrase_is_conventional_http1_presentation) {
-    EXPECT_EQ(http_reason_phrase(ruvia::http_status::ok), std::string_view("OK"));
-    EXPECT_EQ(http_reason_phrase(ruvia::http_status::not_found), std::string_view("Not Found"));
-    EXPECT_EQ(http_reason_phrase(ruvia::http_status::content_too_large), std::string_view("Content Too Large"));
-}
-
-TEST(Ruvia, http_reason_phrase_does_not_mislabel_extension_statuses) {
-    // 104 is still a temporary draft registration, so its unstable name is not
-    // promoted into the framework's stable public vocabulary.
-    EXPECT_TRUE(http_reason_phrase(ruvia::http_status_code(104)).empty());
-    EXPECT_TRUE(http_reason_phrase(ruvia::http_status_code(299)).empty());
-    EXPECT_TRUE(http_reason_phrase(ruvia::http_status_code(499)).empty());
-    EXPECT_TRUE(http_reason_phrase(ruvia::http_status_code(599)).empty());
-}
-
-TEST(Ruvia, http_protocol_error_owns_bounded_diagnostic_without_allocation) {
-    std::string source_value(200, 'x');
-    const http_protocol_error error(ruvia::http_status::content_too_large, ruvia::static_text{"body_too_large"}, source_value);
-    source_value.assign(200, 'y');
-
-    EXPECT_EQ(error.status(), ruvia::http_status::content_too_large);
-    EXPECT_EQ(error.code(), std::string_view("body_too_large"));
-    const auto diagnostic = std::string_view(error.what());
-    EXPECT_EQ(diagnostic.size(), std::size_t{127});
-    EXPECT_TRUE(diagnostic.find_first_not_of('x') == std::string_view::npos);
-}
-
-TEST(Ruvia, http_protocol_error_truncates_diagnostic_at_utf8_boundaries) {
-    constexpr std::string_view character = "\xe4\xb8\xad";
-    const std::string fitting_prefix(124, 'x');
-    const std::string fitting = fitting_prefix + std::string(character);
-    const ruvia::static_text code{"invalid_request"};
-    const http_protocol_error exact(ruvia::http_status::bad_request, code, fitting + "x");
-    EXPECT_EQ(std::string_view(exact.what()), fitting);
-
-    const std::string crossing_prefix(125, 'x');
-    const http_protocol_error crossing(ruvia::http_status::bad_request, code, crossing_prefix + std::string(character));
-    EXPECT_EQ(std::string_view(crossing.what()), crossing_prefix);
-
-    const http_protocol_error malformed(ruvia::http_status::bad_request, code, "invalid \xe4\xff suffix");
-    EXPECT_EQ(std::string_view(malformed.what()), "invalid ");
-}
-
-TEST(Ruvia, parse_error_status_mapping) {
-    // Size limits map to their specific statuses.
-    EXPECT_EQ(make_http_protocol_error(http_parse_error::header_too_large).status(), ruvia::http_status::request_header_fields_too_large);
-    EXPECT_EQ(make_http_protocol_error(http_parse_error::uri_too_long).status(), ruvia::http_status::uri_too_long);
-    EXPECT_EQ(make_http_protocol_error(http_parse_error::unsupported_transfer_encoding).status(), ruvia::http_status::not_implemented);
-    EXPECT_EQ(make_http_protocol_error(http_parse_error::unsupported_http_version).status(), ruvia::http_status::http_version_not_supported);
-    // Everything else is a 400 Bad Request.
-    EXPECT_EQ(make_http_protocol_error(http_parse_error::missing_host).status(), ruvia::http_status::bad_request);
-}
-
-TEST(Ruvia, http_connect_udp_default_template_roundtrip_and_target_rejection) {
-    for (const auto host : {"example.test", "192.0.2.6", "2001:db8::42"}) {
-        const auto path = ruvia::format_http_connect_udp_path({.host_ = host, .port_ = 443});
-        ASSERT_TRUE(path.has_value());
-        const auto target = ruvia::parse_http_connect_udp_path(*path);
-        EXPECT_TRUE(target && target->host_ == host && target->port_ == 443);
-    }
-    EXPECT_FALSE(ruvia::format_http_connect_udp_path({.host_ = "fe80::1%eth0", .port_ = 80}).has_value());
-    EXPECT_FALSE(ruvia::format_http_connect_udp_path({.host_ = "[::1]", .port_ = 80}).has_value());
-    EXPECT_FALSE(ruvia::format_http_connect_udp_path({.host_ = "example.test", .port_ = 0}).has_value());
-    EXPECT_FALSE(ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001:db8::42/443/").has_value());
-    EXPECT_FALSE(ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/host/65536/").has_value());
-}
-TEST(Ruvia, http_connect_udp_default_template_decodes_port_digits_before_validation) {
-    const auto target = ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/");
-    ASSERT_TRUE(target.has_value());
-    EXPECT_EQ(target->host_, "2001:db8::42");
-    EXPECT_EQ(target->port_, 443);
-
-    const auto maximum = ruvia::parse_http_connect_udp_path("/.well-known/masque/udp/example.test/%306%35%35%33%35/");
-    ASSERT_TRUE(maximum.has_value());
-    EXPECT_EQ(maximum->port_, 65535);
-
-    for (const auto path : {"/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/", "/.well-known/masque/udp/example.test/%2b443/", "/.well-known/masque/udp/example.test/44%/", "/.well-known/masque/udp/example.test/44%00/"}) {
-        const auto rejected = ruvia::parse_http_connect_udp_path(path);
-        ASSERT_FALSE(rejected.has_value());
-        EXPECT_EQ(rejected.error(), ruvia::http_connect_udp_error::invalid_target);
-    }
-}
-
-TEST(Ruvia, http_connect_udp_default_template_requires_target_segments) {
-    constexpr std::string_view prefix = "/.well-known/masque/udp/";
-    for (std::size_t size = 0; size <= prefix.size(); ++size) {
-        const auto parsed_value = ruvia::parse_http_connect_udp_path(prefix.substr(0, size));
-        EXPECT_FALSE(parsed_value.has_value());
-        if (!parsed_value) {
-            EXPECT_TRUE(parsed_value.error() == ruvia::http_connect_udp_error::invalid_path);
-        }
-    }
-    for (const auto path : {"/.well-known/masque/udp//", "/.well-known/masque/udp/host/", "/.well-known/masque/udp/host/443", "/.well-known/masque/udp/host/443/extra/"}) {
-        const auto parsed_value = ruvia::parse_http_connect_udp_path(path);
-        EXPECT_FALSE(parsed_value.has_value());
-    }
-}
-TEST(Ruvia, http_connect_udp_upgrade_handshake_requires_capsule_negotiation) {
-    const std::array fields{ruvia::http_header_view{"Host", "example.test"}, ruvia::http_header_view{"Connection", "Upgrade"}, ruvia::http_header_view{"Upgrade", "connect-udp"}, ruvia::http_header_view{"Capsule-Protocol", "?1;version=1"}};
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, fields).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http10, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields}).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::ok, fields).has_value());
-    EXPECT_TRUE(!ruvia::parse_http_capsule_protocol("?1, ?0").has_value());
-    EXPECT_TRUE(!ruvia::parse_http_capsule_protocol("true").has_value());
-    const auto disabled = ruvia::parse_http_capsule_protocol("?0");
-    EXPECT_TRUE(disabled.has_value() && !*disabled);
-    const std::array bad_resp{ruvia::http_header_view{"Upgrade", "websocket"}};
-    const auto resp_err = ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, bad_resp);
-    ASSERT_FALSE(resp_err.has_value());
-    EXPECT_EQ(resp_err.error(), ruvia::http_connect_udp_error::invalid_response);
-    const auto abs_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/", fields, {}).value();
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(abs_req).has_value());
-    const auto abs_query_req = ruvia::make_http_request("GET", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1", fields, {}).value();
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(abs_query_req).has_value());
-}
-
-TEST(Ruvia, http_connect_udp_authority_agreement_preserves_scheme_port_rules) {
-    using enum ruvia::http_connect_udp_error;
-    std::array fields{ruvia::http_header_view{"Host", ""}, ruvia::http_header_view{"Connection", "Upgrade"}, ruvia::http_header_view{"Upgrade", "connect-udp"}};
-    const auto validate = [&](std::string_view scheme, std::string_view host) {
-        fields[0] = {"Host", host};
-        return ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.scheme_ = scheme, .authority_ = "[::1]:", .target_ = "/proxy", .headers_ = fields});
-    };
-    EXPECT_TRUE(validate("https", "[0:0:0:0:0:0:0:1]:00443").has_value());
-    EXPECT_EQ(validate("https", " [::1]:443\t"), tl::unexpected(invalid_request));
-    EXPECT_EQ(validate("https", "[::1]:80"), tl::unexpected(invalid_request));
-    EXPECT_TRUE(validate("", "[::1]").has_value());
-    EXPECT_EQ(validate("", "[::1]:0"), tl::unexpected(invalid_request));
-    EXPECT_EQ(validate("https", "[::2]:443"), tl::unexpected(invalid_request));
-    EXPECT_EQ(validate("https", ""), tl::unexpected(invalid_request));
-
-    const std::array duplicate{ruvia::http_header_view{"Host", "[::1]"}, fields[1], fields[2], ruvia::http_header_view{"host", "[::1]"}};
-    EXPECT_EQ(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "[::1]", .target_ = "/proxy", .headers_ = duplicate}), tl::unexpected(invalid_request));
-}
-
-TEST(Ruvia, http_udp_capsule_session_checks_context_size_and_half_close) {
-    ruvia::http_datagram_session session;
-    const std::string payload = "udp";
-    const auto plan = session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(payload));
-    ASSERT_TRUE(plan.has_value());
-    std::string wire(ruvia::as_chars(plan->prefix()));
-    wire.append(payload);
-    std::string capsule;
-    struct capsule_capture final {
-        std::string& bytes_;
-        bool datagram_{true};
-    } captured{capsule};
-    ruvia::http_capsule_decoder decoder;
-    const auto status = decoder.feed(ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, [](void* context, ruvia::http_capsule_event event) {
-        auto& capture = *static_cast<capsule_capture*>(context);
-        capture.datagram_ = capture.datagram_ && event.type_ == ruvia::http_datagram_capsule_type;
-        if (!event.payload_.empty()) {
-            capture.bytes_.append(ruvia::as_chars(event.payload_));
-        }
-    }, &captured);
-    EXPECT_TRUE(captured.datagram_);
-    EXPECT_TRUE(status.holds<ruvia::decode_complete>());
-    const auto value = std::string_view(capsule);
-    const auto received = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-    ASSERT_TRUE(received && *received);
-    EXPECT_TRUE(ruvia::as_chars(**received) == payload);
-    capsule[0] = 2;
-    const auto dropped = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-    EXPECT_TRUE(dropped && !*dropped);
-    const std::string too_large(65528, 'x');
-    EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(too_large)).has_value());
-    session.close_send();
-    session.close_receive();
-    EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(payload)).has_value());
-    const auto closed = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-    EXPECT_TRUE(closed && !*closed);
-}
-
-TEST(Ruvia, http_connect_udp_response_preparation_owns_required_fields_and_http1_upgrade_framing) {
-    ruvia::http_response response;
-    response.status(ruvia::http_status::created);
-    response.header("X-Proxy", "test");
-    auto prepared = ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http11);
-    ASSERT_TRUE(prepared.has_value());
-    EXPECT_EQ(prepared->header("capsule-protocol"), "?1");
-    EXPECT_EQ(prepared->header("x-proxy"), "test");
-    EXPECT_EQ(prepared->status(), ruvia::http_status::switching_protocols);
-    const auto plan = ruvia::prepare_http1_connect_udp_response_head(*prepared);
-    ASSERT_TRUE(plan.has_value());
-    ruvia::http_response_head_buffer head;
-    ASSERT_TRUE(ruvia::append_http1_response_head(*prepared, head, *plan).has_value());
-    EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 "));
-    EXPECT_NE(head.view().find("Connection: Upgrade\r\n"), std::string_view::npos);
-    EXPECT_EQ(head.view().find("Content-Length:"), std::string_view::npos);
-    EXPECT_EQ(head.view().find("Transfer-Encoding:"), std::string_view::npos);
-    ruvia::http_response parameterized;
-    parameterized.status(ruvia::http_status::ok);
-    parameterized.header("Capsule-Protocol", "?1;version=1");
-    auto prepared_param = ruvia::prepare_http_connect_udp_response(std::move(parameterized), ruvia::http_protocol_version::http2);
-    ASSERT_TRUE(prepared_param.has_value());
-    EXPECT_EQ(prepared_param->header("capsule-protocol").value_or(""), "?1;version=1");
-    for (const auto field : {"Content-Length", "Transfer-Encoding", "Content-Type", "Content-Encoding", "Connection", "Upgrade", "Trailer"}) {
-        ruvia::http_response invalid;
-        invalid.header(field, field == std::string_view("Content-Length") ? "0" : (field == std::string_view("Content-Type") ? "application/octet-stream" : "test"));
-        EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(invalid), ruvia::http_protocol_version::http11).has_value());
-    }
-    ruvia::http_response disabled;
-    disabled.header("Capsule-Protocol", "?0");
-    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(disabled), ruvia::http_protocol_version::http11).has_value());
-    ruvia::http_response content;
-    content.body("forbidden");
-    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(content), ruvia::http_protocol_version::http11).has_value());
-    // Only the 101 head prepare_http_connect_udp_response() produces has an HTTP/1 plan.
-    ruvia::http_response unprepared;
-    unprepared.status(ruvia::http_status::ok);
-    const auto rejected = ruvia::prepare_http1_connect_udp_response_head(unprepared);
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::invalid_message);
-}
-
-TEST(Ruvia, http_connect_udp_http1_request_preparation_generates_upgrade_without_message_content) {
-    std::array<char, 4096> buffer;
-    const std::array fields_value{ruvia::http_header_view{"Capsule-Protocol", "?1"}, ruvia::http_header_view{"X-Proxy", "test"}};
-    const auto origin = ruvia::http_origin_view::https({.host_ = "[::1]", .port_ = 8443});
-    auto result_value = ruvia::prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = fields_value}, buffer);
-    const auto* const prepared = std::get_if<ruvia::prepared_http1_client_request>(&result_value);
-    EXPECT_TRUE(prepared != nullptr);
-    if (prepared != nullptr) {
-        const auto head = prepared->head();
-        EXPECT_TRUE(head.starts_with("GET /udp HTTP/1.1\r\n"));
-        EXPECT_TRUE(head.find("Host: [::1]:8443\r\n") != std::string_view::npos);
-        EXPECT_TRUE(head.find("Upgrade: connect-udp\r\n") != std::string_view::npos);
-        EXPECT_TRUE(head.find("Content-Length:") == std::string_view::npos);
-        EXPECT_TRUE(head.find("Transfer-Encoding:") == std::string_view::npos);
-    }
-    auto missing = ruvia::prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp"}, buffer);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http1_client_request_prepare_error>(missing));
-    const std::array invalid{ruvia::http_header_view{"Capsule-Protocol", "?0"}};
-    auto disabled = ruvia::prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = invalid}, buffer);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http1_client_request_prepare_error>(disabled));
-    auto bad_target = ruvia::prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "relative", .headers_ = fields_value}, buffer);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http1_client_request_prepare_error>(bad_target) && std::get<ruvia::http1_client_request_prepare_error>(bad_target) == ruvia::http1_client_request_prepare_error::invalid_target);
-    const std::array with_host{fields_value[0], ruvia::http_header_view{"Host", "[::1]:8443"}};
-    auto managed_host = ruvia::prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = with_host}, buffer);
-    EXPECT_TRUE(std::holds_alternative<ruvia::http1_client_request_prepare_error>(managed_host) && std::get<ruvia::http1_client_request_prepare_error>(managed_host) == ruvia::http1_client_request_prepare_error::host_header_managed_by_writer);
-}
-
-TEST(Ruvia, http_connect_udp_http2_uses_extended_connect_without_upgrade_fields) {
-    const std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
-    const ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields};
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, request).has_value());
-    auto invalid = request;
-    invalid.method_ = "GET";
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
-    invalid = request;
-    invalid.protocol_ = "websocket";
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
-    invalid = request;
-    invalid.scheme_ = "";
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
-    const std::array upgrade_fields{fields[0], ruvia::http_header_view{"connection", "upgrade"}, ruvia::http_header_view{"upgrade", "connect-udp"}};
-    invalid = request;
-    invalid.headers_ = upgrade_fields;
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, invalid).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, fields).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::switching_protocols, fields).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, upgrade_fields).has_value());
-
-    ruvia::http_response response;
-    response.status(ruvia::http_status::created);
-    auto prepared = ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http2);
-    EXPECT_TRUE(prepared.has_value());
-    if (prepared) {
-        EXPECT_TRUE(prepared->status() == ruvia::http_status::created);
-        EXPECT_TRUE(prepared->header("capsule-protocol") == "?1");
-        EXPECT_TRUE(!prepared->header("connection").has_value());
-        EXPECT_TRUE(!prepared->header("upgrade").has_value());
-    }
-}
-
-TEST(Ruvia, http_connect_udp_recipient_treats_capsule_protocol_as_optional) {
-    const std::array upgrade{ruvia::http_header_view{"Host", "example.test"}, ruvia::http_header_view{"Connection", "Upgrade"}, ruvia::http_header_view{"Upgrade", "connect-udp"}};
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = upgrade}).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, std::span<const ruvia::http_header_view>(upgrade).subspan(1)).has_value());
-    for (const auto value : {"1", "?0", "\"yes\""}) {
-        const std::array ignored{ruvia::http_header_view{"Capsule-Protocol", value}};
-        const ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .target_ = "/proxy", .headers_ = ignored};
-        EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, request).has_value());
-        EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, ignored).has_value());
-    }
-    const std::array duplicate{ruvia::http_header_view{"Capsule-Protocol", "?1"}, ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, duplicate).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, std::span<const ruvia::http_header_view>{}).has_value());
-}
-
-TEST(Ruvia, http_connect_udp_rejects_statuses_that_cannot_start_capsule_protocol) {
-    const std::array capsule{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    for (const std::uint16_t status : {std::uint16_t{204}, std::uint16_t{205}, std::uint16_t{206}}) {
-        EXPECT_EQ(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status_code(status), capsule), tl::unexpected(ruvia::http_connect_udp_error::invalid_response));
-        ruvia::http_response response;
-        response.status(ruvia::http_status_code(status));
-        EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(response), ruvia::http_protocol_version::http2).has_value());
-    }
-}
-
-TEST(Ruvia, http_connect_udp_sender_requires_exactly_one_capsule_protocol_true) {
-    const auto check = [](std::span<const ruvia::http_header_view> fields) {
-        return ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .target_ = "/proxy", .headers_ = fields});
-    };
-    EXPECT_FALSE(check({}).has_value());
-    const std::array false_value{ruvia::http_header_view{"Capsule-Protocol", "?0"}};
-    EXPECT_FALSE(check(false_value).has_value());
-    const std::array true_value{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    EXPECT_TRUE(check(true_value).has_value());
-}
-
-TEST(Ruvia, http_connect_udp_sender_and_recipient_field_validation) {
-    // Sender rejects empty Connection list members and end-to-end field names (RFC 9110 5.6.1.1, 7.6.1).
-    const std::array sender_bad_connection{
-        ruvia::http_header_view{"Host", "example.test"},
-        ruvia::http_header_view{"Connection", ", Upgrade, Cache-Control, Accept"},
-        ruvia::http_header_view{"Upgrade", "connect-udp"},
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-    };
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/.well-known/masque/udp/192.0.2.1/443/", .headers_ = sender_bad_connection}).has_value());
-
-    // Sender validates Host syntax and authority match.
-    const std::array bad_host_h1{
-        ruvia::http_header_view{"Host", "invalid@host:99999"},
-        ruvia::http_header_view{"Connection", "Upgrade"},
-        ruvia::http_header_view{"Upgrade", "connect-udp"},
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-    };
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = bad_host_h1}).has_value());
-
-    const std::array mismatched_host_h1{
-        ruvia::http_header_view{"Host", "other.test"},
-        ruvia::http_header_view{"Connection", "Upgrade"},
-        ruvia::http_header_view{"Upgrade", "connect-udp"},
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-    };
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = mismatched_host_h1}).has_value());
-
-    // HTTP/2 rejects connection-specific headers (Keep-Alive, Proxy-Connection, TE) and non-http(s) schemes.
-    const std::array h2_keep_alive{
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-        ruvia::http_header_view{"Keep-Alive", "timeout=5"},
-    };
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h2_keep_alive}).has_value());
-    const std::array valid_capsule{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "not a valid scheme!", .authority_ = "example.test", .target_ = "/proxy", .headers_ = valid_capsule}).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, h2_keep_alive).has_value());
-    ruvia::http_response h2_resp;
-    h2_resp.status(ruvia::http_status::ok);
-    h2_resp.header("Keep-Alive", "timeout=5");
-    EXPECT_FALSE(ruvia::prepare_http_connect_udp_response(std::move(h2_resp), ruvia::http_protocol_version::http2).has_value());
-
-    // Recipient parses Upgrade = #protocol (ignoring empty elements and allowing additional tokens on requests).
-    const std::array list_fields{
-        ruvia::http_header_view{"Host", "example.test"},
-        ruvia::http_header_view{"Connection", "Upgrade"},
-        ruvia::http_header_view{"Upgrade", ", connect-udp, fallback"},
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-    };
-    const auto parsed_req = ruvia::make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_fields, {}).value();
-    EXPECT_TRUE(ruvia::is_http_connect_udp_upgrade_request(parsed_req));
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(parsed_req).has_value());
-
-    const std::array empty_elem_resp{
-        ruvia::http_header_view{"Connection", "Upgrade"},
-        ruvia::http_header_view{"Upgrade", ", connect-udp,"},
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-    };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http11, ruvia::http_status::switching_protocols, empty_elem_resp).has_value());
-
-    // RFC 9297 3.2: a Capsule Protocol message that carries Content-Length is
-    // malformed regardless of its value.
-    const std::array cl0_req{
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-        ruvia::http_header_view{"Content-Length", "0"},
-    };
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = cl0_req}).has_value());
-    const std::array cl5_req{
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-        ruvia::http_header_view{"Content-Length", "5"},
-    };
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = cl5_req}).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, cl0_req).has_value());
-
-    // RFC 9110 7.8: Upgrade is ignored on HTTP/1.0 requests.
-    ruvia::http1_server_request_parser h10_parser;
-    constexpr std::string_view raw_h10 =
-        "GET /.well-known/masque/udp/192.0.2.1/443/ HTTP/1.0\r\n"
-        "Host: example.test\r\n"
-        "Upgrade: connect-udp\r\n\r\n";
-    const auto h10_head = h10_parser.parse(raw_h10);
-    EXPECT_TRUE(h10_head.holds<ruvia::decode_complete>());
-    EXPECT_TRUE(!ruvia::is_http_connect_udp_upgrade_request(h10_parser.request()));
-
-    // RFC 9113 8.2.2: TE: trailers is allowed on HTTP/2 requests, while other TE
-    // values and TE on responses are forbidden.
-    const std::array h2_te_trailers{
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-        ruvia::http_header_view{"te", "trailers"},
-    };
-    const ruvia::http_request_head_view h2_te_req{
-        .method_ = "CONNECT",
-        .protocol_ = "connect-udp",
-        .scheme_ = "https",
-        .authority_ = "example.test",
-        .target_ = "/.well-known/masque/udp/192.0.2.1/443/",
-        .headers_ = h2_te_trailers,
-    };
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, h2_te_req).has_value());
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, h2_te_req).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_response(ruvia::http_protocol_version::http2, ruvia::http_status::ok, h2_te_trailers).has_value());
-    const std::array h2_te_gzip{
-        ruvia::http_header_view{"Capsule-Protocol", "?1"},
-        ruvia::http_header_view{"te", "gzip"},
-    };
-    auto h2_bad_te_req = h2_te_req;
-    h2_bad_te_req.headers_ = h2_te_gzip;
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request(ruvia::http_protocol_version::http2, h2_bad_te_req).has_value());
-    EXPECT_FALSE(ruvia::validate_http_connect_udp_request_to_send(ruvia::http_protocol_version::http2, h2_bad_te_req).has_value());
-}
-
-namespace {
 struct capture final {
+    explicit capture(bool expect_datagram = false) noexcept :
+        expect_datagram_(expect_datagram) {}
     std::string body_;
     std::uint64_t type_{0};
-    std::size_t ends_{0};
-};
-void capsule(void* context_value, ruvia::http_capsule_event event) {
-    auto& capture_value = *static_cast<capture*>(context_value);
-    capture_value.type_ = event.type_;
-    if (!event.payload_.empty()) {
-        capture_value.body_.append(ruvia::as_chars(event.payload_));
-    }
-    capture_value.ends_ += event.end_capsule_;
-}
-}  // namespace
-TEST(Ruvia, http_capsule_protocol_byte_parameters_accept_optional_padding_and_validate_quartets) {
-    for (const auto value : {"?1;bytes=:YQ=:", "?1;bytes=:YQ==:", "?1;bytes=:YQ:", "?1;bytes=:YWJj:", "?1;bytes=:YWJ:", "?1;bytes=:YWJ=:", "?1;bytes=:YR==:", "?1;bytes=::"}) {
-        const auto parsed_value = ruvia::parse_http_capsule_protocol(value);
-        EXPECT_TRUE(parsed_value.has_value());
-        if (parsed_value.has_value()) {
-            EXPECT_TRUE(*parsed_value);
+    std::size_t ends_{0}, calls_{0};
+    bool expect_datagram_{false};
+    void operator()(http_capsule_event ev) {
+        ++calls_;
+        if (expect_datagram_) {
+            EXPECT_EQ(ev.type_, http_datagram_capsule_type);
         }
+        type_ = ev.type_;
+        body_.append(as_chars(ev.payload_));
+        ends_ += ev.end_capsule_;
     }
-    const auto disabled = ruvia::parse_http_capsule_protocol("?0;bytes=:YQ=:");
-    EXPECT_TRUE(disabled.has_value());
-    if (disabled.has_value()) {
-        EXPECT_TRUE(!*disabled);
+    static void fn(void* ctx, http_capsule_event ev) {
+        (*static_cast<capture*>(ctx))(ev);
     }
-    // RFC 8941 4.2 discards only SP around a top-level Item.
-    for (const auto value : {"?1;bytes=:Y:", "?1;bytes=:Y=:", "?1;bytes=:YWJj=:", "?1;bytes=:YWJ==:", "?1;bytes=:YQ===:", "?1;bytes=:Y=Q:", "?1;bytes=:YQ$:", "?1;bytes=:YQ\n:", "?1;bytes=:YQ", "?1\t", "?1 \t", "\t?1"}) {
-        EXPECT_TRUE(!ruvia::parse_http_capsule_protocol(value).has_value());
-    }
-    const auto padded = ruvia::parse_http_capsule_protocol(" ?1  ");
-    EXPECT_TRUE(padded.has_value() && *padded);
-}
-
-namespace {
-
-template <typename input_type>
-concept decodes_udp_datagram = requires(input_type&& input) { ruvia::decode_http_udp_datagram(std::forward<input_type>(input)); };
-
-template <typename input_type>
-concept prepares_datagram = requires(const ruvia::http_datagram_session& session, input_type&& input) {
-    session.prepare_datagram(ruvia::http_datagram_mode::raw, std::forward<input_type>(input));
 };
 
-template <typename input_type>
-concept receives_datagram = requires(const ruvia::http_datagram_session& session, input_type&& input) {
-    session.receive_datagram(ruvia::http_datagram_mode::raw, std::forward<input_type>(input));
+struct udp_collector final {
+    http_datagram_session session_;
+    std::string pending_;
+    std::vector<std::string> received_;
+    void operator()(http_capsule_event ev) {
+        EXPECT_EQ(ev.type_, http_datagram_capsule_type);
+        pending_.append(as_chars(ev.payload_));
+        if (ev.end_capsule_) {
+            const auto r = session_.receive_datagram(http_datagram_mode::connect_udp, as_bytes(pending_));
+            ASSERT_TRUE(r && *r);
+            received_.emplace_back(as_chars(**r));
+            pending_.clear();
+        }
+    }
 };
 
-using datagram_list_ref = const std::initializer_list<std::byte>&;
-static_assert(!decodes_udp_datagram<datagram_list_ref>);
-static_assert(!prepares_datagram<datagram_list_ref>);
-static_assert(!receives_datagram<datagram_list_ref>);
-
-}  // namespace
-
-TEST(Ruvia, http_udp_datagram_context_prefix_roundtrips) {
-    std::array<std::byte, 8> prefix{};
-    for (const auto id : {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{16384}, (std::uint64_t{1} << 30), (std::uint64_t{1} << 62) - 1}) {
-        const auto encoded = ruvia::encode_http_udp_datagram_prefix(prefix, id);
-        ASSERT_TRUE(encoded.has_value());
-        const auto decoded = ruvia::decode_http_udp_datagram(std::span<const std::byte>(prefix).first(*encoded));
-        ASSERT_TRUE(decoded.has_value());
-        EXPECT_EQ(decoded->context_id_, id);
-        EXPECT_TRUE(decoded->payload_.empty());
-    }
-    EXPECT_TRUE(!ruvia::decode_http_udp_datagram(ruvia::byte_view{}).has_value());
-    const auto overflow = ruvia::encode_http_udp_datagram_prefix(prefix, std::uint64_t{1} << 62);
-    ASSERT_FALSE(overflow.has_value());
-    EXPECT_EQ(overflow.error(), ruvia::http_capsule_codec_error::value_out_of_range);
+void append_capsule(std::string& wire, std::uint64_t type, std::string_view value) {
+    std::array<char, 16> hdr{};
+    const auto n = encode_http_capsule_header(as_mutable_bytes(std::span(hdr)), type, value.size());
+    ASSERT_TRUE(n.has_value());
+    wire.append(hdr.data(), *n).append(value);
 }
-TEST(Ruvia, http_capsule_incremental_unknown_empty_and_datagram) {
-    std::array<char, 16> prefix{};
-    auto count = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(prefix)), 0x1234, 5);
-    ASSERT_TRUE(count.has_value());
-    std::string wire(prefix.data(), *count);
-    wire += "hello";
-    auto empty = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(prefix)), 0, 0);
-    ASSERT_TRUE(empty.has_value());
-    wire.append(prefix.data(), *empty);
-    ruvia::http_capsule_decoder decoder;
-    capture capture_state;
-    for (const char& byte : wire) {
-        EXPECT_TRUE(decoder.feed(ruvia::as_bytes(std::string_view(&byte, 1)), ruvia::http_stream_end::keep_open, capsule, &capture_state).holds<ruvia::decode_need_input>());
-    }
-    EXPECT_EQ(capture_state.body_, std::string("hello"));
-    EXPECT_EQ(capture_state.ends_, 2u);
-    EXPECT_TRUE(decoder.feed(ruvia::byte_view{}, ruvia::http_stream_end::end_stream, capsule, &capture_state).holds<ruvia::decode_complete>());
-    ruvia::http_capsule_decoder lambda_decoder;
-    capture lambda_capture;
-    EXPECT_TRUE(lambda_decoder.feed(ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, [&](ruvia::http_capsule_event event) {
-        capsule(&lambda_capture, event);
-    }).holds<ruvia::decode_complete>());
-    EXPECT_EQ(lambda_capture.body_, std::string("hello"));
-    EXPECT_EQ(lambda_capture.ends_, 2u);
-    ruvia::http_capsule_decoder pull_lambda_decoder;
-    capture pull_lambda_capture;
-    const auto pull_first = pull_lambda_decoder.feed_one(ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, [&](ruvia::http_capsule_event event) {
-        capsule(&pull_lambda_capture, event);
-    });
-    EXPECT_TRUE(pull_first.holds<ruvia::http_capsule_boundary>());
-    EXPECT_EQ(pull_lambda_capture.body_, std::string("hello"));
-}
-TEST(Ruvia, http_capsule_decoder_state_and_reset) {
-    std::array<char, 16> prefix{};
-    const auto count = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(prefix)), 0x1234, 5);
-    ASSERT_TRUE(count.has_value());
-    std::string wire(prefix.data(), *count);
-    wire += "hello";
-
-    ruvia::http_capsule_decoder decoder;
-    EXPECT_TRUE(decoder.state() == ruvia::codec_state::active);
-    capture first;
-    EXPECT_TRUE(decoder.feed(ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, capsule, &first).holds<ruvia::decode_complete>());
-    EXPECT_TRUE(decoder.state() == ruvia::codec_state::finished);
-    EXPECT_EQ(first.body_, std::string("hello"));
-    // A finished decoder replays its terminal result without consuming input.
-    const auto replayed = decoder.feed(ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, capsule, &first);
-    EXPECT_TRUE(replayed.holds<ruvia::decode_complete>() && replayed.consumed_bytes() == 0);
-    EXPECT_EQ(first.body_, std::string("hello"));
-
-    decoder.reset();
-    EXPECT_TRUE(decoder.state() == ruvia::codec_state::active);
-    const auto cut = decoder.feed(ruvia::as_bytes(wire).first(wire.size() - 1), ruvia::http_stream_end::end_stream, nullptr, nullptr);
-    const auto* cut_failure = cut.get_if<ruvia::http_capsule_decode_failure>();
-    EXPECT_TRUE(cut_failure != nullptr && cut_failure->error() == ruvia::http_capsule_decode_error::truncated);
-    EXPECT_TRUE(decoder.state() == ruvia::codec_state::failed);
-
-    decoder.reset();
-    EXPECT_TRUE(decoder.state() == ruvia::codec_state::active);
-    capture second;
-    EXPECT_TRUE(decoder.feed(ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, capsule, &second).holds<ruvia::decode_complete>());
-    EXPECT_TRUE(decoder.state() == ruvia::codec_state::finished);
-    EXPECT_EQ(second.body_, std::string("hello"));
-}
-
-TEST(Ruvia, http_capsule_pull_decoder_stops_at_each_capsule_and_commits_fin_after_the_suffix) {
-    std::array<char, 16> header;
-    std::string wire;
-    for (const auto& item : std::array<std::pair<std::uint64_t, std::string_view>, 3>{{{0x123456789ULL, "first"}, {0, ""}, {7, "last"}}}) {
-        const auto encoded = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(header)), item.first, item.second.size());
-        ASSERT_TRUE(encoded.has_value());
-        wire.append(header.data(), *encoded);
-        wire.append(item.second);
-    }
-    for (std::size_t block : {std::size_t{1}, std::size_t{3}, wire.size()}) {
-        ruvia::http_capsule_decoder decoder;
-        capture captured;
-        std::size_t offset{}, complete_value{};
-        std::string all_payload;
-        while (offset != wire.size()) {
-            const auto count = (std::min)(block, wire.size() - offset);
-            const auto result_value = decoder.feed_one(ruvia::as_bytes(wire).subspan(offset, count), offset + count == wire.size() ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open, capsule, &captured);
-            EXPECT_TRUE(result_value.consumed_bytes() > 0 && result_value.consumed_bytes() <= count);
-            offset += result_value.consumed_bytes();
-            if (result_value.holds<ruvia::http_capsule_boundary>()) {
-                const std::array<std::uint64_t, 3> expected_types{0x123456789ULL, 0, 7};
-                const std::array<std::string_view, 3> expected_payloads{"first", "", "last"};
-                EXPECT_TRUE(captured.type_ == expected_types[complete_value]);
-                EXPECT_TRUE(captured.body_ == expected_payloads[complete_value]);
-                captured.body_.clear();
-                ++complete_value;
-            }
-            EXPECT_TRUE(result_value.holds<ruvia::http_capsule_boundary>() || result_value.holds<ruvia::decode_need_input>());
-            EXPECT_TRUE(decoder.state() == (offset == wire.size() ? ruvia::codec_state::finished : ruvia::codec_state::active));
+std::vector<std::pair<std::uint64_t, std::string>> pull_blocks(http_capsule_decoder& dec, byte_view wire, std::size_t block, http_capsule_retention ret, capture& cap, bool check_step = false) {
+    std::vector<std::pair<std::uint64_t, std::string>> out;
+    for (std::size_t off = 0; off != wire.size();) {
+        const auto n = (std::min)(block, wire.size() - off);
+        const auto r = dec.feed_one(wire.subspan(off, n), off + n == wire.size() ? http_stream_end::end_stream : http_stream_end::keep_open, capture::fn, &cap, ret);
+        EXPECT_TRUE(!r.holds<http_capsule_decode_failure>() && r.consumed_bytes() > 0 && r.consumed_bytes() <= n);
+        if (r.holds<http_capsule_decode_failure>()) {
+            break;
         }
-        EXPECT_EQ(complete_value, std::size_t{3});
-        EXPECT_EQ(captured.ends_, std::size_t{3});
-        const auto ended = decoder.feed_one(ruvia::byte_view{}, ruvia::http_stream_end::end_stream, capsule, &captured);
-        EXPECT_TRUE(ended.holds<ruvia::decode_complete>() && ended.consumed_bytes() == 0);
+        off += r.consumed_bytes();
+        if (r.holds<http_capsule_boundary>()) {
+            out.emplace_back(cap.type_, std::exchange(cap.body_, {}));
+        }
+        EXPECT_TRUE(!check_step || ((r.holds<http_capsule_boundary>() || r.holds<decode_need_input>()) && dec.state() == (off == wire.size() ? codec_state::finished : codec_state::active)));
     }
-    ruvia::http_capsule_decoder truncated;
-    const std::array partial{std::byte{0}, std::byte{3}, std::byte{'a'}};
-    const auto result_value = truncated.feed_one(partial, ruvia::http_stream_end::end_stream, nullptr, nullptr);
-    const auto* truncated_failure = result_value.get_if<ruvia::http_capsule_decode_failure>();
-    EXPECT_TRUE(truncated_failure != nullptr && truncated_failure->error() == ruvia::http_capsule_decode_error::truncated && result_value.consumed_bytes() == partial.size());
+    return out;
 }
-
-// RFC 9297 section 3.2: capsules the reader does not keep are skipped at any
-// length; max_capsule_bytes_ bounds only kept capsules (for CONNECT-UDP, after
-// the RFC 9298 Context ID shows the datagram is kept).
-TEST(Ruvia, http_capsule_retention_skips_dropped_capsules_beyond_the_length_limit) {
-    std::array<char, 16> header;
-    const auto append_capsule = [&](std::string& wire, std::uint64_t type, std::string_view value) {
-        const auto encoded = ruvia::encode_http_capsule_header(ruvia::as_mutable_bytes(std::span(header)), type, value.size());
-        ASSERT_TRUE(encoded.has_value());
-        wire.append(header.data(), *encoded);
-        wire.append(value);
-    };
-    std::string wire;
-    append_capsule(wire, 0x17, std::string(200, 'u'));
-    append_capsule(wire, 0, std::string("\x03", 1) + std::string(200, 'c'));
-    append_capsule(wire, 0, std::string("\x40\x00", 2) + "two-byte-zero");
-    append_capsule(wire, 0, std::string("\0", 1) + "after");
-    append_capsule(wire, 0, std::string("\x41", 1));
-    for (const std::size_t block : {std::size_t{1}, std::size_t{7}, wire.size()}) {
-        ruvia::http_capsule_decoder decoder({.max_capsule_bytes_ = 100});
-        capture captured;
-        std::vector<std::string> kept;
-        std::size_t offset{};
-        while (offset != wire.size()) {
-            const auto count = (std::min)(block, wire.size() - offset);
-            const auto result_value = decoder.feed_one(ruvia::as_bytes(wire).subspan(offset, count), offset + count == wire.size() ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open, capsule, &captured, ruvia::http_capsule_retention::udp_payloads);
-            EXPECT_TRUE(!result_value.holds<ruvia::http_capsule_decode_failure>());
-            if (result_value.holds<ruvia::http_capsule_decode_failure>()) {
-                break;
-            }
-            offset += result_value.consumed_bytes();
-            if (result_value.holds<ruvia::http_capsule_boundary>()) {
-                EXPECT_EQ(captured.type_, std::uint64_t{0});
-                kept.push_back(std::exchange(captured.body_, {}));
-            }
-        }
-        EXPECT_TRUE(decoder.state() == ruvia::codec_state::finished);
-        // Context ID 0 in either encoding, and a value too short for its
-        // Context ID (left to the reader as malformed), are kept.
-        EXPECT_TRUE(kept == (std::vector<std::string>{std::string("\x40\x00", 2) + "two-byte-zero", std::string("\0", 1) + "after", std::string("\x41", 1)}));
-        EXPECT_EQ(captured.ends_, std::size_t{3});
-    }
-
-    std::string datagrams;
-    append_capsule(datagrams, 0x17, std::string(200, 'u'));
-    append_capsule(datagrams, 0, "\x03kept");
-    ruvia::http_capsule_decoder decoder({.max_capsule_bytes_ = 100});
-    capture captured;
-    EXPECT_TRUE(decoder.feed(ruvia::as_bytes(datagrams), ruvia::http_stream_end::end_stream, capsule, &captured, ruvia::http_capsule_retention::datagrams).holds<ruvia::decode_complete>());
-    EXPECT_EQ(captured.body_, std::string("\x03kept"));
-    EXPECT_EQ(captured.ends_, std::size_t{1});
-
-    // Kept capsules over the limit stay terminal: every type for a generic
-    // reader, and a CONNECT-UDP payload once its Context ID is known.
-    for (const auto retention : {ruvia::http_capsule_retention::all, ruvia::http_capsule_retention::udp_payloads}) {
-        std::string oversized;
-        append_capsule(oversized, retention == ruvia::http_capsule_retention::all ? 0x17 : 0, std::string("\0", 1) + std::string(200, 'o'));
-        ruvia::http_capsule_decoder limited({.max_capsule_bytes_ = 100});
-        const auto limited_result = limited.feed(ruvia::as_bytes(oversized), ruvia::http_stream_end::keep_open, nullptr, nullptr, retention);
-        const auto* limited_failure = limited_result.get_if<ruvia::http_capsule_decode_failure>();
-        EXPECT_TRUE(limited_failure != nullptr && limited_failure->error() == ruvia::http_capsule_decode_error::limit_exceeded);
-    }
-}
-
-TEST(Ruvia, http_capsule_datagram_reader_skips_extensions_and_honors_fin) {
-    // RFC 9297 sections 3.2 and 5.4: GREASE value "pad", DATAGRAM "one",
-    // two adjacent empty GREASE capsules, then an optional DATAGRAM "two".
-    constexpr char stream[] = "\x17\x03pad\x00\x03one\x40\x40\x00\x40\x69\x00\x00\x03two";
-    const auto wire = ruvia::as_bytes(std::string_view(stream, sizeof(stream) - 1));
-    const auto prefix = wire.first(3);  // Ends inside "pad", without FIN.
-    constexpr auto retention = ruvia::http_capsule_retention::datagrams;
-    for (const bool fin_on_datagram : {false, true}) {
-        SCOPED_TRACE(fin_on_datagram);
-        const auto suffix = wire.subspan(prefix.size(), wire.size() - prefix.size() - (fin_on_datagram ? 0 : 5));
-        ruvia::http_capsule_decoder decoder;
-        capture captured;
-        const auto collect = [&](ruvia::http_capsule_event event) {
-            EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
-            capsule(&captured, event);
-        };
-
-        const auto partial = decoder.feed_one(prefix, ruvia::http_stream_end::keep_open, collect, retention);
-        ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
-        EXPECT_EQ(partial.consumed_bytes(), prefix.size());
-
-        const auto first = decoder.feed_one(suffix, ruvia::http_stream_end::end_stream, collect, retention);
-        ASSERT_TRUE(first.holds<ruvia::http_capsule_boundary>());
-        ASSERT_EQ(first.consumed_bytes(), std::size_t{7});  // Rest of "pad" and DATAGRAM "one".
-        EXPECT_EQ(captured.body_, "one");
-        EXPECT_EQ(captured.ends_, std::size_t{1});
-        EXPECT_EQ(decoder.state(), ruvia::codec_state::active);  // FIN still belongs to the suffix.
-
-        const auto tail = suffix.subspan(first.consumed_bytes());
-        const auto last = decoder.feed_one(tail, ruvia::http_stream_end::end_stream, collect, retention);
-        EXPECT_EQ(last.consumed_bytes(), tail.size());
-        EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
-        if (fin_on_datagram) {
-            EXPECT_TRUE(last.holds<ruvia::http_capsule_boundary>());
-            EXPECT_EQ(captured.body_, "onetwo");
-            EXPECT_EQ(captured.ends_, std::size_t{2});
-        } else {
-            EXPECT_TRUE(last.holds<ruvia::decode_complete>());
-            EXPECT_EQ(captured.body_, "one");
-            EXPECT_EQ(captured.ends_, std::size_t{1});
-        }
-        EXPECT_TRUE(decoder.feed_one({}, ruvia::http_stream_end::keep_open, collect, retention).holds<ruvia::decode_complete>());
-    }
-}
-
-TEST(Ruvia, http_udp_capsule_delivers_fragmented_empty_datagram_in_order) {
-    // A GREASE capsule, "up", then half of the empty packet's two-byte Context ID 0.
-    constexpr char first[] = "\x17\x00\x00\x03\x00up\x00\x02\x40";
-    // Finish the empty packet, skip a GREASE capsule and Context ID 66, then deliver "z".
-    constexpr char second[] = "\x00\x36\x02ok\x00\x02\x40\x42\x00\x02\x00z";
-    const auto prefix = ruvia::as_bytes(std::string_view(first, sizeof(first) - 1));
-    const auto suffix = ruvia::as_bytes(std::string_view(second, sizeof(second) - 1));
-    constexpr auto mode = ruvia::http_datagram_mode::connect_udp;
-    constexpr auto retention = ruvia::http_capsule_retention::udp_payloads;
-    ruvia::http_capsule_decoder decoder;
-    ruvia::http_datagram_session session;
-    std::string value;
-    std::vector<std::string> received;
-    const auto collect = [&](ruvia::http_capsule_event&& event) {
-        EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
-        if (!event.payload_.empty()) {
-            value.append(ruvia::as_chars(event.payload_));
-        }
-        if (event.end_capsule_) {
-            const auto result_value = session.receive_datagram(mode, ruvia::as_bytes(std::string_view(value)));
-            ASSERT_TRUE(result_value.has_value());
-            const auto& payload = *result_value;
-            ASSERT_TRUE(payload.has_value());
-            received.emplace_back(ruvia::as_chars(*payload));
-            value.clear();
-        }
-    };
-
-    const auto initial = decoder.feed(prefix, ruvia::http_stream_end::keep_open, collect, retention);
-    ASSERT_TRUE(initial.holds<ruvia::decode_need_input>());
-    EXPECT_EQ(initial.consumed_bytes(), prefix.size());
-    EXPECT_EQ(received, (std::vector<std::string>{"up"}));
-
-    const auto empty = decoder.feed_one(suffix, ruvia::http_stream_end::end_stream, collect, retention);
-    ASSERT_TRUE(empty.holds<ruvia::http_capsule_boundary>());
-    ASSERT_EQ(empty.consumed_bytes(), std::size_t{1});
-    EXPECT_EQ(decoder.state(), ruvia::codec_state::active);
-    EXPECT_EQ(received, (std::vector<std::string>{"up", ""}));
-
-    const auto last = decoder.feed_one(suffix.subspan(empty.consumed_bytes()), ruvia::http_stream_end::end_stream, collect, retention);
-    ASSERT_TRUE(last.holds<ruvia::http_capsule_boundary>());
-    EXPECT_EQ(last.consumed_bytes(), suffix.size() - empty.consumed_bytes());
-    EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
-    EXPECT_EQ(received, (std::vector<std::string>{"up", "", "z"}));
-}
-
-TEST(Ruvia, http_datagram_capsule_channel_frames_opaque_payloads_and_obeys_half_close) {
-    ruvia::http_datagram_session session;
-    const std::string_view opaque("\1\0\xff", 3);
-    const auto plan = session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::as_bytes(opaque));
-    ASSERT_TRUE(plan.has_value());
-    const auto received = session.receive_datagram(ruvia::http_datagram_mode::raw, plan->payload());
-    ASSERT_TRUE(received && received->has_value());
-    EXPECT_TRUE(ruvia::as_chars(**received) == opaque);
-    const auto empty = session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{});
-    ASSERT_TRUE(empty.has_value());
-    const auto empty_received = session.receive_datagram(ruvia::http_datagram_mode::raw, empty->payload());
-    EXPECT_TRUE(empty_received && empty_received->has_value() && (*empty_received)->empty());
-    session.close_receive();
-    const auto closed = session.receive_datagram(ruvia::http_datagram_mode::raw, ruvia::as_bytes(opaque));
-    EXPECT_TRUE(closed && !closed->has_value());
-    session.close_send();
-    EXPECT_FALSE(session.prepare_datagram(ruvia::http_datagram_mode::raw, ruvia::byte_view{}).has_value());
-}
-
-TEST(Ruvia, http_datagram_capsule_channel_rejects_an_unknown_mode) {
-    constexpr auto invalid_mode = static_cast<ruvia::http_datagram_mode>(0xff);
-    const ruvia::http_datagram_session session;
-    const auto payload = ruvia::as_bytes(std::string_view("\0udp", 4));
-    const auto sent = session.prepare_datagram(invalid_mode, payload);
-    ASSERT_FALSE(sent.has_value());
-    EXPECT_EQ(sent.error(), ruvia::http_datagram_error::invalid_mode);
-    const auto received = session.receive_datagram(invalid_mode, payload);
-    ASSERT_FALSE(received.has_value());
-    EXPECT_EQ(received.error(), ruvia::http_datagram_error::invalid_mode);
-}
-
-TEST(Ruvia, http_capsule_decoder_rejects_unknown_retention_without_consuming_input) {
-    constexpr auto invalid_retention = static_cast<ruvia::http_capsule_retention>(0xff);
-    const auto wire = ruvia::as_bytes(std::string_view("\x17\1x", 3));
-    ruvia::http_capsule_decoder decoder;
-    std::string payload;
-    const auto collect = [&payload](ruvia::http_capsule_event event) {
-        payload.append(ruvia::as_chars(event.payload_));
-    };
-    const auto prefix = decoder.feed(wire.first(1), ruvia::http_stream_end::keep_open, collect);
-    ASSERT_TRUE(prefix.holds<ruvia::decode_need_input>());
-    EXPECT_THROW((void)decoder.feed_one(wire.subspan(1), ruvia::http_stream_end::end_stream, collect, invalid_retention), std::invalid_argument);
-    const auto result = decoder.feed(wire.subspan(1), ruvia::http_stream_end::end_stream, collect);
-    ASSERT_TRUE(result.holds<ruvia::decode_complete>());
-    EXPECT_EQ(payload, "x");
-}
-
-TEST(Ruvia, http_capsule_datagram_retention_is_decided_when_the_context_id_completes) {
-    using enum ruvia::http_capsule_retention;
-    constexpr std::string_view prefix("\0\x03\x40", 3);
-    constexpr std::string_view suffix("\x02x\x17\0\0\x01\0", 7);
-    for (const auto retention : {all, datagrams}) {
-        ruvia::http_capsule_decoder decoder;
-        capture captured;
-        const auto first = decoder.feed_one(ruvia::as_bytes(prefix), ruvia::http_stream_end::keep_open, capsule, &captured, udp_payloads);
-        ASSERT_TRUE(first.holds<ruvia::decode_need_input>());
-        EXPECT_EQ(first.consumed_bytes(), prefix.size());
-        EXPECT_TRUE(captured.body_.empty());
-
-        // A generic reader keeps the entire DATAGRAM value, including the
-        // Context ID bytes read before this call changed the retention.
-        const auto second = decoder.feed_one(ruvia::as_bytes(suffix), ruvia::http_stream_end::end_stream, capsule, &captured, retention);
-        ASSERT_TRUE(second.holds<ruvia::http_capsule_boundary>());
-        ASSERT_EQ(second.consumed_bytes(), 2u);
-        EXPECT_EQ(captured.body_, std::string_view("\x40\x02x", 3));
-        EXPECT_EQ(captured.ends_, 1u);
-
-        // An ordinary UDP reader skips the following unknown capsule and keeps
-        // the Context ID zero DATAGRAM, even though it carries no UDP bytes.
-        captured.body_.clear();
-        const auto third = decoder.feed_one(ruvia::as_bytes(suffix).subspan(second.consumed_bytes()), ruvia::http_stream_end::end_stream, capsule, &captured, udp_payloads);
-        EXPECT_TRUE(third.holds<ruvia::http_capsule_boundary>());
-        EXPECT_EQ(third.consumed_bytes(), suffix.size() - second.consumed_bytes());
-        EXPECT_EQ(captured.body_, std::string_view("\0", 1));
-        EXPECT_EQ(captured.ends_, 2u);
-        EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
-    }
-}
-
-TEST(Ruvia, http_capsule_push_skips_unknown_values_and_streams_a_partial_datagram) {
-    using namespace std::string_view_literals;
-    using enum ruvia::http_capsule_retention;
-    // A GREASE capsule has a seven-byte value. Its type and length use non-minimal widths.
-    constexpr auto first =
-        "\x40\x17\x80\0\0\x07"
-        "abc"sv;
-    // Finish skipping, then read the wide DATAGRAM header and the first payload byte.
-    constexpr auto second =
-        "defg"
-        "\xc0\0\0\0\0\0\0\0\x40\x03"
-        "x"sv;
-    // Finish the DATAGRAM, then skip a final nonempty GREASE capsule at FIN.
-    constexpr auto last =
-        "yz"
-        "\x40\x36\x40\x02"
-        "ok"sv;
-    ruvia::http_capsule_decoder decoder({.max_capsule_bytes_ = 3});
-    capture captured;
-    const auto collect = [&](ruvia::http_capsule_event event) {
-        EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
-        capsule(&captured, event);
-    };
-
-    const auto skipped = decoder.feed(ruvia::as_bytes(first), ruvia::http_stream_end::keep_open, [](ruvia::http_capsule_event) {
-        ADD_FAILURE() << "Skipped capsule emitted an event";
-    }, datagrams);
-    ASSERT_TRUE(skipped.holds<ruvia::decode_need_input>());
-    EXPECT_EQ(skipped.consumed_bytes(), first.size());
-
-    const auto partial = decoder.feed(ruvia::as_bytes(second), ruvia::http_stream_end::keep_open, collect, datagrams);
-    ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
-    EXPECT_EQ(partial.consumed_bytes(), second.size());
-    EXPECT_EQ(captured.body_, "x");
-    EXPECT_EQ(captured.ends_, 0u);
-
-    const auto complete = decoder.feed(ruvia::as_bytes(last), ruvia::http_stream_end::end_stream, collect, datagrams);
-    ASSERT_TRUE(complete.holds<ruvia::decode_complete>());
-    EXPECT_EQ(complete.consumed_bytes(), last.size());
-    EXPECT_EQ(captured.body_, "xyz");
-    EXPECT_EQ(captured.ends_, 1u);
-}
-
-TEST(Ruvia, http_udp_capsule_reads_all_legal_varint_widths_at_every_split) {
-    // RFC 9297 section 1.1 permits non-minimal integer encodings. The small
-    // fixture values fit in one byte, so construct the wider forms explicitly.
-    const auto append_varint = [](std::string& wire, std::size_t value, unsigned tag) {
-        const auto width = std::size_t{1} << tag;
-        if (width == 1) {
-            wire.push_back(static_cast<char>(value));
-        } else {
-            wire.push_back(static_cast<char>(tag << 6));
-            wire.append(width - 2, '\0');
-            wire.push_back(static_cast<char>(value));
-        }
-    };
-    const std::string payload("x\0y", 3);
-    for (unsigned type_tag = 0; type_tag != 4; ++type_tag) {
-        for (unsigned length_tag = 0; length_tag != 4; ++length_tag) {
-            for (unsigned context_tag = 0; context_tag != 4; ++context_tag) {
-                std::string wire;
-                const auto append_capsule = [&](std::size_t type, std::string_view value) {
-                    append_varint(wire, type, type_tag);
-                    append_varint(wire, value.size(), length_tag);
-                    wire.append(value);
-                };
-                std::string context;
-                append_varint(context, 0, context_tag);
-                append_capsule(0x17, std::string_view("\0\x01\0", 3));
-                append_capsule(0, context);
-                const auto empty_end = wire.size();
-                std::string unknown_context;
-                append_varint(unknown_context, 2, context_tag);
-                // An unknown context bypasses the kept-value limit by one byte.
-                unknown_context.append(payload.size() + 1, 'u');
-                append_capsule(0, unknown_context);
-                append_capsule(0, context + payload);
-                const auto payload_end = wire.size();
-                append_capsule(0x36, "");
-
-                const auto bytes = ruvia::as_bytes(wire);
-                for (std::size_t split = 0; split <= bytes.size(); ++split) {
-                    SCOPED_TRACE(::testing::Message() << type_tag << ',' << length_tag << ',' << context_tag << " split " << split);
-                    ruvia::http_capsule_decoder decoder({.max_capsule_bytes_ = context.size() + payload.size()});
-                    const ruvia::http_datagram_session session;
-                    std::string value;
-                    std::vector<std::string> received;
-                    const auto collect = [&](ruvia::http_capsule_event event) {
-                        EXPECT_EQ(event.type_, ruvia::http_datagram_capsule_type);
-                        value.append(ruvia::as_chars(event.payload_));
-                        if (event.end_capsule_) {
-                            const auto result = session.receive_datagram(ruvia::http_datagram_mode::connect_udp, ruvia::as_bytes(value));
-                            ASSERT_TRUE(result && result->has_value());
-                            received.emplace_back(ruvia::as_chars(**result));
-                            value.clear();
-                        }
-                    };
-                    std::size_t offset{};
-                    std::vector<std::size_t> boundaries;
-                    const auto feed_input = [&](ruvia::byte_view part, bool fin) {
-                        const auto stream_end = fin ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open;
-                        do {
-                            const auto step = decoder.feed_one(part, stream_end, collect, ruvia::http_capsule_retention::udp_payloads);
-                            ASSERT_LE(step.consumed_bytes(), part.size());
-                            ASSERT_TRUE(part.empty() || step.consumed_bytes() != 0);
-                            offset += step.consumed_bytes();
-                            part = part.subspan(step.consumed_bytes());
-                            if (step.holds<ruvia::http_capsule_boundary>()) {
-                                boundaries.push_back(offset);
-                            } else {
-                                ASSERT_TRUE(part.empty());
-                                ASSERT_TRUE(fin ? step.holds<ruvia::decode_complete>() : step.holds<ruvia::decode_need_input>());
-                            }
-                        } while (!part.empty());
-                    };
-                    feed_input(bytes.first(split), false);
-                    feed_input(bytes.subspan(split), true);
-                    EXPECT_EQ(boundaries, (std::vector<std::size_t>{empty_end, payload_end}));
-                    EXPECT_EQ(received, (std::vector<std::string>{"", payload}));
-                    EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
-                }
-            }
-        }
-    }
-}
-
-TEST(Ruvia, http_udp_capsule_write_plan_roundtrips_across_length_boundaries) {
-    constexpr auto mode = ruvia::http_datagram_mode::connect_udp;
-    constexpr auto retention = ruvia::http_capsule_retention::udp_payloads;
-    const ruvia::http_datagram_session session;
-    // The one-byte Context ID is included in the Capsule Length.
-    for (const std::size_t size : {0, 62, 63, 16382, 16383, 65527}) {
-        SCOPED_TRACE(size);
-        std::string payload(size, '\xff');
-        if (!payload.empty()) {
-            payload[size / 2] = '\0';
-        }
-        const auto planned = session.prepare_datagram(mode, ruvia::as_bytes(payload));
-        ASSERT_TRUE(planned.has_value());
-        const auto prefix = planned->prefix();
-        const auto content = planned->payload();
-        ruvia::http_capsule_decoder decoder;
-        std::string value;
-        const auto collect = [&](ruvia::http_capsule_event event) {
-            value.append(ruvia::as_chars(event.payload_));
-            if (event.end_capsule_) {
-                const auto result = session.receive_datagram(mode, ruvia::as_bytes(value));
-                ASSERT_TRUE(result && result->has_value());
-                EXPECT_EQ(ruvia::as_chars(**result), payload);
-            }
-        };
-        for (std::size_t i = 0; i < prefix.size(); ++i) {
-            const bool last = i + 1 == prefix.size() && content.empty();
-            const auto step = decoder.feed_one(prefix.subspan(i, 1), last ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open, collect, retention);
-            ASSERT_EQ(step.consumed_bytes(), 1u);
-            ASSERT_TRUE(last ? step.holds<ruvia::http_capsule_boundary>() : step.holds<ruvia::decode_need_input>());
-        }
-        if (!content.empty()) {
-            const auto first = decoder.feed_one(content.first(size / 2), ruvia::http_stream_end::keep_open, collect, retention);
-            ASSERT_TRUE(first.holds<ruvia::decode_need_input>());
-            EXPECT_EQ(first.consumed_bytes(), size / 2);
-            const auto rest = content.subspan(size / 2);
-            const auto last = decoder.feed_one(rest, ruvia::http_stream_end::end_stream, collect, retention);
-            ASSERT_TRUE(last.holds<ruvia::http_capsule_boundary>());
-            EXPECT_EQ(last.consumed_bytes(), rest.size());
-        }
-        EXPECT_EQ(decoder.state(), ruvia::codec_state::finished);
-    }
-}
-
-namespace {
-
-std::string render(const ruvia::sse_message& message) {
-    const auto frame = ruvia::format_sse_message(message);
-    return std::string(frame.data(), frame.size());
+std::string render_sse(const sse_message& msg) {
+    const auto f = format_sse_message(msg);
+    return std::string(f.data(), f.size());
 }
 
 struct parsed_event final {
-    std::string type_;
-    std::string data_;
-    std::string id_;
-
+    std::string type_, data_, id_;
     bool operator==(const parsed_event&) const = default;
 };
 
-// Feeds every chunk, re-offering each unconsumed suffix, until the parser
-// leaves the active state.
-std::vector<parsed_event> parse_chunks(ruvia::sse_parser& parser, std::initializer_list<std::string_view> chunks) {
+std::vector<parsed_event> parse_chunks(sse_parser& parser, std::initializer_list<std::string_view> chunks) {
     std::vector<parsed_event> events;
     for (auto chunk : chunks) {
-        while (!chunk.empty() && parser.state() == ruvia::codec_state::active) {
-            const auto result = parser.parse(chunk);
-            EXPECT_LE(result.consumed_bytes(), chunk.size());
-            chunk.remove_prefix(result.consumed_bytes());
-            if (const auto* event = result.get_if<ruvia::sse_event>()) {
-                events.push_back({std::string(event->type()), std::string(event->data()), std::string(event->last_event_id())});
-            } else if (parser.state() == ruvia::codec_state::active) {
+        while (!chunk.empty() && parser.state() == codec_state::active) {
+            const auto r = parser.parse(chunk);
+            EXPECT_LE(r.consumed_bytes(), chunk.size());
+            chunk.remove_prefix(r.consumed_bytes());
+            if (const auto* ev = r.get_if<sse_event>()) {
+                events.push_back({std::string(ev->type()), std::string(ev->data()), std::string(ev->last_event_id())});
+            } else if (parser.state() == codec_state::active) {
                 EXPECT_TRUE(chunk.empty());
             }
         }
     }
     return events;
 }
-
 std::vector<parsed_event> parse_stream(std::initializer_list<std::string_view> chunks) {
-    ruvia::sse_parser parser;
-    return parse_chunks(parser, chunks);
+    sse_parser p;
+    return parse_chunks(p, chunks);
+}
+void expect_sse_limit_error(const sse_parse_result& r, sse_parser& p) {
+    ASSERT_TRUE(r.holds<sse_parse_failure>() && r.get_if<sse_parse_failure>()->error() == sse_parse_error::event_limit_exceeded && p.state() == codec_state::failed);
 }
 
-constexpr std::string_view whatwg_stream =
-    ": comment\n"
-    "event: update\n"
-    "id: 7\n"
-    "data: first\n"
-    "data:second\n"
-    "data\n"
-    "unknown: x\n"
-    "\n"
-    "data: next\n"
-    "\n"
-    "id\n"
-    "data:  spaced\n"
-    "\n";
-
-const std::vector<parsed_event> whatwg_events{
-    {"update", "first\nsecond\n", "7"},
-    {"message", "next", "7"},
-    {"message", " spaced", ""},
-};
+constexpr auto whatwg_stream = ": comment\nevent: update\nid: 7\ndata: first\ndata:second\ndata\nunknown: x\n\ndata: next\n\nid\ndata:  spaced\n\n"sv;
+const std::vector<parsed_event> whatwg_events{{"update", "first\nsecond\n", "7"}, {"message", "next", "7"}, {"message", " spaced", ""}};
 
 }  // namespace
 
-TEST(Ruvia, sse_formats_event_id_retry_and_multiline_data) {
-    EXPECT_EQ(render({.data_ = "line1\nline2", .event_ = "update", .id_ = "7", .retry_ = std::chrono::milliseconds{3000}}), std::string("event: update\nid: 7\nretry: 3000\ndata: line1\ndata: line2\n\n"));
-}
-
-TEST(Ruvia, sse_distinguishes_absent_and_empty_data) {
-    EXPECT_EQ(render({.retry_ = std::chrono::milliseconds{3000}}), std::string("retry: 3000\n\n"));
-    EXPECT_EQ(render({.event_ = "ping"}), std::string("event: ping\n\n"));
-    EXPECT_EQ(render({}), std::string("\n"));
-    EXPECT_EQ(render({.data_ = ""}), std::string("data: \n\n"));
-    EXPECT_EQ(render({.id_ = std::string_view{}}), std::string("id:\n\n"));
-    EXPECT_EQ(render({.data_ = "hi"}), std::string("data: hi\n\n"));
-    EXPECT_TRUE(render({.retry_ = std::chrono::milliseconds{1}}).find("data:") == std::string::npos);
-}
-
-TEST(Ruvia, sse_splits_data_on_cr_crlf_and_lf_never_emitting_raw_cr) {
-    EXPECT_EQ(render({.data_ = "a\rb"}), std::string("data: a\ndata: b\n\n"));
-    EXPECT_EQ(render({.data_ = "a\nb"}), std::string("data: a\ndata: b\n\n"));
-    EXPECT_EQ(render({.data_ = "a\r\nb"}), std::string("data: a\ndata: b\n\n"));
-    EXPECT_EQ(render({.data_ = "a\r\rb"}), std::string("data: a\ndata: \ndata: b\n\n"));
-    EXPECT_TRUE(!(render({.data_ = "x\ry\r\rz"}).find('\r') != std::string_view::npos));
-    EXPECT_EQ(render({.data_ = "caf\xc3\xa9\r\n\xf0\x9f\x98\x80\r\n"}), "data: caf\xc3\xa9\ndata: \xf0\x9f\x98\x80\ndata: \n\n");
-}
-
-TEST(Ruvia, sse_append_preserves_borrowed_terminators_when_output_grows) {
-    std::string output = "x";
-    output.resize(output.capacity(), 'x');
-    output.back() = '\r';
-    std::string expected = output;
-    expected.append("event: ").push_back('\0');
-    expected.append("\ndata: ").append(output.size() - 1, 'x').append("\ndata: ").push_back('\0');
-    expected.append("\n\n");
-
-    const std::string_view original_with_nul(output.data(), output.size() + 1);
-    ruvia::append_sse_message(output, {.data_ = original_with_nul, .event_ = original_with_nul.substr(output.size())});
-    EXPECT_EQ(output, expected);
-}
-
-TEST(Ruvia, sse_round_trips_utf8_and_preserves_field_spaces_and_empty_data_lines) {
-    using namespace std::string_view_literals;
-    const auto frame = ruvia::format_sse_message({
-        .data_ = "\xef\xbb\xbf  caf\xc3\xa9: \r\n\0\xf0\x9f\x98\x80\r"sv,
-        .event_ = " \xe2\x82\xac: update ",
-        .id_ = " \xf0\x9f\x98\x80 ",
-        .retry_ = std::chrono::milliseconds{120},
-    });
-    const std::string_view wire = frame;
-    const std::vector<parsed_event> expected{{
-        " \xe2\x82\xac: update ",
-        std::string("\xef\xbb\xbf  caf\xc3\xa9: \n\0\xf0\x9f\x98\x80\n"sv),
-        " \xf0\x9f\x98\x80 ",
-    }};
-    for (std::size_t split = 0; split <= wire.size(); ++split) {
-        SCOPED_TRACE(split);
-        ruvia::sse_parser parser;
-        EXPECT_EQ(parse_chunks(parser, {wire.substr(0, split), wire.substr(split)}), expected);
-        EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{120});
+TEST(Ruvia, http_status_reason_and_protocol_error_contracts) {
+    EXPECT_TRUE(http_status_code::try_from_value(std::int64_t{100}) == http_status::continue_ && http_status_code::try_from_value(std::uint64_t{599}) == http_status_code(599));
+    for (const std::int64_t v : {std::int64_t{99}, std::int64_t{600}, std::int64_t{65736}, std::int64_t{-65336}, (std::numeric_limits<std::int64_t>::min)(), (std::numeric_limits<std::int64_t>::max)()}) {
+        EXPECT_FALSE(http_status_code::is_valid_value(v) || http_status_code::try_from_value(v).has_value());
+        EXPECT_THROW((void)http_status_code(v), std::invalid_argument);
+    }
+    for (const std::uint64_t v : {std::uint64_t{65736}, (std::numeric_limits<std::uint64_t>::max)()}) {
+        EXPECT_FALSE(http_status_code::is_valid_value(v) || http_status_code::try_from_value(v).has_value());
+        EXPECT_THROW((void)http_status_code(v), std::invalid_argument);
+    }
+    for (const std::int64_t v : {std::int64_t{-1}, std::int64_t{-65336}, std::int64_t{1000}, std::int64_t{65736}, std::int64_t{4'294'967'496}, (std::numeric_limits<std::int64_t>::min)(), (std::numeric_limits<std::int64_t>::max)()}) {
+        EXPECT_FALSE(http_received_status::try_from_value(v).has_value());
+    }
+    for (const std::uint64_t v : {std::uint64_t{1000}, std::uint64_t{65736}, std::uint64_t{4'294'967'496}, (std::numeric_limits<std::uint64_t>::max)() - 65'335, (std::numeric_limits<std::uint64_t>::max)()}) {
+        EXPECT_FALSE(http_received_status::try_from_value(v).has_value());
+    }
+    for (std::uint64_t v = 0; v <= 999; ++v) {
+        const auto rec = http_received_status::try_from_value(v);
+        ASSERT_TRUE(rec && rec->value() == v && rec->status() == (v >= 100 && v <= 599 ? http_status_code(v) : http_status::internal_server_error));
+    }
+    for (const auto& [code, phrase] : std::array<std::pair<http_status_code, std::string_view>, 7>{{{http_status::ok, "OK"}, {http_status::not_found, "Not Found"}, {http_status::content_too_large, "Content Too Large"}, {http_status_code(104), ""}, {http_status_code(299), ""}, {http_status_code(499), ""}, {http_status_code(599), ""}}}) {
+        EXPECT_EQ(http_reason_phrase(code), phrase);
+    }
+    std::string source(200, 'x');
+    const http_protocol_error bounded(http_status::content_too_large, static_text{"body_too_large"}, source);
+    source.assign(200, 'y');
+    EXPECT_TRUE(bounded.status() == http_status::content_too_large && bounded.code() == "body_too_large" && std::string_view(bounded.what()).size() == 127U && std::string_view(bounded.what()).find_first_not_of('x') == std::string_view::npos);
+    const std::string ch = "\xe4\xb8\xad", fit = std::string(124, 'x') + ch, cross = std::string(125, 'x');
+    const static_text inv{"invalid_request"};
+    EXPECT_TRUE(std::string_view(http_protocol_error(http_status::bad_request, inv, fit + "x").what()) == fit && std::string_view(http_protocol_error(http_status::bad_request, inv, cross + ch).what()) == cross && std::string_view(http_protocol_error(http_status::bad_request, inv, "invalid \xe4\xff suffix").what()) == "invalid ");
+    for (const auto& [err, st] : std::array<std::pair<http_parse_error, http_status_code>, 5>{{{http_parse_error::header_too_large, http_status::request_header_fields_too_large}, {http_parse_error::uri_too_long, http_status::uri_too_long}, {http_parse_error::unsupported_transfer_encoding, http_status::not_implemented}, {http_parse_error::unsupported_http_version, http_status::http_version_not_supported}, {http_parse_error::missing_host, http_status::bad_request}}}) {
+        EXPECT_EQ(make_http_protocol_error(err).status(), st);
     }
 }
 
-TEST(Ruvia, sse_rejects_newline_in_event_or_id_and_nul_in_id) {
-    const auto throws_for = [](ruvia::sse_message message) {
-        try {
-            (void)ruvia::format_sse_message(message);
-            return false;
-        } catch (const std::invalid_argument&) {
-            return true;
-        }
+TEST(Ruvia, http_connect_udp_template_format_parse_and_validation) {
+    for (const auto host : {"example.test", "192.0.2.6", "2001:db8::42"}) {
+        const auto path = format_http_connect_udp_path({.host_ = host, .port_ = 443});
+        ASSERT_TRUE(path.has_value());
+        const auto target = parse_http_connect_udp_path(*path);
+        EXPECT_TRUE(target && target->host_ == host && target->port_ == 443);
+    }
+    EXPECT_FALSE(format_http_connect_udp_path({.host_ = "fe80::1%eth0", .port_ = 80}).has_value() || format_http_connect_udp_path({.host_ = "[::1]", .port_ = 80}).has_value() || format_http_connect_udp_path({.host_ = "example.test", .port_ = 0}).has_value());
+    const auto dec = parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/"), maxp = parse_http_connect_udp_path("/.well-known/masque/udp/example.test/%306%35%35%33%35/");
+    ASSERT_TRUE(dec && dec->host_ == "2001:db8::42" && dec->port_ == 443 && maxp && maxp->port_ == 65535);
+    for (const auto bad : {"/.well-known/masque/udp/2001:db8::42/443/", "/.well-known/masque/udp/host/65536/", "/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/", "/.well-known/masque/udp/example.test/%2b443/", "/.well-known/masque/udp/example.test/44%/", "/.well-known/masque/udp/example.test/44%00/"}) {
+        EXPECT_EQ(parse_http_connect_udp_path(bad), tl::unexpected(http_connect_udp_error::invalid_target)) << bad;
+    }
+    constexpr auto prefix = "/.well-known/masque/udp/"sv;
+    for (std::size_t n = 0; n <= prefix.size(); ++n) {
+        EXPECT_EQ(parse_http_connect_udp_path(prefix.substr(0, n)), tl::unexpected(http_connect_udp_error::invalid_path));
+    }
+    for (const auto bad : {"/.well-known/masque/udp//", "/.well-known/masque/udp/host/", "/.well-known/masque/udp/host/443", "/.well-known/masque/udp/host/443/extra/"}) {
+        EXPECT_FALSE(parse_http_connect_udp_path(bad).has_value()) << bad;
+    }
+}
+
+TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
+    using enum http_protocol_version;
+    using enum http_connect_udp_error;
+    const std::array h1_f{http_header_view{"Host", "example.test"}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "connect-udp"}, http_header_view{"Capsule-Protocol", "?1;version=1"}};
+    const std::array ws_upg{http_header_view{"Upgrade", "websocket"}};
+    EXPECT_TRUE(validate_http_connect_udp_request(http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, h1_f).has_value());
+    EXPECT_FALSE(validate_http_connect_udp_request(http10, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() || validate_http_connect_udp_request(http11, {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() || validate_http_connect_udp_response(http11, http_status::ok, h1_f).has_value());
+    EXPECT_EQ(validate_http_connect_udp_response(http11, http_status::switching_protocols, ws_upg), tl::unexpected(invalid_response));
+    for (const auto target : {"https://example.test/.well-known/masque/udp/192.0.2.1/443/", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1"}) {
+        EXPECT_TRUE(validate_http_connect_udp_request(make_http_request("GET", target, h1_f, {}).value()).has_value());
+    }
+
+    std::array auth_f{http_header_view{"Host", ""}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "connect-udp"}};
+    for (const auto& [scheme, host, ok] : std::array<std::tuple<std::string_view, std::string_view, bool>, 7>{{{"https", "[0:0:0:0:0:0:0:1]:00443", true}, {"", "[::1]", true}, {"https", " [::1]:443\t", false}, {"https", "[::1]:80", false}, {"", "[::1]:0", false}, {"https", "[::2]:443", false}, {"https", "", false}}}) {
+        auth_f[0] = {"Host", host};
+        const auto res = validate_http_connect_udp_request(http11, {.scheme_ = scheme, .authority_ = "[::1]:", .target_ = "/proxy", .headers_ = auth_f});
+        EXPECT_TRUE(ok ? res.has_value() : (res == tl::unexpected(invalid_request))) << host;
+    }
+    const std::array dup_host{http_header_view{"Host", "[::1]"}, auth_f[1], auth_f[2], http_header_view{"host", "[::1]"}};
+    EXPECT_EQ(validate_http_connect_udp_request(http11, {.authority_ = "[::1]", .target_ = "/proxy", .headers_ = dup_host}), tl::unexpected(invalid_request));
+
+    const std::array cap_true{http_header_view{"capsule-protocol", "?1"}}, cap_false{http_header_view{"Capsule-Protocol", "?0"}};
+    const std::array upg_f{cap_true[0], http_header_view{"connection", "upgrade"}, http_header_view{"upgrade", "connect-udp"}};
+    const std::array ka_f{cap_true[0], http_header_view{"Keep-Alive", "timeout=5"}}, cl0_f{cap_true[0], http_header_view{"Content-Length", "0"}}, cl5_f{cap_true[0], http_header_view{"Content-Length", "5"}}, te_ok{cap_true[0], http_header_view{"te", "trailers"}}, te_bad{cap_true[0], http_header_view{"te", "gzip"}};
+    const auto h2 = [](std::string_view m, std::string_view p, std::string_view s, std::span<const http_header_view> h) {
+        return http_request_head_view{.method_ = m, .protocol_ = p, .scheme_ = s, .authority_ = "example.test", .target_ = "/proxy", .headers_ = h};
     };
-
-    EXPECT_TRUE(throws_for({.data_ = "x", .event_ = "a\nb"}));
-    EXPECT_TRUE(throws_for({.data_ = "x", .event_ = "a\rb"}));
-    EXPECT_TRUE(throws_for({.id_ = "1\n2"}));
-    EXPECT_TRUE(throws_for({.id_ = std::string_view{"a\0b", 3}}));
-    EXPECT_TRUE(throws_for({.retry_ = std::chrono::milliseconds{-1}}));
-
-    // Every textual field is UTF-8; a stray byte or a surrogate never reaches the stream.
-    EXPECT_TRUE(throws_for({.data_ = std::string_view("\xff", 1)}));
-    EXPECT_TRUE(throws_for({.data_ = "ok\r\n\xc3\r\nnext"}));
-    EXPECT_TRUE(throws_for({.event_ = std::string_view("\xc3", 1)}));
-    EXPECT_TRUE(throws_for({.id_ = std::string_view("\xed\xa0\x80", 3)}));
-    EXPECT_EQ(render({.data_ = "caf\xc3\xa9", .event_ = "\xe2\x82\xac", .id_ = "\xf0\x9f\x98\x80"}), std::string("event: \xe2\x82\xac\nid: \xf0\x9f\x98\x80\ndata: caf\xc3\xa9\n\n"));
-}
-
-// WHATWG HTML "Interpreting an event stream": one optional space after the
-// colon, a colon-less line names a field with an empty value, the event type
-// resets after each dispatch while the last event ID persists, and comments and
-// unknown fields are ignored.
-TEST(Ruvia, sse_parser_interprets_fields_per_whatwg) {
-    ruvia::sse_parser parser;
-    EXPECT_EQ(parse_chunks(parser, {whatwg_stream}), whatwg_events);
-    EXPECT_EQ(parser.state(), ruvia::codec_state::active);
-    EXPECT_EQ(parser.last_event_id(), "");
-
-    // A block without data dispatches nothing but still commits its id.
-    EXPECT_TRUE(parse_chunks(parser, {"id: 9\nevent: ignored\n\n"}).empty());
-    EXPECT_EQ(parser.last_event_id(), "9");
-    EXPECT_EQ(parse_chunks(parser, {"data:\n\n"}), (std::vector<parsed_event>{{"message", "", "9"}}));
-}
-
-TEST(Ruvia, sse_parser_is_independent_of_chunk_boundaries) {
-    for (std::size_t split = 0; split <= whatwg_stream.size(); ++split) {
-        EXPECT_EQ(parse_stream({whatwg_stream.substr(0, split), whatwg_stream.substr(split)}), whatwg_events) << "split at " << split;
+    EXPECT_TRUE(validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value());
+    for (const auto& bad : std::array{h2("GET", "connect-udp", "https", cap_true), h2("CONNECT", "websocket", "https", cap_true), h2("CONNECT", "connect-udp", "", cap_true), h2("CONNECT", "connect-udp", "https", upg_f), h2("CONNECT", "connect-udp", "https", cl0_f), h2("CONNECT", "connect-udp", "https", cl5_f), h2("CONNECT", "connect-udp", "https", te_bad)}) {
+        EXPECT_FALSE(validate_http_connect_udp_request(http2, bad).has_value());
     }
-    ruvia::sse_parser parser;
-    std::vector<parsed_event> events;
-    for (std::size_t index = 0; index < whatwg_stream.size(); ++index) {
-        const auto chunk_events = parse_chunks(parser, {whatwg_stream.substr(index, 1)});
-        events.insert(events.end(), chunk_events.begin(), chunk_events.end());
+    for (const auto& bad : std::array{h2("CONNECT", "connect-udp", "https", te_bad), h2("CONNECT", "connect-udp", "https", ka_f), h2("CONNECT", "connect-udp", "not a valid scheme!", cap_true), h2("CONNECT", "connect-udp", "https", {}), h2("CONNECT", "connect-udp", "https", cap_false)}) {
+        EXPECT_FALSE(validate_http_connect_udp_request_to_send(http2, bad).has_value());
     }
-    EXPECT_EQ(events, whatwg_events);
-}
-
-TEST(Ruvia, sse_parser_move_transfers_partial_event_and_requires_source_reset) {
-    ruvia::sse_parser parser;
-    const auto partial = parser.parse("id: previous\nretry: 30\n\nevent: update\nid: next\ndata: pre");
-    ASSERT_TRUE(partial.holds<ruvia::decode_need_input>());
-
-    ruvia::sse_parser moved(std::move(parser));
-    EXPECT_EQ(moved.last_event_id(), "previous");
-    EXPECT_EQ(moved.reconnection_time(), std::chrono::milliseconds{30});
-    EXPECT_EQ(parse_chunks(moved, {"fix\n\n"}), (std::vector<parsed_event>{{"update", "prefix", "next"}}));
-
-    EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
-    EXPECT_TRUE(parser.last_event_id().empty());
-    EXPECT_FALSE(parser.reconnection_time().has_value());
-    EXPECT_THROW((void)parser.parse("data: fresh\n\n"), std::logic_error);
-    parser.reset();
-    EXPECT_EQ(parse_chunks(parser, {"data: fresh\n\n"}), (std::vector<parsed_event>{{"message", "fresh", ""}}));
-}
-
-TEST(Ruvia, sse_parser_returns_one_event_per_call_with_consumed_bytes) {
-    ruvia::sse_parser parser;
-    constexpr std::string_view input = "data: a\n\ndata: b\n\n: tail";
-    const auto first = parser.parse(input);
-    const auto* first_event = first.get_if<ruvia::sse_event>();
-    ASSERT_TRUE(first_event != nullptr);
-    EXPECT_EQ(first.consumed_bytes(), std::size_t{9});
-    EXPECT_EQ(first_event->data(), "a");
-    const auto second = parser.parse(input.substr(first.consumed_bytes()));
-    const auto* second_event = second.get_if<ruvia::sse_event>();
-    ASSERT_TRUE(second_event != nullptr);
-    EXPECT_EQ(second.consumed_bytes(), std::size_t{9});
-    EXPECT_EQ(second_event->data(), "b");
-    const auto rest = parser.parse(input.substr(18));
-    EXPECT_FALSE(rest.holds<ruvia::sse_event>());
-    EXPECT_EQ(rest.consumed_bytes(), std::size_t{6});
-}
-
-TEST(Ruvia, sse_parser_consumes_a_complete_crlf_blank_line_before_returning) {
-    constexpr std::string_view wire = "data: first\r\n\r\ndata: second\n\n";
-    constexpr auto first_size = std::string_view("data: first\r\n\r\n").size();
-    for (const auto chunk : {wire, wire.substr(0, first_size - 1)}) {
-        SCOPED_TRACE(chunk.size());
-        ruvia::sse_parser parser;
-        const auto first = parser.parse(chunk);
-        const auto* event = first.get_if<ruvia::sse_event>();
-        ASSERT_NE(event, nullptr);
-        EXPECT_EQ(event->data(), "first");
-        EXPECT_EQ(first.consumed_bytes(), (std::min)(first_size, chunk.size()));
-        EXPECT_EQ(parse_chunks(parser, {wire.substr(first.consumed_bytes())}), (std::vector<parsed_event>{{"message", "second", ""}}));
+    EXPECT_TRUE(validate_http_connect_udp_response(http2, http_status::ok, cap_true).has_value() && !validate_http_connect_udp_response(http2, http_status::switching_protocols, cap_true).has_value());
+    for (const std::uint16_t st : {std::uint16_t{204}, std::uint16_t{205}, std::uint16_t{206}}) {
+        EXPECT_EQ(validate_http_connect_udp_response(http2, http_status_code(st), cap_true), tl::unexpected(invalid_response));
     }
-}
-
-TEST(Ruvia, sse_parser_ends_lines_at_crlf_lf_and_cr_across_chunks) {
-    EXPECT_EQ(parse_stream({"data: a\r\ndata: b\rdata: c\n\r\n"}), (std::vector<parsed_event>{{"message", "a\nb\nc", ""}}));
-    // An LF opening the next chunk completes the CRLF the previous one began;
-    // it is not a blank line that would dispatch early.
-    EXPECT_EQ(parse_stream({"data: a\r", "\ndata: b\r", "\n\r", "\n"}), (std::vector<parsed_event>{{"message", "a\nb", ""}}));
-    EXPECT_EQ(parse_stream({"data: a\r", "data: b\r\r"}), (std::vector<parsed_event>{{"message", "a\nb", ""}}));
-    EXPECT_EQ(parse_stream({"data: a\r", "\r"}), (std::vector<parsed_event>{{"message", "a", ""}}));
-}
-
-TEST(Ruvia, sse_parser_skips_one_leading_bom) {
-    EXPECT_EQ(parse_stream({"\xEF", "\xBB", "\xBF", "data: x\n\n"}), (std::vector<parsed_event>{{"message", "x", ""}}));
-    // Only one BOM is stripped; a second one starts the first field name.
-    EXPECT_EQ(parse_stream({"\xEF\xBB\xBF\xEF\xBB\xBF"
-                            "data: y\n\ndata: z\n\n"}),
-        (std::vector<parsed_event>{{"message", "z", ""}}));
-    // A partial BOM is ordinary input.
-    EXPECT_EQ(parse_stream({"\xEF\xBB", "data: y\n\ndata: z\n\n"}), (std::vector<parsed_event>{{"message", "z", ""}}));
-    EXPECT_EQ(parse_stream({"\xEF", "\n\ndata: z\n\n"}), (std::vector<parsed_event>{{"message", "z", ""}}));
-}
-
-TEST(Ruvia, sse_parser_accepts_only_ascii_digit_retry_values) {
-    ruvia::sse_parser parser;
-    EXPECT_EQ(parser.reconnection_time(), std::nullopt);
-    EXPECT_TRUE(parse_chunks(parser, {"retry: 3000\n"}).empty());
-    EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{3000});
-    for (const std::string_view invalid : {"retry: 12a\n", "retry:\n", "retry\n", "retry: -5\n", "retry:  7\n", "retry: 1.5\n", "retry: +1\n"}) {
-        EXPECT_TRUE(parse_chunks(parser, {invalid}).empty());
-        EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{3000}) << invalid;
-    }
-    EXPECT_TRUE(parse_chunks(parser, {"retry: 12", "34\r\n"}).empty());
-    EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{1234});
-    EXPECT_TRUE(parse_chunks(parser, {"retry: 0\n"}).empty());
-    EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{0});
-    EXPECT_TRUE(parse_chunks(parser, {"retry: 99999999999999999999999999\n"}).empty());
-    EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds::max());
-}
-
-TEST(Ruvia, sse_parser_replaces_ill_formed_utf8_and_ignores_ids_with_nul) {
-    constexpr std::string_view input("id: a\0b\nevent: \xE2\x82\ndata: \xFF\xC3\ndata: caf\xC3\xA9\n\n", 40);
-    EXPECT_EQ(parse_stream({input}), (std::vector<parsed_event>{{"\xEF\xBF\xBD", "\xEF\xBF\xBD\xEF\xBF\xBD\ncaf\xC3\xA9", ""}}));
-    // A truncated sequence at a line end is replaced; the LF stays a separator.
-    EXPECT_EQ(parse_stream({"data: \xE2\x82\ndata: \xAC\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD\n\xEF\xBF\xBD", ""}}));
-    EXPECT_EQ(parse_stream({"data: \xF0\x9F\x92-\xFF-\xF1\x80\x80\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD-\xEF\xBF\xBD-\xEF\xBF\xBD", ""}}));
-}
-
-TEST(Ruvia, sse_parser_stops_buffering_an_id_at_nul_regardless_of_input_split) {
-    using namespace std::string_view_literals;
-    constexpr auto input = "id: old\r\nid: 12345678\0ignored-suffix\r\ndata: ok\r\n\r\n"sv;
-    const std::vector<parsed_event> expected{{"message", "ok", "old"}};
-    for (std::size_t split = 0; split <= input.size(); ++split) {
-        SCOPED_TRACE(split);
-        ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(8)});
-        EXPECT_EQ(parse_chunks(parser, {input.substr(0, split), input.substr(split)}), expected);
+    for (const std::span<const http_header_view> bad : {std::span<const http_header_view>(upg_f), std::span<const http_header_view>(ka_f), std::span<const http_header_view>(cl0_f), std::span<const http_header_view>(te_ok)}) {
+        EXPECT_FALSE(validate_http_connect_udp_response(http2, http_status::ok, bad).has_value());
     }
 
-    ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(8)});
-    const auto over_limit = parser.parse("id: 123456789\0ignored-suffix\n"sv);
-    ASSERT_TRUE(over_limit.holds<ruvia::sse_parse_failure>());
-    EXPECT_EQ(over_limit.get_if<ruvia::sse_parse_failure>()->error(), ruvia::sse_parse_error::event_limit_exceeded);
+    const std::array no_cap{http_header_view{"Host", "example.test"}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "connect-udp"}}, list_resp{http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", ", connect-udp,"}, cap_true[0]};
+    const std::array dup_cap{cap_true[0], cap_true[0]};
+    const std::array list_req{http_header_view{"Host", "example.test"}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", ", connect-udp, fallback"}, cap_true[0]};
+    EXPECT_TRUE(validate_http_connect_udp_request(http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = no_cap}).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, std::span(no_cap).subspan(1)).has_value() && validate_http_connect_udp_response(http2, http_status::ok, dup_cap).has_value() && validate_http_connect_udp_response(http2, http_status::ok, std::span<const http_header_view>{}).has_value());
+    for (const auto val : {"1", "?0", "\"yes\""}) {
+        const std::array ign{http_header_view{"Capsule-Protocol", val}};
+        EXPECT_TRUE(validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", ign)).has_value() && validate_http_connect_udp_response(http2, http_status::ok, ign).has_value());
+    }
+    const auto parsed_list = make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_req, {}).value();
+    EXPECT_TRUE(is_http_connect_udp_upgrade_request(parsed_list) && validate_http_connect_udp_request(parsed_list).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, list_resp).has_value());
+    for (const auto& [host, conn] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"example.test", ", Upgrade, Cache-Control, Accept"}, {"invalid@host:99999", "Upgrade"}, {"other.test", "Upgrade"}}}) {
+        const std::array bad{http_header_view{"Host", host}, http_header_view{"Connection", conn}, http_header_view{"Upgrade", "connect-udp"}, cap_true[0]};
+        EXPECT_FALSE(validate_http_connect_udp_request_to_send(http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = bad}).has_value());
+    }
+    http1_server_request_parser h10_p;
+    ASSERT_TRUE(h10_p.parse("GET /.well-known/masque/udp/192.0.2.1/443/ HTTP/1.0\r\nHost: example.test\r\nUpgrade: connect-udp\r\n\r\n").holds<decode_complete>() && !is_http_connect_udp_upgrade_request(h10_p.request()));
 }
 
-TEST(Ruvia, sse_parser_fails_an_event_over_its_limit_and_reset_reuses_it) {
-    ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(8)});
-    // Seven data bytes and their LF fill the limit exactly.
-    EXPECT_EQ(parse_chunks(parser, {"id: 1\ndata: 1234567\n\n"}), (std::vector<parsed_event>{{"message", "1234567", "1"}}));
-    // Comments and ignored fields buffer nothing, whatever their length.
-    EXPECT_TRUE(parse_chunks(parser, {": " + std::string(1000, 'c') + "\nignored: " + std::string(1000, 'i') + "\n"}).empty());
-    EXPECT_EQ(parser.state(), ruvia::codec_state::active);
+TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
+    using enum http_protocol_version;
+    http_response h1_r, h2_r, h2_p, body_r, unprep_r;
+    h1_r.status(http_status::created);
+    h1_r.header("X-Proxy", "test");
+    auto prep1 = prepare_http_connect_udp_response(std::move(h1_r), http11);
+    ASSERT_TRUE(prep1 && prep1->header("capsule-protocol") == "?1" && prep1->header("x-proxy") == "test" && prep1->status() == http_status::switching_protocols);
+    const auto plan = prepare_http1_connect_udp_response_head(*prep1);
+    http_response_head_buffer head;
+    ASSERT_TRUE(plan && append_http1_response_head(*prep1, head, *plan).has_value());
+    EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 ") && head.view().find("Connection: Upgrade\r\n") != std::string_view::npos && head.view().find("Content-Length:") == std::string_view::npos && head.view().find("Transfer-Encoding:") == std::string_view::npos);
 
-    const auto failed = parser.parse("data: 1234\ndata: 567\n\n");
-    EXPECT_FALSE(failed.holds<ruvia::sse_event>());
-    const auto* failure = failed.get_if<ruvia::sse_parse_failure>();
-    EXPECT_TRUE(failure != nullptr && failure->error() == ruvia::sse_parse_error::event_limit_exceeded);
-    EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
-    EXPECT_THROW((void)parser.parse("data: x\n\n"), std::logic_error);
-    parser.finish_input();
-    EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
+    h2_r.status(http_status::created);
+    h2_p.status(http_status::ok);
+    h2_p.header("Capsule-Protocol", "?1;version=1");
+    auto prep2 = prepare_http_connect_udp_response(std::move(h2_r), http2), prepp = prepare_http_connect_udp_response(std::move(h2_p), http2);
+    ASSERT_TRUE(prep2 && prep2->status() == http_status::created && prep2->header("capsule-protocol") == "?1" && !prep2->header("connection") && !prep2->header("upgrade") && prepp && prepp->header("capsule-protocol") == "?1;version=1");
 
-    parser.reset();
-    EXPECT_EQ(parser.state(), ruvia::codec_state::active);
-    EXPECT_EQ(parser.last_event_id(), "");
-    EXPECT_EQ(parse_chunks(parser,
-                  {"\xEF\xBB\xBF"
-                   "data: ok\n\n"}),
-        (std::vector<parsed_event>{{"message", "ok", ""}}));
+    for (const auto& [name, val, ver] : std::array<std::tuple<std::string_view, std::string_view, http_protocol_version>, 9>{{{"Content-Length", "0", http11}, {"Transfer-Encoding", "test", http11}, {"Content-Type", "application/octet-stream", http11}, {"Content-Encoding", "test", http11}, {"Connection", "test", http11}, {"Upgrade", "test", http11}, {"Trailer", "test", http11}, {"Capsule-Protocol", "?0", http11}, {"Keep-Alive", "timeout=5", http2}}}) {
+        http_response inv;
+        inv.status(http_status::ok);
+        inv.header(name, val);
+        EXPECT_FALSE(prepare_http_connect_udp_response(std::move(inv), ver).has_value()) << name;
+    }
+    for (const std::uint16_t st : {std::uint16_t{204}, std::uint16_t{205}, std::uint16_t{206}}) {
+        http_response inv;
+        inv.status(http_status_code(st));
+        EXPECT_FALSE(prepare_http_connect_udp_response(std::move(inv), http2).has_value());
+    }
+    body_r.body("forbidden");
+    unprep_r.status(http_status::ok);
+    EXPECT_TRUE(!prepare_http_connect_udp_response(std::move(body_r), http11).has_value() && prepare_http1_connect_udp_response_head(unprep_r) == tl::unexpected(http_response_head_error::invalid_message));
 
-    // A pending event type counts too.
-    EXPECT_TRUE(parse_chunks(parser, {"event: 123456789\n"}).empty());
-    EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
+    std::array<char, 4096> buf{};
+    const std::array req_f{http_header_view{"Capsule-Protocol", "?1"}, http_header_view{"X-Proxy", "test"}}, with_host{req_f[0], http_header_view{"Host", "[::1]:8443"}};
+    const std::array dis_cap{http_header_view{"Capsule-Protocol", "?0"}};
+    const auto origin = http_origin_view::https({.host_ = "[::1]", .port_ = 8443});
+    const auto run_req = [&](std::string_view tgt, std::span<const http_header_view> hdrs) {
+        return prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = tgt, .headers_ = hdrs}, buf);
+    };
+    const auto ok = run_req("/udp", req_f), bad_t = run_req("relative", req_f), bad_h = run_req("/udp", with_host);
+    const auto* prep = std::get_if<prepared_http1_client_request>(&ok);
+    ASSERT_TRUE(prep && prep->head().starts_with("GET /udp HTTP/1.1\r\n") && prep->head().find("Host: [::1]:8443\r\n") != std::string_view::npos && prep->head().find("Upgrade: connect-udp\r\n") != std::string_view::npos && prep->head().find("Content-Length:") == std::string_view::npos && prep->head().find("Transfer-Encoding:") == std::string_view::npos);
+    EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(run_req("/udp", {})) && std::holds_alternative<http1_client_request_prepare_error>(run_req("/udp", dis_cap)));
+    EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(bad_t) && std::get<http1_client_request_prepare_error>(bad_t) == http1_client_request_prepare_error::invalid_target && std::holds_alternative<http1_client_request_prepare_error>(bad_h) && std::get<http1_client_request_prepare_error>(bad_h) == http1_client_request_prepare_error::host_header_managed_by_writer);
 }
 
-TEST(Ruvia, sse_parser_reports_the_same_limit_failure_offset_across_splits) {
-    constexpr std::string_view wire = "data: caf\xc3\xa9 au lait\r\n\r\n";
-    constexpr auto failure_end = std::string_view("data: caf\xc3\xa9 au").size();
-    for (std::size_t split = 0; split <= wire.size(); ++split) {
-        SCOPED_TRACE(split);
-        ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(7)});
-        const auto first = parser.parse(wire.substr(0, split));
-        if (split >= failure_end) {
-            ASSERT_TRUE(first.holds<ruvia::sse_parse_failure>());
-            EXPECT_EQ(first.consumed_bytes(), failure_end);
-        } else {
-            ASSERT_TRUE(first.holds<ruvia::decode_need_input>());
-            ASSERT_EQ(first.consumed_bytes(), split);
-            const auto second = parser.parse(wire.substr(split));
-            ASSERT_TRUE(second.holds<ruvia::sse_parse_failure>());
-            EXPECT_EQ(first.consumed_bytes() + second.consumed_bytes(), failure_end);
+TEST(Ruvia, http_capsule_sf_and_datagram_session_contracts) {
+    for (const auto val : {"?1;bytes=:YQ=:", "?1;bytes=:YQ==:", "?1;bytes=:YQ:", "?1;bytes=:YWJj:", "?1;bytes=:YWJ:", "?1;bytes=:YWJ=:", "?1;bytes=:YR==:", "?1;bytes=::", " ?1  "}) {
+        EXPECT_EQ(parse_http_capsule_protocol(val), std::optional<bool>(true)) << val;
+    }
+    for (const auto val : {"?0", "?0;bytes=:YQ=:"}) {
+        EXPECT_EQ(parse_http_capsule_protocol(val), std::optional<bool>(false)) << val;
+    }
+    for (const auto bad : {"?1, ?0", "true", "?1;bytes=:Y:", "?1;bytes=:Y=:", "?1;bytes=:YWJj=:", "?1;bytes=:YWJ==:", "?1;bytes=:YQ===:", "?1;bytes=:Y=Q:", "?1;bytes=:YQ$:", "?1;bytes=:YQ\n:", "?1;bytes=:YQ", "?1\t", "?1 \t", "\t?1"}) {
+        EXPECT_FALSE(parse_http_capsule_protocol(bad).has_value()) << bad;
+    }
+
+    std::array<std::byte, 8> prefix{};
+    for (const auto id : {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{16384}, std::uint64_t{1} << 30, (std::uint64_t{1} << 62) - 1}) {
+        const auto n = encode_http_udp_datagram_prefix(prefix, id);
+        ASSERT_TRUE(n.has_value());
+        const auto dec = decode_http_udp_datagram(std::span<const std::byte>(prefix).first(*n));
+        ASSERT_TRUE(dec && dec->context_id_ == id && dec->payload_.empty());
+    }
+    EXPECT_TRUE(!decode_http_udp_datagram(byte_view{}).has_value() && encode_http_udp_datagram_prefix(prefix, std::uint64_t{1} << 62) == tl::unexpected(http_capsule_codec_error::value_out_of_range));
+
+    http_datagram_session udp_s, raw_s;
+    const auto up = udp_s.prepare_datagram(http_datagram_mode::connect_udp, as_bytes("udp"sv));
+    ASSERT_TRUE(up.has_value());
+    const std::string wire = std::string(as_chars(up->prefix())) + "udp", oversized(65528, 'x');
+    capture cap(true);
+    http_capsule_decoder dec;
+    ASSERT_TRUE(dec.feed(as_bytes(wire), http_stream_end::end_stream, capture::fn, &cap).holds<decode_complete>());
+    const auto urx = udp_s.receive_datagram(http_datagram_mode::connect_udp, as_bytes(cap.body_));
+    ASSERT_TRUE(urx && *urx && as_chars(**urx) == "udp");
+    cap.body_[0] = 2;
+    const auto drop = udp_s.receive_datagram(http_datagram_mode::connect_udp, as_bytes(cap.body_));
+    EXPECT_TRUE(drop && !*drop && !udp_s.prepare_datagram(http_datagram_mode::connect_udp, as_bytes(oversized)).has_value());
+    udp_s.close_send();
+    udp_s.close_receive();
+    const auto ucl = udp_s.receive_datagram(http_datagram_mode::connect_udp, as_bytes(cap.body_));
+    EXPECT_TRUE(!udp_s.prepare_datagram(http_datagram_mode::connect_udp, as_bytes("udp"sv)).has_value() && ucl && !*ucl);
+
+    const auto opaque = "\1\0\xff"sv;
+    const auto rp = raw_s.prepare_datagram(http_datagram_mode::raw, as_bytes(opaque)), ep = raw_s.prepare_datagram(http_datagram_mode::raw, byte_view{});
+    ASSERT_TRUE(rp && ep);
+    const auto rrx = raw_s.receive_datagram(http_datagram_mode::raw, rp->payload()), erx = raw_s.receive_datagram(http_datagram_mode::raw, ep->payload());
+    ASSERT_TRUE(rrx && *rrx && as_chars(**rrx) == opaque && erx && *erx && (*erx)->empty());
+    raw_s.close_receive();
+    raw_s.close_send();
+    const auto rcl = raw_s.receive_datagram(http_datagram_mode::raw, as_bytes(opaque));
+    constexpr auto bad_mode = static_cast<http_datagram_mode>(0xff);
+    EXPECT_TRUE(rcl && !*rcl && !raw_s.prepare_datagram(http_datagram_mode::raw, byte_view{}).has_value() && raw_s.prepare_datagram(bad_mode, as_bytes("\0udp"sv)) == tl::unexpected(http_datagram_error::invalid_mode) && raw_s.receive_datagram(bad_mode, as_bytes("\0udp"sv)) == tl::unexpected(http_datagram_error::invalid_mode));
+}
+
+TEST(Ruvia, http_capsule_decoder_push_pull_state_reset_and_budgets) {
+    std::string one, two, three;
+    append_capsule(one, 0x1234, "hello");
+    two = one;
+    append_capsule(two, 0, "");
+    http_capsule_decoder dec, lam, pull, state_dec, trunc, ret_dec;
+    capture c, lc, pc, c1, c2, ret_c;
+    for (const char& b : two) {
+        EXPECT_TRUE(dec.feed(as_bytes(std::string_view(&b, 1)), http_stream_end::keep_open, capture::fn, &c).holds<decode_need_input>());
+    }
+    EXPECT_TRUE(c.body_ == "hello" && c.ends_ == 2U && dec.feed(byte_view{}, http_stream_end::end_stream, capture::fn, &c).holds<decode_complete>());
+    EXPECT_TRUE(lam.feed(as_bytes(two), http_stream_end::end_stream, std::ref(lc)).holds<decode_complete>() && lc.body_ == "hello" && lc.ends_ == 2U);
+    EXPECT_TRUE(pull.feed_one(as_bytes(two), http_stream_end::end_stream, std::ref(pc)).holds<http_capsule_boundary>() && pc.body_ == "hello");
+
+    EXPECT_TRUE(state_dec.state() == codec_state::active && state_dec.feed(as_bytes(one), http_stream_end::end_stream, capture::fn, &c1).holds<decode_complete>() && state_dec.state() == codec_state::finished && c1.body_ == "hello");
+    const auto rep = state_dec.feed(as_bytes(one), http_stream_end::end_stream, capture::fn, &c1);
+    EXPECT_TRUE(rep.holds<decode_complete>() && rep.consumed_bytes() == 0U && c1.body_ == "hello");
+    state_dec.reset();
+    const auto cut = state_dec.feed(as_bytes(one).first(one.size() - 1), http_stream_end::end_stream, nullptr, nullptr);
+    EXPECT_TRUE(cut.holds<http_capsule_decode_failure>() && cut.get_if<http_capsule_decode_failure>()->error() == http_capsule_decode_error::truncated && state_dec.state() == codec_state::failed);
+    state_dec.reset();
+    EXPECT_TRUE(state_dec.state() == codec_state::active && state_dec.feed(as_bytes(one), http_stream_end::end_stream, capture::fn, &c2).holds<decode_complete>() && state_dec.state() == codec_state::finished && c2.body_ == "hello");
+
+    const std::vector<std::pair<std::uint64_t, std::string>> expected{{0x123456789ULL, "first"}, {0, ""}, {7, "last"}};
+    for (const auto& [type, body] : expected) {
+        append_capsule(three, type, body);
+    }
+    for (const std::size_t block : {std::size_t{1}, std::size_t{3}, three.size()}) {
+        http_capsule_decoder pd;
+        capture cap;
+        EXPECT_EQ(pull_blocks(pd, as_bytes(three), block, http_capsule_retention::all, cap, true), expected);
+        const auto end = pd.feed_one(byte_view{}, http_stream_end::end_stream, capture::fn, &cap);
+        EXPECT_TRUE(cap.ends_ == 3U && end.holds<decode_complete>() && end.consumed_bytes() == 0U);
+    }
+
+    const std::array partial{std::byte{0}, std::byte{3}, std::byte{'a'}};
+    const auto tr = trunc.feed_one(partial, http_stream_end::end_stream, nullptr, nullptr);
+    EXPECT_TRUE(tr.holds<http_capsule_decode_failure>() && tr.get_if<http_capsule_decode_failure>()->error() == http_capsule_decode_error::truncated && tr.consumed_bytes() == partial.size());
+    const auto w = as_bytes("\x17\1x"sv);
+    ASSERT_TRUE(ret_dec.feed(w.first(1), http_stream_end::keep_open, std::ref(ret_c)).holds<decode_need_input>());
+    EXPECT_THROW((void)ret_dec.feed_one(w.subspan(1), http_stream_end::end_stream, std::ref(ret_c), static_cast<http_capsule_retention>(0xff)), std::invalid_argument);
+    ASSERT_TRUE(ret_dec.feed(w.subspan(1), http_stream_end::end_stream, std::ref(ret_c)).holds<decode_complete>() && ret_c.body_ == "x");
+
+    const auto b = ruvia::test::make_multipart_boundary("b");
+    EXPECT_THROW((void)multipart_parser({.boundary_ = b, .max_parts_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)multipart_parser({.boundary_ = b, .max_metadata_bytes_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)parse_multipart_body("--b--\r\n", {.boundary_ = b, .max_parts_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)parse_multipart_body("--b--\r\n", {.boundary_ = b, .max_metadata_bytes_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)http_capsule_decoder({.max_capsule_bytes_ = 0}), std::invalid_argument);
+}
+
+TEST(Ruvia, http_capsule_retention_limits_fin_and_streaming) {
+    using enum http_capsule_retention;
+    std::string wire, dgrams;
+    append_capsule(wire, 0x17, std::string(200, 'u'));
+    append_capsule(wire, 0, std::string("\x03", 1) + std::string(200, 'c'));
+    append_capsule(wire, 0, std::string("\x40\x00", 2) + "two-byte-zero");
+    append_capsule(wire, 0, std::string("\0", 1) + "after");
+    append_capsule(wire, 0, std::string("\x41", 1));
+    const std::vector<std::pair<std::uint64_t, std::string>> kept_expected{{0, std::string("\x40\x00", 2) + "two-byte-zero"}, {0, std::string("\0", 1) + "after"}, {0, std::string("\x41", 1)}};
+    for (const std::size_t block : {std::size_t{1}, std::size_t{7}, wire.size()}) {
+        http_capsule_decoder dec({.max_capsule_bytes_ = 100});
+        capture cap;
+        EXPECT_TRUE(pull_blocks(dec, as_bytes(wire), block, udp_payloads, cap) == kept_expected && dec.state() == codec_state::finished && cap.ends_ == 3U);
+    }
+
+    append_capsule(dgrams, 0x17, std::string(200, 'u'));
+    append_capsule(dgrams, 0, "\x03kept");
+    http_capsule_decoder dg_dec({.max_capsule_bytes_ = 100}), frag_dec, push_dec({.max_capsule_bytes_ = 3});
+    capture dg_cap, push_cap(true);
+    EXPECT_TRUE(dg_dec.feed(as_bytes(dgrams), http_stream_end::end_stream, capture::fn, &dg_cap, datagrams).holds<decode_complete>() && dg_cap.body_ == "\x03kept" && dg_cap.ends_ == 1U);
+    for (const auto ret : {all, udp_payloads}) {
+        std::string big;
+        append_capsule(big, ret == all ? 0x17 : 0, std::string("\0", 1) + std::string(200, 'o'));
+        http_capsule_decoder lim({.max_capsule_bytes_ = 100});
+        const auto r = lim.feed(as_bytes(big), http_stream_end::keep_open, nullptr, nullptr, ret);
+        EXPECT_TRUE(r.holds<http_capsule_decode_failure>() && r.get_if<http_capsule_decode_failure>()->error() == http_capsule_decode_error::limit_exceeded);
+    }
+
+    const auto ext_wire = as_bytes("\x17\x03pad\x00\x03one\x40\x40\x00\x40\x69\x00\x00\x03two"sv);
+    for (const bool fin_on_dg : {false, true}) {
+        const auto suf = ext_wire.subspan(3, ext_wire.size() - 3 - (fin_on_dg ? 0 : 5));
+        http_capsule_decoder dec;
+        capture cap(true);
+        const auto p = dec.feed_one(ext_wire.first(3), http_stream_end::keep_open, std::ref(cap), datagrams), f = dec.feed_one(suf, http_stream_end::end_stream, std::ref(cap), datagrams);
+        ASSERT_TRUE(p.holds<decode_need_input>() && p.consumed_bytes() == 3U && f.holds<http_capsule_boundary>() && f.consumed_bytes() == 7U && cap.body_ == "one" && cap.ends_ == 1U && dec.state() == codec_state::active);
+        const auto tail = suf.subspan(f.consumed_bytes());
+        const auto l = dec.feed_one(tail, http_stream_end::end_stream, std::ref(cap), datagrams);
+        EXPECT_TRUE(l.consumed_bytes() == tail.size() && dec.state() == codec_state::finished && (fin_on_dg ? (l.holds<http_capsule_boundary>() && cap.body_ == "onetwo" && cap.ends_ == 2U) : (l.holds<decode_complete>() && cap.body_ == "one" && cap.ends_ == 1U)) && dec.feed_one({}, http_stream_end::keep_open, std::ref(cap), datagrams).holds<decode_complete>());
+    }
+
+    const auto p1 = as_bytes("\x17\x00\x00\x03\x00up\x00\x02\x40"sv), p2 = as_bytes("\x00\x36\x02ok\x00\x02\x40\x42\x00\x02\x00z"sv);
+    udp_collector col;
+    const auto s1 = frag_dec.feed(p1, http_stream_end::keep_open, std::ref(col), udp_payloads), s2 = frag_dec.feed_one(p2, http_stream_end::end_stream, std::ref(col), udp_payloads), s3 = frag_dec.feed_one(p2.subspan(1), http_stream_end::end_stream, std::ref(col), udp_payloads);
+    EXPECT_TRUE(s1.holds<decode_need_input>() && s1.consumed_bytes() == p1.size() && s2.holds<http_capsule_boundary>() && s2.consumed_bytes() == 1U && s3.holds<http_capsule_boundary>() && s3.consumed_bytes() == p2.size() - 1 && frag_dec.state() == codec_state::finished && col.received_ == (std::vector<std::string>{"up", "", "z"}));
+
+    for (const auto ret : {all, datagrams}) {
+        http_capsule_decoder dec;
+        capture cap;
+        const auto pre = as_bytes("\0\x03\x40"sv), suf = as_bytes("\x02x\x17\0\0\x01\0"sv);
+        ASSERT_TRUE(dec.feed_one(pre, http_stream_end::keep_open, capture::fn, &cap, udp_payloads).holds<decode_need_input>() && cap.body_.empty());
+        const auto r2 = dec.feed_one(suf, http_stream_end::end_stream, capture::fn, &cap, ret);
+        ASSERT_TRUE(r2.holds<http_capsule_boundary>() && r2.consumed_bytes() == 2U && cap.body_ == "\x40\x02x"sv && cap.ends_ == 1U);
+        cap.body_.clear();
+        const auto r3 = dec.feed_one(suf.subspan(2), http_stream_end::end_stream, capture::fn, &cap, udp_payloads);
+        EXPECT_TRUE(r3.holds<http_capsule_boundary>() && r3.consumed_bytes() == suf.size() - 2 && cap.body_ == "\0"sv && cap.ends_ == 2U && dec.state() == codec_state::finished);
+    }
+
+    const auto f1 = "\x40\x17\x80\0\0\007abc"sv, f2 = "defg\xc0\0\0\0\0\0\0\0\x40\003x"sv, f3 = "yz\x40\x36\x40\x02ok"sv;
+    const auto ps1 = push_dec.feed(as_bytes(f1), http_stream_end::keep_open, std::ref(push_cap), datagrams);
+    ASSERT_TRUE(ps1.holds<decode_need_input>() && ps1.consumed_bytes() == f1.size() && push_cap.calls_ == 0U);
+    const auto ps2 = push_dec.feed(as_bytes(f2), http_stream_end::keep_open, std::ref(push_cap), datagrams);
+    ASSERT_TRUE(ps2.holds<decode_need_input>() && ps2.consumed_bytes() == f2.size() && push_cap.body_ == "x" && push_cap.ends_ == 0U);
+    const auto ps3 = push_dec.feed(as_bytes(f3), http_stream_end::end_stream, std::ref(push_cap), datagrams);
+    ASSERT_TRUE(ps3.holds<decode_complete>() && ps3.consumed_bytes() == f3.size() && push_cap.body_ == "xyz" && push_cap.ends_ == 1U);
+}
+
+TEST(Ruvia, http_udp_capsule_varint_matrix_and_write_plan_lengths) {
+    const auto put_vi = [](std::string& w, std::size_t v, unsigned tag) {
+        if (tag != 0) {
+            w.push_back(static_cast<char>(tag << 6));
+            w.append((std::size_t{1} << tag) - 2, '\0');
+        }
+        w.push_back(static_cast<char>(v));
+    };
+    const std::string payload("x\0y", 3);
+    for (unsigned tt = 0; tt != 4; ++tt) {
+        for (unsigned lt = 0; lt != 4; ++lt) {
+            for (unsigned ct = 0; ct != 4; ++ct) {
+                std::string wire, ctx, unk;
+                const auto push = [&](std::size_t type, std::string_view val) {
+                    put_vi(wire, type, tt);
+                    put_vi(wire, val.size(), lt);
+                    wire.append(val);
+                };
+                put_vi(ctx, 0, ct);
+                put_vi(unk, 2, ct);
+                unk.append(payload.size() + 1, 'u');
+                push(0x17, "\0\x01\0"sv);
+                push(0, ctx);
+                const auto empty_end = wire.size();
+                push(0, unk);
+                push(0, ctx + payload);
+                const auto payload_end = wire.size();
+                push(0x36, "");
+                const auto bytes = as_bytes(wire);
+                for (std::size_t split = 0; split <= bytes.size(); ++split) {
+                    http_capsule_decoder dec({.max_capsule_bytes_ = ctx.size() + payload.size()});
+                    udp_collector col;
+                    std::vector<std::size_t> bounds;
+                    std::size_t off = 0;
+                    for (const auto& [part_init, fin] : std::array<std::pair<byte_view, bool>, 2>{{{bytes.first(split), false}, {bytes.subspan(split), true}}}) {
+                        auto part = part_init;
+                        const auto end = fin ? http_stream_end::end_stream : http_stream_end::keep_open;
+                        do {
+                            const auto st = dec.feed_one(part, end, std::ref(col), http_capsule_retention::udp_payloads);
+                            ASSERT_TRUE(st.consumed_bytes() <= part.size() && (part.empty() || st.consumed_bytes() != 0));
+                            off += st.consumed_bytes();
+                            part = part.subspan(st.consumed_bytes());
+                            if (st.holds<http_capsule_boundary>()) {
+                                bounds.push_back(off);
+                            } else {
+                                ASSERT_TRUE(part.empty() && (fin ? st.holds<decode_complete>() : st.holds<decode_need_input>()));
+                            }
+                        } while (!part.empty());
+                    }
+                    EXPECT_TRUE(bounds == (std::vector<std::size_t>{empty_end, payload_end}) && col.received_ == (std::vector<std::string>{"", payload}) && dec.state() == codec_state::finished);
+                }
+            }
         }
     }
-}
 
-TEST(Ruvia, sse_parser_bounds_utf8_replacement_in_buffered_fields) {
-    ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(4)});
-    for (const std::string_view input : {"data: \xFF\xFF\n\n", "data: \377ab\n\n", "event: e\ndata: \xFF\n\n", "event: \xFF\xFF\n", "id: \xFF\xFF\n\n"}) {
-        SCOPED_TRACE(input);
-        const auto failed = parser.parse(input);
-        const auto* failure = failed.get_if<ruvia::sse_parse_failure>();
-        ASSERT_NE(failure, nullptr);
-        EXPECT_EQ(failure->error(), ruvia::sse_parse_error::event_limit_exceeded);
-        EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
-        EXPECT_TRUE(parser.last_event_id().empty());
-        parser.reset();
+    for (const std::size_t sz : {std::size_t{0}, std::size_t{62}, std::size_t{63}, std::size_t{16382}, std::size_t{16383}, std::size_t{65527}}) {
+        std::string data(sz, '\xff');
+        if (!data.empty()) {
+            data[sz / 2] = '\0';
+        }
+        udp_collector col;
+        const auto planned = col.session_.prepare_datagram(http_datagram_mode::connect_udp, as_bytes(data));
+        ASSERT_TRUE(planned.has_value());
+        const auto pre = planned->prefix(), body = planned->payload();
+        http_capsule_decoder dec;
+        for (std::size_t i = 0; i < pre.size(); ++i) {
+            const bool last = i + 1 == pre.size() && body.empty();
+            const auto st = dec.feed_one(pre.subspan(i, 1), last ? http_stream_end::end_stream : http_stream_end::keep_open, std::ref(col), http_capsule_retention::udp_payloads);
+            ASSERT_TRUE(st.consumed_bytes() == 1U && (last ? st.holds<http_capsule_boundary>() : st.holds<decode_need_input>()));
+        }
+        if (!body.empty()) {
+            const auto s1 = dec.feed_one(body.first(sz / 2), http_stream_end::keep_open, std::ref(col), http_capsule_retention::udp_payloads), s2 = dec.feed_one(body.subspan(sz / 2), http_stream_end::end_stream, std::ref(col), http_capsule_retention::udp_payloads);
+            ASSERT_TRUE(s1.holds<decode_need_input>() && s1.consumed_bytes() == sz / 2 && s2.holds<http_capsule_boundary>() && s2.consumed_bytes() == body.size() - sz / 2);
+        }
+        EXPECT_TRUE(dec.state() == codec_state::finished && col.received_ == (std::vector<std::string>{data}));
     }
-    EXPECT_EQ(parse_chunks(parser, {"data: \xFF\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD", ""}}));
 }
 
-TEST(Ruvia, sse_parser_keeps_the_last_data_lf_in_the_budget_across_interleaved_fields) {
-    constexpr std::string_view wire = "data: abcdefgh\r\nevent: \xff\r\ndata\r\n\r\n";
-    const std::vector<parsed_event> expected{{"\xef\xbf\xbd", "abcdefgh\n", ""}};
+TEST(Ruvia, sse_formatting_validation_and_utf8_round_trip) {
+    for (const auto& [msg, expected] : std::array<std::pair<sse_message, std::string_view>, 13>{{{{.data_ = "line1\nline2", .event_ = "update", .id_ = "7", .retry_ = std::chrono::milliseconds{3000}}, "event: update\nid: 7\nretry: 3000\ndata: line1\ndata: line2\n\n"}, {{.retry_ = std::chrono::milliseconds{3000}}, "retry: 3000\n\n"}, {{.event_ = "ping"}, "event: ping\n\n"}, {{}, "\n"}, {{.data_ = ""}, "data: \n\n"}, {{.id_ = std::string_view{}}, "id:\n\n"}, {{.data_ = "hi"}, "data: hi\n\n"}, {{.data_ = "a\rb"}, "data: a\ndata: b\n\n"}, {{.data_ = "a\nb"}, "data: a\ndata: b\n\n"}, {{.data_ = "a\r\nb"}, "data: a\ndata: b\n\n"}, {{.data_ = "a\r\rb"}, "data: a\ndata: \ndata: b\n\n"}, {{.data_ = "caf\xc3\xa9\r\n\xf0\x9f\x98\x80\r\n"}, "data: caf\xc3\xa9\ndata: \xf0\x9f\x98\x80\ndata: \n\n"}, {{.data_ = "caf\xc3\xa9", .event_ = "\xe2\x82\xac", .id_ = "\xf0\x9f\x98\x80"}, "event: \xe2\x82\xac\nid: \xf0\x9f\x98\x80\ndata: caf\xc3\xa9\n\n"}}}) {
+        EXPECT_EQ(render_sse(msg), expected);
+    }
+    EXPECT_TRUE(render_sse({.retry_ = std::chrono::milliseconds{1}}).find("data:") == std::string::npos && render_sse({.data_ = "x\ry\r\rz"}).find('\r') == std::string::npos);
+    for (const auto& bad : std::array{sse_message{.data_ = "x", .event_ = "a\nb"}, sse_message{.data_ = "x", .event_ = "a\rb"}, sse_message{.id_ = "1\n2"}, sse_message{.id_ = "a\0b"sv}, sse_message{.retry_ = std::chrono::milliseconds{-1}}, sse_message{.data_ = "\xff"sv}, sse_message{.data_ = "ok\r\n\xc3\r\nnext"}, sse_message{.event_ = "\xc3"sv}, sse_message{.id_ = "\xed\xa0\x80"sv}}) {
+        EXPECT_THROW((void)format_sse_message(bad), std::invalid_argument);
+    }
+
+    std::string out = "x";
+    out.resize(out.capacity(), 'x');
+    out.back() = '\r';
+    std::string exp = out;
+    exp.append("event: ").push_back('\0');
+    exp.append("\ndata: ").append(out.size() - 1, 'x').append("\ndata: ").push_back('\0');
+    exp.append("\n\n");
+    const std::string_view with_nul(out.data(), out.size() + 1);
+    append_sse_message(out, {.data_ = with_nul, .event_ = with_nul.substr(out.size())});
+    EXPECT_EQ(out, exp);
+
+    const auto frame = format_sse_message({.data_ = "\xef\xbb\xbf  caf\xc3\xa9: \r\n\0\xf0\x9f\x98\x80\r"sv, .event_ = " \xe2\x82\xac: update ", .id_ = " \xf0\x9f\x98\x80 ", .retry_ = std::chrono::milliseconds{120}});
+    const std::string_view wire = frame;
+    const std::vector<parsed_event> rt{{" \xe2\x82\xac: update ", std::string("\xef\xbb\xbf  caf\xc3\xa9: \n\0\xf0\x9f\x98\x80\n"sv), " \xf0\x9f\x98\x80 "}};
     for (std::size_t split = 0; split <= wire.size(); ++split) {
-        SCOPED_TRACE(split);
-        ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(13)});
-        EXPECT_EQ(parse_chunks(parser, {wire.substr(0, split), wire.substr(split)}), expected);
+        sse_parser p;
+        EXPECT_TRUE(parse_chunks(p, {wire.substr(0, split), wire.substr(split)}) == rt && p.reconnection_time() == std::chrono::milliseconds{120}) << split;
+    }
+}
+
+TEST(Ruvia, sse_parser_whatwg_fields_chunks_line_endings_bom_retry_and_utf8) {
+    sse_parser parser, byte_p, one_p, rp;
+    EXPECT_TRUE(parse_chunks(parser, {whatwg_stream}) == whatwg_events && parser.state() == codec_state::active && parser.last_event_id().empty() && parse_chunks(parser, {"id: 9\nevent: ignored\n\n"}).empty() && parser.last_event_id() == "9");
+    EXPECT_EQ(parse_chunks(parser, {"data:\n\n"}), (std::vector<parsed_event>{{"message", "", "9"}}));
+    for (std::size_t split = 0; split <= whatwg_stream.size(); ++split) {
+        EXPECT_EQ(parse_stream({whatwg_stream.substr(0, split), whatwg_stream.substr(split)}), whatwg_events) << split;
+    }
+    std::vector<parsed_event> byte_evs;
+    for (std::size_t i = 0; i < whatwg_stream.size(); ++i) {
+        const auto evs = parse_chunks(byte_p, {whatwg_stream.substr(i, 1)});
+        byte_evs.insert(byte_evs.end(), evs.begin(), evs.end());
+    }
+    EXPECT_EQ(byte_evs, whatwg_events);
+
+    constexpr auto in = "data: a\n\ndata: b\n\n: tail"sv, crlf = "data: first\r\n\r\ndata: second\n\n"sv;
+    const auto r1 = one_p.parse(in);
+    EXPECT_TRUE(r1.holds<sse_event>() && r1.consumed_bytes() == 9U && r1.get_if<sse_event>()->data() == "a");
+    const auto r2 = one_p.parse(in.substr(9));
+    EXPECT_TRUE(r2.holds<sse_event>() && r2.consumed_bytes() == 9U && r2.get_if<sse_event>()->data() == "b");
+    const auto r3 = one_p.parse(in.substr(18));
+    EXPECT_TRUE(!r3.holds<sse_event>() && r3.consumed_bytes() == 6U);
+    constexpr auto first_sz = "data: first\r\n\r\n"sv.size();
+    for (const auto chunk : {crlf, crlf.substr(0, first_sz - 1)}) {
+        sse_parser p;
+        const auto r = p.parse(chunk);
+        ASSERT_TRUE(r.holds<sse_event>() && r.get_if<sse_event>()->data() == "first" && r.consumed_bytes() == (std::min)(first_sz, chunk.size()));
+        EXPECT_EQ(parse_chunks(p, {crlf.substr(r.consumed_bytes())}), (std::vector<parsed_event>{{"message", "second", ""}}));
     }
 
-    ruvia::sse_parser parser({.event_limit_ = ruvia::protocol_byte_limit::limited(11)});
-    const auto failed = parser.parse(wire);
-    ASSERT_TRUE(failed.holds<ruvia::sse_parse_failure>());
-    EXPECT_EQ(failed.consumed_bytes(), wire.find("\r\ndata") + 1);
+    for (const auto& [chunks, ev] : std::array<std::pair<std::initializer_list<std::string_view>, parsed_event>, 11>{{{{"data: a\r\ndata: b\rdata: c\n\r\n"}, {"message", "a\nb\nc", ""}}, {{"data: a\r", "\ndata: b\r", "\n\r", "\n"}, {"message", "a\nb", ""}}, {{"data: a\r", "data: b\r\r"}, {"message", "a\nb", ""}}, {{"data: a\r", "\r"}, {"message", "a", ""}}, {{"\xEF", "\xBB", "\xBF", "data: x\n\n"}, {"message", "x", ""}}, {{"\xEF\xBB\xBF\xEF\xBB\277data: y\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"\xEF\xBB", "data: y\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"\xEF", "\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"id: a\0b\nevent: \xE2\x82\ndata: \xFF\xC3\ndata: caf\xC3\xA9\n\n"sv}, {"\xEF\xBF\xBD", "\xEF\xBF\xBD\xEF\xBF\xBD\ncaf\xC3\xA9", ""}}, {{"data: \xE2\x82\ndata: \xAC\n\n"}, {"message", "\xEF\xBF\xBD\n\xEF\xBF\xBD", ""}}, {{"data: \xF0\x9F\x92-\xFF-\xF1\x80\x80\n\n"}, {"message", "\xEF\xBF\xBD-\xEF\xBF\xBD-\xEF\xBF\xBD", ""}}}}) {
+        EXPECT_EQ(parse_stream(chunks), (std::vector<parsed_event>{ev}));
+    }
+
+    EXPECT_TRUE(!rp.reconnection_time().has_value() && parse_chunks(rp, {"retry: 3000\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds{3000});
+    for (const std::string_view bad : {"retry: 12a\n", "retry:\n", "retry\n", "retry: -5\n", "retry:  7\n", "retry: 1.5\n", "retry: +1\n"}) {
+        EXPECT_TRUE(parse_chunks(rp, {bad}).empty() && rp.reconnection_time() == std::chrono::milliseconds{3000}) << bad;
+    }
+    EXPECT_TRUE(parse_chunks(rp, {"retry: 12", "34\r\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds{1234} && parse_chunks(rp, {"retry: 0\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds{0} && parse_chunks(rp, {"retry: 99999999999999999999999999\n"}).empty() && rp.reconnection_time() == std::chrono::milliseconds::max());
 }
 
-TEST(Ruvia, sse_parser_move_preserves_empty_lines_and_pending_utf8_repair) {
-    const std::vector<parsed_event> expected{{"message", "\n01234567\xef\xbf\xbd\n", "old"}};
-    ruvia::sse_parser parser;
-    ASSERT_TRUE(parser.parse("id: old\ndata\ndata: 01234567\xff\r").holds<ruvia::decode_need_input>());
-    ruvia::sse_parser moved(std::move(parser));
-    EXPECT_EQ(parse_chunks(moved, {"\ndata:\n\n"}), expected);
-}
+TEST(Ruvia, sse_parser_event_limits_nul_id_utf8_repair_and_lifecycle) {
+    constexpr auto nul_id = "id: old\r\nid: 12345678\0ignored-suffix\r\ndata: ok\r\n\r\n"sv, off_wire = "data: caf\xc3\xa9 au lait\r\n\r\n"sv, inter_wire = "data: abcdefgh\r\nevent: \xff\r\ndata\r\n\r\n"sv;
+    for (std::size_t split = 0; split <= nul_id.size(); ++split) {
+        sse_parser p({.event_limit_ = protocol_byte_limit::limited(8)});
+        EXPECT_EQ(parse_chunks(p, {nul_id.substr(0, split), nul_id.substr(split)}), (std::vector<parsed_event>{{"message", "ok", "old"}})) << split;
+    }
+    sse_parser nul_over({.event_limit_ = protocol_byte_limit::limited(8)}), lim8({.event_limit_ = protocol_byte_limit::limited(8)}), lim4({.event_limit_ = protocol_byte_limit::limited(4)}), lim11({.event_limit_ = protocol_byte_limit::limited(11)});
+    expect_sse_limit_error(nul_over.parse("id: 123456789\0ignored-suffix\n"sv), nul_over);
 
-TEST(Ruvia, sse_parser_finish_discards_an_incomplete_event) {
-    ruvia::sse_parser parser;
-    EXPECT_EQ(parse_chunks(parser, {"id: 9\n\nretry: 50\ndata: pending\n", "id: 10\nretry: 60"}), std::vector<parsed_event>{});
-    parser.finish_input();
-    EXPECT_EQ(parser.state(), ruvia::codec_state::finished);
-    EXPECT_EQ(parser.last_event_id(), "9");
-    EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{50});
-    EXPECT_THROW((void)parser.parse("\n"), std::logic_error);
+    EXPECT_TRUE(parse_chunks(lim8, {"id: 1\ndata: 1234567\n\n"}) == (std::vector<parsed_event>{{"message", "1234567", "1"}}) && parse_chunks(lim8, {": " + std::string(1000, 'c') + "\nignored: " + std::string(1000, 'i') + "\n"}).empty() && lim8.state() == codec_state::active);
+    expect_sse_limit_error(lim8.parse("data: 1234\ndata: 567\n\n"), lim8);
+    EXPECT_THROW((void)lim8.parse("data: x\n\n"), std::logic_error);
+    lim8.finish_input();
+    EXPECT_EQ(lim8.state(), codec_state::failed);
+    lim8.reset();
+    EXPECT_TRUE(lim8.state() == codec_state::active && lim8.last_event_id().empty() && parse_chunks(lim8, {"\xEF\xBB\277data: ok\n\n"}) == (std::vector<parsed_event>{{"message", "ok", ""}}) && parse_chunks(lim8, {"event: 123456789\n"}).empty() && lim8.state() == codec_state::failed);
 
-    parser.reset();
-    EXPECT_EQ(parser.reconnection_time(), std::nullopt);
-    EXPECT_EQ(parse_chunks(parser, {"data: fresh\n\n"}), (std::vector<parsed_event>{{"message", "fresh", ""}}));
-}
+    constexpr auto fail_end = "data: caf\xc3\xa9 au"sv.size();
+    for (std::size_t split = 0; split <= off_wire.size(); ++split) {
+        sse_parser p({.event_limit_ = protocol_byte_limit::limited(7)});
+        const auto r1 = p.parse(off_wire.substr(0, split));
+        if (split >= fail_end) {
+            ASSERT_TRUE(r1.holds<sse_parse_failure>() && r1.consumed_bytes() == fail_end);
+        } else {
+            const auto r2 = p.parse(off_wire.substr(split));
+            ASSERT_TRUE(r1.holds<decode_need_input>() && r1.consumed_bytes() == split && r2.holds<sse_parse_failure>() && r1.consumed_bytes() + r2.consumed_bytes() == fail_end);
+        }
+    }
+    for (const std::string_view bad : {"data: \xFF\xFF\n\n", "data: \377ab\n\n", "event: e\ndata: \xFF\n\n", "event: \xFF\xFF\n", "id: \xFF\xFF\n\n"}) {
+        expect_sse_limit_error(lim4.parse(bad), lim4);
+        EXPECT_TRUE(lim4.last_event_id().empty());
+        lim4.reset();
+    }
+    EXPECT_EQ(parse_chunks(lim4, {"data: \xFF\n\n"}), (std::vector<parsed_event>{{"message", "\xEF\xBF\xBD", ""}}));
 
-TEST(Ruvia, multipart_and_capsule_decoders_reject_zero_budgets) {
-    const auto boundary = ruvia::test::make_multipart_boundary("b");
-    EXPECT_THROW((void)ruvia::multipart_parser({.boundary_ = boundary, .max_parts_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::multipart_parser({.boundary_ = boundary, .max_metadata_bytes_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::parse_multipart_body("--b--\r\n", {.boundary_ = boundary, .max_parts_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::parse_multipart_body("--b--\r\n", {.boundary_ = boundary, .max_metadata_bytes_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http_capsule_decoder({.max_capsule_bytes_ = 0}), std::invalid_argument);
+    for (std::size_t split = 0; split <= inter_wire.size(); ++split) {
+        sse_parser p({.event_limit_ = protocol_byte_limit::limited(13)});
+        EXPECT_EQ(parse_chunks(p, {inter_wire.substr(0, split), inter_wire.substr(split)}), (std::vector<parsed_event>{{"\xef\xbf\xbd", "abcdefgh\n", ""}}));
+    }
+    const auto lr = lim11.parse(inter_wire);
+    ASSERT_TRUE(lr.holds<sse_parse_failure>() && lr.consumed_bytes() == inter_wire.find("\r\ndata") + 1);
+
+    sse_parser p, p2, fin;
+    ASSERT_TRUE(p.parse("id: previous\nretry: 30\n\nevent: update\nid: next\ndata: pre").holds<decode_need_input>());
+    sse_parser moved(std::move(p));
+    EXPECT_TRUE(moved.last_event_id() == "previous" && moved.reconnection_time() == std::chrono::milliseconds{30} && parse_chunks(moved, {"fix\n\n"}) == (std::vector<parsed_event>{{"update", "prefix", "next"}}) && p.state() == codec_state::failed && p.last_event_id().empty() && !p.reconnection_time().has_value());
+    EXPECT_THROW((void)p.parse("data: fresh\n\n"), std::logic_error);
+    p.reset();
+    EXPECT_EQ(parse_chunks(p, {"data: fresh\n\n"}), (std::vector<parsed_event>{{"message", "fresh", ""}}));
+
+    ASSERT_TRUE(p2.parse("id: old\ndata\ndata: 01234567\xff\r").holds<decode_need_input>());
+    sse_parser moved2(std::move(p2));
+    EXPECT_EQ(parse_chunks(moved2, {"\ndata:\n\n"}), (std::vector<parsed_event>{{"message", "\n01234567\xef\xbf\xbd\n", "old"}}));
+
+    EXPECT_TRUE(parse_chunks(fin, {"id: 9\n\nretry: 50\ndata: pending\n", "id: 10\nretry: 60"}).empty());
+    fin.finish_input();
+    EXPECT_TRUE(fin.state() == codec_state::finished && fin.last_event_id() == "9" && fin.reconnection_time() == std::chrono::milliseconds{50});
+    EXPECT_THROW((void)fin.parse("\n"), std::logic_error);
+    fin.reset();
+    EXPECT_TRUE(!fin.reconnection_time().has_value() && parse_chunks(fin, {"data: fresh\n\n"}) == (std::vector<parsed_event>{{"message", "fresh", ""}}));
 }

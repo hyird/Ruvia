@@ -212,7 +212,6 @@ if(RUVIA_BUILD_HTTP)
         http/client_response.cpp
         http/conditional_request.cpp
         http/content_coding.cpp
-        http/content_negotiation.cpp
         http/cookie.cpp
         http/cors.cpp
         http/framing_primitives.cpp
