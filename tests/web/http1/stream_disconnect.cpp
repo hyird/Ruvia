@@ -519,7 +519,9 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
             exp.close();
             wait_idle();
         }
+#ifdef __linux__
         const auto fd_base = fd_count();
+#endif
         std::size_t peak = 0;
         constexpr std::size_t batch = 16;
         for (std::size_t b = 0; b < 4; ++b) {

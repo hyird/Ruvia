@@ -350,7 +350,7 @@ TEST(Ruvia, jwt_header_payload_security_non_string_claims_and_size_caps) {
 
 TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
     using namespace std::chrono;
-    using clock_t = system_clock;
+    using sys_clock = system_clock;
 
     // 1. exp/nbf enforcement, leeway, negative offsets, and monotonic signing timestamps.
     auto no_exp = sign_options(secret);
@@ -366,7 +366,7 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
     EXPECT_EQ(verify_token(sign(exp_now), verify_options(secret)).error(), jwt_error_code::expired);
     EXPECT_EQ(verify_token(signed_payload(secret, R"({"sub":"u","exp":1})"), verify_options(secret)).error(), jwt_error_code::expired);
 
-    const auto now_s = duration_cast<seconds>(clock_t::now().time_since_epoch()).count();
+    const auto now_s = duration_cast<seconds>(sys_clock::now().time_since_epoch()).count();
     const auto recent_exp = signed_payload(secret, R"({"sub":"u","exp":)" + std::to_string(now_s - 10) + "}");
     EXPECT_EQ(verify_token(recent_exp, verify_options(secret)).error(), jwt_error_code::expired);
     auto lenient = verify_options(secret);
@@ -379,19 +379,19 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
     EXPECT_EQ(verify_token(tok_fut, verify_options(secret)).error(), jwt_error_code::not_yet_valid);
     EXPECT_EQ(verify_sub(tok_fut, lenient), "user-1");
 
-    const auto t0 = clock_t::now();
+    const auto t0 = sys_clock::now();
     auto timed = sign_options(secret);
     timed.not_before_delay_ = seconds(1);
     timed.expires_in_ = seconds(2);
     const auto t_tok = sign(timed);
-    const auto t1 = clock_t::now();
+    const auto t1 = sys_clock::now();
     const auto tp = decode_unv(t_tok).value();
     const auto nbf_tp = tp.not_before()->to_time_point(), exp_tp = tp.expires_at()->to_time_point();
     ASSERT_TRUE(nbf_tp && exp_tp);
     EXPECT_TRUE(*nbf_tp >= t0 + seconds(1) && *nbf_tp < t1 + seconds(2) && *exp_tp >= t0 + seconds(2) && *exp_tp < t1 + seconds(3) && *exp_tp > *nbf_tp);
     timed.not_before_delay_ = seconds(0);
     const auto imm_p = decode_unv(sign(timed)).value();
-    EXPECT_LE(*imm_p.not_before()->to_time_point(), clock_t::now());
+    EXPECT_LE(*imm_p.not_before()->to_time_point(), sys_clock::now());
 
     auto neg = sign_options(secret);
     neg.expires_in_ = seconds(-1);
@@ -424,23 +424,23 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
         const auto p = verify_token(signed_payload(secret, R"({"iat":)" + std::string(txt) + "}"), allow_no_exp).value();
         ASSERT_TRUE(!p.expires_at() && !p.not_before() && p.issued_at());
         const auto conv = p.issued_at()->to_time_point();
-        EXPECT_TRUE(p.issued_at()->text() == txt && conv.has_value() == exact.has_value() && (!conv || *conv == clock_t::time_point(*exact))) << txt;
+        EXPECT_TRUE(p.issued_at()->text() == txt && conv.has_value() == exact.has_value() && (!conv || *conv == sys_clock::time_point(*exact))) << txt;
     }
     for (const auto& mag : {"1" + std::string(300, '0') + "e-300", "0." + std::string(300, '0') + "1e301"}) {
         for (const bool neg_flag : {false, true}) {
             const auto p = decode_unv(signed_payload(secret, R"({"iat":)" + std::string(neg_flag ? "-" : "") + mag + "}")).value();
-            EXPECT_EQ(p.issued_at()->to_time_point(), clock_t::time_point(seconds(neg_flag ? -1 : 1)));
+            EXPECT_EQ(p.issued_at()->to_time_point(), sys_clock::time_point(seconds(neg_flag ? -1 : 1)));
         }
     }
     const auto places = host_tick_decimal_places();
     const auto exp_str = "e-" + std::to_string(places);
-    for (const auto ep : {clock_t::time_point::min(), clock_t::time_point::max(), clock_t::time_point(clock_t::duration(-1)), clock_t::time_point(clock_t::duration(1))}) {
+    for (const auto ep : {sys_clock::time_point::min(), sys_clock::time_point::max(), sys_clock::time_point(sys_clock::duration(-1)), sys_clock::time_point(sys_clock::duration(1))}) {
         const auto d = std::to_string(ep.time_since_epoch().count()) + exp_str;
         const auto p = decode_unv(signed_payload(secret, R"({"iat":)" + d + "}")).value();
         EXPECT_TRUE(p.issued_at()->text() == d && p.issued_at()->to_time_point() == ep);
     }
-    const auto max_t = static_cast<std::uint64_t>(clock_t::time_point::max().time_since_epoch().count());
-    const auto min_m = std::uint64_t{0} - static_cast<std::uint64_t>(clock_t::time_point::min().time_since_epoch().count());
+    const auto max_t = static_cast<std::uint64_t>(sys_clock::time_point::max().time_since_epoch().count());
+    const auto min_m = std::uint64_t{0} - static_cast<std::uint64_t>(sys_clock::time_point::min().time_since_epoch().count());
     for (const auto& d : {std::to_string(max_t + 1) + exp_str, "-" + std::to_string(min_m + 1) + exp_str, "1e-" + std::to_string(places + 1), "-1e-" + std::to_string(places + 1)}) {
         const auto oob = decode_unv(signed_payload(secret, R"({"iat":)" + d + "}")).value();
         EXPECT_FALSE(oob.issued_at()->to_time_point().has_value());
@@ -450,9 +450,9 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
         auto so = sign_options(secret);
         so.expires_in_ = off;
         so.not_before_delay_ = off;
-        const auto b = clock_t::now();
+        const auto b = sys_clock::now();
         const auto t = sign(so);
-        const auto a = clock_t::now();
+        const auto a = sys_clock::now();
         const auto p = decode_unv(t).value();
         const auto lo = static_cast<std::uint64_t>(ceil<seconds>(b.time_since_epoch()).count()) + static_cast<std::uint64_t>(off.count());
         const auto hi = static_cast<std::uint64_t>(ceil<seconds>(a.time_since_epoch()).count()) + static_cast<std::uint64_t>(off.count());

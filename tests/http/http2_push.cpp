@@ -450,7 +450,7 @@ TEST(Ruvia, http2_connection_advertisements_state_validation_and_role_checks) {
     peers.to_client();
     drain_events(peers.client_);
 
-    const auto v_tun = ruvia::encode_http2_alternative_service_frame(cid, "", "h3=\":443\"", 16384).value();
+    const auto v_tun = ruvia::encode_http2_alternative_service_frame(static_cast<std::uint32_t>(cid), "", "h3=\":443\"", 16384).value();
     const auto v_idle = ruvia::encode_http2_alternative_service_frame(99, "", "h3=\":443\"", 16384).value();
     for (const auto& ignored : {make_frame(ruvia::http2_frame_type::alternative_service, 0, cid, std::string(8, '\0')), std::string(ruvia::as_chars(v_tun)), std::string(ruvia::as_chars(v_idle)), make_frame(ruvia::http2_frame_type::alternative_service, 0, res_id, std::string(8, '\0')), make_frame(ruvia::http2_frame_type::origin, 0, res_id)}) {
         EXPECT_TRUE(peers.client_.feed(ignored) == ruvia::http2_feed_status::accepted && !peers.client_.next_event() && ruvia::test::drain_output(peers.client_).empty());

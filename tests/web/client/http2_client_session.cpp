@@ -261,6 +261,8 @@ void run_h2(peer_fn&& peer, cfg_fn&& configure, client_fn&& exercise) {
         if constexpr (std::is_invocable_v<cfg_fn&, ruvia::http_client_config&, const scripted_origin&, std::string&>) {
             configure(cfg, origin, url);
         } else {
+            (void)origin;
+            (void)url;
             configure(cfg);
         }
     },

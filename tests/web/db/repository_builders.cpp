@@ -172,158 +172,162 @@ static_assert(!has_pg_write<write_b> && has_pg_write<pg_write_query_builder<enti
 #endif
 }  // namespace compile_time_contracts
 
+void check_repository_builders_sync(db_driver driver, db_client& client) {
+    auto repo = client.executor().repository<entity_type>();
+    const bool is_pg = driver == db_driver::postgresql;
+
+    // 1. Predicate binding, ordering, locking, relation join, and driver-specific upsert/returning validation.
+    auto qb = repo.query_builder("i");
+    qb.where(entity_type::column<"id">() >= 1).and_where(entity_type::column<"name">().is_not_null()).or_where(entity_type::column<"id">() == 2).order_by(entity_type::column<"name">().desc(db_nulls_order::last)).add_order_by(entity_type::column<"id">().asc(db_nulls_order::first)).offset(2).limit(3).cache({.id_ = "builder-page", .duration_ = std::chrono::seconds(5)});
+    const auto qb_s = qb.compile();
+    EXPECT_NE(qb_s.sql().find(is_pg ? R"(ORDER BY "i"."name" DESC NULLS LAST, "i"."id" ASC NULLS FIRST)" : "LIMIT ? OFFSET ?"), std::string_view::npos);
+    EXPECT_EQ(qb_s.params().size(), 4U);
+
+    auto locked = repo.query_builder("i");
+    if (is_pg) {
+#ifdef RUVIA_ENABLE_POSTGRESQL
+        const borrowed_text tables[]{"i"};
+        pg_query_builder(locked).lock({.mode_ = pg_row_lock::share, .nowait_ = true, .tables_ = tables});
+#endif
+    } else {
+        locked.lock({.mode_ = db_row_lock::share, .nowait_ = true});
+    }
+    const auto lock_s = locked.compile();
+    EXPECT_NE(lock_s.sql().find(is_pg ? R"(FOR SHARE OF "i" NOWAIT)" : "LOCK IN SHARE MODE"), std::string_view::npos);
+
+    entity_type input;
+    input.set<"id">(1).set<"name">("Ada");
+    const std::array<borrowed_text, 1> keys{"id"}, upd_cols{"name"}, bad_cols{"missing"};
+    const db_conflict_options upsert_opts = is_pg ? db_conflict_options{.conflict_target_ = keys} : db_conflict_options{.any_unique_key_ = true};
+    (void)repo.insert_builder(input).on_conflict(upsert_opts).returning().get_first();
+    auto upd_ret = repo.update_builder();
+    upd_ret.where(entity_type::column<"id">() == 1).set({entity_type::column<"name">().set("next")}).returning({{"id"}});
+    if (is_pg) {
+        (void)upd_ret.get_first();
+        (void)repo.upsert(input, {.conflict_target_ = keys, .index_predicate_ = entity_type::column<"name">().is_not_null(), .update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true});
+        (void)repo.upsert(input, {.conflict_target_ = keys, .do_nothing_ = true});
+        EXPECT_THROW(repo.insert_builder(input).on_conflict({}), std::invalid_argument);
+        key_only_type ko;
+        ko.set<"id">(1);
+        (void)client.executor().repository<key_only_type>().upsert(ko, {.conflict_target_ = keys});
+    } else {
+        EXPECT_THROW((void)upd_ret.get_first(), std::exception);
+        (void)repo.upsert(input, {.any_unique_key_ = true});
+        (void)repo.upsert(input, {.conflict_target_ = keys});
+        EXPECT_THROW((void)repo.upsert(input, db_conflict_options{}), std::exception);
+        EXPECT_THROW((void)repo.upsert(input, {.constraint_ = "items_pkey"}), std::exception);
+        EXPECT_THROW((void)repo.upsert(input, {.do_nothing_ = true, .any_unique_key_ = true}), std::exception);
+        EXPECT_THROW((void)repo.upsert(input, {.skip_update_if_no_values_changed_ = true, .any_unique_key_ = true}), std::exception);
+        EXPECT_THROW((void)repo.upsert(input, {.index_predicate_ = entity_type::column<"name">().is_not_null(), .any_unique_key_ = true}), std::exception);
+        key_only_type ko;
+        ko.set<"id">(1);
+        EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, {.any_unique_key_ = true}), std::exception);
+    }
+    EXPECT_THROW((void)repo.upsert(input, {.conflict_target_ = bad_cols}), std::exception);
+    EXPECT_THROW((void)repo.upsert(input, {.update_columns_ = bad_cols}), std::exception);
+
+    if (driver != test::database_drivers.front()) {
+        return;
+    }
+
+    // 2. Unbounded/missing-PK/computed-only writes, sparse/default batches, and insert_from vs values exclusion.
+    entity_type no_pk;
+    no_pk.set<"name">("new");
+    EXPECT_THROW((void)repo.update({}, no_pk), std::exception);
+    EXPECT_THROW((void)repo.delete_by({}), std::exception);
+    EXPECT_THROW((void)repo.remove(no_pk), std::exception);
+    EXPECT_THROW((void)repo.update({}, {entity_type::column<"id">().increment(1)}), std::exception);
+    std::array<entity_type, 2> bad_batch;
+    bad_batch[0].set<"id">(1).set<"name">("a");
+    bad_batch[1].set<"id">(2);
+    EXPECT_THROW((void)repo.upsert(bad_batch, {.conflict_target_ = keys}), std::exception);
+
+    auto comp_repo = client.executor().repository<computed_entity_type>();
+    computed_entity_type comp_only;
+    comp_only.set<"name_length">(3);
+    EXPECT_THROW((void)comp_repo.update(computed_entity_type::column<"id">() == 1, comp_only), std::exception);
+    const borrowed_text comp_cols[]{"name_length"};
+    EXPECT_THROW((void)comp_repo.upsert(comp_only, {.update_columns_ = comp_cols}), std::exception);
+
+    auto composite_repo = client.executor().repository<composite_entity_type>();
+    composite_entity_type partial_pk;
+    partial_pk.set<"tenant_id">(10);
+    EXPECT_THROW((void)composite_repo.remove(partial_pk), std::exception);
+    partial_pk.set<"item_id">(20);
+    (void)composite_repo.remove(partial_pk);
+
+    std::array<entity_type, 2> defs;
+    EXPECT_THROW((void)repo.insert(std::span<const entity_type>(defs)), std::exception);
+    std::array<entity_type, 2> sparse;
+    sparse[0].set<"id">(17);
+    sparse[1].set<"name">("second");
+    auto batch = repo.insert_builder(std::span<const entity_type>(sparse));
+    auto appended = repo.insert_builder(sparse[0]);
+    appended.values(sparse[1]);
+    for (const auto d : {db_driver::postgresql, db_driver::mariadb}) {
+        const auto b_s = batch.query().compile(d, db_parameter_mode::literal);
+        const auto a_s = appended.query().compile(d, db_parameter_mode::literal);
+        EXPECT_EQ(a_s.sql(), b_s.sql());
+    }
+
+    // Default-only insert atomicity & insert_from / values mutual exclusion.
+    auto def_ins = repo.insert_builder(entity_type{});
+    const auto def_before = def_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+    EXPECT_EQ(def_before.sql(), R"(INSERT INTO "items" DEFAULT VALUES)");
+    EXPECT_THROW(def_ins.values(std::span<const entity_type>{}), std::exception);
+    EXPECT_THROW(def_ins.values(entity_type{}), std::exception);
+    const auto def_after = def_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+    EXPECT_EQ(def_after.sql(), def_before.sql());
+
+    auto src_qb = repo.query_builder();
+    src_qb.select({"id"});
+    auto sel_ins = repo.insert_builder();
+    sel_ins.insert_from({"id"}, src_qb);
+    EXPECT_THROW(def_ins.insert_from({"id"}, src_qb), std::exception);
+    EXPECT_THROW(sel_ins.values(input), std::exception);
+
+    // 3. Numeric array long double precision + non-finite rejection atomicity + batch set suffix atomicity.
+    auto num_repo = client.executor().repository<numeric_array_entity>();
+    for (const auto v : {std::nextafter(1.0L, 2.0L), (std::numeric_limits<long double>::max)(), std::numeric_limits<long double>::lowest()}) {
+        numeric_array_entity ne;
+        ne.set<"samples">(std::vector<long double>{v});
+        const auto ne_ins = num_repo.insert_builder(ne);
+        const auto st = ne_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+        const auto open = st.sql().find('{'), close = st.sql().find('}', open);
+        EXPECT_TRUE(open != std::string_view::npos && close != std::string_view::npos);
+        if (open != std::string_view::npos && close != std::string_view::npos) {
+            long double dec{};
+            const auto end = st.sql().data() + close;
+            const auto res = std::from_chars(st.sql().data() + open + 1, end, dec);
+            EXPECT_TRUE(res.ec == std::errc{} && res.ptr == end && dec == v);
+        }
+    }
+    numeric_array_entity good_ne;
+    good_ne.set<"samples">(std::vector<long double>{2.0L});
+    auto ne_b = num_repo.insert_builder(good_ne);
+    const auto ne_before = ne_b.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+    for (const auto bad : {std::numeric_limits<long double>::infinity(), -std::numeric_limits<long double>::infinity(), std::numeric_limits<long double>::quiet_NaN()}) {
+        good_ne.set<"samples">(std::vector<long double>{1.0L, bad});
+        EXPECT_THROW(ne_b.values(good_ne), std::invalid_argument);
+        const auto ne_after = ne_b.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+        EXPECT_EQ(ne_after.sql(), ne_before.sql());
+    }
+
+    auto atom_u = comp_repo.update_builder("i");
+    atom_u.set(computed_entity_type::column<"name">().set("original")).where(computed_entity_type::column<"id">() == 7);
+    const auto u_before = atom_u.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+    for (const auto& bad : std::array{db_assignment{"unknown", db_expr::value(9)}, db_assignment{"name_length", db_expr::value(9)}, db_assignment{"name", db_expr{}}}) {
+        const db_assignment batch_set[]{{"name", db_expr::value("nope")}, {"id", db_expr::value(99)}, bad};
+        EXPECT_THROW(atom_u.set(std::span<const db_assignment>(batch_set)), std::exception);
+        const auto u_after = atom_u.query().compile(db_driver::postgresql, db_parameter_mode::literal);
+        EXPECT_EQ(u_after.sql(), u_before.sql());
+    }
+}
+
 TEST(Ruvia, db_repository_builders_validation_batches_atomicity_and_upsert_rules) {
     for (const auto driver : test::database_drivers) {
         test::with_connected_db_client(driver, [driver](db_client& client) -> task<void> {
-            auto repo = client.executor().repository<entity_type>();
-            const bool is_pg = driver == db_driver::postgresql;
-
-            // 1. Predicate binding, ordering, locking, relation join, and driver-specific upsert/returning validation.
-            auto qb = repo.query_builder("i");
-            qb.where(entity_type::column<"id">() >= 1).and_where(entity_type::column<"name">().is_not_null()).or_where(entity_type::column<"id">() == 2).order_by(entity_type::column<"name">().desc(db_nulls_order::last)).add_order_by(entity_type::column<"id">().asc(db_nulls_order::first)).offset(2).limit(3).cache({.id_ = "builder-page", .duration_ = std::chrono::seconds(5)});
-            const auto qb_s = qb.compile();
-            EXPECT_NE(qb_s.sql().find(is_pg ? R"(ORDER BY "i"."name" DESC NULLS LAST, "i"."id" ASC NULLS FIRST)" : "LIMIT ? OFFSET ?"), std::string_view::npos);
-            EXPECT_EQ(qb_s.params().size(), 4U);
-
-            auto locked = repo.query_builder("i");
-            if (is_pg) {
-#ifdef RUVIA_ENABLE_POSTGRESQL
-                const borrowed_text tables[]{"i"};
-                pg_query_builder(locked).lock({.mode_ = pg_row_lock::share, .nowait_ = true, .tables_ = tables});
-#endif
-            } else {
-                locked.lock({.mode_ = db_row_lock::share, .nowait_ = true});
-            }
-            const auto lock_s = locked.compile();
-            EXPECT_NE(lock_s.sql().find(is_pg ? R"(FOR SHARE OF "i" NOWAIT)" : "LOCK IN SHARE MODE"), std::string_view::npos);
-
-            entity_type input;
-            input.set<"id">(1).set<"name">("Ada");
-            const std::array<borrowed_text, 1> keys{"id"}, upd_cols{"name"}, bad_cols{"missing"};
-            const db_conflict_options upsert_opts = is_pg ? db_conflict_options{.conflict_target_ = keys} : db_conflict_options{.any_unique_key_ = true};
-            (void)repo.insert_builder(input).on_conflict(upsert_opts).returning().get_first();
-            auto upd_ret = repo.update_builder();
-            upd_ret.where(entity_type::column<"id">() == 1).set({entity_type::column<"name">().set("next")}).returning({{"id"}});
-            if (is_pg) {
-                (void)upd_ret.get_first();
-                (void)repo.upsert(input, {.conflict_target_ = keys, .index_predicate_ = entity_type::column<"name">().is_not_null(), .update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true});
-                (void)repo.upsert(input, {.conflict_target_ = keys, .do_nothing_ = true});
-                EXPECT_THROW(repo.insert_builder(input).on_conflict({}), std::invalid_argument);
-                key_only_type ko;
-                ko.set<"id">(1);
-                (void)client.executor().repository<key_only_type>().upsert(ko, {.conflict_target_ = keys});
-            } else {
-                EXPECT_THROW((void)upd_ret.get_first(), std::exception);
-                (void)repo.upsert(input, {.any_unique_key_ = true});
-                (void)repo.upsert(input, {.conflict_target_ = keys});
-                EXPECT_THROW((void)repo.upsert(input, db_conflict_options{}), std::exception);
-                EXPECT_THROW((void)repo.upsert(input, {.constraint_ = "items_pkey"}), std::exception);
-                EXPECT_THROW((void)repo.upsert(input, {.do_nothing_ = true, .any_unique_key_ = true}), std::exception);
-                EXPECT_THROW((void)repo.upsert(input, {.skip_update_if_no_values_changed_ = true, .any_unique_key_ = true}), std::exception);
-                EXPECT_THROW((void)repo.upsert(input, {.index_predicate_ = entity_type::column<"name">().is_not_null(), .any_unique_key_ = true}), std::exception);
-                key_only_type ko;
-                ko.set<"id">(1);
-                EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, {.any_unique_key_ = true}), std::exception);
-            }
-            EXPECT_THROW((void)repo.upsert(input, {.conflict_target_ = bad_cols}), std::exception);
-            EXPECT_THROW((void)repo.upsert(input, {.update_columns_ = bad_cols}), std::exception);
-
-            if (driver != test::database_drivers.front()) {
-                co_return;
-            }
-
-            // 2. Unbounded/missing-PK/computed-only writes, sparse/default batches, and insert_from vs values exclusion.
-            entity_type no_pk;
-            no_pk.set<"name">("new");
-            EXPECT_THROW((void)repo.update({}, no_pk), std::exception);
-            EXPECT_THROW((void)repo.delete_by({}), std::exception);
-            EXPECT_THROW((void)repo.remove(no_pk), std::exception);
-            EXPECT_THROW((void)repo.update({}, {entity_type::column<"id">().increment(1)}), std::exception);
-            std::array<entity_type, 2> bad_batch;
-            bad_batch[0].set<"id">(1).set<"name">("a");
-            bad_batch[1].set<"id">(2);
-            EXPECT_THROW((void)repo.upsert(bad_batch, {.conflict_target_ = keys}), std::exception);
-
-            auto comp_repo = client.executor().repository<computed_entity_type>();
-            computed_entity_type comp_only;
-            comp_only.set<"name_length">(3);
-            EXPECT_THROW((void)comp_repo.update(computed_entity_type::column<"id">() == 1, comp_only), std::exception);
-            const borrowed_text comp_cols[]{"name_length"};
-            EXPECT_THROW((void)comp_repo.upsert(comp_only, {.update_columns_ = comp_cols}), std::exception);
-
-            auto composite_repo = client.executor().repository<composite_entity_type>();
-            composite_entity_type partial_pk;
-            partial_pk.set<"tenant_id">(10);
-            EXPECT_THROW((void)composite_repo.remove(partial_pk), std::exception);
-            partial_pk.set<"item_id">(20);
-            (void)composite_repo.remove(partial_pk);
-
-            std::array<entity_type, 2> defs;
-            EXPECT_THROW((void)repo.insert(std::span<const entity_type>(defs)), std::exception);
-            std::array<entity_type, 2> sparse;
-            sparse[0].set<"id">(17);
-            sparse[1].set<"name">("second");
-            auto batch = repo.insert_builder(std::span<const entity_type>(sparse));
-            auto appended = repo.insert_builder(sparse[0]);
-            appended.values(sparse[1]);
-            for (const auto d : {db_driver::postgresql, db_driver::mariadb}) {
-                const auto b_s = batch.query().compile(d, db_parameter_mode::literal);
-                const auto a_s = appended.query().compile(d, db_parameter_mode::literal);
-                EXPECT_EQ(a_s.sql(), b_s.sql());
-            }
-
-            // Default-only insert atomicity & insert_from / values mutual exclusion.
-            auto def_ins = repo.insert_builder(entity_type{});
-            const auto def_before = def_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-            EXPECT_EQ(def_before.sql(), R"(INSERT INTO "items" DEFAULT VALUES)");
-            EXPECT_THROW(def_ins.values(std::span<const entity_type>{}), std::exception);
-            EXPECT_THROW(def_ins.values(entity_type{}), std::exception);
-            const auto def_after = def_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-            EXPECT_EQ(def_after.sql(), def_before.sql());
-
-            auto src_qb = repo.query_builder();
-            src_qb.select({"id"});
-            auto sel_ins = repo.insert_builder();
-            sel_ins.insert_from({"id"}, src_qb);
-            EXPECT_THROW(def_ins.insert_from({"id"}, src_qb), std::exception);
-            EXPECT_THROW(sel_ins.values(input), std::exception);
-
-            // 3. Numeric array long double precision + non-finite rejection atomicity + batch set suffix atomicity.
-            auto num_repo = client.executor().repository<numeric_array_entity>();
-            for (const auto v : {std::nextafter(1.0L, 2.0L), std::numeric_limits<long double>::max(), std::numeric_limits<long double>::lowest()}) {
-                numeric_array_entity ne;
-                ne.set<"samples">(std::vector<long double>{v});
-                const auto ne_ins = num_repo.insert_builder(ne);
-                const auto st = ne_ins.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-                const auto open = st.sql().find('{'), close = st.sql().find('}', open);
-                EXPECT_TRUE(open != std::string_view::npos && close != std::string_view::npos);
-                if (open != std::string_view::npos && close != std::string_view::npos) {
-                    long double dec{};
-                    const auto end = st.sql().data() + close;
-                    const auto res = std::from_chars(st.sql().data() + open + 1, end, dec);
-                    EXPECT_TRUE(res.ec == std::errc{} && res.ptr == end && dec == v);
-                }
-            }
-            numeric_array_entity good_ne;
-            good_ne.set<"samples">(std::vector<long double>{2.0L});
-            auto ne_b = num_repo.insert_builder(good_ne);
-            const auto ne_before = ne_b.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-            for (const auto bad : {std::numeric_limits<long double>::infinity(), -std::numeric_limits<long double>::infinity(), std::numeric_limits<long double>::quiet_NaN()}) {
-                good_ne.set<"samples">(std::vector<long double>{1.0L, bad});
-                EXPECT_THROW(ne_b.values(good_ne), std::invalid_argument);
-                const auto ne_after = ne_b.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-                EXPECT_EQ(ne_after.sql(), ne_before.sql());
-            }
-
-            auto atom_u = comp_repo.update_builder("i");
-            atom_u.set(computed_entity_type::column<"name">().set("original")).where(computed_entity_type::column<"id">() == 7);
-            const auto u_before = atom_u.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-            for (const auto& bad : std::array{db_assignment{"unknown", db_expr::value(9)}, db_assignment{"name_length", db_expr::value(9)}, db_assignment{"name", db_expr{}}}) {
-                const db_assignment batch_set[]{{"name", db_expr::value("nope")}, {"id", db_expr::value(99)}, bad};
-                EXPECT_THROW(atom_u.set(std::span<const db_assignment>(batch_set)), std::exception);
-                const auto u_after = atom_u.query().compile(db_driver::postgresql, db_parameter_mode::literal);
-                EXPECT_EQ(u_after.sql(), u_before.sql());
-            }
+            check_repository_builders_sync(driver, client);
             co_return;
         });
     }

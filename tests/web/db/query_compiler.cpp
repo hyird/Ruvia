@@ -1,4 +1,5 @@
 #include <array>
+#include <cfloat>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -78,10 +79,10 @@ TEST(Ruvia, db_query_parameters_ownership_limits_and_floating_overflow) {
     EXPECT_EQ(second.text(), std::string(4096, 'v'));
 
     // Long double finite overflow rejected; in-range long double matches double.
-    if constexpr (std::numeric_limits<long double>::max_exponent > std::numeric_limits<double>::max_exponent) {
-        EXPECT_THROW((void)db_value(std::numeric_limits<long double>::max()), std::out_of_range);
-        EXPECT_THROW((void)db_value(-std::numeric_limits<long double>::max()), std::out_of_range);
-    }
+#if LDBL_MAX_EXP > DBL_MAX_EXP
+    EXPECT_THROW((void)db_value((std::numeric_limits<long double>::max)()), std::out_of_range);
+    EXPECT_THROW((void)db_value(-(std::numeric_limits<long double>::max)()), std::out_of_range);
+#endif
     const auto dmax = (std::numeric_limits<double>::max)();
     db_query ld_q, d_q;
     ld_q.select({db_expr::value(db_value(1.5L)), db_expr::value(db_value(static_cast<long double>(dmax))), db_expr::value(db_value(-static_cast<long double>(dmax)))});

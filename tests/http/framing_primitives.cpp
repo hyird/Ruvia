@@ -72,8 +72,9 @@ struct field_predicate_result final {
     explicit operator bool() const noexcept(!can_throw) {
         if constexpr (can_throw) {
             throw std::runtime_error("predicate conversion");
+        } else {
+            return accepted_;
         }
-        return accepted_;
     }
     bool operator!() const = delete;
     friend bool operator&&(bool, field_predicate_result) = delete;

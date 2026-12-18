@@ -440,8 +440,8 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_keys_window_math_and_scopes) 
 
     ruvia::sliding_window_rate_limiter partial({.rule_ = {.max_requests_ = 2, .window_ = 10s}});
     ASSERT_TRUE(partial.decide("reports", start).allowed());
-    const auto rec = partial.decide("reports", start + 15s), last = partial.decide("reports", start + 16s);
-    EXPECT_TRUE(rec.allowed() && rec.remaining() == 1U && last.allowed() && last.remaining() == 0U && !partial.decide("reports", start + 17s).allowed() && partial.decide("reports", start + 21s).allowed());
+    const auto rec = partial.decide("reports", start + 15s), last_dec = partial.decide("reports", start + 16s);
+    EXPECT_TRUE(rec.allowed() && rec.remaining() == 1U && last_dec.allowed() && last_dec.remaining() == 0U && !partial.decide("reports", start + 17s).allowed() && partial.decide("reports", start + 21s).allowed());
 
     ruvia::sliding_window_rate_limiter red_lim(1);
     for (int i = 0; i < 4; ++i) {

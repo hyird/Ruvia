@@ -72,6 +72,7 @@ void run_dns_loop(fn_type&& fn, std::size_t queue_capacity = 8) {
         if constexpr (std::is_invocable_v<fn_type&, const ruvia::event_loop_ref&, const ruvia::worker_ref&, ruvia::blocking_pool&>) {
             return fn(loop, worker, lookups);
         } else {
+            (void)loop;
             return fn(worker, lookups);
         }
     }, {.blocking_pool_ = &lookups});
