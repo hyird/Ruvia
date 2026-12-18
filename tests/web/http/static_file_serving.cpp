@@ -82,12 +82,15 @@ void write_file(const fs::path& p, std::string_view bytes) {
     }
 }
 
-[[nodiscard]] ruvia::test_request make_req(std::string_view method = "GET", std::string_view target = "/", std::initializer_list<ruvia::http_header_view> headers = {}) {
+[[nodiscard]] ruvia::test_request make_req(std::string_view method, std::string_view target, std::span<const ruvia::http_header_view> headers) {
     auto req = ruvia::test_request::method(method, target);
     for (const auto& h : headers) {
         req.append_header(h.name(), h.value());
     }
     return req;
+}
+[[nodiscard]] ruvia::test_request make_req(std::string_view method = "GET", std::string_view target = "/", std::initializer_list<ruvia::http_header_view> headers = {}) {
+    return make_req(method, target, std::span<const ruvia::http_header_view>(headers.begin(), headers.size()));
 }
 
 template <typename fn_t>
@@ -767,7 +770,7 @@ TEST(Ruvia, static_file_preconditions_precedence_and_omitted_validators) {
     constexpr std::string_view old_d = "Thu, 01 Jan 1970 00:00:00 GMT", fut_d = "Fri, 31 Dec 9999 23:59:59 GMT";
     struct cond_case final {
         std::string_view method_;
-        std::initializer_list<ruvia::http_header_view> headers_;
+        std::vector<ruvia::http_header_view> headers_;
         ruvia::http_status_code expected_;
     };
     const cond_case cases[]{

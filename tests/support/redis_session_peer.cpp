@@ -1,11 +1,9 @@
 #include "web/db/redis_session_peer.h"
 
-#include <cstddef>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -32,11 +30,9 @@ struct redis_session_store_peer::impl final {
     using socket_type = asio::ip::tcp::socket;
 
     explicit impl(std::map<std::string, std::string> store) :
-        acceptor_(io_, {asio::ip::address_v4::loopback(), 0}),
-        work_(asio::make_work_guard(io_)),
         store_(std::move(store)) {
-        asio::co_spawn(io_, accept(), [this](std::exception_ptr failure) {
-            fail(failure);
+        asio::co_spawn(io_, accept(), [this](std::exception_ptr e) {
+            fail(e);
         });
         thread_ = std::thread([this] {
             io_.run();
@@ -48,8 +44,8 @@ struct redis_session_store_peer::impl final {
             closing_ = true;
             std::error_code ignored;
             acceptor_.close(ignored);
-            for (const auto& socket : sockets_) {
-                socket->close(ignored);
+            for (const auto& s : sockets_) {
+                s->close(ignored);
             }
             work_.reset();
         });
@@ -57,34 +53,43 @@ struct redis_session_store_peer::impl final {
     }
 
     void fail(std::exception_ptr failure) {
-        if (failure) {
-            failure_ = failure;
-            std::error_code ignored;
-            for (const auto& socket : sockets_) {
-                socket->close(ignored);
-            }
+        if (!failure) {
+            return;
+        }
+        failure_ = failure;
+        std::error_code ignored;
+        for (const auto& s : sockets_) {
+            s->close(ignored);
         }
     }
 
-    [[nodiscard]] bool closed(const std::error_code& error) const noexcept {
-        return error == asio::error::eof || error == asio::error::connection_reset || error == asio::error::connection_aborted || (closing_ && (error == asio::error::operation_aborted || error == asio::error::bad_descriptor));
+    [[nodiscard]] bool closed(const std::error_code& ec) const noexcept {
+        return ec == asio::error::eof || ec == asio::error::connection_reset || ec == asio::error::connection_aborted || (closing_ && (ec == asio::error::operation_aborted || ec == asio::error::bad_descriptor));
     }
 
     asio::awaitable<void> accept() {
         try {
             for (;;) {
-                auto socket = std::make_shared<socket_type>(io_);
-                co_await acceptor_.async_accept(*socket, asio::use_awaitable);
-                sockets_.push_back(socket);
-                asio::co_spawn(io_, serve(socket), [this](std::exception_ptr failure) {
-                    fail(failure);
+                auto s = std::make_shared<socket_type>(io_);
+                co_await acceptor_.async_accept(*s, asio::use_awaitable);
+                sockets_.push_back(s);
+                asio::co_spawn(io_, serve(s), [this](std::exception_ptr e) {
+                    fail(e);
                 });
             }
-        } catch (const std::system_error& error) {
-            if (!closed(error.code())) {
+        } catch (const std::system_error& err) {
+            if (!closed(err.code())) {
                 throw;
             }
         }
+    }
+
+    std::string rotate_session(const std::vector<std::string>& args) {
+        if (!store_.contains(args[3]) || !store_.emplace(args[4], args[5]).second) {
+            return ":0\r\n";
+        }
+        store_.erase(args[3]);
+        return ":1\r\n";
     }
 
     std::string execute(const std::vector<std::string>& args) {
@@ -92,60 +97,47 @@ struct redis_session_store_peer::impl final {
             std::rethrow_exception(failure_);
         }
         if (args.size() == 2 && args[0] == "GET") {
-            const auto found = store_.find(args[1]);
-            return found == store_.end() ? std::string("$-1\r\n") : redis_bulk_reply(found->second);
+            const auto it = store_.find(args[1]);
+            return it == store_.end() ? "$-1\r\n" : redis_bulk_reply(it->second);
         }
         if (args.size() >= 3 && args[0] == "SET") {
-            // Session creation uses NX; an existing key must remain unchanged.
-            return std::string(store_.emplace(args[1], args[2]).second ? "+OK\r\n" : "$-1\r\n");
+            return store_.emplace(args[1], args[2]).second ? "+OK\r\n" : "$-1\r\n";
         }
         if (args.size() == 2 && args[0] == "DEL") {
-            return std::move(std::string(":").append(std::to_string(store_.erase(args[1])))) + "\r\n";
+            return ":" + std::to_string(store_.erase(args[1])) + "\r\n";
         }
         if (args.size() == 7 && args[0] == "EVALSHA" && args[2] == "2") {
-            if (cached_script_sha1_ != args[1]) {
-                return std::string("-NOSCRIPT No matching script. Please use EVAL.\r\n");
-            }
-            return rotate_session(args);
+            return cached_sha1_ != args[1] ? "-NOSCRIPT No matching script. Please use EVAL.\r\n" : rotate_session(args);
         }
         if (args.size() == 7 && args[0] == "EVAL" && args[2] == "2") {
 #ifdef RUVIA_ENABLE_REDIS
             const ruvia::redis_script script(args[1]);
-            cached_script_sha1_ = std::string(script.sha1());
+            cached_sha1_ = std::string(script.sha1());
 #endif
             return rotate_session(args);
         }
         throw std::runtime_error("unsupported session store command");
     }
 
-    std::string rotate_session(const std::vector<std::string>& args) {
-        if (!store_.contains(args[3]) || !store_.emplace(args[4], args[5]).second) {
-            return std::string(":0\r\n");
-        }
-        store_.erase(args[3]);
-        return std::string(":1\r\n");
-    }
-
     asio::awaitable<void> serve(std::shared_ptr<socket_type> socket) {
         redis_command_reader reader;
         try {
             for (;;) {
-                const auto args = co_await reader.read(*socket);
-                const auto reply = execute(args);
+                const auto reply = execute(co_await reader.read(*socket));
                 co_await asio::async_write(*socket, asio::buffer(reply), asio::use_awaitable);
             }
-        } catch (const std::system_error& error) {
-            if (!closed(error.code())) {
+        } catch (const std::system_error& err) {
+            if (!closed(err.code())) {
                 throw;
             }
         }
     }
 
     asio::io_context io_;
-    asio::ip::tcp::acceptor acceptor_;
-    asio::executor_work_guard<asio::io_context::executor_type> work_;
+    asio::ip::tcp::acceptor acceptor_{io_, {asio::ip::address_v4::loopback(), 0}};
+    asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
     std::map<std::string, std::string> store_;
-    std::optional<std::string> cached_script_sha1_;
+    std::optional<std::string> cached_sha1_;
     std::vector<std::shared_ptr<socket_type>> sockets_{};
     std::exception_ptr failure_;
     bool closing_{false};
@@ -154,9 +146,7 @@ struct redis_session_store_peer::impl final {
 
 redis_session_store_peer::redis_session_store_peer(std::map<std::string, std::string> store) :
     impl_(std::make_unique<impl>(std::move(store))) {}
-
 redis_session_store_peer::~redis_session_store_peer() = default;
-
 std::uint16_t redis_session_store_peer::port() const {
     return impl_->acceptor_.local_endpoint().port();
 }

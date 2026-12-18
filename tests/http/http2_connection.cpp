@@ -553,7 +553,8 @@ TEST(Ruvia, http2_public_ownership_across_connection_destruction_and_move) {
     EXPECT_FALSE(other.wants_write() || other.connection_error());
 
     auto server = server_without_preface();
-    ASSERT_EQ(feed_wire(server, server_request_wire("x")), ruvia::http2_feed_status::accepted);
+    const auto req_wire = server_request_wire("x");
+    ASSERT_EQ(feed_wire(server, req_wire), ruvia::http2_feed_status::accepted);
     auto req = server.next_event(), chunk = server.next_event();
     ASSERT_TRUE(req && req->request_head() && chunk && chunk->data());
     server = ruvia::http2_connection::server({});

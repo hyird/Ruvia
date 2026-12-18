@@ -781,16 +781,16 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
         ruvia::move_only_function<void()> finish;
         bool delivered = false;
         asio::post(owner.io_, [&] {
-            auto produce = [&](tracked_payload f) -> ruvia::task<int> {
-                (void)co_await ruvia::async_asio([&](auto h) {
-                    finish = [h = std::move(h)]() mutable {
+            const auto produce = [](tracked_payload f, const ruvia::worker_ref& worker, ruvia::move_only_function<void()>& finish_cb) -> ruvia::task<int> {
+                (void)co_await ruvia::async_asio([&finish_cb](auto h) {
+                    finish_cb = [h = std::move(h)]() mutable {
                         h(std::error_code{});
                     };
                 });
-                EXPECT_FALSE(owner.worker_.is_current());
+                EXPECT_FALSE(worker.is_current());
                 co_return static_cast<int>(f.bytes_.size());
             };
-            ruvia::async_start(scope.attach(produce(tracked_payload(512, 'f', &frames))), asio::bind_executor(handler_io.get_executor(), [&](ruvia::task_completion_result<int>&& val) {
+            ruvia::async_start(scope.attach(produce(tracked_payload(512, 'f', &frames), owner.worker_, finish)), asio::bind_executor(handler_io.get_executor(), [&](ruvia::task_completion_result<int>&& val) {
                 EXPECT_TRUE(std::get<0>(val) == 512 && frames.allocs_ == 0U && !scope.has_pending_operations());
                 delivered = true;
             }));

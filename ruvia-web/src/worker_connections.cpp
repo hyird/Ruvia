@@ -522,7 +522,10 @@ task<void> worker_connections::rotate_tls_ticket_keys() {
             }
             next = (std::min)(next, ring.next_rotation(now));
         }
-        if (next == (std::chrono::steady_clock::time_point::max)() || co_await sleep_until(worker_, next, stop_token_) != sleep_status::elapsed) {
+        if (next == (std::chrono::steady_clock::time_point::max)()) {
+            break;
+        }
+        if (co_await sleep_until(worker_, next, stop_token_) != sleep_status::elapsed) {
             break;
         }
     }

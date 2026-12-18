@@ -166,9 +166,9 @@ TEST(Ruvia, jwt_hmac_keys_claims_move_and_take_semantics) {
     const auto p = verify_token(tok, verify_options(secret)).value();
     EXPECT_TRUE(p.issuer() == "ruvia" && p.subject() == "user-1" && p.claims().size() == 4U && p.claim("role") == "admin" && p.claim("tenant") == "acme" && p.claim("scope") == "read:all" && p.claim("r\xC3\xB4le") == "ok");
 
-    for (const auto bad : {std::initializer_list<jwt_claim_view>{{"role", "a"}, {"role", "b"}}, std::initializer_list<jwt_claim_view>{{"iss", "x"}}, std::initializer_list<jwt_claim_view>{{"a\xFF", "1"}, {"a\xFE", "2"}}}) {
+    for (const auto& bad : std::array<std::vector<jwt_claim_view>, 3>{{{{"role", "a"}, {"role", "b"}}, {{"iss", "x"}}, {{"a\xFF", "1"}, {"a\xFE", "2"}}}}) {
         auto bo = sign_options(secret);
-        bo.claims_ = std::span(bad.begin(), bad.size());
+        bo.claims_ = bad;
         EXPECT_EQ(sign_jwt(bo).error(), jwt_error_code::invalid_options);
     }
 

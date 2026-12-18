@@ -241,7 +241,8 @@ TEST(Ruvia, http1_parse_message_maps_random_valid_heads_to_stable_request_plans)
             msg += "\r\n";
         }
         const auto framed_bytes = msg.size();
-        const auto result = parse_http1_request_message(msg + "GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        const std::string pipelined = msg + "GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        const auto result = parse_http1_request_message(pipelined);
         ASSERT_TRUE(result.complete() && !result.head_error_);
         const auto ver = http11 ? http_protocol_version::http11 : http_protocol_version::http10;
         const auto& req = result.state_.request();
@@ -323,7 +324,8 @@ TEST(Ruvia, http1_parse_connection_upgrade_and_te_headers) {
         ASSERT_TRUE(parsed.complete() && parsed.state_.request().header("TE").has_value()) << wire;
     }
     for (const std::string_view value : {",trailers", "trailers,", ", trailers,,", ",,", ",gzip;q=0.5,,trailers,", ",chunked,", "gzip;level=1", "deflate; window=\"15\", trailers", "x-custom;a=b;q=0.5", "chunked;x=1"}) {
-        const auto parsed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: TE\r\nTE: " + std::string(value) + "\r\n\r\n");
+        const std::string wire = "GET / HTTP/1.1\r\nHost: x\r\nConnection: TE\r\nTE: " + std::string(value) + "\r\n\r\n";
+        const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete() && parsed.state_.request().header("TE") == value) << value;
     }
     for (const std::string_view bad_te : {",trailers;q=0.5,", ",gzip;q=2,", "gzip;level", "gzip;q=0.5;q=0.5", "gzip;level=1;q=7"}) {
@@ -332,7 +334,8 @@ TEST(Ruvia, http1_parse_connection_upgrade_and_te_headers) {
 
     // RFC 9110 §7.6.1: only framing/Host Connection options fail closed on receipt.
     for (const std::string_view option : {"Accept", "User-Agent", "Date", "Cache-Control", "Range", "Authorization", "Cookie", "Origin"}) {
-        const auto parsed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: " + std::string(option) + "\r\nAuthorization: Bearer tok\r\nCookie: sid=1\r\nOrigin: https://app.example\r\nUser-Agent: probe\r\n\r\n");
+        const std::string wire = "GET / HTTP/1.1\r\nHost: x\r\nConnection: " + std::string(option) + "\r\nAuthorization: Bearer tok\r\nCookie: sid=1\r\nOrigin: https://app.example\r\nUser-Agent: probe\r\n\r\n";
+        const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete() && parsed.state_.connection_plan().close_policy() == http1_close_policy::allow_reuse) << option;
         const auto& req = parsed.state_.request();
         EXPECT_TRUE(req.header("User-Agent") == "probe" && req.header("Authorization") == "Bearer tok" && req.header("Cookie") == "sid=1" && req.header("Origin") == "https://app.example");

@@ -116,7 +116,7 @@ struct parsed_event final {
     bool operator==(const parsed_event&) const = default;
 };
 
-std::vector<parsed_event> parse_chunks(sse_parser& parser, std::initializer_list<std::string_view> chunks) {
+std::vector<parsed_event> parse_chunks(sse_parser& parser, std::span<const std::string_view> chunks) {
     std::vector<parsed_event> events;
     for (auto chunk : chunks) {
         while (!chunk.empty() && parser.state() == codec_state::active) {
@@ -132,9 +132,15 @@ std::vector<parsed_event> parse_chunks(sse_parser& parser, std::initializer_list
     }
     return events;
 }
-std::vector<parsed_event> parse_stream(std::initializer_list<std::string_view> chunks) {
+std::vector<parsed_event> parse_chunks(sse_parser& parser, std::initializer_list<std::string_view> chunks) {
+    return parse_chunks(parser, std::span<const std::string_view>(chunks.begin(), chunks.size()));
+}
+std::vector<parsed_event> parse_stream(std::span<const std::string_view> chunks) {
     sse_parser p;
     return parse_chunks(p, chunks);
+}
+std::vector<parsed_event> parse_stream(std::initializer_list<std::string_view> chunks) {
+    return parse_stream(std::span<const std::string_view>(chunks.begin(), chunks.size()));
 }
 void expect_sse_limit_error(const sse_parse_result& r, sse_parser& p) {
     ASSERT_TRUE(r.holds<sse_parse_failure>() && r.get_if<sse_parse_failure>()->error() == sse_parse_error::event_limit_exceeded && p.state() == codec_state::failed);
@@ -611,7 +617,7 @@ TEST(Ruvia, sse_parser_whatwg_fields_chunks_line_endings_bom_retry_and_utf8) {
         EXPECT_EQ(parse_chunks(p, {crlf.substr(r.consumed_bytes())}), (std::vector<parsed_event>{{"message", "second", ""}}));
     }
 
-    for (const auto& [chunks, ev] : std::array<std::pair<std::initializer_list<std::string_view>, parsed_event>, 11>{{{{"data: a\r\ndata: b\rdata: c\n\r\n"}, {"message", "a\nb\nc", ""}}, {{"data: a\r", "\ndata: b\r", "\n\r", "\n"}, {"message", "a\nb", ""}}, {{"data: a\r", "data: b\r\r"}, {"message", "a\nb", ""}}, {{"data: a\r", "\r"}, {"message", "a", ""}}, {{"\xEF", "\xBB", "\xBF", "data: x\n\n"}, {"message", "x", ""}}, {{"\xEF\xBB\xBF\xEF\xBB\277data: y\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"\xEF\xBB", "data: y\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"\xEF", "\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"id: a\0b\nevent: \xE2\x82\ndata: \xFF\xC3\ndata: caf\xC3\xA9\n\n"sv}, {"\xEF\xBF\xBD", "\xEF\xBF\xBD\xEF\xBF\xBD\ncaf\xC3\xA9", ""}}, {{"data: \xE2\x82\ndata: \xAC\n\n"}, {"message", "\xEF\xBF\xBD\n\xEF\xBF\xBD", ""}}, {{"data: \xF0\x9F\x92-\xFF-\xF1\x80\x80\n\n"}, {"message", "\xEF\xBF\xBD-\xEF\xBF\xBD-\xEF\xBF\xBD", ""}}}}) {
+    for (const auto& [chunks, ev] : std::array<std::pair<std::vector<std::string_view>, parsed_event>, 11>{{{{"data: a\r\ndata: b\rdata: c\n\r\n"}, {"message", "a\nb\nc", ""}}, {{"data: a\r", "\ndata: b\r", "\n\r", "\n"}, {"message", "a\nb", ""}}, {{"data: a\r", "data: b\r\r"}, {"message", "a\nb", ""}}, {{"data: a\r", "\r"}, {"message", "a", ""}}, {{"\xEF", "\xBB", "\xBF", "data: x\n\n"}, {"message", "x", ""}}, {{"\xEF\xBB\xBF\xEF\xBB\277data: y\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"\xEF\xBB", "data: y\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"\xEF", "\n\ndata: z\n\n"}, {"message", "z", ""}}, {{"id: a\0b\nevent: \xE2\x82\ndata: \xFF\xC3\ndata: caf\xC3\xA9\n\n"sv}, {"\xEF\xBF\xBD", "\xEF\xBF\xBD\xEF\xBF\xBD\ncaf\xC3\xA9", ""}}, {{"data: \xE2\x82\ndata: \xAC\n\n"}, {"message", "\xEF\xBF\xBD\n\xEF\xBF\xBD", ""}}, {{"data: \xF0\x9F\x92-\xFF-\xF1\x80\x80\n\n"}, {"message", "\xEF\xBF\xBD-\xEF\xBF\xBD-\xEF\xBF\xBD", ""}}}}) {
         EXPECT_EQ(parse_stream(chunks), (std::vector<parsed_event>{ev}));
     }
 

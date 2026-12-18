@@ -303,8 +303,10 @@ task<result_type> run_mysql_statement(
     if (co_await stream_mysql_text_result(pool, index, returns_rows ? &output : nullptr, result.output_failure_, deadline_value)) {
         result.row_sets_ = mariadb_row_set_shape::single;
     }
-    if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
-        result.row_sets_ = mariadb_row_set_shape::extra;
+    if (mysql_more_results(&connection) != 0) {
+        if (co_await finish_mysql_results(pool, index, deadline_value)) {
+            result.row_sets_ = mariadb_row_set_shape::extra;
+        }
     }
     finish_mariadb_statement(connection, commit);
     if (auto failure = take_mariadb_statement_failure(result, intent)) {
@@ -932,8 +934,10 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
     mysql_free_result(raw_result);
     stream->text_result_ = nullptr;
     result_value = nullptr;
-    if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
-        std::rethrow_exception(mariadb_extra_row_set_failure());
+    if (mysql_more_results(&connection) != 0) {
+        if (co_await finish_mysql_results(pool, index, deadline_value)) {
+            std::rethrow_exception(mariadb_extra_row_set_failure());
+        }
     }
 }
 

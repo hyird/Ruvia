@@ -85,13 +85,16 @@ constexpr auto base_handshake = "GET /ws HTTP/1.1\r\nHost: example.test\r\nConne
 [[nodiscard]] std::string valid_response(std::string_view extra = {}) {
     return std::string("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ").append(sample_accept).append("\r\n").append(extra).append("\r\n");
 }
-[[nodiscard]] tl::expected<websocket_compression, websocket_client_handshake_error> validate_ext(const websocket_client_negotiation& neg, std::initializer_list<header_pair> pairs) {
+[[nodiscard]] tl::expected<websocket_compression, websocket_client_handshake_error> validate_ext(const websocket_client_negotiation& neg, std::span<const header_pair> pairs) {
     std::vector<http_header> head;
     for (const auto& [name, value] : pairs) {
         head.emplace_back(name, value);
     }
     const auto res = neg.validate_fields(head);
     return res ? tl::expected<websocket_compression, websocket_client_handshake_error>(res->compression_) : tl::unexpected(res.error());
+}
+[[nodiscard]] tl::expected<websocket_compression, websocket_client_handshake_error> validate_ext(const websocket_client_negotiation& neg, std::initializer_list<header_pair> pairs) {
+    return validate_ext(neg, std::span<const header_pair>(pairs.begin(), pairs.size()));
 }
 
 class client_handshake final {
@@ -383,7 +386,8 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     ASSERT_TRUE(parsed.head_ready() && validate_http1_websocket_handshake(parsed.state_.request(), parsed.state_.body_plan(), {.supported_subprotocols_ = supported, .require_subprotocol_ = true}).has_value());
     const auto check_sel = [&](std::span<const std::string_view> prefs, std::string_view expected) {
         const auto plan = prepare_http1_websocket_handshake(parsed.state_.request(), {.supported_subprotocols_ = prefs});
-        const auto res = handshake.validate(handshake.parse(serialize_handshake(plan)));
+        const auto parsed_resp = handshake.parse(serialize_handshake(plan));
+        const auto res = handshake.validate(parsed_resp);
         ASSERT_TRUE(plan.subprotocol() == expected && res.has_value() && res->selected_subprotocol_ == expected);
     };
     check_sel(supported, "mqtt");
@@ -392,7 +396,8 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     check_sel(repeated, "");
     check_sel(malformed, "");
 
-    const auto case_res = case_client.validate(case_client.parse(valid_response("Sec-WebSocket-Protocol: Chat\r\n")));
+    const auto case_resp = case_client.parse(valid_response("Sec-WebSocket-Protocol: Chat\r\n"));
+    const auto case_res = case_client.validate(case_resp);
     ASSERT_TRUE(case_res.has_value() && case_res->selected_subprotocol_ == "Chat");
     auto parser = plain.parser();
     const auto info = parser.parse("HTTP/1.1 103 Early Hints\r\n\r\n"), final_res = parser.parse(valid_response());
@@ -422,9 +427,8 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
         const std::array single{h};
         EXPECT_THROW((void)client_handshake(single), std::invalid_argument) << h.name();
     }
-    for (const auto bad : {std::initializer_list<std::string_view>{"chat", "chat"}, std::initializer_list<std::string_view>{""}, std::initializer_list<std::string_view>{"bad token"}, std::initializer_list<std::string_view>{"chat,superchat"}}) {
-        const std::vector<std::string_view> vec(bad);
-        EXPECT_THROW((void)client_handshake({}, vec), std::invalid_argument);
+    for (const auto& bad : std::array<std::vector<std::string_view>, 4>{{{"chat", "chat"}, {""}, {"bad token"}, {"chat,superchat"}}}) {
+        EXPECT_THROW((void)client_handshake({}, bad), std::invalid_argument);
     }
 }
 
@@ -459,7 +463,7 @@ TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) 
     const auto multi_ok = validate_ext(multi, {{"sec-websocket-extensions", ","}, {"sec-websocket-extensions", " , permessage-deflate; server_max_window_bits=10 , "}});
     ASSERT_TRUE(hint_res && hint_res->client_no_context_takeover_ && multi_ok && multi_ok->enabled_ && multi_ok->server_max_window_bits_ == std::optional<int>(10));
 
-    for (const auto lines : {std::initializer_list<header_pair>{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}}, std::initializer_list<header_pair>{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=10"}}, std::initializer_list<header_pair>{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "x-unknown-ext"}}, std::initializer_list<header_pair>{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, x-unknown-ext"}}, std::initializer_list<header_pair>{{"sec-websocket-extensions", " , "}}}) {
+    for (const auto& lines : std::array<std::vector<header_pair>, 5>{{{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=10"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "x-unknown-ext"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, x-unknown-ext"}}, {{"sec-websocket-extensions", " , "}}}}) {
         EXPECT_EQ(validate_ext(multi, lines), tl::unexpected(websocket_client_handshake_error::extensions));
     }
 

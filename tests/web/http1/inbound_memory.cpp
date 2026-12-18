@@ -91,7 +91,10 @@ class inbound_memory_routes final {
         const std::string copy(v);
         held_first_bytes = v.size();
         for (const auto d = std::chrono::steady_clock::now() + 5s; !held_release.load();) {
-            if (std::chrono::steady_clock::now() >= d || co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token()) != ruvia::sleep_status::elapsed) {
+            if (std::chrono::steady_clock::now() >= d) {
+                throw std::runtime_error("held view timeout");
+            }
+            if (co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token()) != ruvia::sleep_status::elapsed) {
                 throw std::runtime_error("held view timeout");
             }
         }

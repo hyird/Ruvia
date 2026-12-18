@@ -25,14 +25,10 @@ namespace ruvia::test {
 }
 
 [[nodiscard]] inline std::string redis_bulk_reply(std::string_view value) {
-    auto reply = "$" + std::to_string(value.size()) + "\r\n";
-    reply.append(value);
-    reply.append("\r\n");
-    return reply;
+    return "$" + std::to_string(value.size()) + "\r\n" + std::string(value) + "\r\n";
 }
 
-// One reader per connection. Keep pipelined bytes and partially decoded arguments
-// across reads, including binary payloads split anywhere in a bulk string.
+// One reader per connection; retains pipelined bytes and partially decoded arguments across reads.
 class redis_command_reader final {
 public:
     void append(std::string_view bytes) {

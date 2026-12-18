@@ -7,8 +7,7 @@
 
 namespace ruvia::test {
 
-// Stateful, isolated RESP store. All map access and connection teardown run on
-// its own event loop. Expiry is not simulated: these cases do not test time.
+// Stateful, isolated RESP store; all map access and connection teardown run on its own loop.
 class redis_session_store_peer final {
 public:
     explicit redis_session_store_peer(std::map<std::string, std::string> store = {});

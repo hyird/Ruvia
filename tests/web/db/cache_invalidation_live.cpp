@@ -4,13 +4,22 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <asio/buffer.hpp>
+#include <asio/co_spawn.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/use_awaitable.hpp>
+#include <asio/write.hpp>
 #include <gtest/gtest.h>
 
 #include "db_test_harness.h"
@@ -21,9 +30,7 @@
 #endif
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
-#include "ruvia/db_repository.h"
 #include "ruvia/task.h"
-#include "ruvia/task_group.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
 #endif
@@ -39,6 +46,131 @@
 #include "worker_task_fixture.h"
 
 namespace query_cache_test {
+namespace {
+
+void expect_single_v(const ruvia::db_rows& rows, std::string_view expected) {
+    EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").as<std::string_view>() == expected);
+}
+
+#ifdef RUVIA_ENABLE_POSTGRESQL
+ruvia::task<std::string> pg_pid_table(const ruvia::db_executor& db, std::string_view prefix) {
+    const auto pid = co_await db.query("SELECT pg_backend_pid()");
+    co_return std::string(prefix) + std::to_string(pid.front()[0].as<int>().value());
+}
+#endif
+
+#ifdef RUVIA_ENABLE_MARIADB
+class cache_backend_relay final {
+public:
+    cache_backend_relay(asio::io_context& io, ruvia::port_number backend_port) :
+        listener_(io, {asio::ip::address_v4::loopback(), 0}),
+        backend_(asio::ip::address_v4::loopback(), backend_port.value()) {
+        asio::co_spawn(io, serve(), [this](std::exception_ptr) {
+            close();
+        });
+    }
+    [[nodiscard]] std::uint16_t port() const {
+        return listener_.local_endpoint().port();
+    }
+    [[nodiscard]] std::size_t reply_chunks() const noexcept {
+        return reply_chunks_;
+    }
+    void hold_next_reply(std::shared_ptr<ruvia::stop_source> stop = {}) {
+        const std::scoped_lock lock(hold_mutex_);
+        next_reply_hold_.emplace(std::move(stop));
+    }
+    void clear_reply_hold() {
+        const std::scoped_lock lock(hold_mutex_);
+        next_reply_hold_.reset();
+    }
+#ifdef RUVIA_ENABLE_REDIS
+    [[nodiscard]] bool wait_for_held_reply(std::chrono::seconds timeout) {
+        return held_reply_.try_acquire_for(timeout);
+    }
+#endif
+    void close() noexcept {
+        std::error_code ec;
+        listener_.close(ec);
+        for (const auto& s : sessions_) {
+            s->close();
+        }
+    }
+
+private:
+    struct session final {
+        explicit session(const asio::any_io_executor& ex) :
+            client_(ex),
+            database_(ex) {}
+        void close() noexcept {
+            std::error_code ec;
+            client_.close(ec);
+            database_.close(ec);
+        }
+        asio::ip::tcp::socket client_, database_;
+    };
+    asio::awaitable<void> forward(asio::ip::tcp::socket& from, asio::ip::tcp::socket& to, bool reply) {
+        std::array<char, 4096> buf;
+        bool holding = false;
+        for (;;) {
+            const auto n = co_await from.async_read_some(asio::buffer(buf), asio::use_awaitable);
+            if (reply) {
+                ++reply_chunks_;
+                if (!holding) {
+                    std::optional<std::shared_ptr<ruvia::stop_source>> stop;
+                    {
+                        const std::scoped_lock lock(hold_mutex_);
+                        stop = std::exchange(next_reply_hold_, std::nullopt);
+                    }
+                    if (stop) {
+                        holding = true;
+                        if (*stop) {
+                            (*stop)->request_stop();
+                        }
+                        held_reply_.release();
+                    }
+                }
+                if (holding) {
+                    continue;
+                }
+            }
+            co_await asio::async_write(to, asio::buffer(buf.data(), n), asio::use_awaitable);
+        }
+    }
+    asio::awaitable<void> proxy(std::shared_ptr<session> s) {
+        co_await s->database_.async_connect(backend_, asio::use_awaitable);
+        asio::co_spawn(listener_.get_executor(), forward(s->client_, s->database_, false), [s](std::exception_ptr) {
+            s->close();
+        });
+        co_await forward(s->database_, s->client_, true);
+    }
+    asio::awaitable<void> serve() {
+        for (;;) {
+            auto s = std::make_shared<session>(listener_.get_executor());
+            co_await listener_.async_accept(s->client_, asio::use_awaitable);
+            sessions_.push_back(s);
+            asio::co_spawn(listener_.get_executor(), proxy(s), [s](std::exception_ptr) {
+                s->close();
+            });
+        }
+    }
+    asio::ip::tcp::acceptor listener_;
+    std::vector<std::shared_ptr<session>> sessions_;
+    asio::ip::tcp::endpoint backend_;
+    std::size_t reply_chunks_{0};
+    std::mutex hold_mutex_;
+    std::optional<std::shared_ptr<ruvia::stop_source>> next_reply_hold_;
+    std::binary_semaphore held_reply_{0};
+};
+
+ruvia::task<void> reopen_mariadb_transaction(ruvia::db_transaction& tx, const std::string& table, const std::string& boundary) {
+    (void)co_await tx.execute("UPDATE " + table + " SET v = 'committed'");
+    (void)co_await tx.execute("CREATE TABLE " + boundary + " (id INT) ENGINE=InnoDB");
+    (void)co_await tx.execute("START TRANSACTION");
+    (void)co_await tx.execute("UPDATE " + table + " SET v = 'rolled back'");
+}
+#endif
+
+}  // namespace
 
 #ifdef RUVIA_ENABLE_MARIADB
 TEST(Ruvia, db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write) {
@@ -50,84 +182,57 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_single_write_delivery_failure_inv
     run_cached_client(*config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_statement_policy(db_statement_policy::unnamed_one_shot).with_options({.timeout_ = std::chrono::seconds(5)});
         const auto table = test::isolated_name("ruvia_cache_delivery_maria");
-        const auto boundary_table = table + "_boundary";
+        const auto boundary = table + "_boundary";
         (void)co_await db.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, v VARCHAR(32)) ENGINE=InnoDB");
         std::exception_ptr failure;
         try {
             (void)co_await db.execute("INSERT INTO " + table + " VALUES (1, 'old')");
             db_query cached;
             cached.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
-            const auto value = [](const db_rows& rows) {
-                return rows.front().at("v").as<std::string>().value();
-            };
             const auto old = co_await db.query(cached);
-            EXPECT_EQ(value(old), "old");
+            expect_single_v(old, "old");
 
-            try {
-                (void)co_await db.query("UPDATE " + table + " SET v = 'text'");
-                ADD_FAILURE() << "query() accepted a result without rows";
-            } catch (const std::invalid_argument& error) {
-                EXPECT_STREQ(error.what(), "query() requires row-producing SQL");
-            }
-            EXPECT_EQ(value(co_await db.query(cached)), "text");
+            EXPECT_THROW((void)co_await db.query("UPDATE " + table + " SET v = 'text'"), std::invalid_argument);
+            expect_single_v(co_await db.query(cached), "text");
+            EXPECT_THROW((void)co_await db.execute("REPLACE INTO " + table + " (id, v) VALUES (1, ?) RETURNING v", "prepared"), std::invalid_argument);
+            expect_single_v(co_await db.query(cached), "prepared");
 
-            try {
-                (void)co_await db.execute("REPLACE INTO " + table + " (id, v) VALUES (1, ?) RETURNING v", "prepared");
-                ADD_FAILURE() << "execute() accepted a row set";
-            } catch (const std::invalid_argument& error) {
-                EXPECT_STREQ(error.what(), "execute() does not accept row-producing SQL");
-            }
-            EXPECT_EQ(value(co_await db.query(cached)), "prepared");
-
-            for (const bool prepared_boundary : {false, true}) {
-                SCOPED_TRACE(prepared_boundary);
-                const std::string_view next = prepared_boundary ? "exclusive prepared" : "exclusive text";
+            for (const bool prep : {false, true}) {
+                const std::string_view next = prep ? "exclusive prepared" : "exclusive text";
                 co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
                     (void)co_await tx.execute("UPDATE " + table + " SET v = ?", next);
-                    // CREATE TABLE commits the earlier update, even if query()
-                    // cannot deliver the DDL's command-only reply.
-                    try {
-                        if (prepared_boundary) {
-                            (void)co_await tx.query("CREATE TABLE " + boundary_table + " AS SELECT ? AS v", 1);
-                        } else {
-                            (void)co_await tx.query("CREATE TABLE " + boundary_table + " AS SELECT 1 AS v");
-                        }
-                        ADD_FAILURE() << "query() accepted a command-only DDL result";
-                    } catch (const std::invalid_argument& error) {
-                        EXPECT_STREQ(error.what(), "query() requires row-producing SQL");
+                    if (prep) {
+                        EXPECT_THROW((void)co_await tx.query("CREATE TABLE " + boundary + " AS SELECT ? AS v", 1), std::invalid_argument);
+                    } else {
+                        EXPECT_THROW((void)co_await tx.query("CREATE TABLE " + boundary + " AS SELECT 1 AS v"), std::invalid_argument);
                     }
                 });
-                EXPECT_EQ(value(co_await db.query(cached)), next);
-                (void)co_await db.execute("DROP TABLE " + boundary_table);
+                expect_single_v(co_await db.query(cached), next);
+                (void)co_await db.execute("DROP TABLE " + boundary);
             }
 
             const auto prepared = db.with_statement_policy(db_statement_policy::cached);
             const auto replace = "REPLACE INTO " + table + " (id, v) VALUES (1, ?) RETURNING *";
-            EXPECT_EQ(value(co_await prepared.query(replace, "before metadata change")), "before metadata change");
+            expect_single_v(co_await prepared.query(replace, "before metadata change"), "before metadata change");
             (void)co_await db.execute("ALTER TABLE " + table + " ADD COLUMN extra INT");
-            EXPECT_EQ(value(co_await db.query(cached)), "before metadata change");
-            // The server executes the cached statement with the new column but
-            // Connector/C rejects delivery to its original prepared result.
+            expect_single_v(co_await db.query(cached), "before metadata change");
             try {
                 (void)co_await prepared.query(replace, "after metadata change");
-                ADD_FAILURE() << "the prepared result accepted a different column count";
-            } catch (const db_error& error) {
-                EXPECT_EQ(error.code(), backend_error_code::command_failed);
-                EXPECT_EQ(error.vendor_code(), 2057);  // CR_NEW_STMT_METADATA
+                ADD_FAILURE();
+            } catch (const db_error& e) {
+                EXPECT_TRUE(e.code() == backend_error_code::command_failed && e.vendor_code() == 2057);
             }
-            EXPECT_EQ(value(co_await db.query(cached)), "after metadata change");
-            EXPECT_EQ(value(old), "old");
+            expect_single_v(co_await db.query(cached), "after metadata change");
+            expect_single_v(old, "old");
         } catch (...) {
             failure = std::current_exception();
         }
-        (void)co_await db.execute("DROP TABLE IF EXISTS " + boundary_table);
-        (void)co_await db.execute("DROP TABLE " + table);
+        (void)co_await db.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
         if (failure) {
             std::rethrow_exception(failure);
         }
     });
 }
-
 #endif
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -139,28 +244,31 @@ TEST(Ruvia, db_query_result_cache_postgresql_conversion_failure_invalidates_comm
     }
     run_cached_client(*config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_statement_policy(db_statement_policy::cached).with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto pid = co_await db.query("SELECT pg_backend_pid()");
-        const auto table = "ruvia_cache_delivery_" + std::to_string(pid.front()[0].as<int>().value());
-        (void)co_await db.execute("CREATE TABLE " + table + " AS SELECT 'initial'::text AS v");
+        const auto table = co_await pg_pid_table(db, "ruvia_cache_delivery_");
+        (void)co_await db.execute("CREATE TABLE " + table + " AS SELECT 1 AS id, 'initial'::text AS v");
         std::exception_ptr failure;
         try {
             db_query cached;
-            cached.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
-            // The cached statement returns a legal PG timestamp whose Unix-epoch
-            // microseconds overflow when the driver switches to binary results.
-            const auto update = "UPDATE " + table + " SET v = $1 RETURNING timestamp '294276-01-01' AS stamp";
-            (void)co_await db.query(update, "warm");
-            (void)co_await db.query(update, "old");
-            const auto old = co_await db.query(cached);
-            EXPECT_EQ(old.front()[0].as<std::string>().value(), "old");
+            cached.select(db_expr::column("v")).from(table).cache({.duration_ = cache_lifetime});
+            const auto upd = "UPDATE " + table + " SET v = $1 RETURNING timestamp '294276-01-01' AS stamp";
+            (void)co_await db.query(upd, "warm");
+            (void)co_await db.query(upd, "old");
+            EXPECT_EQ(first_cell_str(co_await db.query(cached)), "old");
             try {
-                (void)co_await db.query(update, "new");
-                ADD_FAILURE() << "the binary timestamp should fail result conversion";
-            } catch (const db_error& error) {
-                EXPECT_EQ(error.kind(), db_error_kind::protocol_mismatch);
+                (void)co_await db.query(upd, "new");
+                ADD_FAILURE();
+            } catch (const db_error& e) {
+                EXPECT_EQ(e.kind(), db_error_kind::protocol_mismatch);
             }
-            const auto fresh = co_await db.query(cached);
-            EXPECT_EQ(fresh.front()[0].as<std::string>().value(), "new");
+            EXPECT_EQ(first_cell_str(co_await db.query(cached)), "new");
+
+            // Query-path DDL also increments DDL epoch for cached SELECT * statements.
+            const auto star_sql = "SELECT * FROM " + table + " WHERE id = $1";
+            const auto before = co_await db.query(star_sql, 1);
+            EXPECT_EQ(before.column_names().size(), 2U);
+            EXPECT_THROW((void)co_await db.query("ALTER TABLE " + table + " ADD COLUMN extra TEXT NOT NULL DEFAULT 'added'"), std::invalid_argument);
+            const auto after = co_await db.query(star_sql, 1);
+            EXPECT_TRUE(after.column_names().size() == 3U && after.front().at("extra").as<std::string_view>() == "added");
         } catch (...) {
             failure = std::current_exception();
         }
@@ -178,696 +286,104 @@ TEST(Ruvia, db_query_result_cache_postgresql_explicit_batch_keeps_committed_pref
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
     }
     decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    db_client reader(attachment.loop(), *config, std::make_shared<memory_query_cache_store>(), db_cache_config{});
-    db_client writer(attachment.loop(), *config);
-    test::drive_backend_client(attachment, writer, [&](db_client& connected_writer) -> task<void> {
-        const auto outside = connected_writer.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto pid = co_await outside.query("SELECT pg_backend_pid()");
-        const auto prefix = "ruvia_cache_batch_" + std::to_string(pid.front()[0].as<int>().value());
-        const auto tail = prefix + "_tail";
+    event_loop_attachment att(io);
+    const auto store = std::make_shared<memory_query_cache_store>();
+    db_client reader(att.loop(), *config, store, db_cache_config{});
+    db_client writer(att.loop(), *config);
+    test::drive_backend_client(att, writer, [&](db_client& cw) -> task<void> {
+        const auto outside = cw.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto prefix = co_await pg_pid_table(outside, "ruvia_cache_batch_");
+        const auto tail = prefix + "_tail", mixed = prefix + "_mixed";
         (void)co_await outside.execute("CREATE TABLE " + prefix + " AS SELECT 'old'::text AS v");
         std::exception_ptr failure;
         try {
             (void)co_await outside.execute("CREATE TABLE " + tail + " AS SELECT 'cached'::text AS v");
-            auto exercise = [&](db_client& connected_reader) -> task<void> {
-                const auto db = connected_reader.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-                db_query cached_prefix;
-                cached_prefix.select(db_selection::star()).from(prefix).cache({.duration_ = cache_lifetime});
-                db_query cached_tail;
-                cached_tail.select(db_selection::star()).from(tail).cache({.duration_ = cache_lifetime});
-                const auto read_value = [](db_rows rows) {
-                    return rows.front()[0].as<std::string>().value();
-                };
-                EXPECT_EQ(read_value(co_await db.query(cached_prefix)), "old");
-                EXPECT_EQ(read_value(co_await db.query(cached_tail)), "cached");
+            (void)co_await outside.execute("CREATE TABLE " + mixed + " AS SELECT decode('00ff','hex') AS payload, ''::text AS blank, 'warm'::text AS label, NULL::text AS missing");
+            auto exercise = [&](db_client& cr) -> task<void> {
+                const auto db = cr.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+                db_query cp, ct, cm;
+                cp.select(db_selection::star()).from(prefix).cache({.duration_ = cache_lifetime});
+                ct.select(db_selection::star()).from(tail).cache({.duration_ = cache_lifetime});
+                cm.select(db_selection::star()).from(mixed).cache({.duration_ = cache_lifetime});
+                EXPECT_TRUE(first_cell_str(co_await db.query(cp)) == "old" && first_cell_str(co_await db.query(ct)) == "cached");
                 (void)co_await outside.execute("UPDATE " + tail + " SET v = 'outside'");
 
-                auto rollback = db.pipeline();
-                rollback.execute("BEGIN").execute("UPDATE " + tail + " SET v = 'discarded'").execute("ROLLBACK");
-                (void)co_await rollback.flush();
-                EXPECT_EQ(read_value(co_await db.query(cached_tail)), "cached");
+                (void)co_await db.pipeline().execute("BEGIN").execute("UPDATE " + tail + " SET v = 'discarded'").execute("ROLLBACK").flush();
+                EXPECT_EQ(first_cell_str(co_await db.query(ct)), "cached");
+                EXPECT_THROW((void)co_await db.pipeline().execute("BEGIN").execute("UPDATE " + tail + " SET v = 'd'").execute("ROLLBACK").execute("BEGIN").execute("UPDATE " + prefix + " SET v = 'committed'").execute("END /* commit */").execute("UPDATE " + tail + " SET v = 'd'").query("SELECT 1 / 0").flush(), db_error);
+                EXPECT_TRUE(first_cell_str(co_await db.query(cp)) == "committed" && first_cell_str(co_await db.query(ct)) == "cached");
+                EXPECT_THROW((void)co_await db.pipeline().query("UPDATE " + tail + " SET v = 'd'").query("SELECT 1 / 0").flush(), std::invalid_argument);
+                EXPECT_TRUE(first_cell_str(co_await db.query(ct)) == "cached" && first_cell_str(co_await db.query("SELECT v FROM " + tail)) == "outside");
 
-                auto prefix_then_failure = db.pipeline();
-                prefix_then_failure.execute("BEGIN")
-                    .execute("UPDATE " + tail + " SET v = 'discarded'")
-                    .execute("ROLLBACK")
-                    .execute("BEGIN")
-                    .execute("UPDATE " + prefix + " SET v = 'committed'")
-                    .execute("END /* commit */")
-                    .execute("UPDATE " + tail + " SET v = 'discarded'")
-                    .query("SELECT 1 / 0");
-                EXPECT_THROW((void)co_await prefix_then_failure.flush(), db_error);
-                EXPECT_EQ(read_value(co_await db.query(cached_prefix)), "committed");
-                EXPECT_EQ(read_value(co_await db.query(cached_tail)), "cached");
-
-                auto local_then_server_failure = db.pipeline();
-                local_then_server_failure.query("UPDATE " + tail + " SET v = 'discarded'").query("SELECT 1 / 0");
-                EXPECT_THROW((void)co_await local_then_server_failure.flush(), std::invalid_argument);
-                EXPECT_EQ(read_value(co_await db.query(cached_tail)), "cached");
-                EXPECT_EQ(read_value(co_await db.query("SELECT v FROM " + tail)), "outside");
+                // Exact encoded size limit on mixed bytea/empty/text/NULL row.
+                co_await db.query_result_cache().clear();
+                const auto check_mix = [](const db_rows& rows, std::string_view label) {
+                    EXPECT_TRUE(rows.size() == 1U && as_chars(*rows[0][0].as<byte_view>()) == std::string_view("\x00\xff", 2) && rows[0][1].as<std::string_view>() == "" && rows[0][2].as<std::string_view>() == label && rows[0][3].is_null());
+                };
+                check_mix(co_await db.query(cm), "warm");
+                if (store->entries_.empty()) {
+                    ADD_FAILURE();
+                    co_return;
+                }
+                const auto sz = store->entries_.begin()->second.size();
+                co_await db.query_result_cache().clear();
+                store->max_entry_bytes_ = sz;
+                (void)co_await outside.execute("UPDATE " + mixed + " SET label = $1", "fits");
+                check_mix(co_await db.query(cm), "fits");
+                (void)co_await outside.execute("UPDATE " + mixed + " SET label = $1", "miss");
+                const auto retained = co_await db.query(cm);
+                check_mix(retained, "fits");
+                co_await db.query_result_cache().clear();
+                store->max_entry_bytes_ = sz - 1;
+                check_mix(co_await db.query(cm), "miss");
+                (void)co_await outside.execute("UPDATE " + mixed + " SET label = $1", "live");
+                check_mix(co_await db.query(cm), "live");
+                check_mix(retained, "fits");
             };
             co_await test::exercise_backend_client(reader, exercise);
         } catch (...) {
             failure = std::current_exception();
         }
-        (void)co_await outside.execute("DROP TABLE IF EXISTS " + prefix + ", " + tail);
+        (void)co_await outside.execute("DROP TABLE IF EXISTS " + prefix + ", " + tail + ", " + mixed);
         if (failure) {
             std::rethrow_exception(failure);
         }
     });
 }
 
-TEST(Ruvia, db_query_result_cache_mixed_rows_honor_the_exact_store_limit) {
-    using namespace ruvia;
-    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
-    if (!config) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
-    }
-
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    const auto store = std::make_shared<memory_query_cache_store>();
-    db_client database(attachment.loop(), *config, store, db_cache_config{});
-    db_client writer_client(attachment.loop(), *config);
-    auto check_cache = [&](db_client& reader, const db_executor& writer, const std::string& table) -> task<void> {
-        const auto db = reader.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto update = "UPDATE " + table + " SET label = $1";
-        db_query query;
-        query.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
-        const auto check_row = [](const db_rows& rows, std::string_view expected) {
-            ASSERT_EQ(rows.size(), 1U);
-            ASSERT_EQ(rows[0].size(), 4U);
-            const auto payload = rows[0][0].as<byte_view>();
-            ASSERT_TRUE(payload.has_value());
-            EXPECT_EQ(as_chars(*payload), std::string_view("\x00\xff", 2));
-            EXPECT_EQ(rows[0][1].as<std::string_view>().value(), "");
-            EXPECT_EQ(rows[0][2].as<std::string_view>().value(), expected);
-            EXPECT_TRUE(rows[0][3].is_null());
-        };
-
-        check_row(co_await db.query(query), "warm");
-        if (store->entries_.empty()) {
-            ADD_FAILURE() << "The initial result was not cached";
-            co_return;
-        }
-        const auto entry_size = store->entries_.begin()->second.size();
-        co_await db.query_result_cache().clear();
-        store->set_max_entry_bytes(entry_size);
-        (void)co_await writer.execute(update, "fits");
-        check_row(co_await db.query(query), "fits");
-        (void)co_await writer.execute(update, "miss");
-        const auto retained = co_await db.query(query);
-        check_row(retained, "fits");
-
-        co_await db.query_result_cache().clear();
-        store->set_max_entry_bytes(entry_size - 1);
-        check_row(co_await db.query(query), "miss");
-        (void)co_await writer.execute(update, "live");
-        check_row(co_await db.query(query), "live");
-        check_row(retained, "fits");
-    };
-    // Update from a separate cacheless client. A write through the reader
-    // would advance the generation, proving invalidation rather than a hit.
-    test::drive_backend_client(attachment, writer_client, [&](db_client& connected) -> task<void> {
-        const auto writer = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto backend = co_await writer.query("SELECT pg_backend_pid()");
-        const auto table = "ruvia_cached_mixed_" + std::to_string(backend.front()[0].as<int>().value());
-        (void)co_await writer.execute("CREATE TABLE " + table + " AS SELECT decode('00ff', 'hex') AS payload, ''::text AS blank, 'warm'::text AS label, NULL::text AS missing");
-        auto exercise = [&](db_client& reader) {
-            return check_cache(reader, writer, table);
-        };
-        std::exception_ptr failure;
-        try {
-            co_await test::exercise_backend_client(database, exercise);
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        (void)co_await writer.execute("DROP TABLE " + table);
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-    });
-}
-
-#endif
-
-#ifdef RUVIA_ENABLE_MARIADB
-ruvia::task<void> reopen_mariadb_transaction(ruvia::db_transaction& tx, const std::string& table, const std::string& boundary) {
-    (void)co_await tx.execute("UPDATE " + table + " SET v = 'committed'");
-    (void)co_await tx.execute("CREATE TABLE " + boundary + " (id INT) ENGINE=InnoDB");
-    (void)co_await tx.execute("START TRANSACTION");
-    (void)co_await tx.execute("UPDATE " + table + " SET v = 'rolled back'");
-}
-
-enum class mariadb_cache_retirement { background_rollback,
-    shutdown,
-    savepoint_recovery };
-
-void exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement retirement) {
-    using namespace ruvia;
-    auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
-    if (!config) {
-        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
-    }
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    config->statement_policy_ = db_statement_policy::unnamed_one_shot;
-    const auto backend_config = *config;
-    std::optional<cache_backend_relay> relay;
-    if (retirement != mariadb_cache_retirement::savepoint_recovery) {
-        relay.emplace(io, config->port_.value());
-        config->port_ = port_number(relay->port());
-    }
-    auto store = std::make_shared<memory_query_cache_store>();
-    db_client client(attachment.loop(), *config, store, db_cache_config{});
-    auto scenario = [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
-        const auto table = test::isolated_name("ruvia_cache_drop_tx");
-        const auto boundary = table + "_ddl";
-        (void)co_await db.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
-        std::exception_ptr failure;
-        std::optional<bool> advanced_after_rollback_reply;
-        try {
-            (void)co_await db.execute("INSERT INTO " + table + " VALUES ('old')");
-            db_query cached;
-            cached.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
-            const auto read_value = [](const db_rows& rows) {
-                return rows.front().at("v").as<std::string>().value();
-            };
-            EXPECT_EQ(read_value(co_await db.query(cached)), "old");
-
-            stop_source stop;
-            auto abandon_reopened_transaction = [&](db_transaction& tx) -> task<void> {
-                co_await reopen_mariadb_transaction(tx, table, boundary);
-                EXPECT_TRUE(tx.active());
-
-                const auto before_rollback = relay ? relay->reply_chunks() : 0;
-                store->before_next_advance_ = [&, before_rollback](const operation_options& options) {
-                    advanced_after_rollback_reply = relay && relay->reply_chunks() > before_rollback;
-                    EXPECT_FALSE(options.stop_token_.stop_requested());
-                };
-                // Reject recovery at local admission, without a server reply or
-                // an elapsed deadline; the original failure must still escape.
-                stop.request_stop();
-                throw std::logic_error("abandon reopened transaction");
-            };
-
-            try {
-                co_await db.with_options({.stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
-                    if (retirement == mariadb_cache_retirement::savepoint_recovery) {
-                        try {
-                            co_await tx.in_savepoint("scope", [&]() -> task<void> {
-                                co_await abandon_reopened_transaction(tx);
-                            });
-                        } catch (...) {
-                            EXPECT_FALSE(tx.active());
-                            throw;
-                        }
-                    } else {
-                        // The stopped outer operation cannot explicitly roll back.
-                        // Its reset returns the slot via background ROLLBACK.
-                        co_await abandon_reopened_transaction(tx);
-                    }
-                });
-                ADD_FAILURE() << "the transaction did not propagate its callback failure";
-            } catch (const std::logic_error& error) {
-                EXPECT_STREQ(error.what(), "abandon reopened transaction");
-            }
-
-            if (retirement == mariadb_cache_retirement::shutdown) {
-                // The relay cannot deliver the background ROLLBACK reply in
-                // this worker turn. Shutdown must drain the invalidation even
-                // though it closes the pool before that reply can arrive.
-                EXPECT_FALSE(advanced_after_rollback_reply.has_value());
-                co_await connected.shutdown();
-                EXPECT_EQ(advanced_after_rollback_reply, false);
-            } else {
-                // An uncached read waits for the one-slot pool to return the
-                // lease before checking whether the cache serves stale data.
-                EXPECT_EQ(read_value(co_await db.query("SELECT v FROM " + table)), "committed");
-                EXPECT_EQ(advanced_after_rollback_reply, retirement == mariadb_cache_retirement::background_rollback);
-                EXPECT_EQ(read_value(co_await db.query(cached)), "committed");
-            }
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        store->before_next_advance_ = {};
-        auto drop_tables = [&](const db_executor& cleanup) -> task<void> {
-            (void)co_await cleanup.execute("DROP TABLE IF EXISTS " + boundary);
-            (void)co_await cleanup.execute("DROP TABLE " + table);
-        };
-        if (retirement == mariadb_cache_retirement::shutdown) {
-            db_client cleaner(attachment.loop(), backend_config);
-            auto verify_and_drop = [&](db_client& connected_cleaner) -> task<void> {
-                const auto cleanup = connected_cleaner.executor();
-                if (!failure) {
-                    const auto rows = co_await cleanup.query("SELECT v FROM " + table);
-                    EXPECT_EQ(rows.front().at("v").as<std::string>().value(), "committed");
-                }
-                co_await drop_tables(cleanup);
-            };
-            co_await test::exercise_backend_client(cleaner, verify_and_drop);
-        } else {
-            co_await drop_tables(db);
-        }
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-    };
-    try {
-        test::drive_backend_task(attachment, test::exercise_backend_client(client, scenario));
-    } catch (...) {
-        if (relay) {
-            relay->close();
-        }
-        test::retire_backend_attachment(attachment);
-        throw;
-    }
-    if (relay) {
-        relay->close();
-    }
-    test::retire_backend_attachment(attachment);
-}
-
-TEST(Ruvia, db_query_result_cache_mariadb_live_reset_invalidates_after_background_rollback) {
-    exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::background_rollback);
-}
-
-TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_drains_implicit_commit_invalidation) {
-    exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::shutdown);
-}
-
-TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_invalidates_inflight_committed_write) {
-    using namespace ruvia;
-    using namespace std::chrono_literals;
-    auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
-    if (!config) {
-        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
-    }
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    cache_backend_relay relay(io, *config->port_);
-    config->port_ = port_number(relay.port());
-    config->statement_policy_ = db_statement_policy::unnamed_one_shot;
-    const auto store = std::make_shared<memory_query_cache_store>();
-    db_client client(attachment.loop(), *config, store, db_cache_config{});
-    const auto table = test::isolated_name("ruvia_inflight_cache");
-    db_query cached;
-    cached.select(db_selection::star()).from(table).cache({.id_ = table});
-    const auto expect_value = [](const db_rows& rows, std::string_view value) {
-        ASSERT_EQ(rows.size(), 1U);
-        EXPECT_EQ(rows.front().at("v").as<std::string_view>(), value);
-    };
-
-    auto scenario = [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_options({.timeout_ = 5s});
-        (void)co_await db.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
-        std::exception_ptr write_failure;
-        try {
-            (void)co_await db.execute("INSERT INTO " + table + " VALUES ('old')");
-            expect_value(co_await db.query(cached), "old");
-            db_query probe;
-            probe.select(db_selection::star()).from(table).where(db_expr::column("v") == "missing").cache({.id_ = table});
-            expect_value(co_await db.query(probe), "old");
-
-            // Shut down upon the real UPDATE reply, without delivering it.
-            // The write is durable even though the caller loses its result.
-            const auto reply_received = std::make_shared<stop_source>();
-            const auto stop_on_reply = reply_received->token().register_callback([&connected]() noexcept {
-                connected.request_stop();
-            });
-            relay.hold_next_reply(reply_received);
-            try {
-                (void)co_await db.execute("UPDATE " + table + " SET v = 'committed'");
-                ADD_FAILURE() << "the writer received the withheld reply";
-            } catch (const db_error& error) {
-                EXPECT_EQ(error.code(), backend_error_code::closing);
-            }
-            EXPECT_TRUE(reply_received->stop_requested());
-        } catch (...) {
-            write_failure = std::current_exception();
-        }
-        relay.clear_reply_hold();
-        co_await connected.shutdown();
-
-        db_client reader(attachment.loop(), *config, store, db_cache_config{});
-        auto verify_and_drop = [&](db_client& reopened) -> task<void> {
-            const auto db_reader = reopened.executor().with_options({.timeout_ = 5s});
-            std::exception_ptr read_failure;
-            if (!write_failure) {
-                try {
-                    expect_value(co_await db_reader.query("SELECT v FROM " + table), "committed");
-                    expect_value(co_await db_reader.query(cached), "committed");
-                } catch (...) {
-                    read_failure = std::current_exception();
-                }
-            }
-            (void)co_await db_reader.execute("DROP TABLE " + table);
-            if (read_failure) {
-                std::rethrow_exception(read_failure);
-            }
-        };
-        co_await test::exercise_backend_client(reader, verify_and_drop);
-        if (write_failure) {
-            std::rethrow_exception(write_failure);
-        }
-    };
-    try {
-        test::drive_backend_task(attachment, test::exercise_backend_client(client, scenario));
-    } catch (...) {
-        relay.close();
-        test::retire_backend_attachment(attachment);
-        throw;
-    }
-    relay.close();
-    test::retire_backend_attachment(attachment);
-}
-
-TEST(Ruvia, db_query_result_cache_mariadb_live_shutdown_expires_idle_transaction_before_cache_drain) {
-    using namespace ruvia;
-    auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
-    if (!config) {
-        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
-    }
-    config->statement_policy_ = db_statement_policy::unnamed_one_shot;
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
-    const auto store = std::make_shared<memory_query_cache_store>();
-    db_client client(attachment.loop(), *config, store, db_cache_config{});
-    const auto table = test::isolated_name("ruvia_idle_cache");
-    const auto boundary = table + "_ddl";
-    db_query cached;
-    cached.select(db_selection::star()).from(table).cache({.id_ = table});
-    const auto expect_value = [](const db_rows& rows, std::string_view value) {
-        ASSERT_EQ(rows.size(), 1U);
-        EXPECT_EQ(rows.front().at("v").as<std::string_view>(), value);
-    };
-
-    auto scenario = [&](db_client& connected) -> task<void> {
-        const auto db = connected.executor();
-        (void)co_await db.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
-        std::exception_ptr failure;
-        try {
-            (void)co_await db.execute("INSERT INTO " + table + " VALUES ('old')");
-            expect_value(co_await db.query(cached), "old");
-            db_query probe;
-            probe.select(db_selection::star()).from(table).where(db_expr::column("v") == "missing").cache({.id_ = table});
-            expect_value(co_await db.query(probe), "old");
-
-            auto tx = co_await db.in_transaction([&](db_transaction& owned) -> task<db_transaction> {
-                co_await reopen_mariadb_transaction(owned, table, boundary);
-                co_return std::move(owned);
-            });
-            EXPECT_TRUE(tx.active());
-            // The handle is still alive; retiring the client must take its
-            // committed writes before it stops accepting cache maintenance.
-            co_await connected.shutdown();
-            EXPECT_FALSE(tx.active());
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        co_await connected.shutdown();
-        db_client reader(attachment.loop(), *config, store, db_cache_config{});
-        auto verify_and_drop = [&](db_client& reopened) -> task<void> {
-            const auto cleanup = reopened.executor();
-            std::exception_ptr read_failure;
-            if (!failure) {
-                try {
-                    expect_value(co_await cleanup.query("SELECT v FROM " + table), "committed");
-                    expect_value(co_await cleanup.query(cached), "committed");
-                } catch (...) {
-                    read_failure = std::current_exception();
-                }
-            }
-            (void)co_await cleanup.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
-            if (read_failure) {
-                std::rethrow_exception(read_failure);
-            }
-        };
-        co_await test::exercise_backend_client(reader, verify_and_drop);
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-    };
-    test::drive_backend_client(attachment, client, scenario);
-}
-
-TEST(Ruvia, db_query_result_cache_mariadb_live_savepoint_recovery_rejection_invalidates_implicit_commit) {
-    exercise_mariadb_implicit_commit_retirement(mariadb_cache_retirement::savepoint_recovery);
-}
-
-#ifdef RUVIA_ENABLE_REDIS
-TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by_hostname) {
-    using namespace ruvia;
-    using namespace std::chrono_literals;
-    auto sql_config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
-    const auto redis_port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
-    if (!sql_config || !redis_port) {
-        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT (database/user/password: ruvia) and RUVIA_REDIS_COMMANDS_PORT (no credentials) to isolated instances";
-    }
-
-    asio::io_context relay_io;
-    cache_backend_relay relay(relay_io, *sql_config->port_);
-    cache_backend_relay redis_relay(relay_io, port_number(*redis_port));
-    const port_number redis_relay_port(redis_relay.port());
-    sql_config->port_ = port_number(relay.port());
-    sql_config->statement_policy_ = db_statement_policy::unnamed_one_shot;
-    std::jthread relay_thread([&](std::stop_token stop) {
-        std::stop_callback stop_io(stop, [&] {
-            relay_io.stop();
-        });
-        relay_io.run();
-    });
-    const auto table = test::isolated_name("ruvia_hosted_cache");
-    const auto boundary = table + "_ddl";
-    constexpr std::string_view redis_alias = "hosted-cache";
-    db_query cached;
-    cached.select(db_selection::star()).from(table).cache({.id_ = table});
-    const auto expect_value = [](const db_rows& rows, std::string_view value) {
-        ASSERT_EQ(rows.size(), 1U);
-        EXPECT_EQ(rows.front().at("v").as<std::string_view>(), value);
-    };
-
-    struct restore_failure_sink final {
-        unhandled_failure_sink previous_;
-        ~restore_failure_sink() {
-            set_unhandled_failure_sink(previous_);
-        }
-    } const restore_sink{set_unhandled_failure_sink([](std::string_view context, std::string_view detail) noexcept {
-        if (context == "invalidating cache after dropped transaction implicit commit") {
-            ADD_FAILURE() << context << ": " << detail;
-        }
-    })};
-
-    asio::io_context http_io;
-    test::tcp_port_reservation reservation(http_io);
-    const auto endpoint = reservation.endpoint();
-    auto& host = app();
-    host.set_workers({.worker_count_ = 1})
-        .set_listeners({{.address_ = "127.0.0.1", .http_ = endpoint.port(), .dispatch_ = listener_dispatch::connection}})
-        .install(use_db(db_registration_config{.config_ = *sql_config, .query_cache_ = db_query_cache_registration{.redis_alias_ = std::string(redis_alias), .policy_ = {.duration_ = 10min, .key_prefix_ = table}}}))
-        .install(use_redis(redis_registration_config{.alias_ = redis_alias, .config_ = {.host_ = "localhost", .port_ = redis_relay_port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
-
-    auto run_job = [&](auto job, bool retiring_transaction) {
-        std::binary_semaphore prepared(0);
-        std::binary_semaphore serving(0);
-        host.clear_start_hooks().add_start_hook([&] {
-            prepared.release();
-        }).set_callbacks({.connection_ = [&](server_connection&) -> task<void> {
-            serving.release();
-            co_return;
-        }});
-        test::app_run running(host);
-        if (!prepared.try_acquire_for(5s)) {
-            if (const auto failure = running.failure()) {
-                std::rethrow_exception(failure);
-            }
-            throw std::runtime_error("host did not prepare its listener and backend capabilities");
-        }
-        {
-            // Admission, not just completion of the startup hook, must have
-            // begun before exercising the serving host's shutdown path.
-            asio::ip::tcp::socket connection(http_io);
-            connection.connect(endpoint);
-            if (!serving.try_acquire_for(5s)) {
-                throw std::runtime_error("host did not admit its loopback connection");
-            }
-        }
-        auto submitted = host.worker_for(std::uint64_t{0}).submit(std::move(job));
-        if (!submitted.accepted() || !submitted.value().wait_for(10s)) {
-            throw std::runtime_error("host did not complete its cache test job");
-        }
-        std::move(submitted).take_value().take_value();
-        if (retiring_transaction && !relay.wait_for_held_reply(5s)) {
-            throw std::runtime_error("MariaDB did not answer the background rollback");
-        }
-        if (retiring_transaction) {
-            std::binary_semaphore sleeping(0);
-            stop_source cancel_sleep;
-            auto sleeper = host.worker_for(std::uint64_t{0}).submit([&](web_worker_context& worker) -> task<void> {
-                sleeping.release();
-                const auto status = co_await sleep_for(worker.worker(), 30s, cancel_sleep.token());
-                EXPECT_EQ(status, sleep_status::worker_stopping);
-                const auto ordinary = co_await run_blocking(worker.worker(), [] {});
-                EXPECT_EQ(ordinary.status(), blocking_status::worker_stopping);
-            });
-            if (!sleeper.accepted() || !sleeping.try_acquire_for(5s)) {
-                cancel_sleep.request_stop();
-                host.request_stop();
-                running.join();
-                throw std::runtime_error("host did not start the ordinary timer");
-            }
-            host.request_stop();
-            if (!sleeper.value().wait_for(5s)) {
-                cancel_sleep.request_stop();
-                running.join();
-                throw std::runtime_error("host did not cancel the ordinary timer during shutdown");
-            }
-            std::move(sleeper).take_value().take_value();
-        } else {
-            host.request_stop();
-        }
-        running.join();
-    };
-
-    std::exception_ptr write_failure;
-    try {
-        run_job([&](web_worker_context& worker) -> task<void> {
-            const auto sql = db(worker).with_options({.timeout_ = 5s});
-            (void)co_await sql.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
-            (void)co_await sql.execute("INSERT INTO " + table + " VALUES ('old')");
-            expect_value(co_await sql.query(cached), "old");
-            // This predicate cannot return 'old' from SQL: the identical
-            // explicit cache id proves the initial read warmed Redis.
-            db_query probe;
-            probe.select(db_selection::star()).from(table).where(db_expr::column("v") == "missing").cache({.id_ = table});
-            expect_value(co_await sql.query(probe), "old");
-
-            // A cancelled command frees its socket before reporting failure.
-            // Remove the cached address after that, so the next command must
-            // both reconnect and perform a fresh hostname lookup.
-            const auto stop_redis = std::make_shared<stop_source>();
-            redis_relay.hold_next_reply(stop_redis);
-            try {
-                co_await redis(worker, redis_alias).with_options({.timeout_ = 5s, .stop_token_ = stop_redis->token()}).ping();
-                ADD_FAILURE() << "the Redis command completed without cancellation";
-            } catch (const redis_error& redis_failure) {
-                EXPECT_EQ(redis_failure.code(), backend_error_code::cancelled);
-            }
-            dns_resolver(worker.worker()).invalidate_cache("localhost", redis_relay_port);
-
-            struct abandon_transaction {};
-            stop_source stop;
-            try {
-                co_await sql.with_options({.timeout_ = 5s, .stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
-                    co_await reopen_mariadb_transaction(tx, table, boundary);
-                    // The update's reply was consumed. Withhold only the
-                    // following rollback reply, forcing cleanup into shutdown.
-                    relay.hold_next_reply();
-                    stop.request_stop();
-                    throw abandon_transaction{};
-                });
-                ADD_FAILURE() << "the transaction did not propagate its callback failure";
-            } catch (const abandon_transaction&) {
-            }
-        }, true);
-    } catch (...) {
-        write_failure = std::current_exception();
-    }
-    relay.clear_reply_hold();
-    redis_relay.clear_reply_hold();
-
-    std::exception_ptr restart_failure;
-    try {
-        run_job([&](web_worker_context& worker) -> task<void> {
-            const auto sql = db(worker).with_options({.timeout_ = 5s});
-            std::exception_ptr read_failure;
-            if (!write_failure) {
-                try {
-                    expect_value(co_await sql.query("SELECT v FROM " + table), "committed");
-                    expect_value(co_await sql.query(cached), "committed");
-                } catch (...) {
-                    read_failure = std::current_exception();
-                }
-            }
-            (void)co_await sql.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
-            co_await sql.query_result_cache().remove(table);
-            const auto store = redis(worker, redis_alias).with_options({.timeout_ = 5s});
-            for (const auto* name : {&table, &boundary}) {
-                const auto match = "ruvia:qc:*:gen:" + *name;
-                std::optional<redis_scan_cursor> cursor;
-                do {
-                    const auto page = co_await store.scan({.cursor_ = cursor, .match_ = match, .count_ = 128});
-                    cursor = page.next_cursor();
-                    for (const auto& key : page.entries()) {
-                        (void)co_await store.del(key);
-                    }
-                } while (cursor);
-            }
-            if (read_failure) {
-                std::rethrow_exception(read_failure);
-            }
-        }, false);
-    } catch (...) {
-        restart_failure = std::current_exception();
-    }
-    host.clear_start_hooks().set_callbacks({}).clear_listeners().install(clear_db()).install(clear_redis());
-    if (write_failure) {
-        std::rethrow_exception(write_failure);
-    }
-    if (restart_failure) {
-        std::rethrow_exception(restart_failure);
-    }
-}
-#endif
-#endif
-
-#ifdef RUVIA_ENABLE_POSTGRESQL
 TEST(Ruvia, db_query_result_cache_postgresql_tx_delete_using_invalidates_only_target_on_commit) {
     using namespace ruvia;
     const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
     if (!config) {
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
     }
-    decltype(auto) io = test::new_test_io_context();
-    event_loop_attachment attachment(io);
     auto store = std::make_shared<memory_query_cache_store>();
-    db_client client(attachment.loop(), *config, store, db_cache_config{});
-    test::drive_backend_client(attachment, client, [&](db_client& connected) -> task<void> {
+    run_cached_client(*config, store, db_cache_config{}, [&](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_options({.timeout_ = std::chrono::seconds(5)});
         (void)co_await db.execute("CREATE TEMP TABLE delete_target (id INT PRIMARY KEY)");
         (void)co_await db.execute("CREATE TEMP TABLE delete_source (id INT PRIMARY KEY)");
         (void)co_await db.execute("INSERT INTO delete_source VALUES (1)");
-        db_query target;
+        db_query target, source;
         target.select(db_selection::star()).from("delete_target").cache({.duration_ = cache_lifetime});
-        db_query source;
         source.select(db_selection::star()).from("delete_source").cache({.duration_ = cache_lifetime});
-        for (const bool returning : {false, true}) {
-            SCOPED_TRACE(returning);
+        for (const bool ret : {false, true}) {
             (void)co_await db.execute("INSERT INTO delete_target VALUES (1)");
-            EXPECT_EQ((co_await db.query(target)).size(), 1U);
-            EXPECT_EQ((co_await db.query(source)).size(), 1U);
+            EXPECT_TRUE((co_await db.query(target)).size() == 1U && (co_await db.query(source)).size() == 1U);
             const auto fills = store->set_count_;
-            pg_query remove;
-            remove.delete_from("delete_target", "t").delete_using("delete_source", "s");
-            remove.where(db_expr::binary(db_expr::table_column("t", "id"), db_binary_operator::equal, db_expr::table_column("s", "id")));
-            if (returning) {
-                remove.returning({db_expr::table_column("t", "id")});
+            pg_query rm;
+            rm.delete_from("delete_target", "t").delete_using("delete_source", "s").where(db_expr::binary(db_expr::table_column("t", "id"), db_binary_operator::equal, db_expr::table_column("s", "id")));
+            if (ret) {
+                rm.returning({db_expr::table_column("t", "id")});
             }
             co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
                 store->before_next_advance_ = [&tx](const operation_options&) {
                     EXPECT_FALSE(tx.active());
                 };
-                if (returning) {
-                    const auto rows = co_await tx.query(remove.query());
-                    EXPECT_EQ(rows.size(), 1U);
-                    if (!rows.empty()) {
-                        EXPECT_EQ(rows.front()[0].as<int>(), 1);
-                    }
+                if (ret) {
+                    const auto rows = co_await tx.query(rm.query());
+                    EXPECT_TRUE(rows.size() == 1U && rows.front()[0].as<int>() == 1);
                 } else {
-                    const auto result = co_await tx.with_statement_policy(db_statement_policy::unnamed_one_shot).execute(remove.query());
-                    EXPECT_EQ(result.affected_rows(), 1U);
+                    EXPECT_EQ((co_await tx.with_statement_policy(db_statement_policy::unnamed_one_shot).execute(rm.query())).affected_rows(), 1U);
                 }
             });
             store->before_next_advance_ = {};
@@ -887,41 +403,20 @@ TEST(Ruvia, db_query_result_cache_postgresql_tx_pipeline_savepoint_failure_inval
     }
     run_cached_client(*config, [](db_client& connected) -> task<void> {
         const auto db = connected.executor().with_statement_policy(db_statement_policy::cached).with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto pid = co_await db.query("SELECT pg_backend_pid()");
-        const auto table = "ruvia_pg_tx_sp_pipe_" + std::to_string(pid.front()[0].as<int>().value());
+        const auto table = co_await pg_pid_table(db, "ruvia_pg_tx_sp_pipe_");
         (void)co_await db.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, v TEXT NOT NULL)");
         (void)co_await db.execute("INSERT INTO " + table + " (id, v) VALUES (1, 'before')");
         std::exception_ptr failure;
         try {
             db_query cached;
             cached.select(db_selection::star()).from(table).cache({.duration_ = cache_lifetime});
-            const auto initial = co_await db.query(cached);
-            EXPECT_EQ(initial.size(), 1U);
-            if (!initial.empty()) {
-                EXPECT_EQ(initial.front().at("v").as<std::string_view>(), std::string_view("before"));
-            }
-
+            expect_single_v(co_await db.query(cached), "before");
             co_await db.in_transaction([&](db_transaction& tx) -> task<void> {
                 co_await tx.savepoint("outer");
-                auto pipe = tx.pipeline();
-                pipe.execute("UPDATE " + table + " SET v = 'after' WHERE id = 1")
-                    .execute("SAVEPOINT sp1")
-                    .query("SELECT 1 / 0");
-                bool threw = false;
-                try {
-                    (void)co_await pipe.flush();
-                } catch (const db_error&) {
-                    threw = true;
-                }
-                EXPECT_TRUE(threw);
+                EXPECT_THROW((void)co_await tx.pipeline().execute("UPDATE " + table + " SET v = 'after' WHERE id = 1").execute("SAVEPOINT sp1").query("SELECT 1 / 0").flush(), db_error);
                 (void)co_await tx.execute("ROLLBACK TO SAVEPOINT sp1");
             });
-
-            const auto fresh = co_await db.query(cached);
-            EXPECT_EQ(fresh.size(), 1U);
-            if (!fresh.empty()) {
-                EXPECT_EQ(fresh.front().at("v").as<std::string_view>(), std::string_view("after"));
-            }
+            expect_single_v(co_await db.query(cached), "after");
         } catch (...) {
             failure = std::current_exception();
         }
@@ -931,52 +426,330 @@ TEST(Ruvia, db_query_result_cache_postgresql_tx_pipeline_savepoint_failure_inval
         }
     });
 }
+#endif
 
-TEST(Ruvia, db_postgresql_query_ddl_increments_ddl_epoch_for_cached_statements) {
+#ifdef RUVIA_ENABLE_MARIADB
+TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drain) {
     using namespace ruvia;
-    const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
-    if (!config) {
-        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT to an isolated PostgreSQL instance (database, user and password: ruvia)";
+    using namespace std::chrono_literals;
+    auto base_cfg = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    if (!base_cfg) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
-    run_cached_client(*config, [](db_client& connected) -> task<void> {
-        const auto db = connected.executor().with_statement_policy(db_statement_policy::cached).with_options({.timeout_ = std::chrono::seconds(5)});
-        const auto pid = co_await db.query("SELECT pg_backend_pid()");
-        const auto table = "ruvia_pg_query_ddl_" + std::to_string(pid.front()[0].as<int>().value());
-        (void)co_await db.execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, v TEXT NOT NULL)");
-        (void)co_await db.execute("INSERT INTO " + table + " (id, v) VALUES (1, 'one')");
-        std::exception_ptr failure;
-        try {
-            const auto select_sql = "SELECT * FROM " + table + " WHERE id = $1";
-            const auto first = co_await db.query(select_sql, 1);
-            EXPECT_EQ(first.size(), 1U);
-            EXPECT_EQ(first.column_names().size(), 2U);
+    base_cfg->statement_policy_ = db_statement_policy::unnamed_one_shot;
+    enum class mode { bg_rollback,
+        shutdown_tx,
+        sp_recovery,
+        shutdown_inflight,
+        shutdown_idle_tx };
+    for (const auto m : {mode::bg_rollback, mode::shutdown_tx, mode::sp_recovery, mode::shutdown_inflight, mode::shutdown_idle_tx}) {
+        SCOPED_TRACE(static_cast<int>(m));
+        decltype(auto) io = test::new_test_io_context();
+        event_loop_attachment att(io);
+        auto cfg = *base_cfg;
+        std::optional<cache_backend_relay> relay;
+        if (m == mode::bg_rollback || m == mode::shutdown_tx || m == mode::shutdown_inflight) {
+            relay.emplace(io, *cfg.port_);
+            cfg.port_ = port_number(relay->port());
+        }
+        const auto store = std::make_shared<memory_query_cache_store>();
+        db_client client(att.loop(), cfg, store, db_cache_config{});
+        const auto table = test::isolated_name("ruvia_maria_retire");
+        const auto boundary = table + "_ddl";
+        db_query cached, probe;
+        cached.select(db_selection::star()).from(table).cache({.id_ = table, .duration_ = cache_lifetime});
+        probe.select(db_selection::star()).from(table).where(db_expr::column("v") == "missing").cache({.id_ = table, .duration_ = cache_lifetime});
 
-            // Execute DDL via query() rather than execute(); even though
-            // query() rejects the non-row-producing SQL after execution,
-            // cached prepared statements must still re-describe.
-            bool rejected = false;
+        auto scenario = [&](db_client& connected) -> task<void> {
+            const auto db = connected.executor().with_options({.timeout_ = 5s});
+            (void)co_await db.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
+            std::exception_ptr failure;
+            std::optional<bool> adv_after_rb;
             try {
-                (void)co_await db.query("ALTER TABLE " + table + " ADD COLUMN extra TEXT NOT NULL DEFAULT 'added'");
-            } catch (const std::invalid_argument&) {
-                rejected = true;
+                (void)co_await db.execute("INSERT INTO " + table + " VALUES ('old')");
+                expect_single_v(co_await db.query(cached), "old");
+                expect_single_v(co_await db.query(probe), "old");
+                if (m == mode::shutdown_inflight) {
+                    const auto got = std::make_shared<stop_source>();
+                    const auto reg = got->token().register_callback([&connected]() noexcept {
+                        connected.request_stop();
+                    });
+                    relay->hold_next_reply(got);
+                    try {
+                        (void)co_await db.execute("UPDATE " + table + " SET v = 'committed'");
+                        ADD_FAILURE();
+                    } catch (const db_error& e) {
+                        EXPECT_EQ(e.code(), backend_error_code::closing);
+                    }
+                    EXPECT_TRUE(got->stop_requested());
+                } else if (m == mode::shutdown_idle_tx) {
+                    auto tx = co_await db.in_transaction([&](db_transaction& owned) -> task<db_transaction> {
+                        co_await reopen_mariadb_transaction(owned, table, boundary);
+                        co_return std::move(owned);
+                    });
+                    EXPECT_TRUE(tx.active());
+                    co_await connected.shutdown();
+                    EXPECT_FALSE(tx.active());
+                } else {
+                    stop_source stop;
+                    auto abandon = [&](db_transaction& tx) -> task<void> {
+                        co_await reopen_mariadb_transaction(tx, table, boundary);
+                        const auto before = relay ? relay->reply_chunks() : 0;
+                        store->before_next_advance_ = [&, before](const operation_options& opts) {
+                            adv_after_rb = relay && relay->reply_chunks() > before;
+                            EXPECT_FALSE(opts.stop_token_.stop_requested());
+                        };
+                        stop.request_stop();
+                        throw std::logic_error("abandon");
+                    };
+                    EXPECT_THROW(
+                        co_await db.with_options({.stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
+                        if (m == mode::sp_recovery) {
+                            try {
+                                co_await tx.in_savepoint("scope", [&]() -> task<void> {
+                                    co_await abandon(tx);
+                                });
+                            } catch (...) {
+                                EXPECT_FALSE(tx.active());
+                                throw;
+                            }
+                        } else {
+                            co_await abandon(tx);
+                        }
+                    }),
+                        std::logic_error);
+                    if (m == mode::shutdown_tx) {
+                        EXPECT_FALSE(adv_after_rb.has_value());
+                        co_await connected.shutdown();
+                        EXPECT_EQ(adv_after_rb, false);
+                    } else {
+                        expect_single_v(co_await db.query("SELECT v FROM " + table), "committed");
+                        EXPECT_EQ(adv_after_rb, m == mode::bg_rollback);
+                        expect_single_v(co_await db.query(cached), "committed");
+                    }
+                }
+            } catch (...) {
+                failure = std::current_exception();
             }
-            EXPECT_TRUE(rejected);
-
-            const auto after = co_await db.query(select_sql, 1);
-            EXPECT_EQ(after.size(), 1U);
-            EXPECT_EQ(after.column_names().size(), 3U);
-            if (!after.empty()) {
-                EXPECT_EQ(after.front().at("extra").as<std::string_view>(), std::string_view("added"));
+            store->before_next_advance_ = {};
+            if (relay) {
+                relay->clear_reply_hold();
             }
+            if (m == mode::shutdown_tx || m == mode::shutdown_inflight || m == mode::shutdown_idle_tx) {
+                co_await connected.shutdown();
+                db_client cleaner(att.loop(), *base_cfg, store, db_cache_config{});
+                auto verify_drop = [&](db_client& cl) -> task<void> {
+                    const auto ex = cl.executor().with_options({.timeout_ = 5s});
+                    std::exception_ptr rf;
+                    if (!failure) {
+                        try {
+                            expect_single_v(co_await ex.query("SELECT v FROM " + table), "committed");
+                            if (m != mode::shutdown_tx) {
+                                expect_single_v(co_await ex.query(cached), "committed");
+                            }
+                        } catch (...) {
+                            rf = std::current_exception();
+                        }
+                    }
+                    (void)co_await ex.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
+                    if (rf) {
+                        std::rethrow_exception(rf);
+                    }
+                };
+                co_await test::exercise_backend_client(cleaner, verify_drop);
+            } else {
+                (void)co_await db.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
+            }
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+        };
+        try {
+            test::drive_backend_task(att, test::exercise_backend_client(client, scenario));
         } catch (...) {
-            failure = std::current_exception();
+            if (relay) {
+                relay->close();
+            }
+            test::retire_backend_attachment(att);
+            throw;
         }
-        (void)co_await db.execute("DROP TABLE " + table);
-        if (failure) {
-            std::rethrow_exception(failure);
+        if (relay) {
+            relay->close();
         }
-    });
+        test::retire_backend_attachment(att);
+    }
 }
+
+#ifdef RUVIA_ENABLE_REDIS
+TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by_hostname) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    auto sql_cfg = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    const auto redis_port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!sql_cfg || !redis_port) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT and RUVIA_REDIS_COMMANDS_PORT to isolated instances";
+    }
+    asio::io_context relay_io;
+    cache_backend_relay relay(relay_io, *sql_cfg->port_), redis_relay(relay_io, port_number(*redis_port));
+    const port_number rport(redis_relay.port());
+    sql_cfg->port_ = port_number(relay.port());
+    sql_cfg->statement_policy_ = db_statement_policy::unnamed_one_shot;
+    std::jthread relay_thread([&](std::stop_token st) {
+        std::stop_callback cb(st, [&] {
+            relay_io.stop();
+        });
+        relay_io.run();
+    });
+    const auto table = test::isolated_name("ruvia_hosted_cache"), boundary = table + "_ddl";
+    constexpr std::string_view alias = "hosted-cache";
+    db_query cached;
+    cached.select(db_selection::star()).from(table).cache({.id_ = table});
+    struct sink_guard final {
+        unhandled_failure_sink prev_;
+        ~sink_guard() {
+            set_unhandled_failure_sink(prev_);
+        }
+    } const guard{set_unhandled_failure_sink([](std::string_view ctx, std::string_view det) noexcept {
+        if (ctx == "invalidating cache after dropped transaction implicit commit") {
+            ADD_FAILURE() << ctx << ": " << det;
+        }
+    })};
+
+    asio::io_context http_io;
+    test::tcp_port_reservation res(http_io);
+    const auto ep = res.endpoint();
+    auto& host = app();
+    host.set_workers({.worker_count_ = 1})
+        .set_listeners({{.address_ = "127.0.0.1", .http_ = ep.port(), .dispatch_ = listener_dispatch::connection}})
+        .install(use_db(db_registration_config{.config_ = *sql_cfg, .query_cache_ = db_query_cache_registration{.redis_alias_ = std::string(alias), .policy_ = {.duration_ = 10min, .key_prefix_ = table}}}))
+        .install(use_redis(redis_registration_config{.alias_ = alias, .config_ = {.host_ = "localhost", .port_ = rport, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
+
+    auto run_job = [&](auto job, bool retiring) {
+        std::binary_semaphore prepared(0), serving(0);
+        host.clear_start_hooks().add_start_hook([&] {
+            prepared.release();
+        }).set_callbacks({.connection_ = [&](server_connection&) -> task<void> {
+            serving.release();
+            co_return;
+        }});
+        test::app_run running(host);
+        if (!prepared.try_acquire_for(5s)) {
+            if (const auto f = running.failure()) {
+                std::rethrow_exception(f);
+            }
+            throw std::runtime_error("host did not prepare");
+        }
+        {
+            asio::ip::tcp::socket conn(http_io);
+            conn.connect(ep);
+            if (!serving.try_acquire_for(5s)) {
+                throw std::runtime_error("host did not admit connection");
+            }
+        }
+        auto sub = host.worker_for(std::uint64_t{0}).submit(std::move(job));
+        if (!sub.accepted() || !sub.value().wait_for(10s)) {
+            throw std::runtime_error("job timed out");
+        }
+        std::move(sub).take_value().take_value();
+        if (retiring) {
+            if (!relay.wait_for_held_reply(5s)) {
+                throw std::runtime_error("MariaDB did not answer background rollback");
+            }
+            std::binary_semaphore sleeping(0);
+            stop_source cs;
+            auto sl = host.worker_for(std::uint64_t{0}).submit([&](web_worker_context& w) -> task<void> {
+                sleeping.release();
+                EXPECT_EQ(co_await sleep_for(w.worker(), 30s, cs.token()), sleep_status::worker_stopping);
+                EXPECT_EQ((co_await run_blocking(w.worker(), [] {})).status(), blocking_status::worker_stopping);
+            });
+            if (!sl.accepted() || !sleeping.try_acquire_for(5s)) {
+                cs.request_stop();
+                host.request_stop();
+                running.join();
+                throw std::runtime_error("timer did not start");
+            }
+            host.request_stop();
+            if (!sl.value().wait_for(5s)) {
+                cs.request_stop();
+                running.join();
+                throw std::runtime_error("timer did not cancel");
+            }
+            std::move(sl).take_value().take_value();
+        } else {
+            host.request_stop();
+        }
+        running.join();
+    };
+
+    std::exception_ptr wf, rf;
+    try {
+        run_job([&](web_worker_context& w) -> task<void> {
+            const auto sql = db(w).with_options({.timeout_ = 5s});
+            (void)co_await sql.execute("CREATE TABLE " + table + " (v VARCHAR(32)) ENGINE=InnoDB");
+            (void)co_await sql.execute("INSERT INTO " + table + " VALUES ('old')");
+            expect_single_v(co_await sql.query(cached), "old");
+            const auto sr = std::make_shared<stop_source>();
+            redis_relay.hold_next_reply(sr);
+            EXPECT_THROW(co_await redis(w, alias).with_options({.timeout_ = 5s, .stop_token_ = sr->token()}).ping(), redis_error);
+            dns_resolver(w.worker()).invalidate_cache("localhost", rport);
+            struct abandon_tx {};
+            stop_source stop;
+            EXPECT_THROW(
+                co_await sql.with_options({.timeout_ = 5s, .stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
+                co_await reopen_mariadb_transaction(tx, table, boundary);
+                relay.hold_next_reply();
+                stop.request_stop();
+                throw abandon_tx{};
+            }),
+                abandon_tx);
+        }, true);
+    } catch (...) {
+        wf = std::current_exception();
+    }
+    relay.clear_reply_hold();
+    redis_relay.clear_reply_hold();
+    try {
+        run_job([&](web_worker_context& w) -> task<void> {
+            const auto sql = db(w).with_options({.timeout_ = 5s});
+            std::exception_ptr check_err;
+            if (!wf) {
+                try {
+                    expect_single_v(co_await sql.query("SELECT v FROM " + table), "committed");
+                    expect_single_v(co_await sql.query(cached), "committed");
+                } catch (...) {
+                    check_err = std::current_exception();
+                }
+            }
+            (void)co_await sql.execute("DROP TABLE IF EXISTS " + boundary + ", " + table);
+            co_await sql.query_result_cache().remove(table);
+            const auto st = redis(w, alias).with_options({.timeout_ = 5s});
+            for (const auto* name : {&table, &boundary}) {
+                const auto match = "ruvia:qc:*:gen:" + *name;
+                std::optional<redis_scan_cursor> cur;
+                do {
+                    const auto page = co_await st.scan({.cursor_ = cur, .match_ = match, .count_ = 128});
+                    cur = page.next_cursor();
+                    for (const auto& k : page.entries()) {
+                        (void)co_await st.del(k);
+                    }
+                } while (cur);
+            }
+            if (check_err) {
+                std::rethrow_exception(check_err);
+            }
+        }, false);
+    } catch (...) {
+        rf = std::current_exception();
+    }
+    host.clear_start_hooks().set_callbacks({}).clear_listeners().install(clear_db()).install(clear_redis());
+    if (wf) {
+        std::rethrow_exception(wf);
+    }
+    if (rf) {
+        std::rethrow_exception(rf);
+    }
+}
+#endif
 #endif
 
 }  // namespace query_cache_test

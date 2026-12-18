@@ -507,7 +507,7 @@ TEST(Ruvia, model_json_strict_fields_direct_conversion_and_rule_execution_timing
 
 TEST(Ruvia, model_json_dynamic_defaults_escaping_rebasing_and_borrow_retention) {
     using namespace std::string_view_literals;
-    for (const auto& [tokens, expected_arr] : {std::pair<std::initializer_list<std::string_view>, std::string_view>{{"null"}, "[null]"}, std::pair<std::initializer_list<std::string_view>, std::string_view>{{"null", "true", "null", R"("text")"}, R"([null,true,null,"text"])"}}) {
+    for (const auto& [tokens, expected_arr] : std::array<std::pair<std::vector<std::string_view>, std::string_view>, 2>{{{{"null"}, "[null]"}, {{"null", "true", "null", R"("text")"}, R"([null,true,null,"text"])"}}}) {
         codec_dynamic_sequences seq;
         for (const auto t : tokens) {
             if (t == "null") {

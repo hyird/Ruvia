@@ -797,17 +797,17 @@ TEST(Ruvia, asio_completion_as_awaitable_and_abandonment_contracts) {
             int rem = fail_at;
             bool entered = false;
             asio::io_context io;
-            asio::co_spawn(io, [&]() -> asio::awaitable<void> {
+            asio::co_spawn(io, [](int& r, bool& done) -> asio::awaitable<void> {
                 try {
-                    const auto res = co_await ruvia::as_awaitable([](int& r) -> ruvia::task<move_fail> {
-                        co_return r;
-                    }(rem));
-                    EXPECT_EQ(&res.rem_, &rem);
+                    const auto res = co_await ruvia::as_awaitable([](int& inner) -> ruvia::task<move_fail> {
+                        co_return inner;
+                    }(r));
+                    EXPECT_EQ(&res.rem_, &r);
                 } catch (const std::range_error&) {
-                    EXPECT_EQ(rem, -1);
+                    EXPECT_EQ(r, -1);
                 }
-                entered = true;
-            }(), [](std::exception_ptr e) {
+                done = true;
+            }(rem, entered), [](std::exception_ptr e) {
                 EXPECT_EQ(e, nullptr);
             });
             EXPECT_NO_THROW(io.run());

@@ -537,7 +537,11 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
             }
 #ifdef RUVIA_ENABLE_HTTP3
             const bool try_http3 = versions.http3_ && ((!versions.http1_ && !versions.http2_) || (!request.is_upgrade() && advertisement_inbox_.has_alt_svc()));
-            if (!try_http3 || !co_await execute_http3(request, deadlines, acquire_timeout, cancellation, *state_value, admission)) {
+            bool handled_http3 = false;
+            if (try_http3) {
+                handled_http3 = co_await execute_http3(request, deadlines, acquire_timeout, cancellation, *state_value, admission);
+            }
+            if (!handled_http3) {
 #endif
                 co_await execute_tcp_request(request, deadlines, acquire_timeout, cancellation, *state_value, admission);
 #ifdef RUVIA_ENABLE_HTTP3
@@ -848,7 +852,11 @@ task<void> http_client_pool::execute_tcp_request(const http_client_request_stora
     if (co_await connection.execute_http2(request, deadlines, acquire_timeout, stop, state_value)) {
         co_return;
     }
-    if (!prefers_http11() || !co_await execute_http1(connection, request, deadlines, acquire_timeout, stop, state_value, connection.generation_)) {
+    bool fallback_ok = false;
+    if (prefers_http11()) {
+        fallback_ok = co_await execute_http1(connection, request, deadlines, acquire_timeout, stop, state_value, connection.generation_);
+    }
+    if (!fallback_ok) {
         throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "upstream renegotiated the protocol repeatedly");
     }
 #endif

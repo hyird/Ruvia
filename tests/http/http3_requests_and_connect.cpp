@@ -32,11 +32,9 @@ using namespace ruvia::test::http3;
 static_assert(std::is_nothrow_move_constructible_v<ruvia::http_stream_request_head_event>);
 static_assert(!std::is_move_assignable_v<ruvia::http_stream_request_head_event>);
 
-using field_list = std::initializer_list<http3_wire_field>;
-
-[[nodiscard]] bool parses(field_list fields, bool stream_ended = true) {
+[[nodiscard]] bool parses(std::span<const http3_wire_field> fields, bool stream_ended = true) {
     http3_peers peers;
-    const auto received = receive_request(peers, std::span(fields.begin(), fields.size()), stream_ended);
+    const auto received = receive_request(peers, fields, stream_ended);
     if (received.head_.has_value()) {
         EXPECT_TRUE(received.log_.transport_actions_.empty());
         return true;
@@ -45,9 +43,9 @@ using field_list = std::initializer_list<http3_wire_field>;
     return false;
 }
 
-[[nodiscard]] std::optional<ruvia::http_server_expectation_plan> expectation_plan(field_list fields, bool stream_ended, ruvia::http_unsupported_expectation_policy policy) {
+[[nodiscard]] std::optional<ruvia::http_server_expectation_plan> expectation_plan(std::span<const http3_wire_field> fields, bool stream_ended, ruvia::http_unsupported_expectation_policy policy) {
     http3_peers peers;
-    const auto received = receive_request(peers, std::span(fields.begin(), fields.size()), stream_ended);
+    const auto received = receive_request(peers, fields, stream_ended);
     return received.head_ ? std::optional{received.head_->expectation_plan(policy)} : std::nullopt;
 }
 
@@ -206,7 +204,7 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
 
     // Valid & malformed RFC 9114 request head matrix.
     struct wire_case final {
-        field_list fields_;
+        std::vector<http3_wire_field> fields_;
         bool fin_;
         bool ok_;
     };
@@ -278,9 +276,9 @@ TEST(Ruvia, http3_server_resets_only_the_stream_of_a_semantically_malformed_requ
 }
 
 TEST(Ruvia, http3_request_head_plans_expectations_and_enforces_field_count_limit) {
-    const field_list continue_body{{":method", "PUT"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/object"}, {"content-length", "10"}, {"expect", "100-continue"}};
-    const field_list continue_empty{{":method", "PUT"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/object"}, {"expect", "100-continue"}};
-    const field_list unknown{{":method", "PUT"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/object"}, {"content-length", "10"}, {"expect", "x-unknown-expectation"}};
+    const auto continue_body = std::to_array<http3_wire_field>({{":method", "PUT"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/object"}, {"content-length", "10"}, {"expect", "100-continue"}});
+    const auto continue_empty = std::to_array<http3_wire_field>({{":method", "PUT"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/object"}, {"expect", "100-continue"}});
+    const auto unknown = std::to_array<http3_wire_field>({{":method", "PUT"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/object"}, {"content-length", "10"}, {"expect", "x-unknown-expectation"}});
     EXPECT_EQ(expectation_plan(continue_body, false, ruvia::http_unsupported_expectation_policy::reject), ruvia::http_server_expectation_plan::send_continue);
     EXPECT_EQ(expectation_plan(continue_empty, true, ruvia::http_unsupported_expectation_policy::reject), ruvia::http_server_expectation_plan::no_action);
     EXPECT_EQ(expectation_plan(unknown, false, ruvia::http_unsupported_expectation_policy::reject), ruvia::http_server_expectation_plan::reject_unsupported);

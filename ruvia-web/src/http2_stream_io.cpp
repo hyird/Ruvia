@@ -603,8 +603,10 @@ task<void> http2_sans_io_response_stream_sink::finish_stream_response(const http
         if (result_value == http_finish_status::invalid_message) {
             throw std::invalid_argument("HTTP/2 response cannot end: incomplete Content-Length or oversized trailer section");
         }
-        if (result_value == http_finish_status::backpressured && co_await await_http2_send_window(connection_, stream_id_, &signal_)) {
-            continue;
+        if (result_value == http_finish_status::backpressured) {
+            if (co_await await_http2_send_window(connection_, stream_id_, &signal_)) {
+                continue;
+            }
         }
         throw_if_terminated();
         throw inbound_transport_error(std::make_error_code(std::errc::connection_reset), reset_error_message);

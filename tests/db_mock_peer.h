@@ -99,7 +99,6 @@ public:
         std::string local_infile_{};
         bool error_after_rows_{false};
         std::vector<std::pair<std::string, std::string>> tracked_{};
-        std::vector<maria_column> prepare_columns_{};
         std::size_t row_end_hold_{0};
         std::size_t procedure_status_hold_{0};
     };

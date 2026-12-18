@@ -289,8 +289,6 @@ if(RUVIA_BUILD_WEB)
     ruvia_link_controllers(ruvia_app_startup ruvia_test_connection_controller)
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
-        # Owns a Redis-backed session application and an isolated stateful peer.
-        ruvia_add_db_test(ruvia_session_tests 30 web/db/redis_session.cpp)
     else()
         ruvia_add_web_test(ruvia_app_lifecycle 60 web/app/lifecycle.cpp)
     endif()
@@ -407,22 +405,13 @@ endif()
 
 if(RUVIA_BUILD_DB)
     if(RUVIA_ENABLE_MARIADB OR RUVIA_ENABLE_POSTGRESQL)
-        set(_ruvia_db_offline_sources
-            web/db/cache_invalidation_offline.cpp
-            web/db/query_compiler.cpp
-        )
-        if(RUVIA_ENABLE_POSTGRESQL)
-            list(APPEND _ruvia_db_offline_sources
-                web/db/query_pg_compiler.cpp
-            )
-        endif()
-        ruvia_add_db_test(ruvia_db_offline_tests 120 ${_ruvia_db_offline_sources})
-
         set(_ruvia_db_sql_sources
             web/db/cache_invalidation_live.cpp
+            web/db/cache_invalidation_offline.cpp
             web/db/entity.cpp
             web/db/pool.cpp
             web/db/pool_migrator_and_tls.cpp
+            web/db/query_compiler.cpp
             web/db/query_live.cpp
             web/db/repository.cpp
             web/db/repository_builders.cpp
@@ -439,9 +428,10 @@ if(RUVIA_BUILD_DB)
             list(APPEND _ruvia_db_sql_sources
                 web/db/pipeline.cpp
                 web/db/pipeline_live_types.cpp
+                web/db/query_pg_compiler.cpp
             )
         endif()
-        ruvia_add_db_test(ruvia_db_sql_tests 300 ${_ruvia_db_sql_sources})
+        ruvia_add_db_test(ruvia_db_sql_tests 360 ${_ruvia_db_sql_sources})
     endif()
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_redis_tests 240
@@ -451,6 +441,7 @@ if(RUVIA_BUILD_DB)
             web/db/redis_protocol_and_batches.cpp
             web/db/redis_repository.cpp
             web/db/redis_router.cpp
+            web/db/redis_session.cpp
             web/db/redis_subscription.cpp
         )
     endif()

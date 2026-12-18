@@ -74,7 +74,8 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
             co_return;
         }
         const auto huge = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()};
-        if ((mode == "writer" ? co_await w.sleep(huge, orig) : co_await ruvia::sleep_for(c.worker(), 10s, grp.token())) == ruvia::sleep_status::cancelled) {
+        const auto sleep_res = mode == "writer" ? co_await w.sleep(huge, orig) : co_await ruvia::sleep_for(c.worker(), 10s, grp.token());
+        if (sleep_res == ruvia::sleep_status::cancelled) {
             ctrs->cancelled.fetch_add(1);
         }
         if (orig.stop_requested()) {
@@ -105,12 +106,16 @@ void register_routes(ruvia::router& routes, const std::shared_ptr<counters>& ctr
         }
         const auto rx = co_await c.read_body_text_view();
         ctrs->body_complete.fetch_add(1);
-        if (!early && co_await w.commit() == ruvia::stream_commit_result::completed) {
-            co_return;
+        if (!early) {
+            if (co_await w.commit() == ruvia::stream_commit_result::completed) {
+                co_return;
+            }
         }
         co_await w.write(rx);
-        if (c.request().query("wait").has_value() && co_await ruvia::sleep_for(c.worker(), 10s, c.stop_token()) == ruvia::sleep_status::cancelled) {
-            ctrs->body_cancelled.fetch_add(1);
+        if (c.request().query("wait").has_value()) {
+            if (co_await ruvia::sleep_for(c.worker(), 10s, c.stop_token()) == ruvia::sleep_status::cancelled) {
+                ctrs->body_cancelled.fetch_add(1);
+            }
         }
     });
     routes.post("/disconnect/post-sse", [](ruvia::context& c) -> ruvia::task<void> {

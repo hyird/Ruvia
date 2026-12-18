@@ -126,7 +126,13 @@ task<void> static_root_runtime::refresh(stop_token stop) {
     }
     const auto owner = options_.document_root_.publisher()->state_;
     for (;;) {
-        if (!http_server_worker_running(state_) || co_await sleep_for(worker_, *interval, stop) != sleep_status::elapsed || !http_server_worker_running(state_)) {
+        if (!http_server_worker_running(state_)) {
+            co_return;
+        }
+        if (co_await sleep_for(worker_, *interval, stop) != sleep_status::elapsed) {
+            co_return;
+        }
+        if (!http_server_worker_running(state_)) {
             co_return;
         }
         std::erase_if(retired_, [](const generation_owner& generation) {
@@ -370,7 +376,13 @@ task<void> standalone_document_root_publisher_state::run_periodic(std::shared_pt
         co_return;
     }
     for (;;) {
-        if (stop.stop_requested() || !worker.accepting() || co_await sleep_for(worker, *interval, stop) != sleep_status::elapsed || stop.stop_requested() || !worker.accepting()) {
+        if (stop.stop_requested() || !worker.accepting()) {
+            co_return;
+        }
+        if (co_await sleep_for(worker, *interval, stop) != sleep_status::elapsed) {
+            co_return;
+        }
+        if (stop.stop_requested() || !worker.accepting()) {
             co_return;
         }
         (void)co_await refresh_async(self, worker, stop);

@@ -215,8 +215,8 @@ TEST(Ruvia, model_numeric_boundaries_syntax_overflow_and_nonfinite_emission) {
 
     auto flt = ruvia::parse_json<floating_nullable>(R"({"single":7,"real":9})").value(), flt_null = ruvia::parse_json<floating_nullable>(R"({"single":null,"real":null})").value();
     const auto reject_flt = [&]<ruvia::fixed_string field>(auto v) {
-        for (auto* m : {&flt, &flt_null}) {
-            EXPECT_THROW(m->set<field>(v), std::out_of_range);
+        for (floating_nullable* m : {&flt, &flt_null}) {
+            EXPECT_THROW(m->template set<field>(v), std::out_of_range);
         }
         EXPECT_TRUE(flt.get<"single">() == 7.0f && flt.get<"real">() == 9.0 && flt_null.is_null<"single">() && flt_null.is_null<"real">());
     };

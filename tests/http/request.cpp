@@ -652,7 +652,8 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     // Wire Accept-Encoding snapshot across absent, empty, wildcard, alias, and multi-line exclusion rules.
     for (const auto& [fields, identity, gzip, compress, ext] : std::array<std::tuple<std::string_view, bool, bool, bool, bool>, 9>{{{"", true, true, true, true}, {"Accept-Encoding:\r\n", true, false, false, false}, {"Accept-Encoding: identity;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0.4\r\n", true, true, true, true}, {"Accept-Encoding: *;q=0.4\r\naccept-encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0\r\n", false, false, false, true}, {"Accept-Encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0, *;q=0.4\r\n", false, false, false, true}, {"Accept-Encoding: *;q=0\r\naccept-encoding: identity;q=0.4, X-GZIP;q=0.6, X-COMPRESS;q=0.8\r\n", true, true, true, false}, {"Accept-Encoding:\r\naccept-encoding: x-gzip, x-compress\r\n", true, true, true, false}}}) {
-        const auto parsed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\n" + std::string(fields) + "\r\n");
+        const std::string wire = "GET / HTTP/1.1\r\nHost: example.test\r\n" + std::string(fields) + "\r\n";
+        const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete()) << fields;
         const auto& req = parsed.state_.request();
         const auto sel = http_response_coding_selection_for(req);
