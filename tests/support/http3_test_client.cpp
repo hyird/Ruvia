@@ -392,7 +392,7 @@ struct http3_test_client::impl final {
 
     [[nodiscard]] std::string describe_wait_failure() const {
         if (!connection_->closed()) {
-            return "timed out";
+            return "timed out (remote=" + server_.address().to_string() + ":" + std::to_string(server_.port()) + ", local=" + local_.address().to_string() + ":" + std::to_string(local_.port()) + ", tx=" + std::to_string(tx_datagrams_) + ", rx=" + std::to_string(rx_datagrams_) + ")";
         }
         if (const auto error = connection_->application_error()) {
             return "connection closed with HTTP/3 error " + std::to_string(static_cast<std::uint64_t>(*error));
@@ -483,6 +483,7 @@ struct http3_test_client::impl final {
 
     void receive_available(asio::ip::udp::socket& socket, asio::ip::udp::endpoint& local) {
         receive_udp_all(socket, input_, [&](std::span<const std::byte> packet) {
+            ++rx_datagrams_;
             if (!connection_->closed()) {
                 static_cast<void>(connection_->receive_datagram(path(local), NGTCP2_ECN_NOT_ECT, packet, quic_now()));
                 apply_early_rejection();
@@ -507,6 +508,7 @@ struct http3_test_client::impl final {
                 }
             }
             send_udp(*out, output.data(), result.written_bytes_, true);
+            ++tx_datagrams_;
         }
     }
 
@@ -625,6 +627,8 @@ struct http3_test_client::impl final {
     std::vector<std::byte> input_{};
     std::map<http_stream_id, stream_state> streams_{};
     std::vector<std::optional<http_stream_id>> goaway_ids_{};
+    std::size_t tx_datagrams_{0};
+    std::size_t rx_datagrams_{0};
     bool early_attempted_{false};
     bool early_rejected_{false};
     bool early_rejection_pending_{false};

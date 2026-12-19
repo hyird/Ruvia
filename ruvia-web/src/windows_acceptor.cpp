@@ -905,8 +905,8 @@ task<void> windows_acceptor::run_receives(udp_listener& listener) {
             message.Control.len = static_cast<ULONG>(control.size());
             const auto completion = co_await ruvia::async_asio<std::size_t>([&](auto handler) {
                 asio::windows::overlapped_ptr native(io_, std::move(handler));
-                DWORD received = 0;
-                const int result = transport->receive_message_(socket.native_handle(), &message, &received, native.get(), nullptr);
+                // Winsock requires lpdwNumberOfBytesRecvd to be NULL with lpOverlapped.
+                const int result = transport->receive_message_(socket.native_handle(), &message, nullptr, native.get(), nullptr);
                 const int error = result == 0 ? 0 : ::WSAGetLastError();
                 if (result == 0 || error == WSA_IO_PENDING) {
                     (void)native.release();

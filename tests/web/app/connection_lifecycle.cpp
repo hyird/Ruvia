@@ -359,13 +359,13 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
     for (const bool v6 : {false, true}) {
         worker_pool_fixture rt;
         asio::io_context io;
-        const auto lb = v6 ? asio::ip::address(asio::ip::address_v6::loopback()) : asio::ip::address(asio::ip::address_v4::loopback());
+        const auto any = v6 ? asio::ip::address(asio::ip::address_v6::any()) : asio::ip::address(asio::ip::address_v4::any());
         asio::ip::udp::socket udp_pick(io, v6 ? asio::ip::udp::v6() : asio::ip::udp::v4());
-        udp_pick.bind({lb, 0});
+        udp_pick.bind({any, 0});
         const auto udp_port = udp_pick.local_endpoint().port();
         udp_pick.close();
         asio::ip::tcp::acceptor tcp_pick(io, v6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4());
-        tcp_pick.bind({lb, 0});
+        tcp_pick.bind({any, 0});
         const auto tcp_port = tcp_pick.local_endpoint().port();
         tcp_pick.close();
 
@@ -397,11 +397,16 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
         rt.call0(server.start(rt.w0()));
         const std::vector<std::string> dsts = v6 ? std::vector<std::string>{"::1"} : std::vector<std::string>{"127.0.0.1", "127.0.0.2"};
         for (const auto& dst : dsts) {
-            ruvia::test::http3_test_client client({asio::ip::make_address(dst), udp_port}, identity.ca_file_, "localhost", 5s);
-            EXPECT_EQ(client.request("GET", "/").body_, dst);
-            client.migrate();
-            EXPECT_EQ(client.request("GET", "/migrated").body_, dst);
-            client.close();
+            try {
+                ruvia::test::http3_test_client client({asio::ip::make_address(dst), udp_port}, identity.ca_file_, "localhost", 5s);
+                EXPECT_EQ(client.request("GET", "/").body_, dst);
+                client.migrate();
+                EXPECT_EQ(client.request("GET", "/migrated").body_, dst);
+                client.close();
+            } catch (const std::exception& e) {
+                ADD_FAILURE() << "v6=" << v6 << " dst=" << dst << " udp_port=" << udp_port << " tcp_port=" << tcp_port << " admitted=" << admitted.load() << " opened=" << opened.load() << " closed=" << closed_count.load() << " error=" << e.what();
+                throw;
+            }
         }
         rt.call0(server.shutdown(rt.w0()));
         EXPECT_TRUE(admitted.load() == dsts.size() && opened.load() == dsts.size() && closed_count.load() == opened.load());
