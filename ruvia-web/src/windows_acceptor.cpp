@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -1010,7 +1011,7 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
         message.Control.buf = control.data();
         const auto source = local.address();
         const bool ipv4 = remote.address().is_v4() || (remote.address().is_v6() && remote.address().to_v6().is_v4_mapped());
-        auto* header = reinterpret_cast<WSACMSGHDR*>(control.data());
+        WSACMSGHDR header{};
         if (ipv4) {
             asio::ip::address_v4::bytes_type address{};
             if (source.is_v4()) {
@@ -1025,10 +1026,11 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
             std::memcpy(&info.ipi_addr, address.data(), address.size());
             info.ipi_ifindex = interface_index;
             message.Control.len = static_cast<ULONG>(WSA_CMSG_SPACE(sizeof(info)));
-            header->cmsg_level = IPPROTO_IP;
-            header->cmsg_type = IP_PKTINFO;
-            header->cmsg_len = WSA_CMSG_LEN(sizeof(info));
-            std::memcpy(WSA_CMSG_DATA(header), &info, sizeof(info));
+            header.cmsg_level = IPPROTO_IP;
+            header.cmsg_type = IP_PKTINFO;
+            header.cmsg_len = WSA_CMSG_LEN(sizeof(info));
+            std::memcpy(control.data(), &header, sizeof(header));
+            std::memcpy(control.data() + WSA_CMSG_LEN(0), &info, sizeof(info));
         } else {
             if (!source.is_v6()) {
                 return;
@@ -1038,13 +1040,23 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
             std::memcpy(&info.ipi6_addr, address.data(), address.size());
             info.ipi6_ifindex = interface_index == 0 ? static_cast<ULONG>(source.to_v6().scope_id()) : interface_index;
             message.Control.len = static_cast<ULONG>(WSA_CMSG_SPACE(sizeof(info)));
-            header->cmsg_level = IPPROTO_IPV6;
-            header->cmsg_type = IPV6_PKTINFO;
-            header->cmsg_len = WSA_CMSG_LEN(sizeof(info));
-            std::memcpy(WSA_CMSG_DATA(header), &info, sizeof(info));
+            header.cmsg_level = IPPROTO_IPV6;
+            header.cmsg_type = IPV6_PKTINFO;
+            header.cmsg_len = WSA_CMSG_LEN(sizeof(info));
+            std::memcpy(control.data(), &header, sizeof(header));
+            std::memcpy(control.data() + WSA_CMSG_LEN(0), &info, sizeof(info));
         }
         DWORD sent = 0;
-        (void)transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr);
+        if (transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr) == SOCKET_ERROR) {
+            const int error = ::WSAGetLastError();
+            if (admitting() && error != WSAEWOULDBLOCK && error != WSAENOBUFS && error != WSAECONNRESET && error != WSAEHOSTUNREACH && error != WSAENETUNREACH && error != WSAENOTSOCK && error != WSAEINTR && error != WSAESHUTDOWN && error != WSAECONNABORTED && error != WSAENETRESET) {
+                try {
+                    const std::string detail = "WSASendMsg failed (wsa=" + std::to_string(error) + ", local=" + source.to_string() + ", remote=" + remote.address().to_string() + ":" + std::to_string(remote.port()) + ", ifindex=" + std::to_string(interface_index) + ")";
+                    ruvia::report_unhandled_failure("HTTP/3 send", std::make_exception_ptr(std::system_error(std::error_code(error, asio::system_category()), detail)));
+                } catch (...) {
+                }
+            }
+        }
     }
 }
 
