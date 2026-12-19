@@ -810,7 +810,8 @@ TEST(Ruvia, http1_client_buffered_upload_receives_hints_before_blocked_write_com
             [&, expected](scripted_origin& origin) -> asio::awaitable<void> {
             auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
             auto watched = origin.watch_scoped(socket.lowest_layer());
-            socket.set_option(asio::socket_base::receive_buffer_size(4096));
+            // Keep >= 1 loopback MSS (64 KiB) so Linux does not clamp rcv_wnd into zero-window dribble when later raised.
+            socket.set_option(asio::socket_base::receive_buffer_size(64 * 1024));
             std::string buf;
             EXPECT_TRUE((co_await read_http_head(socket, buf)).starts_with("POST /buffered HTTP/1.1\r\n"));
             received_body = buf.size();

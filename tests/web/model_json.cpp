@@ -419,7 +419,11 @@ TEST(Ruvia, public_json_primitives_cursor_retry_budgets_and_number_parsing) {
     };
     std::size_t rem = 2;
     const auto consume_budget = [&rem]() noexcept {
-        return rem == 0 ? decision{false} : (--rem, decision{true});
+        if (rem == 0) {
+            return decision{false};
+        }
+        --rem;
+        return decision{true};
     };
     cur = " \t[1,[2]] tail";
     EXPECT_TRUE(!ruvia::skip_json_value(cur, 0, consume_budget) && cur == " \t[1,[2]] tail");

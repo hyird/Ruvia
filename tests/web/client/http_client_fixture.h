@@ -315,14 +315,20 @@ public:
         progress_.notify();
     }
     [[nodiscard]] asio::awaitable<void> wait_for_release() {
-        std::error_code ignored;
-        co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
-        gate_.expires_at(asio::steady_timer::time_point::max());
+        while (releases_ == 0 && !aborted_) {
+            std::error_code ignored;
+            co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
+        }
+        if (releases_ == 0) {
+            throw asio::system_error(asio::error::operation_aborted);
+        }
+        --releases_;
     }
 
     // Client side.
     void release() {
-        gate_.expires_at(asio::steady_timer::time_point::min());
+        ++releases_;
+        gate_.cancel();
     }
     [[nodiscard]] ruvia::task<void> reach(std::size_t step) {
         while (step_ < step && !finished_) {
@@ -348,6 +354,8 @@ public:
         acceptor_.close(ignored);
     }
     void close_all() noexcept {
+        aborted_ = true;
+        gate_.cancel();
         std::error_code ignored;
         acceptor_.close(ignored);
         for (auto* socket : sockets_) {
@@ -364,6 +372,8 @@ private:
     std::vector<asio::ip::tcp::socket::lowest_layer_type*> sockets_{};
     std::exception_ptr failure_;
     std::size_t step_{0};
+    std::size_t releases_{0};
+    bool aborted_{false};
     bool finished_{false};
 };
 
