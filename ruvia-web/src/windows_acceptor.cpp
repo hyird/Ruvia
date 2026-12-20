@@ -14,7 +14,6 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -171,6 +170,47 @@ struct udp_packet_destination final {
     }
     // Never invent the destination from a wildcard socket's bind address.
     return std::nullopt;
+}
+
+[[nodiscard]] std::optional<asio::ip::address_v4> to_ipv4_address(const asio::ip::address& address) noexcept {
+    if (address.is_v4()) {
+        return address.to_v4();
+    }
+    if (address.is_v6()) {
+        const auto v6 = address.to_v6();
+        if (v6.is_v4_mapped()) {
+            asio::ip::address_v4::bytes_type bytes{};
+            const auto mapped = v6.to_bytes();
+            std::memcpy(bytes.data(), mapped.data() + 12, bytes.size());
+            return asio::ip::address_v4(bytes);
+        }
+    }
+    return std::nullopt;
+}
+
+// Windows tcpip.sys only pre-assigns 127.0.0.1 on the loopback interface;
+// other 127.0.0.0/8 destinations received on a wildcard UDP socket fail
+// WSASendMsg(IP_PKTINFO) with WSAEADDRNOTAVAIL until a local socket binds
+// and connects that source address, materializing it in the loopback table.
+[[nodiscard]] bool materialize_ipv4_loopback_source(const asio::ip::address_v4& source, const asio::ip::address_v4& remote, std::uint16_t remote_port) noexcept {
+    windows_accepted_socket probe(::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT));
+    if (probe.get() == INVALID_SOCKET) {
+        return false;
+    }
+    const auto source_bytes = source.to_bytes();
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    std::memcpy(&local.sin_addr, source_bytes.data(), source_bytes.size());
+    local.sin_port = 0;
+    if (::bind(probe.get(), reinterpret_cast<const sockaddr*>(&local), static_cast<int>(sizeof(local))) != 0) {
+        return false;
+    }
+    const auto remote_bytes = remote.to_bytes();
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    std::memcpy(&peer.sin_addr, remote_bytes.data(), remote_bytes.size());
+    peer.sin_port = ::htons(remote_port == 0 ? std::uint16_t{1} : remote_port);
+    return ::connect(probe.get(), reinterpret_cast<const sockaddr*>(&peer), static_cast<int>(sizeof(peer))) == 0;
 }
 #endif
 
@@ -1010,18 +1050,15 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
         message.dwBufferCount = 1;
         message.Control.buf = control.data();
         const auto source = local.address();
-        const bool ipv4 = remote.address().is_v4() || (remote.address().is_v6() && remote.address().to_v6().is_v4_mapped());
+        const auto remote_v4 = to_ipv4_address(remote.address());
+        std::optional<asio::ip::address_v4> source_v4;
         WSACMSGHDR header{};
-        if (ipv4) {
-            asio::ip::address_v4::bytes_type address{};
-            if (source.is_v4()) {
-                address = source.to_v4().to_bytes();
-            } else if (source.to_v6().is_v4_mapped()) {
-                const auto mapped = source.to_v6().to_bytes();
-                std::memcpy(address.data(), mapped.data() + 12, address.size());
-            } else {
+        if (remote_v4.has_value()) {
+            source_v4 = to_ipv4_address(source);
+            if (!source_v4.has_value()) {
                 return;
             }
+            const auto address = source_v4->to_bytes();
             IN_PKTINFO info{};
             std::memcpy(&info.ipi_addr, address.data(), address.size());
             info.ipi_ifindex = interface_index;
@@ -1047,15 +1084,8 @@ void windows_acceptor::send_datagram(std::size_t http3_listener_index, const asi
             std::memcpy(control.data() + WSA_CMSG_LEN(0), &info, sizeof(info));
         }
         DWORD sent = 0;
-        if (transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr) == SOCKET_ERROR) {
-            const int error = ::WSAGetLastError();
-            if (admitting() && error != WSAEWOULDBLOCK && error != WSAENOBUFS && error != WSAECONNRESET && error != WSAEHOSTUNREACH && error != WSAENETUNREACH && error != WSAENOTSOCK && error != WSAEINTR && error != WSAESHUTDOWN && error != WSAECONNABORTED && error != WSAENETRESET) {
-                try {
-                    const std::string detail = "WSASendMsg failed (wsa=" + std::to_string(error) + ", local=" + source.to_string() + ", remote=" + remote.address().to_string() + ":" + std::to_string(remote.port()) + ", ifindex=" + std::to_string(interface_index) + ")";
-                    ruvia::report_unhandled_failure("HTTP/3 send", std::make_exception_ptr(std::system_error(std::error_code(error, asio::system_category()), detail)));
-                } catch (...) {
-                }
-            }
+        if (transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr) == SOCKET_ERROR && ::WSAGetLastError() == WSAEADDRNOTAVAIL && remote_v4.has_value() && source_v4.has_value() && source_v4->is_loopback() && remote_v4->is_loopback() && materialize_ipv4_loopback_source(*source_v4, *remote_v4, remote.port())) {
+            (void)transport.send_message_(transport.socket_.native_handle(), &message, 0, &sent, nullptr, nullptr);
         }
     }
 }

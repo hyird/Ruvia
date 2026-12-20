@@ -371,8 +371,6 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
         tcp_pick.close();
 
         std::atomic<unsigned> admitted{}, opened{}, closed_count{};
-        std::mutex admitted_mutex;
-        std::string admitted_log;
         ruvia::http_server_group server(rt.loops_, [&](const ruvia::worker_ref&) {
             return ruvia::http_server_callbacks{
                 .request_stream_ = [udp_port](ruvia::request_stream& s) -> ruvia::task<void> {
@@ -382,16 +380,8 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
                     co_await s.stream().finish();
                 }
             },
-                .connection_admission_ = [udp_port, &admitted, &admitted_mutex, &admitted_log](const ruvia::connection_event& ev) noexcept {
+                .connection_admission_ = [udp_port, &admitted](const ruvia::connection_event& ev) noexcept {
                 EXPECT_TRUE(ev.quic() && ev.local().address() != ruvia::ip_address{} && ev.local().port() == udp_port);
-                try {
-                    const std::lock_guard lock(admitted_mutex);
-                    if (!admitted_log.empty()) {
-                        admitted_log.push_back(';');
-                    }
-                    admitted_log += ev.local().address().to_string() + ":" + std::to_string(ev.local().port().value()) + "<-" + ev.remote().address().to_string() + ":" + std::to_string(ev.remote().port().value());
-                } catch (...) {
-                }
                 ++admitted;
                 return true;
             },
@@ -408,50 +398,11 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
         rt.call0(server.start(rt.w0()));
         const std::vector<std::string> dsts = v6 ? std::vector<std::string>{"::1"} : std::vector<std::string>{"127.0.0.1", "127.0.0.2"};
         for (const auto& dst : dsts) {
-            try {
-                ruvia::test::http3_test_client client({asio::ip::make_address(dst), udp_port}, identity.ca_file_, "localhost", 5s);
-                EXPECT_EQ(client.request("GET", "/").body_, dst);
-                client.migrate();
-                EXPECT_EQ(client.request("GET", "/migrated").body_, dst);
-                client.close();
-            } catch (const std::exception& e) {
-                std::string probe_info = "skipped";
-                try {
-                    asio::io_context probe_io;
-                    asio::ip::udp::socket probe(probe_io, v6 ? asio::ip::udp::v6() : asio::ip::udp::v4());
-                    probe.bind({v6 ? asio::ip::address(asio::ip::address_v6::loopback()) : asio::ip::address(asio::ip::address_v4::loopback()), 0});
-                    probe.non_blocking(true);
-                    std::array<std::uint8_t, 1200> vn_trigger{};
-                    vn_trigger[0] = 0xc0;
-                    vn_trigger[1] = 0x0a;
-                    vn_trigger[2] = 0x0a;
-                    vn_trigger[3] = 0x0a;
-                    vn_trigger[4] = 0x0a;
-                    vn_trigger[5] = 8;
-                    vn_trigger[14] = 8;
-                    const asio::ip::udp::endpoint target(asio::ip::make_address(dst), udp_port);
-                    probe.send_to(asio::buffer(vn_trigger), target);
-                    probe.async_wait(asio::socket_base::wait_read, [](const std::error_code&) {});
-                    probe_io.run_one_for(300ms);
-                    probe.cancel();
-                    probe_io.restart();
-                    probe_io.run();
-                    std::array<std::uint8_t, 2048> reply{};
-                    asio::ip::udp::endpoint sender;
-                    std::error_code ec;
-                    const auto n = probe.receive_from(asio::buffer(reply), sender, 0, ec);
-                    probe_info = "local=" + probe.local_endpoint().address().to_string() + ":" + std::to_string(probe.local_endpoint().port()) + " rx=" + std::to_string(n) + " from=" + sender.address().to_string() + ":" + std::to_string(sender.port()) + " ec=" + std::to_string(ec.value());
-                } catch (const std::exception& pe) {
-                    probe_info = std::string("exc=") + pe.what();
-                }
-                std::string seen;
-                {
-                    const std::lock_guard lock(admitted_mutex);
-                    seen = admitted_log;
-                }
-                ADD_FAILURE() << "v6=" << v6 << " dst=" << dst << " udp_port=" << udp_port << " tcp_port=" << tcp_port << " admitted=" << admitted.load() << " opened=" << opened.load() << " closed=" << closed_count.load() << " seen=[" << seen << "] probe=(" << probe_info << ") error=" << e.what();
-                throw;
-            }
+            ruvia::test::http3_test_client client({asio::ip::make_address(dst), udp_port}, identity.ca_file_, "localhost", 5s);
+            EXPECT_EQ(client.request("GET", "/").body_, dst);
+            client.migrate();
+            EXPECT_EQ(client.request("GET", "/migrated").body_, dst);
+            client.close();
         }
         rt.call0(server.shutdown(rt.w0()));
         EXPECT_TRUE(admitted.load() == dsts.size() && opened.load() == dsts.size() && closed_count.load() == opened.load());
