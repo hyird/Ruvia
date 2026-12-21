@@ -36,7 +36,7 @@
 | `RUVIA_ENABLE_HTTP3` | `ON` | `RUVIA_ENABLE_HTTP3`（`ruvia::http`，经链接传递给 `ruvia::web`） | 启用 nghttp3/ngtcp2 协议层与 Web QUIC TLS 接入；与 `RUVIA_ENABLE_HTTP2` 相互独立 |
 | `RUVIA_ENABLE_MARIADB` | `OFF` | `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 MariaDB 驱动与 13 个可移植 SQL/ORM 公开头（`"ruvia/db_config.h"` / `"ruvia/db_result.h"` / `"ruvia/db_sql_literal.h"` / `"ruvia/db_executor.h"` / `"ruvia/db_migration.h"` / `"ruvia/db_expr.h"` / `"ruvia/db_query.h"` / `"ruvia/db_query_cache_store.h"` / `"ruvia/db_schema.h"` / `"ruvia/db_entity.h"` / `"ruvia/db_entity_codec.h"` / `"ruvia/db_relations.h"` / `"ruvia/db_repository.h"`） |
 | `RUVIA_ENABLE_POSTGRESQL` | `OFF` | `RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_DATABASE`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 PostgreSQL 驱动、ORM、上述 13 个可移植 SQL/ORM 公开头及 4 个 PostgreSQL 专有公开头（`"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"`） |
-| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 `"ruvia/redis_config.h"` / `"ruvia/redis_value.h"` / `"ruvia/redis_executor.h"` / `"ruvia/redis_subscription.h"` / `"ruvia/redis_entity.h"` / `"ruvia/redis_repository.h"` / `"ruvia/redis_session.h"`（含 `make_redis_session_store` 与 `redis_session_middleware`；`"ruvia/session.h"` 留在 `ruvia::web` 且零 Redis 依赖）与 Redis 查询缓存后端 |
+| `RUVIA_ENABLE_REDIS` | `OFF` | `RUVIA_ENABLE_REDIS`（`ruvia::db`） | 归属 `ruvia::db`（自动开启 `RUVIA_BUILD_DB`）；启用 `"ruvia/redis_config.h"` / `"ruvia/redis_value.h"` / `"ruvia/redis_executor.h"` / `"ruvia/redis_subscription.h"` / `"ruvia/redis_entity.h"` / `"ruvia/redis_repository.h"` / `"ruvia/redis_session.h"`（含 `make_redis_session_store` 与 `redis_session_middleware`；`"ruvia/session.h"` 归属 `ruvia::web` 且零 Redis 依赖）与 Redis 查询缓存后端 |
 
 本表是公开编译定义与选项的唯一来源；“公开编译宏”列均为 `PUBLIC` 编译定义，下游链接对应 target 即继承，不得取消或改写。此外每个组件 target（`ruvia::core`、`ruvia::http`、`ruvia::web`、`ruvia::db`）无条件传播：
 
@@ -99,22 +99,10 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 
 该属性设置在可执行文件或实际链接 Core 的动态库上，不设置在中间静态库上。进程内实际链接 Core 的目标须选择一致的分配器；该属性无法移除其他库已引入的全局分配器。CMake 不会根据编译或链接选项自动选择后端，Sanitizer 的编译和链接选项仍由下游设置。默认使用 mimalloc；构建 Ruvia 源码（包括 `add_subdirectory`）时可用 `-DRUVIA_CORE_USE_SYSTEM_ALLOCATOR=ON` 更改源码构建及其安装包的默认值。单个最终链接目标上的属性优先。安装包仍要求能找到 mimalloc 依赖，但系统分配器目标不链接它。选择系统分配器不会给预编译的 Ruvia 代码补充 Sanitizer 插桩。
 
-- **重编译**：升级后重新编译并链接下游；不同版本的库、对象文件与头不能混用，不承诺跨版本 ABI。
+- **重编译**：不同版本、编译器或功能开关的库、对象文件与头文件不能混用，不承诺跨版本或跨开关 ABI；版本升级或更改开关后须重新编译并链接下游。
 - **CMake 版本**：安装包版本不得低于请求版本。`0.x` 要求主版本和次版本相同，`1.x` 起要求主版本相同。`2.0.0` 满足 `2.0` 请求，不满足 `1.x` 请求；需要锁定 `2.0.0` 时用 `find_package(ruvia 2.0.0 EXACT CONFIG REQUIRED COMPONENTS web)`。
 
-#### 从 1.3.x 升级到 2.0
-
-- **Core**：按[迁移指南](ruvia-core.md#15-从旧版-core-迁移)调整停止钩子、`timeout_duration`（移除裸整数毫秒构造）、`request_stop()`、`acquire_lane`、外部 Asio 循环和 Windows 异步汇合。`submit`、`spawn`、`async_start`、`as_awaitable` 以 `task&&` 接管，普通临时值或 `std::move(task)` 调用不变；显式声明的函数指针类型须更新。
-- **HTTP**：按 [api-contract.md](api-contract.md) 统一 `bytes()`/`text()`/`take_bytes()`/`take_text()` 命名、`codec_state`、`take_parsed_request() &&`、`extract_trailers() &`、H2/H3/QUIC 服务端/客户端拆分选项、`editable_http_headers::transact()` 全容器回滚及 `try_http2_error()`/`try_http3_error()`；`http3_request_head.h` 已移除，改用 `ruvia/http_multiplexed_stream.h` 的 `http_stream_request_head_event`。
-- **Web**：Model、JSON、Form、Schema 与校验头改由 `ruvia::web` 提供（`RUVIA_MIN_BYTES`/`MAX_BYTES` 与 `RUVIA_MIN_CHARS`/`MAX_CHARS` 拆分，`RUVIA_ENUM(...);` 统一带末尾 `;`）；请求体读取迁至可变 `context&`（`c.read_body`/`read_body_text_view`/`read_body_bytes_view`/`read_json*`/`read_form*`/`read_multipart`/`body_stream`/`multipart_stream`），`c.request()` 回归纯只读；升级路由统一为 `upgraded_context&`；应用错误改为 `http_error_view`/`http_error_value`；跨宿主配置统一为 `append_listener`/`set_listeners`/`clear_listeners` 及 `set_*`/`add_*`/`clear_*`/`disable_*` 动词；会话句柄正名 `request_session` 且彻底剥离 Redis 依赖；`http_client`（`http_executor`）与 `resolve_dns` 全面迁移至 `tl::expected<..., http_client_failure>`；JWT 改为 `std::variant` 封闭凭据并支持 RS256/ES256/EdDSA 与多密钥 `kid` 轮换。
-- **DB**：宿主挂载移除自由函数双轨，统一为 `host.install(use_db/clear_db/use_redis/clear_redis/bind_db/bind_redis)`，`redis_session_middleware` 位于 `"ruvia/redis_session.h"`；执行器入口正名 `client.executor()`、`db_repository::truncate()`、`redis_executor::multi()`、`db_expr::column(col)` + `table_column(table, col)`；PostgreSQL 专属算子/子句/锁/游标全量收口至 `"ruvia/db_pg_types.h"` / `"ruvia/db_pg_query.h"` / `"ruvia/db_pg_schema.h"` / `"ruvia/db_pg_repository.h"`；DDL 与查询选项全面移除裸 `bool`；实体宏 `RUVIA_DB_ENTITY(...);` / `RUVIA_DB_PROJECTION(...);` / `RUVIA_REDIS_ENTITY(...);` 统一要求末尾 `;`；自定义 `db_query_cache_store` 须更新[插件接口](ruvia-db.md#api-db-query-cache-store-h)，相关部署还须核对 [SQL 迁移锁](ruvia-db.md#api-db-migration-h)及 [Redis ORM 键和索引迁移](ruvia-db.md#api-redis-repository-h)。
-
-安装消费回归 `ruvia_package_lookup` 用 `2.0.0` 精确版本查找已安装的 `ruvia::web`，运行从 `v1.3.0` 示例移植的路由，覆盖实际 PUT 正文与路由参数、中间件、JSON 模型和错误响应。
-
-#### 从 2.0.0-b1 升级到 2.0.0
-
-`http_known_length_request_content` 同时提供 `bytes()`（返回 `std::optional<byte_view>`）与 `text()`（返回 `std::optional<std::string_view>`），`http_request_content_plan::bytes(...)` 工厂不变。
-
+<a id="ruvia-link-controllers"></a>
 #### 静态库中的控制器链接（`ruvia_link_controllers`）
 
 控制器通过 `RUVIA_ROUTES_BEGIN(Controller)` 宏在 `main()` 之前注册路由。若可执行文件未直接引用控制器符号，普通链接可能丢弃静态库中的控制器目标文件。通过 `find_package(ruvia REQUIRED COMPONENTS web)` 或启用 Web 的 `add_subdirectory` 接入后，均可用 `ruvia_link_controllers` 链接静态库或对象库，并保留其链接依赖。其他库已间接链接同一控制器静态库时，用法不变：

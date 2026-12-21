@@ -125,8 +125,8 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 
 1. **宿主链式配置唯一主链**：
    - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。
-   - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`），不以 `nullptr` 重载表达清空；
-   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`，无平行自由函数双轨）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
+   - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`）；
+   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
 2. **声明式宏尾随分号与命名卫生**：
    - 类型级声明宏 `RUVIA_MODEL(...);`、`RUVIA_ENUM(...);`、`RUVIA_DB_ENTITY(...);`、`RUVIA_DB_PROJECTION(...);`、`RUVIA_REDIS_ENTITY(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。
    - 类内路由宏 `RUVIA_ROUTES_BEGIN(Controller)` ... `RUVIA_ROUTES_END` 要求外围控制器声明为 `final`，宏向类内注入的内部类型与成员函数统一使用 `ruvia_` 前缀。

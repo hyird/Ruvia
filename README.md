@@ -15,8 +15,6 @@ Ruvia 是基于 C++20 协程的 HTTP/Web 框架，提供协程路由处理、声
 
 构建选项、依赖要求与安装包/子项目接入统一见[构建、安装与 CMake 接入](doc/README.md#2-构建安装与-cmake-接入)。
 
-从 `1.3.x` 升级到 `2.0.0` 时，先阅读 [2.0 升级指南](doc/README.md#从-13x-升级到-20)。
-
 ## 快速开始与最小上手
 
 Linux（POSIX shell，已设置 `VCPKG_ROOT`）：
@@ -62,7 +60,7 @@ private:
 
 int main() {
     ruvia::app()
-        .listen({.address_ = "127.0.0.1", .http_ = 8080})
+        .append_listener({.address_ = "127.0.0.1", .http_ = 8080})
         .run();
 }
 ```
