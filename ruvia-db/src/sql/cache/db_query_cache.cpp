@@ -171,6 +171,9 @@ void db_query_cache_state::close_now() noexcept {
 
 task<void> db_query_cache_state::join() {
     co_await maintenance_scope_.join();
+    // A Redis store owns a worker-bound executor. The last client reference
+    // may drop on another thread once shutdown completes.
+    store_.reset();
 }
 
 task<void> db_query_cache_state::run_scheduled_write_invalidation(db_query_cache_state& self, db_write_set owned_writes) {

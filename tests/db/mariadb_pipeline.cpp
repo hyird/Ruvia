@@ -24,6 +24,7 @@
 #endif
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 namespace mariadb_pipeline_test {

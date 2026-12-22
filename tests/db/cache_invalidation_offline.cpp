@@ -46,6 +46,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
 #include "ruvia/worker_pool.h"
+#include "ruvia/worker_timer.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "db/redis_peer.h"
 #include "ruvia/redis_executor.h"
@@ -411,8 +412,8 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
         });
     }
 
-    // 3. Off-worker unstarted db_client drop retires cleanly and guards affinity.
-    {
+    // 3. The last client reference can drop off-worker before or after worker cleanup.
+    for (const bool await_shutdown : {false, true}) {
         redis_store_peer rp;
         worker_pool loops({.loop_count_ = 1});
         loops.start();
@@ -434,8 +435,12 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             .take_value()
             .take_value();
         EXPECT_THROW((void)make_redis_query_cache_store(*off_exec), std::logic_error);
+        if (await_shutdown) {
+            loop.submit(unstarted->shutdown()).take_value().take_value();
+        }
         unstarted.reset();
         loop.submit([](redis_client& c, std::optional<redis_executor>& oe) -> task<void> {
+            EXPECT_FALSE((co_await oe->get("after-db-drop")).has_value());
             oe.reset();
             co_await c.shutdown();
         }(rc, off_exec))

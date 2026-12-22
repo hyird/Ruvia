@@ -21,6 +21,7 @@
 #include "ruvia/db_repository.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 namespace query_cache_test {
